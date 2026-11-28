@@ -5,9 +5,9 @@ use alan_llm::{
 };
 
 use super::*;
+use crate::ConnectionLimits;
 
-#[tokio::test]
-async fn abort_before_publication_discards_returned_decision_and_usage() {
+fn test_generation(kind: OperationKind) -> (Arc<Generation>, Arc<Connection>) {
     let connection = Arc::new(Connection::new(
         "test".into(),
         None,
@@ -16,12 +16,27 @@ async fn abort_before_publication_discards_returned_decision_and_usage() {
         ConnectionLimits::default(),
         Box::new(alan_llm::mock::MockLlmProvider::new()),
     ));
-    let operation = Arc::new(Generation::new(
-        connection,
+    let generation = Arc::new(Generation::new(
+        Target::Connection(connection.clone()),
         "test".into(),
+        "test".into(),
+        Arc::new(crate::state::Shared::new()),
         0,
-        OperationKind::Decision,
+        kind,
     ));
+    (generation, connection)
+}
+
+fn resolved(connection: Arc<Connection>) -> super::super::candidates::ResolvedCandidate {
+    super::super::candidates::ResolvedCandidate {
+        candidate: crate::routing::Candidate::new("test", "test-model"),
+        connection,
+    }
+}
+
+#[tokio::test]
+async fn abort_before_publication_discards_returned_decision_and_usage() {
+    let (operation, connection) = test_generation(OperationKind::Decision);
     assert!(operation.claim(GenStatus::Running));
     let request = DecisionRequest::new(
         serde_json::json!({"tool": "bash"}),
@@ -40,6 +55,7 @@ async fn abort_before_publication_discards_returned_decision_and_usage() {
         std::task::Poll::Ready(())
     })
     .await;
+    let resolved = resolved(connection.clone());
     let mut publication = Box::pin(publish_result(
         &operation,
         &request,
@@ -63,6 +79,7 @@ async fn abort_before_publication_discards_returned_decision_and_usage() {
                 ..Default::default()
             }),
         },
+        &resolved,
     ));
     std::future::poll_fn(|cx| {
         assert!(publication.as_mut().poll(cx).is_pending());
@@ -74,7 +91,7 @@ async fn abort_before_publication_discards_returned_decision_and_usage() {
     aborted.unwrap();
     assert!(operation.status() == GenStatus::Aborted);
     assert!(operation.token_usage().is_none());
-    assert_eq!(operation.connection.total_tokens.load(Ordering::Relaxed), 0);
+    assert_eq!(connection.total_tokens(), 0);
     let bytes = operation.events.read(0, 65536).await;
     let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(event, serde_json::json!({"version":1,"aborted":true}));

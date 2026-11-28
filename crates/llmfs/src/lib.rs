@@ -1,50 +1,59 @@
-//! alan-llmfs — the LLM file server (add-llm-file-server, the minimal callable
-//! slice brought into the Plan 9 core).
+//! alan-llmfs — the LLM file server (ADR-0064 §3).
 //!
-//! It serves callable **Connections** and models a **Generation** as a
-//! clone-via-open directory: a caller opens `connections/<conn>/clone`
-//! (allocating a fresh Generation), writes one neutral request document to
+//! It serves the canonical `/mnt/llm` tree:
+//!
+//! ```text
+//! /mnt/llm/
+//!   ctl                       # write: reload | refresh-all-quotas
+//!   events                    # FileKind::Stream: selection/fallback/cooldown/quota
+//!   drivers/<driver>/{capabilities,status}
+//!   accounts/<account>/{info,models,quota,cooldown,ctl,call/<model>/...}
+//!   pools/<pool>/{rules,status,affinity,ctl,clone,decide,evaluate,capabilities,meter,g<n>/...}
+//! ```
+//!
+//! A Generation is a clone-via-open directory: a caller opens `clone` under any
+//! callable Connection (`accounts/<account>/call/<model>`, `pools/<pool>`, or the
+//! deprecated `connections/<name>` alias), writes one neutral request document to
 //! `data` (committed on clunk), and reads a typed token stream from `events`.
-//! `ctl` aborts and `status` reports progress. This realizes ADR-0024's core
-//! framing — *an LLM is a typed stream a process reads* — as files, wrapping
-//! `alan-llm` providers and speaking aP.
+//! `ctl` aborts and `status` reports progress plus routing provenance.
 //!
-//! This file-server boundary owns provider introspection, mounted Connections,
-//! its versioned request/event DTOs, and connection-local metering and limits.
-//! Provider-specific request construction remains behind `alan-llm`; callers
-//! interact only through the mounted file tree.
-//!
-//! A Generation moves through a small lifecycle: `open` (allocated, awaiting the
-//! request) → `running` (provider streaming) → a terminal state (`done`,
-//! `error`, `rejected`, or `aborted`). Every path that ends a Generation writes a
-//! terminal record to `events` and a terminal `status`, so a consumer tailing
-//! `events` at the live edge never blocks forever.
+//! Accounts and pools are duck-typed: both expose the identical callable layout,
+//! so a consumer never branches on whether a bound endpoint is one or the other.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat, Stream};
+use alan_ap::{ErrorCode, Fid, OpenMode, Qid, Stream};
 use alan_llm::{CalibrationKind, LlmProvider, ProviderModel};
-use async_trait::async_trait;
 
+mod accounts;
+mod connection;
+mod ctl;
+mod drivers;
+mod events;
 mod generation;
+mod pools;
+mod projection;
 mod provider_catalog;
 mod request_wire;
+mod resolve;
+mod routing;
+mod server;
+mod state;
 mod tree;
 
-use generation::{
-    Connection, Generation, OperationKind, abort_generation, commit_request, fail_oversized_request,
-};
-use provider_catalog::{is_known_provider, provider_capabilities_for_name};
-use tree::{
-    Node, computed_bytes, hash_path, is_readable, is_writable, node_identity, render_json_doc,
-    slice,
-};
+pub use routing::{Candidate, PoolRules, PoolStrategy};
+
+use connection::Connection;
+use generation::{Generation, abort_generation};
+use state::Shared;
+use tree::{Callable, Node, hash_path, node_identity};
+
+pub(crate) use tree::render_json_doc;
 
 /// Cap on a buffered Generation request document (`OperationKind::Generation`).
 pub const MAX_GENERATION_DOC_BYTES: usize = 16 << 20; // 16 MiB
-/// Cap on a buffered Decision, Evaluation, or control request document, so a
-/// hostile writer cannot exhaust the server before commit-time validation runs.
+/// Cap on a buffered Decision, Evaluation, or control request document.
 const MAX_DOC_BYTES: usize = 1 << 20; // 1 MiB
 const RETAIN_TERMINAL_GENERATIONS_PER_CONNECTION: usize = 16;
 
@@ -101,14 +110,13 @@ struct LlmFid {
     /// The open mode, once opened. `None` means walked-but-not-opened.
     mode: Option<OpenMode>,
     /// For an opened `events` fid: keep the stream reachable even if the owning
-    /// Generation is later removed from the connection listing.
+    /// Generation is later removed from the listing.
     events: Option<Stream>,
     /// For a fid that opened a `clone` file: the allocated Generation id.
     clone_gen: Option<String>,
     /// Buffered request document for a `data` fid (commit-on-clunk).
     write_buf: Vec<u8>,
-    /// Set when any write on a `data` fid exceeded its document cap, so clunk
-    /// fails closed instead of committing a truncated prefix.
+    /// Set when any write on a `data` fid exceeded its document cap.
     write_overflowed: bool,
 }
 
@@ -125,20 +133,19 @@ impl LlmFid {
     }
 }
 
-struct State {
-    connections: HashMap<String, Arc<Connection>>,
-    gens: HashMap<String, Arc<Generation>>,
+/// Per-view fid and Generation state.
+pub(crate) struct State {
+    pub(crate) gens: HashMap<String, Arc<Generation>>,
     fids: HashMap<(u64, Fid), LlmFid>,
     next_gen: u64,
     next_view: u64,
-    /// Version of directory listings (`connections/`, a connection's contents),
-    /// bumped when a Generation is allocated so cached directory qids go stale.
+    /// Version of directory listings, bumped when a Generation is allocated.
     listing_version: u32,
 }
 
 impl State {
     /// The qid for a node, with its server-unique path and current version.
-    fn qid(&self, node: &Node) -> Qid {
+    fn qid(&self, shared: &Shared, node: &Node) -> Qid {
         let (kind, key) = node_identity(node);
         let version = match node {
             Node::Gen(id)
@@ -150,30 +157,51 @@ impl State {
                 .get(id)
                 .map(|generation| generation.version())
                 .unwrap_or(0),
-            Node::ConnectionsDir
-            | Node::Connection(_)
-            | Node::ConnectionProvider(_)
-            | Node::ConnectionProfile(_)
-            | Node::ConnectionCapabilities(_) => self.listing_version,
-            Node::ConnectionMeter(conn) => self
-                .connections
-                .get(conn)
-                .map(|connection| connection.meter_version())
+            Node::AccountInfo(a) | Node::AccountQuota(a) | Node::AccountCooldown(a) => shared
+                .account(a)
+                .map(|account| account.info_version())
                 .unwrap_or(self.listing_version),
-            Node::ConnectionModels(conn) => self
-                .connections
-                .get(conn)
+            Node::AccountModels(a) | Node::Account(a) => shared
+                .account(a)
+                .map(|account| account.models_version())
+                .unwrap_or(self.listing_version),
+            Node::Pool(p) | Node::PoolRules(p) | Node::PoolStatus(p) | Node::PoolAffinity(p) => {
+                shared
+                    .pool(p)
+                    .map(|pool| pool.version())
+                    .unwrap_or(self.listing_version)
+            }
+            Node::CallableMeter(callable) => match callable {
+                Callable::Connection(name) => shared
+                    .legacy(name)
+                    .map(|connection| connection.meter_version())
+                    .unwrap_or(self.listing_version),
+                _ => self.listing_version,
+            },
+            Node::ConnectionModels(name) => shared
+                .legacy(name)
                 .map(|connection| connection.models_version())
                 .unwrap_or(self.listing_version),
             Node::Root
-            | Node::ProvidersDir
-            | Node::Provider(_)
-            | Node::ProviderModels(_)
-            | Node::ProviderCapabilities(_)
-            | Node::ProviderStatus(_)
-            | Node::Clone(_)
-            | Node::Evaluate(_)
-            | Node::Decide(_) => 0,
+            | Node::DriversDir
+            | Node::Driver(_)
+            | Node::DriverCapabilities(_)
+            | Node::DriverStatus(_)
+            | Node::AccountsDir
+            | Node::AccountCtl(_)
+            | Node::AccountCallDir(_)
+            | Node::PoolsDir
+            | Node::PoolCtl(_)
+            | Node::Events
+            | Node::Ctl
+            | Node::ConnectionsDir
+            | Node::ConnectionProfile(_)
+            | Node::ConnectionProvider(_)
+            | Node::Callable(_)
+            | Node::CallableClone(_)
+            | Node::CallableEvaluate(_)
+            | Node::CallableDecide(_)
+            | Node::CallableCapabilities(_) => self.listing_version,
         };
         Qid {
             kind,
@@ -186,6 +214,7 @@ impl State {
 /// The LLM file server.
 pub struct LlmFs {
     state: Arc<StdMutex<State>>,
+    shared: Arc<Shared>,
     allowed_connections: Option<Arc<HashSet<String>>>,
     view_id: u64,
 }
@@ -200,22 +229,19 @@ impl LlmFs {
     pub fn new() -> Self {
         Self {
             state: Arc::new(StdMutex::new(State {
-                connections: HashMap::new(),
                 gens: HashMap::new(),
                 fids: HashMap::new(),
                 next_gen: 0,
                 next_view: 1,
                 listing_version: 0,
             })),
+            shared: Arc::new(Shared::new()),
             allowed_connections: None,
             view_id: 0,
         }
     }
 
     /// Create a capability-narrowed view exposing only one callable Connection.
-    ///
-    /// The view shares live Connection and Generation state with this server,
-    /// while walks and listings structurally hide every other Connection.
     pub fn connection_view(&self, name: impl Into<String>) -> Self {
         let name = name.into();
         let allowed_connections = if self.connection_visible(&name) {
@@ -234,26 +260,21 @@ impl LlmFs {
         };
         Self {
             state: self.state.clone(),
+            shared: self.shared.clone(),
             allowed_connections: Some(Arc::new(allowed_connections)),
             view_id,
         }
     }
 
-    /// Capture one Connection for a Process lifetime, with private Generation and fid state.
-    /// Registry replacement cannot change or abort this captured binding. The Connection's
-    /// provider, limits and metering remain shared through its existing reference.
+    /// Capture one Connection for a Process lifetime, with private Generation and
+    /// fid state. Registry replacement cannot change or abort this binding.
     pub fn connection_snapshot(&self, name: impl Into<String>) -> Self {
         let name = name.into();
         let snapshot = Self::new();
         if self.connection_visible(&name)
-            && let Some(connection) = self.state.lock().unwrap().connections.get(&name).cloned()
+            && let Some(connection) = self.shared.legacy(&name)
         {
-            snapshot
-                .state
-                .lock()
-                .unwrap()
-                .connections
-                .insert(name, connection);
+            snapshot.shared.insert_legacy(name, connection);
         }
         snapshot
     }
@@ -262,36 +283,27 @@ impl LlmFs {
     pub fn supports_choice_evaluation(&self, name: &str) -> bool {
         self.connection_visible(name)
             && self
-                .state
-                .lock()
-                .unwrap()
-                .connections
-                .get(name)
+                .shared
+                .legacy(name)
                 .is_some_and(|connection| connection.choice_evaluation)
     }
 
-    /// Whether a visible captured callable supports first-class typed Decisions (`decision.v1`).
+    /// Whether a visible captured callable supports first-class typed Decisions.
     pub fn supports_decisions(&self, name: &str) -> bool {
         self.connection_visible(name)
             && self
-                .state
-                .lock()
-                .unwrap()
-                .connections
-                .get(name)
+                .shared
+                .legacy(name)
                 .is_some_and(|connection| connection.decisions_supported)
     }
 
-    /// Baseline decision calibration advertised by a visible captured callable, if any.
+    /// Baseline decision calibration advertised by a visible captured callable.
     pub fn decision_calibration(&self, name: &str) -> Option<CalibrationKind> {
         if !self.connection_visible(name) {
             return None;
         }
-        self.state
-            .lock()
-            .unwrap()
-            .connections
-            .get(name)
+        self.shared
+            .legacy(name)
             .and_then(|connection| connection.decision_calibration)
     }
 
@@ -301,9 +313,7 @@ impl LlmFs {
             .is_none_or(|allowed| allowed.contains(name))
     }
 
-    /// Register a callable connection backed by an `alan-llm` provider. (In the
-    /// full server, connections are assembled from provider + model + credential;
-    /// this slice takes a ready provider.)
+    /// Register a callable connection backed by an `alan-llm` provider.
     pub fn register_connection(&self, name: &str, provider: Box<dyn LlmProvider>) {
         let provider_name = provider.provider_name().to_string();
         self.register_connection_inner(
@@ -316,10 +326,7 @@ impl LlmFs {
         );
     }
 
-    /// Register a callable connection with explicit profile metadata. The
-    /// credential reference is agent-visible metadata only; plaintext credentials
-    /// stay outside llmfs and are resolved by the host before constructing the
-    /// provider.
+    /// Register a callable connection with explicit profile metadata.
     pub fn register_connection_profile(
         &self,
         name: &str,
@@ -355,32 +362,24 @@ impl LlmFs {
 
     /// Publish another name for an existing callable Connection.
     pub fn register_connection_alias(&self, alias: &str, target: &str) -> Result<(), ErrorCode> {
-        let mut state = self.state.lock().unwrap();
-        let connection = state
-            .connections
-            .get(target)
-            .cloned()
-            .ok_or(ErrorCode::NotFound)?;
-        state.connections.insert(alias.to_string(), connection);
-        state.listing_version += 1;
+        let connection = self.shared.legacy(target).ok_or(ErrorCode::NotFound)?;
+        self.shared.insert_legacy(alias, connection);
+        self.state.lock().unwrap().listing_version += 1;
         Ok(())
     }
 
     /// Publish or update the live model catalog served at `connections/<name>/models`.
     pub fn set_connection_models(&self, name: &str, models: Vec<ProviderModel>) -> bool {
-        let state = self.state.lock().unwrap();
-        let Some(connection) = state.connections.get(name) else {
+        let Some(connection) = self.shared.legacy(name) else {
             return false;
         };
         connection.set_live_models(Some(models));
         true
     }
 
-    /// Clear a Connection's live model catalog override so `connections/<name>/models`
-    /// falls back to the provider baseline.
+    /// Clear a Connection's live model catalog override.
     pub fn clear_connection_models(&self, name: &str) -> bool {
-        let state = self.state.lock().unwrap();
-        let Some(connection) = state.connections.get(name) else {
+        let Some(connection) = self.shared.legacy(name) else {
             return false;
         };
         connection.set_live_models(None);
@@ -392,23 +391,20 @@ impl LlmFs {
         if !self.connection_visible(name) {
             return None;
         }
-        let state = self.state.lock().unwrap();
-        state
-            .connections
-            .get(name)
-            .and_then(|connection| connection.live_models())
+        self.shared.legacy(name).and_then(|c| c.live_models())
     }
 
     pub async fn unregister_connection(&self, name: &str) {
+        if !self.shared.remove_legacy(name) {
+            return;
+        }
+        let key = Callable::Connection(name.to_string()).key();
         let active = {
             let mut state = self.state.lock().unwrap();
-            if state.connections.remove(name).is_none() {
-                return;
-            }
             let mut terminal = Vec::new();
             let mut active = Vec::new();
             for (id, generation) in &state.gens {
-                if generation.connection_name() != name {
+                if generation.connection_name() != key {
                     continue;
                 }
                 if generation.is_terminal() {
@@ -423,7 +419,6 @@ impl LlmFs {
             state.listing_version += 1;
             active
         };
-
         for (_, generation) in &active {
             let _ = abort_generation(generation).await;
         }
@@ -445,10 +440,9 @@ impl LlmFs {
         limits: ConnectionLimits,
         provider: Box<dyn LlmProvider>,
     ) {
-        let capabilities = provider_capabilities_for_name(&provider_name);
-        let mut state = self.state.lock().unwrap();
-        state.connections.insert(
-            name.to_string(),
+        let capabilities = provider_catalog::provider_capabilities_for_name(&provider_name);
+        self.shared.insert_legacy(
+            name,
             Arc::new(Connection::new(
                 provider_name,
                 model,
@@ -458,386 +452,97 @@ impl LlmFs {
                 provider,
             )),
         );
-        // The `connections/` listing changed: bump its qid version so a cached
-        // directory listing goes stale and the new endpoint is seen.
-        state.listing_version += 1;
+        self.state.lock().unwrap().listing_version += 1;
     }
 
-    fn node_of(&self, fid: Fid) -> Result<Node, ErrorCode> {
-        if fid == Fid::ROOT {
-            return Ok(Node::Root);
-        }
-        let state = self.state.lock().unwrap();
-        state
-            .fids
-            .get(&(self.view_id, fid))
-            .map(|f| f.node.clone())
-            .ok_or(ErrorCode::NotFound)
-    }
-
-    fn child(&self, node: &Node, name: &str) -> Result<Node, ErrorCode> {
-        let state = self.state.lock().unwrap();
-        match node {
-            Node::Root if name == "connections" => Ok(Node::ConnectionsDir),
-            Node::Root if name == "providers" => Ok(Node::ProvidersDir),
-            Node::ProvidersDir if is_known_provider(name) => Ok(Node::Provider(name.to_string())),
-            Node::Provider(provider) => match name {
-                "models" => Ok(Node::ProviderModels(provider.clone())),
-                "capabilities" => Ok(Node::ProviderCapabilities(provider.clone())),
-                "status" => Ok(Node::ProviderStatus(provider.clone())),
-                _ => Err(ErrorCode::NotFound),
-            },
-            Node::ConnectionsDir
-                if self.connection_visible(name) && state.connections.contains_key(name) =>
-            {
-                Ok(Node::Connection(name.to_string()))
-            }
-            Node::ConnectionsDir => Err(ErrorCode::NotFound),
-            Node::Connection(conn) => {
-                if name == "clone" {
-                    Ok(Node::Clone(conn.clone()))
-                } else if name == "evaluate" {
-                    Ok(Node::Evaluate(conn.clone()))
-                } else if name == "decide" {
-                    Ok(Node::Decide(conn.clone()))
-                } else if name == "provider" {
-                    Ok(Node::ConnectionProvider(conn.clone()))
-                } else if name == "profile" {
-                    Ok(Node::ConnectionProfile(conn.clone()))
-                } else if name == "meter" {
-                    Ok(Node::ConnectionMeter(conn.clone()))
-                } else if name == "capabilities" {
-                    Ok(Node::ConnectionCapabilities(conn.clone()))
-                } else if name == "models" {
-                    Ok(Node::ConnectionModels(conn.clone()))
-                } else if state
-                    .gens
-                    .get(name)
-                    .is_some_and(|g| &g.connection_name() == conn)
-                {
-                    Ok(Node::Gen(name.to_string()))
-                } else {
-                    Err(ErrorCode::NotFound)
-                }
-            }
-            Node::Gen(id) => match name {
-                "data" => Ok(Node::GenData(id.clone())),
-                "events" => Ok(Node::GenEvents(id.clone())),
-                "ctl" => Ok(Node::GenCtl(id.clone())),
-                "status" => Ok(Node::GenStatus(id.clone())),
-                _ => Err(ErrorCode::NotFound),
-            },
-            _ => Err(ErrorCode::NotDirectory),
-        }
-    }
-}
-
-#[async_trait]
-impl FileServer for LlmFs {
-    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
-        // Never rebind the root. (Resolution below re-locks per step; the binding
-        // is checked-and-inserted atomically at the end.)
-        if newfid == Fid::ROOT {
-            return Err(ErrorCode::BadRequest);
-        }
-        let mut node = self.node_of(fid)?;
-        for name in names {
-            node = self.child(&node, name)?;
-        }
-        // Check-and-insert under a single lock hold: two concurrent walks that
-        // chose the same `newfid` cannot both pass and clobber a live fid (e.g. a
-        // write-open `data` fid that already buffered a request).
-        let mut state = self.state.lock().unwrap();
-        let newfid = (self.view_id, newfid);
-        if state.fids.contains_key(&newfid) {
-            return Err(ErrorCode::BadRequest);
-        }
-        let qid = state.qid(&node);
-        state.fids.insert(newfid, LlmFid::at(node));
-        Ok(qid)
-    }
-
-    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        let mut state = self.state.lock().unwrap();
-        let fid_key = (self.view_id, fid);
-        // A fid opens once: a second open would allocate a second Generation on a
-        // clone file or re-establish intent, so reject it.
-        if state.fids.get(&fid_key).is_some_and(|f| f.mode.is_some()) {
-            return Err(ErrorCode::BadRequest);
-        }
-        let node = if fid == Fid::ROOT {
-            Node::Root
-        } else {
-            state
-                .fids
-                .get(&fid_key)
-                .map(|f| f.node.clone())
-                .ok_or(ErrorCode::NotFound)?
-        };
-
-        // Dial-time access check: an intent the node cannot service fails here, not
-        // later as `Unsupported` on read/write. A write intent needs a writable
-        // node; a read intent needs a readable node (`data`/`ctl` are write-only
-        // sinks with no readable surface).
-        if matches!(mode, OpenMode::Write | OpenMode::ReadWrite) && !is_writable(&node) {
-            return Err(ErrorCode::NoAccess);
-        }
-        if matches!(mode, OpenMode::Read | OpenMode::ReadWrite) && !is_readable(&node) {
-            return Err(ErrorCode::NoAccess);
-        }
-
-        // Clone-via-open allocates a fresh Generation *and* the caller must read the
-        // fid back to learn its id, so it requires ReadWrite: a read-only observer
-        // can't allocate, and a write-only open can't strand a Generation whose id
-        // it could never read.
-        if let Node::Clone(conn) | Node::Evaluate(conn) | Node::Decide(conn) = &node {
-            if !matches!(mode, OpenMode::ReadWrite) {
-                return Err(ErrorCode::NoAccess);
-            }
-            let connection = state
-                .connections
-                .get(conn)
-                .cloned()
-                .ok_or(ErrorCode::NotFound)?;
-            let kind = match &node {
-                Node::Clone(_) => OperationKind::Generation,
-                Node::Evaluate(_) => OperationKind::Evaluation,
-                Node::Decide(_) => OperationKind::Decision,
-                _ => unreachable!(),
-            };
-            connection.try_reserve(kind)?;
-            let id = format!("g{}", state.next_gen);
-            let sequence = state.next_gen;
-            state.next_gen += 1;
-            state.listing_version += 1;
-            state.gens.insert(
-                id.clone(),
-                Arc::new(Generation::new(connection, conn.clone(), sequence, kind)),
-            );
-            if let Some(f) = state.fids.get_mut(&fid_key) {
-                f.clone_gen = Some(id);
-            }
-            reap_terminal_generations(&mut state, conn);
-        }
-
-        let opened_events = if let Node::GenEvents(id) = &node {
-            Some(state.gens.get(id).ok_or(ErrorCode::NotFound)?.events())
-        } else {
-            None
-        };
-        let qid = state.qid(&node);
-        if let Some(f) = state.fids.get_mut(&fid_key) {
-            f.mode = Some(mode);
-            f.events = opened_events;
-        }
-        Ok(qid)
-    }
-
-    async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        // Reads need read authority from a successful read-open (ROOT is the
-        // pre-bound anchor and is always readable).
-        let (node, clone_gen, opened_events) = {
-            let state = self.state.lock().unwrap();
-            if fid == Fid::ROOT {
-                (Node::Root, None, None)
-            } else {
-                let f = state
-                    .fids
-                    .get(&(self.view_id, fid))
-                    .ok_or(ErrorCode::NotFound)?;
-                if !matches!(f.mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
-                    return Err(ErrorCode::NoAccess);
-                }
-                (f.node.clone(), f.clone_gen.clone(), f.events.clone())
-            }
-        };
-        // An opened clone fid reads back the allocated Generation id.
-        if let Some(id) = clone_gen {
-            return Ok(slice(id.into_bytes(), offset, count));
-        }
-
-        // Stream node: clone the Stream out, then read without holding the lock.
-        if let Node::GenEvents(id) = &node {
-            let events = if let Some(events) = opened_events {
-                events
-            } else {
-                let state = self.state.lock().unwrap();
-                state.gens.get(id).ok_or(ErrorCode::NotFound)?.events()
-            };
-            return Ok(events.read(offset, count).await);
-        }
-
-        let bytes = self.computed_bytes(&node)?;
-        Ok(slice(bytes, offset, count))
-    }
-
-    async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
-        // Phase 1, under the lock: check write intent, resolve the node, and either
-        // buffer a `data` write or extract the Generation for a `ctl` command. The
-        // lock is released before any await (a `MutexGuard` is not `Send`, and the
-        // ctl path appends to `events`).
-        let generation = {
-            let mut state = self.state.lock().unwrap();
-            let fid = (self.view_id, fid);
-            let f = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if !matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
-                return Err(ErrorCode::NoAccess);
-            }
-            match f.node.clone() {
-                // Request document: buffer at the caller's offset until clunk
-                // (commit-on-clunk), honoring out-of-order/retried writes.
-                Node::GenData(id) => {
-                    let max_doc_bytes = match state.gens.get(&id).map(|g| g.kind()) {
-                        Some(OperationKind::Generation) => MAX_GENERATION_DOC_BYTES,
-                        _ => MAX_DOC_BYTES,
-                    };
-                    let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-                    let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
-                    if end > max_doc_bytes {
-                        if let Some(f) = state.fids.get_mut(&fid) {
-                            f.write_overflowed = true;
-                            f.write_buf.clear();
-                        }
-                        return Err(ErrorCode::BadRequest);
-                    }
-                    let fid_entry = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-                    if fid_entry.write_overflowed {
-                        return Err(ErrorCode::BadRequest);
-                    }
-                    let buf = &mut fid_entry.write_buf;
-                    if buf.len() < end {
-                        buf.resize(end, 0);
-                    }
-                    buf[start..end].copy_from_slice(data);
-                    return Ok(data.len() as u32);
-                }
-                Node::GenCtl(id) => {
-                    if data.len() > MAX_DOC_BYTES {
-                        return Err(ErrorCode::BadRequest);
-                    }
-                    // Accept newline-terminated commands (`echo abort > ctl`).
-                    if String::from_utf8_lossy(data).trim() != "abort" {
-                        return Err(ErrorCode::BadRequest);
-                    }
-                    state.gens.get(&id).cloned().ok_or(ErrorCode::NotFound)?
-                }
-                _ => return Err(ErrorCode::Unsupported),
-            }
-        };
-
-        abort_generation(&generation).await?;
-        Ok(data.len() as u32)
-    }
-
-    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        // Resolve the qid and length under the lock; for the `events` stream, clone
-        // it out and await its length *without* the lock held.
-        let (qid, len, writable) = {
-            let state = self.state.lock().unwrap();
-            let (node, opened_events) = if fid == Fid::ROOT {
-                (Node::Root, None)
-            } else {
-                let f = state
-                    .fids
-                    .get(&(self.view_id, fid))
-                    .ok_or(ErrorCode::NotFound)?;
-                (f.node.clone(), f.events.clone())
-            };
-            let qid = state.qid(&node);
-            let len = match &node {
-                Node::GenEvents(id) => {
-                    if let Some(events) = opened_events {
-                        Len::Events(events)
-                    } else {
-                        match state.gens.get(id) {
-                            Some(generation) => Len::Events(generation.events()),
-                            None => Len::Now(0),
-                        }
-                    }
-                }
-                other => Len::Now(
-                    computed_bytes(&state, other, self.allowed_connections.as_deref())
-                        .map(|b| b.len() as u64)
-                        .unwrap_or(0),
-                ),
-            };
-            let writable = is_writable(&node);
-            (qid, len, writable)
-        };
-        let length = match len {
-            Len::Now(n) => n,
-            Len::Events(s) => s.len().await,
-        };
-        Ok(Stat {
-            name: String::new(),
-            qid,
-            length,
-            executable: false,
-            writable,
-        })
-    }
-
-    async fn create(
+    /// Register (or replace) an account and its per-model callable Connections.
+    ///
+    /// `calls` maps a model id to a ready provider. The account appears at
+    /// `accounts/<account>` with `info`, `models`, `quota`, `cooldown`, `ctl`,
+    /// and `call/<model>`.
+    pub fn register_account(
         &self,
-        _fid: Fid,
-        _newfid: Fid,
-        _name: &str,
-        _kind: FileKind,
-    ) -> Result<Qid, ErrorCode> {
-        Err(ErrorCode::Unsupported)
+        account: &str,
+        preset: Option<alan_llm::routing::ProviderPreset>,
+        driver: Option<alan_llm::routing::ProtocolDriver>,
+        base_url: Option<String>,
+        credential_ref: Option<String>,
+        calls: Vec<(String, Box<dyn LlmProvider>)>,
+    ) {
+        let entry =
+            accounts::Account::new(account).with_metadata(preset, driver, base_url, credential_ref);
+        for (model, provider) in calls {
+            let provider_name = provider.provider_name().to_string();
+            let capabilities = provider_catalog::provider_capabilities_for_name(&provider_name);
+            entry.insert_call(
+                model.clone(),
+                Arc::new(Connection::new(
+                    provider_name,
+                    Some(model),
+                    entry.credential_ref.clone(),
+                    capabilities,
+                    ConnectionLimits::default(),
+                    provider,
+                )),
+            );
+        }
+        self.shared.insert_account(Arc::new(entry));
+        self.state.lock().unwrap().listing_version += 1;
     }
 
-    async fn remove(&self, _fid: Fid) -> Result<(), ErrorCode> {
-        Err(ErrorCode::Unsupported)
+    /// Register (or replace) a routing pool.
+    pub fn register_pool(&self, name: &str, rules: routing::PoolRules) {
+        self.shared
+            .insert_pool(Arc::new(pools::Pool::new(name, rules)));
+        self.state.lock().unwrap().listing_version += 1;
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        if fid == Fid::ROOT {
-            return Ok(());
+    /// Remove an account and its callables.
+    pub fn unregister_account(&self, account: &str) -> bool {
+        let removed = self.shared.remove_account(account);
+        if removed {
+            self.state.lock().unwrap().listing_version += 1;
         }
-        // Take the fid; a `data` write commits the request on clunk. Collect what
-        // we need, then release the state lock before awaiting the provider.
-        let commit = {
-            let mut state = self.state.lock().unwrap();
-            let Some(f) = state.fids.remove(&(self.view_id, fid)) else {
-                return Err(ErrorCode::NotFound);
-            };
-            match f.node {
-                // Only a *write-opened* data fid commits a request; a walked or
-                // read-only data fid is just released. Otherwise an observer could
-                // clunk an empty data fid and wrongly reject the Generation the real
-                // writer is about to start.
-                Node::GenData(id)
-                    if matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) =>
-                {
-                    let generation = state.gens.get(&id).cloned().ok_or(ErrorCode::BadRequest)?;
-                    Some((f.write_buf, f.write_overflowed, generation))
-                }
-                _ => None,
-            }
-        };
+        removed
+    }
 
-        let Some((buf, write_overflowed, generation)) = commit else {
-            return Ok(());
-        };
-
-        if write_overflowed {
-            return fail_oversized_request(generation).await;
+    /// Remove a pool.
+    pub fn unregister_pool(&self, pool: &str) -> bool {
+        let removed = self.shared.remove_pool(pool);
+        if removed {
+            self.state.lock().unwrap().listing_version += 1;
         }
+        removed
+    }
 
-        commit_request(buf, generation).await
+    /// Set an account's quota snapshot (honest `unknown` when `None`).
+    pub fn set_account_quota(
+        &self,
+        account: &str,
+        snapshot: Option<alan_llm::quota::AccountQuotaSnapshot>,
+    ) -> bool {
+        let Some(entry) = self.shared.account(account) else {
+            return false;
+        };
+        entry.set_quota(snapshot);
+        true
+    }
+
+    /// Record a cooldown for an account (used by callers and tests).
+    pub fn record_cooldown(
+        &self,
+        account: &str,
+        kind: alan_llm::ProviderFailureKind,
+        duration: std::time::Duration,
+        reason: impl Into<String>,
+    ) {
+        self.shared
+            .cooldowns
+            .record(account, kind, duration, reason);
     }
 }
 
-impl LlmFs {
-    fn computed_bytes(&self, node: &Node) -> Result<Vec<u8>, ErrorCode> {
-        let state = self.state.lock().unwrap();
-        computed_bytes(&state, node, self.allowed_connections.as_deref())
-    }
-}
-
-/// The stat length for a node: for `events` the caller awaits `Stream::len`; every
-/// other surface has a synchronously-computable length.
+/// The stat length for a node: for `events` the caller awaits `Stream::len`.
 enum Len {
     Now(u64),
     Events(Stream),
@@ -855,7 +560,6 @@ fn reap_terminal_generations(state: &mut State, connection: &str) {
     if terminal_generations.len() <= RETAIN_TERMINAL_GENERATIONS_PER_CONNECTION {
         return;
     }
-
     terminal_generations.sort_by_key(|(_, sequence)| *sequence);
     let remove_count = terminal_generations.len() - RETAIN_TERMINAL_GENERATIONS_PER_CONNECTION;
     for (id, _) in terminal_generations.into_iter().take(remove_count) {

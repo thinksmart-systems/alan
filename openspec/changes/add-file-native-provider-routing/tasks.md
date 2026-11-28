@@ -20,10 +20,10 @@ Every new or refactored `.rs` file MUST stay strictly under 1000 lines.
 
 ## Slice 3 (`F1-11`, `crates/llmfs`): File-Native `/mnt/llm` Tree & `PoolRouter`
 
-- [ ] 3.1 Replace `/mnt/llm/{providers,connections}` in `crates/llmfs` with `/mnt/llm/drivers/<driver>/{capabilities,status}`, `/mnt/llm/accounts/<account>/{info,models,quota,cooldown,ctl,call/<model>/...}`, `/mnt/llm/pools/<pool>/{rules,status,affinity,ctl,clone,decide,evaluate,capabilities,meter,g<n>/...}`, `/mnt/llm/events` (`FileKind::Stream`), and `/mnt/llm/ctl` (`reload | refresh-all-quotas`).
-- [ ] 3.2 Implement `CooldownTable`, `AffinityTable`, and `PoolRouter` supporting `ordered`, `quota_aware`, and `calibrated_first` strategies with inspectable `pools/<pool>/status` and `ctl` (`clear-affinity | pin <account> | unpin`, plus account `ctl` `refresh-quota | clear-cooldown | disable | enable`).
-- [ ] 3.3 Enforce duck-typed parity between `accounts/<account>/call/<model>` and `pools/<pool>`, transparent pre-stream same-model failover, explicit-only cross-model fallback emitting `/mnt/llm/events` + provenance (`actual_account`, `actual_provider`, `actual_model`, `calibration`), and strict fail-closed termination on mid-stream, `BadRequest`, `MalformedDecisionResponse`, `Cancelled`, and `TimedOut`.
-- [ ] 3.4 Add `crates/llmfs` unit and contract tests for tree layout, `ctl` commands, `events` streaming, pool strategy selection, failover vs fail-closed boundaries, and zero secret exposure in `info`/`status`.
+- [x] 3.1 Replace `/mnt/llm/{providers,connections}` in `crates/llmfs` with `/mnt/llm/drivers/<driver>/{capabilities,status}`, `/mnt/llm/accounts/<account>/{info,models,quota,cooldown,ctl,call/<model>/...}`, `/mnt/llm/pools/<pool>/{rules,status,affinity,ctl,clone,decide,evaluate,capabilities,meter,g<n>/...}`, `/mnt/llm/events` (`FileKind::Stream`), and `/mnt/llm/ctl` (`reload | refresh-all-quotas`).
+- [x] 3.2 Implement `CooldownTable`, `AffinityTable`, and `PoolRouter` supporting `ordered`, `quota_aware`, and `calibrated_first` strategies with inspectable `pools/<pool>/status` and `ctl` (`clear-affinity | pin <account> | unpin`, plus account `ctl` `refresh-quota | clear-cooldown | disable | enable`).
+- [x] 3.3 Enforce duck-typed parity between `accounts/<account>/call/<model>` and `pools/<pool>`, transparent pre-stream same-model failover, explicit-only cross-model fallback emitting `/mnt/llm/events` + provenance (`actual_account`, `actual_provider`, `actual_model`, `calibration`), and strict fail-closed termination on mid-stream, `BadRequest`, `MalformedDecisionResponse`, `Cancelled`, and `TimedOut`.
+- [x] 3.4 Add `crates/llmfs` unit and contract tests for tree layout, `ctl` commands, `events` streaming, pool strategy selection, failover vs fail-closed boundaries, and zero secret exposure in `info`/`status`.
 
 ## Slice 4 (`F1-12`, `crates/service-manager`, `crates/os-host`): Directory Store, `QuotaRefresher` & Role Namespace `bind`
 

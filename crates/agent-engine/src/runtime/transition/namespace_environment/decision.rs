@@ -421,6 +421,14 @@ impl NamespaceDecision {
             result.schema == "decision.v1" && result.cost_microusd.is_null(),
             Malformed
         );
+        // Exact routing provenance is part of the `decision.v1` wire contract
+        // (ADR-0064 §7). Slice 5 surfaces it in the TUI; here it is accepted and
+        // acknowledged so a pool-resolved decision is not rejected as malformed.
+        let _provenance = (
+            &result.actual_account,
+            &result.actual_provider,
+            &result.actual_model,
+        );
         let usage: Option<alan_llm::TokenUsage> = result.usage.map(Into::into);
         if let Some(usage) = usage {
             ensure!(
@@ -507,6 +515,13 @@ struct DecisionResult {
     answers: BTreeMap<String, DecisionAnswer>,
     usage: Option<super::generation::LlmEventTokenUsage>,
     cost_microusd: serde_json::Value,
+    /// Exact routing provenance stamped by llmfs when a pool resolved a candidate.
+    #[serde(default)]
+    actual_account: Option<String>,
+    #[serde(default)]
+    actual_provider: Option<String>,
+    #[serde(default)]
+    actual_model: Option<String>,
 }
 
 fn deserialize_unique_answers<'de, D>(

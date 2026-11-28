@@ -680,46 +680,31 @@ async fn malformed_requests_provider_errors_timeouts_and_aborts_behave_determini
 async fn capabilities_advertise_decisions_and_calibrated_decisions_accurately() {
     let fs = LlmFs::new();
 
-    // Provider-level introspection across native calibrated vs generation-only providers.
-    for provider in [
-        "magpie",
-        "google_gemini_generate_content",
+    // Driver-level introspection: only the native decisions driver advertises
+    // `decisions.v1`; generation drivers do not.
+    for driver in [
         "openai_responses",
-        "openrouter",
-        "typesafe",
-    ] {
-        let doc = read_json(&fs, Fid(1), &["providers", provider, "capabilities"]).await;
-        assert_eq!(
-            doc["decisions"]["v1"], true,
-            "{provider} must support decisions.v1"
-        );
-        assert_eq!(
-            doc["decisions"]["calibration"], "calibrated",
-            "{provider} must report calibrated"
-        );
-        assert_eq!(
-            doc["calibrated_decisions"], true,
-            "{provider} must advertise calibrated_decisions"
-        );
-        assert_eq!(doc["evaluation"]["choice_v1"], true);
-        assert_eq!(doc["generation"], provider != "typesafe");
-    }
-
-    for provider in [
+        "openai_chat",
         "anthropic_messages",
-        "chatgpt",
-        "openai_chat_completions",
-        "openai_chat_completions_compatible",
+        "gemini_generate_content",
     ] {
-        let doc = read_json(&fs, Fid(2), &["providers", provider, "capabilities"]).await;
+        let doc = read_json(&fs, Fid(1), &["drivers", driver, "capabilities"]).await;
         assert_eq!(
             doc["decisions"]["v1"], false,
-            "{provider} default must not claim decisions.v1"
+            "{driver} is a generation driver, not a decisions endpoint"
         );
         assert!(doc["decisions"]["calibration"].is_null());
-        assert_eq!(doc["calibrated_decisions"], false);
         assert_eq!(doc["generation"], true);
     }
+    let decisions_doc = read_json(
+        &fs,
+        Fid(2),
+        &["drivers", "decisions_native", "capabilities"],
+    )
+    .await;
+    assert_eq!(decisions_doc["decisions"]["v1"], true);
+    assert_eq!(decisions_doc["decisions"]["calibration"], "calibrated");
+    assert_eq!(decisions_doc["generation"], false);
 
     // Connection-level introspection across calibrated, uncalibrated, and unsupported callables.
     let (calibrated_only, _, _) = TestDecider::new(

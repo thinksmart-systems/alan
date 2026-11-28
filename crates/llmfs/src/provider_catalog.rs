@@ -7,26 +7,6 @@ use alan_llm::{
 
 use super::render_json_doc;
 
-pub(super) fn known_provider_names() -> Vec<String> {
-    let mut names = vec![
-        "anthropic_messages".to_string(),
-        "chatgpt".to_string(),
-        "google_gemini_generate_content".to_string(),
-        "magpie".to_string(),
-        "openai_chat_completions".to_string(),
-        "openai_chat_completions_compatible".to_string(),
-        "openai_responses".to_string(),
-        "openrouter".to_string(),
-        "typesafe".to_string(),
-    ];
-    names.sort();
-    names
-}
-
-pub(super) fn is_known_provider(name: &str) -> bool {
-    provider_type_for_name(name).is_some()
-}
-
 fn provider_type_for_name(name: &str) -> Option<ProviderType> {
     match name {
         "magpie" => Some(ProviderType::Magpie),
@@ -71,29 +51,6 @@ fn unknown_provider_capabilities() -> ProviderCapabilities {
         instruction_role: alan_llm::InstructionRole::System,
         compatibility_tier: CompatibilityTier::TierCBestEffortCompatible,
     }
-}
-
-pub(super) fn provider_capabilities_doc(
-    provider: &str,
-    capabilities: ProviderCapabilities,
-) -> String {
-    let provider_type = provider_type_for_name(provider);
-    let decisions_v1 = provider_type.is_some_and(ProviderType::supports_native_decisions);
-    let decision_calibration = provider_type.and_then(ProviderType::default_decision_calibration);
-    let calibrated_decisions = decision_calibration == Some(CalibrationKind::Calibrated);
-    let choice_v1 = provider == "typesafe" || decisions_v1;
-    render_json_doc(serde_json::json!({
-        "version": 1,
-        "provider": provider,
-        "capabilities": (provider != "typesafe").then_some(capabilities),
-        "generation": provider != "typesafe",
-        "evaluation": {"choice_v1": choice_v1},
-        "decisions": {
-            "v1": decisions_v1,
-            "calibration": decision_calibration,
-        },
-        "calibrated_decisions": calibrated_decisions,
-    }))
 }
 
 pub(super) fn connection_capabilities_doc(
@@ -164,40 +121,6 @@ pub(super) fn connection_models_doc(
     }))
 }
 
-pub(super) fn provider_models_doc(provider: &str) -> String {
-    if provider == "google_gemini_generate_content" {
-        return render_json_doc(serde_json::json!({
-            "version": 1,
-            "provider": provider,
-            "source": "bundled-gemini",
-            "default_model": gemini_catalog::GEMINI_DEFAULT_MODEL,
-            "models": gemini_baseline_models_json(),
-        }));
-    }
-    let catalog = provider_model_catalog(provider);
-    let models = catalog
-        .map(|catalog| static_models_json(catalog.models))
-        .unwrap_or_default();
-    render_json_doc(serde_json::json!({
-        "version": 1,
-        "provider": provider,
-        "source": catalog.map(|catalog| catalog.source).unwrap_or("unknown"),
-        "default_model": catalog.map(|catalog| catalog.default_model),
-        "models": models,
-    }))
-}
-
-pub(super) fn provider_status_doc(provider: &str) -> String {
-    render_json_doc(serde_json::json!({
-        "version": 1,
-        "provider": provider,
-        "status": "available",
-        "callable": false,
-        "has_model_catalog": provider == "google_gemini_generate_content"
-            || provider_model_catalog(provider).is_some(),
-    }))
-}
-
 fn live_model_json(model: &LiveProviderModel) -> serde_json::Value {
     serde_json::json!({
         "slug": model.slug,
@@ -248,7 +171,6 @@ struct StaticProviderModel {
 
 #[derive(Clone, Copy)]
 struct ProviderModelCatalog {
-    default_model: &'static str,
     source: &'static str,
     models: &'static [StaticProviderModel],
 }
@@ -400,37 +322,30 @@ const OPENROUTER_MODELS: &[StaticProviderModel] = &[StaticProviderModel {
 fn provider_model_catalog(provider: &str) -> Option<ProviderModelCatalog> {
     match provider {
         "magpie" => Some(ProviderModelCatalog {
-            default_model: "default",
             source: "bundled-magpie",
             models: MAGPIE_MODELS,
         }),
         "openai_responses" => Some(ProviderModelCatalog {
-            default_model: "gpt-5.4",
             source: "bundled-openai-responses",
             models: OPENAI_GPT_MODELS,
         }),
         "openai_chat_completions" => Some(ProviderModelCatalog {
-            default_model: "gpt-5.4",
             source: "bundled-openai-chat-completions",
             models: OPENAI_GPT_MODELS,
         }),
         "openai_chat_completions_compatible" => Some(ProviderModelCatalog {
-            default_model: "qwen3.5-plus",
             source: "bundled-openai-compatible",
             models: OPENAI_COMPATIBLE_MODELS,
         }),
         "chatgpt" => Some(ProviderModelCatalog {
-            default_model: "gpt-5.4",
             source: "bundled-chatgpt",
             models: CHATGPT_MODELS,
         }),
         "anthropic_messages" => Some(ProviderModelCatalog {
-            default_model: "claude-sonnet-4-5",
             source: "bundled-anthropic",
             models: ANTHROPIC_MODELS,
         }),
         "openrouter" => Some(ProviderModelCatalog {
-            default_model: "moonshotai/kimi-k2.6",
             source: "bundled-openrouter",
             models: OPENROUTER_MODELS,
         }),

@@ -1,0 +1,469 @@
+//! Pool routing: cooldowns, sticky affinity, and candidate ordering (ADR-0064 §7).
+//!
+//! This module is deliberately free of file-tree and provider concerns so the
+//! ordering rules can be unit-tested directly. `PoolRouter` only orders
+//! *eligible* candidates; the caller decides what to do with an empty list.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use alan_llm::ProviderFailureKind;
+
+/// Wall-clock capture time in Unix seconds.
+pub(crate) fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// How a pool orders its eligible candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolStrategy {
+    /// Deterministic list order, skipping disabled/cooled-down accounts.
+    Ordered,
+    /// Healthy candidates with known available quota first, then least pressure.
+    QuotaAware,
+    /// Calibrated decision candidates before uncalibrated ones.
+    CalibratedFirst,
+}
+
+impl PoolStrategy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ordered => "ordered",
+            Self::QuotaAware => "quota_aware",
+            Self::CalibratedFirst => "calibrated_first",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ordered" => Some(Self::Ordered),
+            "quota_aware" | "quota-aware" => Some(Self::QuotaAware),
+            "calibrated_first" | "calibrated-first" => Some(Self::CalibratedFirst),
+            _ => None,
+        }
+    }
+}
+
+/// One `(account, model)` candidate in a pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub account: String,
+    pub model: String,
+}
+
+impl Candidate {
+    pub fn new(account: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            account: account.into(),
+            model: model.into(),
+        }
+    }
+}
+
+/// Declarative pool configuration served at `pools/<pool>/rules`.
+#[derive(Debug, Clone)]
+pub struct PoolRules {
+    pub strategy: PoolStrategy,
+    pub candidates: Vec<Candidate>,
+    /// Cross-model fallback is only attempted when explicitly enabled here.
+    pub allow_cross_model_fallback: bool,
+}
+
+impl PoolRules {
+    pub fn new(strategy: PoolStrategy, candidates: Vec<Candidate>) -> Self {
+        Self {
+            strategy,
+            candidates,
+            allow_cross_model_fallback: false,
+        }
+    }
+
+    pub fn with_cross_model_fallback(mut self, allow: bool) -> Self {
+        self.allow_cross_model_fallback = allow;
+        self
+    }
+
+    /// The model shared by the leading same-model candidate group, if any.
+    pub fn primary_model(&self) -> Option<&str> {
+        self.candidates
+            .first()
+            .map(|candidate| candidate.model.as_str())
+    }
+}
+
+/// A recorded cooldown for one account.
+#[derive(Debug, Clone)]
+pub(crate) struct CooldownEntry {
+    pub kind: ProviderFailureKind,
+    pub until: Instant,
+    pub until_unix: i64,
+    pub reason: String,
+}
+
+impl CooldownEntry {
+    pub(crate) fn remaining_secs(&self, now: Instant) -> u64 {
+        self.until.saturating_duration_since(now).as_secs()
+    }
+}
+
+/// Default cooldown duration for a retryable pre-stream failure.
+pub(crate) fn default_cooldown(kind: ProviderFailureKind) -> Duration {
+    match kind {
+        ProviderFailureKind::RateLimited => Duration::from_secs(60),
+        ProviderFailureKind::UpstreamUnavailable => Duration::from_secs(30),
+        ProviderFailureKind::CreditExhausted
+        | ProviderFailureKind::QuotaWindowExhausted
+        | ProviderFailureKind::AuthFailed => Duration::from_secs(3600),
+        _ => Duration::from_secs(60),
+    }
+}
+
+/// Active cooldowns keyed by account name.
+#[derive(Default)]
+pub(crate) struct CooldownTable {
+    entries: Mutex<HashMap<String, CooldownEntry>>,
+}
+
+impl CooldownTable {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record (or extend) a cooldown for `account`.
+    pub(crate) fn record(
+        &self,
+        account: &str,
+        kind: ProviderFailureKind,
+        duration: Duration,
+        reason: impl Into<String>,
+    ) -> CooldownEntry {
+        let now = Instant::now();
+        let entry = CooldownEntry {
+            kind,
+            until: now + duration,
+            until_unix: unix_now() + i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+            reason: reason.into(),
+        };
+        self.entries
+            .lock()
+            .expect("cooldown table poisoned")
+            .insert(account.to_string(), entry.clone());
+        entry
+    }
+
+    /// The active cooldown for `account`, pruning an expired entry.
+    pub(crate) fn active(&self, account: &str) -> Option<CooldownEntry> {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().expect("cooldown table poisoned");
+        match entries.get(account) {
+            Some(entry) if entry.until > now => Some(entry.clone()),
+            Some(_) => {
+                entries.remove(account);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn is_cooling(&self, account: &str) -> bool {
+        self.active(account).is_some()
+    }
+
+    /// Clear a cooldown; returns whether one was present.
+    pub(crate) fn clear(&self, account: &str) -> bool {
+        self.entries
+            .lock()
+            .expect("cooldown table poisoned")
+            .remove(account)
+            .is_some()
+    }
+
+    /// Snapshot of active cooldowns, sorted by account.
+    pub(crate) fn snapshot(&self) -> BTreeMap<String, CooldownEntry> {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().expect("cooldown table poisoned");
+        entries.retain(|_, entry| entry.until > now);
+        entries
+            .iter()
+            .map(|(account, entry)| (account.clone(), entry.clone()))
+            .collect()
+    }
+}
+
+/// Sticky session affinity and explicit pins, keyed by pool name.
+#[derive(Default)]
+pub(crate) struct AffinityTable {
+    sticky: Mutex<HashMap<String, String>>,
+    pins: Mutex<HashMap<String, String>>,
+}
+
+impl AffinityTable {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn sticky(&self, pool: &str) -> Option<String> {
+        self.sticky
+            .lock()
+            .expect("affinity table poisoned")
+            .get(pool)
+            .cloned()
+    }
+
+    pub(crate) fn set_sticky(&self, pool: &str, account: &str) {
+        self.sticky
+            .lock()
+            .expect("affinity table poisoned")
+            .insert(pool.to_string(), account.to_string());
+    }
+
+    pub(crate) fn pin_of(&self, pool: &str) -> Option<String> {
+        self.pins
+            .lock()
+            .expect("affinity table poisoned")
+            .get(pool)
+            .cloned()
+    }
+
+    pub(crate) fn pin(&self, pool: &str, account: &str) {
+        self.pins
+            .lock()
+            .expect("affinity table poisoned")
+            .insert(pool.to_string(), account.to_string());
+    }
+
+    /// Remove a pin; returns the previously pinned account, if any.
+    pub(crate) fn unpin(&self, pool: &str) -> Option<String> {
+        self.pins
+            .lock()
+            .expect("affinity table poisoned")
+            .remove(pool)
+    }
+
+    /// Clear sticky affinity (and any pin) for a pool.
+    pub(crate) fn clear(&self, pool: &str) {
+        self.sticky
+            .lock()
+            .expect("affinity table poisoned")
+            .remove(pool);
+        self.pins
+            .lock()
+            .expect("affinity table poisoned")
+            .remove(pool);
+    }
+}
+
+/// Live per-candidate state fed to the router.
+#[derive(Debug, Clone)]
+pub struct CandidateState {
+    pub candidate: Candidate,
+    pub enabled: bool,
+    pub cooling: bool,
+    /// Remaining quota/balance when the upstream reported one.
+    pub remaining: Option<f64>,
+    /// Whether the candidate advertises calibrated decisions.
+    pub calibrated: bool,
+}
+
+/// Result of ordering a pool's candidates.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OrderedCandidates {
+    pub eligible: Vec<Candidate>,
+    /// Excluded candidates with a human-readable reason.
+    pub excluded: Vec<(Candidate, String)>,
+    pub pinned: Option<String>,
+    pub sticky: Option<String>,
+}
+
+impl OrderedCandidates {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.eligible.is_empty()
+    }
+}
+
+/// Orders eligible candidates per strategy, honouring pins and sticky affinity.
+pub(crate) struct PoolRouter;
+
+impl PoolRouter {
+    /// Order `states` for `strategy`.
+    ///
+    /// `prefer_calibrated` enables the `calibrated_first` ordering (only
+    /// meaningful for decision operations).
+    pub(crate) fn order(
+        states: &[CandidateState],
+        strategy: PoolStrategy,
+        pinned: Option<&str>,
+        sticky: Option<&str>,
+        prefer_calibrated: bool,
+    ) -> OrderedCandidates {
+        let mut eligible: Vec<(usize, CandidateState)> = Vec::new();
+        let mut excluded: Vec<(Candidate, String)> = Vec::new();
+        for (index, state) in states.iter().enumerate() {
+            if !state.enabled {
+                excluded.push((state.candidate.clone(), "disabled".to_string()));
+            } else if state.cooling {
+                excluded.push((state.candidate.clone(), "cooldown".to_string()));
+            } else {
+                eligible.push((index, state.clone()));
+            }
+        }
+
+        // Strategy ordering is stable on the original index.
+        match strategy {
+            PoolStrategy::Ordered => {}
+            PoolStrategy::QuotaAware => {
+                eligible.sort_by(|(a_idx, a), (b_idx, b)| {
+                    let a_known = a.remaining.is_some();
+                    let b_known = b.remaining.is_some();
+                    b_known
+                        .cmp(&a_known)
+                        .then_with(|| {
+                            b.remaining
+                                .unwrap_or(f64::NEG_INFINITY)
+                                .total_cmp(&a.remaining.unwrap_or(f64::NEG_INFINITY))
+                        })
+                        .then_with(|| a_idx.cmp(b_idx))
+                });
+            }
+            PoolStrategy::CalibratedFirst => {
+                if prefer_calibrated {
+                    eligible.sort_by(|(a_idx, a), (b_idx, b)| {
+                        b.calibrated
+                            .cmp(&a.calibrated)
+                            .then_with(|| a_idx.cmp(b_idx))
+                    });
+                }
+            }
+        }
+
+        // A pin wins over sticky affinity; both only reorder eligible entries.
+        if let Some(pinned) = pinned
+            && let Some(position) = eligible
+                .iter()
+                .position(|(_, state)| state.candidate.account == pinned)
+        {
+            let entry = eligible.remove(position);
+            eligible.insert(0, entry);
+        } else if let Some(sticky) = sticky
+            && let Some(position) = eligible
+                .iter()
+                .position(|(_, state)| state.candidate.account == sticky)
+        {
+            let entry = eligible.remove(position);
+            eligible.insert(0, entry);
+        }
+
+        OrderedCandidates {
+            eligible: eligible
+                .into_iter()
+                .map(|(_, state)| state.candidate)
+                .collect(),
+            excluded,
+            pinned: pinned.map(str::to_string),
+            sticky: sticky.map(str::to_string),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(
+        account: &str,
+        model: &str,
+        remaining: Option<f64>,
+        calibrated: bool,
+    ) -> CandidateState {
+        CandidateState {
+            candidate: Candidate::new(account, model),
+            enabled: true,
+            cooling: false,
+            remaining,
+            calibrated,
+        }
+    }
+
+    #[test]
+    fn ordered_skips_disabled_and_cooling() {
+        let mut cooling = state("b", "m", None, false);
+        cooling.cooling = true;
+        let mut disabled = state("c", "m", None, false);
+        disabled.enabled = false;
+        let states = vec![state("a", "m", None, false), cooling, disabled];
+        let ordered = PoolRouter::order(&states, PoolStrategy::Ordered, None, None, false);
+        assert_eq!(ordered.eligible, vec![Candidate::new("a", "m")]);
+        assert_eq!(ordered.excluded.len(), 2);
+    }
+
+    #[test]
+    fn quota_aware_prefers_known_remaining() {
+        let states = vec![
+            state("a", "m", None, false),
+            state("b", "m", Some(10.0), false),
+            state("c", "m", Some(50.0), false),
+        ];
+        let ordered = PoolRouter::order(&states, PoolStrategy::QuotaAware, None, None, false);
+        let accounts: Vec<_> = ordered
+            .eligible
+            .iter()
+            .map(|c| c.account.as_str())
+            .collect();
+        assert_eq!(accounts, vec!["c", "b", "a"]);
+    }
+
+    #[test]
+    fn calibrated_first_prefers_calibrated_when_requested() {
+        let states = vec![state("a", "m", None, false), state("b", "m", None, true)];
+        let ordered = PoolRouter::order(&states, PoolStrategy::CalibratedFirst, None, None, true);
+        assert_eq!(ordered.eligible[0].account, "b");
+        // Without the preference the original order is preserved.
+        let plain = PoolRouter::order(&states, PoolStrategy::CalibratedFirst, None, None, false);
+        assert_eq!(plain.eligible[0].account, "a");
+    }
+
+    #[test]
+    fn pin_beats_sticky_and_sticky_beats_order() {
+        let states = vec![
+            state("a", "m", None, false),
+            state("b", "m", None, false),
+            state("c", "m", None, false),
+        ];
+        let pinned = PoolRouter::order(&states, PoolStrategy::Ordered, Some("c"), Some("b"), false);
+        assert_eq!(pinned.eligible[0].account, "c");
+        let sticky = PoolRouter::order(&states, PoolStrategy::Ordered, None, Some("b"), false);
+        assert_eq!(sticky.eligible[0].account, "b");
+    }
+
+    #[test]
+    fn cooldown_table_records_and_clears() {
+        let table = CooldownTable::new();
+        assert!(!table.is_cooling("a"));
+        table.record(
+            "a",
+            ProviderFailureKind::RateLimited,
+            Duration::from_secs(60),
+            "429",
+        );
+        assert!(table.is_cooling("a"));
+        assert_eq!(table.snapshot().len(), 1);
+        assert!(table.clear("a"));
+        assert!(!table.is_cooling("a"));
+    }
+
+    #[test]
+    fn affinity_table_pins_and_clears() {
+        let table = AffinityTable::new();
+        table.set_sticky("pool", "a");
+        table.pin("pool", "b");
+        assert_eq!(table.sticky("pool").as_deref(), Some("a"));
+        assert_eq!(table.pin_of("pool").as_deref(), Some("b"));
+        assert_eq!(table.unpin("pool").as_deref(), Some("b"));
+        table.clear("pool");
+        assert_eq!(table.sticky("pool"), None);
+    }
+}
