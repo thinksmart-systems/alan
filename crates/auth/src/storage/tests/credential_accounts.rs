@@ -179,15 +179,15 @@ fn metadata_projections_never_expose_token_or_client_secret_bytes() {
         format!("{chatgpt:?}"),
         format!("{google:?}"),
     ];
-    for secret in [
-        "sentinel-access-token-value",
-        "sentinel-refresh-token-value",
-        "sentinel-google-access-value",
-        "sentinel-google-refresh-value",
-        "google-client-secret",
+    for (label, value) in [
+        ("chatgpt access token", "sentinel-access-token-value"),
+        ("chatgpt refresh token", "sentinel-refresh-token-value"),
+        ("google access token", "sentinel-google-access-value"),
+        ("google refresh token", "sentinel-google-refresh-value"),
+        ("google client secret", "google-client-secret"),
     ] {
         for projection in &projections {
-            assert!(!projection.contains(secret), "metadata leaked {secret}");
+            assert!(!projection.contains(value), "metadata leaked {label}");
         }
     }
     // Non-secret account metadata remains available to diagnostics.

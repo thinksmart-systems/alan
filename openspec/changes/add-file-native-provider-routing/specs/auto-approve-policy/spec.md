@@ -3,13 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: ConfinedSmart applies calibration-aware System 1 approval and fails closed
-Under `TrustPosture::ConfinedSmart`, reviewer-judged escalations SHALL be
-evaluated via the namespace-bound `/mnt/llm/system1/decide` handle with distinct
-policy gates for `CalibrationKind::Calibrated` and `CalibrationKind::Uncalibrated`
-responses based on actual returned provenance. Uncalibrated confidence SHALL NOT
-be treated as calibrated probability. Any missing `/mnt/llm/system1` bind,
-error, timeout, malformed response, stale authority revision, or below-threshold
-confidence SHALL fail closed to one pending human request.
+Under `TrustPosture::ConfinedSmart`, reviewer-judged escalations SHALL be evaluated via the namespace-bound `/mnt/llm/system1/decide` handle with distinct policy gates for `CalibrationKind::Calibrated` and `CalibrationKind::Uncalibrated` responses based on actual returned provenance. Uncalibrated confidence SHALL NOT be treated as calibrated probability, and missing binds, errors, timeouts, malformed responses, stale authority, or below-threshold confidence SHALL fail closed to a human request.
 
 #### Scenario: Calibrated System 1 decision satisfies allow gate
 - **WHEN** a reviewer-judged action under `ConfinedSmart` receives a
