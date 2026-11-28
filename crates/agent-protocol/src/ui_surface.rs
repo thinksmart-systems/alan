@@ -500,7 +500,7 @@ mod tests {
             escalations: 2,
             budget_extensions: 1,
             evaluator_profile: Some("smart-eval".to_string()),
-            evaluator_model: Some("magpie-small".to_string()),
+            evaluator_model: Some("eval-small".to_string()),
             calibration: UiSystem1Calibration::Calibrated,
             ..UiSystem1Snapshot::empty()
         };

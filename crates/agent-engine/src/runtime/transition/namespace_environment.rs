@@ -16,6 +16,7 @@ mod decision;
 mod evaluation;
 mod event_streams;
 mod evidence_read;
+pub(crate) use decision::DecisionProvenance;
 pub(crate) use decision::NamespaceDecisionConnection;
 pub use decision::{NamespaceDecision, NamespaceDecisionFailure, NamespaceDecisionUncertainty};
 pub(crate) use event_streams::{ChildEventWake, ChildEventWatchers};
@@ -230,6 +231,9 @@ pub struct NamespaceRuntimeEnvironment {
 pub(crate) struct NamespaceGeneration {
     root: InProcessTransport,
     llm_connection: String,
+    /// Optional explicit callable base path (e.g. a bound role `/mnt/llm/system1`);
+    /// `None` derives `/mnt/llm/connections/<llm_connection>`.
+    base_path: Option<String>,
     budget: Option<crate::agent_machine::task_budget::TaskBudget>,
     operation_cleanup: NamespaceOperationCleanup,
 }
@@ -292,6 +296,8 @@ pub(crate) struct NamespaceToolExecution {
 /// Narrow handle for Tool authorization authority snapshots and dedicated Guardian/Smart capture.
 #[derive(Clone)]
 pub(crate) struct NamespaceToolAuthorization {
+    /// Process namespace root; holds the `/mnt/llm/{default,system1,system2}` role binds.
+    root: InProcessTransport,
     model_bindings: Arc<tokio::sync::Mutex<super::super::model_binding::ProcessBindings>>,
     operation_cleanup: NamespaceOperationCleanup,
     tool_process_context: Option<NamespaceToolProcessContext>,
@@ -299,6 +305,18 @@ pub(crate) struct NamespaceToolAuthorization {
 }
 
 impl NamespaceToolAuthorization {
+    /// Decision handle for the bound `/mnt/llm/system1` role capability.
+    ///
+    /// System 1 smart approval reads this handle directly; the pool/account routing
+    /// (and any pre-stream failover) happens behind llmfs, not in engine code.
+    pub(crate) fn system1_decision_connection(&self) -> super::NamespaceDecisionConnection {
+        super::NamespaceDecisionConnection::from_role(
+            self.root.clone(),
+            "system1",
+            self.operation_cleanup.clone(),
+        )
+    }
+
     pub(crate) fn authority_revision(&self) -> Option<u64> {
         let context = self.tool_process_context.as_ref()?;
         context.tool_runner.authority_revision(context.pid)
@@ -331,6 +349,7 @@ impl NamespaceToolAuthorization {
         Ok(NamespaceGeneration {
             root: captured.root,
             llm_connection: captured.connection,
+            base_path: None,
             budget: None,
             operation_cleanup: self.operation_cleanup.clone(),
         })
@@ -459,6 +478,7 @@ impl NamespaceRuntimeEnvironment {
             return NamespaceGeneration {
                 root: callable.root.clone(),
                 llm_connection: callable.connection.clone(),
+                base_path: None,
                 budget: None,
                 operation_cleanup: self.operation_cleanup.clone(),
             };
@@ -466,6 +486,7 @@ impl NamespaceRuntimeEnvironment {
         NamespaceGeneration {
             root: self.root.clone(),
             llm_connection: self.llm_connection.clone(),
+            base_path: None,
             budget: None,
             operation_cleanup: self.operation_cleanup.clone(),
         }
@@ -533,6 +554,7 @@ impl NamespaceRuntimeEnvironment {
 
     pub(crate) fn tool_authorization(&self) -> NamespaceToolAuthorization {
         NamespaceToolAuthorization {
+            root: self.root.clone(),
             model_bindings: Arc::clone(&self.model_bindings),
             operation_cleanup: self.operation_cleanup.clone(),
             tool_process_context: self.tool_process_context.clone(),

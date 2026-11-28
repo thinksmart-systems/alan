@@ -420,21 +420,6 @@ fn inspect_profile_auth(
                 )
             }
         }
-        LlmProvider::Magpie => {
-            if has_secret(profile.credential_id.as_deref()) {
-                (
-                    CredentialKind::SecretString.as_str().to_string(),
-                    true,
-                    "present (secret stored)".to_string(),
-                )
-            } else {
-                (
-                    "local_proxy".to_string(),
-                    true,
-                    "optional (local proxy / no secret)".to_string(),
-                )
-            }
-        }
         _ => {
             let present = has_secret(profile.credential_id.as_deref());
             let kind = descriptor.credential_kind.as_str().to_string();
@@ -733,11 +718,11 @@ mod tests {
             },
         );
         connections.profiles.insert(
-            "magpie-local".to_string(),
+            "openai-backup".to_string(),
             ConnectionProfile {
-                provider: LlmProvider::Magpie,
+                provider: LlmProvider::OpenAiResponses,
                 label: None,
-                credential_id: None,
+                credential_id: Some("openai-main".to_string()),
                 created_at: now,
                 updated_at: now,
                 source: "managed".to_string(),
@@ -799,7 +784,7 @@ mod tests {
         assert!(human.contains("Alan Doctor"));
         assert!(human.contains("openai-main"));
         assert!(human.contains("openrouter-missing"));
-        assert!(human.contains("magpie-local"));
+        assert!(human.contains("openai-backup"));
     }
 
     #[test]

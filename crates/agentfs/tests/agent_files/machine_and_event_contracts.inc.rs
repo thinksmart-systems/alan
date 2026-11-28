@@ -68,7 +68,7 @@ async fn machine_ui_subtree_exposes_default_snapshots() {
 #[tokio::test]
 async fn machine_ui_system1_commits_on_clunk_and_announces_invalidation() {
     let fs = AgentFs::new();
-    let payload = br#"{"version":1,"allows":3,"denies":1,"escalations":0,"budget_extensions":1,"evaluator_profile":"smart-eval","evaluator_model":"magpie-v1","calibration":"calibrated"}"#;
+    let payload = br#"{"version":1,"allows":3,"denies":1,"escalations":0,"budget_extensions":1,"evaluator_profile":"smart-eval","evaluator_model":"eval-v1","calibration":"calibrated"}"#;
     write_doc(&fs, &["machine", "ui", "system1"], Fid(1), payload)
         .await
         .unwrap();

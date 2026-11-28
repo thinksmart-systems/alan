@@ -646,14 +646,6 @@ fn apply_resolved_profile_metadata_to_config(
     config.reset_internal_provider_config();
     config.connection_profile = Some(resolved.profile_id.clone());
     match resolved.provider {
-        LlmProvider::Magpie => {
-            // Retired in ADR-0064: descriptors and defaults are gone, and
-            // `resolve_profile` rejects such metadata before reaching here.
-            tracing::warn!(
-                profile = %resolved.profile_id,
-                "ignoring retired `magpie` provider profile"
-            );
-        }
         LlmProvider::TypesafeEvaluation => {
             config.llm_provider = LlmProvider::TypesafeEvaluation;
             config.typesafe_model = resolved.settings.get("model").cloned().unwrap_or_default();

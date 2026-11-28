@@ -211,7 +211,7 @@ impl ProviderPreset {
         }
     }
 
-    /// Resolve a preset id. `"magpie"` is retired and returns `None`.
+    /// Resolve a preset id; unknown names return `None`.
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "openai" => Some(Self::OpenAi),
@@ -344,8 +344,7 @@ impl ProviderPreset {
             ProviderType::GoogleGeminiGenerateContent => Some(Self::VertexGemini),
             ProviderType::OpenRouter => Some(Self::OpenRouter),
             ProviderType::TypesafeEvaluation => Some(Self::Typesafe),
-            ProviderType::Magpie
-            | ProviderType::OpenAiChatCompletions
+            ProviderType::OpenAiChatCompletions
             | ProviderType::OpenAiChatCompletionsCompatible
             | ProviderType::AnthropicMessages => None,
         }

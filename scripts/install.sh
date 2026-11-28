@@ -1032,7 +1032,7 @@ main() {
     fi
     info ""
     info "Next steps:"
-    info "  alan login    # authenticate ChatGPT, OpenRouter, Vertex AI, Magpie, or OpenAI"
+    info "  alan login    # authenticate ChatGPT, OpenRouter, Vertex AI, or OpenAI"
     info "  alan          # start a foreground alan9 instance & terminal UI"
     info "  alan update   # check for and install future Alan releases"
 }

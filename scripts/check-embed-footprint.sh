@@ -63,7 +63,7 @@ assert_absent \
 
 first_party_tree="$(
     cargo tree --locked -p alan-os-host --no-default-features \
-        --features provider-openrouter,provider-openai,provider-magpie,provider-vertex \
+        --features provider-openrouter,provider-openai,provider-vertex \
         --edges normal --prefix none
 )"
 assert_absent \
@@ -74,6 +74,6 @@ assert_absent \
 cargo check --locked -p alan-os-host --no-default-features
 cargo check --locked -p alan-os-host --no-default-features --features provider-openrouter
 cargo check --locked -p alan-os-host --no-default-features \
-    --features provider-openrouter,provider-openai,provider-magpie,provider-vertex
+    --features provider-openrouter,provider-openai,provider-vertex
 
 printf 'Embed footprint check passed.\n'

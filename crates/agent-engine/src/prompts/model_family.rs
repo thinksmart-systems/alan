@@ -12,7 +12,7 @@ pub(crate) enum ModelFamily {
     GoogleGemini,
     /// Anthropic Claude 4.x models (`anthropic_messages`, `anthropic/*`).
     AnthropicClaude,
-    /// Magpie and open-weight / compatible models (DeepSeek, Qwen, Kimi, default).
+    /// Open-weight / compatible models (DeepSeek, Qwen, Kimi, default).
     OpenWeightDefault,
 }
 
@@ -153,7 +153,7 @@ mod tests {
             ModelFamily::AnthropicClaude
         );
         assert_eq!(
-            ModelFamily::detect("magpie", "deepseek-chat"),
+            ModelFamily::detect("deepseek", "deepseek-chat"),
             ModelFamily::OpenWeightDefault
         );
         assert_eq!(
@@ -195,8 +195,8 @@ mod tests {
 
     #[test]
     fn open_weight_uses_compact_verification_checkpoints_and_is_deterministic() {
-        let a = format_system_prompt_for_model("Base prompt", "magpie", "kimi-k2");
-        let b = format_system_prompt_for_model("Base prompt", "magpie", "kimi-k2");
+        let a = format_system_prompt_for_model("Base prompt", "deepseek", "kimi-k2");
+        let b = format_system_prompt_for_model("Base prompt", "deepseek", "kimi-k2");
         assert_eq!(a, b);
         assert!(a.contains("## Verification Checkpoints"));
     }

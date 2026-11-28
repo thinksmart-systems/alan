@@ -34,10 +34,6 @@ pub struct ProviderConfig {
     pub http_referer: Option<String>, // OpenRouter HTTP-Referer metadata
     pub x_title: Option<String>,    // OpenRouter X-Title metadata
     pub app_categories: Option<Vec<String>>, // OpenRouter app category metadata
-    /// Legacy canonical-effort → wire-level map retained for compatibility
-    /// with configuration that still carries it. Magpie construction itself is
-    /// rejected by ADR-0064.
-    pub thinking_level_map: Option<crate::ReasoningEffortMap>,
     /// Opt-in generation-based uncalibrated decision fallback for generation-only
     /// providers. Defaults to `false`.
     pub decision_fallback: bool,
@@ -45,8 +41,6 @@ pub struct ProviderConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderType {
-    /// Retired compatibility variant. Construction is rejected (ADR-0064).
-    Magpie,
     GoogleGeminiGenerateContent,
     ChatgptResponses,
     OpenAiResponses,
@@ -58,32 +52,6 @@ pub enum ProviderType {
 }
 
 impl ProviderConfig {
-    /// Create a legacy configuration bound to the retired Magpie identity.
-    ///
-    /// Retained so downstream crates still compile until Slice 5 removes their
-    /// `LlmProvider::Magpie` variants. [`create_provider`] rejects it; use
-    /// [`Self::for_preset`] with an OpenAI Chat driver preset instead.
-    pub fn magpie(model: impl Into<String>) -> Self {
-        Self {
-            provider_type: ProviderType::Magpie,
-            api_key: None,
-            base_url: Some(crate::magpie::MAGPIE_DEFAULT_BASE_URL.to_string()),
-            model: model.into(),
-            expected_account_id: None,
-            chatgpt_auth_storage_path: None,
-            project_id: None,
-            location: None,
-            custom_headers: None,
-            client_name: None,
-            user_agent: None,
-            http_referer: None,
-            x_title: None,
-            app_categories: None,
-            thinking_level_map: None,
-            decision_fallback: false,
-        }
-    }
-
     /// Create a new provider config for the Google Gemini GenerateContent API (ADC).
     pub fn google_gemini_generate_content(
         project_id: impl Into<String>,
@@ -104,7 +72,6 @@ impl ProviderConfig {
             http_referer: None,
             x_title: None,
             app_categories: None,
-            thinking_level_map: None,
             decision_fallback: false,
         }
     }
@@ -126,7 +93,6 @@ impl ProviderConfig {
             http_referer: None,
             x_title: None,
             app_categories: None,
-            thinking_level_map: None,
             decision_fallback: false,
         }
     }
@@ -148,7 +114,6 @@ impl ProviderConfig {
             http_referer: None,
             x_title: None,
             app_categories: None,
-            thinking_level_map: None,
             decision_fallback: false,
         }
     }
@@ -170,7 +135,6 @@ impl ProviderConfig {
             http_referer: None,
             x_title: None,
             app_categories: None,
-            thinking_level_map: None,
             decision_fallback: false,
         }
     }
@@ -192,7 +156,6 @@ impl ProviderConfig {
             http_referer: None,
             x_title: None,
             app_categories: None,
-            thinking_level_map: None,
             decision_fallback: false,
         }
     }
@@ -214,7 +177,6 @@ impl ProviderConfig {
             http_referer: None,
             x_title: None,
             app_categories: None,
-            thinking_level_map: None,
             decision_fallback: false,
         }
     }
@@ -239,7 +201,6 @@ impl ProviderConfig {
             http_referer: None,
             x_title: None,
             app_categories: None,
-            thinking_level_map: None,
             decision_fallback: false,
         }
     }
@@ -261,7 +222,6 @@ impl ProviderConfig {
             http_referer: None,
             x_title: None,
             app_categories: None,
-            thinking_level_map: None,
             decision_fallback: false,
         }
     }
@@ -283,7 +243,6 @@ impl ProviderConfig {
             http_referer: None,
             x_title: None,
             app_categories: None,
-            thinking_level_map: None,
             decision_fallback: false,
         }
     }
@@ -294,16 +253,10 @@ impl ProviderConfig {
         self
     }
 
-    /// Set an optional API key (Magpie accepts none; Vertex uses it for Express Mode).
+    /// Set an optional API key (Vertex uses it for Express Mode).
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
         let api_key = api_key.into();
         self.api_key = (!api_key.trim().is_empty()).then_some(api_key);
-        self
-    }
-
-    /// Set the Magpie canonical-effort → router thinking-level map.
-    pub fn with_thinking_level_map(mut self, map: crate::ReasoningEffortMap) -> Self {
-        self.thinking_level_map = Some(map);
         self
     }
 
@@ -381,11 +334,6 @@ impl ProviderConfig {
     /// Effective decision calibration reported by a provider created from this config.
     pub fn decision_calibration(&self) -> Option<CalibrationKind> {
         match self.provider_type {
-            ProviderType::Magpie => Some(if self.decision_fallback {
-                CalibrationKind::Uncalibrated
-            } else {
-                CalibrationKind::Calibrated
-            }),
             ProviderType::GoogleGeminiGenerateContent
             | ProviderType::OpenAiResponses
             | ProviderType::OpenRouter
@@ -439,7 +387,6 @@ impl ProviderConfig {
             http_referer: None,
             x_title: None,
             app_categories: None,
-            thinking_level_map: None,
             decision_fallback: false,
         }
     }
@@ -447,9 +394,7 @@ impl ProviderConfig {
     /// Pure protocol driver [`create_provider`] will use for this config.
     pub fn protocol_driver(&self) -> ProtocolDriver {
         match self.provider_type {
-            ProviderType::Magpie | ProviderType::OpenAiChatCompletions => {
-                ProtocolDriver::OpenAiChat
-            }
+            ProviderType::OpenAiChatCompletions => ProtocolDriver::OpenAiChat,
             ProviderType::OpenAiChatCompletionsCompatible => ProtocolDriver::OpenAiChat,
             ProviderType::AnthropicMessages => ProtocolDriver::AnthropicMessages,
             ProviderType::GoogleGeminiGenerateContent => ProtocolDriver::GeminiGenerateContent,
@@ -465,11 +410,6 @@ impl ProviderConfig {
 /// Create an LLM provider from configuration
 pub fn create_provider(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
     match config.provider_type {
-        ProviderType::Magpie => {
-            anyhow::bail!(
-                "Magpie provider is retired by ADR-0064; configure an OpenAI Chat Completions-compatible preset instead"
-            )
-        }
         ProviderType::TypesafeEvaluation => {
             anyhow::ensure!(
                 config.base_url.is_none()

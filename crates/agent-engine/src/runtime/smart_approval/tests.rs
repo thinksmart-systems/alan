@@ -78,7 +78,7 @@ fn make_rubric_response(
     ]);
     DecisionResponse {
         model: "smart-eval-v1".into(),
-        provider: "magpie".into(),
+        provider: "openai_responses".into(),
         calibration,
         answers,
         usage: None,
@@ -252,7 +252,7 @@ impl LlmProvider for MockSmartProvider {
         })
     }
     fn provider_name(&self) -> &'static str {
-        "magpie"
+        "openai_responses"
     }
 }
 
@@ -308,7 +308,7 @@ fn build_captured_profile(profile: &str, provider: MockSmartProvider) -> Capture
     let llmfs = alan_llmfs::LlmFs::new();
     llmfs.register_connection_profile(
         profile,
-        alan_llmfs::ConnectionProfile::new("magpie", "smart-eval-v1", "cred-s"),
+        alan_llmfs::ConnectionProfile::new("openai_responses", "smart-eval-v1", "cred-s"),
         Box::new(provider),
     );
     let mut ns = alan_kernel::Namespace::new();
@@ -320,7 +320,7 @@ fn build_captured_profile(profile: &str, provider: MockSmartProvider) -> Capture
     CapturedCallable {
         identity: CallableIdentity {
             profile: profile.into(),
-            provider: "magpie".into(),
+            provider: "openai_responses".into(),
             model: "smart-eval-v1".into(),
             credential_ref: Some("cred-s".into()),
             revision: "rev-1".into(),
@@ -344,7 +344,7 @@ async fn setup_smart_env_with_shell(
     let llmfs = alan_llmfs::LlmFs::new();
     llmfs.register_connection_profile(
         "default",
-        alan_llmfs::ConnectionProfile::new("magpie", "main-model", "cred-m"),
+        alan_llmfs::ConnectionProfile::new("openai_responses", "main-model", "cred-m"),
         Box::new(main_provider),
     );
     let procfs = Arc::new(alan_kernel::ProcFs::new());

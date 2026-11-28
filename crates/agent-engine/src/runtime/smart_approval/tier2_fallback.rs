@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::runtime::transition::{
-    NamespaceDecisionConnection, NamespaceDecisionFailure, NamespaceGeneration,
+    DecisionProvenance, NamespaceDecisionConnection, NamespaceDecisionFailure, NamespaceGeneration,
 };
 
 pub(crate) const MAX_DECISION_DEADLINE_MS: u64 = 30_000;
@@ -24,8 +24,16 @@ pub(crate) const MAX_DECISION_DEADLINE_MS: u64 = 30_000;
 /// consume the entire aggregate Guardian budget needed for Tier 2 structured fallback.
 pub(crate) const MAX_NATIVE_DECISION_DEADLINE_MS: u64 = 15_000;
 
+/// One successful reviewer decision plus the exact routing provenance llmfs
+/// stamped for it (account/provider/model may differ from the requested role
+/// after pool failover).
+pub(crate) struct DecisionSuccess {
+    pub(crate) response: DecisionResponse,
+    pub(crate) provenance: DecisionProvenance,
+}
+
 pub(crate) enum DecisionAttempt {
-    Success(DecisionResponse),
+    Success(DecisionSuccess),
     RetryNext {
         reason: String,
         /// Captured connection whose native `decide()` returned `Unavailable`,
@@ -77,7 +85,9 @@ pub(crate) async fn try_native_decision(
         return DecisionAttempt::FailClosed(format!("{label} aggregate deadline expired"));
     };
     classify_decision_result(
-        connection.decide(request, deadline_ms, cancel).await,
+        connection
+            .decide_with_provenance(request, deadline_ms, cancel)
+            .await,
         Some(connection.as_unmetered_generation()),
         label,
     )
@@ -93,7 +103,7 @@ pub(crate) async fn try_decision_with_tier2(
     label: &str,
 ) -> DecisionAttempt {
     match try_native_decision(connection, request.clone(), deadline, cancel, label).await {
-        DecisionAttempt::Success(response) => DecisionAttempt::Success(response),
+        DecisionAttempt::Success(success) => DecisionAttempt::Success(success),
         DecisionAttempt::FailClosed(reason) => DecisionAttempt::FailClosed(reason),
         DecisionAttempt::RetryNext {
             reason,
@@ -107,7 +117,10 @@ pub(crate) async fn try_decision_with_tier2(
             match evaluate_tier2_structured_rubric(&generation, &request, deadline, cancel, label)
                 .await
             {
-                Tier2Attempt::Success(response) => DecisionAttempt::Success(response),
+                Tier2Attempt::Success(response) => DecisionAttempt::Success(DecisionSuccess {
+                    response,
+                    provenance: DecisionProvenance::default(),
+                }),
                 Tier2Attempt::FailClosed(t2_reason) => DecisionAttempt::FailClosed(t2_reason),
                 Tier2Attempt::Unavailable(t2_reason) => DecisionAttempt::RetryNext {
                     reason: format!("{reason}; {t2_reason}"),
@@ -213,12 +226,15 @@ pub(crate) async fn evaluate_tier2_structured_rubric(
 }
 
 fn classify_decision_result(
-    result: Result<DecisionResponse>,
+    result: Result<(DecisionResponse, DecisionProvenance)>,
     fallback_generation: Option<NamespaceGeneration>,
     label: &str,
 ) -> DecisionAttempt {
     match result {
-        Ok(response) => DecisionAttempt::Success(response),
+        Ok((response, provenance)) => DecisionAttempt::Success(DecisionSuccess {
+            response,
+            provenance,
+        }),
         Err(error) => match error.downcast_ref::<NamespaceDecisionFailure>() {
             Some(NamespaceDecisionFailure::Cancelled) => {
                 DecisionAttempt::FailClosed(format!("{label} cancelled"))

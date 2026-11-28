@@ -7,9 +7,8 @@
 //! `anthropic_messages`, `gemini_generate_content`, `decisions_native`) are
 //! separated from first-party [`routing::ProviderPreset`]s (`openai`,
 //! `chatgpt`, `vertex_gemini`, `openrouter`, `typesafe`, `commandcode`,
-//! `opencode_go`, `opencode_zen`, `deepseek`). Magpie is retired (ADR-0064);
-//! Quartermaster (`q`) packages remain the extension path for external
-//! protocols.
+//! `opencode_go`, `opencode_zen`, `deepseek`). Quartermaster (`q`) packages
+//! remain the extension path for external protocols.
 //!
 //! # Architecture
 //!
@@ -56,14 +55,6 @@ mod failure_kind;
 pub mod gemini_catalog;
 #[cfg(feature = "provider-vertex")]
 pub mod google_gemini_generate_content;
-/// Transitional compatibility shims for the retired Magpie router.
-///
-/// ADR-0064 removes the Magpie client, routing, and factory construction.
-/// These constants remain only until Slice 5 deletes the workspace
-/// `provider-magpie` feature gate; nothing here constructs or routes a client.
-pub mod magpie {
-    pub use crate::provider_meta::{MAGPIE_DEFAULT_BASE_URL, parse_reasoning_effort_map};
-}
 mod message;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;

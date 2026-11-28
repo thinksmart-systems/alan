@@ -163,12 +163,12 @@ fn quota_strategies_match_the_preset_table() {
 }
 
 #[test]
-fn magpie_is_rejected_without_a_compatibility_alias() {
-    assert_eq!(ProviderPreset::from_name("magpie"), None);
-    assert_eq!(ProviderPreset::from_name("Magpie"), None);
-    assert!("magpie".parse::<ProviderPreset>().is_err());
+fn unknown_preset_ids_are_rejected_without_a_compatibility_alias() {
+    assert_eq!(ProviderPreset::from_name("unknown_provider"), None);
+    assert_eq!(ProviderPreset::from_name("unknown-provider"), None);
+    assert!("unknown_provider".parse::<ProviderPreset>().is_err());
     assert_eq!(
-        ProviderPreset::from_legacy_provider_type(ProviderType::Magpie),
+        ProviderPreset::from_legacy_provider_type(ProviderType::OpenAiChatCompletions),
         None
     );
 }
@@ -242,6 +242,6 @@ fn drivers_parse_and_advertise_only_owned_framing() {
         ProtocolDriver::from_name("openai_chat_completions"),
         Some(ProtocolDriver::OpenAiChat)
     );
-    assert_eq!(ProtocolDriver::from_name("magpie"), None);
-    assert!("magpie".parse::<ProtocolDriver>().is_err());
+    assert_eq!(ProtocolDriver::from_name("unknown_driver"), None);
+    assert!("unknown_driver".parse::<ProtocolDriver>().is_err());
 }

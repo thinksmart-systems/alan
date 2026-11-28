@@ -52,10 +52,10 @@ fn published_cause(bytes: &[u8]) -> &'static str {
 // never tail the live edge, collect a response, or expose a namespace error.
 async fn read_published_cause(
     client: &NamespaceClient,
-    connection: &str,
+    base: &str,
     generation: &str,
 ) -> Result<&'static str> {
-    let path = format!("/mnt/llm/connections/{connection}/{generation}/events");
+    let path = format!("{base}/{generation}/events");
     let fid = client.open_path_guarded(&path, OpenMode::Read).await?;
     let length = client.stat(fid.fid()).await?.length;
     if length == 0 || length > MAX_CAUSE_BYTES {
@@ -82,12 +82,12 @@ async fn read_published_cause(
 
 pub(super) async fn commit_generation(
     client: &NamespaceClient,
-    connection: &str,
+    base: &str,
     generation: &str,
     request: &[u8],
 ) -> Result<()> {
     check_request_size(request)?;
-    let path = format!("/mnt/llm/connections/{connection}/{generation}/data");
+    let path = format!("{base}/{generation}/data");
     if let Err(error) = client.write_document(&path, request).await {
         let code = error
             .downcast_ref::<ErrorCode>()
@@ -95,7 +95,7 @@ pub(super) async fn commit_generation(
             .unwrap_or(ErrorCode::Io);
         let published = tokio::time::timeout(
             CAUSE_TIMEOUT,
-            read_published_cause(client, connection, generation),
+            read_published_cause(client, base, generation),
         )
         .await
         .ok()

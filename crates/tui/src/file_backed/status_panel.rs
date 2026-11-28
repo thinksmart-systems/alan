@@ -227,6 +227,25 @@ pub(in crate::file_backed) fn build_rows(app: &FileBackedApp) -> Vec<Line<'stati
                 Span::styled(format!("  {:<12}", "calibration"), label_style),
                 Span::styled(calibration_label, cal_style),
             ]));
+            // Actual System 1 failover provenance: the account/role and model the
+            // decision actually came from, plus its calibration (ADR-0064 §7).
+            let account = s1
+                .evaluator_profile
+                .as_deref()
+                .map(safe)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            let model = s1
+                .evaluator_model
+                .as_deref()
+                .map(safe)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            rows.push(kv_row(
+                "provenance",
+                &format!("actual {account} / {model} · {calibration_label}"),
+                label_style,
+            ));
         }
         None => {
             rows.push(kv_row(

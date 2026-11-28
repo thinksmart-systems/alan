@@ -841,7 +841,7 @@ async fn system1_projection_reads_agentfs_and_renders_ctrl_t_status_panel_withou
         "escalations": 3,
         "budget_extensions": 1,
         "evaluator_profile": "smart-eval",
-        "evaluator_model": "magpie-fast",
+        "evaluator_model": "eval-fast",
         "calibration": "calibrated",
         "request_id": "req-secret-must-drop",
         "api_key": "sk-secret-must-drop"
@@ -865,7 +865,7 @@ async fn system1_projection_reads_agentfs_and_renders_ctrl_t_status_panel_withou
     assert_eq!(observed.escalations, 3);
     assert_eq!(observed.budget_extensions, 1);
     assert_eq!(observed.evaluator_profile.as_deref(), Some("smart-eval"));
-    assert_eq!(observed.evaluator_model.as_deref(), Some("magpie-fast"));
+    assert_eq!(observed.evaluator_model.as_deref(), Some("eval-fast"));
     assert_eq!(observed.calibration, UiSystem1Calibration::Calibrated);
 
     let mut app = FileBackedApp::new(owner.clone());
@@ -882,7 +882,7 @@ async fn system1_projection_reads_agentfs_and_renders_ctrl_t_status_panel_withou
     for expected in [
         "System 1 (Fast Evaluator)",
         "7 allow · 2 deny · 3 escalate · 1 budget-ext",
-        "smart-eval / magpie-fast",
+        "smart-eval / eval-fast",
         "Calibrated",
     ] {
         assert!(

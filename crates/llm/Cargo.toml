@@ -8,13 +8,11 @@ license.workspace = true
 [features]
 default = ["all-providers"]
 all-providers = [
-    "provider-magpie",
     "provider-openai",
     "provider-vertex",
     "provider-openrouter",
     "provider-anthropic-adapter",
 ]
-provider-magpie = []
 provider-openai = ["dep:tokio-tungstenite"]
 provider-vertex = []
 provider-openrouter = ["dep:openrouter-rs"]

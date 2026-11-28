@@ -47,8 +47,9 @@ Accepted direction (ADR-0061, not yet shipped): `q` v1 is the one extension hub
 for `skill`, `mcp`, `tool` and `provider` package kinds. Installing a package grants
 no authority, credential or mount.
 
-**First-party provider** — One of exactly four built-in provider integrations:
-`magpie`, OpenAI Responses/Codex, Google Cloud Vertex AI and OpenRouter. Other
+**First-party provider** — A built-in provider preset:
+OpenAI Responses/Codex, ChatGPT, Google Cloud Vertex AI, OpenRouter, and the
+subscription/API presets (TypeSafe, Command Code, OpenCode Go/Zen, DeepSeek). Other
 protocols, including Anthropic Messages, are protocol adapters offered through `q`
 provider packages. Connection Service still owns profile metadata.
 _Avoid_: Default provider list, built-in protocol set

@@ -33,7 +33,7 @@ async fn smart_calibrated_safe_silently_auto_allows_on_smart_profile_and_records
 
     let rollout_dir = tempfile::tempdir().unwrap();
     let mut machine =
-        AgentMachine::new_with_recorder_in_dir("/agent/1", "magpie", rollout_dir.path())
+        AgentMachine::new_with_recorder_in_dir("/agent/1", "openai_responses", rollout_dir.path())
             .await
             .unwrap();
     let rollout_path = machine.rollout_path().unwrap().clone();
@@ -172,7 +172,8 @@ async fn smart_fallback_chain_smart_to_guardian_to_bounded_main() {
     assert_eq!(guardian_decides.load(Ordering::SeqCst), 1);
     assert_eq!(main_decides.load(Ordering::SeqCst), 0);
 
-    // 2. Both profiles down -> bounded main fallback (budget=1), second call fails closed to Human.
+    // 2. Both dedicated profiles down -> fail closed to Human without ever falling
+    //    through to the unrelated main conversation connection. Repeated calls stay pending.
     let main_p2 = MockSmartProvider::new(Ok(safe_calibrated_response()), Err("unused".into()));
     let main_decides2 = main_p2.decide_calls.clone();
     let auth2 = Arc::new(MockSmartAuthority {
@@ -181,11 +182,6 @@ async fn smart_fallback_chain_smart_to_guardian_to_bounded_main() {
     });
     let (env2, mut machine2) =
         setup_smart_env(main_p2, Some(auth2), Arc::new(AtomicU64::new(1))).await;
-    let cfg = GuardianConfig {
-        policy_path: None,
-        timeout_secs: 10,
-        max_fallbacks_per_turn: 1,
-    };
 
     let mut d1 = json!({});
     let (out1, _) = invoke_smart_review(
@@ -194,12 +190,13 @@ async fn smart_fallback_chain_smart_to_guardian_to_bounded_main() {
         "cargo test",
         Some("smart-eval"),
         Some("guardian-sec"),
-        cfg.clone(),
+        GuardianConfig::default(),
         &mut d1,
     )
     .await;
-    assert_eq!(out1, EscalationReviewOutcome::Authorized);
-    assert_eq!(main_decides2.load(Ordering::SeqCst), 1);
+    assert_eq!(out1, EscalationReviewOutcome::Human);
+    assert_eq!(main_decides2.load(Ordering::SeqCst), 0);
+    assert_eq!(d1["smart_approval"]["outcome"], "fail_closed_human");
 
     let mut d2 = json!({});
     let (out2, _) = invoke_smart_review(
@@ -208,12 +205,12 @@ async fn smart_fallback_chain_smart_to_guardian_to_bounded_main() {
         "cargo test",
         Some("smart-eval"),
         Some("guardian-sec"),
-        cfg,
+        GuardianConfig::default(),
         &mut d2,
     )
     .await;
     assert_eq!(out2, EscalationReviewOutcome::Human);
-    assert_eq!(main_decides2.load(Ordering::SeqCst), 1);
+    assert_eq!(main_decides2.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

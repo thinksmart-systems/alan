@@ -65,7 +65,7 @@ async fn local_http_openrouter401_engine_failed_commit() {
                 super::super::generation::LlmRequestDoc::from_generation_request(&request).unwrap();
             super::super::generation::start_generation_controlled(
                 &client,
-                "default",
+                "/mnt/llm/connections/default",
                 &serde_json::to_vec(&doc).unwrap(),
                 &environment.operation_cleanup,
                 0,

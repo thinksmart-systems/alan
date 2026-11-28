@@ -8,9 +8,8 @@ use super::connection::{
 };
 use super::connection_setup::{
     atomic_upsert_profile, load_connections_readonly, prioritize_gcp_projects,
-    probe_local_magpie_quick, resolve_valid_vertex_token, vertex_auth_error_guidance,
+    resolve_valid_vertex_token, vertex_auth_error_guidance,
 };
-use super::magpie_probe::{DEFAULT_MAGPIE_BASE_URL, probe_magpie, probe_magpie_with_options};
 use alan_agent_engine::LlmProvider;
 use alan_auth::google::{
     GcpProject, GoogleAuthError, GoogleAuthManager, ResolvedGoogleToken, gcloud_default_project,
@@ -37,7 +36,6 @@ pub(super) enum LoginProviderTarget {
     Chatgpt,
     OpenRouter,
     Vertex,
-    Magpie,
     OpenAi,
 }
 
@@ -49,10 +47,9 @@ impl LoginProviderTarget {
             "vertex" | "vertex_gemini" | "gemini" | "google_gemini_generate_content" => {
                 Ok(Self::Vertex)
             }
-            "magpie" => Ok(Self::Magpie),
             "openai" | "openai_responses" => Ok(Self::OpenAi),
             other => anyhow::bail!(
-                "Unknown login provider `{other}`. Supported providers: chatgpt, openrouter, vertex, magpie, openai"
+                "Unknown login provider `{other}`. Supported providers: chatgpt, openrouter, vertex, openai"
             ),
         }
     }
@@ -62,7 +59,6 @@ impl LoginProviderTarget {
             Self::Chatgpt => LlmProvider::Chatgpt,
             Self::OpenRouter => LlmProvider::OpenRouter,
             Self::Vertex => LlmProvider::GoogleGeminiGenerateContent,
-            Self::Magpie => LlmProvider::Magpie,
             Self::OpenAi => LlmProvider::OpenAiResponses,
         }
     }
@@ -88,7 +84,6 @@ pub async fn run_login(
             login_openrouter_command(&profile_id, open_browser).await
         }
         LoginProviderTarget::Vertex => login_vertex_command(&profile_id, open_browser).await,
-        LoginProviderTarget::Magpie => login_magpie_command(&profile_id).await,
         LoginProviderTarget::OpenAi => login_openai_command(&profile_id).await,
     }
 }
@@ -96,10 +91,9 @@ pub async fn run_login(
 async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
     anyhow::ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
-        "Provider argument required in non-interactive mode: `alan login <chatgpt|openrouter|vertex|magpie|openai>`"
+        "Provider argument required in non-interactive mode: `alan login <chatgpt|openrouter|vertex|openai>`"
     );
-    let (loaded, magpie_probe) = tokio::join!(load_connections(), probe_local_magpie_quick());
-    let (_, connections) = loaded?;
+    let (_, connections) = load_connections().await?;
     let has_provider = |provider: LlmProvider| {
         connections
             .profiles
@@ -113,10 +107,6 @@ async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
             ""
         }
     };
-    let magpie_hint = magpie_probe.map_or_else(
-        || DEFAULT_MAGPIE_BASE_URL.to_string(),
-        |probe| format!("{}, {} models ready", probe.base_url, probe.models.len()),
-    );
     println!("Select an LLM provider to connect:");
     println!(
         "  1) chatgpt    - Sign in with ChatGPT (use your ChatGPT plan & credits){}",
@@ -131,14 +121,10 @@ async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
         status(LlmProvider::GoogleGeminiGenerateContent)
     );
     println!(
-        "  4) magpie     - Local/custom Magpie router ({magpie_hint}){}",
-        status(LlmProvider::Magpie)
-    );
-    println!(
-        "  5) openai     - OpenAI Responses API key{}",
+        "  4) openai     - OpenAI Responses API key{}",
         status(LlmProvider::OpenAiResponses)
     );
-    print!("Choice [1-5]: ");
+    print!("Choice [1-4]: ");
     io::stdout().flush()?;
     let mut choice = String::new();
     io::stdin().read_line(&mut choice)?;
@@ -147,8 +133,7 @@ async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
         "1" => Ok(LoginProviderTarget::Chatgpt),
         "2" => Ok(LoginProviderTarget::OpenRouter),
         "3" => Ok(LoginProviderTarget::Vertex),
-        "4" => Ok(LoginProviderTarget::Magpie),
-        "5" => Ok(LoginProviderTarget::OpenAi),
+        "4" => Ok(LoginProviderTarget::OpenAi),
         other => LoginProviderTarget::from_str(other),
     }
 }
@@ -239,85 +224,6 @@ async fn login_vertex_command(profile_id: &str, open_browser: bool) -> Result<()
         "Connected {} (provider=google_gemini_generate_content, model={}) and set as default profile.",
         display_identifier(profile_id),
         model
-    );
-    Ok(())
-}
-
-async fn login_magpie_command(profile_id: &str) -> Result<()> {
-    let mut base_url = DEFAULT_MAGPIE_BASE_URL.to_string();
-    let mut api_key: Option<String> = None;
-
-    println!("Probing local Magpie router at {base_url}...");
-    let mut probe = match probe_magpie(Some(&base_url)).await {
-        Ok(res) => res,
-        Err(err) => {
-            if !io::stdin().is_terminal() {
-                return Err(err.into());
-            }
-            println!("Local probe failed: {err}");
-            base_url = prompt_line(&format!("Magpie base URL [{DEFAULT_MAGPIE_BASE_URL}]: "))?
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| DEFAULT_MAGPIE_BASE_URL.to_string());
-            probe_magpie(Some(&base_url)).await?
-        }
-    };
-
-    if probe.auth_required {
-        let entered = prompt_secret_line(profile_id)?;
-        probe = probe_magpie_with_options(
-            Some(&probe.base_url),
-            Some(&entered),
-            Duration::from_secs(3),
-        )
-        .await?;
-        anyhow::ensure!(
-            !probe.auth_required,
-            "Magpie router rejected the supplied API key"
-        );
-        api_key = Some(entered);
-    }
-
-    let chosen_model = select_magpie_model(&probe.models)?;
-    let (mut stores, mut connections) = load_connections().await?;
-    let mut overrides = BTreeMap::from([("base_url".to_string(), probe.base_url.clone())]);
-    if let Some(model) = &chosen_model {
-        overrides.insert("model".to_string(), model.clone());
-    }
-    let cred_id = if api_key.is_some() {
-        Some(validated_profile_id(profile_id)?)
-    } else {
-        None
-    };
-    ensure_profile_exists(
-        &mut stores,
-        &mut connections,
-        profile_id,
-        LlmProvider::Magpie,
-        cred_id.as_deref(),
-        overrides,
-        true,
-    )
-    .await?;
-
-    if let (Some(key), Some(cred)) = (api_key, cred_id) {
-        let request_id = request_native(&stores, profile_id, "secret_entry").await?;
-        secret_store(&stores)?.save(&cred, &key)?;
-        respond_native(
-            &stores,
-            &request_id,
-            Some(format!("host-credential-store:{cred}")),
-            "ready",
-        )
-        .await?;
-    }
-
-    let model = effective_profile_model(&connections, profile_id);
-    println!(
-        "Connected {} (provider=magpie, url={}, model={}, discovered={}) and set as default profile.",
-        display_identifier(profile_id),
-        probe.base_url,
-        model,
-        probe.models.len()
     );
     Ok(())
 }
@@ -688,32 +594,6 @@ fn choose_gcp_project(
                 && index <= projects.len()
             {
                 return Ok(Some(projects[index - 1].project_id.clone()));
-            }
-            Ok(Some(text.to_string()))
-        }
-    }
-}
-
-fn select_magpie_model(models: &[String]) -> Result<Option<String>> {
-    if models.is_empty() {
-        return Ok(None);
-    }
-    if models.len() == 1 || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Ok(Some(models[0].clone()));
-    }
-    println!("Discovered Magpie models:");
-    for (idx, model) in models.iter().enumerate() {
-        println!("  {}) {model}", idx + 1);
-    }
-    let answer = prompt_line("Select default model number or slug [1]: ")?;
-    match answer.as_deref().map(str::trim) {
-        None | Some("") => Ok(Some(models[0].clone())),
-        Some(text) => {
-            if let Ok(index) = text.parse::<usize>()
-                && index >= 1
-                && index <= models.len()
-            {
-                return Ok(Some(models[index - 1].clone()));
             }
             Ok(Some(text.to_string()))
         }

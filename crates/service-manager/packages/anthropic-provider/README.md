@@ -1,7 +1,7 @@
 # Anthropic Provider Package (`anthropic-provider`)
 
 Extension provider package enabling the `anthropic_messages` protocol adapter in Alan via
-Quartermaster (`q`). Built-in first-party defaults remain `magpie`, `openai_responses`,
+Quartermaster (`q`). Built-in first-party defaults remain `openai_responses`,
 `chatgpt`, `google_gemini_generate_content`, and `openrouter`.
 
 ## Install

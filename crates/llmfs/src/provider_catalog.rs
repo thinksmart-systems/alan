@@ -9,7 +9,6 @@ use super::render_json_doc;
 
 fn provider_type_for_name(name: &str) -> Option<ProviderType> {
     match name {
-        "magpie" => Some(ProviderType::Magpie),
         "google_gemini_generate_content" => Some(ProviderType::GoogleGeminiGenerateContent),
         "chatgpt" => Some(ProviderType::ChatgptResponses),
         // Test providers report `mock`, but the engine-backed smoke path uses
@@ -305,13 +304,6 @@ const ANTHROPIC_MODELS: &[StaticProviderModel] = &[StaticProviderModel {
     supports_reasoning: true,
 }];
 
-const MAGPIE_MODELS: &[StaticProviderModel] = &[StaticProviderModel {
-    slug: "default",
-    family: "magpie",
-    context_window_tokens: 128_000,
-    supports_reasoning: true,
-}];
-
 const OPENROUTER_MODELS: &[StaticProviderModel] = &[StaticProviderModel {
     slug: "moonshotai/kimi-k2.6",
     family: "kimi-k2.6",
@@ -321,10 +313,6 @@ const OPENROUTER_MODELS: &[StaticProviderModel] = &[StaticProviderModel {
 
 fn provider_model_catalog(provider: &str) -> Option<ProviderModelCatalog> {
     match provider {
-        "magpie" => Some(ProviderModelCatalog {
-            source: "bundled-magpie",
-            models: MAGPIE_MODELS,
-        }),
         "openai_responses" => Some(ProviderModelCatalog {
             source: "bundled-openai-responses",
             models: OPENAI_GPT_MODELS,

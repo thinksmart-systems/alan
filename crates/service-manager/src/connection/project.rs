@@ -54,8 +54,8 @@ pub(super) fn project_account(
 
 /// Map a Connection provider to its first-party preset, if one exists.
 ///
-/// `magpie` is retired and maps to `None`; a Protocol-driver-only provider
-/// (Anthropic) has no preset and keeps account metadata at `Unknown`.
+/// A Protocol-driver-only provider (Anthropic) has no preset and keeps account
+/// metadata at `Unknown`.
 pub(super) fn preset_for_provider(provider: ProviderId) -> Option<ProviderPreset> {
     match provider {
         ProviderId::OpenAiResponses
@@ -65,7 +65,7 @@ pub(super) fn preset_for_provider(provider: ProviderId) -> Option<ProviderPreset
         ProviderId::GoogleGeminiGenerateContent => Some(ProviderPreset::VertexGemini),
         ProviderId::OpenRouter => Some(ProviderPreset::OpenRouter),
         ProviderId::TypesafeEvaluation => Some(ProviderPreset::Typesafe),
-        ProviderId::AnthropicMessages | ProviderId::Magpie => None,
+        ProviderId::AnthropicMessages => None,
     }
 }
 

@@ -254,7 +254,6 @@ pub(super) fn ensure_credential_metadata(
 #[cfg(test)]
 fn parse_provider_id(raw: &str) -> Result<LlmProvider> {
     let provider = match raw.trim().to_ascii_lowercase().as_str() {
-        "magpie" => LlmProvider::Magpie,
         "chatgpt" => LlmProvider::Chatgpt,
         "openai_responses" | "openai" => LlmProvider::OpenAiResponses,
         "openai_chat_completions" => LlmProvider::OpenAiChatCompletions,
@@ -292,7 +291,6 @@ pub(super) fn suggested_profile_id(
         return validated_profile_id(&requested);
     }
     Ok(match provider {
-        LlmProvider::Magpie => "magpie-main",
         LlmProvider::Chatgpt => "chatgpt-main",
         LlmProvider::OpenAiResponses => "openai-main",
         LlmProvider::OpenAiChatCompletions => "openai-chat-main",
@@ -749,10 +747,13 @@ mod tests {
 
     #[test]
     fn provider_and_default_profile_ids_are_normalized() {
-        assert_eq!(parse_provider_id("magpie").unwrap(), LlmProvider::Magpie);
         assert_eq!(
-            suggested_profile_id(LlmProvider::Magpie, None).unwrap(),
-            "magpie-main"
+            parse_provider_id("openai").unwrap(),
+            LlmProvider::OpenAiResponses
+        );
+        assert_eq!(
+            suggested_profile_id(LlmProvider::OpenAiResponses, None).unwrap(),
+            "openai-main"
         );
         assert_eq!(
             parse_provider_id("openrouter").unwrap(),

@@ -53,7 +53,6 @@ pub trait Tool: Send + Sync {
         30
     }
 }
-
 /// Registry for managing tools
 #[derive(Clone)]
 pub struct ToolRegistry {

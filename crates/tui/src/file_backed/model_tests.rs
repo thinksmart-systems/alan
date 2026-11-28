@@ -572,8 +572,8 @@ fn cross_profile_model_picker_filters_by_profile_and_emits_profile_qualified_sel
                 }],
             },
             alan_agent_protocol::UiProfileModelCatalog {
-                profile: "magpie-main".into(),
-                provider: "magpie".into(),
+                profile: "openai-main".into(),
+                provider: "openai_responses".into(),
                 models: vec![alan_agent_protocol::UiModelChoice {
                     model: "auto/deepseek-v4.1-flash".into(),
                     supported_reasoning_efforts: vec![
@@ -592,7 +592,7 @@ fn cross_profile_model_picker_filters_by_profile_and_emits_profile_qualified_sel
     app.model
         .apply(&app.model.owner.clone(), Some(next_snapshot));
 
-    app.handle_command("/model magpie");
+    app.handle_command("/model openai");
     let completion = app
         .completion
         .as_ref()
@@ -600,7 +600,7 @@ fn cross_profile_model_picker_filters_by_profile_and_emits_profile_qualified_sel
     assert_eq!(completion.matches.len(), 1);
     assert_eq!(completion.matches[0].label, "auto/deepseek-v4.1-flash");
     let detail = completion.matches[0].detail.as_deref().unwrap_or("");
-    assert!(detail.contains("magpie-main"), "detail={detail}");
+    assert!(detail.contains("openai-main"), "detail={detail}");
     assert!(detail.contains("max"), "detail={detail}");
 
     let Some(FileBackedAction::SelectModel { op, .. }) =
@@ -614,7 +614,7 @@ fn cross_profile_model_picker_filters_by_profile_and_emits_profile_qualified_sel
     let alan_agent_protocol::Op::SelectModel { model } = op else {
         panic!("expected SelectModel op");
     };
-    assert_eq!(model, "magpie-main::auto/deepseek-v4.1-flash");
+    assert_eq!(model, "openai-main::auto/deepseek-v4.1-flash");
 }
 
 #[test]

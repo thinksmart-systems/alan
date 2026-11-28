@@ -1,6 +1,5 @@
 //! Shared Connection setup, probe, GCP project prioritization, and atomic upsert helpers.
 
-use super::magpie_probe::{DEFAULT_MAGPIE_BASE_URL, MagpieProbeResult, probe_magpie_with_options};
 use alan_agent_engine::LlmProvider;
 use alan_auth::google::{GcpProject, ResolvedGoogleToken, resolve_vertex_access_token};
 use alan_os_host::{
@@ -17,9 +16,6 @@ use chrono::Utc;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
-
-const QUICK_MAGPIE_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// Open an in-process `/mnt/connections` shell backed by `ConnectionService`.
 pub(crate) fn open_connection_shell(bindings: &ConnectionStoreBindings) -> Result<Shell> {
@@ -195,17 +191,6 @@ pub(crate) async fn atomic_upsert_profile_and_reload(
         .reload_connections()
         .await?;
     Ok(model)
-}
-
-/// Quickly probe a local Magpie router at `DEFAULT_MAGPIE_BASE_URL` without delaying UI menus.
-pub(crate) async fn probe_local_magpie_quick() -> Option<MagpieProbeResult> {
-    probe_magpie_with_options(
-        Some(DEFAULT_MAGPIE_BASE_URL),
-        None,
-        QUICK_MAGPIE_PROBE_TIMEOUT,
-    )
-    .await
-    .ok()
 }
 
 /// Return a currently valid Vertex AI access token from managed OAuth or fresh ADC, if available.

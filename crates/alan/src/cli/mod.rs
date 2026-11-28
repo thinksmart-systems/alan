@@ -1,4 +1,5 @@
 pub mod about;
+pub mod account;
 pub mod attachments;
 pub mod connection;
 pub(crate) mod connection_setup;
@@ -8,7 +9,6 @@ pub mod fileserver_gdrive;
 pub mod fileserver_github;
 pub mod host;
 pub mod login;
-pub(crate) mod magpie_probe;
 pub mod man;
 pub mod memory;
 pub mod project;

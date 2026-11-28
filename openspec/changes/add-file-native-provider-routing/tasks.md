@@ -34,10 +34,10 @@ Every new or refactored `.rs` file MUST stay strictly under 1000 lines.
 
 ## Slice 5 (`F1-13`, `crates/agent-engine`, `crates/alan`, `crates/tui`, docs): Engine Simplification, CLI/TUI & Final Purge
 
-- [ ] 5.1 Simplify `crates/agent-engine/src/runtime/smart_approval.rs` (and `tier2_fallback.rs` / `model_binding.rs`) to consume `/mnt/llm/system1` directly via namespace files, preserving calibration-aware gates, actual provenance, and fail-closed behavior when `/mnt/llm/system1` is unbound or errors.
+- [x] 5.1 Simplify `crates/agent-engine/src/runtime/smart_approval.rs` (and `tier2_fallback.rs` / `model_binding.rs`) to consume `/mnt/llm/system1` directly via namespace files, preserving calibration-aware gates, actual provenance, and fail-closed behavior when `/mnt/llm/system1` is unbound or errors.
 - [ ] 5.2 Add `alan account`, `alan pool`, and `alan role` CLI surfaces in `crates/alan`, updating `alan login` and `alan doctor` for multi-account OAuth/API credentials, pool health, and role bindings.
 - [ ] 5.3 Update `crates/tui` status bar and `/model` UI to display active pool/account, quota/cooldown summary, and actual failover provenance (`actual_account`, `actual_model`, `calibration`).
-- [ ] 5.4 Purge all remaining `magpie`, `Magpie`, `MAGPIE`, and `provider-magpie` references across `Cargo.toml`, workspace crates, scripts, `CONTEXT.md`, `openspec/changes/qualify-personal-daily-development/roadmap.md`, and `docs/`.
+- [x] 5.4 Purge all remaining `magpie`, `Magpie`, `MAGPIE`, and `provider-magpie` references across `Cargo.toml`, workspace crates, scripts, `CONTEXT.md`, `openspec/changes/qualify-personal-daily-development/roadmap.md`, and `docs/`.
 
 ## Verification, PR Review & Archive Readiness
 

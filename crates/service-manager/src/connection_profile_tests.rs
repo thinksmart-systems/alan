@@ -44,37 +44,6 @@ fn first_party_provider_catalog_exposes_only_official_providers() {
 }
 
 #[test]
-fn retired_magpie_provider_is_rejected_and_has_no_descriptor() {
-    let file = ConnectionsFile {
-        default_profile: Some("magpie-local".to_string()),
-        profiles: BTreeMap::from([(
-            "magpie-local".to_string(),
-            ConnectionProfile {
-                provider: LlmProvider::Magpie,
-                label: Some("Local Magpie".to_string()),
-                credential_id: None,
-                created_at: default_profile_timestamp(),
-                updated_at: default_profile_timestamp(),
-                source: default_profile_source(),
-                settings: BTreeMap::new(),
-            },
-        )]),
-        ..ConnectionsFile::default()
-    };
-
-    // ADR-0064 retires magpie: no descriptor, no defaults, and profiles fail closed.
-    assert!(
-        provider_catalog()
-            .iter()
-            .all(|descriptor| descriptor.provider_id != LlmProvider::Magpie)
-    );
-    let error = file
-        .resolve_profile(Some("magpie-local"))
-        .expect_err("retired provider must not resolve");
-    assert!(error.to_string().contains("retired or unknown"), "{error}");
-}
-
-#[test]
 fn vertex_profile_supports_adc_and_express_mode() {
     let adc_file = ConnectionsFile {
         profiles: BTreeMap::from([(

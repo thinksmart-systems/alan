@@ -4,7 +4,6 @@ use crate::routing::{ProtocolDriver, ProviderPreset};
 
 #[test]
 fn provider_type_native_decision_metadata_matches_created_providers() {
-    assert!(ProviderType::Magpie.supports_native_decisions());
     assert!(ProviderType::GoogleGeminiGenerateContent.supports_native_decisions());
     assert!(ProviderType::OpenAiResponses.supports_native_decisions());
     assert!(ProviderType::OpenRouter.supports_native_decisions());
@@ -16,7 +15,6 @@ fn provider_type_native_decision_metadata_matches_created_providers() {
     assert!(!ProviderType::AnthropicMessages.supports_native_decisions());
 
     for provider_type in [
-        ProviderType::Magpie,
         ProviderType::GoogleGeminiGenerateContent,
         ProviderType::OpenAiResponses,
         ProviderType::OpenRouter,
@@ -191,13 +189,4 @@ fn preset_configs_route_to_expected_provider_types_and_drivers() {
         assert_eq!(config.base_url.as_deref(), base_url, "{preset}");
         assert_eq!(config.model, "model");
     }
-}
-
-#[test]
-fn magpie_construction_is_rejected_without_a_client() {
-    let error = match create_provider(ProviderConfig::magpie("auto/qwen3-coder")) {
-        Ok(_) => panic!("retired Magpie provider must not construct"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("retired"), "{error}");
 }

@@ -277,8 +277,6 @@ fn test_to_provider_config_anthropic_messages_missing_key() {
 #[test]
 fn test_default_functions() {
     assert_eq!(default_llm_provider(), LlmProvider::OpenAiResponses);
-    assert_eq!(default_magpie_base_url(), "http://127.0.0.1:3425/v1");
-    assert_eq!(default_magpie_model(), "default");
     assert_eq!(default_google_gemini_generate_content_location(), "global");
     assert_eq!(
         default_google_gemini_generate_content_model(),

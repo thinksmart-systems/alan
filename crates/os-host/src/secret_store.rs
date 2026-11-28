@@ -263,12 +263,6 @@ pub fn apply_profile_to_config(
         }
         return Ok(resolved);
     }
-    if resolved.provider == LlmProvider::Magpie {
-        anyhow::bail!(
-            "Profile `{}` uses retired provider `magpie`",
-            resolved.profile_id
-        );
-    }
     let Some(credential_id) = resolved.credential_id.as_deref() else {
         anyhow::bail!("Profile `{}` is missing a credential", resolved.profile_id);
     };
@@ -291,9 +285,6 @@ pub fn apply_profile_to_config(
         LlmProvider::AnthropicMessages => config.anthropic_messages_api_key = Some(api_key),
         LlmProvider::Chatgpt | LlmProvider::GoogleGeminiGenerateContent => {
             unreachable!()
-        }
-        LlmProvider::Magpie => {
-            unreachable!("retired provider is rejected before credential projection")
         }
     }
     Ok(resolved)
@@ -546,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn host_projection_supports_vertex_express_key_and_rejects_retired_magpie() {
+    fn host_projection_supports_vertex_express_key() {
         let temp = tempfile::tempdir().unwrap();
         let store = SecretStore::from_directory(temp.path()).unwrap();
         store.save("vertex-express", "vk-secret").unwrap();

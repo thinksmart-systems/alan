@@ -12,8 +12,7 @@ impl ProviderType {
     pub fn supports_native_decisions(self) -> bool {
         matches!(
             self,
-            ProviderType::Magpie
-                | ProviderType::GoogleGeminiGenerateContent
+            ProviderType::GoogleGeminiGenerateContent
                 | ProviderType::OpenAiResponses
                 | ProviderType::OpenRouter
                 | ProviderType::TypesafeEvaluation
@@ -29,25 +28,6 @@ impl ProviderType {
 
     pub fn capabilities(self) -> ProviderCapabilities {
         match self {
-            ProviderType::Magpie => ProviderCapabilities {
-                supports_streaming_text: true,
-                supports_streaming_tool_calls: true,
-                supports_provider_response_id: true,
-                supports_provider_response_status: false,
-                supports_reasoning_text: true,
-                supports_reasoning_signature: false,
-                supports_reasoning_effort_control: true,
-                supports_redacted_thinking: false,
-                supports_multimodal_input: true,
-                supports_document_input: false,
-                supports_cached_token_usage: true,
-                supports_server_managed_continuation: false,
-                supports_background_execution: false,
-                supports_retrieve_cancel: false,
-                supports_provider_compaction: false,
-                instruction_role: InstructionRole::System,
-                compatibility_tier: CompatibilityTier::TierBFullFidelityStateless,
-            },
             ProviderType::GoogleGeminiGenerateContent => ProviderCapabilities {
                 supports_streaming_text: true,
                 supports_streaming_tool_calls: true,

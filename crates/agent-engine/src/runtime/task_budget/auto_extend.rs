@@ -444,7 +444,9 @@ async fn evaluate_progress_system1(
         match try_dedicated_decision(&authority, profile, true, request.clone(), deadline, cancel)
             .await
         {
-            DecisionAttempt::Success(resp) => return finalize_progress_response(resp, source),
+            DecisionAttempt::Success(success) => {
+                return finalize_progress_response(success.response, source);
+            }
             DecisionAttempt::FailClosed(reason) => {
                 return ProgressSystem1Outcome::FailedClosed { reason, source };
             }
@@ -474,7 +476,9 @@ async fn evaluate_progress_system1(
         )
         .await
         {
-            DecisionAttempt::Success(resp) => return finalize_progress_response(resp, source),
+            DecisionAttempt::Success(success) => {
+                return finalize_progress_response(success.response, source);
+            }
             DecisionAttempt::FailClosed(reason) => {
                 return ProgressSystem1Outcome::FailedClosed { reason, source };
             }
@@ -569,7 +573,7 @@ async fn evaluate_progress_system1(
     let main_conn = state.namespace_generation().as_decision_connection();
     let source = format!("main_connection:{}", main_conn.connection_name());
     match try_decision_with_tier2(&main_conn, request, deadline, cancel, LABEL).await {
-        DecisionAttempt::Success(resp) => finalize_progress_response(resp, source),
+        DecisionAttempt::Success(success) => finalize_progress_response(success.response, source),
         DecisionAttempt::RetryNext { reason, .. } | DecisionAttempt::FailClosed(reason) => {
             ProgressSystem1Outcome::FailedClosed { reason, source }
         }
