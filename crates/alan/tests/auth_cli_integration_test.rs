@@ -65,9 +65,10 @@ fn seed_chatgpt_auth(data_dir: &Path) {
 
     storage
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: Some("urn:uuid:e61bbe28-07ef-466d-8e5d-a344f94ab305".into()),
-            chatgpt: Some(
+            chatgpt_accounts: std::collections::BTreeMap::from([(
+                alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID.to_string(),
                 StoredChatgptAuth::from_tokens(
                     ChatgptTokenData {
                         id_token: ChatgptIdTokenInfo {
@@ -86,8 +87,8 @@ fn seed_chatgpt_auth(data_dir: &Path) {
                     vec!["chatgpt.tokens.use.direct".to_string()],
                 )
                 .unwrap(),
-            ),
-            google: None,
+            )]),
+            google_accounts: std::collections::BTreeMap::new(),
         })
         .unwrap();
 }

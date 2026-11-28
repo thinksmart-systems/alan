@@ -265,19 +265,22 @@ mod tests {
         let storage = AuthStorage::new(auth_path.clone()).unwrap();
         storage
             .save(&AuthStore {
-                version: 1,
+                version: 2,
                 ext_agent_host_id: None,
-                chatgpt: None,
-                google: Some(StoredGoogleAuth {
-                    refresh_token: "1//host-refresh".to_string(),
-                    access_token: "ya29.host-stale".to_string(),
-                    expires_at: Some(Utc::now() - ChronoDuration::minutes(10)),
-                    client_id: Some("cid".to_string()),
-                    client_secret: Some("csec".to_string()),
-                    token_uri: Some(format!("http://{addr}/token")),
-                    email: Some("host-drive@example.com".to_string()),
-                    last_refresh_at: None,
-                }),
+                chatgpt_accounts: std::collections::BTreeMap::new(),
+                google_accounts: std::collections::BTreeMap::from([(
+                    alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID.to_string(),
+                    StoredGoogleAuth {
+                        refresh_token: "1//host-refresh".to_string(),
+                        access_token: "ya29.host-stale".to_string(),
+                        expires_at: Some(Utc::now() - ChronoDuration::minutes(10)),
+                        client_id: Some("cid".to_string()),
+                        client_secret: Some("csec".to_string()),
+                        token_uri: Some(format!("http://{addr}/token")),
+                        email: Some("host-drive@example.com".to_string()),
+                        last_refresh_at: None,
+                    },
+                )]),
             })
             .unwrap();
 

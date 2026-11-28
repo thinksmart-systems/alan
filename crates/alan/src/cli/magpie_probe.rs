@@ -1,4 +1,8 @@
 //! Fast Magpie router auto-probe for local or custom OpenAI-compatible routers.
+//!
+//! Transitional home: `crates/auth` no longer owns router probing. The Magpie
+//! provider and its CLI login flow are retired by Slice 5 (`F1-13`); until then
+//! the CLI keeps this probe local instead of exporting it from `alan-auth`.
 
 use reqwest::StatusCode;
 use serde_json::Value;

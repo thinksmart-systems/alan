@@ -6,9 +6,9 @@ Every new or refactored `.rs` file MUST stay strictly under 1000 lines.
 
 ## Slice 1 (`F1-09`, `crates/auth`): Multi-Account `AuthStore` v2 & Magpie Auth Removal
 
-- [ ] 1.1 Upgrade `AuthStore` (`crates/auth/src/storage.rs`) to v2 indexing `StoredChatgptAuth` and `StoredGoogleAuth` by `credential_id` (`BTreeMap<String, ...>`) with automatic one-shot v1-to-v2 migration and multi-account lookup/upsert/remove helpers.
-- [ ] 1.2 Remove `crates/auth/src/magpie.rs` and its `crates/auth/src/lib.rs` exports; audit and update Host/service-manager/CLI callers for `credential_id`-scoped OAuth lookups.
-- [ ] 1.3 Add `crates/auth` unit tests covering v1-to-v2 migration, multi-account ChatGPT/Google isolation, token refresh per `credential_id`, and absence of secret leaks in metadata projections.
+- [x] 1.1 Upgrade `AuthStore` (`crates/auth/src/storage.rs`) to v2 indexing `StoredChatgptAuth` and `StoredGoogleAuth` by `credential_id` (`BTreeMap<String, ...>`) with automatic one-shot v1-to-v2 migration and multi-account lookup/upsert/remove helpers.
+- [x] 1.2 Remove `crates/auth/src/magpie.rs` and its `crates/auth/src/lib.rs` exports; audit and update Host/service-manager/CLI callers for `credential_id`-scoped OAuth lookups.
+- [x] 1.3 Add `crates/auth` unit tests covering v1-to-v2 migration, multi-account ChatGPT/Google isolation, token refresh per `credential_id`, and absence of secret leaks in metadata projections.
 
 ## Slice 2 (`F1-10`, `crates/llm`): Driver/Preset Decoupling, Failure Taxonomy & `QuotaProbe`
 

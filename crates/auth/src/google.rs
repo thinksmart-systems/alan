@@ -172,6 +172,8 @@ pub struct GoogleAuthManager {
 #[derive(Debug)]
 struct GoogleAuthManagerInner {
     config: GoogleAuthConfig,
+    /// Opaque Host credential identifier indexing this login in `AuthStore` v2.
+    credential_id: String,
     storage: AuthStorage,
     client: reqwest::Client,
     refresh_lock: Mutex<()>,
@@ -189,16 +191,33 @@ pub struct PendingGoogleBrowserLogin {
     pkce: PkceCodes,
     server: LoopbackCallbackServer,
     storage: AuthStorage,
+    credential_id: String,
     client: reqwest::Client,
 }
 
 impl GoogleAuthManager {
     /// Construct a manager using `config.storage_path`.
     pub fn new(config: GoogleAuthConfig) -> io::Result<Self> {
+        Self::build(
+            config,
+            crate::storage::DEFAULT_GOOGLE_CREDENTIAL_ID.to_string(),
+        )
+    }
+
+    /// Construct a manager bound to `credential_id` instead of the default account.
+    pub fn with_credential_id(
+        config: GoogleAuthConfig,
+        credential_id: impl Into<String>,
+    ) -> io::Result<Self> {
+        Self::build(config, credential_id.into())
+    }
+
+    fn build(config: GoogleAuthConfig, credential_id: String) -> io::Result<Self> {
         let storage = AuthStorage::new(config.storage_path.clone())?;
         Ok(Self {
             inner: Arc::new(GoogleAuthManagerInner {
                 config,
+                credential_id,
                 storage,
                 client: reqwest::Client::new(),
                 refresh_lock: Mutex::new(()),
@@ -213,12 +232,20 @@ impl GoogleAuthManager {
 
     /// Read stored Google OAuth metadata without refreshing.
     pub fn stored_auth(&self) -> io::Result<Option<StoredGoogleAuth>> {
-        Ok(self.inner.storage.load()?.google)
+        self.inner.storage.google_auth(&self.inner.credential_id)
     }
 
-    /// Clear Alan-managed Google OAuth tokens from `auth.json`.
+    /// Opaque Host credential identifier this manager reads and writes.
+    pub fn credential_id(&self) -> &str {
+        &self.inner.credential_id
+    }
+
+    /// Clear this manager's Google OAuth tokens from `auth.json`.
     pub fn logout(&self) -> io::Result<()> {
-        self.inner.storage.clear_google()
+        self.inner
+            .storage
+            .remove_google_auth(&self.inner.credential_id)?;
+        Ok(())
     }
 
     /// Begin a Google OAuth2 Desktop App PKCE browser login flow.
@@ -264,13 +291,14 @@ impl GoogleAuthManager {
             pkce,
             server,
             storage: self.inner.storage.clone(),
+            credential_id: self.inner.credential_id.clone(),
             client: self.inner.client.clone(),
         })
     }
 
     /// Return a valid Bearer access token, performing single-flight refresh if expiring soon.
     pub async fn access_token(&self) -> Result<String, GoogleAuthError> {
-        let Some(stored) = self.inner.storage.load()?.google else {
+        let Some(stored) = self.inner.storage.google_auth(&self.inner.credential_id)? else {
             return Err(GoogleAuthError::NotLoggedIn);
         };
         if !stored.should_refresh(Utc::now()) && !stored.access_token.trim().is_empty() {
@@ -292,6 +320,7 @@ impl GoogleAuthManager {
             &self.inner.config.token_url,
             self.inner.config.client_id.as_deref(),
             self.inner.config.client_secret.as_deref(),
+            &self.inner.credential_id,
             force,
             GoogleAuthError::NotLoggedIn,
         )
@@ -367,6 +396,7 @@ impl PendingGoogleBrowserLogin {
             self.client_secret.as_deref(),
             &self.pkce.code_verifier,
             code,
+            &self.credential_id,
         )
         .await?;
         Ok(GoogleLoginSuccess {

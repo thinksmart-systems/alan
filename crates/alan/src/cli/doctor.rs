@@ -303,12 +303,10 @@ fn inspect_connections(
         .and_then(|storage| storage.load().ok());
     let chatgpt_auth_present = managed_auth
         .as_ref()
-        .and_then(|store| store.chatgpt.as_ref())
-        .is_some();
+        .is_some_and(|store| store.has_chatgpt());
     let google_auth_present = managed_auth
         .as_ref()
-        .and_then(|store| store.google.as_ref())
-        .is_some();
+        .is_some_and(|store| store.has_google());
 
     let default_profile = connections
         .default_profile

@@ -140,9 +140,10 @@ fn doctor_cli_reports_profiles_rollouts_and_never_leaks_secrets() {
     AuthStorage::new(host.managed_auth.clone())
         .unwrap()
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: None,
-            chatgpt: Some(
+            chatgpt_accounts: std::collections::BTreeMap::from([(
+                alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID.to_string(),
                 StoredChatgptAuth::from_tokens(
                     ChatgptTokenData {
                         id_token: ChatgptIdTokenInfo {
@@ -161,8 +162,8 @@ fn doctor_cli_reports_profiles_rollouts_and_never_leaks_secrets() {
                     vec!["chatgpt.tokens.use.direct".to_string()],
                 )
                 .unwrap(),
-            ),
-            google: None,
+            )]),
+            google_accounts: std::collections::BTreeMap::new(),
         })
         .unwrap();
 

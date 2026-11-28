@@ -4,12 +4,12 @@ use crate::cli::connection_setup::{
     atomic_upsert_profile_and_reload, load_connections_readonly, prioritize_gcp_projects,
     probe_local_magpie_quick, resolve_valid_vertex_token,
 };
+use crate::cli::magpie_probe::{DEFAULT_MAGPIE_BASE_URL, probe_magpie_with_options};
 use alan_agent_engine::LlmProvider;
 use alan_auth::google::{
     GoogleAuthError, GoogleAuthManager, gcloud_default_project, gcloud_is_available,
     list_active_gcp_projects, resolve_vertex_access_token, run_gcloud_adc_login_streaming,
 };
-use alan_auth::magpie::{DEFAULT_MAGPIE_BASE_URL, probe_magpie_with_options};
 use alan_auth::openrouter::{OpenRouterOAuthConfig, PendingOpenRouterBrowserLogin};
 use alan_auth::{
     BrowserLoginOptions, ChatgptAuthConfig, ChatgptAuthManager, browser::open_browser,

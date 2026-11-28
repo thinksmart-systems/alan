@@ -10,13 +10,13 @@ use super::connection_setup::{
     atomic_upsert_profile, load_connections_readonly, prioritize_gcp_projects,
     probe_local_magpie_quick, resolve_valid_vertex_token, vertex_auth_error_guidance,
 };
+use super::magpie_probe::{DEFAULT_MAGPIE_BASE_URL, probe_magpie, probe_magpie_with_options};
 use alan_agent_engine::LlmProvider;
 use alan_auth::google::{
     GcpProject, GoogleAuthError, GoogleAuthManager, ResolvedGoogleToken, gcloud_default_project,
     gcloud_is_available, list_active_gcp_projects, resolve_adc_credentials_path,
     resolve_vertex_access_token, run_gcloud_adc_login,
 };
-use alan_auth::magpie::{DEFAULT_MAGPIE_BASE_URL, probe_magpie, probe_magpie_with_options};
 use alan_auth::openrouter::{
     DEFAULT_OPENROUTER_KEY_EXCHANGE_URL, OpenRouterOAuthConfig, PendingOpenRouterBrowserLogin,
     exchange_openrouter_code, extract_authorization_code,

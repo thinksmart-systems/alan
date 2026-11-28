@@ -1,8 +1,8 @@
 //! Shared Connection setup, probe, GCP project prioritization, and atomic upsert helpers.
 
+use super::magpie_probe::{DEFAULT_MAGPIE_BASE_URL, MagpieProbeResult, probe_magpie_with_options};
 use alan_agent_engine::LlmProvider;
 use alan_auth::google::{GcpProject, ResolvedGoogleToken, resolve_vertex_access_token};
-use alan_auth::magpie::{DEFAULT_MAGPIE_BASE_URL, MagpieProbeResult, probe_magpie_with_options};
 use alan_os_host::{
     HostCommandPlane, HostEndpointPaths, HostStorePaths, SecretStore, SystemStorePaths,
 };
