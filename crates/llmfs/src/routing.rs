@@ -1,4 +1,4 @@
-//! Pool routing: cooldowns, sticky affinity, and candidate ordering (ADR-0064 §7).
+//! Pool routing: cooldowns, sticky affinity, and candidate ordering (ADR-0065 §7).
 //!
 //! This module is deliberately free of file-tree and provider concerns so the
 //! ordering rules can be unit-tested directly. `PoolRouter` only orders

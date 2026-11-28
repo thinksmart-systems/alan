@@ -1,4 +1,4 @@
-//! Bounded runtime quota/cooldown projection (ADR-0064 §6, Slice 4.2).
+//! Bounded runtime quota/cooldown projection (ADR-0065 §6, Slice 4.2).
 //!
 //! `QuotaRefresher` persists sanitized quota snapshots and cooldown records
 //! under `<connections-dir>/runtime/` and projects them into the live

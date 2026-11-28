@@ -1,4 +1,4 @@
-//! `/mnt/llm/events`: the append-only routing event stream (ADR-0064 §3, §7).
+//! `/mnt/llm/events`: the append-only routing event stream (ADR-0065 §3, §7).
 //!
 //! One JSON record per line. Records are emitted for candidate selection,
 //! pre-stream failover, cooldown recording, quota refresh, and control writes so

@@ -1,7 +1,7 @@
 //! Namespace tree nodes, identities, and access predicates for `LlmFs`.
 //!
 //! The canonical tree is `drivers/`, `accounts/`, `pools/`, `events`, and `ctl`
-//! (ADR-0064 §3). A deprecated `connections/<name>` compatibility alias remains
+//! (ADR-0065 §3). A deprecated `connections/<name>` compatibility alias remains
 //! until Slice 4 so existing callers keep working; it resolves to the same
 //! callable Connection as `accounts/<name>/call/<model>`.
 

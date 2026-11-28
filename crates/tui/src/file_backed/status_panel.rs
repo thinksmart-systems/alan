@@ -256,7 +256,7 @@ pub(in crate::file_backed) fn build_rows(app: &FileBackedApp) -> Vec<Line<'stati
                 Span::styled(calibration_label, cal_style),
             ]));
             // Actual System 1 failover provenance: the account/role and model the
-            // decision actually came from, plus its calibration (ADR-0064 §7).
+            // decision actually came from, plus its calibration (ADR-0065 §7).
             let account = s1
                 .actual_account
                 .as_deref()

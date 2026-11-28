@@ -1,4 +1,4 @@
-//! Honest quota/balance models (ADR-0064 decision 6).
+//! Honest quota/balance models (ADR-0065 decision 6).
 //!
 //! Every field is optional: an upstream that does not report a metric leaves
 //! it `None`/`Unknown`. Adapters never fabricate zero balances or infer

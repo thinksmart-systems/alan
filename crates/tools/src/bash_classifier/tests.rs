@@ -1,4 +1,4 @@
-use super::classify_bash_command;
+use super::{classify_bash_command, is_idempotent_verification_command};
 
 #[test]
 fn test_classify_bash_command_priority_network_over_write() {
@@ -517,6 +517,57 @@ fn test_classify_bash_command_cargo_test_is_write() {
 }
 
 #[test]
+fn test_classify_bash_command_openspec_read_subcommands_are_read() {
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        "openspec validate --strict",
+        "openspec list",
+        "openspec show add-event-driven-plan",
+        "openspec status",
+        "openspec doctor",
+        "openspec view",
+        "openspec --help",
+        "openspec -V",
+        "openspec --version",
+    ] {
+        assert_eq!(
+            classify_bash_command(cmd),
+            ToolCapability::Read,
+            "expected Read for `{cmd}`"
+        );
+    }
+}
+
+#[test]
+fn test_classify_bash_command_openspec_validate_mixed_with_echo_is_read() {
+    let cap = classify_bash_command("echo validating && openspec validate --strict");
+    assert_eq!(cap, alan_agent_protocol::ToolCapability::Read);
+}
+
+#[test]
+fn test_classify_bash_command_openspec_mutating_subcommands_are_not_read() {
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        "openspec archive -y",
+        "openspec init",
+        "openspec update",
+        "openspec install",
+        "openspec new change",
+        "openspec config list",
+        "openspec store list",
+        "openspec change archive",
+    ] {
+        let cap = classify_bash_command(cmd);
+        assert_ne!(cap, ToolCapability::Read, "expected non-Read for `{cmd}`");
+        assert_ne!(
+            cap,
+            ToolCapability::Network,
+            "expected non-Network for `{cmd}`"
+        );
+    }
+}
+
+#[test]
 fn test_classify_project_local_dev_build_format_and_git_commands() {
     use alan_agent_protocol::ToolCapability;
     for cmd in [
@@ -666,6 +717,169 @@ fn test_classify_bash_command_distinguishes_standalone_env_from_wrapper() {
             classify_bash_command(network_unset_cmd),
             ToolCapability::Network,
             "expected Network for safe unset wrapper `{network_unset_cmd}`"
+        );
+    }
+}
+
+#[test]
+fn test_is_idempotent_verification_command_allows_local_checks() {
+    for command in [
+        "cargo check --workspace",
+        "cargo clippy --all-targets --all-features -- -D warnings",
+        "cargo test -p alan-tools --all-targets",
+        "cargo doc --no-deps",
+        "cargo fmt --all -- --check",
+        "go test ./...",
+        "pytest -q",
+        "py.test tests",
+        "nosetests3",
+        "npm test",
+        "pnpm run lint",
+        "yarn run typecheck",
+        "npm run format:check",
+        "just check",
+        "just quality",
+        "just lint",
+        "just test",
+        "just --list",
+        "env -u BASH_ENV cargo fmt --all -- --check",
+        "cargo check && cargo test",
+        "rg TODO src",
+        "git status",
+    ] {
+        assert!(
+            is_idempotent_verification_command(command),
+            "expected idempotent verification for `{command}`"
+        );
+    }
+}
+
+#[test]
+fn test_is_idempotent_verification_command_rejects_effectful_and_opaque_forms() {
+    for command in [
+        "cargo fmt",
+        "cargo fmt --all",
+        "cargo clippy --fix",
+        "cargo build",
+        "cargo run",
+        "cargo install ripgrep",
+        "cargo test -- --watch",
+        "just fmt",
+        "just verify",
+        "just",
+        "npm run build",
+        "pnpm add left-pad",
+        "npm install",
+        "yarn dev",
+        "rm -rf target",
+        "write_file output.txt",
+        "curl https://example.com",
+        "git commit -m change",
+        "cargo test > out.txt",
+        "cargo test 2>&1 | tee out.txt",
+        "python3 script.py",
+        "bash -lc 'cargo test'",
+        "echo ok && rm -f artifact.txt",
+        "",
+        "   ",
+    ] {
+        assert!(
+            !is_idempotent_verification_command(command),
+            "expected non-idempotent classification for `{command}`"
+        );
+    }
+}
+
+#[test]
+fn test_classify_bash_command_env_assignment_hygiene_write() {
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        "env -u BASH_ENV CARGO_NET_OFFLINE=true cargo clippy --all-targets",
+        "env -u BASH_ENV RUST_BACKTRACE=1 RUST_LOG=info,alan_tools=debug cargo test -p alan-tools",
+        "env CARGO_NET_OFFLINE=true cargo check --workspace",
+        "env -u BASH_ENV RUST_LOG=\"info,alan=debug\" cargo test -p alan-tools",
+    ] {
+        assert_eq!(
+            classify_bash_command(cmd),
+            ToolCapability::Write,
+            "expected Write for `{cmd}`"
+        );
+    }
+}
+
+#[test]
+fn test_classify_bash_command_env_assignment_hygiene_read() {
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        "env NO_COLOR=1 rg TODO src",
+        "env -u BASH_ENV NO_COLOR=1 rg TODO src",
+    ] {
+        assert_eq!(
+            classify_bash_command(cmd),
+            ToolCapability::Read,
+            "expected Read for `{cmd}`"
+        );
+    }
+}
+
+#[test]
+fn test_classify_bash_command_env_assignment_hygiene_network() {
+    use alan_agent_protocol::ToolCapability;
+    let cap =
+        classify_bash_command("env -u BASH_ENV CARGO_NET_OFFLINE=true curl https://example.com");
+    assert_eq!(cap, ToolCapability::Network);
+}
+
+#[test]
+fn test_classify_bash_command_env_assignment_hygiene_fails_closed() {
+    use alan_agent_protocol::ToolCapability;
+    for cmd in [
+        "env -u BASH_ENV PATH=/tmp/evil cargo test",
+        "env -u BASH_ENV LD_PRELOAD=/tmp/evil.so cargo test",
+        "env -u BASH_ENV DYLD_INSERT_LIBRARIES=/tmp/evil.dylib cargo test",
+        "env -u BASH_ENV RUSTFLAGS=-Cdebuginfo=0 cargo clippy",
+        "env -u BASH_ENV CARGO_TARGET_DIR=/tmp/out cargo test",
+        "env -u BASH_ENV NODE_OPTIONS=--require=/tmp/evil.js cargo test",
+        "env -u BASH_ENV BASH_ENV=/tmp/evil cargo test",
+        "env -u BASH_ENV CARGO_NET_OFFLINE=$(id) cargo test",
+        "env -u BASH_ENV CARGO_NET_OFFLINE=true -u FOO cargo test",
+        "env -- CARGO_NET_OFFLINE=true cargo test",
+        "env -u BASH_ENV CARGO_NET_OFFLINE=true sh -c 'rm -rf .'",
+    ] {
+        assert_eq!(
+            classify_bash_command(cmd),
+            ToolCapability::Unknown,
+            "expected Unknown for `{cmd}`"
+        );
+    }
+}
+
+#[test]
+fn test_is_idempotent_verification_command_allows_safe_env_assignments() {
+    for command in [
+        "env -u BASH_ENV CARGO_NET_OFFLINE=true cargo clippy --all-targets",
+        "env -u BASH_ENV RUST_BACKTRACE=1 cargo test -p alan-tools",
+        "env CARGO_NET_OFFLINE=true cargo fmt --all -- --check",
+        "env NO_COLOR=1 rg TODO src",
+    ] {
+        assert!(
+            is_idempotent_verification_command(command),
+            "expected idempotent verification for `{command}`"
+        );
+    }
+}
+
+#[test]
+fn test_is_idempotent_verification_command_rejects_unsafe_env_assignments() {
+    for command in [
+        "env -u BASH_ENV CARGO_NET_OFFLINE=true cargo build",
+        "env -u BASH_ENV FOO=bar cargo clippy",
+        "env -u BASH_ENV RUSTFLAGS=-Cdebuginfo=0 cargo clippy",
+        "env -u BASH_ENV CARGO_NET_OFFLINE=true curl https://example.com",
+    ] {
+        assert!(
+            !is_idempotent_verification_command(command),
+            "expected non-idempotent classification for `{command}`"
         );
     }
 }

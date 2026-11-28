@@ -29,6 +29,8 @@ durable contract.
 
 - [Explicit delegation, approval and isolation decision](./adr/0060-explicit-delegation-separates-approval-and-isolation.md)
 - [Terminal-native Alan, OS-boundary security, Quartermaster hub and first-party providers](./adr/0061-terminal-native-os-boundary-quartermaster-and-first-party-providers.md)
+- [File-native provider accounts, quotas, and routing (amends ADR-0061 Section 4)](./adr/0065-file-native-provider-accounts-quotas-and-routing.md)
+- [File-native provider routing OpenSpec change (`add-file-native-provider-routing`)](../openspec/changes/add-file-native-provider-routing/proposal.md)
 - [Personal daily-use roadmap](../openspec/changes/qualify-personal-daily-development/roadmap.md)
 - [Document ownership and closure map](../openspec/changes/qualify-personal-daily-development/document-map.md)
 
@@ -38,6 +40,10 @@ These are accepted plans, not claims of shipped trust modes or daily-use qualifi
 
 - [Project workstreams, read-only ledger auto-load, routefs handoff and stateful cron streams (proposed)](./adr/0062-project-workstreams-ledger-and-stateful-cron-streams.md)
 - [Project workstreams OpenSpec change (`add-project-workstreams`, proposed/unimplemented)](../openspec/changes/add-project-workstreams/proposal.md)
+
+## Proposed Future Direction (Post-Qualification)
+
+- [File-tree-native Alan GUI direction (Calm HITE Workbench on nsh) (proposed)](./adr/0064-file-tree-native-alan-gui-direction.md)
 
 ## Current Behavior And Guides
 

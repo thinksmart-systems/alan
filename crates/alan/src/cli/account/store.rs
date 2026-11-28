@@ -1,4 +1,4 @@
-//! Directory-backed routing store access for `alan account|pool|role` (ADR-0064).
+//! Directory-backed routing store access for `alan account|pool|role` (ADR-0065).
 //!
 //! Reads and writes `<connections-dir>/{accounts,pools,roles.toml,runtime}` without
 //! exposing secret bytes. Opaque `credential_id` references only.

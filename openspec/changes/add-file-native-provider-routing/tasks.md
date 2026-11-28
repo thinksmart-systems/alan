@@ -1,7 +1,7 @@
 # Tasks
 
 Implementation is organized into five sequential slices (`F1-09` through `F1-13`) under
-[ADR-0064](../../../docs/adr/0064-file-native-provider-accounts-quotas-and-routing.md).
+[ADR-0065](../../../docs/adr/0065-file-native-provider-accounts-quotas-and-routing.md).
 Every new or refactored `.rs` file MUST stay strictly under 1000 lines.
 
 ## Slice 1 (`F1-09`, `crates/auth`): Multi-Account `AuthStore` v2 & Magpie Auth Removal

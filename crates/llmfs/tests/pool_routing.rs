@@ -1,5 +1,5 @@
 //! Pool routing contracts: pre-stream failover, explicit cross-model fallback,
-//! and fail-closed boundaries (ADR-0064 §7).
+//! and fail-closed boundaries (ADR-0065 §7).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

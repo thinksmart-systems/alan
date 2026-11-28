@@ -1,4 +1,4 @@
-//! `/mnt/llm/accounts/<account>`: configured provider accounts (ADR-0064 §3).
+//! `/mnt/llm/accounts/<account>`: configured provider accounts (ADR-0065 §3).
 //!
 //! An account groups the callable Connections for one credential across models.
 //! `info` carries only an opaque `credential_ref`; secret bytes never enter this

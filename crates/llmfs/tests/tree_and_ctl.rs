@@ -1,4 +1,4 @@
-//! `/mnt/llm` tree layout, control files, and event stream contracts (ADR-0064 §3).
+//! `/mnt/llm` tree layout, control files, and event stream contracts (ADR-0065 §3).
 
 use alan_ap::{ErrorCode, Fid, FileServer, OpenMode};
 use alan_llm::mock::MockLlmProvider;

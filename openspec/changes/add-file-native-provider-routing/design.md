@@ -2,7 +2,7 @@
 
 ## Context
 
-This change implements [ADR-0064](../../../docs/adr/0064-file-native-provider-accounts-quotas-and-routing.md),
+This change implements [ADR-0065](../../../docs/adr/0065-file-native-provider-accounts-quotas-and-routing.md),
 amending [ADR-0061](../../../docs/adr/0061-terminal-native-os-boundary-quartermaster-and-first-party-providers.md) Section 4
 while preserving [ADR-0024](../../../docs/adr/0024-plan9-kernel-model.md) (namespace = capability),
 [ADR-0051](../../../docs/adr/0051-connection-service-owns-profiles-host-adapters-own-secrets.md) (Host owns secrets),

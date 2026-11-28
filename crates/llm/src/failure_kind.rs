@@ -1,5 +1,5 @@
 //! Provider failure taxonomy separating retryable pre-stream failures from
-//! fail-closed errors (ADR-0064 decision 7).
+//! fail-closed errors (ADR-0065 decision 7).
 //!
 //! Classification is authoritative only *before* stream bytes commit. Once an
 //! adapter has emitted any stream chunk it must report

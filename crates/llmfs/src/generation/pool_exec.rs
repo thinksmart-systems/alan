@@ -1,5 +1,5 @@
 //! Pool execution: candidate resolution, pre-stream failover, and explicit
-//! cross-model fallback (ADR-0064 §7).
+//! cross-model fallback (ADR-0065 §7).
 //!
 //! Failover is transparent only *before* stream bytes commit. A retryable
 //! pre-stream failure records a cooldown, emits events, and tries the next

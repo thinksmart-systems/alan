@@ -1,4 +1,4 @@
-//! `alan account`, `alan pool`, and `alan role` surfaces (ADR-0064 §5).
+//! `alan account`, `alan pool`, and `alan role` surfaces (ADR-0065 §5).
 //!
 //! These read the directory-backed Connection store
 //! (`<connections-dir>/accounts/*.toml`, `pools/*.toml`, `roles.toml`,

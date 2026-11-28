@@ -1,5 +1,5 @@
 //! Control-file command parsing for `/mnt/llm/ctl`, `accounts/<a>/ctl`, and
-//! `pools/<p>/ctl` (ADR-0064 §3).
+//! `pools/<p>/ctl` (ADR-0065 §3).
 //!
 //! Commands are newline-terminated plain text so an operator can drive them with
 //! `echo … > ctl`. Parsing is pure and total: an unknown command is a

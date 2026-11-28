@@ -1,11 +1,11 @@
-//! Routing CLI argument types and handlers (`alan account|pool|role`, ADR-0064).
+//! Routing CLI argument types and handlers (`alan account|pool|role`, ADR-0065).
 
 use anyhow::Result;
 use clap::Subcommand;
 
 use super::account;
 
-/// Routing account subcommands (ADR-0064).
+/// Routing account subcommands (ADR-0065).
 #[derive(Subcommand)]
 pub enum AccountAction {
     /// List configured routing accounts
@@ -53,7 +53,7 @@ pub enum AccountAction {
     },
 }
 
-/// Routing pool subcommands (ADR-0064).
+/// Routing pool subcommands (ADR-0065).
 #[derive(Subcommand)]
 pub enum PoolAction {
     /// List configured routing pools
@@ -70,7 +70,7 @@ pub enum PoolAction {
     ClearAffinity { pool_id: String },
 }
 
-/// Runtime role binding subcommands (ADR-0064 §4).
+/// Runtime role binding subcommands (ADR-0065 §4).
 #[derive(Subcommand)]
 pub enum RoleAction {
     /// List runtime role bindings

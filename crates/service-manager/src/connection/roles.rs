@@ -1,4 +1,4 @@
-//! Runtime role projection (ADR-0064 §4, Slice 4.3).
+//! Runtime role projection (ADR-0065 §4, Slice 4.3).
 //!
 //! A role target (`accounts/<account>/call/<model>` or `pools/<pool>`) is
 //! projected into a Process namespace by mounting a [`SubtreeFs`] re-rooted at

@@ -1,4 +1,4 @@
-//! Honest quota/balance probing (ADR-0064 decision 6).
+//! Honest quota/balance probing (ADR-0065 decision 6).
 //!
 //! Active presets (`opencode_go`, `openrouter`, `deepseek`) fetch a usage or
 //! balance document. `commandcode` probes best-effort and degrades silently.

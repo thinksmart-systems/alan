@@ -1,4 +1,4 @@
-//! Account/pool projection into `/mnt/llm` (ADR-0064 §5, Slice 4.2/4.3).
+//! Account/pool projection into `/mnt/llm` (ADR-0065 §5, Slice 4.2/4.3).
 
 use std::collections::BTreeMap;
 

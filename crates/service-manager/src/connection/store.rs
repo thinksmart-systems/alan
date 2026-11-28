@@ -1,4 +1,4 @@
-//! Directory-backed Connection metadata store (ADR-0064 §5).
+//! Directory-backed Connection metadata store (ADR-0065 §5).
 //!
 //! Non-secret Connection metadata lives under `<connections-dir>/`:
 //!

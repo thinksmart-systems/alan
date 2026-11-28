@@ -593,7 +593,7 @@ where
         });
     }
 
-    // Prefer the namespace-bound `/mnt/llm/system1` role capability (ADR-0064 §4).
+    // Prefer the namespace-bound `/mnt/llm/system1` role capability (ADR-0065 §4).
     // Pool/account routing and same-model failover happen behind llmfs; the engine
     // never resolves profiles, pools, or fallback tiers for the reviewer itself.
     // When `/mnt/llm/system1` is unbound or unavailable we fail closed rather than

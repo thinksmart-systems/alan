@@ -1,4 +1,4 @@
-//! alan-llmfs — the LLM file server (ADR-0064 §3).
+//! alan-llmfs — the LLM file server (ADR-0065 §3).
 //!
 //! It serves the canonical `/mnt/llm` tree:
 //!

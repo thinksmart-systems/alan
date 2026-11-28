@@ -1,4 +1,4 @@
-//! Pure protocol drivers and first-party provider presets (ADR-0064).
+//! Pure protocol drivers and first-party provider presets (ADR-0065).
 //!
 //! `ProtocolDriver` owns wire framing and nothing vendor-specific.
 //! `ProviderPreset` binds one or more drivers to canonical base URLs, decision

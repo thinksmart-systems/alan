@@ -1,6 +1,6 @@
 //! `/mnt/llm/drivers/<driver>/{capabilities,status}`: pure protocol driver introspection.
 //!
-//! Drivers are vendor-neutral wire protocols (ADR-0064 §1). They are
+//! Drivers are vendor-neutral wire protocols (ADR-0065 §1). They are
 //! introspect-only: no account, model, or credential lives here, so a caller can
 //! never start a Generation from a driver directory.
 

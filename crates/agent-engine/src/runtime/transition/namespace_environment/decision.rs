@@ -45,7 +45,7 @@ pub enum NamespaceDecisionUncertainty {
 }
 
 /// Exact routing provenance returned by llmfs for one `decision.v1` result
-/// (ADR-0064 §7). Absent fields mean llmfs did not resolve a pool candidate, so
+/// (ADR-0065 §7). Absent fields mean llmfs did not resolve a pool candidate, so
 /// callers must not invent one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DecisionProvenance {
@@ -84,7 +84,7 @@ impl NamespaceDecisionConnection {
     ///
     /// The role is a namespace `bind`/mount of an account-call or pool callable at
     /// `/mnt/llm/<role>`; consumers read `/mnt/llm/<role>/decide` without resolving
-    /// profiles, pools, or fallback tiers in engine code (ADR-0064 §4).
+    /// profiles, pools, or fallback tiers in engine code (ADR-0065 §4).
     pub(crate) fn from_role(
         root: InProcessTransport,
         role: impl Into<String>,
@@ -484,7 +484,7 @@ impl NamespaceDecision {
             Malformed
         );
         // Exact routing provenance is part of the `decision.v1` wire contract
-        // (ADR-0064 §7): System 1 records the account/provider/model llmfs actually
+        // (ADR-0065 §7): System 1 records the account/provider/model llmfs actually
         // resolved (including pool failover) rather than the requested role name.
         let provenance = DecisionProvenance {
             actual_account: result.actual_account,

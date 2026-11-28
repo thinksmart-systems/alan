@@ -173,7 +173,7 @@ zero output tokens (`openrouter`, `vertex_gemini`, `openai`, `typesafe`, and
 ## REMOVED Requirements
 
 ### Requirement: First-party providers are exactly four
-**Reason**: Amended by ADR-0064 (amending ADR-0061 Section 4) to retire `magpie` completely and separate pure protocol drivers from first-party provider presets (`openai`, `chatgpt`, `vertex_gemini`, `openrouter`, `typesafe`, `commandcode`, `opencode_go`, `opencode_zen`, `deepseek`).
+**Reason**: Amended by ADR-0065 (amending ADR-0061 Section 4) to retire `magpie` completely and separate pure protocol drivers from first-party provider presets (`openai`, `chatgpt`, `vertex_gemini`, `openrouter`, `typesafe`, `commandcode`, `opencode_go`, `opencode_zen`, `deepseek`).
 
 ## ADDED Requirements
 
