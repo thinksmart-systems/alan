@@ -1,5 +1,4 @@
 #[cfg(any(
-    feature = "provider-magpie",
     feature = "provider-openai",
     feature = "provider-vertex",
     feature = "provider-openrouter",
@@ -9,7 +8,6 @@ use crate::StreamChunk;
 #[cfg(feature = "provider-openai")]
 use alan_auth::{ChatgptAuthError, ChatgptAuthErrorKind};
 #[cfg(any(
-    feature = "provider-magpie",
     feature = "provider-openai",
     feature = "provider-vertex",
     feature = "provider-openrouter",
@@ -167,7 +165,6 @@ pub fn safe_finish_reason(reason: &str) -> &'static str {
 }
 
 #[cfg(any(
-    feature = "provider-magpie",
     feature = "provider-openai",
     feature = "provider-vertex",
     feature = "provider-openrouter",
@@ -192,7 +189,6 @@ pub(crate) fn failure_chunk(reason: &'static str) -> StreamChunk {
 // One owner forwards payload and emits the sole terminal. Receiver drop cancels
 // delivery; an already-observed normal terminal wins over later transport close.
 #[cfg(any(
-    feature = "provider-magpie",
     feature = "provider-openai",
     feature = "provider-vertex",
     feature = "provider-openrouter",

@@ -11,10 +11,8 @@ use crate::GoogleGeminiGenerateContentClient;
 use crate::OpenAiChatCompletionsClient;
 #[cfg(feature = "provider-openrouter")]
 use crate::OpenRouterClient;
-use crate::{
-    CalibrationKind, CompatibilityTier, InstructionRole, LlmProvider, ProviderCapabilities, magpie,
-    openrouter,
-};
+use crate::routing::{ProtocolDriver, ProviderPreset};
+use crate::{CalibrationKind, LlmProvider, openrouter};
 #[cfg(feature = "provider-openai")]
 use crate::{ChatgptResponsesClient, OpenAiResponsesClient};
 
@@ -36,16 +34,18 @@ pub struct ProviderConfig {
     pub http_referer: Option<String>, // OpenRouter HTTP-Referer metadata
     pub x_title: Option<String>,    // OpenRouter X-Title metadata
     pub app_categories: Option<Vec<String>>, // OpenRouter app category metadata
-    /// Magpie canonical-effort → router thinking-level map (`None` = discover/default).
+    /// Legacy canonical-effort → wire-level map retained for compatibility
+    /// with configuration that still carries it. Magpie construction itself is
+    /// rejected by ADR-0064.
     pub thinking_level_map: Option<crate::ReasoningEffortMap>,
     /// Opt-in generation-based uncalibrated decision fallback for generation-only
-    /// providers (or to select Magpie's chat fallback mode). Defaults to `false`.
+    /// providers. Defaults to `false`.
     pub decision_fallback: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderType {
-    /// First-party local/custom OpenAI Chat Completions-compatible router.
+    /// Retired compatibility variant. Construction is rejected (ADR-0064).
     Magpie,
     GoogleGeminiGenerateContent,
     ChatgptResponses,
@@ -58,14 +58,16 @@ pub enum ProviderType {
 }
 
 impl ProviderConfig {
-    /// Create a provider config for the first-party Magpie router.
+    /// Create a legacy configuration bound to the retired Magpie identity.
     ///
-    /// Defaults to [`crate::magpie::MAGPIE_DEFAULT_BASE_URL`] with no API key.
+    /// Retained so downstream crates still compile until Slice 5 removes their
+    /// `LlmProvider::Magpie` variants. [`create_provider`] rejects it; use
+    /// [`Self::for_preset`] with an OpenAI Chat driver preset instead.
     pub fn magpie(model: impl Into<String>) -> Self {
         Self {
             provider_type: ProviderType::Magpie,
             api_key: None,
-            base_url: Some(magpie::MAGPIE_DEFAULT_BASE_URL.to_string()),
+            base_url: Some(crate::magpie::MAGPIE_DEFAULT_BASE_URL.to_string()),
             model: model.into(),
             expected_account_id: None,
             chatgpt_auth_storage_path: None,
@@ -367,8 +369,7 @@ impl ProviderConfig {
     ///
     /// For generation-only adapters (`AnthropicMessages`, `ChatgptResponses`,
     /// `OpenAiChatCompletions`, `OpenAiChatCompletionsCompatible`), this opts into
-    /// `CalibrationKind::Uncalibrated` structured-generation decisions. For
-    /// `Magpie`, this switches from native `/v1/decisions` to chat fallback.
+    /// `CalibrationKind::Uncalibrated` structured-generation decisions.
     /// Dedicated native calibrated providers (`GoogleGeminiGenerateContent`,
     /// `OpenAiResponses`, `OpenRouter`, `TypesafeEvaluation`) always use their
     /// native calibrated Decisions endpoints.
@@ -402,34 +403,72 @@ impl ProviderConfig {
     pub fn supports_decisions(&self) -> bool {
         self.decision_calibration().is_some()
     }
+
+    /// Build a transitional configuration for a first-party provider preset.
+    ///
+    /// Presets with a dedicated legacy adapter keep it. Subscription presets
+    /// without a legacy adapter (`commandcode`, `opencode_go`, `opencode_zen`,
+    /// `deepseek`) route through the pure OpenAI Chat driver via
+    /// [`ProviderType::OpenAiChatCompletionsCompatible`] until Slice 3/4 add
+    /// account-owned adapters. Callers still provide project/location for
+    /// Vertex Gemini through the existing builders.
+    pub fn for_preset(
+        preset: ProviderPreset,
+        api_key: Option<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        let driver = preset.preferred_driver();
+        let base_url = match preset {
+            // Vertex derives its endpoint from project/location; TypeSafe owns a
+            // fixed endpoint and rejects overrides.
+            ProviderPreset::VertexGemini | ProviderPreset::Typesafe => None,
+            _ => preset.base_url(driver).map(ToString::to_string),
+        };
+        Self {
+            provider_type: preset.factory_provider_type(),
+            api_key,
+            base_url,
+            model: model.into(),
+            expected_account_id: None,
+            chatgpt_auth_storage_path: None,
+            project_id: None,
+            location: None,
+            custom_headers: None,
+            client_name: None,
+            user_agent: None,
+            http_referer: None,
+            x_title: None,
+            app_categories: None,
+            thinking_level_map: None,
+            decision_fallback: false,
+        }
+    }
+
+    /// Pure protocol driver [`create_provider`] will use for this config.
+    pub fn protocol_driver(&self) -> ProtocolDriver {
+        match self.provider_type {
+            ProviderType::Magpie | ProviderType::OpenAiChatCompletions => {
+                ProtocolDriver::OpenAiChat
+            }
+            ProviderType::OpenAiChatCompletionsCompatible => ProtocolDriver::OpenAiChat,
+            ProviderType::AnthropicMessages => ProtocolDriver::AnthropicMessages,
+            ProviderType::GoogleGeminiGenerateContent => ProtocolDriver::GeminiGenerateContent,
+            ProviderType::ChatgptResponses | ProviderType::OpenAiResponses => {
+                ProtocolDriver::OpenAiResponses
+            }
+            ProviderType::OpenRouter => ProtocolDriver::OpenAiChat,
+            ProviderType::TypesafeEvaluation => ProtocolDriver::DecisionsNative,
+        }
+    }
 }
 
 /// Create an LLM provider from configuration
 pub fn create_provider(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
     match config.provider_type {
         ProviderType::Magpie => {
-            #[cfg(feature = "provider-magpie")]
-            {
-                let mut client = crate::MagpieClient::new(
-                    config.base_url.as_deref(),
-                    config.api_key.as_deref(),
-                    &config.model,
-                );
-                if let Some(map) = config.thinking_level_map {
-                    client = client.with_reasoning_effort_map(map);
-                }
-                if config.decision_fallback {
-                    client = client.with_decision_fallback(true);
-                }
-                Ok(Box::new(client))
-            }
-            #[cfg(not(feature = "provider-magpie"))]
-            {
-                let _ = config;
-                anyhow::bail!(
-                    "Magpie provider requires enabling feature `provider-magpie` on `alan-llm`"
-                )
-            }
+            anyhow::bail!(
+                "Magpie provider is retired by ADR-0064; configure an OpenAI Chat Completions-compatible preset instead"
+            )
         }
         ProviderType::TypesafeEvaluation => {
             anyhow::ensure!(
@@ -665,202 +704,7 @@ pub fn create_provider(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
     }
 }
 
-impl ProviderType {
-    /// Whether this provider type ships a dedicated native calibrated Decisions endpoint.
-    pub fn supports_native_decisions(self) -> bool {
-        matches!(
-            self,
-            ProviderType::Magpie
-                | ProviderType::GoogleGeminiGenerateContent
-                | ProviderType::OpenAiResponses
-                | ProviderType::OpenRouter
-                | ProviderType::TypesafeEvaluation
-        )
-    }
-
-    /// Default decision calibration advertised by this provider type before any
-    /// opt-in `decision_fallback` override on [`ProviderConfig`].
-    pub fn default_decision_calibration(self) -> Option<CalibrationKind> {
-        self.supports_native_decisions()
-            .then_some(CalibrationKind::Calibrated)
-    }
-
-    pub fn capabilities(self) -> ProviderCapabilities {
-        match self {
-            ProviderType::Magpie => ProviderCapabilities {
-                supports_streaming_text: true,
-                supports_streaming_tool_calls: true,
-                supports_provider_response_id: true,
-                supports_provider_response_status: false,
-                supports_reasoning_text: true,
-                supports_reasoning_signature: false,
-                supports_reasoning_effort_control: true,
-                supports_redacted_thinking: false,
-                supports_multimodal_input: true,
-                supports_document_input: false,
-                supports_cached_token_usage: true,
-                supports_server_managed_continuation: false,
-                supports_background_execution: false,
-                supports_retrieve_cancel: false,
-                supports_provider_compaction: false,
-                instruction_role: InstructionRole::System,
-                compatibility_tier: CompatibilityTier::TierBFullFidelityStateless,
-            },
-            ProviderType::GoogleGeminiGenerateContent => ProviderCapabilities {
-                supports_streaming_text: true,
-                supports_streaming_tool_calls: true,
-                supports_provider_response_id: true,
-                supports_provider_response_status: false,
-                supports_reasoning_text: true,
-                supports_reasoning_signature: true,
-                supports_reasoning_effort_control: true,
-                supports_redacted_thinking: false,
-                supports_multimodal_input: true,
-                supports_document_input: true,
-                supports_cached_token_usage: true,
-                supports_server_managed_continuation: false,
-                supports_background_execution: false,
-                supports_retrieve_cancel: false,
-                supports_provider_compaction: false,
-                instruction_role: InstructionRole::System,
-                compatibility_tier: CompatibilityTier::TierBFullFidelityStateless,
-            },
-            ProviderType::ChatgptResponses => ProviderCapabilities {
-                supports_streaming_text: true,
-                supports_streaming_tool_calls: true,
-                supports_provider_response_id: true,
-                supports_provider_response_status: true,
-                supports_reasoning_text: true,
-                supports_reasoning_signature: true,
-                supports_reasoning_effort_control: true,
-                supports_redacted_thinking: false,
-                supports_multimodal_input: false,
-                supports_document_input: false,
-                supports_cached_token_usage: true,
-                supports_server_managed_continuation: false,
-                supports_background_execution: false,
-                supports_retrieve_cancel: false,
-                supports_provider_compaction: false,
-                instruction_role: InstructionRole::ResponsesInstructions,
-                compatibility_tier: CompatibilityTier::TierCBestEffortCompatible,
-            },
-            ProviderType::OpenAiResponses => ProviderCapabilities {
-                supports_streaming_text: true,
-                supports_streaming_tool_calls: true,
-                supports_provider_response_id: true,
-                supports_provider_response_status: true,
-                supports_reasoning_text: true,
-                supports_reasoning_signature: true,
-                supports_reasoning_effort_control: true,
-                supports_redacted_thinking: false,
-                supports_multimodal_input: true,
-                supports_document_input: true,
-                supports_cached_token_usage: true,
-                supports_server_managed_continuation: true,
-                supports_background_execution: true,
-                supports_retrieve_cancel: true,
-                supports_provider_compaction: true,
-                instruction_role: InstructionRole::ResponsesInstructions,
-                compatibility_tier: CompatibilityTier::TierAFullFidelityStateful,
-            },
-            ProviderType::OpenAiChatCompletions => ProviderCapabilities {
-                supports_streaming_text: true,
-                supports_streaming_tool_calls: true,
-                supports_provider_response_id: true,
-                supports_provider_response_status: false,
-                supports_reasoning_text: true,
-                supports_reasoning_signature: false,
-                supports_reasoning_effort_control: true,
-                supports_redacted_thinking: false,
-                supports_multimodal_input: true,
-                supports_document_input: true,
-                supports_cached_token_usage: true,
-                supports_server_managed_continuation: false,
-                supports_background_execution: false,
-                supports_retrieve_cancel: false,
-                supports_provider_compaction: false,
-                instruction_role: InstructionRole::Developer,
-                compatibility_tier: CompatibilityTier::TierBFullFidelityStateless,
-            },
-            ProviderType::OpenAiChatCompletionsCompatible => ProviderCapabilities {
-                supports_streaming_text: true,
-                supports_streaming_tool_calls: true,
-                supports_provider_response_id: false,
-                supports_provider_response_status: false,
-                supports_reasoning_text: false,
-                supports_reasoning_signature: false,
-                supports_reasoning_effort_control: true,
-                supports_redacted_thinking: false,
-                supports_multimodal_input: false,
-                supports_document_input: false,
-                supports_cached_token_usage: false,
-                supports_server_managed_continuation: false,
-                supports_background_execution: false,
-                supports_retrieve_cancel: false,
-                supports_provider_compaction: false,
-                instruction_role: InstructionRole::System,
-                compatibility_tier: CompatibilityTier::TierCBestEffortCompatible,
-            },
-            ProviderType::OpenRouter => ProviderCapabilities {
-                supports_streaming_text: true,
-                supports_streaming_tool_calls: true,
-                supports_provider_response_id: true,
-                supports_provider_response_status: false,
-                supports_reasoning_text: true,
-                supports_reasoning_signature: true,
-                supports_reasoning_effort_control: true,
-                supports_redacted_thinking: false,
-                supports_multimodal_input: true,
-                supports_document_input: false,
-                supports_cached_token_usage: true,
-                supports_server_managed_continuation: false,
-                supports_background_execution: false,
-                supports_retrieve_cancel: false,
-                supports_provider_compaction: false,
-                instruction_role: InstructionRole::System,
-                compatibility_tier: CompatibilityTier::TierCBestEffortCompatible,
-            },
-            ProviderType::TypesafeEvaluation => ProviderCapabilities {
-                supports_streaming_text: false,
-                supports_streaming_tool_calls: false,
-                supports_provider_response_id: false,
-                supports_provider_response_status: false,
-                supports_reasoning_text: false,
-                supports_reasoning_signature: false,
-                supports_reasoning_effort_control: false,
-                supports_redacted_thinking: false,
-                supports_multimodal_input: false,
-                supports_document_input: false,
-                supports_cached_token_usage: false,
-                supports_server_managed_continuation: false,
-                supports_background_execution: false,
-                supports_retrieve_cancel: false,
-                supports_provider_compaction: false,
-                instruction_role: InstructionRole::System,
-                compatibility_tier: CompatibilityTier::TierCBestEffortCompatible,
-            },
-            ProviderType::AnthropicMessages => ProviderCapabilities {
-                supports_streaming_text: true,
-                supports_streaming_tool_calls: true,
-                supports_provider_response_id: true,
-                supports_provider_response_status: false,
-                supports_reasoning_text: true,
-                supports_reasoning_signature: true,
-                supports_reasoning_effort_control: true,
-                supports_redacted_thinking: true,
-                supports_multimodal_input: true,
-                supports_document_input: true,
-                supports_cached_token_usage: true,
-                supports_server_managed_continuation: false,
-                supports_background_execution: false,
-                supports_retrieve_cancel: false,
-                supports_provider_compaction: false,
-                instruction_role: InstructionRole::AnthropicSystem,
-                compatibility_tier: CompatibilityTier::TierBFullFidelityStateless,
-            },
-        }
-    }
-}
+mod capabilities;
 
 #[cfg(test)]
 #[path = "factory_tests.rs"]
