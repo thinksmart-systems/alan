@@ -41,9 +41,14 @@ impl FileBackedApp {
             .git_status
             .as_ref()
             .map_or_else(String::new, |g| format!(" · {}", g.label()));
+        let routing = self
+            .routing
+            .known()
+            .and_then(super::super::routing::RoutingSnapshot::bar_suffix)
+            .map_or_else(String::new, |suffix| format!(" · {suffix}"));
         self.notice = Some(
             format!(
-                "cwd: {} · {project}{git} · {} · {}{usage}",
+                "cwd: {} · {project}{git} · {} · {}{usage}{routing}",
                 self.namespace_cwd.display(),
                 self.model.status(),
                 self.queue.label()

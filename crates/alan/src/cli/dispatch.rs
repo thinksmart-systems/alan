@@ -5,9 +5,10 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+pub use super::routing::{AccountAction, PoolAction, RoleAction};
 use super::{
-    about, account, connection, doctor, fileserver_gdrive, fileserver_github, host, login, man,
-    memory, project, q, reset, skill_authoring, skills, skills_list, trust, update, workflow,
+    about, connection, doctor, fileserver_gdrive, fileserver_github, host, login, man, memory,
+    project, q, reset, routing, skill_authoring, skills, skills_list, trust, update, workflow,
 };
 
 /// Top-level `alan` command-line interface.
@@ -95,6 +96,9 @@ pub enum Commands {
         /// Explicit connection profile id to create or update
         #[arg(long)]
         profile: Option<String>,
+        /// Explicit multi-account id to create, update, or log in
+        #[arg(long, conflicts_with = "profile")]
+        account: Option<String>,
     },
     /// Inspect resolved skills, packages, and exposure state
     Skills {
@@ -320,35 +324,6 @@ pub enum ConnectionDefaultAction {
     Set { profile_id: String },
     /// Clear the default profile for future Agent Processes
     Clear,
-}
-
-/// Routing account subcommands (ADR-0064).
-#[derive(Subcommand)]
-pub enum AccountAction {
-    /// List configured routing accounts
-    List,
-    /// Show one routing account
-    Show { account_id: String },
-}
-
-/// Routing pool subcommands (ADR-0064).
-#[derive(Subcommand)]
-pub enum PoolAction {
-    /// List configured routing pools
-    List,
-    /// Show one routing pool and its candidates
-    Show { pool_id: String },
-}
-
-/// Runtime role binding subcommands (ADR-0064 §4).
-#[derive(Subcommand)]
-pub enum RoleAction {
-    /// List runtime role bindings
-    List,
-    /// Bind a role to `accounts/<account>/call/<model>` or `pools/<pool>`
-    Set { role: String, target: String },
-    /// Withhold a role capability by clearing its bind
-    Clear { role: String },
 }
 
 /// Login flow mode for managed OAuth connection profiles.
@@ -627,14 +602,15 @@ pub async fn dispatch_subcommand(command: Commands) -> Result<Option<LegacyState
             }
         }
         Commands::Connection { action } => dispatch_connection(action).await?,
-        Commands::Account { action } => dispatch_account(action).await?,
-        Commands::Pool { action } => dispatch_pool(action)?,
-        Commands::Role { action } => dispatch_role(action)?,
+        Commands::Account { action } => routing::dispatch_account(action).await?,
+        Commands::Pool { action } => routing::dispatch_pool(action)?,
+        Commands::Role { action } => routing::dispatch_role(action)?,
         Commands::Login {
             provider,
             no_browser,
             profile,
-        } => login::run_login(provider, no_browser, profile).await?,
+            account,
+        } => login::run_login(provider, no_browser, profile.or(account)).await?,
         Commands::Skills { action } => dispatch_skills(action)?,
         Commands::About => about::run()?,
         Commands::Doctor(args) => doctor::run(args)?,
@@ -767,31 +743,6 @@ async fn dispatch_connection(action: ConnectionAction) -> Result<()> {
         ConnectionAction::Remove { profile_id } => {
             connection::run_connection_remove(&profile_id).await?;
         }
-    }
-    Ok(())
-}
-
-async fn dispatch_account(action: AccountAction) -> Result<()> {
-    match action {
-        AccountAction::List => account::run_account_list().await?,
-        AccountAction::Show { account_id } => account::run_account_show(&account_id).await?,
-    }
-    Ok(())
-}
-
-fn dispatch_pool(action: PoolAction) -> Result<()> {
-    match action {
-        PoolAction::List => account::run_pool_list()?,
-        PoolAction::Show { pool_id } => account::run_pool_show(&pool_id)?,
-    }
-    Ok(())
-}
-
-fn dispatch_role(action: RoleAction) -> Result<()> {
-    match action {
-        RoleAction::List => account::run_role_list()?,
-        RoleAction::Set { role, target } => account::run_role_set(&role, &target)?,
-        RoleAction::Clear { role } => account::run_role_clear(&role)?,
     }
     Ok(())
 }

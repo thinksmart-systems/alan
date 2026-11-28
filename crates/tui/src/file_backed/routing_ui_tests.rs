@@ -1,0 +1,118 @@
+use alan_agent_protocol::{
+    ReasoningControls, UiModelBinding, UiModelControlSource, UiModelSnapshot,
+};
+use serde_json::json;
+
+use super::{RoutingProjection, RoutingSnapshot, cooldown_summary, quota_summary};
+use crate::file_backed::FileBackedApp;
+use crate::file_backed::status_panel;
+
+fn app_with_model() -> FileBackedApp {
+    let mut app = FileBackedApp::new("/agent/1".into());
+    let binding = UiModelBinding {
+        profile: "acc1".into(),
+        provider: "openai".into(),
+        model: "gpt-5.4".into(),
+        reasoning: ReasoningControls { effort: None },
+        control_source: UiModelControlSource::AgentConfig,
+    };
+    app.model.apply(
+        "/agent/1",
+        Some(UiModelSnapshot {
+            known: true,
+            process_path: "/proc/1".into(),
+            publication_version: 1,
+            selected_next: Some(binding.clone()),
+            active: Some(binding),
+            ..Default::default()
+        }),
+    );
+    app
+}
+
+fn routing(account: &str) -> RoutingSnapshot {
+    RoutingSnapshot {
+        account: Some(account.into()),
+        model: Some("gpt-5.4".into()),
+        pool: Some("coding".into()),
+        quota: Some("q 5h 42%".into()),
+        cooldown: Some("cool 30s".into()),
+        pin: Some("acc1".into()),
+        cooling: 1,
+        actual_account: Some("acc2".into()),
+        actual_model: Some("gpt-5.4".into()),
+        calibration: Some("Calibrated".into()),
+    }
+}
+
+#[test]
+fn routing_projection_is_owner_scoped() {
+    let mut projection = RoutingProjection::default();
+    projection.apply("/agent/1", Some(routing("acc1")));
+    assert_eq!(projection.known().unwrap().account.as_deref(), Some("acc1"));
+    projection.apply("/agent/2", None);
+    assert!(projection.known().is_none());
+}
+
+#[test]
+fn status_bar_shows_pool_account_quota_and_cooldown() {
+    let mut app = app_with_model();
+    app.routing.apply("/agent/1", Some(routing("acc1")));
+    let row = crate::file_backed::status_bar::row1_line(&app, 200).to_string();
+    assert!(row.contains("acc1/gpt-5.4"), "{row}");
+    assert!(row.contains("pool coding"), "{row}");
+    assert!(row.contains("q 5h 42%"), "{row}");
+    assert!(row.contains("cool 30s"), "{row}");
+}
+
+#[test]
+fn status_panel_shows_active_routing_and_actual_provenance() {
+    let mut app = app_with_model();
+    app.routing.apply("/agent/1", Some(routing("acc1")));
+    let text = status_panel::build_rows(&app)
+        .into_iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("Connection & Model"), "{text}");
+    assert!(
+        text.contains("routing     pool coding · acc1 · gpt-5.4 · pin acc1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("quota       q 5h 42% · cool 30s · 1 cooling"),
+        "{text}"
+    );
+    assert!(
+        text.contains("actual acc2 / gpt-5.4 · Calibrated"),
+        "{text}"
+    );
+}
+
+#[test]
+fn quota_and_cooldown_summaries_are_honest() {
+    let unknown = json!({"quota": {"availability": "unknown", "windows": []}});
+    assert_eq!(quota_summary(&unknown), "q unknown");
+    let percent = json!({
+        "quota": {
+            "availability": "reported",
+            "windows": [{"id": "5h", "unit": "percent", "remaining": 42.0}]
+        }
+    });
+    assert_eq!(quota_summary(&percent), "q 5h 42%");
+    let inactive = json!({"cooldown": {"active": false}});
+    assert_eq!(cooldown_summary(&inactive), "cool none");
+    let active = json!({"cooldown": {"active": true, "remaining_secs": 30}});
+    assert_eq!(cooldown_summary(&active), "cool 30s");
+}
+
+#[test]
+fn routing_suffix_omits_empty_fields() {
+    let mut snapshot = routing("acc1");
+    snapshot.pool = None;
+    snapshot.cooldown = Some("cool none".into());
+    assert_eq!(snapshot.bar_suffix().as_deref(), Some("q 5h 42%"));
+    let empty = RoutingSnapshot::default();
+    assert!(empty.bar_suffix().is_none());
+    assert!(empty.provenance_line().is_none());
+}

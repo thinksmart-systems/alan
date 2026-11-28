@@ -197,10 +197,15 @@ where
                 .await;
             }
             runtime.machine.record_guardian_review(false);
-            let snap = runtime.machine.record_system1_allow(
+            runtime.machine.record_system1_allow(
                 profile_name_from_source(&evaluator_source),
                 Some(assessment.model.clone()),
                 map_calibration(assessment.calibration),
+            );
+            let snap = runtime.machine.set_system1_actual_provenance(
+                assessment.actual_account.clone(),
+                Some(assessment.provider.clone()),
+                Some(assessment.model.clone()),
             );
             publish_system1_snapshot(&runtime.agent_files, &snap).await;
             record_smart_rollout(
@@ -220,10 +225,15 @@ where
             triggered_dimensions,
         } => {
             let tripped = runtime.machine.record_guardian_review(true);
-            let snap = runtime.machine.record_system1_deny(
+            runtime.machine.record_system1_deny(
                 profile_name_from_source(&evaluator_source),
                 Some(assessment.model.clone()),
                 map_calibration(assessment.calibration),
+            );
+            let snap = runtime.machine.set_system1_actual_provenance(
+                assessment.actual_account.clone(),
+                Some(assessment.provider.clone()),
+                Some(assessment.model.clone()),
             );
             publish_system1_snapshot(&runtime.agent_files, &snap).await;
             let meta = json!({
@@ -256,10 +266,15 @@ where
             }
         }
         SmartRubricDecision::EscalateToSystem2 { reason } => {
-            let snap = runtime.machine.record_system1_escalation(
+            runtime.machine.record_system1_escalation(
                 profile_name_from_source(&evaluator_source),
                 Some(assessment.model.clone()),
                 map_calibration(assessment.calibration),
+            );
+            let snap = runtime.machine.set_system1_actual_provenance(
+                assessment.actual_account.clone(),
+                Some(assessment.provider.clone()),
+                Some(assessment.model.clone()),
             );
             publish_system1_snapshot(&runtime.agent_files, &snap).await;
             handle_system2_escalation(
@@ -442,10 +457,15 @@ where
     F: std::future::Future<Output = ()>,
 {
     if record_escalation {
-        let snap = runtime.machine.record_system1_escalation(
+        runtime.machine.record_system1_escalation(
             profile_name_from_source(evaluator_source),
             Some(assessment.model.clone()),
             map_calibration(assessment.calibration),
+        );
+        let snap = runtime.machine.set_system1_actual_provenance(
+            assessment.actual_account.clone(),
+            Some(assessment.provider.clone()),
+            Some(assessment.model.clone()),
         );
         publish_system1_snapshot(&runtime.agent_files, &snap).await;
     }

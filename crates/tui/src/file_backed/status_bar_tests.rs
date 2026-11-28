@@ -902,6 +902,9 @@ async fn system1_projection_reads_agentfs_and_renders_ctrl_t_status_panel_withou
         budget_extensions: 0,
         evaluator_profile: Some("fallback-prof".into()),
         evaluator_model: None,
+        actual_account: None,
+        actual_provider: None,
+        actual_model: None,
         calibration: UiSystem1Calibration::Uncalibrated,
     };
     app.system1.apply(&owner, Some(uncal));

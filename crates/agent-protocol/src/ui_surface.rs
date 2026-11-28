@@ -322,6 +322,15 @@ pub struct UiSystem1Snapshot {
     pub evaluator_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluator_model: Option<String>,
+    /// Actual account that served the last routed evaluation (failover provenance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_account: Option<String>,
+    /// Actual provider that served the last routed evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_provider: Option<String>,
+    /// Actual model that served the last routed evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_model: Option<String>,
     #[serde(default)]
     pub calibration: UiSystem1Calibration,
 }
@@ -337,6 +346,9 @@ impl UiSystem1Snapshot {
             budget_extensions: 0,
             evaluator_profile: None,
             evaluator_model: None,
+            actual_account: None,
+            actual_provider: None,
+            actual_model: None,
             calibration: UiSystem1Calibration::Unavailable,
         }
     }

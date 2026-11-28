@@ -169,6 +169,7 @@ fn login_subcommand_and_no_auto_mount_flag_parse_cleanly() {
             provider: Some(_),
             no_browser: true,
             profile: None,
+            account: None,
         })
     ));
 

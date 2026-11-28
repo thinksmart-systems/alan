@@ -367,10 +367,15 @@ where
                 return Ok(false);
             }
             let updated = budget.snapshot().await;
-            let sys1 = state.machine.record_system1_budget_extension(
+            state.machine.record_system1_budget_extension(
                 profile_name_from_source(&source),
                 Some(assessment.model.clone()),
                 map_calibration(assessment.calibration),
+            );
+            let sys1 = state.machine.set_system1_actual_provenance(
+                None,
+                Some(assessment.provider.clone()),
+                Some(assessment.model.clone()),
             );
             publish_system1_snapshot(&files, &sys1).await;
             super::publish_state(state).await;
@@ -394,10 +399,15 @@ where
             Ok(true)
         }
         ProgressDecision::Escalate { reason } => {
-            let sys1 = state.machine.record_system1_escalation(
+            state.machine.record_system1_escalation(
                 profile_name_from_source(&source),
                 Some(assessment.model.clone()),
                 map_calibration(assessment.calibration),
+            );
+            let sys1 = state.machine.set_system1_actual_provenance(
+                None,
+                Some(assessment.provider.clone()),
+                Some(assessment.model.clone()),
             );
             publish_system1_snapshot(&files, &sys1).await;
             record_rollout(

@@ -10,6 +10,7 @@ enum Kind {
     Usage,
     Budget,
     System1,
+    Routing,
 }
 
 pub(super) enum Snapshot {
@@ -18,6 +19,7 @@ pub(super) enum Snapshot {
     Usage(Option<alan_agent_protocol::UiUsageSnapshot>),
     Budget(Option<alan_agent_protocol::UiBudgetSnapshot>),
     System1(Option<alan_agent_protocol::UiSystem1Snapshot>),
+    Routing(Option<routing::RoutingSnapshot>),
 }
 
 pub(super) struct Readers {
@@ -26,6 +28,7 @@ pub(super) struct Readers {
     pub usage: Request,
     pub budget: Request,
     pub system1: Request,
+    pub routing: Request,
 }
 
 impl Readers {
@@ -39,7 +42,8 @@ impl Readers {
             skills: start(shell.clone(), false, tx.clone(), jobs),
             usage: start_usage(shell.clone(), tx.clone(), jobs),
             budget: start_budget(shell.clone(), tx.clone(), jobs),
-            system1: start_system1(shell, tx, jobs),
+            system1: start_system1(shell.clone(), tx.clone(), jobs),
+            routing: start_routing(shell, tx, jobs),
         }
     }
 
@@ -59,13 +63,17 @@ impl Readers {
         if !app.system1.owner.is_empty() {
             request(&self.system1, app.system1.owner.clone());
         }
+        if !app.routing.owner.is_empty() {
+            request(&self.routing, app.routing.owner.clone());
+        }
     }
 
     pub(super) fn handle_event(&self, app: &mut FileBackedApp, event: FileBackedEvent) {
         match event {
             FileBackedEvent::ModelChanged { owner } => {
                 if owner == app.model.owner {
-                    request(&self.model, owner);
+                    request(&self.model, owner.clone());
+                    request(&self.routing, owner);
                 }
             }
             FileBackedEvent::ModelUnavailable { owner } => {
@@ -111,7 +119,8 @@ impl Readers {
             }
             FileBackedEvent::System1Changed { owner } => {
                 if owner == app.system1.owner {
-                    request(&self.system1, owner);
+                    request(&self.system1, owner.clone());
+                    request(&self.routing, owner);
                 }
             }
             FileBackedEvent::System1Unavailable { owner } => {
@@ -132,6 +141,7 @@ impl Readers {
                     Snapshot::Usage(_) => &self.usage,
                     Snapshot::Budget(_) => &self.budget,
                     Snapshot::System1(_) => &self.system1,
+                    Snapshot::Routing(_) => &self.routing,
                 };
                 apply(app, req, revision, &owner, snapshot);
             }
@@ -184,6 +194,14 @@ pub(super) fn start_system1(
     start_kind(shell, Kind::System1, tx, jobs)
 }
 
+pub(super) fn start_routing(
+    shell: alan_shell::Shell,
+    tx: tokio::sync::mpsc::Sender<FileBackedEvent>,
+    jobs: &mut tokio::task::JoinSet<()>,
+) -> Request {
+    start_kind(shell, Kind::Routing, tx, jobs)
+}
+
 fn start_kind(
     shell: alan_shell::Shell,
     kind: Kind,
@@ -203,6 +221,7 @@ fn start_kind(
                 Kind::Usage => Snapshot::Usage(usage::read_usage(&shell, &owner).await),
                 Kind::Budget => Snapshot::Budget(budget::read_budget(&shell, &owner).await),
                 Kind::System1 => Snapshot::System1(system1::read_system1(&shell, &owner).await),
+                Kind::Routing => Snapshot::Routing(routing::read_routing(&shell, &owner).await),
             };
             if tx
                 .send(FileBackedEvent::ObservationRead {
@@ -253,6 +272,10 @@ pub(super) fn apply(
         }
         Snapshot::System1(snapshot) if app.system1.owner == owner => {
             app.system1.apply(owner, snapshot);
+            refresh_status_modal_if_open(app);
+        }
+        Snapshot::Routing(snapshot) if app.routing.owner == owner => {
+            app.routing.apply(owner, snapshot);
             refresh_status_modal_if_open(app);
         }
         _ => {}

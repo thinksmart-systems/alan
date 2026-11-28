@@ -35,12 +35,12 @@ Every new or refactored `.rs` file MUST stay strictly under 1000 lines.
 ## Slice 5 (`F1-13`, `crates/agent-engine`, `crates/alan`, `crates/tui`, docs): Engine Simplification, CLI/TUI & Final Purge
 
 - [x] 5.1 Simplify `crates/agent-engine/src/runtime/smart_approval.rs` (and `tier2_fallback.rs` / `model_binding.rs`) to consume `/mnt/llm/system1` directly via namespace files, preserving calibration-aware gates, actual provenance, and fail-closed behavior when `/mnt/llm/system1` is unbound or errors.
-- [ ] 5.2 Add `alan account`, `alan pool`, and `alan role` CLI surfaces in `crates/alan`, updating `alan login` and `alan doctor` for multi-account OAuth/API credentials, pool health, and role bindings.
-- [ ] 5.3 Update `crates/tui` status bar and `/model` UI to display active pool/account, quota/cooldown summary, and actual failover provenance (`actual_account`, `actual_model`, `calibration`).
+- [x] 5.2 Add `alan account`, `alan pool`, and `alan role` CLI surfaces in `crates/alan`, updating `alan login` and `alan doctor` for multi-account OAuth/API credentials, pool health, and role bindings.
+- [x] 5.3 Update `crates/tui` status bar and `/model` UI to display active pool/account, quota/cooldown summary, and actual failover provenance (`actual_account`, `actual_model`, `calibration`).
 - [x] 5.4 Purge all remaining `magpie`, `Magpie`, `MAGPIE`, and `provider-magpie` references across `Cargo.toml`, workspace crates, scripts, `CONTEXT.md`, `openspec/changes/qualify-personal-daily-development/roadmap.md`, and `docs/`.
 
 ## Verification, PR Review & Archive Readiness
 
-- [ ] 6.1 Run `just quality` and workspace/cross-target checks after all five slices land and verify every touched `.rs` file is `< 1000` lines.
-- [ ] 6.2 Run `openspec validate --strict add-file-native-provider-routing` and confirm zero errors or warnings.
+- [x] 6.1 Run `just quality` and workspace/cross-target checks after all five slices land and verify every touched `.rs` file is `< 1000` lines.
+- [x] 6.2 Run `openspec validate --strict add-file-native-provider-routing` and confirm zero errors or warnings.
 - [ ] 6.3 Sync delta specs from `openspec/changes/add-file-native-provider-routing/specs/` into canonical `openspec/specs/` upon PR merge and archive to `openspec/changes/archive/YYYY-MM-DD-add-file-native-provider-routing/`.
