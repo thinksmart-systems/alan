@@ -113,10 +113,7 @@ pub(super) struct CatalogDiscoveryContext {
 pub(crate) fn needs_live_catalog_discovery(provider: LlmProvider) -> bool {
     matches!(
         provider,
-        LlmProvider::Chatgpt
-            | LlmProvider::Magpie
-            | LlmProvider::OpenRouter
-            | LlmProvider::GoogleGeminiGenerateContent
+        LlmProvider::Chatgpt | LlmProvider::OpenRouter | LlmProvider::GoogleGeminiGenerateContent
     )
 }
 
@@ -143,12 +140,10 @@ pub(crate) fn build_published_catalog(
                 engine_catalog: Some(Arc::new(engine_catalog)),
             })
         }
-        LlmProvider::Magpie | LlmProvider::OpenRouter if !models.is_empty() => {
-            Some(PublishedCatalog {
-                models,
-                engine_catalog: None,
-            })
-        }
+        LlmProvider::OpenRouter if !models.is_empty() => Some(PublishedCatalog {
+            models,
+            engine_catalog: None,
+        }),
         _ => None,
     }
 }

@@ -5,6 +5,8 @@ mod catalog_tests;
 mod process_binding_tests;
 #[path = "startup_persist_tests.rs"]
 mod startup_persist_tests;
+#[path = "store_tests.rs"]
+mod store_tests;
 #[path = "vertex_catalog_tests.rs"]
 mod vertex_catalog_tests;
 use alan_agent_engine::LlmProvider as ProviderId;

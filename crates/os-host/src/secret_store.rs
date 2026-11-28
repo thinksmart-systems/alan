@@ -264,13 +264,10 @@ pub fn apply_profile_to_config(
         return Ok(resolved);
     }
     if resolved.provider == LlmProvider::Magpie {
-        if let Some(credential_id) = resolved.credential_id.as_deref() {
-            config.magpie_api_key = secret_store
-                .load(credential_id)?
-                .map(|key| key.trim().to_string())
-                .filter(|key| !key.is_empty());
-        }
-        return Ok(resolved);
+        anyhow::bail!(
+            "Profile `{}` uses retired provider `magpie`",
+            resolved.profile_id
+        );
     }
     let Some(credential_id) = resolved.credential_id.as_deref() else {
         anyhow::bail!("Profile `{}` is missing a credential", resolved.profile_id);
@@ -292,8 +289,11 @@ pub fn apply_profile_to_config(
         }
         LlmProvider::OpenRouter => config.openrouter_api_key = Some(api_key),
         LlmProvider::AnthropicMessages => config.anthropic_messages_api_key = Some(api_key),
-        LlmProvider::Chatgpt | LlmProvider::GoogleGeminiGenerateContent | LlmProvider::Magpie => {
+        LlmProvider::Chatgpt | LlmProvider::GoogleGeminiGenerateContent => {
             unreachable!()
+        }
+        LlmProvider::Magpie => {
+            unreachable!("retired provider is rejected before credential projection")
         }
     }
     Ok(resolved)
@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn host_projection_supports_magpie_optional_key_and_vertex_express_key() {
+    fn host_projection_supports_vertex_express_key_and_rejects_retired_magpie() {
         let temp = tempfile::tempdir().unwrap();
         let store = SecretStore::from_directory(temp.path()).unwrap();
         store.save("vertex-express", "vk-secret").unwrap();
@@ -560,45 +560,20 @@ mod tests {
                     backend: default_credential_backend(CredentialKind::SecretString).to_string(),
                 },
             )]),
-            profiles: BTreeMap::from([
-                (
-                    "magpie-local".to_string(),
-                    ConnectionProfile {
-                        provider: LlmProvider::Magpie,
-                        label: None,
-                        credential_id: None,
-                        created_at: "2026-01-01T00:00:00Z".parse().unwrap(),
-                        updated_at: "2026-01-01T00:00:00Z".parse().unwrap(),
-                        source: "managed".to_string(),
-                        settings: BTreeMap::new(),
-                    },
-                ),
-                (
-                    "vertex-express".to_string(),
-                    ConnectionProfile {
-                        provider: LlmProvider::GoogleGeminiGenerateContent,
-                        label: None,
-                        credential_id: Some("vertex-express".to_string()),
-                        created_at: "2026-01-01T00:00:00Z".parse().unwrap(),
-                        updated_at: "2026-01-01T00:00:00Z".parse().unwrap(),
-                        source: "managed".to_string(),
-                        settings: BTreeMap::new(),
-                    },
-                ),
-            ]),
+            profiles: BTreeMap::from([(
+                "vertex-express".to_string(),
+                ConnectionProfile {
+                    provider: LlmProvider::GoogleGeminiGenerateContent,
+                    label: None,
+                    credential_id: Some("vertex-express".to_string()),
+                    created_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                    updated_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                    source: "managed".to_string(),
+                    settings: BTreeMap::new(),
+                },
+            )]),
             ..ConnectionsFile::default()
         };
-
-        let mut magpie_config = Config::default();
-        apply_profile_to_config(
-            &connections,
-            Some("magpie-local"),
-            &store,
-            &mut magpie_config,
-        )
-        .unwrap();
-        assert_eq!(magpie_config.llm_provider, LlmProvider::Magpie);
-        assert_eq!(magpie_config.magpie_api_key, None);
 
         let mut vertex_config = Config::default();
         apply_profile_to_config(

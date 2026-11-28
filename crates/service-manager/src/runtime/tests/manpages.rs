@@ -50,13 +50,7 @@ async fn standard_namespace_mounts_real_adr0061_manpages_at_man() {
     }
 
     let conn1 = String::from_utf8(shell.cat("/man/1/connection").await.unwrap()).unwrap();
-    for provider in [
-        "magpie",
-        "openai_responses",
-        "chatgpt",
-        "vertex",
-        "openrouter",
-    ] {
+    for provider in ["openai_responses", "chatgpt", "vertex", "openrouter"] {
         assert!(
             conn1.contains(provider),
             "missing provider {provider}: {conn1}"

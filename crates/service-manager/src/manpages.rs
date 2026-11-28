@@ -275,7 +275,6 @@ SYNOPSIS
   alan connection remove <PROFILE_ID>
 
 FIRST-PARTY PROVIDERS (ADR-0061)
-  magpie                local/self-hosted gateway (keyless by default)
   openai_responses      OpenAI Responses API
   chatgpt               Sign in with ChatGPT (plan & credits OAuth)
   vertex                Google Cloud Vertex AI (Google OAuth / ADC / Express Mode)

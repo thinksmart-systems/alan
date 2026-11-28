@@ -578,6 +578,14 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
             let attempt = async {
                 if unit.name == "local-entry" {
                     mount_service_handles(&system_namespace, &srvfs).await?;
+                    // Bind runtime roles before the Local Entry unit snapshots the
+                    // system namespace so the interactive login namespace exposes
+                    // the same `/mnt/llm/{default,system1,system2}` roles.
+                    crate::connection::roles::apply_role_binds(
+                        &system_namespace,
+                        llmfs.clone(),
+                        &connection_service.role_bindings(),
+                    );
                 }
                 let extra_mounts: &[_] = if unit.name == "local-entry" {
                     &caller_mnt_mounts
@@ -693,6 +701,14 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
     }
 
     mount_service_handles(&system_namespace, &srvfs).await?;
+    // Project configured runtime roles (`default`, `system1`, `system2`) onto
+    // `/mnt/llm/<role>` by namespace bind. Unbound roles are omitted, which
+    // withholds that capability (the path resolves NotFound in the shared tree).
+    crate::connection::roles::apply_role_binds(
+        &system_namespace,
+        llmfs.clone(),
+        &connection_service.role_bindings(),
+    );
     let local_entry = local_entry.context("Local Entry Boot Unit did not start")?;
     let root_unit = manifest
         .get("root-agent")

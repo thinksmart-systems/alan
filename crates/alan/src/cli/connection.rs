@@ -765,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn first_party_catalog_has_only_four_official_providers_and_demotes_anthropic() {
+    fn first_party_catalog_has_only_official_providers_and_demotes_anthropic() {
         let builtins: Vec<LlmProvider> = first_party_provider_catalog()
             .iter()
             .map(|d| d.provider_id)
@@ -773,7 +773,6 @@ mod tests {
         assert_eq!(
             builtins,
             vec![
-                LlmProvider::Magpie,
                 LlmProvider::OpenAiResponses,
                 LlmProvider::Chatgpt,
                 LlmProvider::GoogleGeminiGenerateContent,
@@ -781,7 +780,6 @@ mod tests {
             ]
         );
         assert!(!ConnectionsFile::profile_descriptor(LlmProvider::AnthropicMessages).first_party);
-        assert!(ConnectionsFile::profile_descriptor(LlmProvider::Magpie).credential_optional);
     }
 
     #[test]

@@ -45,7 +45,6 @@ const RESERVED_FILESERVER_IDS: &[&str] = &[
     "mem",
 ];
 const FIRST_PARTY_PROVIDER_IDS: &[&str] = &[
-    "magpie",
     "openai_responses",
     "chatgpt",
     "google_gemini_generate_content",

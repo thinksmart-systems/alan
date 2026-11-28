@@ -372,8 +372,8 @@ async fn slow_discovery_does_not_block_published_observation_or_publish_into_rep
 }
 
 #[tokio::test]
-async fn magpie_and_openrouter_live_catalogs_and_static_provider_catalogs_publish_cleanly() {
-    for provider in [ProviderId::Magpie, ProviderId::OpenRouter] {
+async fn openrouter_live_catalogs_and_static_provider_catalogs_publish_cleanly() {
+    for provider in [ProviderId::OpenRouter] {
         let factory = Arc::new(CatalogFactory::default());
         *factory.account.lock().unwrap() = None;
         *factory.models.lock().unwrap() = Some(vec![model("live-model-1"), model("live-model-2")]);
@@ -601,19 +601,15 @@ impl LlmClientFactory for MultiProviderCatalogFactory {
                 Some("acct-1".to_string()),
                 "chatgpt",
             ),
-            ProviderId::Magpie => (
+            ProviderId::OpenRouter => (
                 Some(vec![ProviderModel {
-                    slug: "auto/deepseek-v4.1-flash".to_string(),
+                    slug: "moonshotai/kimi-k2.6".to_string(),
                     context_window_tokens: 1_048_576,
-                    supported_reasoning_efforts: vec![
-                        ReasoningEffort::Low,
-                        ReasoningEffort::High,
-                        ReasoningEffort::Max,
-                    ],
+                    supported_reasoning_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
                     default_reasoning_effort: Some(ReasoningEffort::High),
                 }]),
                 None,
-                "magpie",
+                "openrouter",
             ),
             _ => (None, None, "mock"),
         };
@@ -723,59 +719,70 @@ async fn root_profile_switch_redirects_after_live_login_publishes_all_profiles_a
     let initial_captured = root.capture_initial().await.unwrap().unwrap();
     assert_eq!(initial_captured.identity.profile, "chatgpt-main");
 
-    let mut magpie = profile();
-    magpie.provider = ProviderId::Magpie;
-    magpie.credential_id = None;
-    magpie.settings = crate::connection_profile::normalize_profile_settings(
-        ProviderId::Magpie,
-        &BTreeMap::from([
-            ("base_url".into(), "http://127.0.0.1:3425/v1".into()),
-            ("model".into(), "auto/deepseek-v4.1-flash".into()),
-        ]),
+    initial.credentials.insert(
+        "openrouter-main".into(),
+        crate::connection_profile::ConnectionCredential {
+            kind: crate::connection_profile::CredentialKind::SecretString,
+            provider_family: ProviderId::OpenRouter,
+            label: "OpenRouter".into(),
+            backend: crate::connection_profile::default_credential_backend(
+                crate::connection_profile::CredentialKind::SecretString,
+            )
+            .into(),
+        },
     );
-    initial.profiles.insert("magpie-main".into(), magpie);
-    initial.default_profile = Some("magpie-main".into());
+    let mut openrouter = profile();
+    openrouter.provider = ProviderId::OpenRouter;
+    openrouter.credential_id = Some("openrouter-main".into());
+    openrouter.settings = crate::connection_profile::normalize_profile_settings(
+        ProviderId::OpenRouter,
+        &BTreeMap::from([("model".into(), "moonshotai/kimi-k2.6".into())]),
+    );
+    initial
+        .profiles
+        .insert("openrouter-main".into(), openrouter);
+    initial.default_profile = Some("openrouter-main".into());
     initial.save_to_path(&conn_path).unwrap();
     service.reload_connections().await.unwrap();
     service.wait_for_catalog_discovery().await;
 
     assert!(
         child
-            .capture(Some("magpie-main::auto/deepseek-v4.1-flash"))
+            .capture(Some("openrouter-main::moonshotai/kimi-k2.6"))
             .await
             .is_err()
     );
 
-    let magpie_captured = root
-        .capture(Some("magpie-main::auto/deepseek-v4.1-flash"))
+    let openrouter_captured = root
+        .capture(Some("openrouter-main::moonshotai/kimi-k2.6"))
         .await
         .unwrap();
-    assert_eq!(magpie_captured.identity.profile, "magpie-main");
-    assert_eq!(magpie_captured.identity.model, "auto/deepseek-v4.1-flash");
+    assert_eq!(openrouter_captured.identity.profile, "openrouter-main");
+    assert_eq!(openrouter_captured.identity.model, "moonshotai/kimi-k2.6");
     assert_eq!(
-        magpie_captured.config.effective_context_window_tokens(),
+        openrouter_captured.config.effective_context_window_tokens(),
         1_048_576
     );
 
     let cat = root.catalog().await.unwrap();
-    assert_eq!(cat["profile"], "magpie-main");
+    assert_eq!(cat["profile"], "openrouter-main");
     let profile_ids: Vec<&str> = cat["profiles"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|p| p["profile"].as_str())
         .collect();
-    assert_eq!(profile_ids, vec!["magpie-main", "chatgpt-main"]);
+    assert_eq!(profile_ids, vec!["openrouter-main", "chatgpt-main"]);
 
     let back_to_gpt = root.capture(Some("chatgpt-main::gpt-5.4")).await.unwrap();
     assert_eq!(back_to_gpt.identity.profile, "chatgpt-main");
     assert_eq!(back_to_gpt.identity.model, "gpt-5.4");
     assert_eq!(
-        root.restore(&magpie_captured.identity)
+        root.restore(&openrouter_captured.identity)
             .await
             .unwrap()
             .identity,
-        magpie_captured.identity
+        openrouter_captured.identity
     );
 
     ConnectionsFile::default().save_to_path(&conn_path).unwrap();

@@ -138,17 +138,25 @@ fn write_two_profile_connections(conn_path: &std::path::Path) -> ConnectionsFile
     );
     file.profiles.insert("chatgpt-main".into(), chatgpt);
 
-    let mut magpie = profile();
-    magpie.provider = ProviderId::Magpie;
-    magpie.credential_id = None;
-    magpie.settings = crate::connection_profile::normalize_profile_settings(
-        ProviderId::Magpie,
-        &BTreeMap::from([
-            ("base_url".into(), "http://127.0.0.1:3425/v1".into()),
-            ("model".into(), "auto/deepseek-v4".into()),
-        ]),
+    let openrouter_kind =
+        ConnectionsFile::profile_descriptor(ProviderId::OpenRouter).credential_kind;
+    file.credentials.insert(
+        "openrouter-cred".into(),
+        crate::connection_profile::ConnectionCredential {
+            kind: openrouter_kind,
+            provider_family: ProviderId::OpenRouter,
+            label: "OpenRouter".into(),
+            backend: crate::connection_profile::default_credential_backend(openrouter_kind).into(),
+        },
     );
-    file.profiles.insert("magpie-main".into(), magpie);
+    let mut openrouter = profile();
+    openrouter.provider = ProviderId::OpenRouter;
+    openrouter.credential_id = Some("openrouter-cred".into());
+    openrouter.settings = crate::connection_profile::normalize_profile_settings(
+        ProviderId::OpenRouter,
+        &BTreeMap::from([("model".into(), "auto/deepseek-v4".into())]),
+    );
+    file.profiles.insert("openrouter-main".into(), openrouter);
     file.default_profile = Some("chatgpt-main".into());
     file.save_to_path(conn_path).unwrap();
     file
@@ -173,7 +181,7 @@ async fn slow_remote_catalog_discovery_does_not_block_boot_and_populates_concurr
         Some(vec![sample_model("gpt-5.3-codex"), sample_model("gpt-5.4")]),
     );
     factory.models_by_profile.lock().unwrap().insert(
-        "magpie-main".into(),
+        "openrouter-main".into(),
         Some(vec![
             sample_model("auto/deepseek-v4"),
             sample_model("auto/qwen-3.5"),
@@ -208,9 +216,10 @@ async fn slow_remote_catalog_discovery_does_not_block_boot_and_populates_concurr
     assert_eq!(chatgpt_doc["source"], "live");
     assert_eq!(chatgpt_doc["models"].as_array().unwrap().len(), 2);
 
-    let magpie_doc = read_llmfs_json(&llmfs, "/mnt/llm/connections/magpie-main/models").await;
-    assert_eq!(magpie_doc["source"], "live");
-    assert_eq!(magpie_doc["models"].as_array().unwrap().len(), 2);
+    let openrouter_doc =
+        read_llmfs_json(&llmfs, "/mnt/llm/connections/openrouter-main/models").await;
+    assert_eq!(openrouter_doc["source"], "live");
+    assert_eq!(openrouter_doc["models"].as_array().unwrap().len(), 2);
 
     // Disk cache is written alongside connections.toml without any secrets.
     let cache_path = cache_path_for_metadata(&conn_path);
@@ -238,7 +247,7 @@ async fn warm_disk_cache_hydrates_immediately_before_network_and_respects_accoun
         Some(vec![sample_model("gpt-5.3-codex"), sample_model("gpt-5.4")]),
     );
     factory_cold.models_by_profile.lock().unwrap().insert(
-        "magpie-main".into(),
+        "openrouter-main".into(),
         Some(vec![sample_model("auto/deepseek-v4")]),
     );
 
@@ -275,7 +284,7 @@ async fn warm_disk_cache_hydrates_immediately_before_network_and_respects_accoun
         ]),
     );
     factory_warm.models_by_profile.lock().unwrap().insert(
-        "magpie-main".into(),
+        "openrouter-main".into(),
         Some(vec![sample_model("auto/deepseek-v4")]),
     );
 
@@ -391,7 +400,7 @@ async fn root_model_selection_persists_across_restarts_while_child_and_restore_d
         Some(vec![sample_model("gpt-5.3-codex"), sample_model("gpt-5.4")]),
     );
     factory.models_by_profile.lock().unwrap().insert(
-        "magpie-main".into(),
+        "openrouter-main".into(),
         Some(vec![
             sample_model("auto/deepseek-v4"),
             sample_model("auto/qwen-3.5"),
@@ -494,19 +503,19 @@ async fn root_model_selection_persists_across_restarts_while_child_and_restore_d
     // 3. Root cross-profile `profile::model` selection persists both default_profile and model
     //    when confirmed via persist_selection().
     let mut root_cross = root
-        .capture(Some("magpie-main::auto/qwen-3.5"))
+        .capture(Some("openrouter-main::auto/qwen-3.5"))
         .await
         .unwrap();
-    assert_eq!(root_cross.identity.profile, "magpie-main");
+    assert_eq!(root_cross.identity.profile, "openrouter-main");
     assert_eq!(root_cross.identity.model, "auto/qwen-3.5");
     root.persist_selection(&mut root_cross).await;
     let on_disk_cross = ConnectionsFile::load_from_path(&conn_path).unwrap().0;
     assert_eq!(
         on_disk_cross.default_profile.as_deref(),
-        Some("magpie-main")
+        Some("openrouter-main")
     );
     assert_eq!(
-        on_disk_cross.profiles["magpie-main"].settings["model"],
+        on_disk_cross.profiles["openrouter-main"].settings["model"],
         "auto/qwen-3.5"
     );
 
@@ -516,10 +525,10 @@ async fn root_model_selection_persists_across_restarts_while_child_and_restore_d
     let on_disk_after_restore = ConnectionsFile::load_from_path(&conn_path).unwrap().0;
     assert_eq!(
         on_disk_after_restore.default_profile.as_deref(),
-        Some("magpie-main")
+        Some("openrouter-main")
     );
     assert_eq!(
-        on_disk_after_restore.profiles["magpie-main"].settings["model"],
+        on_disk_after_restore.profiles["openrouter-main"].settings["model"],
         "auto/qwen-3.5"
     );
 
@@ -538,7 +547,7 @@ async fn root_model_selection_persists_across_restarts_while_child_and_restore_d
         .await
         .unwrap();
     let default_profile = restarted.default_profile().unwrap();
-    assert_eq!(default_profile, "magpie-main");
+    assert_eq!(default_profile, "openrouter-main");
     let restarted_root = ProcessConnection {
         service: restarted,
         profile: default_profile,
@@ -550,7 +559,7 @@ async fn root_model_selection_persists_across_restarts_while_child_and_restore_d
         selected_profile: std::sync::Mutex::new(None),
     };
     let booted = restarted_root.capture_initial().await.unwrap().unwrap();
-    assert_eq!(booted.identity.profile, "magpie-main");
+    assert_eq!(booted.identity.profile, "openrouter-main");
     assert_eq!(booted.identity.model, "auto/qwen-3.5");
 }
 
@@ -573,7 +582,7 @@ async fn cold_boot_initial_callable_reconciles_live_catalog_metadata_after_backg
         Some(vec![sample_model("gpt-5.3-codex"), sample_model("gpt-5.4")]),
     );
     factory.models_by_profile.lock().unwrap().insert(
-        "magpie-main".into(),
+        "openrouter-main".into(),
         Some(vec![sample_model("auto/deepseek-v4")]),
     );
 

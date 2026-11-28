@@ -31,6 +31,7 @@ pub use boot_unit::{
     BootDescriptor, BootManifest, BootMount, BootUnit, MountAccess, RestartPolicy,
     SupervisionStrategy,
 };
+pub use connection::store::{CooldownRecord, RoleTarget, RolesFile};
 pub use connection::{
     ConnectionService, NativeConnectionAction, NativeConnectionRequest, NativeConnectionResponse,
     provider_packages,

@@ -27,10 +27,10 @@ Every new or refactored `.rs` file MUST stay strictly under 1000 lines.
 
 ## Slice 4 (`F1-12`, `crates/service-manager`, `crates/os-host`): Directory Store, `QuotaRefresher` & Role Namespace `bind`
 
-- [ ] 4.1 Replace monolithic `connections.toml` ownership with directory-backed `<system-store>/connections/{accounts/<id>.toml,pools/<id>.toml,roles.toml,runtime/{quotas.json,cooldowns.json}}` and implement automatic one-shot migration from legacy `connections.toml` while keeping secrets in `AuthStore` v2 / `SecretStore`.
-- [ ] 4.2 Update `ConnectionService` and add `QuotaRefresher` in `crates/service-manager` (decomposing `connection.rs` below 1000 lines) to project account/pool registrations and live quota/cooldown updates into `/mnt/llm`.
-- [ ] 4.3 Wire per-process namespace `bind` for roles (`default`, `system1`, `system2`) onto `/mnt/llm/{default,system1,system2}` across `crates/service-manager` and `crates/os-host` (`boot.rs`, `agent_runtime.rs`, `embed/`), enforcing capability withholding by omitted `bind` and switching by rebind.
-- [ ] 4.4 Remove Magpie descriptors, default profiles, and compatibility shims from `crates/service-manager` and `crates/os-host`, and add integration tests covering v1 migration, quota refresh persistence, and role `bind` isolation.
+- [x] 4.1 Replace monolithic `connections.toml` ownership with directory-backed `<system-store>/connections/{accounts/<id>.toml,pools/<id>.toml,roles.toml,runtime/{quotas.json,cooldowns.json}}` and implement automatic one-shot migration from legacy `connections.toml` while keeping secrets in `AuthStore` v2 / `SecretStore`.
+- [x] 4.2 Update `ConnectionService` and add `QuotaRefresher` in `crates/service-manager` (decomposing `connection.rs` below 1000 lines) to project account/pool registrations and live quota/cooldown updates into `/mnt/llm`.
+- [x] 4.3 Wire per-process namespace `bind` for roles (`default`, `system1`, `system2`) onto `/mnt/llm/{default,system1,system2}` across `crates/service-manager` and `crates/os-host` (`boot.rs`, `agent_runtime.rs`, `embed/`), enforcing capability withholding by omitted `bind` and switching by rebind.
+- [x] 4.4 Remove Magpie descriptors, default profiles, and compatibility shims from `crates/service-manager` and `crates/os-host`, and add integration tests covering v1 migration, quota refresh persistence, and role `bind` isolation.
 
 ## Slice 5 (`F1-13`, `crates/agent-engine`, `crates/alan`, `crates/tui`, docs): Engine Simplification, CLI/TUI & Final Purge
 
