@@ -1,6 +1,6 @@
 # File-native provider accounts, quotas, and routing
 
-Status: proposed 2026-11-28 (OpenSpec change `add-file-native-provider-routing`).
+Status: implemented 2026-11-29 (PR #1207 merged on main; canonical specs synced and change archived).
 Amends [ADR-0061](0061-terminal-native-os-boundary-quartermaster-and-first-party-providers.md) Section 4;
 preserves [ADR-0024](0024-plan9-kernel-model.md),
 [ADR-0026](0026-plan9-application-ideas-for-agents.md),
