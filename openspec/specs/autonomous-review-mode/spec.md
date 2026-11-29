@@ -37,14 +37,14 @@ Governed execution SHALL classify each action as auto-allow, deny, trusted-user 
 ### Requirement: Reviewer is a no-tools structured decision, fail-safe
 This requirement applies to governed autonomous execution. Fully trusted execution SHALL bypass the reviewer and its action-decision circuit breaker, while retaining independent lifecycle and task-budget controls.
 
-The reviewer SHALL use a configurable dedicated Connection and trusted-user policy, with bounded optional fallback to the admitted main Connection. It SHALL be a single-shot LLM call without tool access that returns structured allow, deny or uncertainty with a rationale. Aggregate deadlines and call budgets SHALL include retries and fallback. Failure or uncertainty after that budget SHALL preserve one pending human decision and MUST NOT auto-allow. A changed action, policy, profile, grant or mode SHALL invalidate a stale assessment.
+The reviewer SHALL consume the namespace-bound `/mnt/llm/system1` handle and trusted-user policy without resolving profiles or fallback tiers in `agent-engine`. It SHALL return structured allow, deny, or uncertainty with rationale and actual provenance (`actual_account`, `actual_provider`, `actual_model`, `calibration`), preserving one pending human decision on failure, timeout, or unbound `/mnt/llm/system1`. A changed action, policy, role bind, grant, or mode SHALL invalidate stale assessments.
 
 #### Scenario: Reviewer approves a reviewer-judged action
-- **WHEN** the reviewer returns allow for a routed escalation
-- **THEN** the action executes inside the sandbox
+- **WHEN** the reviewer returns allow through `/mnt/llm/system1` for a routed escalation
+- **THEN** the action executes inside the sandbox and records actual provenance
 
 #### Scenario: Reviewer unavailable
-- **WHEN** review fails or times out and bounded fallback cannot resolve it
+- **WHEN** `/mnt/llm/system1` is unbound, fails, or times out
 - **THEN** one correlated pending human request remains without auto-allow; only provably independent authorized work may continue
 
 #### Scenario: Decision becomes stale
@@ -105,11 +105,12 @@ The TUI SHALL surface reviewer activity and denial rationale so autonomous decis
 
 ### Requirement: System 1 smart approval reuses the no-tools decision boundary
 Under `TrustPosture::ConfinedSmart`, System 1 smart approval SHALL evaluate
-reviewer-judged escalations through `connections/<conn>/decide` with zero
-tools, bounded deadlines, untrusted-data transcript framing, and customizable
-policy criteria. Denials SHALL return rationale for safer self-correction and
-feed the existing denial circuit breaker (3 consecutive, or 10 in 50). Changed
-action, policy, grants, or posture SHALL invalidate stale results.
+reviewer-judged escalations directly through `/mnt/llm/system1/decide` with zero
+tools, bounded deadlines, untrusted-data framing, and customizable policy.
+`alan-llmfs` handles pool routing behind `/mnt/llm/system1`, while
+`smart_approval` records actual returned provenance (`calibration`,
+`actual_account`, `actual_provider`, `actual_model`), feeds the denial circuit
+breaker, and invalidates stale results.
 
 #### Scenario: Prompt injection in tool output cannot coerce System 1 allow
 - **WHEN** untrusted tool output contains text instructing the evaluator to
@@ -127,7 +128,7 @@ action, policy, grants, or posture SHALL invalidate stale results.
   turn to the human
 
 #### Scenario: Revoked grant invalidates in-flight System 1 allow
-- **WHEN** a Host Mount grant or trust posture changes while a `decide()` call
-  is in flight
+- **WHEN** a Host Mount grant or trust posture changes while a
+  `/mnt/llm/system1/decide` call is in flight
 - **THEN** the completed allow answer is discarded as stale and cannot
   authorize execution

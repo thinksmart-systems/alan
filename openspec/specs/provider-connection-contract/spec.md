@@ -40,57 +40,31 @@ respective layers.
 
 ### Requirement: Connection metadata and credential material are separated
 alan SHALL store non-secret connection metadata separately from secret-bearing
-credentials and managed login state.
-
-V1 non-secret metadata lives in the Connection Service subtree of the product
-System Store as `connections.toml`, with this logical shape. Credentials
-and managed login state remain in the paired Host Store.
-
-```toml
-version = 1
-default_profile = "chatgpt-main"
-
-[credentials.chatgpt]
-kind = "managed_oauth"
-provider_family = "chatgpt"
-label = "ChatGPT login"
-backend = "host_managed_auth"
-
-[profiles.chatgpt-main]
-provider = "chatgpt"
-credential_id = "chatgpt"
-source = "managed"
-
-[profiles.chatgpt-main.settings]
-base_url = "https://api.openai.com/v1"
-model = "gpt-5.4"
-account_id = ""
-```
-
-Rules:
-
-- `connections.toml` stores profile and credential metadata only.
-- Secret-bearing credentials live in a host-managed store outside `agent.toml`.
-- Managed ChatGPT login state remains outside `connections.toml`.
-- Existing ChatGPT managed login uses the managed auth owner in the paired
-  Host Store.
-- `secret_string` credentials use a host-managed secret store with file
-  permissions equivalent to `0600` unless replaced by a stronger host backend
-  such as keychain or keyring.
-- Future host credential backends may change without changing the logical
-  profile contract.
+credentials and managed login state. V2 metadata lives under
+`<system-store>/connections/{accounts/<id>.toml,pools/<id>.toml,roles.toml,runtime/{quotas.json,cooldowns.json}}`.
+`AuthStore` v2 indexes OAuth grants by `credential_id` with automatic v1
+migration, `SecretStore` stores API keys by `credential_id`, and legacy
+`connections.toml` migrates once automatically without copying secret bytes.
 
 #### Scenario: Secret credential is configured
-- **WHEN** an operator configures an API-key-backed profile
-- **THEN** `connections.toml` stores only credential metadata and a credential
-  reference
-- **AND** the secret value is written through the host credential backend rather
-  than `agent.toml` or profile settings
+- **WHEN** an operator configures an API-key-backed account
+- **THEN** `<system-store>/connections/accounts/<id>.toml` stores only preset,
+  driver, endpoint settings, and an opaque `credential_id` reference
+- **AND** the secret value is written through the host `SecretStore` (`0600` or
+  stronger host backend) rather than `agent.toml` or System Store
 
 #### Scenario: Managed ChatGPT login is configured
-- **WHEN** an operator logs in to the `chatgpt` provider
-- **THEN** managed bearer/refresh state is stored in the managed auth store
-- **AND** profile metadata only references the managed credential id
+- **WHEN** an operator logs in one or more `chatgpt` or `google` OAuth accounts
+- **THEN** managed bearer/refresh state is stored in Host `AuthStore` v2 indexed
+  by `credential_id` (with automatic v1 singleton migration)
+- **AND** account metadata only references the managed `credential_id`
+
+#### Scenario: Legacy v1 connections.toml migrates once
+- **WHEN** Connection Service initializes with legacy `connections.toml` and no
+  initialized `connections/` directory store
+- **THEN** accounts, defaults, and role bindings migrate once into
+  `<system-store>/connections/` and verify cleanly before retiring `connections.toml`
+- **AND** secret bytes remain in Host `AuthStore` / `SecretStore`
 
 ### Requirement: Connection events and errors are provider-neutral
 alan SHALL expose connection-management events and errors through provider-neutral
@@ -136,72 +110,31 @@ Minimum error codes:
   provider-specific raw exception shape
 
 ### Requirement: Provider capabilities and degradation are explicit
-alan SHALL document and expose provider capabilities so product/runtime code can
-branch on capability metadata instead of ad hoc provider-name checks.
-
-Provider support tiers:
-
-- Tier A full-fidelity stateful providers: `openai_responses`, `chatgpt` where
-  live validation confirms support.
-- Tier B full-fidelity stateless providers: `openai_chat_completions`,
-  `anthropic_messages`.
-- Tier C best-effort compatibility providers:
-  `openai_chat_completions_compatible`, `openrouter`.
-
-Minimum capability matrix fields:
-
-```text
-supports_streaming_text
-supports_streaming_tool_calls
-supports_provider_response_id
-supports_provider_response_status
-supports_reasoning_text
-supports_reasoning_signature
-supports_reasoning_effort_control
-supports_redacted_thinking
-supports_multimodal_input
-supports_document_input
-supports_cached_token_usage
-supports_server_managed_continuation
-supports_background_execution
-supports_retrieve_cancel
-supports_provider_compaction
-supports_provider_managed_tools
-supports_decisions
-decision_calibration
-compatibility_tier
-instruction_role
-```
-
-Every capability mismatch uses one of four strategies:
-
-1. preserve with the provider-native representation
-2. emulate intentionally in alan
-3. reject with a first-class error
-4. drop with warning, only for Tier C compatibility providers or clearly
-   non-critical metadata
-
-Silent degradation is forbidden for tool semantics, continuation semantics,
-multimodal or document inputs on official providers, reasoning-signature
-continuity, explicit reasoning-effort controls, and decision calibration
-provenance.
+alan SHALL expose protocol driver (`openai_responses`, `openai_chat`,
+`anthropic_messages`, `gemini_generate_content`, `decisions_native`) and
+preset capability matrices so runtime code branches on capability metadata
+rather than ad hoc vendor checks. Mismatches MUST preserve natively, emulate
+intentionally, reject explicitly, or drop only non-critical Tier C metadata;
+silent degradation of tools, continuation, multimodal/document inputs, reasoning
+continuity, effort controls, or decision calibration is forbidden.
 
 #### Scenario: Provider lacks a requested capability
-- **WHEN** a request depends on a provider capability that the selected profile
-  does not support
+- **WHEN** a request depends on a provider capability that the selected account
+  or pool candidate does not support
 - **THEN** alan preserves, emulates, rejects, or warns according to this
   degradation contract
 - **AND** it does not silently drop machine-relevant behavior
 
 #### Scenario: Product code needs provider behavior
-- **WHEN** product or runtime code needs to know whether a provider supports a
-  feature
-- **THEN** it reads the capability matrix or provider-specific OpenSpec owner
-  rather than spreading ad hoc provider string checks
+- **WHEN** product or runtime code needs to know whether a driver or account
+  supports a feature
+- **THEN** it reads `/mnt/llm/drivers/<driver>/capabilities` or the bound
+  Connection's `capabilities` file rather than spreading ad hoc vendor checks
 
 #### Scenario: Decision calibration is queried
 - **WHEN** runtime code inspects `supports_decisions()` and
-  `decision_calibration()` on an `LlmProvider` or `SharedLlmProvider`
+  `decision_calibration()` on an `LlmProvider`, `SharedLlmProvider`, or bound
+  Connection `capabilities`
 - **THEN** the adapter reports whether `decide()` is supported and whether its
   baseline probabilities are `Calibrated` or `Uncalibrated`
 - **AND** an uncalibrated structured-output evaluator never advertises
@@ -261,26 +194,30 @@ Provider-specific requirements:
   owned by `provider-request-controls`
 
 ### Requirement: Provider and connection vocabulary is Process-shaped
-Alan SHALL distinguish provider family, provider descriptor, credential reference,
-connection profile, default profile, resolved connection, and Process connection
-binding. A Process connection binding SHALL associate one Agent Process with its
-resolved provider/profile/credential identity and SHALL contain no secret material.
-Later default changes SHALL NOT mutate a running Process binding. An explicit
-user-requested model selection MAY change the model for subsequently admitted
-inputs only after Connection Service validates the selection and Agent Runtime
-Service confirms installation at a serialized admission boundary. Already-admitted
-inputs, including queued inputs, SHALL retain their captured callable binding and
-resolved request controls through dispatch and explicit recovery.
+Alan SHALL distinguish protocol driver, provider preset, credential reference,
+account, routing pool, role binding (`default`, `system1`, `system2`), and
+Process connection binding. A Process connection binding SHALL associate an
+Agent Process with its namespace-bound `/mnt/llm/{default,system1,system2}`
+handle containing no secret material. Later role rebindings SHALL NOT mutate
+already-admitted work; confirmed selections apply only at a serialized
+admission boundary.
 
 #### Scenario: An Agent Process resolves a connection
-- **WHEN** Alan spawns an Agent Process whose definition, launch request, or operator default selects a connection profile
-- **THEN** it resolves one concrete provider/model/credential reference for that Process
-- **AND** later default changes do not mutate the running Process binding
+- **WHEN** Alan spawns an Agent Process with role bindings for `default`,
+  `system1`, or `system2`
+- **THEN** each enabled role binds `/mnt/llm/{default,system1,system2}` to an
+  account `call/<model>` or `pools/<pool>` without exposing secrets
+- **AND** omitting a role bind withholds that capability and later default changes
+  do not mutate the running Process binding
 
 #### Scenario: User selects a model with earlier admitted work
-- **WHEN** Connection Service validates an explicit model selection and Agent Runtime Service confirms its installation at a serialized admission boundary
-- **THEN** subsequently admitted inputs capture the confirmed model binding
-- **AND** inputs admitted before that boundary retain their earlier callable binding and resolved controls
+- **WHEN** Connection Service validates an explicit model or pool selection and
+  Agent Runtime Service confirms its installation at a serialized admission
+  boundary
+- **THEN** subsequently admitted inputs capture the confirmed model or pool
+  binding
+- **AND** inputs admitted before that boundary retain their earlier callable
+  binding and resolved controls
 - **AND** selection does not dispatch, discard, or resume earlier queued work
 
 #### Scenario: Steering retains its admitted binding
@@ -299,14 +236,17 @@ resolved request controls through dispatch and explicit recovery.
 - **AND** current project authority remains a separate execution prerequisite
 
 ### Requirement: Connection management is direct and owner-scoped
-Alan SHALL retain direct `alan connection` commands for descriptor discovery, profile mutation,
-default selection, secret entry, login, and connection testing. The commands SHALL operate through
-the owning Connection Service metadata, Host credential/auth stores, and provider adapters. Any future
-file-server management surface requires its own accepted contract.
+Alan SHALL retain direct `alan account`, `alan pool`, and `alan role` commands
+for account discovery, credential binding, pool rules/pinning/affinity, quota
+and cooldown inspection, and role binding. Commands SHALL operate through the
+owning Connection Service metadata, Host credential/auth stores, and `/mnt/llm`
+control files without launching an Agent Process for read-only queries.
 
 #### Scenario: Operator lists connection profiles
-- **WHEN** an operator runs `alan connection list`
-- **THEN** the CLI reads the explicitly bound product connection and credential metadata owners directly
+- **WHEN** an operator runs `alan account list`, `alan pool status <pool>`, or
+  `alan role list`
+- **THEN** the CLI reads the explicitly bound product Connection Store and Host
+  metadata owners directly
 - **AND** the read-only command does not launch or mutate an Agent Process
 
 ### Requirement: Host auth remains separate from provider execution
@@ -447,22 +387,6 @@ Connection and auth operations SHALL resolve metadata and credentials only throu
 - **THEN** it reports the obsolete selection before opening writable stores
 - **AND** it does not reinterpret the request as authority to use personal product data
 
-### Requirement: First-party providers are exactly four
-The built-in first-party provider set SHALL be exactly `magpie`, OpenAI Responses
-with ChatGPT/Codex sign-in, Google Cloud Vertex AI and OpenRouter. New-profile
-defaults, onboarding and catalogs SHALL offer only these providers. Other
-protocols SHALL be added through Quartermaster provider packages.
-
-#### Scenario: A user adds a connection
-- **WHEN** a user lists or adds a connection through the CLI
-- **THEN** only the four first-party providers are offered as built-in choices
-- **AND** an existing profile for another protocol continues to resolve
-
-#### Scenario: A local router needs no key
-- **WHEN** a `magpie` profile targets a local router without credentials
-- **THEN** the profile is valid with an empty credential reference
-- **AND** no secret is requested or stored
-
 ### Requirement: Anthropic Messages is a protocol adapter
 The Anthropic Messages wire adapter SHALL remain available as a protocol adapter
 for provider packages but SHALL NOT be a first-party built-in provider or a
@@ -487,16 +411,15 @@ per request.
 `decision_calibration()` on `LlmProvider` and `SharedLlmProvider` for
 `Predicate`, `Choice`, and `Score` questions over untrusted JSON `state`
 without prose or Tool calls. Existing `evaluate_choice()` and
-`supports_choice_evaluation()` SHALL remain supported (delegating via
-`DecisionQuestion::Choice` when appropriate). Invalid answers SHALL fail with
-`MalformedDecisionResponse`.
+`supports_choice_evaluation()` SHALL remain supported. Invalid answers SHALL
+fail closed with `MalformedDecisionResponse`.
 
 #### Scenario: Native calibrated Decisions endpoint answers multi-question decision
 - **WHEN** a caller submits a `DecisionRequest` containing `Predicate`,
   `Choice`, and `Score` questions to a native calibrated Decisions endpoint
   (OpenRouter `POST /api/alpha/decisions`, Google Gemini / Vertex AI Decisions
   `POST /v1beta/decisions` for `gemini-decision-1`, OpenAI `POST /v1/decisions`,
-  TypeSafe `POST /v1/systemone`, or Magpie `/v1/decisions` passthrough)
+  TypeSafe `POST /v1/systemone`, or OpenCode Zen native decisions where enabled)
 - **THEN** the adapter dispatches one bounded no-tools native Decisions request
   with zero output tokens and Host-managed credentials
 - **AND** returns validated 1:1 typed answers stamped
@@ -512,16 +435,16 @@ without prose or Tool calls. Existing `evaluate_choice()` and
 
 ### Requirement: Decision calibration provenance is explicit and honest
 Every `DecisionResponse` SHALL carry `CalibrationKind::Calibrated` or
-`CalibrationKind::Uncalibrated`. `Calibrated` SHALL be stamped only by native
-calibrated Decisions endpoints with zero output tokens (OpenRouter, Gemini,
-OpenAI, TypeSafe, Magpie passthrough). `FallbackDecisionEvaluator` and
-`decide_via_generation()` over generation-only providers SHALL ALWAYS report
-`Uncalibrated` and NEVER claim `Calibrated`.
+`CalibrationKind::Uncalibrated` plus actual execution provenance when routed.
+`Calibrated` SHALL be stamped only by native calibrated Decisions endpoints with
+zero output tokens (`openrouter`, `vertex_gemini`, `openai`, `typesafe`, and
+`opencode_zen` native decisions). `FallbackDecisionEvaluator` and
+`decide_via_generation()` SHALL ALWAYS report `Uncalibrated`.
 
 #### Scenario: FallbackDecisionEvaluator wraps a generation-only provider
 - **WHEN** `FallbackDecisionEvaluator` or `decide_via_generation()` evaluates a
   `DecisionRequest` over a generation-only `LlmProvider` (`anthropic_messages`,
-  `openai_chat_completions`, `chatgpt_responses`, or Magpie chat fallback)
+  `openai_chat`, or `chatgpt` responses)
 - **THEN** it frames `state` as untrusted data, disables tools, enforces a
   strict JSON Schema matching the submitted questions, and validates all
   probability and score invariants
@@ -535,3 +458,62 @@ OpenAI, TypeSafe, Magpie passthrough). `FallbackDecisionEvaluator` and
   `CalibrationKind::Uncalibrated`
 - **AND** self-reported JSON probabilities or confidence numbers are never
   labeled `Calibrated`
+
+### Requirement: Protocol drivers and first-party provider presets are decoupled
+Alan SHALL separate pure protocol drivers (`openai_responses`, `openai_chat`,
+`anthropic_messages`, `gemini_generate_content`, `decisions_native`) from
+first-party `ProviderPreset`s (`openai`, `chatgpt`, `vertex_gemini`,
+`openrouter`, `typesafe`, `commandcode`, `opencode_go`, `opencode_zen`,
+`deepseek`), retiring `magpie` and `provider-magpie` completely without aliases.
+External protocols remain supported via Quartermaster (`q`) packages or
+compatible driver presets.
+
+#### Scenario: Magpie is rejected with no compatibility alias
+- **WHEN** configuration, factory construction, or CLI input selects `magpie`
+- **THEN** Alan rejects it as an unsupported/retired provider without routing to
+  a hidden `magpie` client or compatibility alias
+
+#### Scenario: OpenCode Go, OpenCode Zen, Command Code, and DeepSeek map onto drivers
+- **WHEN** an account uses `opencode_go` (`https://opencode.ai/zen/go/v1`,
+  `/zen/go`, `/inference/go/v1`), `opencode_zen` (`https://opencode.ai/zen/v1`,
+  `/zen`, free `public` or paid key, native decisions), `commandcode`
+  (`https://api.commandcode.ai/provider/v1`, `/provider`, `/v1/models`;
+  Pro/GOAT+ API access, `$1` Go plan CLI-only), or `deepseek`
+- **THEN** Alan routes the preset through its configured pure protocol driver
+  without duplicating wire framing
+
+### Requirement: Multi-account credentials remain isolated behind the Host boundary
+`AuthStore` v2 SHALL store multiple OAuth accounts per vendor (`chatgpt`,
+`google`) keyed by `credential_id` with automatic v1 migration, and
+`SecretStore` SHALL store API-key secrets keyed by `credential_id`. Neither
+`/mnt/llm` nor `<system-store>/connections/` SHALL ever contain raw API keys,
+OAuth tokens, or client secrets.
+
+#### Scenario: Multiple accounts share one provider preset
+- **WHEN** two accounts use the `chatgpt` or `opencode_go` preset with distinct
+  `credential_id` values
+- **THEN** each account resolves only its own Host credential during dispatch
+  and quota probing
+- **AND** `/mnt/llm/accounts/<account>/info` reveals only the opaque
+  `credential_ref`
+
+### Requirement: Subscription and credit quota probes report honest availability
+`alan-llm` SHALL provide `QuotaProbe` returning `AccountQuotaSnapshot`,
+`QuotaWindow`, and `BalanceInfo`, preserving `None` / `Unknown` whenever an
+upstream provider does not report quota windows or credit balances. Adapters
+MUST NOT fabricate zeros or extrapolate subscription caps from local token
+counts.
+
+#### Scenario: Active probes fetch upstream quota or balance
+- **WHEN** `QuotaProbe` runs for `opencode_go` (`GET https://opencode.ai/zen/go/v1/usage`),
+  `openrouter` (`GET /api/v1/credits`), or `deepseek` (`GET /user/balance`)
+- **THEN** `AccountQuotaSnapshot` records the reported windows or balance
+- **AND** unpopulated fields remain `None` / `Unknown`
+
+#### Scenario: Best-effort and passive presets degrade silently
+- **WHEN** `commandcode` best-effort usage/credits probing is unavailable or a
+  passive preset (`opencode_zen`, `openai`, `chatgpt`, `vertex_gemini`,
+  `typesafe`) runs
+- **THEN** unavailable balances stay `None` / `Unknown`
+- **AND** passive HTTP `400`/`402`/rate-limit headers and local ledger/cooldowns
+  update cleanly without fabricated zeros

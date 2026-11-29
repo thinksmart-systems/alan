@@ -214,32 +214,27 @@ downgrades SHALL invalidate stale decisions without claiming retroactive confine
 - **THEN** stale pending assessments cannot authorize execution, new incompatible effects pause, and existing lifecycle controls remain available; UI does not claim that process was retroactively sandboxed
 
 ### Requirement: ConfinedSmart applies calibration-aware System 1 approval and fails closed
-Under `TrustPosture::ConfinedSmart`, reviewer-judged escalations SHALL be
-evaluated via `connections/<conn>/decide` with distinct policy gates for
-`CalibrationKind::Calibrated` and `CalibrationKind::Uncalibrated` responses.
-Uncalibrated confidence SHALL NOT be treated as calibrated probability. Any
-evaluator error, timeout, malformed response, stale authority revision, or
-below-threshold confidence SHALL fail closed to one pending human request.
+Under `TrustPosture::ConfinedSmart`, reviewer-judged escalations SHALL be evaluated via the namespace-bound `/mnt/llm/system1/decide` handle with distinct policy gates for `CalibrationKind::Calibrated` and `CalibrationKind::Uncalibrated` responses based on actual returned provenance. Uncalibrated confidence SHALL NOT be treated as calibrated probability, and missing binds, errors, timeouts, malformed responses, stale authority, or below-threshold confidence SHALL fail closed to a human request.
 
 #### Scenario: Calibrated System 1 decision satisfies allow gate
 - **WHEN** a reviewer-judged action under `ConfinedSmart` receives a
-  `CalibrationKind::Calibrated` decision with verdict `allow`, predicate `safe
-  == true`, confidence at or above the calibrated threshold, and risk score at
-  or below the calibrated ceiling
+  `CalibrationKind::Calibrated` decision from `/mnt/llm/system1/decide` with
+  verdict `allow`, predicate `safe == true`, confidence at or above the
+  calibrated threshold, and risk score at or below the calibrated ceiling
 - **THEN** the action executes inside the active OS confinement without
   interrupting the user
 
 #### Scenario: Uncalibrated evaluator meets stricter gate or defers to human
-- **WHEN** a reviewer-judged action under `ConfinedSmart` is evaluated by an
-  `Uncalibrated` provider
+- **WHEN** `/mnt/llm/system1/decide` returns an `Uncalibrated` decision (such as
+  after explicit pool fallback to an uncalibrated model)
 - **THEN** runtime applies the stricter uncalibrated policy thresholds rather
   than the calibrated thresholds
 - **AND** escalates to a pending human approval request whenever those stricter
   thresholds are not met
 
 #### Scenario: System 1 evaluator fails or times out
-- **WHEN** the decision Connection is unavailable, exceeds its deadline,
-  returns malformed evidence, or is invalidated by a grant or posture change
+- **WHEN** `/mnt/llm/system1` is unbound, exceeds its deadline, returns
+  malformed evidence, or is invalidated by a grant or posture change
 - **THEN** Alan fails closed by presenting one correlated human approval
   request
 - **AND** never treats the failure as implicit approval

@@ -43,4 +43,4 @@ Every new or refactored `.rs` file MUST stay strictly under 1000 lines.
 
 - [x] 6.1 Run `just quality` and workspace/cross-target checks after all five slices land and verify every touched `.rs` file is `< 1000` lines.
 - [x] 6.2 Run `openspec validate --strict add-file-native-provider-routing` and confirm zero errors or warnings.
-- [ ] 6.3 Sync delta specs from `openspec/changes/add-file-native-provider-routing/specs/` into canonical `openspec/specs/` upon PR merge and archive to `openspec/changes/archive/YYYY-MM-DD-add-file-native-provider-routing/`.
+- [x] 6.3 Sync delta specs from `openspec/changes/add-file-native-provider-routing/specs/` into canonical `openspec/specs/` upon PR merge and archive to `openspec/changes/archive/YYYY-MM-DD-add-file-native-provider-routing/`.
