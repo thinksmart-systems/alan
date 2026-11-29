@@ -39,16 +39,11 @@ pub(super) async fn verify_connection_connectivity(
                 .with_context(|| format!("invalid ChatGPT base URL for `{profile_id}`"))?;
             client.get(url).bearer_auth(&auth.access_token)
         }
-        LlmProvider::Magpie
-        | LlmProvider::OpenAiResponses
+        LlmProvider::OpenAiResponses
         | LlmProvider::OpenAiChatCompletions
         | LlmProvider::OpenAiChatCompletionsCompatible
         | LlmProvider::OpenRouter => {
             let (raw_base, key) = match provider {
-                LlmProvider::Magpie => (
-                    &config.magpie_base_url,
-                    require_non_empty(&config.magpie_api_key),
-                ),
                 LlmProvider::OpenAiResponses => (
                     &config.openai_responses_base_url,
                     require_non_empty(&config.openai_responses_api_key),
@@ -72,10 +67,7 @@ pub(super) async fn verify_connection_connectivity(
             let mut req = client.get(&url);
             if let Some(key) = key {
                 req = req.bearer_auth(key);
-            } else if !matches!(
-                provider,
-                LlmProvider::Magpie | LlmProvider::OpenAiChatCompletionsCompatible
-            ) {
+            } else if !matches!(provider, LlmProvider::OpenAiChatCompletionsCompatible) {
                 anyhow::bail!("profile `{profile_id}` has no API key configured");
             }
             if provider == LlmProvider::OpenRouter {

@@ -85,8 +85,8 @@ pub struct GenerationRequest {
     /// Canonical cross-provider reasoning controls.
     pub reasoning: ReasoningControls,
     /// Stable conversation/session key (one per Agent Process) used only for
-    /// provider cache affinity such as OpenAI `prompt_cache_key` or Magpie
-    /// session-affinity headers. Never forwarded verbatim as a body field.
+    /// provider cache affinity such as OpenAI `prompt_cache_key`. Never forwarded
+    /// verbatim as a body field.
     pub session_key: Option<String>,
     /// Optional JSON Schema constraining the final assistant output.
     pub response_schema: Option<serde_json::Value>,

@@ -421,10 +421,10 @@ async fn live_typesafe_profile_through_root_machine() {
 }
 
 #[tokio::test]
-async fn live_secret_provider_forwards_model_catalog_for_magpie() {
+async fn live_secret_provider_forwards_model_catalog_for_openrouter() {
     let temp = tempfile::tempdir().unwrap();
     let store = SecretStore::from_directory(temp.path()).unwrap();
-    store.save("magpie-key", "magpie-secret").unwrap();
+    store.save("openrouter-key", "or-secret").unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -446,9 +446,9 @@ async fn live_secret_provider_forwards_model_catalog_for_magpie() {
         assert!(
             headers
                 .to_ascii_lowercase()
-                .contains("authorization: bearer magpie-secret\r\n")
+                .contains("authorization: bearer or-secret")
         );
-        let body = r#"{"data":[{"id":"auto/deepseek-v4.1-flash","context_window":1048576,"reasoning_levels":["low","high","max"]}]}"#;
+        let body = r#"{"data":[{"id":"moonshotai/kimi-k2.6","context_length":1048576}]}"#;
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
@@ -464,20 +464,20 @@ async fn live_secret_provider_forwards_model_catalog_for_magpie() {
     let connections: ConnectionsFile = serde_json::from_value(serde_json::json!({
         "version": 1,
         "profiles": {
-            "magpie-main": {
-                "provider": "magpie",
-                "credential_id": "magpie-key",
+            "openrouter-main": {
+                "provider": "openrouter",
+                "credential_id": "openrouter-key",
                 "settings": {
                     "base_url": format!("http://{address}/v1"),
-                    "model": "default"
+                    "model": "moonshotai/kimi-k2.6"
                 }
             }
         },
         "credentials": {
-            "magpie-key": {
+            "openrouter-key": {
                 "kind": "secret_string",
-                "provider_family": "magpie",
-                "label": "Magpie test key",
+                "provider_family": "openrouter",
+                "label": "OpenRouter test key",
                 "backend": "host_credential_store"
             }
         }
@@ -489,7 +489,7 @@ async fn live_secret_provider_forwards_model_catalog_for_magpie() {
         _installation_access: None,
     };
     let captured = factory
-        .create(&Config::default(), Some("magpie-main"), &connections)
+        .create(&Config::default(), Some("openrouter-main"), &connections)
         .unwrap();
 
     let catalog = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -501,6 +501,6 @@ async fn live_secret_provider_forwards_model_catalog_for_magpie() {
     .unwrap()
     .unwrap();
     assert_eq!(catalog.len(), 1);
-    assert_eq!(catalog[0].slug, "auto/deepseek-v4.1-flash");
+    assert_eq!(catalog[0].slug, "moonshotai/kimi-k2.6");
     assert_eq!(catalog[0].context_window_tokens, 1_048_576);
 }

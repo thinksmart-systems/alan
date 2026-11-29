@@ -62,10 +62,7 @@ impl ChatgptAuthManager {
         mode: RefreshMode<'_>,
     ) -> Result<StoredChatgptAuth, ChatgptAuthError> {
         let observed = self
-            .inner
-            .storage
-            .load()?
-            .chatgpt
+            .stored_chatgpt()?
             .ok_or(ChatgptAuthError::NotLoggedIn)?;
         ensure_expected_account_matches(expected_account_id, &observed)?;
         if !mode.requires_refresh(&observed) {
@@ -77,16 +74,16 @@ impl ChatgptAuthManager {
         let _store_guard = tokio::task::spawn_blocking(move || storage.lock("auth.refresh.lock"))
             .await
             .map_err(io::Error::other)??;
-        let store = self.inner.storage.load()?;
-        let auth = store
-            .chatgpt
-            .as_ref()
+        let expected = self.inner.storage.load()?;
+        let auth = expected
+            .chatgpt_for(&self.inner.credential_id)
+            .cloned()
             .ok_or(ChatgptAuthError::NotLoggedIn)?;
-        ensure_expected_account_matches(expected_account_id, auth)?;
+        ensure_expected_account_matches(expected_account_id, &auth)?;
         // Another refresher (this Process or another one) rotated the credentials
         // while this caller waited; reuse its result instead of refreshing again.
-        if *auth != observed || !mode.requires_refresh(auth) {
-            return Ok(auth.clone());
+        if auth != observed || !mode.requires_refresh(&auth) {
+            return Ok(auth);
         }
 
         if auth.tokens.refresh_token.trim().is_empty() {
@@ -99,7 +96,7 @@ impl ChatgptAuthManager {
             ));
         }
 
-        self.refresh_inner(store, expected_account_id).await
+        self.refresh_inner(expected, expected_account_id).await
     }
 
     async fn refresh_inner(
@@ -118,9 +115,9 @@ impl ChatgptAuthManager {
             scope: Option<String>,
         }
 
+        let credential_id = self.inner.credential_id.clone();
         let existing = expected
-            .chatgpt
-            .as_ref()
+            .chatgpt_for(&credential_id)
             .ok_or(ChatgptAuthError::NotLoggedIn)?;
         let body = form_encode(&[
             ("grant_type", "refresh_token"),
@@ -212,8 +209,7 @@ impl ChatgptAuthManager {
         }
         ensure_expected_account_matches(expected_account_id, &persisted)?;
         let mut store = expected.clone();
-        store.version = 1;
-        store.chatgpt = Some(persisted.clone());
+        store.upsert_chatgpt(credential_id, persisted.clone());
         self.inner.storage.save_if_unchanged(&expected, &store)?;
         Ok(persisted)
     }

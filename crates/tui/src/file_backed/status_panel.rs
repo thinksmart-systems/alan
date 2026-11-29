@@ -95,6 +95,32 @@ pub(in crate::file_backed) fn build_rows(app: &FileBackedApp) -> Vec<Line<'stati
             rows.push(kv_row("model", &fallback, label_style));
         }
     }
+    if let Some(routing) = app.routing.known() {
+        let mut active = Vec::new();
+        if let Some(pool) = routing.pool.as_deref() {
+            active.push(format!("pool {pool}"));
+        }
+        active.push(routing.account.as_deref().unwrap_or("unknown").to_string());
+        if let Some(model) = routing.model.as_deref() {
+            active.push(model.to_string());
+        }
+        if let Some(pin) = routing.pin.as_deref() {
+            active.push(format!("pin {pin}"));
+        }
+        rows.push(kv_row("routing", &active.join(" · "), label_style));
+        let mut budget = Vec::new();
+        budget.push(routing.quota.as_deref().unwrap_or("q unknown").to_string());
+        if let Some(cooldown) = routing.cooldown.as_deref() {
+            budget.push(cooldown.to_string());
+        }
+        if routing.cooling > 0 {
+            budget.push(format!("{} cooling", routing.cooling));
+        }
+        rows.push(kv_row("quota", &budget.join(" · "), label_style));
+        if let Some(provenance) = routing.provenance_line() {
+            rows.push(kv_row("provenance", &provenance, label_style));
+        }
+    }
     rows.push(Line::default());
 
     // 3. Mounted /mnt/* Grants & Active/Installed q Fileserver Packages
@@ -196,12 +222,14 @@ pub(in crate::file_backed) fn build_rows(app: &FileBackedApp) -> Vec<Line<'stati
                 s1.allows, s1.denies, s1.escalations, s1.budget_extensions
             );
             let evaluator = match (
-                s1.evaluator_profile
+                s1.actual_account
                     .as_deref()
+                    .or(s1.evaluator_profile.as_deref())
                     .map(safe)
                     .filter(|s| !s.is_empty()),
-                s1.evaluator_model
+                s1.actual_model
                     .as_deref()
+                    .or(s1.evaluator_model.as_deref())
                     .map(safe)
                     .filter(|s| !s.is_empty()),
             ) {
@@ -227,6 +255,27 @@ pub(in crate::file_backed) fn build_rows(app: &FileBackedApp) -> Vec<Line<'stati
                 Span::styled(format!("  {:<12}", "calibration"), label_style),
                 Span::styled(calibration_label, cal_style),
             ]));
+            // Actual System 1 failover provenance: the account/role and model the
+            // decision actually came from, plus its calibration (ADR-0065 §7).
+            let account = s1
+                .actual_account
+                .as_deref()
+                .or(s1.evaluator_profile.as_deref())
+                .map(safe)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            let model = s1
+                .actual_model
+                .as_deref()
+                .or(s1.evaluator_model.as_deref())
+                .map(safe)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            rows.push(kv_row(
+                "provenance",
+                &format!("actual {account} / {model} · {calibration_label}"),
+                label_style,
+            ));
         }
         None => {
             rows.push(kv_row(

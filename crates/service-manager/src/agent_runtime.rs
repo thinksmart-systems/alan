@@ -325,6 +325,17 @@ impl AgentRuntimeService {
             )),
             Access::ReadWrite,
         );
+        // Replacing `/mnt/llm` drops any bind inherited from the system
+        // namespace, so project runtime roles onto this Process explicitly.
+        // A role with no configured target is simply not bound, which withholds
+        // that capability; a rebind replaces the mount for later launches.
+        if let Some(llmfs) = self.connection.shared_llmfs().await {
+            crate::connection::roles::apply_role_binds(
+                &launch.namespace,
+                llmfs,
+                &self.connection.role_bindings(),
+            );
+        }
         if let Some(parent) = launch.parent_for_host_mounts {
             let requested_mounts = launch
                 .request

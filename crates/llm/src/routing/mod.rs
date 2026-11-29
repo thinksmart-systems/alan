@@ -1,0 +1,16 @@
+//! Pure protocol drivers and first-party provider presets (ADR-0065).
+//!
+//! `ProtocolDriver` owns wire framing and nothing vendor-specific.
+//! `ProviderPreset` binds one or more drivers to canonical base URLs, decision
+//! endpoints, and quota strategies. Preset code must never duplicate driver
+//! framing, and driver code must never branch on a preset.
+
+mod driver;
+mod preset;
+
+pub use driver::{ProtocolDriver, UnknownProtocolDriver};
+pub use preset::{PresetEndpoint, PresetQuotaStrategy, ProviderPreset, UnknownProviderPreset};
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

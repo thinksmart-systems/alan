@@ -99,19 +99,14 @@ async fn independent_refreshers_share_rotation_and_logout_wins_over_inflight_ref
                 .unwrap();
             assert_eq!(result.unwrap().access_token, new_token);
             assert_eq!(next.access_token, new_token);
+            let stored = storage.load().unwrap();
             assert_eq!(
-                storage
-                    .load()
-                    .unwrap()
-                    .chatgpt
-                    .unwrap()
-                    .tokens
-                    .refresh_token,
+                stored.default_chatgpt().unwrap().tokens.refresh_token,
                 "rotated"
             );
         } else {
             assert!(result.is_err());
-            assert!(storage.load().unwrap().chatgpt.is_none());
+            assert!(!storage.load().unwrap().has_chatgpt());
         }
     }
 }
@@ -164,5 +159,8 @@ async fn stalled_refresh_times_out_and_releases_the_store_lock() {
         .unwrap()
         .load()
         .unwrap();
-    assert_eq!(stored.chatgpt.unwrap().tokens.refresh_token, "old-refresh");
+    assert_eq!(
+        stored.default_chatgpt().unwrap().tokens.refresh_token,
+        "old-refresh"
+    );
 }

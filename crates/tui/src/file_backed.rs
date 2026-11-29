@@ -62,6 +62,7 @@ mod queue_removed_hint_tests;
 #[cfg(test)]
 mod queue_root_lifetime_tests;
 mod resume_picker;
+mod routing;
 mod settings;
 mod settings_flow;
 mod streams;

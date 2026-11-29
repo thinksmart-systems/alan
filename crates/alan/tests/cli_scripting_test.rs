@@ -254,13 +254,7 @@ fn cli_about_and_man_subcommands_cover_adr0061_and_no_color_fallback() {
         .expect("run alan man connection");
     assert!(conn_man.status.success());
     let conn_out = String::from_utf8_lossy(&conn_man.stdout);
-    for provider in [
-        "magpie",
-        "openai_responses",
-        "chatgpt",
-        "vertex",
-        "openrouter",
-    ] {
+    for provider in ["openai_responses", "chatgpt", "vertex", "openrouter"] {
         assert!(
             conn_out.contains(provider),
             "missing {provider}: {conn_out}"

@@ -27,7 +27,7 @@ impl ChatgptIdTokenInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ChatgptTokenData {
     #[serde(
         deserialize_with = "deserialize_id_token",
@@ -36,6 +36,17 @@ pub struct ChatgptTokenData {
     pub id_token: ChatgptIdTokenInfo,
     pub access_token: String,
     pub refresh_token: String,
+}
+
+/// Debug output for raw token data never includes identity-JWT, access, or refresh bytes.
+impl std::fmt::Debug for ChatgptTokenData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatgptTokenData")
+            .field("id_token", &"[REDACTED]")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]

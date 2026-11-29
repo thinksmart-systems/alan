@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod credential_scope;
+
 /// Minimal `/oauth/token` endpoint answering every request with `account`'s tokens.
 struct TokenServer {
     issuer: String,
@@ -101,13 +103,20 @@ async fn spawn_token_server(account: &'static str) -> TokenServer {
 }
 
 fn manager_for(temp: &TempDir, issuer: &str) -> ChatgptAuthManager {
-    let mut manager = ChatgptAuthManager::new(ChatgptAuthConfig {
-        storage_path: temp.path().join("auth.json"),
-        issuer: issuer.to_string(),
-        resource: "https://api.openai.com/v1".to_string(),
-        agent_name_hint: "Alan".to_string(),
-        browser_callback_port: 1455,
-    })
+    manager_for_credential(temp, issuer, crate::storage::DEFAULT_CHATGPT_CREDENTIAL_ID)
+}
+
+fn manager_for_credential(temp: &TempDir, issuer: &str, credential_id: &str) -> ChatgptAuthManager {
+    let mut manager = ChatgptAuthManager::with_credential_id(
+        ChatgptAuthConfig {
+            storage_path: temp.path().join("auth.json"),
+            issuer: issuer.to_string(),
+            resource: "https://api.openai.com/v1".to_string(),
+            agent_name_hint: "Alan".to_string(),
+            browser_callback_port: 1455,
+        },
+        credential_id,
+    )
     .unwrap();
     Arc::get_mut(&mut manager.inner).unwrap().client = reqwest::Client::builder()
         .no_proxy()
@@ -115,6 +124,24 @@ fn manager_for(temp: &TempDir, issuer: &str) -> ChatgptAuthManager {
         .build()
         .unwrap();
     manager
+}
+
+fn stored_auth(account: &str, access: String, refresh: &str) -> StoredChatgptAuth {
+    use crate::token_data::{ChatgptIdTokenInfo, ChatgptTokenData};
+    StoredChatgptAuth::from_tokens(
+        ChatgptTokenData {
+            id_token: ChatgptIdTokenInfo {
+                account_id: Some(account.to_string()),
+                raw_jwt: id_token(account),
+                ..Default::default()
+            },
+            access_token: access,
+            refresh_token: refresh.to_string(),
+        },
+        "oaiapp_test".to_string(),
+        vec!["chatgpt.tokens.use.direct".to_string()],
+    )
+    .expect("stored auth")
 }
 
 fn seed(manager: &ChatgptAuthManager, access: String) {
@@ -148,7 +175,12 @@ async fn token_inside_safety_window_refreshes_before_use() {
         .unwrap();
     assert_eq!(auth.access_token, access_token(far_future(), "refreshed-1"));
     assert_eq!(server.refreshes.load(Ordering::SeqCst), 1);
-    let stored = manager.inner.storage.load().unwrap().chatgpt.unwrap();
+    let stored = manager
+        .inner
+        .storage
+        .default_chatgpt_auth()
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.tokens.refresh_token, "rotated-1");
 
     // A token comfortably outside the window is used as-is.
@@ -337,8 +369,7 @@ async fn refresh_keeps_subject_and_account_id_distinct() {
     let stored_after_ok = manager.inner.storage.load().unwrap();
     assert_eq!(
         stored_after_ok
-            .chatgpt
-            .as_ref()
+            .default_chatgpt()
             .unwrap()
             .tokens
             .refresh_token,

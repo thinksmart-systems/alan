@@ -11,6 +11,7 @@ use crate::storage::{AuthStorage, AuthStore, StoredChatgptAuth};
 use crate::token_data::{ChatgptIdTokenInfo, ChatgptTokenData};
 use base64::Engine;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -130,9 +131,10 @@ async fn status_reports_saved_login() {
     let access_token = build_jwt(json!({"exp": 4_102_444_800_i64}));
     storage
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: Some("urn:uuid:e61bbe28-07ef-466d-8e5d-a344f94ab305".into()),
-            chatgpt: Some(
+            chatgpt_accounts: BTreeMap::from([(
+                crate::storage::DEFAULT_CHATGPT_CREDENTIAL_ID.to_string(),
                 StoredChatgptAuth::from_tokens(
                     ChatgptTokenData {
                         id_token: ChatgptIdTokenInfo {
@@ -151,8 +153,8 @@ async fn status_reports_saved_login() {
                     vec!["chatgpt.tokens.use.direct".to_string()],
                 )
                 .expect("stored auth"),
-            ),
-            google: None,
+            )]),
+            google_accounts: BTreeMap::new(),
         })
         .expect("save");
 
@@ -420,7 +422,7 @@ async fn logout_revokes_refresh_token_and_preserves_ext_agent_host_id() {
     assert!(manager.logout().await.unwrap());
     server.await.unwrap();
     let store = manager.inner.storage.load().unwrap();
-    assert!(store.chatgpt.is_none());
+    assert!(store.chatgpt_accounts.is_empty());
     assert_eq!(store.ext_agent_host_id.as_deref(), Some(host_id.as_str()));
 }
 
@@ -521,9 +523,10 @@ async fn request_auth_rejects_mismatched_account_constraint() {
     let access_token = build_jwt(json!({"exp": 4_102_444_800_i64}));
     storage
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: None,
-            chatgpt: Some(
+            chatgpt_accounts: BTreeMap::from([(
+                crate::storage::DEFAULT_CHATGPT_CREDENTIAL_ID.to_string(),
                 StoredChatgptAuth::from_tokens(
                     ChatgptTokenData {
                         id_token: ChatgptIdTokenInfo {
@@ -542,8 +545,8 @@ async fn request_auth_rejects_mismatched_account_constraint() {
                     vec!["chatgpt.tokens.use.direct".to_string()],
                 )
                 .expect("stored auth"),
-            ),
-            google: None,
+            )]),
+            google_accounts: BTreeMap::new(),
         })
         .expect("save");
 

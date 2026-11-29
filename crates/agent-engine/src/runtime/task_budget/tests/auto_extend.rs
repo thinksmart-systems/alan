@@ -146,7 +146,7 @@ impl LlmProvider for MockBudgetDecisionProvider {
     }
 
     fn provider_name(&self) -> &'static str {
-        "magpie"
+        "openai_chat_completions_compatible"
     }
 }
 
@@ -159,8 +159,8 @@ fn budget_decision_response(
     verdict_conf: f64,
 ) -> DecisionResponse {
     DecisionResponse {
-        model: "magpie-small".into(),
-        provider: "magpie".into(),
+        model: "eval-small".into(),
+        provider: "openai_chat_completions_compatible".into(),
         calibration,
         answers: BTreeMap::from([
             (
@@ -193,7 +193,11 @@ async fn setup_smart_budget_state(
     let llmfs = alan_llmfs::LlmFs::new();
     llmfs.register_connection_profile(
         "default",
-        alan_llmfs::ConnectionProfile::new("magpie", "magpie-small", "cred-test"),
+        alan_llmfs::ConnectionProfile::new(
+            "openai_chat_completions_compatible",
+            "eval-small",
+            "cred-test",
+        ),
         Box::new(provider),
     );
     let procfs = Arc::new(ProcFs::new());
@@ -326,7 +330,7 @@ async fn confined_smart_auto_extends_once_updates_ui_and_escalates_beyond_cap() 
     assert_eq!(ui_sys1.budget_extensions, 1);
     assert_eq!(ui_sys1.escalations, 0);
     assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("default"));
-    assert_eq!(ui_sys1.evaluator_model.as_deref(), Some("magpie-small"));
+    assert_eq!(ui_sys1.evaluator_model.as_deref(), Some("eval-small"));
     assert_eq!(ui_sys1.calibration, UiSystem1Calibration::Calibrated);
     assert!(events.iter().any(|ev| matches!(
         ev,
@@ -652,7 +656,7 @@ async fn tier2_uncalibrated_fallback_auto_extends_on_unavailable_and_records_unc
     assert_eq!(ui_sys1.escalations, 0);
     assert_eq!(ui_sys1.calibration, UiSystem1Calibration::Uncalibrated);
     assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("default"));
-    assert_eq!(ui_sys1.evaluator_model.as_deref(), Some("magpie-small"));
+    assert_eq!(ui_sys1.evaluator_model.as_deref(), Some("eval-small"));
     assert!(events.iter().any(|ev| matches!(
         ev,
         Event::Warning { message } if message.contains("auto-extended task budget (1/1)")

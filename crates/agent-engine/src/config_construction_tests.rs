@@ -5,8 +5,6 @@ use std::path::Path;
 fn test_config_default() {
     let config = Config::default();
     assert_eq!(config.llm_provider, LlmProvider::OpenAiResponses);
-    assert_eq!(config.magpie_base_url, "http://127.0.0.1:3425/v1");
-    assert_eq!(config.magpie_model, "default");
     assert_eq!(config.google_gemini_generate_content_location, "global");
     assert_eq!(
         config.google_gemini_generate_content_model,
@@ -134,22 +132,6 @@ fn test_config_for_google_gemini_generate_content_defaults() {
         config.google_gemini_generate_content_model,
         "gemini-2.5-flash"
     );
-}
-
-#[test]
-fn test_config_for_magpie_allows_empty_api_key() {
-    let config = Config::for_magpie(None, None, None);
-    assert_eq!(config.llm_provider, LlmProvider::Magpie);
-    assert_eq!(config.magpie_base_url, "http://127.0.0.1:3425/v1");
-    assert_eq!(config.magpie_model, "default");
-    assert_eq!(config.magpie_api_key, None);
-    assert!(config.has_llm_config());
-    let provider = config.to_provider_config().unwrap();
-    assert_eq!(
-        provider.provider_type,
-        alan_llm::factory::ProviderType::Magpie
-    );
-    assert_eq!(provider.api_key, None);
 }
 
 #[test]

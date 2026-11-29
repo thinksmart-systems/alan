@@ -44,11 +44,24 @@ pub enum NamespaceDecisionUncertainty {
     AllocationIdentity,
 }
 
+/// Exact routing provenance returned by llmfs for one `decision.v1` result
+/// (ADR-0065 §7). Absent fields mean llmfs did not resolve a pool candidate, so
+/// callers must not invent one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DecisionProvenance {
+    pub(crate) actual_account: Option<String>,
+    pub(crate) actual_provider: Option<String>,
+    pub(crate) actual_model: Option<String>,
+}
+
 /// Narrow file-native handle for dispatching `decision.v1` requests against one mounted Connection.
 #[derive(Clone)]
 pub(crate) struct NamespaceDecisionConnection {
     root: InProcessTransport,
-    llm_connection: String,
+    /// Base namespace path holding the callable's `decide`/generation surface,
+    /// e.g. `/mnt/llm/connections/<conn>` or the bound role `/mnt/llm/system1`.
+    base_path: String,
+    label: String,
     operation_cleanup: NamespaceOperationCleanup,
 }
 
@@ -58,15 +71,36 @@ impl NamespaceDecisionConnection {
         llm_connection: impl Into<String>,
         operation_cleanup: NamespaceOperationCleanup,
     ) -> Self {
+        let llm_connection = llm_connection.into();
         Self {
             root,
-            llm_connection: llm_connection.into(),
+            base_path: format!("/mnt/llm/connections/{llm_connection}"),
+            label: llm_connection,
+            operation_cleanup,
+        }
+    }
+
+    /// Build a decision handle rooted at a bound runtime role (`system1`, `system2`, `default`).
+    ///
+    /// The role is a namespace `bind`/mount of an account-call or pool callable at
+    /// `/mnt/llm/<role>`; consumers read `/mnt/llm/<role>/decide` without resolving
+    /// profiles, pools, or fallback tiers in engine code (ADR-0065 §4).
+    pub(crate) fn from_role(
+        root: InProcessTransport,
+        role: impl Into<String>,
+        operation_cleanup: NamespaceOperationCleanup,
+    ) -> Self {
+        let role = role.into();
+        Self {
+            root,
+            base_path: format!("/mnt/llm/{role}"),
+            label: role,
             operation_cleanup,
         }
     }
 
     pub(crate) fn connection_name(&self) -> &str {
-        &self.llm_connection
+        &self.label
     }
 
     /// Convert this decision handle into an unmetered generation handle for the same Connection
@@ -74,36 +108,38 @@ impl NamespaceDecisionConnection {
     pub(crate) fn as_unmetered_generation(&self) -> NamespaceGeneration {
         NamespaceGeneration {
             root: self.root.clone(),
-            llm_connection: self.llm_connection.clone(),
+            llm_connection: self.label.clone(),
+            base_path: Some(self.base_path.clone()),
             budget: None,
             operation_cleanup: self.operation_cleanup.clone(),
         }
     }
 
-    /// Execute one bounded `decision.v1` request against `/mnt/llm/connections/<conn>/decide`.
-    pub(crate) async fn decide(
+    /// Execute one bounded `decision.v1` request, returning both the validated
+    /// response and llmfs-stamped actual routing provenance.
+    pub(crate) async fn decide_with_provenance(
         &self,
         request: DecisionRequest,
         deadline_ms: u64,
         cancel: &CancellationToken,
-    ) -> Result<DecisionResponse> {
+    ) -> Result<(DecisionResponse, DecisionProvenance)> {
         let operation = allocate_decision_inner(
             &self.root,
-            &self.llm_connection,
+            &self.base_path,
             &self.operation_cleanup,
             request,
             deadline_ms,
             cancel,
         )
         .await?;
-        operation.commit(cancel).await
+        operation.commit_with_provenance(cancel).await
     }
 }
 
 /// A single allocated `decision.v1` operation. Consuming [`Self::commit`] prevents redispatch.
 pub struct NamespaceDecision {
     client: NamespaceClient,
-    llm_connection: String,
+    base_path: String,
     operation_id: String,
     request: DecisionRequest,
     expires: Instant,
@@ -122,11 +158,15 @@ fn valid_component(value: &str) -> bool {
 impl NamespaceGeneration {
     /// Convert this captured generation handle into a decision handle for the same Connection.
     pub(crate) fn as_decision_connection(&self) -> NamespaceDecisionConnection {
-        NamespaceDecisionConnection::new(
-            self.root.clone(),
-            self.llm_connection.clone(),
-            self.operation_cleanup.clone(),
-        )
+        NamespaceDecisionConnection {
+            root: self.root.clone(),
+            base_path: self
+                .base_path
+                .clone()
+                .unwrap_or_else(|| format!("/mnt/llm/connections/{}", self.llm_connection)),
+            label: self.llm_connection.clone(),
+            operation_cleanup: self.operation_cleanup.clone(),
+        }
     }
 }
 
@@ -164,9 +204,15 @@ impl NamespaceRuntimeEnvironment {
     fn active_decision_target(&self) -> (InProcessTransport, String) {
         if let Some((_, callable)) = &*self.active_binding.read().expect("active binding snapshot")
         {
-            return (callable.root.clone(), callable.connection.clone());
+            return (
+                callable.root.clone(),
+                format!("/mnt/llm/connections/{}", callable.connection),
+            );
         }
-        (self.root.clone(), self.llm_connection.clone())
+        (
+            self.root.clone(),
+            format!("/mnt/llm/connections/{}", self.llm_connection),
+        )
     }
 }
 
@@ -205,7 +251,7 @@ impl NamespaceToolAuthorization {
 
 async fn allocate_decision_inner(
     root: &InProcessTransport,
-    llm_connection: &str,
+    base_path: &str,
     operation_cleanup: &NamespaceOperationCleanup,
     request: DecisionRequest,
     deadline_ms: u64,
@@ -213,11 +259,11 @@ async fn allocate_decision_inner(
 ) -> Result<NamespaceDecision> {
     operation_cleanup.check_admission()?;
     request.validate().map_err(|_| Malformed)?;
-    ensure!(valid_component(llm_connection), Malformed);
+    ensure!(valid_component(base_component(base_path)), Malformed);
     ensure!((1..=30_000).contains(&deadline_ms), Malformed);
     let expires = Instant::now() + Duration::from_millis(deadline_ms);
     let client = NamespaceClient::new(root.clone());
-    let path = format!("/mnt/llm/connections/{llm_connection}/decide");
+    let path = format!("{base_path}/decide");
     let mut retained_id = None;
     let mut allocation_fid = None;
     let mut allocation_may_exist = false;
@@ -254,7 +300,7 @@ async fn allocate_decision_inner(
                 .and_then(Result::ok);
             }
             if let Some(id) = retained_id {
-                let ctl = format!("/mnt/llm/connections/{llm_connection}/{id}/ctl");
+                let ctl = format!("{base_path}/{id}/ctl");
                 if abort(&client, &ctl).await.is_err() {
                     error = error.context(NamespaceDecisionUncertainty::Abort);
                 }
@@ -269,13 +315,18 @@ async fn allocate_decision_inner(
     };
     Ok(NamespaceDecision {
         client,
-        llm_connection: llm_connection.to_owned(),
+        base_path: base_path.to_owned(),
         operation_id,
         request,
         expires,
         armed: true,
         operation_cleanup: operation_cleanup.clone(),
     })
+}
+
+/// Trailing path component (callable name) used for the component validation.
+fn base_component(base_path: &str) -> &str {
+    base_path.rsplit('/').next().unwrap_or(base_path)
 }
 
 impl NamespaceDecision {
@@ -285,10 +336,7 @@ impl NamespaceDecision {
     }
 
     fn path(&self, file: &str) -> String {
-        format!(
-            "/mnt/llm/connections/{}/{}/{file}",
-            self.llm_connection, self.operation_id
-        )
+        format!("{}/{}/{file}", self.base_path, self.operation_id)
     }
 
     /// Abort without committing request data.
@@ -299,7 +347,18 @@ impl NamespaceDecision {
     }
 
     /// Commit at most once and validate the returned `decision.v1` response.
-    pub async fn commit(mut self, cancel: &CancellationToken) -> Result<DecisionResponse> {
+    pub async fn commit(self, cancel: &CancellationToken) -> Result<DecisionResponse> {
+        self.commit_with_provenance(cancel)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    /// Commit at most once and validate the returned `decision.v1` response and
+    /// its llmfs-stamped actual provenance.
+    pub(crate) async fn commit_with_provenance(
+        mut self,
+        cancel: &CancellationToken,
+    ) -> Result<(DecisionResponse, DecisionProvenance)> {
         self.operation_cleanup.check_admission()?;
         let mut data_fid: Option<Fid> = None;
         let mut terminal_observed = false;
@@ -366,7 +425,10 @@ impl NamespaceDecision {
         result
     }
 
-    async fn read_result(&self, terminal_observed: &mut bool) -> Result<DecisionResponse> {
+    async fn read_result(
+        &self,
+        terminal_observed: &mut bool,
+    ) -> Result<(DecisionResponse, DecisionProvenance)> {
         let events = self
             .client
             .open_path_guarded(&self.path("events"), OpenMode::Read)
@@ -421,6 +483,14 @@ impl NamespaceDecision {
             result.schema == "decision.v1" && result.cost_microusd.is_null(),
             Malformed
         );
+        // Exact routing provenance is part of the `decision.v1` wire contract
+        // (ADR-0065 §7): System 1 records the account/provider/model llmfs actually
+        // resolved (including pool failover) rather than the requested role name.
+        let provenance = DecisionProvenance {
+            actual_account: result.actual_account,
+            actual_provider: result.actual_provider,
+            actual_model: result.actual_model,
+        };
         let usage: Option<alan_llm::TokenUsage> = result.usage.map(Into::into);
         if let Some(usage) = usage {
             ensure!(
@@ -447,7 +517,7 @@ impl NamespaceDecision {
         self.request
             .validate_response(&response)
             .map_err(|_| Malformed)?;
-        Ok(response)
+        Ok((response, provenance))
     }
 }
 
@@ -507,6 +577,13 @@ struct DecisionResult {
     answers: BTreeMap<String, DecisionAnswer>,
     usage: Option<super::generation::LlmEventTokenUsage>,
     cost_microusd: serde_json::Value,
+    /// Exact routing provenance stamped by llmfs when a pool resolved a candidate.
+    #[serde(default)]
+    actual_account: Option<String>,
+    #[serde(default)]
+    actual_provider: Option<String>,
+    #[serde(default)]
+    actual_model: Option<String>,
 }
 
 fn deserialize_unique_answers<'de, D>(

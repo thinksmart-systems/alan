@@ -64,7 +64,7 @@ pub struct OpenAiChatCompletionsClient {
     base_url: String,
     model: String,
     api_flavor: OpenAiChatCompletionsApiFlavor,
-    /// Stable per-client headers (for example Magpie session affinity).
+    /// Stable per-client headers sent on every request.
     extra_headers: Vec<(String, String)>,
     /// Canonical effort name → wire `reasoning_effort` (`None` omits the field).
     reasoning_effort_map: Option<std::sync::Arc<ReasoningEffortMap>>,
@@ -79,11 +79,6 @@ pub use crate::ReasoningEffortMap;
 pub(crate) enum OpenAiChatCompletionsApiFlavor {
     Official,
     Compatible,
-    #[cfg_attr(
-        not(feature = "provider-magpie"),
-        allow(dead_code, reason = "constructed only when provider-magpie is enabled")
-    )]
-    Magpie,
 }
 
 // ============================================================================
@@ -94,9 +89,7 @@ impl OpenAiChatCompletionsClient {
     fn instruction_role_name(&self) -> &'static str {
         match self.api_flavor {
             OpenAiChatCompletionsApiFlavor::Official => "developer",
-            OpenAiChatCompletionsApiFlavor::Compatible | OpenAiChatCompletionsApiFlavor::Magpie => {
-                "system"
-            }
+            OpenAiChatCompletionsApiFlavor::Compatible => "system",
         }
     }
 
@@ -130,19 +123,6 @@ impl OpenAiChatCompletionsClient {
     }
 
     /// Attach stable headers sent on every Chat Completions request.
-    #[cfg(feature = "provider-magpie")]
-    pub(crate) fn with_extra_headers(mut self, headers: Vec<(String, String)>) -> Self {
-        self.extra_headers = headers;
-        self
-    }
-
-    /// Remap canonical reasoning effort names onto provider-specific wire values.
-    #[cfg(feature = "provider-magpie")]
-    pub(crate) fn with_reasoning_effort_map(mut self, map: Option<ReasoningEffortMap>) -> Self {
-        self.reasoning_effort_map = map.map(std::sync::Arc::new);
-        self
-    }
-
     /// Bearer auth (omitted for an empty key, e.g. local routers) plus stable extra headers.
     pub(crate) fn authorize(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let builder = if self.api_key.trim().is_empty() {
@@ -170,7 +150,7 @@ impl OpenAiChatCompletionsClient {
         }
     }
 
-    #[cfg(feature = "provider-magpie")]
+    #[cfg(feature = "provider-openai")]
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.client
     }
@@ -810,7 +790,6 @@ impl LlmProvider for OpenAiChatCompletionsClient {
         match self.api_flavor {
             OpenAiChatCompletionsApiFlavor::Official => "openai_chat_completions",
             OpenAiChatCompletionsApiFlavor::Compatible => "openai_chat_completions_compatible",
-            OpenAiChatCompletionsApiFlavor::Magpie => "magpie",
         }
     }
 }

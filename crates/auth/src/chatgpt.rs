@@ -70,6 +70,8 @@ pub struct ChatgptAuthManager {
 #[derive(Debug)]
 struct ChatgptAuthManagerInner {
     config: ChatgptAuthConfig,
+    /// Opaque Host credential identifier indexing this login in `AuthStore` v2.
+    credential_id: String,
     storage: AuthStorage,
     client: reqwest::Client,
     refresh_lock: Mutex<()>,
@@ -86,6 +88,7 @@ pub struct ChatgptLoginSuccess {
 #[derive(Debug, Clone)]
 pub struct ChatgptAuthSnapshot {
     pub storage_path: PathBuf,
+    pub credential_id: String,
     pub account_id: String,
     pub client_id: String,
     pub email: Option<String>,
@@ -95,19 +98,42 @@ pub struct ChatgptAuthSnapshot {
     pub last_refresh_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ChatgptRequestAuth {
     pub access_token: String,
     pub account_id: String,
 }
 
-#[derive(Debug, Clone)]
+/// Debug output for request credentials never includes the access token.
+impl std::fmt::Debug for ChatgptRequestAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatgptRequestAuth")
+            .field("access_token", &"[REDACTED]")
+            .field("account_id", &self.account_id)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct ImportedChatgptTokenBundle {
     pub id_token: String,
     pub access_token: String,
     pub refresh_token: String,
     pub client_id: String,
     pub scopes: Vec<String>,
+}
+
+/// Debug output for an imported token bundle never includes token bytes.
+impl std::fmt::Debug for ImportedChatgptTokenBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportedChatgptTokenBundle")
+            .field("id_token", &"[REDACTED]")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("client_id", &self.client_id)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -173,10 +199,26 @@ impl ChatgptAuthError {
 
 impl ChatgptAuthManager {
     pub fn new(config: ChatgptAuthConfig) -> io::Result<Self> {
+        Self::build(
+            config,
+            crate::storage::DEFAULT_CHATGPT_CREDENTIAL_ID.to_string(),
+        )
+    }
+
+    /// Construct a manager bound to `credential_id` instead of the default account.
+    pub fn with_credential_id(
+        config: ChatgptAuthConfig,
+        credential_id: impl Into<String>,
+    ) -> io::Result<Self> {
+        Self::build(config, credential_id.into())
+    }
+
+    fn build(config: ChatgptAuthConfig, credential_id: String) -> io::Result<Self> {
         Ok(Self {
             inner: Arc::new(ChatgptAuthManagerInner {
                 storage: AuthStorage::new(config.storage_path.clone())?,
                 config,
+                credential_id,
                 client: reqwest::Client::new(),
                 refresh_lock: Mutex::new(()),
             }),
@@ -187,8 +229,18 @@ impl ChatgptAuthManager {
         &self.inner.config.storage_path
     }
 
+    /// Opaque Host credential identifier this manager reads and writes.
+    pub fn credential_id(&self) -> &str {
+        &self.inner.credential_id
+    }
+
     pub fn issuer(&self) -> &str {
         &self.inner.config.issuer
+    }
+
+    /// Load this manager's stored credential, if present.
+    pub(crate) fn stored_chatgpt(&self) -> Result<Option<StoredChatgptAuth>, ChatgptAuthError> {
+        Ok(self.inner.storage.chatgpt_auth(&self.inner.credential_id)?)
     }
 
     /// Bind a callable to the currently stored account without refreshing credentials.
@@ -197,7 +249,7 @@ impl ChatgptAuthManager {
         &self,
         expected_account_id: Option<&str>,
     ) -> Result<Option<String>, ChatgptAuthError> {
-        let Some(auth) = self.inner.storage.load()?.chatgpt else {
+        let Some(auth) = self.stored_chatgpt()? else {
             return Ok(expected_account_id.map(str::to_string));
         };
         ensure_expected_account_matches(expected_account_id, &auth)?;
@@ -205,9 +257,9 @@ impl ChatgptAuthManager {
     }
 
     pub async fn status(&self) -> Result<Option<ChatgptAuthSnapshot>, ChatgptAuthError> {
-        let store = self.inner.storage.load()?;
-        Ok(store.chatgpt.map(|auth| ChatgptAuthSnapshot {
+        Ok(self.stored_chatgpt()?.map(|auth| ChatgptAuthSnapshot {
             storage_path: self.inner.config.storage_path.clone(),
+            credential_id: self.inner.credential_id.clone(),
             account_id: auth.account_id,
             client_id: auth.client_id,
             email: auth.email,
@@ -219,7 +271,7 @@ impl ChatgptAuthManager {
     }
 
     pub async fn logout(&self) -> Result<bool, ChatgptAuthError> {
-        let stored = self.inner.storage.load()?.chatgpt;
+        let stored = self.stored_chatgpt()?;
         let had_auth = stored.is_some();
         if let Some(auth) = stored
             && !auth.tokens.refresh_token.trim().is_empty()
@@ -243,7 +295,9 @@ impl ChatgptAuthManager {
                 .send()
                 .await;
         }
-        self.inner.storage.clear_chatgpt()?;
+        self.inner
+            .storage
+            .remove_chatgpt_auth(&self.inner.credential_id)?;
         Ok(had_auth)
     }
 
@@ -345,9 +399,9 @@ impl ChatgptAuthManager {
                 Some(Utc::now() + chrono::Duration::seconds(expires_in));
         }
         let persisted_clone = persisted.clone();
-        self.inner.storage.update(move |store| {
-            store.chatgpt = Some(persisted_clone);
-        })?;
+        self.inner
+            .storage
+            .upsert_chatgpt_auth(self.inner.credential_id.clone(), persisted_clone)?;
         Ok(persisted)
     }
 

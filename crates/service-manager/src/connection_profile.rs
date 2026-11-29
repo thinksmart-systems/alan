@@ -109,8 +109,8 @@ pub struct ProviderDescriptor {
     /// Whether this provider is part of Alan's official first-party built-in set.
     pub first_party: bool,
     pub credential_kind: CredentialKind,
-    /// Whether profiles for this provider may omit a credential (e.g. local Magpie
-    /// without auth, or Vertex AI using ambient ADC instead of Express Mode).
+    /// Whether profiles for this provider may omit a credential (for example
+    /// Vertex AI using ambient ADC instead of Express Mode).
     pub credential_optional: bool,
     pub supports_browser_login: bool,
     pub supports_device_login: bool,
@@ -222,10 +222,7 @@ impl ConnectionsFile {
     }
 
     pub fn profile_descriptor(provider: LlmProvider) -> &'static ProviderDescriptor {
-        provider_catalog()
-            .iter()
-            .find(|descriptor| descriptor.provider_id == provider)
-            .expect("provider descriptor missing")
+        provider_descriptor(provider).expect("provider descriptor missing")
     }
 
     pub fn resolve_profile(
@@ -248,7 +245,12 @@ impl ConnectionsFile {
             .profiles
             .get(&selected_profile_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown connection profile `{selected_profile_id}`"))?;
-        let descriptor = Self::profile_descriptor(profile.provider);
+        let descriptor = provider_descriptor(profile.provider).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Provider `{}` is retired or unknown",
+                profile.provider.as_str()
+            )
+        })?;
         let normalized = normalize_profile_settings(profile.provider, &profile.settings);
         validate_profile_settings(profile.provider, &normalized)?;
 
@@ -320,8 +322,15 @@ impl ConnectionsFile {
     }
 }
 
+/// Look up a provider's descriptor; retired providers have none.
+fn provider_descriptor(provider: LlmProvider) -> Option<&'static ProviderDescriptor> {
+    provider_catalog()
+        .iter()
+        .find(|descriptor| descriptor.provider_id == provider)
+}
+
 /// Official first-party built-in providers shown in connection wizards and defaults:
-/// Magpie, OpenAI (Responses + ChatGPT/Codex), Google Cloud Vertex AI, and OpenRouter.
+/// OpenAI (Responses + ChatGPT/Codex), Google Cloud Vertex AI, and OpenRouter.
 pub fn first_party_provider_catalog() -> &'static [ProviderDescriptor] {
     static FIRST_PARTY: std::sync::OnceLock<Vec<ProviderDescriptor>> = std::sync::OnceLock::new();
     FIRST_PARTY
@@ -336,13 +345,6 @@ pub fn first_party_provider_catalog() -> &'static [ProviderDescriptor] {
 }
 
 pub fn provider_catalog() -> &'static [ProviderDescriptor] {
-    const MAGPIE_REQUIRED: &[&str] = &["base_url", "model"];
-    const MAGPIE_OPTIONAL: &[&str] = &["thinking_level_map"];
-    const MAGPIE_DEFAULTS: &[(&str, &str)] = &[
-        ("base_url", "http://127.0.0.1:3425/v1"),
-        ("model", "default"),
-    ];
-
     const CHATGPT_REQUIRED: &[&str] = &["base_url", "model"];
     const CHATGPT_OPTIONAL: &[&str] = &["account_id"];
     const CHATGPT_DEFAULTS: &[(&str, &str)] = &[
@@ -390,21 +392,6 @@ pub fn provider_catalog() -> &'static [ProviderDescriptor] {
     CATALOG
         .get_or_init(|| {
             vec![
-                ProviderDescriptor {
-                    provider_id: LlmProvider::Magpie,
-                    display_name: "Magpie",
-                    first_party: true,
-                    credential_kind: CredentialKind::SecretString,
-                    credential_optional: true,
-                    supports_browser_login: false,
-                    supports_device_login: false,
-                    supports_secret_entry: true,
-                    supports_logout: false,
-                    supports_test: true,
-                    required_settings: MAGPIE_REQUIRED,
-                    optional_settings: MAGPIE_OPTIONAL,
-                    default_settings: MAGPIE_DEFAULTS,
-                },
                 ProviderDescriptor {
                     provider_id: LlmProvider::OpenAiResponses,
                     display_name: "OpenAI Responses API",
@@ -545,7 +532,9 @@ pub fn normalize_profile_settings(
     provider: LlmProvider,
     settings: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let descriptor = ConnectionsFile::profile_descriptor(provider);
+    let Some(descriptor) = provider_descriptor(provider) else {
+        return settings.clone();
+    };
     let mut normalized = BTreeMap::new();
     for (key, value) in descriptor.default_settings {
         normalized.insert((*key).to_string(), (*value).to_string());
@@ -573,7 +562,9 @@ pub fn validate_profile_settings(
     provider: LlmProvider,
     settings: &BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
-    let descriptor = ConnectionsFile::profile_descriptor(provider);
+    let Some(descriptor) = provider_descriptor(provider) else {
+        anyhow::bail!("Provider `{}` is retired or unknown", provider.as_str());
+    };
     for key in descriptor.required_settings {
         let value = settings
             .get(*key)
@@ -604,21 +595,6 @@ pub fn validate_profile_settings(
     }
     if provider == LlmProvider::TypesafeEvaluation {
         alan_llm::TypesafeEvaluationClient::validate_model(&settings["model"])?;
-    }
-    if provider == LlmProvider::Magpie
-        && let Some(raw_map) = settings
-            .get("thinking_level_map")
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    {
-        let parsed: serde_json::Value = serde_json::from_str(raw_map).with_context(
-            || "Provider `magpie` setting `thinking_level_map` must be a JSON object",
-        )?;
-        anyhow::ensure!(
-            alan_llm::magpie::parse_reasoning_effort_map(&parsed).is_some(),
-            "Provider `magpie` setting `thinking_level_map` must map reasoning efforts to strings or null"
-        );
     }
     Ok(())
 }
@@ -670,19 +646,6 @@ fn apply_resolved_profile_metadata_to_config(
     config.reset_internal_provider_config();
     config.connection_profile = Some(resolved.profile_id.clone());
     match resolved.provider {
-        LlmProvider::Magpie => {
-            config.llm_provider = LlmProvider::Magpie;
-            config.magpie_base_url = resolved.settings["base_url"].clone();
-            config.magpie_model = resolved.settings["model"].clone();
-            config.magpie_thinking_level_map = resolved
-                .settings
-                .get("thinking_level_map")
-                .map(String::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                .and_then(|value| alan_llm::magpie::parse_reasoning_effort_map(&value));
-        }
         LlmProvider::TypesafeEvaluation => {
             config.llm_provider = LlmProvider::TypesafeEvaluation;
             config.typesafe_model = resolved.settings.get("model").cloned().unwrap_or_default();

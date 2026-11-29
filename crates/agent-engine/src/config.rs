@@ -41,8 +41,6 @@ pub struct DurabilityConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum LlmProvider {
-    #[serde(rename = "magpie")]
-    Magpie,
     #[serde(rename = "google_gemini_generate_content")]
     GoogleGeminiGenerateContent,
     #[serde(rename = "chatgpt")]
@@ -69,7 +67,6 @@ impl LlmProvider {
 
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Magpie => "magpie",
             Self::GoogleGeminiGenerateContent => "google_gemini_generate_content",
             Self::Chatgpt => "chatgpt",
             Self::OpenAiResponses => "openai_responses",
@@ -88,7 +85,6 @@ impl<'de> Deserialize<'de> for LlmProvider {
         D: serde::Deserializer<'de>,
     {
         const SUPPORTED: &[&str] = &[
-            "magpie",
             "google_gemini_generate_content",
             "chatgpt",
             "openai_responses",
@@ -101,7 +97,6 @@ impl<'de> Deserialize<'de> for LlmProvider {
 
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
-            "magpie" => Ok(Self::Magpie),
             "google_gemini_generate_content" => Ok(Self::GoogleGeminiGenerateContent),
             "chatgpt" => Ok(Self::Chatgpt),
             "openai_responses" => Ok(Self::OpenAiResponses),
@@ -195,25 +190,6 @@ pub struct Config {
     /// Active LLM provider resolved from the selected connection profile.
     #[serde(skip, default = "default_llm_provider")]
     pub llm_provider: LlmProvider,
-
-    // ========================================================================
-    // Magpie Router Configuration
-    // ========================================================================
-    /// Optional API key for Magpie router (empty/None allowed for local routers).
-    #[serde(skip, default)]
-    pub magpie_api_key: Option<String>,
-
-    /// MAGPIE_BASE_URL (default: <http://127.0.0.1:3425/v1>)
-    #[serde(skip, default = "default_magpie_base_url")]
-    pub magpie_base_url: String,
-
-    /// MAGPIE_MODEL (default: default)
-    #[serde(skip, default = "default_magpie_model")]
-    pub magpie_model: String,
-
-    /// Optional explicit canonical-effort → Magpie thinking level map.
-    #[serde(skip, default)]
-    pub magpie_thinking_level_map: Option<alan_llm::ReasoningEffortMap>,
 
     // ========================================================================
     // Google Gemini GenerateContent API Configuration
@@ -456,14 +432,6 @@ fn default_chatgpt_model() -> String {
     "gpt-5.4".to_string()
 }
 
-fn default_magpie_base_url() -> String {
-    alan_llm::magpie::MAGPIE_DEFAULT_BASE_URL.to_string()
-}
-
-fn default_magpie_model() -> String {
-    "default".to_string()
-}
-
 fn default_google_gemini_generate_content_location() -> String {
     "global".to_string()
 }
@@ -544,10 +512,6 @@ impl Default for Config {
             smart_evaluator_profile: None,
             guardian: GuardianConfig::default(),
             llm_provider: default_llm_provider(),
-            magpie_api_key: None,
-            magpie_base_url: default_magpie_base_url(),
-            magpie_model: default_magpie_model(),
-            magpie_thinking_level_map: None,
             google_gemini_generate_content_api_key: None,
             google_gemini_generate_content_project_id: None,
             google_gemini_generate_content_location:
@@ -605,10 +569,6 @@ impl Default for Config {
 impl Config {
     pub fn reset_internal_provider_config(&mut self) {
         self.llm_provider = default_llm_provider();
-        self.magpie_api_key = None;
-        self.magpie_base_url = default_magpie_base_url();
-        self.magpie_model = default_magpie_model();
-        self.magpie_thinking_level_map = None;
         self.google_gemini_generate_content_api_key = None;
         self.google_gemini_generate_content_project_id = None;
         self.google_gemini_generate_content_location =
@@ -645,10 +605,6 @@ impl Config {
 
     fn copy_internal_provider_config_from(&mut self, other: &Self) {
         self.llm_provider = other.llm_provider;
-        self.magpie_api_key = other.magpie_api_key.clone();
-        self.magpie_base_url = other.magpie_base_url.clone();
-        self.magpie_model = other.magpie_model.clone();
-        self.magpie_thinking_level_map = other.magpie_thinking_level_map.clone();
         self.google_gemini_generate_content_api_key =
             other.google_gemini_generate_content_api_key.clone();
         self.google_gemini_generate_content_project_id =

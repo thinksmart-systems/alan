@@ -1,5 +1,7 @@
 //! Fast, strictly read-only, secret-safe local diagnostics (`alan doctor` / `alan doctor --json`).
 
+mod routing;
+
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -35,6 +37,8 @@ pub struct DoctorReport {
     pub version: VersionDiagnostics,
     pub environment: EnvironmentDiagnostics,
     pub connections: ConnectionsDiagnostics,
+    pub auth_store: routing::AuthStoreDiagnostics,
+    pub routing: routing::RoutingDiagnostics,
     pub rollouts: RolloutsDiagnostics,
 }
 
@@ -142,6 +146,8 @@ pub(crate) fn collect_diagnostics_at(
     let environment =
         inspect_environment(system_store, host_store, sandbox_backend, config_override);
     let connections = inspect_connections(system_store, host_store, adc_present);
+    let auth_store = routing::inspect_auth_store(host_store);
+    let routing = routing::inspect_routing(system_store);
     let rollouts = inspect_rollouts(system_store);
 
     let healthy = environment.system_store.writable
@@ -154,6 +160,8 @@ pub(crate) fn collect_diagnostics_at(
         version,
         environment,
         connections,
+        auth_store,
+        routing,
         rollouts,
     }
 }
@@ -303,12 +311,10 @@ fn inspect_connections(
         .and_then(|storage| storage.load().ok());
     let chatgpt_auth_present = managed_auth
         .as_ref()
-        .and_then(|store| store.chatgpt.as_ref())
-        .is_some();
+        .is_some_and(|store| store.has_chatgpt());
     let google_auth_present = managed_auth
         .as_ref()
-        .and_then(|store| store.google.as_ref())
-        .is_some();
+        .is_some_and(|store| store.has_google());
 
     let default_profile = connections
         .default_profile
@@ -419,21 +425,6 @@ fn inspect_profile_auth(
                     CredentialKind::AmbientCloudAuth.as_str().to_string(),
                     false,
                     format!("missing (run `alan connection login {safe_id}` or configure ADC)"),
-                )
-            }
-        }
-        LlmProvider::Magpie => {
-            if has_secret(profile.credential_id.as_deref()) {
-                (
-                    CredentialKind::SecretString.as_str().to_string(),
-                    true,
-                    "present (secret stored)".to_string(),
-                )
-            } else {
-                (
-                    "local_proxy".to_string(),
-                    true,
-                    "optional (local proxy / no secret)".to_string(),
                 )
             }
         }
@@ -632,6 +623,71 @@ pub fn format_human_report(report: &DoctorReport) -> String {
         }
     }
 
+    out.push_str("\nAuthStore v2\n");
+    out.push_str(&format!(
+        "  schema:       {} (version {})\n",
+        report.auth_store.schema, report.auth_store.version
+    ));
+    out.push_str(&format!(
+        "  accounts:     {} chatgpt, {} google\n",
+        report.auth_store.chatgpt_accounts, report.auth_store.google_accounts
+    ));
+
+    out.push_str("\nRouting, Pools & Roles\n");
+    let routing = &report.routing;
+    out.push_str(&format!(
+        "  connections:  {} ({})\n",
+        routing.connections_dir,
+        if routing.exists {
+            "initialized"
+        } else {
+            "not created yet"
+        }
+    ));
+    if let Some(error) = routing.error.as_deref() {
+        out.push_str(&format!("  status:       error ({error})\n"));
+    }
+    if routing.pools.is_empty() {
+        out.push_str("  pools:        none configured\n");
+    } else {
+        out.push_str(&format!(
+            "  pools:        {} configured\n",
+            routing.pools.len()
+        ));
+        for pool in &routing.pools {
+            out.push_str(&format!(
+                "    {:<16} strategy={:<14} candidates={} healthy={} cooling={} fallback={}\n",
+                pool.id,
+                pool.strategy,
+                pool.candidates,
+                pool.healthy_candidates,
+                pool.cooling_candidates,
+                pool.cross_model_fallback
+            ));
+        }
+    }
+    for (role, target) in [
+        ("default", &routing.roles.default),
+        ("system1", &routing.roles.system1),
+        ("system2", &routing.roles.system2),
+    ] {
+        out.push_str(&format!(
+            "  role {:<8} {}\n",
+            role,
+            target.as_deref().unwrap_or("(unbound)")
+        ));
+    }
+    if routing.cooldowns.is_empty() {
+        out.push_str("  cooldowns:    none active\n");
+    } else {
+        for cooldown in &routing.cooldowns {
+            out.push_str(&format!(
+                "  cooldown {:<8} kind={} remaining={}s reason={}\n",
+                cooldown.account, cooldown.kind, cooldown.remaining_secs, cooldown.reason
+            ));
+        }
+    }
+
     out.push_str("\nRecent Rollouts\n");
     out.push_str(&format!(
         "  directory:    {} ({})\n",
@@ -735,11 +791,11 @@ mod tests {
             },
         );
         connections.profiles.insert(
-            "magpie-local".to_string(),
+            "openai-backup".to_string(),
             ConnectionProfile {
-                provider: LlmProvider::Magpie,
+                provider: LlmProvider::OpenAiResponses,
                 label: None,
-                credential_id: None,
+                credential_id: Some("openai-main".to_string()),
                 created_at: now,
                 updated_at: now,
                 source: "managed".to_string(),
@@ -801,7 +857,7 @@ mod tests {
         assert!(human.contains("Alan Doctor"));
         assert!(human.contains("openai-main"));
         assert!(human.contains("openrouter-missing"));
-        assert!(human.contains("magpie-local"));
+        assert!(human.contains("openai-backup"));
     }
 
     #[test]
@@ -919,3 +975,7 @@ mod tests {
         assert_eq!(adc_profile.auth_status, "present (ADC)");
     }
 }
+
+#[cfg(test)]
+#[path = "doctor/routing_tests.rs"]
+mod routing_tests;

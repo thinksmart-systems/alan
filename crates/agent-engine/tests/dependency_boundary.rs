@@ -13,7 +13,6 @@ fn read_runtime_source(path: &str) -> String {
     std::fs::read_to_string(format!("{}/src/runtime/{path}", env!("CARGO_MANIFEST_DIR")))
         .unwrap_or_else(|error| panic!("read src/runtime/{path}: {error}"))
 }
-
 fn read_crate_source(path: &str) -> String {
     std::fs::read_to_string(format!("{}/src/{path}", env!("CARGO_MANIFEST_DIR")))
         .unwrap_or_else(|error| panic!("read src/{path}: {error}"))
@@ -226,7 +225,7 @@ fn namespace_environment_reaches_capabilities_only_through_files() {
         );
     }
     assert!(
-        generation.contains("/mnt/llm/connections/{llm_connection}/clone"),
+        generation.contains("/mnt/llm/connections/{}") && generation.contains("{base}/clone"),
         "llmfs generation owner must clone through its file surface"
     );
     for operation in ["generate_once_with_cancel", "generate_response_with_retry"] {

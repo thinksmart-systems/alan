@@ -187,7 +187,6 @@ pub fn normalize_settings_with_provider_package(
 
 fn parse_builtin_provider_name(raw: &str) -> Option<LlmProvider> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "magpie" => Some(LlmProvider::Magpie),
         "openai_responses" | "openai-responses" | "openai" => Some(LlmProvider::OpenAiResponses),
         "chatgpt" | "chatgpt_responses" | "codex" => Some(LlmProvider::Chatgpt),
         "google_gemini_generate_content" | "vertex" | "gemini" => {

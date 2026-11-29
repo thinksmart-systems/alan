@@ -1,7 +1,6 @@
 pub mod browser;
 mod chatgpt;
 pub mod google;
-pub mod magpie;
 pub mod openrouter;
 mod pkce;
 mod storage;
@@ -14,7 +13,9 @@ pub use chatgpt::{
     parse_manual_browser_callback,
 };
 pub use storage::{
-    ACCESS_TOKEN_REFRESH_WINDOW_SECS, AuthStorage, AuthStore, StoredChatgptAuth, StoredGoogleAuth,
+    ACCESS_TOKEN_REFRESH_WINDOW_SECS, AUTH_STORE_VERSION, AuthStorage, AuthStore,
+    DEFAULT_CHATGPT_CREDENTIAL_ID, DEFAULT_GOOGLE_CREDENTIAL_ID, StoredChatgptAuth,
+    StoredGoogleAuth,
 };
 pub use token_data::{
     ChatgptIdTokenInfo, ChatgptTokenData, parse_chatgpt_jwt_claims, parse_jwt_expiration,

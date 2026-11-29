@@ -37,8 +37,9 @@ qualification.
   non-authoritative knowledge.
 - Quartermaster `q` is the one extension hub for `skill`, `mcp`, `tool`,
   `provider`, and `fileserver` packages; installation grants no authority.
-- First-party providers are exactly `magpie`, OpenAI Responses/Codex, Google Cloud
-  Vertex AI and OpenRouter; Anthropic is a protocol adapter and `q` package.
+- First-party provider presets are OpenAI Responses/Codex, ChatGPT, Google Cloud
+  Vertex AI and OpenRouter (plus subscription/API presets); Anthropic is a protocol
+  adapter and `q` package.
 
 ## Notes
 

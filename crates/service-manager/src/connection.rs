@@ -17,8 +17,13 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod catalog;
 pub(crate) mod catalog_cache;
+pub(crate) mod flat;
 pub(crate) mod process_binding;
+pub(crate) mod project;
 pub mod provider_packages;
+pub(crate) mod quota;
+pub(crate) mod roles;
+pub(crate) mod store;
 
 use catalog::{
     CatalogSlot, ModelCatalogPublication, build_published_catalog, needs_live_catalog_discovery,
@@ -168,6 +173,7 @@ struct CallableRegistry {
     published_catalogs: BTreeMap<String, ModelCatalogPublication>,
     published_accounts: BTreeMap<String, String>,
     published_fallbacks: BTreeSet<String>,
+    published_pools: BTreeSet<String>,
     published_default: Option<String>,
     live_default_redirect: bool,
     reload_epoch: u64,
@@ -176,6 +182,8 @@ struct CallableRegistry {
 /// Channel-scoped Connection metadata authority. Secret bytes never enter it.
 pub struct ConnectionService {
     metadata_path: Option<PathBuf>,
+    /// Directory-backed durable Connection store (`<connections-dir>/`).
+    store: Option<store::ConnectionStore>,
     state: Arc<Mutex<State>>,
     callables: Arc<tokio::sync::Mutex<Option<CallableRegistry>>>,
     package_service: Arc<Mutex<Option<Arc<crate::PackageService>>>>,
@@ -248,6 +256,13 @@ impl LlmProvider for ConnectionLlmProvider {
 impl ConnectionService {
     pub fn open(bindings: &ConnectionStoreBindings) -> Result<Arc<Self>> {
         let (connections, _) = ConnectionsFile::load_from_path(&bindings.metadata_path)?;
+        // One-shot migration from the legacy `connections.toml` aggregate into the
+        // directory-backed store. Legacy stays in place as a compatibility mirror
+        // (downstream crates keep reading it until Slice 5).
+        let store = store::ConnectionStore::root_for(&bindings.metadata_path)?;
+        store
+            .migrate_from_legacy(&connections)
+            .context("migrate legacy connections.toml to directory store")?;
         let validation = connections
             .profiles
             .keys()
@@ -255,6 +270,7 @@ impl ConnectionService {
             .collect();
         Ok(Arc::new(Self {
             metadata_path: Some(bindings.metadata_path.clone()),
+            store: Some(store),
             state: Arc::new(Mutex::new(State {
                 connections,
                 selections: BTreeMap::new(),
@@ -276,6 +292,7 @@ impl ConnectionService {
     pub fn in_memory() -> Arc<Self> {
         Arc::new(Self {
             metadata_path: None,
+            store: None,
             state: Arc::new(Mutex::new(State {
                 connections: ConnectionsFile::default(),
                 selections: BTreeMap::new(),
@@ -296,8 +313,10 @@ impl ConnectionService {
     pub fn ephemeral() -> Result<Arc<Self>> {
         let temporary = crate::temporary_store::TemporaryStore::new("connection")?;
         let metadata_path = temporary.path().join("connections.toml");
+        let store = store::ConnectionStore::root_for(&metadata_path)?;
         Ok(Arc::new(Self {
             metadata_path: Some(metadata_path),
+            store: Some(store),
             state: Arc::new(Mutex::new(State {
                 connections: ConnectionsFile::default(),
                 selections: BTreeMap::new(),
@@ -341,6 +360,29 @@ impl ConnectionService {
         Arc::new(FlatServiceFs::new(self.clone()))
     }
 
+    /// Materialize the directory-backed store as the durable owner of Connection
+    /// metadata. Legacy `connections.toml` remains a compatibility mirror for
+    /// downstream crates until Slice 5.
+    fn materialize_store(&self, connections: &ConnectionsFile) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if let Err(error) = store.write_accounts(connections) {
+            tracing::warn!(%error, "failed to materialize Connection accounts store");
+        }
+        if let Err(error) = store.sync_roles_default(connections) {
+            tracing::warn!(%error, "failed to materialize Connection roles store");
+        }
+    }
+
+    /// Role bindings projected from `roles.toml` (empty when unbound).
+    pub fn role_bindings(&self) -> store::RolesFile {
+        self.store
+            .as_ref()
+            .map(store::ConnectionStore::load_roles)
+            .unwrap_or_default()
+    }
+
     /// Attach the callable LLM registry owned by this Connection Service.
     ///
     /// The Host factory resolves credentials behind its adapter boundary. Only
@@ -363,6 +405,7 @@ impl ConnectionService {
             published_catalogs: BTreeMap::new(),
             published_accounts: BTreeMap::new(),
             published_fallbacks: BTreeSet::new(),
+            published_pools: BTreeSet::new(),
             published_default: None,
             live_default_redirect: false,
             reload_epoch: 0,
@@ -391,7 +434,16 @@ impl ConnectionService {
     pub async fn refresh(&self) -> Result<()> {
         if let Some(metadata_path) = &self.metadata_path {
             let mut state = self.state.lock().unwrap();
-            let (connections, _) = ConnectionsFile::load_from_path(metadata_path)?;
+            // The directory store is the durable owner; when the legacy mirror is
+            // absent (fresh deployment, or after it is retired in Slice 5) the
+            // aggregate is reconstructed from `accounts/` + `roles.toml`.
+            let connections = if metadata_path.exists() {
+                ConnectionsFile::load_from_path(metadata_path)?.0
+            } else if let Some(store) = self.store.as_ref().filter(|store| store.is_initialized()) {
+                store.load_aggregate()?
+            } else {
+                ConnectionsFile::default()
+            };
             if connections != state.connections {
                 state.replace_connections(connections);
             }
@@ -409,6 +461,7 @@ impl ConnectionService {
                 let published: Vec<String> = registry.published_profiles.keys().cloned().collect();
                 for profile_id in published {
                     registry.llmfs.unregister_connection(&profile_id).await;
+                    registry.llmfs.unregister_account(&profile_id);
                 }
                 if registry.published_default.take().is_some()
                     || registry.published_fallbacks.remove("default")
@@ -433,6 +486,18 @@ impl ConnectionService {
             .as_ref()
             .context("callable registry is not attached")?;
         Ok(registry.llmfs.connection_snapshot(profile_id))
+    }
+
+    /// The live `/mnt/llm` tree shared by every Process binding, when attached.
+    ///
+    /// Role binds re-root at this tree while each Process keeps its own captured
+    /// callable snapshot at `/mnt/llm`.
+    pub async fn shared_llmfs(&self) -> Option<Arc<alan_llmfs::LlmFs>> {
+        self.callables
+            .lock()
+            .await
+            .as_ref()
+            .map(|registry| registry.llmfs.clone())
     }
 
     pub fn selected_profile(&self, pid: u64) -> Option<String> {
@@ -626,6 +691,9 @@ impl ConnectionService {
                     .context("persist Connection Service metadata"),
                 _ => Ok(()),
             };
+            if persist && save_result.is_ok() {
+                self.materialize_store(&state.connections);
+            }
             let published = self.publish_saved_state(&mut committed, state, &save_result);
             (refresh && published, save_result)
         };
@@ -718,6 +786,7 @@ impl ConnectionService {
             .collect::<Vec<_>>();
         for profile_id in stale_profiles {
             registry.llmfs.unregister_connection(&profile_id).await;
+            registry.llmfs.unregister_account(&profile_id);
             registry.published_profiles.remove(&profile_id);
             registry.published_catalogs.remove(&profile_id);
             registry.published_accounts.remove(&profile_id);
@@ -777,20 +846,14 @@ impl ConnectionService {
                         .published_accounts
                         .insert(profile_id.clone(), account.into());
                 }
-                let provider = Box::new(ConnectionLlmProvider { client });
                 let settings = crate::connection_profile::normalize_profile_settings(
                     profile.provider,
                     &profile.settings,
                 );
-                registry.llmfs.register_connection_profile(
-                    &profile_id,
-                    alan_llmfs::ConnectionProfile::new(
-                        profile.provider.as_str(),
-                        settings.get("model").cloned().unwrap_or_default(),
-                        profile.credential_id.clone().unwrap_or_default(),
-                    ),
-                    provider,
-                );
+                // Project both the legacy `connections/<id>` callable and the
+                // canonical `accounts/<id>/call/<model>` account that runtime
+                // roles bind onto.
+                project::project_account(&registry.llmfs, &profile_id, &profile, &settings, client);
                 registry
                     .published_profiles
                     .insert(profile_id.clone(), profile.clone());
@@ -858,67 +921,9 @@ impl ConnectionService {
         }
         self.state.lock().unwrap().validation = validation;
         drop(callables);
+        self.project_pools().await;
         for (profile_id, provider_kind, publication) in catalog_requests {
             self.spawn_catalog_discovery(profile_id, provider_kind, publication);
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl FlatFileService for ConnectionService {
-    fn files(&self) -> &'static [(&'static str, bool)] {
-        FILES
-    }
-
-    async fn read(&self, name: &str) -> Result<Vec<u8>, ErrorCode> {
-        self.refresh().await.map_err(|_| ErrorCode::Io)?;
-        let state = self.state.lock().unwrap();
-        let text = match name {
-            "metadata" => serde_json::to_string(&state.connections),
-            "profiles" => serde_json::to_string(&state.connections.profiles),
-            "default" => Ok(format!(
-                "{}\n",
-                state.connections.default_profile.as_deref().unwrap_or("")
-            )),
-            "selection" => serde_json::to_string(&state.selections),
-            "status" => Ok(format!(
-                "profiles={} ready={} pending_native={} unavailable={}\n",
-                state.connections.profiles.len(),
-                state
-                    .validation
-                    .values()
-                    .filter(|status| status.as_str() == "ready")
-                    .count(),
-                state.requests.len(),
-                state
-                    .validation
-                    .values()
-                    .filter(|status| status.as_str() != "ready")
-                    .count()
-            )),
-            "validation" => serde_json::to_string(&state.validation),
-            "ctl" => Ok("write one Connection Service command JSON document\n".to_string()),
-            "native-requests" => serde_json::to_string(&state.requests),
-            "native-responses" => serde_json::to_string(&state.responses),
-            _ => return Err(ErrorCode::NotFound),
-        }
-        .map_err(|_| ErrorCode::Io)?;
-        Ok(text.into_bytes())
-    }
-
-    async fn commit(&self, name: &str, bytes: &[u8]) -> Result<(), ErrorCode> {
-        match name {
-            "ctl" => {
-                let command = serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
-                self.apply(command).await.map_err(|_| ErrorCode::BadRequest)
-            }
-            "native-responses" => {
-                let response = serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
-                self.respond_native(response)
-                    .await
-                    .map_err(|_| ErrorCode::BadRequest)
-            }
-            _ => Err(ErrorCode::NoAccess),
         }
     }
 }

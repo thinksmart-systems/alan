@@ -57,9 +57,10 @@ fn seed_chatgpt_auth(storage_path: PathBuf, access_token: String, refresh_token:
     }));
     storage
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: None,
-            chatgpt: Some(
+            chatgpt_accounts: std::collections::BTreeMap::from([(
+                alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID.to_string(),
                 StoredChatgptAuth::from_tokens(
                     ChatgptTokenData {
                         id_token: ChatgptIdTokenInfo {
@@ -78,8 +79,8 @@ fn seed_chatgpt_auth(storage_path: PathBuf, access_token: String, refresh_token:
                     vec!["chatgpt.tokens.use.direct".to_string()],
                 )
                 .expect("stored auth"),
-            ),
-            google: None,
+            )]),
+            google_accounts: std::collections::BTreeMap::new(),
         })
         .expect("save auth");
     storage_path
@@ -770,7 +771,7 @@ async fn live_login_activates_previously_logged_out_client_while_bound_client_re
     assert!(bound_client.model_catalog().await.unwrap().is_some());
     let storage = AuthStorage::new(path.clone()).unwrap();
     let mut replaced = storage.load().unwrap();
-    replaced.chatgpt.as_mut().unwrap().account_id = "acct_replacement".into();
+    replaced.default_chatgpt_mut().unwrap().account_id = "acct_replacement".into();
     storage.save(&replaced).unwrap();
     assert!(bound_client.model_catalog().await.is_err());
     assert!(

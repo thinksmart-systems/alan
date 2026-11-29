@@ -177,8 +177,19 @@ pub(in crate::file_backed) fn row1_line(app: &FileBackedApp, width: usize) -> Li
 
     let (posture_segs, urgent_unsandboxed) = row1_posture_segments(app, theme, mid_dot);
 
-    let (right_full, right_no_profile, right_model_only, right_style) =
+    let (mut right_full, mut right_no_profile, mut right_model_only, right_style) =
         row1_model_variants(app, theme, sep, unconfigured);
+    if !unconfigured
+        && let Some(routing) = app
+            .routing
+            .known()
+            .and_then(super::routing::RoutingSnapshot::bar_suffix)
+    {
+        let suffix = format!("{sep}{routing}");
+        right_full.push_str(&suffix);
+        right_no_profile.push_str(&suffix);
+        right_model_only.push_str(&suffix);
+    }
 
     let mut include_git = git_seg.is_some();
     let mut include_posture = !posture_segs.is_empty();

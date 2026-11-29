@@ -1,9 +1,9 @@
 use super::{ProviderConfig, ProviderType, create_provider};
 use crate::CalibrationKind;
+use crate::routing::{ProtocolDriver, ProviderPreset};
 
 #[test]
 fn provider_type_native_decision_metadata_matches_created_providers() {
-    assert!(ProviderType::Magpie.supports_native_decisions());
     assert!(ProviderType::GoogleGeminiGenerateContent.supports_native_decisions());
     assert!(ProviderType::OpenAiResponses.supports_native_decisions());
     assert!(ProviderType::OpenRouter.supports_native_decisions());
@@ -15,7 +15,6 @@ fn provider_type_native_decision_metadata_matches_created_providers() {
     assert!(!ProviderType::AnthropicMessages.supports_native_decisions());
 
     for provider_type in [
-        ProviderType::Magpie,
         ProviderType::GoogleGeminiGenerateContent,
         ProviderType::OpenAiResponses,
         ProviderType::OpenRouter,
@@ -43,11 +42,6 @@ fn factory_decision_capabilities_and_fallback_wiring_stay_consistent() {
     let chatgpt_auth_path = dir.path().join("auth.json");
 
     let cases: Vec<(&str, ProviderConfig)> = vec![
-        ("magpie_default", ProviderConfig::magpie("auto/qwen3-coder")),
-        (
-            "magpie_fallback",
-            ProviderConfig::magpie("auto/qwen3-coder").with_decision_fallback(true),
-        ),
         (
             "gemini_adc",
             ProviderConfig::google_gemini_generate_content("my-proj", "gemini-decision-1"),
@@ -126,5 +120,73 @@ fn factory_decision_capabilities_and_fallback_wiring_stay_consistent() {
             expected_supports,
             "supports_choice_evaluation mismatch for {label}"
         );
+    }
+}
+
+#[test]
+fn preset_configs_route_to_expected_provider_types_and_drivers() {
+    let cases = [
+        (
+            ProviderPreset::OpenAi,
+            ProviderType::OpenAiResponses,
+            ProtocolDriver::OpenAiResponses,
+            Some("https://api.openai.com/v1"),
+        ),
+        (
+            ProviderPreset::Chatgpt,
+            ProviderType::ChatgptResponses,
+            ProtocolDriver::OpenAiResponses,
+            Some("https://api.openai.com/v1"),
+        ),
+        (
+            ProviderPreset::VertexGemini,
+            ProviderType::GoogleGeminiGenerateContent,
+            ProtocolDriver::GeminiGenerateContent,
+            None,
+        ),
+        (
+            ProviderPreset::OpenRouter,
+            ProviderType::OpenRouter,
+            ProtocolDriver::OpenAiChat,
+            Some("https://openrouter.ai/api/v1"),
+        ),
+        (
+            ProviderPreset::Typesafe,
+            ProviderType::TypesafeEvaluation,
+            ProtocolDriver::DecisionsNative,
+            None,
+        ),
+        (
+            ProviderPreset::CommandCode,
+            ProviderType::OpenAiChatCompletionsCompatible,
+            ProtocolDriver::OpenAiChat,
+            Some("https://api.commandcode.ai/provider/v1"),
+        ),
+        (
+            ProviderPreset::OpenCodeGo,
+            ProviderType::OpenAiChatCompletionsCompatible,
+            ProtocolDriver::OpenAiChat,
+            Some("https://opencode.ai/zen/go/v1"),
+        ),
+        (
+            ProviderPreset::OpenCodeZen,
+            ProviderType::OpenAiChatCompletionsCompatible,
+            ProtocolDriver::OpenAiChat,
+            Some("https://opencode.ai/zen/v1"),
+        ),
+        (
+            ProviderPreset::DeepSeek,
+            ProviderType::OpenAiChatCompletionsCompatible,
+            ProtocolDriver::OpenAiChat,
+            Some("https://api.deepseek.com/v1"),
+        ),
+    ];
+
+    for (preset, provider_type, driver, base_url) in cases {
+        let config = ProviderConfig::for_preset(preset, Some("key".to_string()), "model");
+        assert_eq!(config.provider_type, provider_type, "{preset}");
+        assert_eq!(config.protocol_driver(), driver, "{preset}");
+        assert_eq!(config.base_url.as_deref(), base_url, "{preset}");
+        assert_eq!(config.model, "model");
     }
 }

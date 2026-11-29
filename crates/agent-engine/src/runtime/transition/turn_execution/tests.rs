@@ -22,7 +22,6 @@ use tempfile::TempDir;
 struct TestToolProcessRunner {
     tools: ToolRegistry,
 }
-
 impl TestToolProcessRunner {
     fn new(tools: ToolRegistry) -> Self {
         Self { tools }

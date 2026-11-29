@@ -59,6 +59,7 @@ pub(super) async fn exchange_authorization_code(
     client_secret: Option<&str>,
     code_verifier: &str,
     code: &str,
+    credential_id: &str,
 ) -> Result<(StoredGoogleAuth, Option<String>), GoogleAuthError> {
     let mut params = vec![
         ("grant_type", "authorization_code".to_string()),
@@ -116,9 +117,7 @@ pub(super) async fn exchange_authorization_code(
     };
 
     let saved = stored.clone();
-    storage.update(move |store| {
-        store.google = Some(saved);
-    })?;
+    storage.upsert_google_auth(credential_id.to_string(), saved)?;
 
     Ok((stored, parsed.scope))
 }
@@ -134,13 +133,14 @@ pub(super) async fn refresh_stored_google_auth(
     default_token_url: &str,
     default_client_id: Option<&str>,
     default_client_secret: Option<&str>,
+    credential_id: &str,
     force: bool,
     missing_error: GoogleAuthError,
 ) -> Result<StoredGoogleAuth, GoogleAuthError> {
     let _memory_guard = refresh_lock.lock().await;
     let _file_guard = storage.lock("auth.refresh.lock")?;
 
-    let Some(existing) = storage.load()?.google else {
+    let Some(existing) = storage.google_auth(credential_id)? else {
         return Err(missing_error);
     };
     if !force && !existing.should_refresh(Utc::now()) && !existing.access_token.trim().is_empty() {
@@ -197,9 +197,7 @@ pub(super) async fn refresh_stored_google_auth(
     };
 
     let saved_entry = updated.clone();
-    storage.update(move |store| {
-        store.google = Some(saved_entry);
-    })?;
+    storage.upsert_google_auth(credential_id.to_string(), saved_entry)?;
 
     Ok(updated)
 }

@@ -61,23 +61,33 @@ async fn connection_models_file_falls_back_to_provider_baseline_and_updates_live
             .collect::<Vec<_>>()
     );
 
-    // `/providers/google_gemini_generate_content/models` uses the exact same single baseline.
-    let provider_doc: serde_json::Value = serde_json::from_slice(
+    // The `gemini_generate_content` driver is introspect-only and carries no
+    // model catalog; the account/connection `models` file is the sole catalog.
+    let driver_doc: serde_json::Value = serde_json::from_slice(
         &read_all(
             &fs,
-            &["providers", "google_gemini_generate_content", "models"],
+            &["drivers", "gemini_generate_content", "capabilities"],
             Fid(203),
         )
         .await,
     )
     .unwrap();
-    let provider_slugs: Vec<&str> = provider_doc["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|m| m["slug"].as_str())
-        .collect();
-    assert_eq!(provider_slugs, baseline_slugs);
+    assert_eq!(driver_doc["driver"], "gemini_generate_content");
+    assert_eq!(driver_doc["generation"], true);
+    assert!(
+        fs.walk(
+            Fid::ROOT,
+            Fid(207),
+            &[
+                "drivers".into(),
+                "gemini_generate_content".into(),
+                "models".into()
+            ],
+        )
+        .await
+        .is_err(),
+        "drivers are introspect-only and expose no model catalog"
+    );
 
     // Publish live models; both the named connection and its `default` alias update and bump qid version.
     let live_models = vec![

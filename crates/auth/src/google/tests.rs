@@ -4,7 +4,7 @@ use crate::token_data::{ChatgptIdTokenInfo, ChatgptTokenData};
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
@@ -87,32 +87,35 @@ async fn browser_pkce_flow_persists_google_auth_and_preserves_chatgpt() {
     let storage = AuthStorage::new(storage_path.clone()).unwrap();
     storage
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: None,
-            chatgpt: Some(StoredChatgptAuth {
-                tokens: ChatgptTokenData {
-                    id_token: ChatgptIdTokenInfo {
-                        email: Some("gpt@example.com".to_string()),
-                        plan_type: Some("pro".to_string()),
-                        account_id: Some("acct_1".to_string()),
-                        user_id: Some("usr_1".to_string()),
-                        subject: None,
-                        nonce: None,
-                        raw_jwt: fake_id_token_with_email("gpt@example.com"),
+            chatgpt_accounts: BTreeMap::from([(
+                crate::storage::DEFAULT_CHATGPT_CREDENTIAL_ID.to_string(),
+                StoredChatgptAuth {
+                    tokens: ChatgptTokenData {
+                        id_token: ChatgptIdTokenInfo {
+                            email: Some("gpt@example.com".to_string()),
+                            plan_type: Some("pro".to_string()),
+                            account_id: Some("acct_1".to_string()),
+                            user_id: Some("usr_1".to_string()),
+                            subject: None,
+                            nonce: None,
+                            raw_jwt: fake_id_token_with_email("gpt@example.com"),
+                        },
+                        access_token: fake_id_token_with_email("gpt@example.com"),
+                        refresh_token: "gpt-refresh".to_string(),
                     },
-                    access_token: fake_id_token_with_email("gpt@example.com"),
-                    refresh_token: "gpt-refresh".to_string(),
+                    account_id: "acct_1".to_string(),
+                    client_id: "oaiapp_1".to_string(),
+                    scopes: vec!["chatgpt.tokens.use.direct".to_string()],
+                    email: Some("gpt@example.com".to_string()),
+                    plan_type: Some("pro".to_string()),
+                    user_id: Some("usr_1".to_string()),
+                    access_token_expires_at: None,
+                    last_refresh_at: None,
                 },
-                account_id: "acct_1".to_string(),
-                client_id: "oaiapp_1".to_string(),
-                scopes: vec!["chatgpt.tokens.use.direct".to_string()],
-                email: Some("gpt@example.com".to_string()),
-                plan_type: Some("pro".to_string()),
-                user_id: Some("usr_1".to_string()),
-                access_token_expires_at: None,
-                last_refresh_at: None,
-            }),
-            google: None,
+            )]),
+            google_accounts: BTreeMap::new(),
         })
         .unwrap();
 
@@ -208,8 +211,8 @@ async fn browser_pkce_flow_persists_google_auth_and_preserves_chatgpt() {
     assert_eq!(challenge, expected_challenge);
 
     let persisted = storage.load().unwrap();
-    assert!(persisted.chatgpt.is_some());
-    let google = persisted.google.unwrap();
+    assert!(persisted.has_chatgpt());
+    let google = persisted.default_google().cloned().unwrap();
     assert_eq!(google.access_token, "goog-access-1");
     assert_eq!(google.refresh_token, "goog-refresh-1");
     assert_eq!(google.email.as_deref(), Some("vertex@example.com"));
@@ -255,19 +258,22 @@ async fn single_flight_refresh_coalesces_concurrent_requests() {
 
     storage
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: None,
-            chatgpt: None,
-            google: Some(StoredGoogleAuth {
-                refresh_token: "old-refresh".to_string(),
-                access_token: "stale-access".to_string(),
-                expires_at: Some(Utc::now() - ChronoDuration::minutes(10)),
-                client_id: Some("cid".to_string()),
-                client_secret: Some("csec".to_string()),
-                token_uri: Some(format!("http://{token_addr}/token")),
-                email: Some("vertex@example.com".to_string()),
-                last_refresh_at: None,
-            }),
+            chatgpt_accounts: BTreeMap::new(),
+            google_accounts: BTreeMap::from([(
+                crate::storage::DEFAULT_GOOGLE_CREDENTIAL_ID.to_string(),
+                StoredGoogleAuth {
+                    refresh_token: "old-refresh".to_string(),
+                    access_token: "stale-access".to_string(),
+                    expires_at: Some(Utc::now() - ChronoDuration::minutes(10)),
+                    client_id: Some("cid".to_string()),
+                    client_secret: Some("csec".to_string()),
+                    token_uri: Some(format!("http://{token_addr}/token")),
+                    email: Some("vertex@example.com".to_string()),
+                    last_refresh_at: None,
+                },
+            )]),
         })
         .unwrap();
 
@@ -292,7 +298,11 @@ async fn single_flight_refresh_coalesces_concurrent_requests() {
     }
     assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        storage.load().unwrap().google.unwrap().refresh_token,
+        storage
+            .default_google_auth()
+            .unwrap()
+            .unwrap()
+            .refresh_token,
         "rotated-refresh"
     );
 }
@@ -353,19 +363,22 @@ async fn adc_authorized_user_file_exchanges_token_and_respects_priority_chain() 
     let storage = AuthStorage::new(storage_path.clone()).unwrap();
     storage
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: None,
-            chatgpt: None,
-            google: Some(StoredGoogleAuth {
-                refresh_token: "managed-refresh".to_string(),
-                access_token: "managed-access".to_string(),
-                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
-                client_id: Some("cid".to_string()),
-                client_secret: None,
-                token_uri: None,
-                email: None,
-                last_refresh_at: Some(Utc::now()),
-            }),
+            chatgpt_accounts: BTreeMap::new(),
+            google_accounts: BTreeMap::from([(
+                crate::storage::DEFAULT_GOOGLE_CREDENTIAL_ID.to_string(),
+                StoredGoogleAuth {
+                    refresh_token: "managed-refresh".to_string(),
+                    access_token: "managed-access".to_string(),
+                    expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+                    client_id: Some("cid".to_string()),
+                    client_secret: None,
+                    token_uri: None,
+                    email: None,
+                    last_refresh_at: Some(Utc::now()),
+                },
+            )]),
         })
         .unwrap();
 
@@ -491,19 +504,22 @@ async fn drive_file_scope_single_flight_refresh_preserves_scope_and_isolation() 
     let vertex_storage = AuthStorage::new(vertex_path.clone()).unwrap();
     vertex_storage
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: None,
-            chatgpt: None,
-            google: Some(StoredGoogleAuth {
-                refresh_token: "vertex-refresh".to_string(),
-                access_token: "vertex-access".to_string(),
-                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
-                client_id: Some("vertex-cid".to_string()),
-                client_secret: None,
-                token_uri: None,
-                email: Some("vertex@example.com".to_string()),
-                last_refresh_at: Some(Utc::now()),
-            }),
+            chatgpt_accounts: BTreeMap::new(),
+            google_accounts: BTreeMap::from([(
+                crate::storage::DEFAULT_GOOGLE_CREDENTIAL_ID.to_string(),
+                StoredGoogleAuth {
+                    refresh_token: "vertex-refresh".to_string(),
+                    access_token: "vertex-access".to_string(),
+                    expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+                    client_id: Some("vertex-cid".to_string()),
+                    client_secret: None,
+                    token_uri: None,
+                    email: Some("vertex@example.com".to_string()),
+                    last_refresh_at: Some(Utc::now()),
+                },
+            )]),
         })
         .unwrap();
 
@@ -533,19 +549,22 @@ async fn drive_file_scope_single_flight_refresh_preserves_scope_and_isolation() 
     let drive_storage = AuthStorage::new(drive_path.clone()).unwrap();
     drive_storage
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: None,
-            chatgpt: None,
-            google: Some(StoredGoogleAuth {
-                refresh_token: "1//stale-drive".to_string(),
-                access_token: "ya29.stale-drive".to_string(),
-                expires_at: Some(Utc::now() - ChronoDuration::minutes(10)),
-                client_id: Some("drive-cid".to_string()),
-                client_secret: Some("drive-sec".to_string()),
-                token_uri: Some(format!("http://{token_addr}/token")),
-                email: Some("drive@example.com".to_string()),
-                last_refresh_at: None,
-            }),
+            chatgpt_accounts: BTreeMap::new(),
+            google_accounts: BTreeMap::from([(
+                crate::storage::DEFAULT_GOOGLE_CREDENTIAL_ID.to_string(),
+                StoredGoogleAuth {
+                    refresh_token: "1//stale-drive".to_string(),
+                    access_token: "ya29.stale-drive".to_string(),
+                    expires_at: Some(Utc::now() - ChronoDuration::minutes(10)),
+                    client_id: Some("drive-cid".to_string()),
+                    client_secret: Some("drive-sec".to_string()),
+                    token_uri: Some(format!("http://{token_addr}/token")),
+                    email: Some("drive@example.com".to_string()),
+                    last_refresh_at: None,
+                },
+            )]),
         })
         .unwrap();
     drive::persist_scope_metadata(
@@ -574,7 +593,11 @@ async fn drive_file_scope_single_flight_refresh_preserves_scope_and_isolation() 
     }
     assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        vertex_storage.load().unwrap().google.unwrap().access_token,
+        vertex_storage
+            .default_google_auth()
+            .unwrap()
+            .unwrap()
+            .access_token,
         "vertex-access"
     );
 }

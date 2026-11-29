@@ -27,7 +27,7 @@ before unpacking or replacing any executable, and installs only the standalone
 services). After installation:
 
 ```bash
-alan login   # connect ChatGPT, OpenRouter, Vertex AI, Magpie, or OpenAI
+alan login   # connect ChatGPT, OpenRouter, Vertex AI, or OpenAI
 alan         # launch the foreground alan9 TUI
 ```
 

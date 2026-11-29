@@ -138,35 +138,35 @@ async fn two_clone_opens_allocate_independent_generations() {
 }
 
 #[tokio::test]
-async fn providers_expose_introspection_files() {
+async fn drivers_expose_introspection_files() {
     let fs = llmfs();
 
-    let providers = String::from_utf8(read_all(&fs, &["providers"], Fid(1)).await).unwrap();
+    let drivers = String::from_utf8(read_all(&fs, &["drivers"], Fid(1)).await).unwrap();
     assert!(
-        providers.lines().any(|line| line == "openai_responses"),
-        "providers dir should list OpenAI Responses: {providers:?}"
+        drivers.lines().any(|line| line == "openai_responses"),
+        "drivers dir should list OpenAI Responses: {drivers:?}"
     );
 
-    let provider_listing =
-        String::from_utf8(read_all(&fs, &["providers", "openai_responses"], Fid(2)).await).unwrap();
-    for name in ["models", "capabilities", "status"] {
+    let driver_listing =
+        String::from_utf8(read_all(&fs, &["drivers", "openai_responses"], Fid(2)).await).unwrap();
+    for name in ["capabilities", "status"] {
         assert!(
-            provider_listing.lines().any(|line| line == name),
-            "provider dir should list {name}: {provider_listing:?}"
+            driver_listing.lines().any(|line| line == name),
+            "driver dir should list {name}: {driver_listing:?}"
         );
     }
 
     let capabilities: serde_json::Value = serde_json::from_slice(
         &read_all(
             &fs,
-            &["providers", "openai_responses", "capabilities"],
+            &["drivers", "openai_responses", "capabilities"],
             Fid(3),
         )
         .await,
     )
     .unwrap();
     assert_eq!(capabilities["version"], 1);
-    assert_eq!(capabilities["provider"], "openai_responses");
+    assert_eq!(capabilities["driver"], "openai_responses");
     assert_eq!(
         capabilities["capabilities"]["instruction_role"],
         "ResponsesInstructions"
@@ -176,45 +176,27 @@ async fn providers_expose_introspection_files() {
         true
     );
 
-    let models: serde_json::Value = serde_json::from_slice(
-        &read_all(&fs, &["providers", "openai_responses", "models"], Fid(4)).await,
-    )
-    .unwrap();
-    assert_eq!(models["version"], 1);
-    assert_eq!(models["provider"], "openai_responses");
-    assert_eq!(models["default_model"], "gpt-5.4");
-    let model_slugs = models["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|model| model["slug"].as_str())
-        .collect::<Vec<_>>();
-    assert!(
-        model_slugs.contains(&"gpt-5.4"),
-        "provider model catalog should expose known models: {models}"
-    );
-
     let status: serde_json::Value = serde_json::from_slice(
-        &read_all(&fs, &["providers", "openai_responses", "status"], Fid(5)).await,
+        &read_all(&fs, &["drivers", "openai_responses", "status"], Fid(5)).await,
     )
     .unwrap();
     assert_eq!(status["status"], "available");
     assert_eq!(status["callable"], false);
-    assert_eq!(status["has_model_catalog"], true);
+    assert_eq!(status["supports_generation"], true);
 
     assert_eq!(
         fs.walk(
             Fid::ROOT,
             Fid(6),
             &[
-                "providers".into(),
+                "drivers".into(),
                 "openai_responses".into(),
                 "clone".into()
             ],
         )
         .await,
         Err(ErrorCode::NotFound),
-        "provider directories are introspect-only; generations start on connections"
+        "driver directories are introspect-only; generations start on callables"
     );
 }
 

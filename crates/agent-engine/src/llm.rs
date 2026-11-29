@@ -42,8 +42,7 @@ pub(crate) use input_projection::project_messages;
 fn provider_preserves_thinking(provider_type: ProviderType) -> bool {
     matches!(
         provider_type,
-        ProviderType::Magpie
-            | ProviderType::GoogleGeminiGenerateContent
+        ProviderType::GoogleGeminiGenerateContent
             | ProviderType::AnthropicMessages
             | ProviderType::ChatgptResponses
             | ProviderType::OpenAiResponses
@@ -113,7 +112,6 @@ impl LlmClient {
         P: LlmProvider + 'static,
     {
         let provider_type = match provider.provider_name() {
-            "magpie" => ProviderType::Magpie,
             "google_gemini_generate_content" => ProviderType::GoogleGeminiGenerateContent,
             "chatgpt" => ProviderType::ChatgptResponses,
             "openai_responses" => ProviderType::OpenAiResponses,

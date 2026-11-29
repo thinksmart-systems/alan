@@ -38,8 +38,15 @@ impl NamespaceGeneration {
         &self.llm_connection
     }
 
+    /// Callable base path: an explicit bound role path or `/mnt/llm/connections/<conn>`.
+    pub(super) fn callable_base(&self) -> String {
+        self.base_path
+            .clone()
+            .unwrap_or_else(|| format!("/mnt/llm/connections/{}", self.llm_connection))
+    }
+
     pub(crate) async fn read_llm_connection_profile(&self) -> Result<(String, Option<String>)> {
-        let path = format!("/mnt/llm/connections/{}/profile", self.llm_connection);
+        let path = format!("{}/profile", self.callable_base());
         let client = NamespaceClient::new(self.root.clone());
         let raw = client
             .read_file(&path)
@@ -69,7 +76,7 @@ impl NamespaceGeneration {
     }
 
     pub async fn read_llm_connection_capabilities(&self) -> Result<NamespaceLlmCapabilities> {
-        let path = format!("/mnt/llm/connections/{}/capabilities", self.llm_connection);
+        let path = format!("{}/capabilities", self.callable_base());
         let client = NamespaceClient::new(self.root.clone());
         let raw = client
             .read_file(&path)
@@ -133,16 +140,17 @@ impl NamespaceGeneration {
         let request_doc = LlmRequestDoc::from_generation_request(request)?;
         let request_bytes = serde_json::to_vec(&request_doc).context("serialize llmfs request")?;
         let client = NamespaceClient::new(self.root.clone());
+        let base = self.callable_base();
         let (generation_id, mut operation) = start_generation_controlled(
             &client,
-            &self.llm_connection,
+            &base,
             &request_bytes,
             &self.operation_cleanup,
             timeout_secs,
             cancel,
         )
         .await?;
-        let read_response = read_generation_response(&client, &self.llm_connection, &generation_id);
+        let read_response = read_generation_response(&client, &base, &generation_id);
         let response =
             run_generation_step_with_controls(read_response, timeout_secs, cancel, &mut operation)
                 .await
@@ -258,21 +266,18 @@ impl NamespaceGeneration {
         let request_doc = LlmRequestDoc::from_generation_request(request)?;
         let request_bytes = serde_json::to_vec(&request_doc).context("serialize llmfs request")?;
         let client = NamespaceClient::new(self.root.clone());
+        let base = self.callable_base();
         let (generation_id, mut operation) = start_generation_controlled(
             &client,
-            &self.llm_connection,
+            &base,
             &request_bytes,
             &self.operation_cleanup,
             timeout_secs,
             cancel,
         )
         .await?;
-        let read_response = read_generation_response_with_text_events(
-            &client,
-            &self.llm_connection,
-            &generation_id,
-            emit,
-        );
+        let read_response =
+            read_generation_response_with_text_events(&client, &base, &generation_id, emit);
         let response =
             run_generation_step_with_controls(read_response, timeout_secs, cancel, &mut operation)
                 .await
@@ -354,7 +359,7 @@ impl NamespaceTurnRuntime {
                 serde_json::to_vec(&request_doc).context("serialize llmfs request")?;
             let (generation_id, mut operation) = start_generation_controlled(
                 &client,
-                &generation.llm_connection,
+                &generation.callable_base(),
                 &request_bytes,
                 &generation.operation_cleanup,
                 0,
@@ -362,7 +367,7 @@ impl NamespaceTurnRuntime {
             )
             .await?;
             let generation_response =
-                read_generation_response(&client, &generation.llm_connection, &generation_id)
+                read_generation_response(&client, &generation.callable_base(), &generation_id)
                     .await?;
             operation.settled();
             let response = generation_response.content;
@@ -591,7 +596,7 @@ impl EmptyReadBackoff {
 
 pub(super) async fn start_generation_controlled(
     client: &NamespaceClient,
-    llm_connection: &str,
+    base: &str,
     request: &[u8],
     cleanup: &super::NamespaceOperationCleanup,
     timeout_secs: u64,
@@ -604,7 +609,7 @@ pub(super) async fn start_generation_controlled(
     cleanup.check_admission()?;
     cause::check_request_size(request)?;
     let mut operation = cleanup.lease(client.clone(), b"abort")?;
-    let clone_path = format!("/mnt/llm/connections/{llm_connection}/clone");
+    let clone_path = format!("{base}/clone");
     let mut retained = None;
     let allocation = wait_generation_step(
         client.clone_via_open_retained(&clone_path, &mut retained),
@@ -614,11 +619,11 @@ pub(super) async fn start_generation_controlled(
     .await
     .context("llmfs clone returned generation id");
     if let Some(id) = &retained {
-        operation.capture(format!("/mnt/llm/connections/{llm_connection}/{id}/ctl"))?;
+        operation.capture(format!("{base}/{id}/ctl"))?;
     }
     operation.retire_on_error(allocation).await?;
     let generation_id = retained.expect("successful allocation retained its ID");
-    let commit = cause::commit_generation(client, llm_connection, &generation_id, request);
+    let commit = cause::commit_generation(client, base, &generation_id, request);
     let result =
         run_generation_step_with_controls(commit, timeout_secs, cancel, &mut operation).await;
     match result {
@@ -671,18 +676,18 @@ where
 
 async fn read_generation_response(
     client: &NamespaceClient,
-    llm_connection: &str,
+    base: &str,
     generation_id: &str,
 ) -> Result<GenerationResponse> {
     let mut ignore = |_event: Event| async {};
-    read_generation_response_with_text_events(client, llm_connection, generation_id, &mut ignore)
+    read_generation_response_with_text_events(client, base, generation_id, &mut ignore)
         .await
         .map(|(response, _)| response)
 }
 
 pub(super) async fn read_generation_response_with_text_events<E, F>(
     client: &NamespaceClient,
-    llm_connection: &str,
+    base: &str,
     generation_id: &str,
     emit: &mut E,
 ) -> Result<(GenerationResponse, bool)>
@@ -690,7 +695,7 @@ where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
-    let events_path = format!("/mnt/llm/connections/{llm_connection}/{generation_id}/events");
+    let events_path = format!("{base}/{generation_id}/events");
     let fid = client
         .open_path_guarded(&events_path, OpenMode::Read)
         .await?;

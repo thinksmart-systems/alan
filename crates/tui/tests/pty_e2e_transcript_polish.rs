@@ -294,8 +294,8 @@ async fn run_polish_session() -> Result<()> {
 
     let owner = format!("/agent/{pid}");
     let binding = UiModelBinding {
-        profile: "magpie-main".into(),
-        provider: "magpie".into(),
+        profile: "openai-main".into(),
+        provider: "openai_responses".into(),
         model: "auto/deepseek-v4.1-flash".into(),
         reasoning: ReasoningControls { effort: None },
         control_source: UiModelControlSource::AgentMachineOverride,

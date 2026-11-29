@@ -1,4 +1,5 @@
 pub mod about;
+pub mod account;
 pub mod attachments;
 pub mod connection;
 pub(crate) mod connection_setup;
@@ -13,6 +14,7 @@ pub mod memory;
 pub mod project;
 pub mod q;
 pub mod reset;
+pub mod routing;
 pub mod skill_authoring;
 pub mod skill_eval;
 pub mod skills;

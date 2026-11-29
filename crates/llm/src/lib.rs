@@ -3,11 +3,12 @@
 //! This crate provides a unified, trait-based interface for different LLM providers
 //! with support for both sync and streaming generation.
 //!
-//! The first-party built-in providers are exactly: Magpie (local/custom OpenAI
-//! Chat Completions-compatible router), OpenAI (Responses API and ChatGPT/Codex
-//! OAuth), Google Cloud Vertex AI (Gemini GenerateContent) and OpenRouter. The
-//! Anthropic Messages and generic Chat Completions adapters remain available as
-//! protocol adapters for Quartermaster (`q`) provider packages.
+//! Pure protocol drivers (`openai_responses`, `openai_chat`,
+//! `anthropic_messages`, `gemini_generate_content`, `decisions_native`) are
+//! separated from first-party [`routing::ProviderPreset`]s (`openai`,
+//! `chatgpt`, `vertex_gemini`, `openrouter`, `typesafe`, `commandcode`,
+//! `opencode_go`, `opencode_zen`, `deepseek`). Quartermaster (`q`) packages
+//! remain the extension path for external protocols.
 //!
 //! # Architecture
 //!
@@ -50,21 +51,15 @@ pub mod anthropic_messages;
 pub mod chatgpt_responses;
 pub mod factory;
 mod failure;
+mod failure_kind;
 pub mod gemini_catalog;
 #[cfg(feature = "provider-vertex")]
 pub mod google_gemini_generate_content;
-#[cfg(feature = "provider-magpie")]
-pub mod magpie;
-/// Lightweight Magpie configuration defaults when the Magpie client is disabled.
-#[cfg(not(feature = "provider-magpie"))]
-pub mod magpie {
-    pub use crate::provider_meta::{MAGPIE_DEFAULT_BASE_URL, parse_reasoning_effort_map};
-}
 mod message;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 mod model;
-#[cfg(any(feature = "provider-openai", feature = "provider-magpie"))]
+#[cfg(feature = "provider-openai")]
 pub mod openai_chat_completions;
 #[cfg(feature = "provider-openai")]
 pub mod openai_responses;
@@ -79,12 +74,14 @@ pub use failure::{
     ChatgptSubscriptionLimitError, ChatgptSubscriptionLimitKind, safe_failure_reason,
     safe_finish_reason,
 };
+pub use failure_kind::{ProviderFailure, ProviderFailureKind, parse_retry_after_secs};
 mod provider;
 mod provider_meta;
-#[cfg(any(feature = "provider-magpie", feature = "provider-openai"))]
+pub mod quota;
+pub mod routing;
+#[cfg(feature = "provider-openai")]
 pub mod session_affinity;
 #[cfg(any(
-    feature = "provider-magpie",
     feature = "provider-openai",
     feature = "provider-vertex",
     feature = "provider-openrouter",
@@ -100,8 +97,6 @@ pub use chatgpt_responses::ChatgptResponsesClient;
 pub use google_gemini_generate_content::{
     GoogleGeminiGenerateContentClient, VertexAuth, VertexClientConfig,
 };
-#[cfg(feature = "provider-magpie")]
-pub use magpie::MagpieClient;
 pub use message::{Message, MessageContentPart, MessageRole};
 #[cfg(any(test, feature = "mock"))]
 pub use mock::MockLlmProvider;
@@ -109,7 +104,7 @@ pub use model::{
     CompatibilityTier, GenerationRequest, GenerationResponse, InstructionRole,
     ProviderCapabilities, StreamChunk, TokenUsage, ToolCall, ToolCallDelta, ToolDefinition,
 };
-#[cfg(any(feature = "provider-openai", feature = "provider-magpie"))]
+#[cfg(feature = "provider-openai")]
 pub use openai_chat_completions::OpenAiChatCompletionsClient;
 #[cfg(feature = "provider-openai")]
 pub use openai_responses::{OpenAiResponsesClient, OpenAiResponsesTransport};
@@ -118,7 +113,6 @@ pub use openrouter::OpenRouterClient;
 pub use provider::{LlmProvider, ProviderModel, SharedLlmProvider};
 pub use provider_meta::ReasoningEffortMap;
 #[cfg(any(
-    feature = "provider-magpie",
     feature = "provider-openai",
     feature = "provider-vertex",
     feature = "provider-openrouter",

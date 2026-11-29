@@ -1,0 +1,164 @@
+use super::store::{AffinityDoc, CooldownRecord, PoolAffinityDoc, RolesDoc, RoutingStore};
+use super::*;
+use alan_service_manager::ConnectionProfile;
+
+fn profile(provider: alan_agent_engine::LlmProvider) -> ConnectionProfile {
+    let now = chrono::Utc::now();
+    ConnectionProfile {
+        provider,
+        label: None,
+        credential_id: None,
+        created_at: now,
+        updated_at: now,
+        source: "managed".to_string(),
+        settings: std::collections::BTreeMap::new(),
+    }
+}
+
+fn fixture() -> (tempfile::TempDir, RoutingStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RoutingStore::at(dir.path().join("connections"));
+    std::fs::create_dir_all(store.accounts_dir()).unwrap();
+    std::fs::create_dir_all(store.pools_dir()).unwrap();
+    (dir, store)
+}
+
+#[test]
+fn roles_document_round_trips_and_rejects_unknown_roles() {
+    let (_dir, store) = fixture();
+    let mut roles = RolesDoc::default();
+    roles
+        .set(
+            "system1",
+            Some(RoleTargetDoc {
+                target: "pools/coding".into(),
+            }),
+        )
+        .unwrap();
+    store.write_roles(&roles).unwrap();
+    let loaded = store.read_roles();
+    assert_eq!(
+        loaded.get("system1").unwrap().target,
+        "pools/coding".to_string()
+    );
+    assert!(loaded.get("default").is_none());
+    let mut loaded = loaded;
+    assert!(loaded.set("unknown", None).is_err());
+}
+
+#[test]
+fn affinity_document_persists_pin_and_clears() {
+    let (_dir, store) = fixture();
+    let mut affinity = AffinityDoc {
+        version: 1,
+        ..Default::default()
+    };
+    affinity.pools.insert(
+        "coding".into(),
+        PoolAffinityDoc {
+            pin: Some("acc1".into()),
+            updated_by: Some("alan pool pin".into()),
+        },
+    );
+    store.write_affinity(&affinity).unwrap();
+    let text = std::fs::read_to_string(store.affinity_path()).unwrap();
+    assert!(text.contains("\"pin\": \"acc1\""));
+    assert!(text.contains("\"pools\""));
+    let loaded = store.read_affinity();
+    assert_eq!(loaded.pools["coding"].pin.as_deref(), Some("acc1"));
+}
+
+#[test]
+fn role_target_requires_existing_account_or_pool_shape() {
+    let (_dir, store) = fixture();
+    std::fs::write(
+        store.accounts_dir().join("acc1.toml"),
+        toml::to_string_pretty(&store::AccountDoc {
+            version: 1,
+            id: "acc1".into(),
+            profile: profile(alan_agent_engine::LlmProvider::OpenAiResponses),
+            credential: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        store.pools_dir().join("coding.toml"),
+        toml::to_string_pretty(&PoolDoc {
+            version: 1,
+            id: "coding".into(),
+            strategy: "ordered".into(),
+            candidates: vec![store::PoolCandidateDoc {
+                account: "acc1".into(),
+                model: "gpt-5.4".into(),
+            }],
+            cross_model_fallback: false,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert!(validate_role_target(&store, "accounts/acc1/call/gpt-5.4").is_ok());
+    assert!(validate_role_target(&store, "pools/coding").is_ok());
+    assert!(validate_role_target(&store, "accounts/missing/call/gpt-5.4").is_err());
+    assert!(validate_role_target(&store, "pools/missing").is_err());
+    assert!(validate_role_target(&store, "accounts/acc1").is_err());
+    assert!(validate_role_target(&store, "pools/coding/extra").is_err());
+    assert!(validate_role_target(&store, "profiles/acc1").is_err());
+}
+
+#[test]
+fn cooldown_records_round_trip_and_select_known_ids() {
+    let (_dir, store) = fixture();
+    let mut records = store::CooldownRecords::new();
+    records.insert(
+        "acc1".into(),
+        CooldownRecord {
+            kind: "rate_limited".into(),
+            until_unix: 1_900_000_000,
+            reason: "429".into(),
+        },
+    );
+    store.write_cooldowns(&records).unwrap();
+    let loaded = store.read_cooldowns();
+    assert_eq!(loaded["acc1"].kind, "rate_limited");
+    assert_eq!(
+        selected_ids(None, loaded.keys().cloned().collect()),
+        vec!["acc1"]
+    );
+    assert_eq!(selected_ids(Some("acc2".into()), Vec::new()), vec!["acc2"]);
+}
+
+#[test]
+fn malformed_account_documents_are_skipped_not_fatal() {
+    let (_dir, store) = fixture();
+    std::fs::write(store.accounts_dir().join("broken.toml"), "not toml").unwrap();
+    std::fs::write(
+        store.accounts_dir().join("acc1.toml"),
+        toml::to_string_pretty(&store::AccountDoc {
+            version: 1,
+            id: "acc1".into(),
+            profile: profile(alan_agent_engine::LlmProvider::OpenRouter),
+            credential: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let accounts = store.read_accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].id, "acc1");
+}
+
+#[test]
+fn quota_and_cooldown_lines_never_invent_a_zero_balance() {
+    let unknown = serde_json::json!({
+        "availability": "unknown",
+        "windows": [],
+        "balance": {"kind": "unknown"}
+    });
+    assert_eq!(
+        json_number(unknown.get("balance").unwrap().get("amount")),
+        "unknown"
+    );
+    assert_eq!(one_line("  reported \n"), "reported");
+}

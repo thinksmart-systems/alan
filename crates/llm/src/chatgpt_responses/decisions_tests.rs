@@ -94,9 +94,10 @@ fn seed_auth_file(path: PathBuf) -> PathBuf {
     }));
     storage
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: None,
-            chatgpt: Some(
+            chatgpt_accounts: std::collections::BTreeMap::from([(
+                alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID.to_string(),
                 StoredChatgptAuth::from_tokens(
                     ChatgptTokenData {
                         id_token: ChatgptIdTokenInfo {
@@ -115,8 +116,8 @@ fn seed_auth_file(path: PathBuf) -> PathBuf {
                     vec!["chatgpt.tokens.use.direct".to_string()],
                 )
                 .expect("stored auth"),
-            ),
-            google: None,
+            )]),
+            google_accounts: std::collections::BTreeMap::new(),
         })
         .expect("save auth");
     path

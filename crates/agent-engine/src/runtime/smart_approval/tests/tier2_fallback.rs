@@ -206,22 +206,29 @@ async fn tier2_uncalibrated_fallback_safe_allow_on_unavailable_and_generation_on
     assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("smart-eval"));
     assert_eq!(ui_sys1.evaluator_model.as_deref(), Some("smart-eval-v1"));
 
-    // 2. Generation-only active connection (supports_decisions = false) -> seamless Tier 2 fallback.
-    let mut gen_only_main =
+    // 2. Generation-only dedicated evaluator (supports_decisions = false) -> seamless Tier 2 fallback.
+    let mut gen_only =
         MockSmartProvider::new(Err("unsupported".into()), Ok(tier2_safe_rubric_json()));
-    gen_only_main.supports_decisions_flag = false;
-    let gen_only_decides = gen_only_main.decide_calls.clone();
-    let gen_only_gens = gen_only_main.generate_calls.clone();
-    let gen_only_schemas = gen_only_main.captured_response_schemas.clone();
+    gen_only.supports_decisions_flag = false;
+    let gen_only_decides = gen_only.decide_calls.clone();
+    let gen_only_gens = gen_only.generate_calls.clone();
+    let gen_only_schemas = gen_only.captured_response_schemas.clone();
+    let auth2 = Arc::new(MockSmartAuthority {
+        smart: Ok(build_captured_profile("smart-eval", gen_only)),
+        guardian: Err("unused".into()),
+    });
+    let main_unused2 = MockSmartProvider::new(Err("unused".into()), Err("unused".into()));
+    let main_unused2_decides = main_unused2.decide_calls.clone();
+    let main_unused2_gens = main_unused2.generate_calls.clone();
     let (env2, mut machine2, shell2, owner2) =
-        setup_smart_env_with_shell(gen_only_main, None, Arc::new(AtomicU64::new(1))).await;
+        setup_smart_env_with_shell(main_unused2, Some(auth2), Arc::new(AtomicU64::new(1))).await;
 
     let mut details2 = json!({"tool_name": "bash"});
     let (outcome2, events2) = invoke_smart_review(
         &env2,
         &mut machine2,
         "cargo test",
-        None,
+        Some("smart-eval"),
         None,
         GuardianConfig::default(),
         &mut details2,
@@ -231,6 +238,8 @@ async fn tier2_uncalibrated_fallback_safe_allow_on_unavailable_and_generation_on
     assert_eq!(outcome2, EscalationReviewOutcome::Authorized);
     assert_eq!(gen_only_decides.load(Ordering::SeqCst), 0);
     assert_eq!(gen_only_gens.load(Ordering::SeqCst), 1);
+    assert_eq!(main_unused2_decides.load(Ordering::SeqCst), 0);
+    assert_eq!(main_unused2_gens.load(Ordering::SeqCst), 0);
     assert!(events2.is_empty());
     {
         let schemas = gen_only_schemas.lock().unwrap();
@@ -240,8 +249,8 @@ async fn tier2_uncalibrated_fallback_safe_allow_on_unavailable_and_generation_on
     let ui_sys1_2 = read_ui_system1(&shell2, &owner2).await;
     assert_eq!(ui_sys1_2.allows, 1);
     assert_eq!(ui_sys1_2.calibration, UiSystem1Calibration::Uncalibrated);
-    assert_eq!(ui_sys1_2.evaluator_profile.as_deref(), Some("default"));
-    assert_eq!(ui_sys1_2.evaluator_model.as_deref(), Some("main-model"));
+    assert_eq!(ui_sys1_2.evaluator_profile.as_deref(), Some("smart-eval"));
+    assert_eq!(ui_sys1_2.evaluator_model.as_deref(), Some("smart-eval-v1"));
 }
 
 #[tokio::test]
@@ -375,28 +384,36 @@ async fn tier2_uncalibrated_fallback_escalates_irreversible_external_and_low_con
 #[tokio::test]
 async fn tier2_double_failure_error_timeout_and_malformed_fail_closed_to_human() {
     // 1. Double failure: Tier 1 Unavailable + Tier 2 generation error -> fail closed to Human.
-    let main_err = MockSmartProvider::new(
+    let smart_err = MockSmartProvider::new(
         Err("native decide 503".into()),
         Err("tier2 generation 503".into()),
     );
-    let main_err_decides = main_err.decide_calls.clone();
-    let main_err_gens = main_err.generate_calls.clone();
-    let (env1, mut machine1, shell1, owner1) =
-        setup_smart_env_with_shell(main_err, None, Arc::new(AtomicU64::new(1))).await;
+    let smart_err_decides = smart_err.decide_calls.clone();
+    let smart_err_gens = smart_err.generate_calls.clone();
+    let auth1 = Arc::new(MockSmartAuthority {
+        smart: Ok(build_captured_profile("smart-eval", smart_err)),
+        guardian: Err("unused".into()),
+    });
+    let (env1, mut machine1, shell1, owner1) = setup_smart_env_with_shell(
+        MockSmartProvider::new(Err("unused".into()), Err("unused".into())),
+        Some(auth1),
+        Arc::new(AtomicU64::new(1)),
+    )
+    .await;
     let mut details1 = json!({"tool_name": "bash"});
     let (out1, _) = invoke_smart_review(
         &env1,
         &mut machine1,
         "cargo test",
-        None,
+        Some("smart-eval"),
         None,
         GuardianConfig::default(),
         &mut details1,
     )
     .await;
     assert_eq!(out1, EscalationReviewOutcome::Human);
-    assert_eq!(main_err_decides.load(Ordering::SeqCst), 1);
-    assert_eq!(main_err_gens.load(Ordering::SeqCst), 1);
+    assert_eq!(smart_err_decides.load(Ordering::SeqCst), 1);
+    assert_eq!(smart_err_gens.load(Ordering::SeqCst), 1);
     assert_eq!(details1["smart_approval"]["outcome"], "fail_closed_human");
     assert!(
         details1["smart_approval"]["reason"]

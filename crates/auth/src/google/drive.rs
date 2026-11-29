@@ -167,6 +167,8 @@ pub struct GoogleDriveAuthManager {
 #[derive(Debug)]
 struct GoogleDriveAuthManagerInner {
     config: GoogleDriveAuthConfig,
+    /// Opaque Host credential identifier indexing this login in `AuthStore` v2.
+    credential_id: String,
     storage: AuthStorage,
     client: reqwest::Client,
     refresh_lock: Mutex<()>,
@@ -185,16 +187,33 @@ pub struct PendingGoogleDriveBrowserLogin {
     pkce: PkceCodes,
     server: LoopbackCallbackServer,
     storage: AuthStorage,
+    credential_id: String,
     client: reqwest::Client,
 }
 
 impl GoogleDriveAuthManager {
     /// Construct a Drive auth manager using `config.storage_path`.
     pub fn new(config: GoogleDriveAuthConfig) -> io::Result<Self> {
+        Self::build(
+            config,
+            crate::storage::DEFAULT_GOOGLE_CREDENTIAL_ID.to_string(),
+        )
+    }
+
+    /// Construct a Drive manager bound to `credential_id` instead of the default account.
+    pub fn with_credential_id(
+        config: GoogleDriveAuthConfig,
+        credential_id: impl Into<String>,
+    ) -> io::Result<Self> {
+        Self::build(config, credential_id.into())
+    }
+
+    fn build(config: GoogleDriveAuthConfig, credential_id: String) -> io::Result<Self> {
         let storage = AuthStorage::new(config.storage_path.clone())?;
         Ok(Self {
             inner: Arc::new(GoogleDriveAuthManagerInner {
                 config,
+                credential_id,
                 storage,
                 client: reqwest::Client::new(),
                 refresh_lock: Mutex::new(()),
@@ -217,7 +236,12 @@ impl GoogleDriveAuthManager {
 
     /// Read stored Google Drive OAuth entry without refreshing.
     pub fn stored_auth(&self) -> io::Result<Option<StoredGoogleAuth>> {
-        Ok(self.inner.storage.load()?.google)
+        self.inner.storage.google_auth(&self.inner.credential_id)
+    }
+
+    /// Opaque Host credential identifier this manager reads and writes.
+    pub fn credential_id(&self) -> &str {
+        &self.inner.credential_id
     }
 
     /// Read persisted non-secret granted scopes (defaults conservatively to `drive.readonly`).
@@ -244,7 +268,9 @@ impl GoogleDriveAuthManager {
 
     /// Clear stored Drive OAuth credentials and scope metadata from Host Store.
     pub fn logout(&self) -> io::Result<()> {
-        self.inner.storage.clear_google()?;
+        self.inner
+            .storage
+            .remove_google_auth(&self.inner.credential_id)?;
         let scopes_path = scope_metadata_path(&self.inner.storage)?;
         match fs::remove_file(scopes_path) {
             Ok(()) => Ok(()),
@@ -308,13 +334,14 @@ impl GoogleDriveAuthManager {
             pkce,
             server,
             storage: self.inner.storage.clone(),
+            credential_id: self.inner.credential_id.clone(),
             client: self.inner.client.clone(),
         })
     }
 
     /// Return a valid Drive Bearer token, performing single-flight refresh if expiring soon.
     pub async fn access_token(&self) -> Result<ResolvedGoogleDriveToken, GoogleAuthError> {
-        let Some(stored) = self.inner.storage.load()?.google else {
+        let Some(stored) = self.inner.storage.google_auth(&self.inner.credential_id)? else {
             return Err(GoogleAuthError::DriveNotLoggedIn);
         };
         let resolved_stored =
@@ -328,6 +355,7 @@ impl GoogleDriveAuthManager {
                     &self.inner.config.token_url,
                     self.inner.config.client_id.as_deref(),
                     self.inner.config.client_secret.as_deref(),
+                    &self.inner.credential_id,
                     false,
                     GoogleAuthError::DriveNotLoggedIn,
                 )
@@ -372,6 +400,7 @@ impl GoogleDriveAuthManager {
             &self.inner.config.token_url,
             self.inner.config.client_id.as_deref(),
             self.inner.config.client_secret.as_deref(),
+            &self.inner.credential_id,
             true,
             GoogleAuthError::DriveNotLoggedIn,
         )
@@ -453,6 +482,7 @@ impl PendingGoogleDriveBrowserLogin {
             self.client_secret.as_deref(),
             &self.pkce.code_verifier,
             code,
+            &self.credential_id,
         )
         .await?;
 

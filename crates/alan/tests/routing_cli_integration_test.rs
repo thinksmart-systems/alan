@@ -1,0 +1,280 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn detected_data_dir(home: &Path, xdg_data: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        xdg_data.to_path_buf()
+    }
+}
+
+fn alan(home: &Path, xdg_data: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_alan"))
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", xdg_data)
+        .env_remove("ALAN_CONFIG_PATH")
+        .env_remove("ALAN_INSTALL_CHANNEL")
+        .env_remove("ALAN_NATIVE_CONNECTION_REQUEST_ID")
+        .env_remove("ALAN_INSTANCE_RUNTIME_DIR")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn ok(home: &Path, xdg_data: &Path, args: &[&str]) -> String {
+    let output = alan(home, xdg_data, args);
+    assert!(
+        output.status.success(),
+        "args={args:?}\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let xdg = temp.path().join("xdg");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    let data = detected_data_dir(&home, &xdg);
+    std::fs::create_dir_all(&data).unwrap();
+    let connections = data.join("Alan/System Store/services/connections");
+    (temp, home, xdg, connections)
+}
+
+fn write_pool(connections: &Path, id: &str, strategy: &str, account: &str, model: &str) {
+    std::fs::create_dir_all(connections.join("pools")).unwrap();
+    std::fs::write(
+        connections.join(format!("pools/{id}.toml")),
+        format!(
+            "version = 1\nid = \"{id}\"\nstrategy = \"{strategy}\"\ncross_model_fallback = false\n\n[[candidates]]\naccount = \"{account}\"\nmodel = \"{model}\"\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn account_add_list_show_and_remove_round_trip() {
+    let (_temp, home, xdg, connections) = fixture();
+    let created = ok(
+        &home,
+        &xdg,
+        &[
+            "account",
+            "add",
+            "openai_responses",
+            "--account",
+            "work-main",
+            "--setting",
+            "model=gpt-5.4",
+            "--default",
+        ],
+    );
+    assert!(
+        created.contains("Created connection profile work-main"),
+        "{created}"
+    );
+    assert!(connections.join("accounts/work-main.toml").is_file());
+
+    let list = ok(&home, &xdg, &["account", "list"]);
+    assert!(list.contains("work-main"), "{list}");
+    assert!(list.contains("provider=openai_responses"), "{list}");
+    assert!(list.contains("model=gpt-5.4"), "{list}");
+    assert!(list.contains("default"), "{list}");
+
+    let show = ok(&home, &xdg, &["account", "show", "work-main"]);
+    assert!(show.contains("account: work-main"), "{show}");
+    assert!(show.contains("quota unknown"), "{show}");
+
+    let removed = ok(&home, &xdg, &["account", "remove", "work-main"]);
+    assert!(removed.contains("Removed account work-main"), "{removed}");
+    assert!(!connections.join("accounts/work-main.toml").is_file());
+    let list = ok(&home, &xdg, &["account", "list"]);
+    assert!(list.contains("No accounts configured."), "{list}");
+}
+
+#[test]
+fn account_quota_and_cooldown_are_inspectable_and_clearable() {
+    let (_temp, home, xdg, connections) = fixture();
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "openai_responses", "--account", "acc1"],
+    );
+    std::fs::create_dir_all(connections.join("runtime")).unwrap();
+    std::fs::write(
+        connections.join("runtime/quotas.json"),
+        serde_json::json!({
+            "acc1": {
+                "preset": "openai",
+                "captured_at_unix": 1_900_000_000,
+                "availability": "reported",
+                "windows": [{"id": "5h", "unit": "tokens", "remaining": 100.0, "resets_at_unix": 1_900_000_100}],
+                "balance": {"kind": "unknown"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let future = chrono::Utc::now().timestamp() + 120;
+    std::fs::write(
+        connections.join("runtime/cooldowns.json"),
+        serde_json::json!({
+            "acc1": {"kind": "rate_limited", "until_unix": future, "reason": "429"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let quota = ok(&home, &xdg, &["account", "quota", "acc1"]);
+    assert!(quota.contains("quota reported"), "{quota}");
+    assert!(quota.contains("window 5h"), "{quota}");
+    assert!(quota.contains("balance: unknown"), "{quota}");
+
+    let cooldown = ok(&home, &xdg, &["account", "cooldown", "acc1"]);
+    assert!(cooldown.contains("kind=rate_limited"), "{cooldown}");
+
+    let cleared = ok(&home, &xdg, &["account", "cooldown", "acc1", "--clear"]);
+    assert!(cleared.contains("Cleared cooldown for acc1"), "{cleared}");
+    let after = ok(&home, &xdg, &["account", "cooldown", "acc1"]);
+    assert!(after.contains("no active cooldown"), "{after}");
+}
+
+#[test]
+fn pool_pin_unpin_and_clear_affinity_persist_operator_intent() {
+    let (_temp, home, xdg, connections) = fixture();
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "openai_responses", "--account", "acc1"],
+    );
+    write_pool(&connections, "coding", "quota_aware", "acc1", "gpt-5.4");
+
+    let list = ok(&home, &xdg, &["pool", "list"]);
+    assert!(list.contains("coding"), "{list}");
+    assert!(list.contains("strategy=quota_aware"), "{list}");
+
+    let show = ok(&home, &xdg, &["pool", "status", "coding"]);
+    assert!(show.contains("candidate: acc1/gpt-5.4"), "{show}");
+    assert!(show.contains("pin: none"), "{show}");
+
+    let pinned = ok(&home, &xdg, &["pool", "pin", "coding", "acc1"]);
+    assert!(pinned.contains("Pinned pool coding to acc1"), "{pinned}");
+    let affinity: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(connections.join("runtime/affinity.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(affinity["pools"]["coding"]["pin"], "acc1");
+
+    let unpinned = ok(&home, &xdg, &["pool", "unpin", "coding"]);
+    assert!(unpinned.contains("Unpinned pool coding"), "{unpinned}");
+    let affinity: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(connections.join("runtime/affinity.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(affinity["pools"]["coding"]["pin"].is_null());
+
+    let cleared = ok(&home, &xdg, &["pool", "clear-affinity", "coding"]);
+    assert!(
+        cleared.contains("Cleared affinity for pool coding"),
+        "{cleared}"
+    );
+    let affinity: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(connections.join("runtime/affinity.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(affinity["pools"].as_object().unwrap().is_empty());
+
+    let rejected = alan(&home, &xdg, &["pool", "pin", "coding", "missing"]);
+    assert!(!rejected.status.success());
+}
+
+#[test]
+fn role_set_list_show_and_clear_round_trip() {
+    let (_temp, home, xdg, connections) = fixture();
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "openai_responses", "--account", "acc1"],
+    );
+    write_pool(&connections, "coding", "ordered", "acc1", "gpt-5.4");
+
+    let bound = ok(&home, &xdg, &["role", "set", "system1", "pools/coding"]);
+    assert!(
+        bound.contains("Bound role `system1` -> pools/coding"),
+        "{bound}"
+    );
+    let listed = ok(&home, &xdg, &["role", "list"]);
+    assert!(listed.contains("system1: pools/coding"), "{listed}");
+    assert!(listed.contains("system2: (unbound)"), "{listed}");
+    let shown = ok(&home, &xdg, &["role", "show", "system1"]);
+    assert!(shown.contains("system1: pools/coding"), "{shown}");
+
+    let cleared = ok(&home, &xdg, &["role", "clear", "system1"]);
+    assert!(cleared.contains("Cleared role `system1`"), "{cleared}");
+    let listed = ok(&home, &xdg, &["role", "list"]);
+    assert!(listed.contains("system1: (unbound)"), "{listed}");
+
+    let rejected = alan(&home, &xdg, &["role", "set", "system1", "pools/missing"]);
+    assert!(!rejected.status.success());
+}
+
+#[test]
+fn doctor_reports_pool_health_roles_cooldowns_and_auth_schema() {
+    let (_temp, home, xdg, connections) = fixture();
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "openai_responses", "--account", "acc1"],
+    );
+    write_pool(&connections, "coding", "quota_aware", "acc1", "gpt-5.4");
+    ok(&home, &xdg, &["role", "set", "system1", "pools/coding"]);
+    std::fs::create_dir_all(connections.join("runtime")).unwrap();
+    let future = chrono::Utc::now().timestamp() + 120;
+    std::fs::write(
+        connections.join("runtime/cooldowns.json"),
+        serde_json::json!({
+            "acc1": {"kind": "rate_limited", "until_unix": future, "reason": "429"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = ok(&home, &xdg, &["doctor", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["routing"]["pools"][0]["id"], "coding");
+    assert_eq!(report["routing"]["pools"][0]["healthy_candidates"], 0);
+    assert_eq!(report["routing"]["pools"][0]["cooling_candidates"], 1);
+    assert_eq!(report["routing"]["roles"]["system1"], "pools/coding");
+    assert_eq!(report["routing"]["cooldowns"][0]["account"], "acc1");
+    assert!(report["auth_store"]["schema"].is_string());
+
+    let human = ok(&home, &xdg, &["doctor"]);
+    assert!(human.contains("AuthStore v2"), "{human}");
+    assert!(human.contains("Routing, Pools & Roles"), "{human}");
+    assert!(human.contains("role system1"), "{human}");
+}
+
+#[test]
+fn login_rejects_conflicting_account_and_profile_flags() {
+    let (_temp, home, xdg, _connections) = fixture();
+    let output = alan(
+        &home,
+        &xdg,
+        &[
+            "login",
+            "chatgpt",
+            "--profile",
+            "a",
+            "--account",
+            "b",
+            "--no-browser",
+        ],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+}

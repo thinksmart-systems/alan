@@ -65,9 +65,10 @@ fn seed_chatgpt_auth(data_dir: &Path) {
 
     storage
         .save(&AuthStore {
-            version: 1,
+            version: 2,
             ext_agent_host_id: Some("urn:uuid:e61bbe28-07ef-466d-8e5d-a344f94ab305".into()),
-            chatgpt: Some(
+            chatgpt_accounts: std::collections::BTreeMap::from([(
+                alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID.to_string(),
                 StoredChatgptAuth::from_tokens(
                     ChatgptTokenData {
                         id_token: ChatgptIdTokenInfo {
@@ -86,8 +87,8 @@ fn seed_chatgpt_auth(data_dir: &Path) {
                     vec!["chatgpt.tokens.use.direct".to_string()],
                 )
                 .unwrap(),
-            ),
-            google: None,
+            )]),
+            google_accounts: std::collections::BTreeMap::new(),
         })
         .unwrap();
 }
@@ -183,30 +184,6 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
         &["connection", "test", "openai-main"],
     );
     assert!(String::from_utf8_lossy(&tested.stdout).contains("status: success"));
-
-    // Keyless Magpie works without --credential or stored secret and succeeds against local router.
-    alan_command(
-        &home,
-        &xdg_data,
-        &runtime,
-        &[
-            "connection",
-            "add",
-            "magpie",
-            "--profile",
-            "magpie-local",
-            "--setting",
-            &base_setting,
-        ],
-    );
-    let magpie_tested = alan_command(
-        &home,
-        &xdg_data,
-        &runtime,
-        &["connection", "test", "magpie-local"],
-    );
-    assert!(String::from_utf8_lossy(&magpie_tested.stdout).contains("status: success"));
-
     // Invalid key fails real connectivity/auth check, while piped stdin updates the secret cleanly.
     let mut pipe_child = Command::new(env!("CARGO_BIN_EXE_alan"))
         .env("HOME", &home)
@@ -264,8 +241,8 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
     assert!(!anthropic_add.status.success());
     let listed = alan_command(&home, &xdg_data, &runtime, &["connection", "list"]);
     let listed_out = String::from_utf8_lossy(&listed.stdout);
-    assert!(listed_out.contains("magpie-local | provider=magpie | credential=unset"));
-    assert!(listed_out.contains("first_party_providers: magpie"));
+    assert!(listed_out.contains("openai-main | provider=openai_responses | credential=configured"));
+    assert!(listed_out.contains("first_party_providers: openai_responses"));
     assert!(!listed_out.contains("anthropic_messages"));
 
     assert!(

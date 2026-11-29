@@ -5,9 +5,10 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+pub use super::routing::{AccountAction, PoolAction, RoleAction};
 use super::{
     about, connection, doctor, fileserver_gdrive, fileserver_github, host, login, man, memory,
-    project, q, reset, skill_authoring, skills, skills_list, trust, update, workflow,
+    project, q, reset, routing, skill_authoring, skills, skills_list, trust, update, workflow,
 };
 
 /// Top-level `alan` command-line interface.
@@ -70,9 +71,24 @@ pub enum Commands {
         #[command(subcommand)]
         action: ConnectionAction,
     },
+    /// Inspect or tune routing accounts (credentials, quotas, cooldowns)
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+    /// Inspect routing pools (strategy, candidates, fallbacks)
+    Pool {
+        #[command(subcommand)]
+        action: PoolAction,
+    },
+    /// Inspect or set runtime role bindings (`default`/`system1`/`system2`)
+    Role {
+        #[command(subcommand)]
+        action: RoleAction,
+    },
     /// Authenticate and configure a first-party LLM provider profile
     Login {
-        /// Provider id: chatgpt, openrouter, vertex, magpie, or openai
+        /// Provider id: chatgpt, openrouter, vertex, or openai
         provider: Option<String>,
         /// Print authorization URL instead of launching a web browser
         #[arg(long = "no-browser")]
@@ -80,6 +96,9 @@ pub enum Commands {
         /// Explicit connection profile id to create or update
         #[arg(long)]
         profile: Option<String>,
+        /// Explicit multi-account id to create, update, or log in
+        #[arg(long, conflicts_with = "profile")]
+        account: Option<String>,
     },
     /// Inspect resolved skills, packages, and exposure state
     Skills {
@@ -583,11 +602,15 @@ pub async fn dispatch_subcommand(command: Commands) -> Result<Option<LegacyState
             }
         }
         Commands::Connection { action } => dispatch_connection(action).await?,
+        Commands::Account { action } => routing::dispatch_account(action).await?,
+        Commands::Pool { action } => routing::dispatch_pool(action)?,
+        Commands::Role { action } => routing::dispatch_role(action)?,
         Commands::Login {
             provider,
             no_browser,
             profile,
-        } => login::run_login(provider, no_browser, profile).await?,
+            account,
+        } => login::run_login(provider, no_browser, profile.or(account)).await?,
         Commands::Skills { action } => dispatch_skills(action)?,
         Commands::About => about::run()?,
         Commands::Doctor(args) => doctor::run(args)?,

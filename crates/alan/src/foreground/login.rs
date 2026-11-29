@@ -2,14 +2,13 @@
 
 use crate::cli::connection_setup::{
     atomic_upsert_profile_and_reload, load_connections_readonly, prioritize_gcp_projects,
-    probe_local_magpie_quick, resolve_valid_vertex_token,
+    resolve_valid_vertex_token,
 };
 use alan_agent_engine::LlmProvider;
 use alan_auth::google::{
     GoogleAuthError, GoogleAuthManager, gcloud_default_project, gcloud_is_available,
     list_active_gcp_projects, resolve_vertex_access_token, run_gcloud_adc_login_streaming,
 };
-use alan_auth::magpie::{DEFAULT_MAGPIE_BASE_URL, probe_magpie_with_options};
 use alan_auth::openrouter::{OpenRouterOAuthConfig, PendingOpenRouterBrowserLogin};
 use alan_auth::{
     BrowserLoginOptions, ChatgptAuthConfig, ChatgptAuthManager, browser::open_browser,
@@ -44,9 +43,7 @@ pub(super) fn build_login_control_handler(paths: HostEndpointPaths) -> LoginCont
 }
 
 async fn list_providers() -> Result<LoginResult> {
-    let (connections_res, magpie_probe) =
-        tokio::join!(load_connections_readonly(), probe_local_magpie_quick());
-    let connections = connections_res.unwrap_or_default();
+    let connections = load_connections_readonly().await.unwrap_or_default();
     let has = |provider: LlmProvider| {
         connections
             .profiles
@@ -60,10 +57,6 @@ async fn list_providers() -> Result<LoginResult> {
             base
         }
     };
-    let magpie_detail = magpie_probe.map_or_else(
-        || format!("Auto-probe {DEFAULT_MAGPIE_BASE_URL}"),
-        |probe| format!("Local router ready ({} models)", probe.models.len()),
-    );
 
     Ok(LoginResult::Providers(vec![
         LoginProviderChoice {
@@ -94,13 +87,6 @@ async fn list_providers() -> Result<LoginResult> {
             method: LoginMethod::CloudProject,
         },
         LoginProviderChoice {
-            id: "magpie".to_string(),
-            label: "Magpie".to_string(),
-            detail: suffix(LlmProvider::Magpie, magpie_detail),
-            default_profile: "magpie-main".to_string(),
-            method: LoginMethod::BrowserOrAuto,
-        },
-        LoginProviderChoice {
             id: "openai".to_string(),
             label: "OpenAI".to_string(),
             detail: suffix(
@@ -122,7 +108,6 @@ async fn submit_login(paths: &HostEndpointPaths, sub: LoginSubmission) -> Result
         "vertex" | "vertex_gemini" | "google_gemini_generate_content" | "gemini" => {
             submit_vertex(paths, sub).await
         }
-        "magpie" => submit_magpie(paths, sub).await,
         "openai" | "openai_responses" => submit_openai(paths, sub).await,
         other => Ok(LoginResult::Failed {
             message: format!("Unknown provider `{other}`"),
@@ -381,103 +366,6 @@ async fn submit_vertex(paths: &HostEndpointPaths, sub: LoginSubmission) -> Resul
             "Vertex AI connected (project={project_id}, {})",
             resolved.source.label()
         )),
-    })
-}
-
-async fn submit_magpie(paths: &HostEndpointPaths, sub: LoginSubmission) -> Result<LoginResult> {
-    let base_url = sub
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(DEFAULT_MAGPIE_BASE_URL);
-    sub.progress
-        .status(format!("Probing Magpie router at {base_url}..."));
-
-    let probe = match probe_magpie_with_options(
-        Some(base_url),
-        sub.secret.as_deref(),
-        Duration::from_secs(2),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(err) if sub.base_url.is_none() => {
-            return Ok(LoginResult::NeedsInput {
-                field: LoginInputField::BaseUrl,
-                title: "Magpie Router URL".to_string(),
-                prompt: format!(
-                    "No router answered on {DEFAULT_MAGPIE_BASE_URL} ({err}). Enter router base URL:"
-                ),
-                masked: false,
-                allow_empty: false,
-                default_value: Some(DEFAULT_MAGPIE_BASE_URL.to_string()),
-            });
-        }
-        Err(err) => return Err(err.into()),
-    };
-
-    if probe.auth_required && sub.secret.is_none() {
-        return Ok(LoginResult::NeedsInput {
-            field: LoginInputField::Secret,
-            title: "Magpie API Key".to_string(),
-            prompt: format!("{} requires an API key:", probe.base_url),
-            masked: true,
-            allow_empty: false,
-            default_value: None,
-        });
-    }
-
-    if probe.models.len() > 1 && sub.selection.is_none() {
-        let options = probe
-            .models
-            .iter()
-            .map(|slug| LoginSelectOption {
-                id: slug.clone(),
-                label: slug.clone(),
-                detail: None,
-            })
-            .collect();
-        return Ok(LoginResult::NeedsSelection {
-            title: "Select Magpie Model".to_string(),
-            prompt: format!("Choose default model from {}:", probe.base_url),
-            options,
-        });
-    }
-
-    let profile_id = normalized_profile_id(sub.profile_id.as_deref(), "magpie-main")?;
-    let mut overrides = BTreeMap::from([("base_url".to_string(), probe.base_url.clone())]);
-    if let Some(model) = sub
-        .selection
-        .clone()
-        .or_else(|| probe.models.first().cloned())
-    {
-        overrides.insert("model".to_string(), model);
-    }
-
-    let secret = sub
-        .secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let cred_id = secret.map(|_| profile_id.as_str());
-
-    let model = atomic_upsert_profile_and_reload(
-        paths,
-        &profile_id,
-        LlmProvider::Magpie,
-        cred_id,
-        secret,
-        overrides,
-        true,
-    )
-    .await?;
-
-    Ok(LoginResult::Connected {
-        profile: profile_id,
-        provider: LlmProvider::Magpie.as_str().to_string(),
-        model,
-        message: Some(format!("Connected Magpie ({})", probe.base_url)),
     })
 }
 

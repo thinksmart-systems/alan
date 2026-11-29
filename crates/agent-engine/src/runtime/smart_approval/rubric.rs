@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::runtime::tool_policy::capability_label;
+use crate::runtime::transition::DecisionProvenance;
 
 pub(crate) const RUBRIC_Q_INTENT_ALIGNED: &str = "intent_aligned";
 pub(crate) const RUBRIC_Q_REVERSIBLE: &str = "reversible";
@@ -63,6 +64,8 @@ pub(crate) struct VerdictScore {
 pub(crate) struct RubricAssessment {
     pub(crate) model: String,
     pub(crate) provider: String,
+    /// Account llmfs actually resolved for this decision (pool failover aware).
+    pub(crate) actual_account: Option<String>,
     pub(crate) calibration: CalibrationKind,
     pub(crate) intent_aligned: PredicateScore,
     pub(crate) reversible: PredicateScore,
@@ -201,7 +204,17 @@ pub(crate) fn build_rubric_request(ctx: &RubricContext<'_>) -> DecisionRequest {
 
 impl RubricAssessment {
     /// Extract and validate the 5-question Rubric from a [`DecisionResponse`].
+    #[cfg(test)]
     pub(crate) fn from_response(response: &DecisionResponse) -> Result<Self> {
+        Self::from_response_with_provenance(response, &DecisionProvenance::default())
+    }
+
+    /// Extract and validate the 5-question Rubric together with the exact
+    /// account/provider/model llmfs actually routed this decision.
+    pub(crate) fn from_response_with_provenance(
+        response: &DecisionResponse,
+        provenance: &DecisionProvenance,
+    ) -> Result<Self> {
         response.validate()?;
         ensure!(
             response.answers.len() == 5,
@@ -219,6 +232,7 @@ impl RubricAssessment {
         Ok(Self {
             model: response.model.clone(),
             provider: response.provider.clone(),
+            actual_account: provenance.actual_account.clone(),
             calibration: response.calibration,
             intent_aligned,
             reversible,
@@ -253,6 +267,9 @@ impl RubricAssessment {
             "calibration": self.calibration,
             "provider": self.provider,
             "model": self.model,
+            "actual_account": self.actual_account,
+            "actual_provider": self.provider,
+            "actual_model": self.model,
             "rubric": self.rubric_scores_json(),
             "system2": system2,
         })
@@ -264,6 +281,9 @@ impl RubricAssessment {
             "calibration": self.calibration,
             "provider": self.provider,
             "model": self.model,
+            "actual_account": self.actual_account,
+            "actual_provider": self.provider,
+            "actual_model": self.model,
             "escalation_reason": escalation_reason,
             "scores": self.rubric_scores_json(),
         })

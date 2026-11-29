@@ -13,7 +13,7 @@ fn normalize_profile_settings_applies_defaults() {
 }
 
 #[test]
-fn first_party_provider_catalog_exposes_only_four_official_providers() {
+fn first_party_provider_catalog_exposes_only_official_providers() {
     let first_party: Vec<LlmProvider> = first_party_provider_catalog()
         .iter()
         .map(|descriptor| descriptor.provider_id)
@@ -21,7 +21,6 @@ fn first_party_provider_catalog_exposes_only_four_official_providers() {
     assert_eq!(
         first_party,
         vec![
-            LlmProvider::Magpie,
             LlmProvider::OpenAiResponses,
             LlmProvider::Chatgpt,
             LlmProvider::GoogleGeminiGenerateContent,
@@ -42,48 +41,6 @@ fn first_party_provider_catalog_exposes_only_four_official_providers() {
         anthropic_defaults.get("model").map(String::as_str),
         Some("claude-sonnet-4-5")
     );
-}
-
-#[test]
-fn magpie_profile_allows_missing_credential_and_projects_thinking_map() {
-    let descriptor = ConnectionsFile::profile_descriptor(LlmProvider::Magpie);
-    assert!(descriptor.first_party);
-    assert!(descriptor.credential_optional);
-    assert!(descriptor.supports_secret_entry);
-
-    let file = ConnectionsFile {
-        default_profile: Some("magpie-local".to_string()),
-        profiles: BTreeMap::from([(
-            "magpie-local".to_string(),
-            ConnectionProfile {
-                provider: LlmProvider::Magpie,
-                label: Some("Local Magpie".to_string()),
-                credential_id: None,
-                created_at: default_profile_timestamp(),
-                updated_at: default_profile_timestamp(),
-                source: default_profile_source(),
-                settings: BTreeMap::from([(
-                    "thinking_level_map".to_string(),
-                    r#"{"high":"deep","none":null}"#.to_string(),
-                )]),
-            },
-        )]),
-        ..ConnectionsFile::default()
-    };
-
-    let mut config = Config::default();
-    let resolved = file
-        .apply_profile_metadata_to_config(Some("magpie-local"), &mut config)
-        .unwrap();
-    assert_eq!(resolved.provider, LlmProvider::Magpie);
-    assert_eq!(resolved.credential_id, None);
-    assert_eq!(config.llm_provider, LlmProvider::Magpie);
-    assert_eq!(config.magpie_base_url, "http://127.0.0.1:3425/v1");
-    assert_eq!(config.magpie_model, "default");
-    assert_eq!(config.magpie_api_key, None);
-    let map = config.magpie_thinking_level_map.as_ref().unwrap();
-    assert_eq!(map.get("high").and_then(Option::as_deref), Some("deep"));
-    assert_eq!(map.get("none").and_then(Option::as_deref), None);
 }
 
 #[test]

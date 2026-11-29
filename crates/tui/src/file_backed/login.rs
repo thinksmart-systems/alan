@@ -29,7 +29,7 @@ pub enum LoginMethod {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginProviderChoice {
     /// Canonical provider id passed back in [`LoginSubmission::provider_id`]
-    /// (for example `"chatgpt"`, `"openrouter"`, `"vertex"`, `"magpie"`, `"openai"`).
+    /// (for example `"chatgpt"`, `"openrouter"`, `"vertex"`, `"openai"`).
     pub id: String,
     /// Human-readable display label (for example `"ChatGPT (Plus / Pro OAuth)"`).
     pub label: String,
@@ -70,7 +70,7 @@ pub enum LoginInputField {
 /// Live progress event sent from a running [`LoginControl::Submit`] future to the TUI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginProgress {
-    /// Short status line while waiting (for example `"Probing local Magpie router…"`).
+    /// Short status line while waiting (for example `"Contacting provider…"`).
     Status(String),
     /// Verification URL (and optional device/user code) displayed while awaiting browser OAuth.
     BrowserPrompt {

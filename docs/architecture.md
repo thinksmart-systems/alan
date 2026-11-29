@@ -73,8 +73,9 @@ rollout/checkpoint recovery is not equivalent to the namespace text Tape alone.
 Package Service currently distributes Skills. Embedded boot units and Tool
 registry entries do not yet come from q executable installation. The accepted
 target is Quartermaster `q` v1 as the one extension hub for `skill`, `mcp`, `tool`
-and `provider` packages; first-party providers are exactly `magpie`, OpenAI
-Responses/Codex, Google Cloud Vertex AI and OpenRouter, with Anthropic available
+and `provider` packages; first-party provider presets are OpenAI
+Responses/Codex, ChatGPT, Google Cloud Vertex AI and OpenRouter (plus the
+subscription/API presets), with Anthropic available
 as a protocol adapter and `q` package (ADR-0061, not yet shipped). Target crate
 ownership is recorded in [ADR-0025](adr/0025-target-crate-architecture.md).
 
