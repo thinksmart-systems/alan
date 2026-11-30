@@ -61,14 +61,11 @@ impl ProcessConnection {
             .settings
             .insert("model".into(), candidate.model.clone());
         selected.apply_profile_metadata_to_config(Some(&candidate.account), &mut config)?;
-        if let Some(catalog) = registry
+        let published_catalog = registry
             .published_catalogs
             .get(&candidate.account)
-            .and_then(|slot| slot.published())
-            .and_then(|catalog| catalog.engine_catalog)
-        {
-            config.set_model_catalog(catalog);
-        }
+            .and_then(|slot| slot.published());
+        catalog::apply_published_catalog_to_config(&mut config, published_catalog.as_ref())?;
         if let Some(account) = registry.published_accounts.get(&candidate.account) {
             config.chatgpt_account_id = Some(account.clone());
         }

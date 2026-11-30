@@ -644,16 +644,9 @@ impl ConnectionService {
             .published_catalogs
             .get(profile_id)
             .and_then(|publication| publication.published());
-        if let Some(catalog) = published_catalog
-            .as_ref()
-            .and_then(|cat| cat.engine_catalog.as_ref())
-        {
-            config.set_model_catalog(catalog.clone());
-        }
         connections.apply_profile_metadata_to_config(Some(profile_id), &mut config)?;
         if let Some(model) = model {
             ensure!(!model.trim().is_empty(), "model selection is empty");
-            let current_default_model = original.settings.get("model").map(String::as_str);
             connections
                 .profiles
                 .get_mut(profile_id)
@@ -661,36 +654,15 @@ impl ConnectionService {
                 .settings
                 .insert("model".into(), model.into());
             connections.apply_profile_metadata_to_config(Some(profile_id), &mut config)?;
+        }
+        catalog::apply_published_catalog_to_config(&mut config, published_catalog.as_ref())?;
+        if let Some(model) = model {
+            let current_default_model = original.settings.get("model").map(String::as_str);
             ensure!(
                 current_default_model == Some(model)
-                    || crate::connection::catalog::is_model_authorized(
-                        &config,
-                        model,
-                        published_catalog.as_ref(),
-                    ),
+                    || catalog::is_model_authorized(&config, model, published_catalog.as_ref()),
                 "model is unavailable in Connection catalog"
             );
-        }
-        if config.llm_provider == alan_agent_engine::LlmProvider::GoogleGeminiGenerateContent
-            && config.effective_model_info().is_none()
-            && alan_llm::gemini_catalog::is_valid_gemini_publisher_slug(config.effective_model())
-        {
-            let inferred =
-                alan_llm::gemini_catalog::infer_gemini_provider_model(config.effective_model());
-            let updated_catalog = config
-                .resolved_model_catalog()
-                .with_google_gemini_model(inferred)?;
-            config.set_model_catalog(Arc::new(updated_catalog));
-        }
-        if config.context_window_tokens.is_none()
-            && config.effective_model_info().is_none()
-            && let Some(published) = published_catalog.as_ref()
-            && let Some(model_meta) = published
-                .models
-                .iter()
-                .find(|entry| entry.slug == config.effective_model())
-        {
-            config.context_window_tokens = Some(model_meta.context_window_tokens);
         }
         let llmfs = if model.is_none()
             || model == Some(config.effective_model())
