@@ -1,6 +1,6 @@
 //! Model selection and capture at the Process loop's serialized intake boundary.
 use super::*;
-use crate::runtime::model_binding::{CallableIdentity, CapturedCallable};
+use crate::runtime::model_binding::{CallableIdentity, CapturedCallable, DEFAULT_GENERATION_ROLE};
 
 pub(super) const NO_CONFIRMED_CALLABLE: &str =
     "No confirmed callable binding; generation input not admitted.";
@@ -49,6 +49,7 @@ impl RuntimeSubmissionQueues {
         } else if let Some(authority) = &bindings.authority {
             authority.capture(None).await?
         } else {
+            let uses_role = environment.has_default_generation_role();
             CapturedCallable {
                 identity: CallableIdentity {
                     profile: environment.llm_connection_name().to_owned(),
@@ -58,7 +59,11 @@ impl RuntimeSubmissionQueues {
                     revision: "namespace-launch".into(),
                 },
                 root: environment.root_transport(),
-                connection: environment.llm_connection_name().to_owned(),
+                connection: if uses_role {
+                    DEFAULT_GENERATION_ROLE.into()
+                } else {
+                    environment.llm_connection_name().to_owned()
+                },
                 config: config.clone(),
             }
         });
@@ -94,7 +99,14 @@ impl RuntimeSubmissionQueues {
         {
             authority.refresh_callable_catalog(confirmed).await;
         }
-        let callable = bindings.confirmed.clone().ok_or(NoConfirmedCallable)?;
+        let admitted = if let Some(authority) = &bindings.authority {
+            authority
+                .capture_admitted(bindings.confirmed.as_ref())
+                .await?
+        } else {
+            bindings.confirmed.clone()
+        };
+        let callable = admitted.ok_or(NoConfirmedCallable)?;
         let binding = bindings.resolve(&callable, input)?;
         bindings.captured.insert(input.id.clone(), callable);
         self.outer_queue

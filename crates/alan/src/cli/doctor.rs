@@ -1,6 +1,8 @@
 //! Fast, strictly read-only, secret-safe local diagnostics (`alan doctor` / `alan doctor --json`).
 
+mod profile_auth;
 mod routing;
+use profile_auth::inspect_profile_auth;
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -145,13 +147,24 @@ pub(crate) fn collect_diagnostics_at(
     let version = inspect_version(exe_path);
     let environment =
         inspect_environment(system_store, host_store, sandbox_backend, config_override);
-    let connections = inspect_connections(system_store, host_store, adc_present);
+    let mut connections = inspect_connections(system_store, host_store, adc_present);
+    if SecretStore::from_directory(&host_store.credentials)
+        .and_then(|store| store.validate_for_migration())
+        .is_err()
+    {
+        connections
+            .metadata_error
+            .get_or_insert_with(|| "failed to read Host credential store".into());
+    }
     let auth_store = routing::inspect_auth_store(host_store);
     let routing = routing::inspect_routing(system_store);
     let rollouts = inspect_rollouts(system_store);
 
     let healthy = environment.system_store.writable
         && environment.host_store.writable
+        && environment.credentials_dir.writable
+        && auth_store.error.is_none()
+        && routing.error.is_none()
         && connections.metadata_error.is_none()
         && connections.missing_auth_profiles.is_empty();
 
@@ -303,13 +316,6 @@ fn inspect_connections(
     let managed_auth = AuthStorage::new(host_store.managed_auth.clone())
         .ok()
         .and_then(|storage| storage.load().ok());
-    let chatgpt_auth_present = managed_auth
-        .as_ref()
-        .is_some_and(|store| store.has_chatgpt());
-    let google_auth_present = managed_auth
-        .as_ref()
-        .is_some_and(|store| store.has_google());
-
     let default_profile = connections
         .default_profile
         .as_deref()
@@ -321,6 +327,22 @@ fn inspect_connections(
     for (profile_id, profile) in &connections.profiles {
         let safe_id = display_identifier(profile_id);
         let is_default = connections.default_profile.as_deref() == Some(profile_id.as_str());
+        let credential_id = profile.credential_id.as_deref();
+        let chatgpt_auth_present = managed_auth.as_ref().is_some_and(|store| {
+            store
+                .chatgpt_for(credential_id.unwrap_or(alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID))
+                .is_some()
+        });
+        let google_auth_present = managed_auth.as_ref().is_some_and(|store| {
+            store
+                .google_for(credential_id.unwrap_or(alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID))
+                .is_some()
+        });
+        let explicitly_managed_google = profile.provider
+            == LlmProvider::GoogleGeminiGenerateContent
+            && credential_id
+                .and_then(|id| connections.credentials.get(id))
+                .is_some_and(|cred| cred.kind == CredentialKind::AmbientCloudAuth);
         let diag = inspect_profile_auth(
             &safe_id,
             profile,
@@ -329,6 +351,7 @@ fn inspect_connections(
             chatgpt_auth_present,
             google_auth_present,
             adc_present,
+            explicitly_managed_google,
         );
         if !diag.auth_present {
             missing_auth_profiles.push(safe_id);
@@ -343,105 +366,6 @@ fn inspect_connections(
         default_profile,
         missing_auth_profiles,
         profiles,
-    }
-}
-
-fn inspect_profile_auth(
-    safe_id: &str,
-    profile: &ConnectionProfile,
-    is_default: bool,
-    secret_store: Option<&SecretStore>,
-    chatgpt_auth_present: bool,
-    google_auth_present: bool,
-    adc_present: bool,
-) -> ProfileAuthDiagnostics {
-    let descriptor = ConnectionsFile::profile_descriptor(profile.provider);
-    let model = profile
-        .settings
-        .get("model")
-        .or_else(|| profile.settings.get("deployment"))
-        .map(|m| m.trim())
-        .filter(|m| !m.is_empty())
-        .map(ToString::to_string);
-
-    let has_secret = |cred_id: Option<&str>| -> bool {
-        let Some(cred_id) = cred_id else {
-            return false;
-        };
-        let Some(store) = secret_store else {
-            return false;
-        };
-        // Immediately reduce secret lookup to a boolean so secret bytes are never retained or emitted.
-        store
-            .load(cred_id)
-            .ok()
-            .flatten()
-            .is_some_and(|secret| !secret.trim().is_empty())
-    };
-
-    let (auth_kind, auth_present, auth_status) = match profile.provider {
-        LlmProvider::Chatgpt => (
-            CredentialKind::ManagedOauth.as_str().to_string(),
-            chatgpt_auth_present,
-            if chatgpt_auth_present {
-                "present (managed OAuth)".to_string()
-            } else {
-                format!("missing (run `alan connection login {safe_id}`)")
-            },
-        ),
-        LlmProvider::GoogleGeminiGenerateContent => {
-            if let Some(cred_id) = profile.credential_id.as_deref() {
-                let present = has_secret(Some(cred_id));
-                let status = if present {
-                    "present (secret stored)".to_string()
-                } else {
-                    format!("missing (run `alan connection set-secret {safe_id}`)")
-                };
-                (
-                    CredentialKind::SecretString.as_str().to_string(),
-                    present,
-                    status,
-                )
-            } else if google_auth_present {
-                (
-                    CredentialKind::ManagedOauth.as_str().to_string(),
-                    true,
-                    "present (managed Google OAuth)".to_string(),
-                )
-            } else if adc_present {
-                (
-                    CredentialKind::AmbientCloudAuth.as_str().to_string(),
-                    true,
-                    "present (ADC)".to_string(),
-                )
-            } else {
-                (
-                    CredentialKind::AmbientCloudAuth.as_str().to_string(),
-                    false,
-                    format!("missing (run `alan connection login {safe_id}` or configure ADC)"),
-                )
-            }
-        }
-        _ => {
-            let present = has_secret(profile.credential_id.as_deref());
-            let kind = descriptor.credential_kind.as_str().to_string();
-            let status = if present {
-                "present (secret stored)".to_string()
-            } else {
-                format!("missing (run `alan connection set-secret {safe_id}`)")
-            };
-            (kind, present, status)
-        }
-    };
-
-    ProfileAuthDiagnostics {
-        profile_id: safe_id.to_string(),
-        provider: profile.provider.as_str().to_string(),
-        model,
-        is_default,
-        auth_kind,
-        auth_present,
-        auth_status,
     }
 }
 
@@ -626,6 +550,10 @@ pub fn format_human_report(report: &DoctorReport) -> String {
         "  accounts:     {} chatgpt, {} google\n",
         report.auth_store.chatgpt_accounts, report.auth_store.google_accounts
     ));
+
+    if let Some(error) = &report.auth_store.error {
+        out.push_str(&format!("  error:        {error}\n"));
+    }
 
     out.push_str("\nRouting, Pools & Roles\n");
     let routing = &report.routing;

@@ -39,7 +39,9 @@ mod projection;
 mod provider_catalog;
 mod request_wire;
 mod resolve;
-pub use resolve::encode_model_id;
+pub use resolve::{decode_model_id, encode_model_id};
+mod subtree;
+pub use subtree::SubtreeFs;
 mod routing;
 mod server;
 mod state;
@@ -306,6 +308,59 @@ impl LlmFs {
         snapshot.connection_view(name)
     }
 
+    /// Whether the exact account/model callable is available for generation.
+    pub fn supports_account_generation(&self, account: &str, model: &str) -> bool {
+        self.shared
+            .account(account)
+            .filter(|account| account.enabled())
+            .and_then(|account| account.call(model))
+            .is_some_and(|connection| connection.generation_supported)
+    }
+
+    /// Capture the callable clients and pool rules behind a role. Quota routing
+    /// continues to share cooldown and affinity state with the live registry.
+    pub fn generation_role_snapshot(&self, target: &str) -> Self {
+        let mut snapshot = Self::new();
+        snapshot.shared = Arc::new(self.shared.routing_snapshot());
+        let candidates = if let Some(pool) = target
+            .strip_prefix("pools/")
+            .and_then(|name| self.shared.pool(name))
+        {
+            let candidates = pool.rules().candidates;
+            snapshot.shared.insert_pool(pool);
+            candidates
+        } else if let Some((account, model)) = target
+            .strip_prefix("accounts/")
+            .and_then(|path| path.split_once("/call/"))
+        {
+            vec![Candidate::new(account, decode_model_id(model))]
+        } else {
+            Vec::new()
+        };
+        for candidate in candidates {
+            let Some(account) = self
+                .shared
+                .account(&candidate.account)
+                .filter(|account| account.enabled())
+            else {
+                continue;
+            };
+            let Some(connection) = account.call(&candidate.model) else {
+                continue;
+            };
+            let captured = snapshot
+                .shared
+                .account(&candidate.account)
+                .unwrap_or_else(|| {
+                    let account = Arc::new(accounts::Account::new(&candidate.account));
+                    snapshot.shared.insert_account(account.clone());
+                    account
+                });
+            captured.insert_call(candidate.model, connection);
+        }
+        snapshot
+    }
+
     /// Whether a visible captured callable supports the finite-choice operation.
     pub fn supports_choice_evaluation(&self, name: &str) -> bool {
         self.connection_visible(name)
@@ -569,6 +624,22 @@ impl LlmFs {
             return;
         }
         self.register_pool(name, rules);
+    }
+
+    /// Restore saved affinity for candidates still present in the pool.
+    pub fn restore_pool_affinity(&self, name: &str, pin: Option<&str>, sticky: Option<&str>) {
+        let Some(pool) = self.shared.pool(name) else {
+            return;
+        };
+        let rules = pool.rules();
+        let is_candidate =
+            |account: &&str| rules.candidates.iter().any(|item| item.account == *account);
+        if let Some(account) = pin.filter(is_candidate) {
+            self.shared.affinity.pin(name, account);
+        }
+        if let Some(account) = sticky.filter(is_candidate) {
+            self.shared.affinity.set_sticky(name, account);
+        }
     }
 
     /// Remove an account and its callables.

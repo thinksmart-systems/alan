@@ -1,5 +1,7 @@
 //! Process-scoped callable authority; profile resolution stays in Connection Service.
 use super::*;
+
+mod default_role;
 use alan_agent_engine::runtime::model_binding::{
     CallableIdentity, CapturedCallable, ConnectionAuthority,
 };
@@ -8,6 +10,7 @@ pub(crate) struct ProcessConnection {
     pub service: Arc<ConnectionService>,
     pub profile: String,
     pub namespace: alan_kernel::LiveNamespace,
+    pub role_mounts: Option<Arc<std::sync::Mutex<super::roles::RoleMounts>>>,
     pub evaluator: Option<CapturedCallable>,
     pub guardian_profile: Option<String>,
     pub smart_evaluator_profile: Option<String>,
@@ -54,6 +57,17 @@ fn parse_profile_model_selection(raw: &str) -> (Option<&str>, &str) {
 #[async_trait::async_trait]
 impl ConnectionAuthority for ProcessConnection {
     async fn capture_initial(&self) -> Result<Option<CapturedCallable>> {
+        if let Some(roles) = &self.role_mounts {
+            let target = roles
+                .lock()
+                .expect("Process role mounts")
+                .default_target()
+                .map(str::to_owned);
+            return match target {
+                Some(target) => self.capture_default_role(&target).await,
+                None => Ok(None),
+            };
+        }
         self.service.refresh().await?;
         let callables = self.service.callables.lock().await;
         let registry = callables
@@ -83,7 +97,27 @@ impl ConnectionAuthority for ProcessConnection {
         self.capture(None).await.map(Some)
     }
 
+    async fn capture_admitted(
+        &self,
+        confirmed: Option<&CapturedCallable>,
+    ) -> Result<Option<CapturedCallable>> {
+        if self.role_mounts.is_some() {
+            self.capture_initial().await
+        } else {
+            Ok(confirmed.cloned())
+        }
+    }
+
     async fn capture(&self, model: Option<&str>) -> Result<CapturedCallable> {
+        if self.role_mounts.is_some() {
+            if let Some(model) = model {
+                return self.capture_role_selection(model).await;
+            }
+            return self
+                .capture_initial()
+                .await?
+                .context("default generation role is unavailable");
+        }
         let (target_id, _) = self.resolve_effective_profile().await;
         match model.map(parse_profile_model_selection) {
             Some((Some(explicit_profile), actual_model)) => {
@@ -123,6 +157,10 @@ impl ConnectionAuthority for ProcessConnection {
     }
 
     async fn persist_selection(&self, captured: &mut CapturedCallable) {
+        if self.role_mounts.is_some() {
+            self.persist_role_selection(captured).await;
+            return;
+        }
         if !self.allow_profile_switch {
             return;
         }
@@ -185,6 +223,9 @@ impl ConnectionAuthority for ProcessConnection {
     }
 
     async fn restore(&self, identity: &CallableIdentity) -> Result<CapturedCallable> {
+        if self.role_mounts.is_some() {
+            return self.restore_default_role(identity).await;
+        }
         let (target_id, epoch, is_published_gen) = {
             let callables = self.service.callables.lock().await;
             let registry = callables

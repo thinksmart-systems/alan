@@ -194,6 +194,7 @@ pub(crate) async fn atomic_upsert_profile_and_reload(
 }
 
 /// Return a currently valid Vertex AI access token from managed OAuth or fresh ADC, if available.
+#[allow(dead_code, reason = "called from foreground binary module")]
 pub(crate) async fn resolve_valid_vertex_token(managed_auth: &Path) -> Option<ResolvedGoogleToken> {
     resolve_vertex_access_token(Some(managed_auth)).await.ok()
 }

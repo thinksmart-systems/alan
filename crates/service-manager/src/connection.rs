@@ -362,6 +362,10 @@ impl ConnectionService {
         Arc::new(FlatServiceFs::new(self.clone()))
     }
 
+    pub(crate) fn role_generation_enabled(&self) -> bool {
+        self.store.is_some() && self.temporary_store.is_none()
+    }
+
     /// Role bindings projected from `roles.toml` (empty when unbound).
     pub fn role_bindings(&self) -> store::RolesFile {
         self.store
@@ -399,6 +403,15 @@ impl ConnectionService {
         });
         drop(callables);
         self.refresh_callables().await;
+        if let Some(store) = &self.store {
+            for (pool, affinity) in store.read_affinity()?.pools {
+                llmfs.restore_pool_affinity(
+                    &pool,
+                    affinity.pin.as_deref(),
+                    affinity.sticky.as_deref(),
+                );
+            }
+        }
         self.restore_runtime_cooldowns().await;
         self.start_quota_worker(llmfs);
         Ok(())

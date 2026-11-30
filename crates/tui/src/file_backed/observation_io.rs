@@ -79,7 +79,9 @@ impl Readers {
             FileBackedEvent::ModelUnavailable { owner } => {
                 if owner == app.model.owner {
                     request(&self.model, String::new());
+                    request(&self.routing, String::new());
                     app.model.apply(&owner, None);
+                    app.apply_routing(&owner, None);
                     app.reconcile_model_chooser();
                 }
             }
@@ -119,8 +121,7 @@ impl Readers {
             }
             FileBackedEvent::System1Changed { owner } => {
                 if owner == app.system1.owner {
-                    request(&self.system1, owner.clone());
-                    request(&self.routing, owner);
+                    request(&self.system1, owner);
                 }
             }
             FileBackedEvent::System1Unavailable { owner } => {
@@ -275,7 +276,7 @@ pub(super) fn apply(
             refresh_status_modal_if_open(app);
         }
         Snapshot::Routing(snapshot) if app.routing.owner == owner => {
-            app.routing.apply(owner, snapshot);
+            app.apply_routing(owner, snapshot);
             refresh_status_modal_if_open(app);
         }
         _ => {}

@@ -73,6 +73,7 @@ async fn run_child_quit_session() -> Result<()> {
         }),
         active: None,
         catalog: None,
+        last_generation: None,
         admitted: Vec::new(),
     };
     shell

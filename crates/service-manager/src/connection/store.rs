@@ -64,6 +64,15 @@ impl RoleTarget {
         ))
     }
 
+    /// Normalize a role target supplied with a raw model slug or an encoded path component.
+    pub fn account_call_from_path(account: &str, model: &str) -> Self {
+        if model.contains('/') {
+            Self::account_call(account, model)
+        } else {
+            Self::account_call(account, &alan_llmfs::decode_model_id(model))
+        }
+    }
+
     /// The account/connection name a role targets, if it names an account call.
     pub(crate) fn account(&self) -> Option<&str> {
         let rest = self.target.strip_prefix("accounts/")?;
@@ -607,6 +616,18 @@ impl ConnectionStore {
     /// Load roles, defaulting to an empty set when the store is absent.
     pub(crate) fn load_roles(&self) -> RolesFile {
         read_with_metadata_lock(&self.metadata_path, || self.read_roles()).unwrap_or_default()
+    }
+
+    pub(crate) fn read_affinity(&self) -> Result<AffinityDoc> {
+        read_runtime_json(&self.affinity_path())
+    }
+
+    pub(crate) fn edit_affinity(&self, edit: impl FnOnce(&mut AffinityDoc)) -> Result<()> {
+        let _lock = lock_metadata(&self.metadata_path)?;
+        let mut affinity = self.read_affinity()?;
+        affinity.version = STORE_VERSION;
+        edit(&mut affinity);
+        write_json(&self.affinity_path(), &affinity)
     }
 
     pub(crate) fn record_quota(&self, account: &str, snapshot: serde_json::Value) -> Result<()> {

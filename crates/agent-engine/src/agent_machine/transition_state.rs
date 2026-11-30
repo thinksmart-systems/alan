@@ -304,13 +304,20 @@ impl AgentMachine {
         evaluator_profile: Option<String>,
         evaluator_model: Option<String>,
         calibration: Option<alan_agent_protocol::UiSystem1Calibration>,
+        provenance: crate::runtime::DecisionProvenance,
     ) {
-        if let Some(profile) = evaluator_profile.filter(|s| !s.trim().is_empty()) {
-            self.transition_state.system1_stats.evaluator_profile = Some(profile);
-        }
-        if let Some(model) = evaluator_model.filter(|s| !s.trim().is_empty()) {
-            self.transition_state.system1_stats.evaluator_model = Some(model);
-        }
+        let stats = &mut self.transition_state.system1_stats;
+        stats.evaluator_profile = evaluator_profile.filter(|s| !s.trim().is_empty());
+        stats.evaluator_model = evaluator_model.filter(|s| !s.trim().is_empty());
+        stats.actual_account = provenance
+            .actual_account
+            .filter(|value| !value.trim().is_empty());
+        stats.actual_provider = provenance
+            .actual_provider
+            .filter(|value| !value.trim().is_empty());
+        stats.actual_model = provenance
+            .actual_model
+            .filter(|value| !value.trim().is_empty());
         if let Some(cal) = calibration {
             self.transition_state.system1_stats.calibration = cal;
         }
@@ -321,10 +328,16 @@ impl AgentMachine {
         evaluator_profile: Option<String>,
         evaluator_model: Option<String>,
         calibration: alan_agent_protocol::UiSystem1Calibration,
+        provenance: crate::runtime::DecisionProvenance,
     ) -> alan_agent_protocol::UiSystem1Snapshot {
         self.transition_state.system1_stats.allows =
             self.transition_state.system1_stats.allows.saturating_add(1);
-        self.apply_system1_provenance(evaluator_profile, evaluator_model, Some(calibration));
+        self.apply_system1_provenance(
+            evaluator_profile,
+            evaluator_model,
+            Some(calibration),
+            provenance,
+        );
         self.system1_snapshot()
     }
 
@@ -333,10 +346,16 @@ impl AgentMachine {
         evaluator_profile: Option<String>,
         evaluator_model: Option<String>,
         calibration: alan_agent_protocol::UiSystem1Calibration,
+        provenance: crate::runtime::DecisionProvenance,
     ) -> alan_agent_protocol::UiSystem1Snapshot {
         self.transition_state.system1_stats.denies =
             self.transition_state.system1_stats.denies.saturating_add(1);
-        self.apply_system1_provenance(evaluator_profile, evaluator_model, Some(calibration));
+        self.apply_system1_provenance(
+            evaluator_profile,
+            evaluator_model,
+            Some(calibration),
+            provenance,
+        );
         self.system1_snapshot()
     }
 
@@ -345,13 +364,19 @@ impl AgentMachine {
         evaluator_profile: Option<String>,
         evaluator_model: Option<String>,
         calibration: alan_agent_protocol::UiSystem1Calibration,
+        provenance: crate::runtime::DecisionProvenance,
     ) -> alan_agent_protocol::UiSystem1Snapshot {
         self.transition_state.system1_stats.escalations = self
             .transition_state
             .system1_stats
             .escalations
             .saturating_add(1);
-        self.apply_system1_provenance(evaluator_profile, evaluator_model, Some(calibration));
+        self.apply_system1_provenance(
+            evaluator_profile,
+            evaluator_model,
+            Some(calibration),
+            provenance,
+        );
         self.system1_snapshot()
     }
 
@@ -360,13 +385,19 @@ impl AgentMachine {
         evaluator_profile: Option<String>,
         evaluator_model: Option<String>,
         calibration: alan_agent_protocol::UiSystem1Calibration,
+        provenance: crate::runtime::DecisionProvenance,
     ) -> alan_agent_protocol::UiSystem1Snapshot {
         self.transition_state.system1_stats.budget_extensions = self
             .transition_state
             .system1_stats
             .budget_extensions
             .saturating_add(1);
-        self.apply_system1_provenance(evaluator_profile, evaluator_model, Some(calibration));
+        self.apply_system1_provenance(
+            evaluator_profile,
+            evaluator_model,
+            Some(calibration),
+            provenance,
+        );
         self.system1_snapshot()
     }
 
@@ -376,30 +407,12 @@ impl AgentMachine {
         evaluator_model: Option<String>,
         calibration: Option<alan_agent_protocol::UiSystem1Calibration>,
     ) -> alan_agent_protocol::UiSystem1Snapshot {
-        self.apply_system1_provenance(evaluator_profile, evaluator_model, calibration);
-        self.transition_state.system1_stats.actual_account = None;
-        self.transition_state.system1_stats.actual_provider = None;
-        self.transition_state.system1_stats.actual_model = None;
-        self.system1_snapshot()
-    }
-
-    /// Record the actual account/provider/model that served the last routed evaluation.
-    pub(crate) fn set_system1_actual_provenance(
-        &mut self,
-        account: Option<String>,
-        provider: Option<String>,
-        model: Option<String>,
-    ) -> alan_agent_protocol::UiSystem1Snapshot {
-        let stats = &mut self.transition_state.system1_stats;
-        if let Some(account) = account.filter(|value| !value.trim().is_empty()) {
-            stats.actual_account = Some(account);
-        }
-        if let Some(provider) = provider.filter(|value| !value.trim().is_empty()) {
-            stats.actual_provider = Some(provider);
-        }
-        if let Some(model) = model.filter(|value| !value.trim().is_empty()) {
-            stats.actual_model = Some(model);
-        }
+        self.apply_system1_provenance(
+            evaluator_profile,
+            evaluator_model,
+            calibration,
+            Default::default(),
+        );
         self.system1_snapshot()
     }
 

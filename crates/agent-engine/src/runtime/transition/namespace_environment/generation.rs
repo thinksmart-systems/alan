@@ -24,47 +24,12 @@ struct LlmCapabilitiesDoc {
     capabilities: alan_llm::ProviderCapabilities,
 }
 
-#[derive(Deserialize)]
-struct LlmProfileDoc {
-    version: u16,
-    connection: String,
-    provider: String,
-    #[serde(default)]
-    model: Option<String>,
-}
-
 impl NamespaceGeneration {
-    pub(crate) fn connection_name(&self) -> &str {
-        &self.llm_connection
-    }
-
     /// Callable base path: an explicit bound role path or `/mnt/llm/connections/<conn>`.
-    pub(super) fn callable_base(&self) -> String {
+    fn callable_base(&self) -> String {
         self.base_path
             .clone()
             .unwrap_or_else(|| format!("/mnt/llm/connections/{}", self.llm_connection))
-    }
-
-    pub(crate) async fn read_llm_connection_profile(&self) -> Result<(String, Option<String>)> {
-        let path = format!("{}/profile", self.callable_base());
-        let client = NamespaceClient::new(self.root.clone());
-        let raw = client
-            .read_file(&path)
-            .await
-            .with_context(|| format!("read llm connection profile from {path}"))?;
-        let doc: LlmProfileDoc =
-            serde_json::from_slice(&raw).context("parse llm connection profile")?;
-        if doc.version != 1 {
-            bail!("unsupported llm profile version {}", doc.version);
-        }
-        if doc.connection != self.llm_connection {
-            bail!(
-                "llm profile connection mismatch: expected {}, got {}",
-                self.llm_connection,
-                doc.connection
-            );
-        }
-        Ok((doc.provider, doc.model))
     }
 
     pub(crate) fn with_task_budget(
@@ -76,8 +41,9 @@ impl NamespaceGeneration {
     }
 
     pub async fn read_llm_connection_capabilities(&self) -> Result<NamespaceLlmCapabilities> {
-        let path = format!("{}/capabilities", self.callable_base());
         let client = NamespaceClient::new(self.root.clone());
+        let base = self.callable_base();
+        let path = format!("{base}/capabilities");
         let raw = client
             .read_file(&path)
             .await
@@ -87,7 +53,7 @@ impl NamespaceGeneration {
         if doc.version != 1 {
             bail!("unsupported llm capabilities version {}", doc.version);
         }
-        if doc.connection != self.llm_connection {
+        if base.starts_with("/mnt/llm/connections/") && doc.connection != self.llm_connection {
             bail!(
                 "llm capabilities connection mismatch: expected {}, got {}",
                 self.llm_connection,
@@ -137,6 +103,27 @@ impl NamespaceGeneration {
         timeout_secs: u64,
         cancel: &CancellationToken,
     ) -> Result<GenerationResponse> {
+        self.generate_unmetered_with_evidence(request, timeout_secs, cancel, false)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    pub(crate) async fn generate_with_provenance(
+        &self,
+        request: &GenerationRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(GenerationResponse, super::DecisionProvenance)> {
+        self.generate_unmetered_with_evidence(request, 0, cancel, true)
+            .await
+    }
+
+    async fn generate_unmetered_with_evidence(
+        &self,
+        request: &GenerationRequest,
+        timeout_secs: u64,
+        cancel: &CancellationToken,
+        read_provenance: bool,
+    ) -> Result<(GenerationResponse, super::DecisionProvenance)> {
         let request_doc = LlmRequestDoc::from_generation_request(request)?;
         let request_bytes = serde_json::to_vec(&request_doc).context("serialize llmfs request")?;
         let client = NamespaceClient::new(self.root.clone());
@@ -156,7 +143,12 @@ impl NamespaceGeneration {
                 .await
                 .with_context(|| format!("read llmfs generation {generation_id}"))?;
         operation.settled();
-        Ok(response)
+        let provenance = if read_provenance {
+            generation_provenance(&client, &base, &generation_id).await
+        } else {
+            super::DecisionProvenance::default()
+        };
+        Ok((response, provenance))
     }
 
     pub(crate) async fn generate_once_with_cancel(
@@ -283,6 +275,21 @@ impl NamespaceGeneration {
                 .await
                 .with_context(|| format!("read llmfs generation {generation_id}"))?;
         operation.settled();
+        if let Some(sink) = &self.provenance_sink {
+            let provenance = generation_provenance(&client, &base, &generation_id).await;
+            *sink.lock().expect("generation provenance") =
+                match (provenance.actual_account, provenance.actual_model) {
+                    (Some(actual_account), Some(actual_model))
+                        if !actual_account.is_empty() && !actual_model.is_empty() =>
+                    {
+                        Some(alan_agent_protocol::UiGenerationProvenance {
+                            actual_account,
+                            actual_model,
+                        })
+                    }
+                    _ => None,
+                };
+        }
         Ok(response)
     }
 }
@@ -357,9 +364,10 @@ impl NamespaceTurnRuntime {
             let request_doc = LlmRequestDoc::from_generation_request(&request)?;
             let request_bytes =
                 serde_json::to_vec(&request_doc).context("serialize llmfs request")?;
+            let base = generation.callable_base();
             let (generation_id, mut operation) = start_generation_controlled(
                 &client,
-                &generation.callable_base(),
+                &base,
                 &request_bytes,
                 &generation.operation_cleanup,
                 0,
@@ -367,8 +375,7 @@ impl NamespaceTurnRuntime {
             )
             .await?;
             let generation_response =
-                read_generation_response(&client, &generation.callable_base(), &generation_id)
-                    .await?;
+                read_generation_response(&client, &base, &generation_id).await?;
             operation.settled();
             let response = generation_response.content;
 
@@ -672,6 +679,24 @@ where
             },
         }
     }
+}
+
+async fn generation_provenance(
+    client: &NamespaceClient,
+    base: &str,
+    generation_id: &str,
+) -> super::DecisionProvenance {
+    let path = format!("{base}/{generation_id}/status");
+    let evidence = async {
+        let raw = client.read_file(&path).await?;
+        let doc: serde_json::Value = serde_json::from_slice(&raw)?;
+        Ok::<_, anyhow::Error>(serde_json::from_value(doc["provenance"].clone())?)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), evidence)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
 async fn read_generation_response(

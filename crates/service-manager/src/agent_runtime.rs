@@ -331,15 +331,28 @@ impl AgentRuntimeService {
                 let parent = templates
                     .get(&parent.0)
                     .context("parent Agent Process has no runtime template")?;
-                launch.template.llm_roles = parent.llm_roles.narrow(&invocation.namespace);
+                launch.template.llm_roles = Arc::new(std::sync::Mutex::new(
+                    parent
+                        .llm_roles
+                        .lock()
+                        .expect("Process role mounts")
+                        .narrow(&invocation.namespace),
+                ));
             } else if let Some(llmfs) = self.connection.shared_llmfs().await {
-                launch.template.llm_roles = crate::connection::roles::RoleMounts::root(
-                    llmfs,
-                    &self.connection.role_bindings(),
-                );
+                launch.template.llm_roles = Arc::new(std::sync::Mutex::new(
+                    crate::connection::roles::RoleMounts::root(
+                        llmfs,
+                        &self.connection.role_bindings(),
+                    ),
+                ));
             }
         }
-        launch.template.llm_roles.mount(&launch.namespace);
+        launch
+            .template
+            .llm_roles
+            .lock()
+            .expect("Process role mounts")
+            .mount(&launch.namespace);
         if let Some(parent) = launch.parent_for_host_mounts {
             let requested_mounts = launch
                 .request
@@ -478,6 +491,10 @@ impl AgentRuntimeService {
                 service: self.connection.clone(),
                 profile: launch.template.llm_connection.clone(),
                 namespace: launch.namespace.clone(),
+                role_mounts: self
+                    .connection
+                    .role_generation_enabled()
+                    .then(|| launch.template.llm_roles.clone()),
                 evaluator: evaluator.clone(),
                 guardian_profile: effective_core.guardian_profile,
                 smart_evaluator_profile: effective_core.smart_evaluator_profile,
@@ -488,6 +505,10 @@ impl AgentRuntimeService {
         ))
         .with_namespace_cwd(&launch.template.launch_context.cwd)
         .with_tool_process_context(pid.0, self.tool_runner.clone());
+        if self.connection.role_generation_enabled() {
+            environment = environment.with_default_generation_role();
+        }
+
         if launch.is_primary_root
             && let Some(deps) = self.service_activation.get()
         {
@@ -899,7 +920,13 @@ fn child_template(
         ),
         generation_capabilities: alan_agent_engine::provider_capabilities_for_config(&effective),
         llm_connection,
-        llm_roles: parent.llm_roles.narrow(&invocation.namespace),
+        llm_roles: Arc::new(std::sync::Mutex::new(
+            parent
+                .llm_roles
+                .lock()
+                .expect("Process role mounts")
+                .narrow(&invocation.namespace),
+        )),
         allow_profile_switch: false,
     })
 }
