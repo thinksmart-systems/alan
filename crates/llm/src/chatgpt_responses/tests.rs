@@ -486,7 +486,7 @@ async fn repeated_unauthorized_surfaces_first_class_auth_error() {
     assert!(matches!(
         auth_error,
         ChatgptAuthError::UnauthorizedAfterRefresh(message)
-            if message.contains("still unauthorized")
+            if message == "HTTP 401"
     ));
     assert_eq!(state.refresh_count.load(Ordering::SeqCst), 1);
     assert_eq!(state.response_count.load(Ordering::SeqCst), 2);
@@ -771,7 +771,17 @@ async fn live_login_activates_previously_logged_out_client_while_bound_client_re
     assert!(bound_client.model_catalog().await.unwrap().is_some());
     let storage = AuthStorage::new(path.clone()).unwrap();
     let mut replaced = storage.load().unwrap();
-    replaced.default_chatgpt_mut().unwrap().account_id = "acct_replacement".into();
+    let auth = replaced.default_chatgpt_mut().unwrap();
+    auth.account_id = "acct_replacement".into();
+    auth.tokens.id_token.account_id = Some("acct_replacement".into());
+    auth.tokens.id_token.raw_jwt = build_jwt(serde_json::json!({
+        "email": "user@example.com",
+        "https://api.openai.com/auth": {
+            "chatgpt_plan_type": "pro",
+            "chatgpt_user_id": "user_123",
+            "chatgpt_account_id": "acct_replacement"
+        }
+    }));
     storage.save(&replaced).unwrap();
     assert!(bound_client.model_catalog().await.is_err());
     assert!(
@@ -832,4 +842,38 @@ async fn subscription_sharing_usage_limit_errors_are_typed_and_actionable() {
         assert_eq!(crate::safe_failure_reason(&err), "stream_error:usage_limit");
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn explicit_credential_controls_dispatch_even_when_the_default_is_logged_in() {
+    let dir = TempDir::new().unwrap();
+    let path = seed_chatgpt_auth(
+        dir.path().join("auth.json"),
+        valid_access_token(),
+        "refresh",
+    );
+    let client = ChatgptResponsesClient::with_credential_id(
+        "https://unused.invalid",
+        "model",
+        HashMap::new(),
+        None,
+        Some(path.clone()),
+        Some("work".into()),
+    )
+    .unwrap();
+    assert!(matches!(
+        client.request_auth(None).await.unwrap_err().downcast_ref(),
+        Some(ChatgptAuthError::NotLoggedIn)
+    ));
+    let store = AuthStorage::new(path).unwrap();
+    let mut grant = store.default_chatgpt_auth().unwrap().unwrap();
+    grant.tokens.access_token = "work-access".into();
+    store.upsert_chatgpt_auth("work", grant).unwrap();
+    assert_eq!(
+        client.request_auth(None).await.unwrap().access_token,
+        "work-access"
+    );
+    store.remove_chatgpt_auth("work").unwrap();
+    assert!(client.request_auth(None).await.is_err());
+    assert!(store.default_chatgpt_auth().unwrap().is_some());
 }

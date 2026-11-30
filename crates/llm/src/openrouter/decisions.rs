@@ -64,9 +64,12 @@ fn map_openrouter_decisions_error(error: OpenRouterError) -> anyhow::Error {
             anyhow::anyhow!("invalid OpenRouter decisions response JSON")
                 .context(MalformedDecisionResponse)
         }
-        OpenRouterError::Api(context) => {
-            anyhow::anyhow!("OpenRouter decisions HTTP {}", context.status.as_u16())
-        }
+        OpenRouterError::Api(context) => crate::ProviderFailure::from_http(
+            context.status.as_u16(),
+            context.retry_after.map(|delay| delay.as_secs()),
+            "",
+        )
+        .into(),
         _ => anyhow::anyhow!("OpenRouter decisions transport failed"),
     }
 }

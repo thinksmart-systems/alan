@@ -60,7 +60,7 @@ fn openrouter_credits_map_to_remaining_balance() {
     );
     assert_eq!(
         parse_openrouter_credits(&json!({"total_credits": 10.0})),
-        Some(BalanceInfo::reported(10.0, "USD"))
+        None
     );
     assert_eq!(parse_openrouter_credits(&json!({"data": {}})), None);
 }
@@ -222,4 +222,20 @@ fn quota_window_without_metrics_is_not_reported() {
         BalanceInfo::Unknown,
     );
     assert_eq!(snapshot.availability, QuotaAvailability::Unknown);
+}
+
+#[test]
+fn reported_amounts_preserve_unknown_currency_and_explicit_zero() {
+    for balance in [
+        parse_deepseek_balance(&json!({"balance_infos":[{"total_balance":3}]})).unwrap(),
+        parse_commandcode_usage(&json!({"credits":3})).balance,
+        parse_commandcode_usage(&json!({"credits":{"remaining":3}})).balance,
+    ] {
+        assert_eq!(balance.amount(), Some(3.0));
+        assert_eq!(balance.currency(), None);
+    }
+    assert_eq!(
+        parse_openrouter_credits(&json!({"data":{"total_credits":100,"remaining":0}})),
+        Some(BalanceInfo::reported(0.0, "USD"))
+    );
 }

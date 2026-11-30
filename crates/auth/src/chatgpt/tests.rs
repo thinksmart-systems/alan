@@ -561,3 +561,25 @@ async fn request_auth_rejects_mismatched_account_constraint() {
     ));
     assert_eq!(error.kind(), Some(ChatgptAuthErrorKind::WorkspaceMismatch));
 }
+
+#[tokio::test]
+async fn pending_login_can_only_complete_for_its_original_credential() {
+    let (_dir, default) = test_manager();
+    let named =
+        ChatgptAuthManager::with_credential_id(default.inner.config.clone(), "work").unwrap();
+    let pending = named
+        .begin_browser_login(BrowserLoginOptions::default())
+        .unwrap();
+    let completion = BrowserLoginCompletion {
+        state: pending.state.clone(),
+        code: "code".into(),
+        client_id: "client".into(),
+    };
+    let err = default
+        .complete_browser_login(&pending, completion)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ChatgptAuthError::LoginFailed(message) if message == "OAuth credential mismatch")
+    );
+}

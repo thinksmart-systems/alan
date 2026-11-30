@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tracing::{error, instrument};
+use tracing::instrument;
 
 use crate::{
     CalibrationKind, DecisionRequest, DecisionResponse, GenerationRequest, GenerationResponse,
@@ -47,6 +47,19 @@ pub struct GoogleGeminiGenerateContentClient {
 }
 
 impl GoogleGeminiGenerateContentClient {
+    pub(crate) fn compatible(key: &str, base_url: &str, model: &str) -> Result<Self> {
+        anyhow::ensure!(!key.trim().is_empty(), "Gemini driver requires an API key");
+        Ok(Self {
+            model: model.into(),
+            decision_model: None,
+            transport: Transport {
+                http: reqwest::Client::new(),
+                auth: AuthState::ApiKey(Arc::from(key)),
+                endpoint: Endpoint::compatible(base_url, model)?,
+            },
+        })
+    }
+
     /// Construct a client from an explicit Vertex AI configuration (ADC or Express Mode).
     pub fn from_vertex_config(cfg: VertexClientConfig) -> Result<Self> {
         Self::build(cfg, None, None)
@@ -89,13 +102,18 @@ impl GoogleGeminiGenerateContentClient {
             VertexAuth::Adc => {
                 let auth = match token_source {
                     Some(source) => {
-                        AuthState::Adc(Arc::new(AdcTokenCache::new(source, ADC_TOKEN_TTL)))
+                        AuthState::Bearer(Arc::new(AdcTokenCache::new(source, ADC_TOKEN_TTL)))
                     }
-                    None => {
-                        AuthState::from_auth_with_storage_path(VertexAuth::Adc, auth_storage_path)
-                    }
+                    None => AuthState::ambient(auth_storage_path),
                 };
                 (false, auth)
+            }
+            VertexAuth::Managed(id) => {
+                let path = auth_storage_path
+                    .context("Google OAuth requires an explicit Host auth storage binding")?;
+                let config = alan_auth::google::GoogleAuthConfig::with_storage_path(path);
+                let manager = alan_auth::google::GoogleAuthManager::with_credential_id(config, id)?;
+                (false, AuthState::Bearer(Arc::new(manager)))
             }
             VertexAuth::ApiKey(key) => {
                 let trimmed = key.trim();
@@ -103,10 +121,7 @@ impl GoogleGeminiGenerateContentClient {
                     !trimmed.is_empty(),
                     "Vertex AI Express Mode requires a non-empty API key"
                 );
-                (
-                    true,
-                    AuthState::from_auth(VertexAuth::ApiKey(trimmed.to_string())),
-                )
+                (true, AuthState::ApiKey(Arc::from(trimmed)))
             }
         };
 
@@ -160,19 +175,10 @@ impl GoogleGeminiGenerateContentClient {
         request: GoogleGeminiGenerateContentRequest,
     ) -> Result<GoogleGeminiGenerateContentResponse> {
         let response = self.transport.post(Method::Generate, &request).await?;
-        let response_text = response
-            .text()
+        response
+            .json()
             .await
-            .context("Failed to read Gemini response body")?;
-
-        serde_json::from_str(&response_text).map_err(|e| {
-            error!(
-                "Failed to parse Gemini response: {}\nResponse body: {}",
-                e,
-                &response_text[..response_text.len().min(2000)]
-            );
-            anyhow::anyhow!("Failed to parse Gemini response: {}", e)
-        })
+            .context("Failed to decode Gemini response")
     }
 
     /// Generate content with streaming (SSE).
@@ -443,14 +449,13 @@ impl LlmProvider for GoogleGeminiGenerateContentClient {
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         tokio::spawn(streaming::project_chunks(gemini_rx, tx));
 
-        let transport = self.transport.clone();
+        let response = self
+            .transport
+            .post(Method::StreamSse, &gemini_request)
+            .await?;
         let (status_tx, status_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let outcome = async {
-                let response = transport.post(Method::StreamSse, &gemini_request).await?;
-                streaming::consume_response_stream(response, gemini_tx).await
-            }
-            .await;
+            let outcome = streaming::consume_response_stream(response, gemini_tx).await;
             let _ = status_tx.send(outcome.err().as_ref().map(crate::safe_failure_reason));
         });
 
@@ -462,14 +467,16 @@ impl LlmProvider for GoogleGeminiGenerateContentClient {
     }
 
     fn supports_decisions(&self) -> bool {
-        true
+        self.transport.endpoint.supports_decisions()
     }
 
     fn decision_calibration(&self) -> Option<CalibrationKind> {
-        Some(CalibrationKind::Calibrated)
+        self.supports_decisions()
+            .then_some(CalibrationKind::Calibrated)
     }
 
     async fn decide(&mut self, request: DecisionRequest) -> Result<DecisionResponse> {
+        anyhow::ensure!(self.supports_decisions(), "native Decisions unavailable");
         self.decide_gemini(request).await
     }
 

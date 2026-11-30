@@ -223,11 +223,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send request to OpenAI API")?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("OpenAI API error ({}): {}", status, error_text);
-        }
+        crate::ProviderFailure::check_response(&response)?;
 
         let result: OpenAiChatCompletionsResponse = response
             .json()
@@ -258,11 +254,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send request to OpenAI Responses API")?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("OpenAI Responses API error ({}): {}", status, error_text);
-        }
+        crate::ProviderFailure::check_response(&response)?;
 
         response
             .json()
@@ -289,11 +281,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to retrieve OpenAI Responses API response")?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("OpenAI Responses API error ({}): {}", status, error_text);
-        }
+        crate::ProviderFailure::check_response(&response)?;
 
         response
             .json()
@@ -321,15 +309,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send request to OpenAI Responses compact API")?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "OpenAI Responses compact API error ({}): {}",
-                status,
-                error_text
-            );
-        }
+        crate::ProviderFailure::check_response(&response)?;
 
         response
             .json()
@@ -364,15 +344,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send request to OpenAI Responses input token count API")?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "OpenAI Responses input token count API error ({}): {}",
-                status,
-                error_text
-            );
-        }
+        crate::ProviderFailure::check_response(&response)?;
 
         response
             .json()
@@ -398,11 +370,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to cancel OpenAI Responses API response")?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("OpenAI Responses API error ({}): {}", status, error_text);
-        }
+        crate::ProviderFailure::check_response(&response)?;
 
         response
             .json()

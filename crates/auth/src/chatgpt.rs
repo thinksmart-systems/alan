@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::Mutex;
 
 mod browser;
 mod refresh;
@@ -74,7 +73,6 @@ struct ChatgptAuthManagerInner {
     credential_id: String,
     storage: AuthStorage,
     client: reqwest::Client,
-    refresh_lock: Mutex<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -220,7 +218,6 @@ impl ChatgptAuthManager {
                 config,
                 credential_id,
                 client: reqwest::Client::new(),
-                refresh_lock: Mutex::new(()),
             }),
         })
     }
@@ -435,9 +432,8 @@ impl ChatgptAuthManager {
             .await?;
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
             return Err(ChatgptAuthError::LoginFailed(format!(
-                "token endpoint returned {status}: {body}"
+                "token endpoint returned HTTP {status}"
             )));
         }
         let payload: TokenExchangeResponse = response.json().await?;

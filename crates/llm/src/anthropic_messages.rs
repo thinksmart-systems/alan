@@ -134,11 +134,7 @@ impl AnthropicMessagesClient {
             .await
             .context("Failed to send request to the Anthropic Messages API")?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Anthropic Messages API error ({}): {}", status, error_text);
-        }
+        crate::ProviderFailure::check_response(&response)?;
 
         let result: AnthropicMessagesResponse = response
             .json()
@@ -159,10 +155,19 @@ impl AnthropicMessagesClient {
 
     pub async fn stream_anthropic_messages_with_headers(
         &self,
-        mut request: AnthropicMessagesRequest,
+        request: AnthropicMessagesRequest,
         tx: tokio::sync::mpsc::Sender<StreamEvent>,
         extra_headers: Option<&HeaderMap>,
     ) -> Result<()> {
+        let response = self.open_message_stream(request, extra_headers).await?;
+        Self::consume_message_stream(response, tx).await
+    }
+
+    async fn open_message_stream(
+        &self,
+        mut request: AnthropicMessagesRequest,
+        extra_headers: Option<&HeaderMap>,
+    ) -> Result<reqwest::Response> {
         let url = self.anthropic_messages_url();
         if request.model.is_empty() {
             request.model = self.model.clone();
@@ -190,8 +195,14 @@ impl AnthropicMessagesClient {
             .await
             .context("Failed to send streaming request to the Anthropic Messages API")?;
 
-        let response = response.error_for_status()?;
+        crate::ProviderFailure::check_response(&response)?;
+        Ok(response)
+    }
 
+    async fn consume_message_stream(
+        response: reqwest::Response,
+        tx: tokio::sync::mpsc::Sender<StreamEvent>,
+    ) -> Result<()> {
         let mut stream = response.bytes_stream();
         let mut parser = SseEventParser::new();
 
@@ -662,16 +673,12 @@ impl LlmProvider for AnthropicMessagesClient {
         let (anthropic_request, request_headers) = self.build_generation_request(request, true)?;
 
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(100);
-        let client = self.clone();
+        let response = self
+            .open_message_stream(anthropic_request, Some(&request_headers))
+            .await?;
         let (status_tx, status_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let outcome = client
-                .stream_anthropic_messages_with_headers(
-                    anthropic_request,
-                    event_tx,
-                    Some(&request_headers),
-                )
-                .await;
+            let outcome = Self::consume_message_stream(response, event_tx).await;
             let _ = status_tx.send(outcome.err().as_ref().map(crate::safe_failure_reason));
         });
 

@@ -272,18 +272,25 @@ impl OpenAiResponsesClient {
         &self,
         request: OpenAiResponsesRequest,
         tx: tokio::sync::mpsc::Sender<StreamChunk>,
+        ready: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
     ) -> Result<()> {
         if self.should_try_websocket(&request) {
             match self
                 .websocket
-                .stream(self.inner.api_key(), &request, &tx)
+                .stream(self.inner.api_key(), &request, &tx, ready)
                 .await?
             {
                 WebSocketOutcome::Done => return Ok(()),
                 WebSocketOutcome::Fallback => {}
             }
         }
-        self.inner.stream_openai_responses(request, tx).await
+        let response = self.inner.open_responses_stream(request).await?;
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(Ok(()));
+        }
+        self.inner
+            .consume_openai_responses_stream_response(response, tx)
+            .await
     }
 
     pub async fn openai_responses(
@@ -300,7 +307,8 @@ impl OpenAiResponsesClient {
         tx: tokio::sync::mpsc::Sender<StreamChunk>,
     ) -> Result<()> {
         self.prepare_responses_request(&mut request, None);
-        self.dispatch_stream_openai_responses(request, tx).await
+        self.dispatch_stream_openai_responses(request, tx, &mut None)
+            .await
     }
 
     pub async fn retrieve_openai_response(
@@ -434,12 +442,21 @@ impl LlmProvider for OpenAiResponsesClient {
         let (tx, rx) = tokio::sync::mpsc::channel(100);
         let client = self.clone_shared();
         let (status_tx, status_rx) = tokio::sync::oneshot::channel();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let cancellation = tx.clone();
         tokio::spawn(async move {
-            let outcome = client
-                .dispatch_stream_openai_responses(response_request, tx)
-                .await;
-            let _ = status_tx.send(outcome.err().as_ref().map(crate::safe_failure_reason));
+            let mut ready = Some(ready_tx);
+            let outcome = tokio::select! {
+                _ = cancellation.closed() => return,
+                result = client.dispatch_stream_openai_responses(response_request, tx, &mut ready) => result,
+            };
+            if let Some(ready) = ready {
+                let _ = ready.send(outcome);
+            } else {
+                let _ = status_tx.send(outcome.err().as_ref().map(crate::safe_failure_reason));
+            }
         });
+        ready_rx.await??;
         Ok(crate::failure::guard_stream(rx, status_rx))
     }
 

@@ -252,7 +252,10 @@ pub fn apply_profile_to_config(
         return Ok(resolved);
     }
     if resolved.provider == LlmProvider::GoogleGeminiGenerateContent {
-        if let Some(credential_id) = resolved.credential_id.as_deref() {
+        config.google_gemini_generate_content_api_key = None;
+        if resolved.credential_kind == alan_service_manager::CredentialKind::SecretString
+            && let Some(credential_id) = resolved.credential_id.as_deref()
+        {
             let api_key = secret_store.load(credential_id)?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "Credential `{credential_id}` for profile `{}` is missing a secret",

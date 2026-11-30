@@ -10,12 +10,12 @@ async fn live_secret_provider_reuses_http_client_pool_until_secret_changes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        // First TCP connection must serve BOTH requests while the secret is unchanged.
+        // First TCP connection must serve both operations while the secret is unchanged.
         // If LiveSecretProvider rebuilt reqwest::Client per request, the second request
         // would never arrive on this keep-alive socket.
         let (socket, _) = listener.accept().await.unwrap();
         let mut reader = BufReader::new(socket);
-        for _ in 0..2 {
+        for path in ["/responses", "/decisions"] {
             let mut headers = String::new();
             loop {
                 let mut line = String::new();
@@ -25,6 +25,7 @@ async fn live_secret_provider_reuses_http_client_pool_until_secret_changes() {
                 }
                 headers.push_str(&line);
             }
+            assert!(headers.starts_with(&format!("POST {path} ")));
             assert!(
                 headers
                     .to_ascii_lowercase()
@@ -42,7 +43,7 @@ async fn live_secret_provider_reuses_http_client_pool_until_secret_changes() {
             reader
                 .get_mut()
                 .write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}",
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
                 )
                 .await
                 .unwrap();
@@ -51,9 +52,9 @@ async fn live_secret_provider_reuses_http_client_pool_until_secret_changes() {
 
     let connections: ConnectionsFile = serde_json::from_value(serde_json::json!({
         "version": 1,
-        "profiles": {"main": {"provider": "openai_chat_completions", "credential_id": "secret",
+        "profiles": {"main": {"provider": "openai_responses", "credential_id": "secret",
             "settings": {"base_url": format!("http://{address}"), "model": "gpt-5.4"}}},
-        "credentials": {"secret": {"kind": "secret_string", "provider_family": "openai_chat_completions",
+        "credentials": {"secret": {"kind": "secret_string", "provider_family": "openai_responses",
             "label": "test", "backend": "host_credential_store"}}
     }))
     .unwrap();
@@ -68,7 +69,22 @@ async fn live_secret_provider_reuses_http_client_pool_until_secret_changes() {
 
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         assert!(captured.chat(None, "first").await.is_err());
-        assert!(captured.chat(None, "second").await.is_err());
+        let decision = alan_llm::DecisionRequest::new(
+            serde_json::json!("state"),
+            BTreeMap::from([(
+                "ok".into(),
+                alan_llm::DecisionQuestion::Predicate {
+                    prompt: "OK?".into(),
+                },
+            )]),
+        );
+        let err = captured.decide(decision).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<alan_llm::ProviderFailure>()
+                .unwrap()
+                .http_status,
+            Some(400)
+        );
         server.await.unwrap();
     })
     .await
@@ -200,6 +216,11 @@ async fn evaluation_wrappers_preserve_capability_and_recheck_revoked_credentials
     let mut captured = factory
         .create(&Config::default(), Some("evaluation"), &connections)
         .unwrap();
+    assert!(captured.supports_decisions());
+    assert_eq!(
+        captured.decision_calibration(),
+        Some(alan_llm::CalibrationKind::Calibrated)
+    );
     assert!(!captured.supports_generation());
     assert!(captured.supports_choice_evaluation());
     let mut config = Config::default();
@@ -208,6 +229,23 @@ async fn evaluation_wrappers_preserve_capability_and_recheck_revoked_credentials
     assert!(!serialized.contains("fixture-secret-not-sent"));
     assert!(!serialized.contains("typesafe_api_key"));
     store.delete("eval-key").unwrap();
+    let decision = alan_llm::DecisionRequest::new(
+        serde_json::json!("state"),
+        BTreeMap::from([(
+            "test".into(),
+            alan_llm::DecisionQuestion::Predicate {
+                prompt: "Test?".into(),
+            },
+        )]),
+    );
+    assert!(
+        captured
+            .decide(decision)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("missing a secret")
+    );
     let result = captured
         .evaluate_choice(alan_llm::ChoiceEvaluationRequest {
             input: "test".into(),
@@ -503,4 +541,35 @@ async fn live_secret_provider_forwards_model_catalog_for_openrouter() {
     assert_eq!(catalog.len(), 1);
     assert_eq!(catalog[0].slug, "moonshotai/kimi-k2.6");
     assert_eq!(catalog[0].context_window_tokens, 1_048_576);
+}
+
+#[tokio::test]
+async fn named_oauth_profiles_never_resolve_the_default_grant_or_ambient_google_auth() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("auth.json");
+    std::fs::write(&path, r#"{"version":2,"google_accounts":{"google":{"refresh_token":"r","access_token":"default-google","expires_at":"2099-01-01T00:00:00Z"}}}"#).unwrap();
+    let factory = ProductLlmClientFactory::new(temp.path().into(), Some(path));
+    for (provider, kind, settings) in [
+        ("chatgpt", "managed_oauth", serde_json::json!({})),
+        (
+            "google_gemini_generate_content",
+            "ambient_cloud_auth",
+            serde_json::json!({"project_id":"example"}),
+        ),
+    ] {
+        let connections = serde_json::from_value(serde_json::json!({"version":1,
+            "profiles":{"p":{"provider":provider, "credential_id":"missing", "settings":settings}},
+            "credentials":{"missing":{"kind":kind,"provider_family":provider,"label":"test","backend":"test"}}
+        })).unwrap();
+        let mut client = factory
+            .create(&Config::default(), Some("p"), &connections)
+            .unwrap();
+        let err = client.chat(None, "test").await.unwrap_err();
+        let expected = if provider == "chatgpt" {
+            "not logged in to ChatGPT"
+        } else {
+            "Google OAuth login required"
+        };
+        assert!(err.to_string().contains(expected), "{err:#}");
+    }
 }

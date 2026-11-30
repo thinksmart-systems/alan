@@ -557,6 +557,77 @@ async fn test_websocket_mid_stream_close_surfaces_error_without_sse_retry() {
 }
 
 #[tokio::test]
+async fn dropping_websocket_dispatch_discards_unfinished_turn() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        ws.send(Message::text(
+            json!({"type": "response.output_text.delta", "delta": "partial"}).to_string(),
+        ))
+        .await
+        .unwrap();
+
+        // A second request on the original socket would see the cancelled
+        // turn's remaining events before any events for the new turn.
+        let events = if matches!(ws.next().await, Some(Ok(Message::Text(_)))) {
+            sample_turn_events("cancelled", "stale", "output")
+        } else {
+            let (stream, _) = listener.accept().await.unwrap();
+            ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+            sample_turn_events("fresh", "new", "output")
+        };
+        for event in events {
+            ws.send(Message::text(event.to_string())).await.unwrap();
+        }
+    });
+
+    let mut client =
+        OpenAiResponsesClient::with_params("k", &format!("http://{addr}/v1"), "gpt-5.4")
+            .with_transport(OpenAiResponsesTransport::WebSocket);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let request = client
+            .build_openai_responses_request(
+                GenerationRequest::new().with_user_message("cancelled turn"),
+                true,
+            )
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut dispatch = Box::pin(client.stream_openai_responses(request, tx));
+        let first = tokio::select! {
+            result = &mut dispatch => panic!("unfinished turn returned: {result:?}"),
+            chunk = rx.recv() => chunk.unwrap(),
+        };
+        assert_eq!(first.text.as_deref(), Some("partial"));
+        // Reproduce the outer cancellation branch winning, before run_turn
+        // can poll tx.closed() and handle the cancellation itself.
+        drop(rx);
+        drop(dispatch);
+
+        let next = client
+            .generate_stream(GenerationRequest::new().with_user_message("fresh turn"))
+            .await
+            .unwrap();
+        let chunks = collect_chunks(next).await;
+        let text: String = chunks
+            .iter()
+            .filter_map(|chunk| chunk.text.as_deref())
+            .collect();
+        assert_eq!(text, "new output");
+        let terminal = chunks.last().unwrap();
+        assert!(terminal.is_finished);
+        assert_eq!(terminal.provider_response_id.as_deref(), Some("fresh"));
+        assert_eq!(client.ws_connections_opened(), 2);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn test_websocket_close_before_first_chunk_falls_back_to_sse() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

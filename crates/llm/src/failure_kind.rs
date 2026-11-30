@@ -119,6 +119,7 @@ impl ProviderFailureKind {
     /// Returns `None` for non-failure finish reasons.
     pub fn from_safe_failure_reason(reason: &str) -> Option<Self> {
         Some(match reason {
+            "stream_error:credit_exhausted" => Self::CreditExhausted,
             "stream_error:rate_limit" => Self::RateLimited,
             "stream_error:authentication" => Self::AuthFailed,
             "stream_error:usage_limit" => Self::QuotaWindowExhausted,
@@ -186,6 +187,23 @@ impl ProviderFailure {
         }
     }
 
+    pub(crate) fn from_response(response: &reqwest::Response) -> Self {
+        let delay = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|header| header.to_str().ok())
+            .and_then(parse_retry_after_secs);
+        Self::from_http(response.status().as_u16(), delay, "")
+    }
+
+    pub(crate) fn check_response(response: &reqwest::Response) -> Result<(), Self> {
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(Self::from_response(response))
+        }
+    }
+
     /// Failure observed after stream bytes were committed.
     pub fn mid_stream(http_status: Option<u16>) -> Self {
         Self {
@@ -226,6 +244,8 @@ impl ProviderFailure {
         self.kind.is_fail_closed()
     }
 }
+
+impl std::error::Error for ProviderFailure {}
 
 impl fmt::Display for ProviderFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

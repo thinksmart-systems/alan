@@ -9,12 +9,10 @@ use super::{
     ChatgptAuthError, ChatgptAuthManager, ChatgptRequestAuth, DIRECT_TOKEN_SCOPE, TOKEN_PATH,
     ensure_expected_account_matches, form_encode, parse_chatgpt_id_token, parse_scopes,
 };
-use crate::storage::{AuthStore, StoredChatgptAuth};
+use crate::storage::StoredChatgptAuth;
 use crate::token_data::{ChatgptTokenData, parse_chatgpt_jwt_claims};
 use chrono::Utc;
-use reqwest::StatusCode;
 use serde::Deserialize;
-use std::io;
 use std::time::Duration;
 
 const REFRESH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -69,15 +67,13 @@ impl ChatgptAuthManager {
             return Ok(observed);
         }
 
-        let _guard = self.inner.refresh_lock.lock().await;
-        let storage = self.inner.storage.clone();
-        let _store_guard = tokio::task::spawn_blocking(move || storage.lock("auth.refresh.lock"))
-            .await
-            .map_err(io::Error::other)??;
-        let expected = self.inner.storage.load()?;
-        let auth = expected
-            .chatgpt_for(&self.inner.credential_id)
-            .cloned()
+        let _store_guard = self
+            .inner
+            .storage
+            .lock_refresh("chatgpt", self.credential_id())
+            .await?;
+        let auth = self
+            .stored_chatgpt()?
             .ok_or(ChatgptAuthError::NotLoggedIn)?;
         ensure_expected_account_matches(expected_account_id, &auth)?;
         // Another refresher (this Process or another one) rotated the credentials
@@ -96,12 +92,12 @@ impl ChatgptAuthManager {
             ));
         }
 
-        self.refresh_inner(expected, expected_account_id).await
+        self.refresh_inner(&auth, expected_account_id).await
     }
 
     async fn refresh_inner(
         &self,
-        expected: AuthStore,
+        existing: &StoredChatgptAuth,
         expected_account_id: Option<&str>,
     ) -> Result<StoredChatgptAuth, ChatgptAuthError> {
         #[derive(Deserialize)]
@@ -115,10 +111,7 @@ impl ChatgptAuthManager {
             scope: Option<String>,
         }
 
-        let credential_id = self.inner.credential_id.clone();
-        let existing = expected
-            .chatgpt_for(&credential_id)
-            .ok_or(ChatgptAuthError::NotLoggedIn)?;
+        let credential_id = self.credential_id();
         let body = form_encode(&[
             ("grant_type", "refresh_token"),
             ("client_id", &existing.client_id),
@@ -141,13 +134,9 @@ impl ChatgptAuthManager {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            let error = if status == StatusCode::UNAUTHORIZED {
-                ChatgptAuthError::RefreshFailed(body)
-            } else {
-                ChatgptAuthError::RefreshFailed(format!("{status}: {body}"))
-            };
-            return Err(error);
+            return Err(ChatgptAuthError::RefreshFailed(format!(
+                "token endpoint returned HTTP {status}"
+            )));
         }
 
         let refreshed: RefreshResponse = response.json().await?;
@@ -208,9 +197,9 @@ impl ChatgptAuthManager {
             )?;
         }
         ensure_expected_account_matches(expected_account_id, &persisted)?;
-        let mut store = expected.clone();
-        store.upsert_chatgpt(credential_id, persisted.clone());
-        self.inner.storage.save_if_unchanged(&expected, &store)?;
+        self.inner
+            .storage
+            .replace_refreshed_chatgpt(credential_id, existing, &persisted)?;
         Ok(persisted)
     }
 }

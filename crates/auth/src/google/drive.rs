@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
 
 use crate::browser::{LoopbackCallbackServer, generate_state, open_browser};
 use crate::pkce::{PkceCodes, generate_pkce};
@@ -171,7 +170,6 @@ struct GoogleDriveAuthManagerInner {
     credential_id: String,
     storage: AuthStorage,
     client: reqwest::Client,
-    refresh_lock: Mutex<()>,
 }
 
 /// Pending Google Drive OAuth2 Desktop PKCE login waiting on loopback callback or pasted input.
@@ -216,7 +214,6 @@ impl GoogleDriveAuthManager {
                 credential_id,
                 storage,
                 client: reqwest::Client::new(),
-                refresh_lock: Mutex::new(()),
             }),
         })
     }
@@ -246,17 +243,17 @@ impl GoogleDriveAuthManager {
 
     /// Read persisted non-secret granted scopes (defaults conservatively to `drive.readonly`).
     pub fn granted_scopes(&self) -> io::Result<Vec<String>> {
-        let scopes_path = scope_metadata_path(&self.inner.storage)?;
+        if self.stored_auth()?.is_none() {
+            return Ok(Vec::new());
+        }
+        let scopes_path = scope_metadata_path(&self.inner.storage, self.credential_id())?;
         if let Ok(raw) = fs::read_to_string(&scopes_path)
             && let Ok(meta) = serde_json::from_str::<DriveScopeMetadata>(&raw)
             && !meta.scopes.is_empty()
         {
             return Ok(meta.scopes);
         }
-        if self.stored_auth()?.is_some() {
-            return Ok(vec![GOOGLE_DRIVE_READONLY_SCOPE.to_string()]);
-        }
-        Ok(Vec::new())
+        Ok(vec![GOOGLE_DRIVE_READONLY_SCOPE.to_string()])
     }
 
     /// Whether stored credentials include `drive.file` scope.
@@ -271,7 +268,7 @@ impl GoogleDriveAuthManager {
         self.inner
             .storage
             .remove_google_auth(&self.inner.credential_id)?;
-        let scopes_path = scope_metadata_path(&self.inner.storage)?;
+        let scopes_path = scope_metadata_path(&self.inner.storage, self.credential_id())?;
         match fs::remove_file(scopes_path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -351,12 +348,11 @@ impl GoogleDriveAuthManager {
                 refresh_stored_google_auth(
                     &self.inner.storage,
                     &self.inner.client,
-                    &self.inner.refresh_lock,
                     &self.inner.config.token_url,
                     self.inner.config.client_id.as_deref(),
                     self.inner.config.client_secret.as_deref(),
                     &self.inner.credential_id,
-                    false,
+                    super::oauth::RefreshMode::IfNeeded,
                     GoogleAuthError::DriveNotLoggedIn,
                 )
                 .await?
@@ -396,12 +392,11 @@ impl GoogleDriveAuthManager {
         let updated = refresh_stored_google_auth(
             &self.inner.storage,
             &self.inner.client,
-            &self.inner.refresh_lock,
             &self.inner.config.token_url,
             self.inner.config.client_id.as_deref(),
             self.inner.config.client_secret.as_deref(),
             &self.inner.credential_id,
-            true,
+            super::oauth::RefreshMode::Force,
             GoogleAuthError::DriveNotLoggedIn,
         )
         .await?;
@@ -493,7 +488,7 @@ impl PendingGoogleDriveBrowserLogin {
                 .collect::<Vec<_>>(),
             _ => self.requested_scopes.clone(),
         };
-        persist_scope_metadata(&self.storage, &scopes)?;
+        persist_scope_metadata(&self.storage, &self.credential_id, &scopes)?;
 
         Ok(GoogleDriveLoginSuccess {
             email: stored.email,
@@ -517,8 +512,12 @@ pub async fn resolve_drive_access_token(
 }
 
 /// Persist non-secret Drive OAuth scope metadata alongside `auth.json` in Host Store.
-pub(super) fn persist_scope_metadata(storage: &AuthStorage, scopes: &[String]) -> io::Result<()> {
-    let path = scope_metadata_path(storage)?;
+pub(super) fn persist_scope_metadata(
+    storage: &AuthStorage,
+    credential_id: &str,
+    scopes: &[String],
+) -> io::Result<()> {
+    let path = scope_metadata_path(storage, credential_id)?;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("drive scope metadata path missing parent"))?;
@@ -535,10 +534,15 @@ pub(super) fn persist_scope_metadata(storage: &AuthStorage, scopes: &[String]) -
     Ok(())
 }
 
-fn scope_metadata_path(storage: &AuthStorage) -> io::Result<PathBuf> {
+fn scope_metadata_path(storage: &AuthStorage, credential_id: &str) -> io::Result<PathBuf> {
     let auth_path = storage.path()?;
     let parent = auth_path
         .parent()
         .ok_or_else(|| io::Error::other("auth storage path missing parent"))?;
-    Ok(parent.join(DRIVE_SCOPES_METADATA_FILE))
+    // Assign the legacy singleton sidecar to the migrated default grant.
+    if credential_id == crate::storage::DEFAULT_GOOGLE_CREDENTIAL_ID {
+        return Ok(parent.join(DRIVE_SCOPES_METADATA_FILE));
+    }
+    let key = crate::storage::credential_file_key(credential_id);
+    Ok(parent.join(format!("drive_scopes.{key}.json")))
 }

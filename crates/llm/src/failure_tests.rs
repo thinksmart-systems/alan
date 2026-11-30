@@ -191,6 +191,7 @@ fn http_status_failures_preserve_transient_and_permanent_categories() {
         (408, "stream_error:timeout"),
         (400, "stream_error:bad_request"),
         (401, "stream_error:authentication"),
+        (402, "stream_error:credit_exhausted"),
         (403, "stream_error:authentication"),
         (404, "stream_error:not_found"),
         (413, "stream_error:payload_too_large"),
@@ -265,5 +266,31 @@ fn vertex_finish_reasons_map_to_explicit_safe_diagnostics() {
         ("stream_error:prompt_blocked:other", "stream_error:other"),
     ] {
         assert_eq!(safe_finish_reason(raw), expected, "{raw}");
+    }
+}
+
+#[test]
+fn http_failure_retains_only_status_and_numeric_retry_hint() {
+    for status in [401, 402, 403, 429, 503] {
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(status)
+                .header("retry-after", "19")
+                .body("private-body")
+                .unwrap(),
+        );
+        let err =
+            anyhow::Error::new(crate::ProviderFailure::check_response(&response).unwrap_err());
+        let failure = err.downcast_ref::<crate::ProviderFailure>().unwrap();
+        assert_eq!(failure.http_status, Some(status));
+        assert_eq!(failure.retry_after_secs, Some(19));
+        assert_eq!(
+            failure.kind,
+            crate::ProviderFailureKind::from_safe_failure_reason(safe_finish_reason(
+                safe_failure_reason(&err)
+            ))
+            .unwrap()
+        );
+        assert!(!format!("{err:#?}").contains("private-body"));
     }
 }

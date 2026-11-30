@@ -50,6 +50,7 @@ pub struct PendingBrowserLogin {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     code_verifier: String,
+    credential_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -285,6 +286,7 @@ impl ChatgptAuthManager {
             expires_at: Utc::now()
                 + chrono::Duration::from_std(timeout).unwrap_or(chrono::Duration::minutes(5)),
             code_verifier: pkce.code_verifier,
+            credential_id: self.credential_id().to_owned(),
         })
     }
 
@@ -293,6 +295,11 @@ impl ChatgptAuthManager {
         pending: &PendingBrowserLogin,
         completion: BrowserLoginCompletion,
     ) -> Result<ChatgptLoginSuccess, ChatgptAuthError> {
+        if pending.credential_id != self.credential_id() {
+            return Err(ChatgptAuthError::LoginFailed(
+                "OAuth credential mismatch".into(),
+            ));
+        }
         if pending.state != completion.state {
             return Err(ChatgptAuthError::LoginFailed(
                 "OAuth state mismatch".to_string(),

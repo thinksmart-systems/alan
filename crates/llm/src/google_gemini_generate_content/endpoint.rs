@@ -29,7 +29,7 @@ pub(super) struct Endpoint {
     /// `{origin}/v1/{resource}` without the `:method` suffix.
     model_url: String,
     /// `{origin}/v1beta/decisions` for native calibrated Vertex AI Decisions.
-    decisions_url: String,
+    decisions_url: Option<String>,
     /// `{catalog_origin}/v1beta1/publishers/google/models` for live discovery.
     catalog_url: String,
     /// Configured GCP project sent as `x-goog-user-project` on catalog GETs and Decisions POSTs.
@@ -91,10 +91,29 @@ impl Endpoint {
         let catalog_origin = origin_override.unwrap_or(default_catalog_origin);
         Ok(Self {
             model_url: format!("{origin}/v1/{resource}"),
-            decisions_url: format!("{origin}/v1beta/decisions"),
+            decisions_url: Some(format!("{origin}/v1beta/decisions")),
             catalog_url: format!("{catalog_origin}/v1beta1/publishers/google/models"),
             user_project: trimmed_project,
         })
+    }
+
+    pub(super) fn compatible(base_url: &str, model: &str) -> Result<Self> {
+        let model = normalize_model(model);
+        anyhow::ensure!(
+            !model.is_empty() && !model.contains('/'),
+            "invalid Gemini model id"
+        );
+        let base = base_url.trim_end_matches('/');
+        Ok(Self {
+            model_url: format!("{base}/models/{model}"),
+            decisions_url: None,
+            catalog_url: format!("{base}/models"),
+            user_project: None,
+        })
+    }
+
+    pub(super) fn supports_decisions(&self) -> bool {
+        self.decisions_url.is_some()
     }
 
     pub(super) fn url(&self, method: Method) -> String {
@@ -105,7 +124,7 @@ impl Endpoint {
     }
 
     pub(super) fn decisions_url(&self) -> &str {
-        &self.decisions_url
+        self.decisions_url.as_deref().unwrap_or_default()
     }
 
     pub(super) fn catalog_url(&self) -> &str {
@@ -161,10 +180,10 @@ impl Transport {
     /// once with a refreshed token on HTTP 401. Never includes auth material or
     /// raw response bodies in returned errors.
     pub(super) async fn get_catalog_page(&self, url: &reqwest::Url) -> Result<reqwest::Response> {
-        let AuthState::Adc(cache) = &self.auth else {
+        let AuthState::Bearer(source) = &self.auth else {
             anyhow::bail!("Vertex AI Express Mode does not support publisher model listing");
         };
-        let token = cache.token().await.map_err(|_| {
+        let token = source.access_token().await.map_err(|_| {
             anyhow::anyhow!("Cannot resolve Vertex AI credentials for model catalog")
         })?;
         let response = self.send_catalog_get(url, &token).await?;
@@ -172,18 +191,15 @@ impl Transport {
             warn!(
                 "Vertex AI rejected the access token during model catalog discovery; refreshing once"
             );
-            let token = cache.refresh_rejected(&token).await.map_err(|_| {
-                anyhow::anyhow!("Cannot refresh Vertex AI credentials for model catalog")
-            })?;
+            let token = source
+                .refresh_rejected(&token)
+                .await
+                .map_err(|_| crate::ProviderFailure::from_response(&response))?;
             self.send_catalog_get(url, &token).await?
         } else {
             response
         };
-        anyhow::ensure!(
-            response.status().is_success(),
-            "Vertex AI model catalog HTTP {}",
-            response.status().as_u16()
-        );
+        crate::ProviderFailure::check_response(&response)?;
         Ok(response)
     }
 
@@ -215,18 +231,21 @@ impl Transport {
                     .send()
                     .await
                     .context("Failed to send request to Vertex AI")?;
-                ensure_success(response).await
+                ensure_success(response)
             }
-            AuthState::Adc(cache) => {
-                let token = cache.token().await?;
+            AuthState::Bearer(source) => {
+                let token = source.access_token().await?;
                 let response = self.send_bearer(&url, &token, request).await?;
                 if response.status() != reqwest::StatusCode::UNAUTHORIZED {
-                    return ensure_success(response).await;
+                    return ensure_success(response);
                 }
                 warn!("Vertex AI rejected the access token; refreshing once");
-                let token = cache.refresh_rejected(&token).await?;
+                let token = source
+                    .refresh_rejected(&token)
+                    .await
+                    .map_err(|_| crate::ProviderFailure::from_response(&response))?;
                 let response = self.send_bearer(&url, &token, request).await?;
-                ensure_success(response).await
+                ensure_success(response)
             }
         }
     }
@@ -265,27 +284,24 @@ impl Transport {
                 .send()
                 .await
                 .map_err(|_| anyhow::anyhow!("Vertex AI decision transport failed"))?,
-            AuthState::Adc(cache) => {
-                let token = cache.token().await.map_err(|_| {
+            AuthState::Bearer(source) => {
+                let token = source.access_token().await.map_err(|_| {
                     anyhow::anyhow!("Cannot resolve Vertex AI credentials for decisions")
                 })?;
                 let response = self.send_decisions_bearer(url, &token, body).await?;
                 if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                     warn!("Vertex AI rejected the access token during decisions; refreshing once");
-                    let token = cache.refresh_rejected(&token).await.map_err(|_| {
-                        anyhow::anyhow!("Cannot refresh Vertex AI credentials for decisions")
-                    })?;
+                    let token = source
+                        .refresh_rejected(&token)
+                        .await
+                        .map_err(|_| crate::ProviderFailure::from_response(&response))?;
                     self.send_decisions_bearer(url, &token, body).await?
                 } else {
                     response
                 }
             }
         };
-        anyhow::ensure!(
-            response.status().is_success(),
-            "Vertex AI decision HTTP {}",
-            response.status().as_u16()
-        );
+        crate::ProviderFailure::check_response(&response)?;
         Ok(response)
     }
 
@@ -307,24 +323,9 @@ impl Transport {
     }
 }
 
-/// Keep the `reqwest::Error` (status) in the chain for safe failure mapping and
-/// add a bounded body excerpt for diagnostics.
-async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response> {
-    let Err(http_error) = response.error_for_status_ref() else {
-        return Ok(response);
-    };
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    let excerpt: String = body.chars().take(1_000).collect();
-    warn!(
-        status = %status,
-        body = %excerpt.trim(),
-        "Vertex AI returned non-success HTTP status"
-    );
-    Err(anyhow::Error::from(http_error).context(format!(
-        "Vertex AI returned HTTP {status}: {}",
-        excerpt.trim()
-    )))
+fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response> {
+    crate::ProviderFailure::check_response(&response)?;
+    Ok(response)
 }
 
 #[cfg(test)]

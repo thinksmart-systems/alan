@@ -8,10 +8,9 @@
 
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
+use tokio::sync::{Mutex, mpsc};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -63,7 +62,7 @@ enum Turn {
 /// Shared WebSocket state for one `OpenAiResponsesClient` and its stream tasks.
 pub(crate) struct ResponsesWebSocket {
     url: Option<String>,
-    connection: Arc<Mutex<Option<Connection>>>,
+    connection: Mutex<Option<Connection>>,
     cooldown_until: std::sync::Mutex<Option<Instant>>,
     cooldown: Duration,
     connections_opened: std::sync::atomic::AtomicUsize,
@@ -73,7 +72,7 @@ impl ResponsesWebSocket {
     pub(crate) fn new(url: Option<String>, cooldown: Duration) -> Self {
         Self {
             url,
-            connection: Arc::new(Mutex::new(None)),
+            connection: Mutex::new(None),
             cooldown_until: std::sync::Mutex::new(None),
             cooldown,
             connections_opened: std::sync::atomic::AtomicUsize::new(0),
@@ -125,6 +124,7 @@ impl ResponsesWebSocket {
         api_key: &str,
         request: &OpenAiResponsesRequest,
         tx: &mpsc::Sender<StreamChunk>,
+        ready: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
     ) -> Result<WebSocketOutcome> {
         let Some(url) = self.url.as_deref() else {
             return Ok(WebSocketOutcome::Fallback);
@@ -134,39 +134,44 @@ impl ResponsesWebSocket {
         }
         // One in-flight response per socket; a concurrent turn uses SSE rather
         // than queueing on the lock.
-        let Ok(mut slot) = Arc::clone(&self.connection).try_lock_owned() else {
+        let Ok(mut slot) = self.connection.try_lock() else {
             debug!("Responses WebSocket busy; using HTTP SSE for this response");
             return Ok(WebSocketOutcome::Fallback);
         };
         let frame = response_create_frame(request)?;
 
         loop {
-            let reused = self.take_reusable(&mut slot);
-            if !reused {
-                match self.connect(url, api_key).await {
-                    Ok(connection) => *slot = Some(connection),
+            // Keep the socket out of the cache while the turn is in flight.
+            // Dropping this future then closes the socket even if run_turn
+            // never polls the receiver's cancellation.
+            let cached = slot
+                .take()
+                .filter(|connection| connection.connected_at.elapsed() < MAX_CONNECTION_AGE);
+            let reused = cached.is_some();
+            let mut connection = match cached {
+                Some(connection) => connection,
+                None => match self.connect(url, api_key).await {
+                    Ok(connection) => connection,
                     Err(error) => {
                         warn!(error = %error, "Responses WebSocket connect failed; falling back to SSE");
                         self.start_cooldown();
                         return Ok(WebSocketOutcome::Fallback);
                     }
-                }
-            }
-            let Some(connection) = slot.as_mut() else {
-                return Ok(WebSocketOutcome::Fallback);
+                },
             };
-            match run_turn(&mut connection.socket, &frame, tx).await {
+            match run_turn(&mut connection.socket, &frame, tx, ready).await {
                 Turn::Done {
                     reusable,
                     trailing_chunks,
                 } => {
-                    if !reusable {
-                        *slot = None;
-                    }
+                    *slot = reusable.then_some(connection);
                     // Release the socket lock before sending the terminal chunk
                     // so a caller that starts the next turn immediately upon
                     // observing `is_finished` reuses the connection cleanly.
                     drop(slot);
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(Ok(()));
+                    }
                     for chunk in trailing_chunks {
                         if tx.send(chunk).await.is_err() {
                             break;
@@ -175,7 +180,6 @@ impl ResponsesWebSocket {
                     return Ok(WebSocketOutcome::Done);
                 }
                 Turn::FailedEarly { error_event } => {
-                    *slot = None;
                     if reused && !error_event {
                         debug!("Reused Responses WebSocket was closed; reconnecting");
                         continue;
@@ -186,23 +190,8 @@ impl ResponsesWebSocket {
                     }
                     return Ok(WebSocketOutcome::Fallback);
                 }
-                Turn::Failed(error) => {
-                    *slot = None;
-                    return Err(error);
-                }
+                Turn::Failed(error) => return Err(error),
             }
-        }
-    }
-
-    /// Keep a live, young connection; drop an aged one. Returns whether reused.
-    fn take_reusable(&self, slot: &mut OwnedMutexGuard<Option<Connection>>) -> bool {
-        match slot.as_ref() {
-            Some(connection) if connection.connected_at.elapsed() < MAX_CONNECTION_AGE => true,
-            Some(_) => {
-                **slot = None;
-                false
-            }
-            None => false,
         }
     }
 
@@ -231,7 +220,12 @@ impl ResponsesWebSocket {
     }
 }
 
-async fn run_turn(socket: &mut Socket, frame: &str, tx: &mpsc::Sender<StreamChunk>) -> Turn {
+async fn run_turn(
+    socket: &mut Socket,
+    frame: &str,
+    tx: &mpsc::Sender<StreamChunk>,
+    ready: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
+) -> Turn {
     if let Err(error) = socket.send(Message::text(frame.to_owned())).await {
         debug!(error = %error, "Failed to send response.create frame");
         return Turn::FailedEarly { error_event: false };
@@ -261,12 +255,15 @@ async fn run_turn(socket: &mut Socket, frame: &str, tx: &mpsc::Sender<StreamChun
         };
         let projected = projector.project_data(&text);
         if projected.outcome == EventOutcome::Error && !delivered && projected.chunks.is_empty() {
-            debug!(event = %text, "Responses WebSocket error event before output");
+            debug!("Responses WebSocket error event before output");
             return Turn::FailedEarly { error_event: true };
         }
         match projected.outcome {
             EventOutcome::Continue => {
                 for chunk in projected.chunks {
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(Ok(()));
+                    }
                     delivered = true;
                     if tx.send(chunk).await.is_err() {
                         return Turn::Done {

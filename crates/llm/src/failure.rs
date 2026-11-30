@@ -54,6 +54,17 @@ impl std::error::Error for ChatgptSubscriptionLimitError {}
 
 /// Bounded provider diagnostic. Never formats an error or any of its sources.
 pub fn safe_failure_reason(error: &anyhow::Error) -> &'static str {
+    if let Some(failure) = error.downcast_ref::<crate::ProviderFailure>()
+        && let Some(status) = failure.http_status
+    {
+        if failure.kind == crate::ProviderFailureKind::CreditExhausted {
+            return "stream_error:credit_exhausted";
+        }
+        if failure.kind == crate::ProviderFailureKind::QuotaWindowExhausted {
+            return "stream_error:usage_limit";
+        }
+        return http_failure_reason(status);
+    }
     for source in error.chain() {
         if source.is::<StreamClosed>() {
             return "stream_error:closed";
@@ -89,21 +100,26 @@ pub fn safe_failure_reason(error: &anyhow::Error) -> &'static str {
                 return "stream_error:body";
             }
             if let Some(status) = http.status() {
-                return match status.as_u16() {
-                    400 => "stream_error:bad_request",
-                    401 | 403 => "stream_error:authentication",
-                    404 => "stream_error:not_found",
-                    408 => "stream_error:timeout",
-                    413 => "stream_error:payload_too_large",
-                    422 => "stream_error:unprocessable",
-                    429 => "stream_error:rate_limit",
-                    500..=599 => "stream_error:unavailable",
-                    _ => "stream_error:http",
-                };
+                return http_failure_reason(status.as_u16());
             }
         }
     }
     "stream_error:unknown"
+}
+
+fn http_failure_reason(status: u16) -> &'static str {
+    match status {
+        400 => "stream_error:bad_request",
+        402 => "stream_error:credit_exhausted",
+        401 | 403 => "stream_error:authentication",
+        404 => "stream_error:not_found",
+        408 => "stream_error:timeout",
+        413 => "stream_error:payload_too_large",
+        422 => "stream_error:unprocessable",
+        429 => "stream_error:rate_limit",
+        500..=599 => "stream_error:unavailable",
+        _ => "stream_error:http",
+    }
 }
 
 /// Only known protocol reasons may enter a namespace projection.
@@ -120,6 +136,7 @@ pub fn safe_finish_reason(reason: &str) -> &'static str {
         "content_filter" => "content_filter",
         "STOP" => "STOP",
         "MAX_TOKENS" => "MAX_TOKENS",
+        "stream_error:credit_exhausted" => "stream_error:credit_exhausted",
         "stream_error:bad_request" => "stream_error:bad_request",
         "stream_error:authentication" => "stream_error:authentication",
         "stream_error:not_found" => "stream_error:not_found",

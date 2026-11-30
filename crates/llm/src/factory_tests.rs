@@ -183,7 +183,8 @@ fn preset_configs_route_to_expected_provider_types_and_drivers() {
     ];
 
     for (preset, provider_type, driver, base_url) in cases {
-        let config = ProviderConfig::for_preset(preset, Some("key".to_string()), "model");
+        let config =
+            ProviderConfig::for_preset(preset, None, Some("key".to_string()), "model").unwrap();
         assert_eq!(config.provider_type, provider_type, "{preset}");
         assert_eq!(config.protocol_driver(), driver, "{preset}");
         assert_eq!(config.base_url.as_deref(), base_url, "{preset}");

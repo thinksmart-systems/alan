@@ -250,11 +250,7 @@ impl LlmProvider for TypesafeEvaluationClient {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("TypeSafe evaluation transport failed"))?;
-        ensure!(
-            response.status().is_success(),
-            "TypeSafe evaluation HTTP {}",
-            response.status().as_u16()
-        );
+        crate::ProviderFailure::check_response(&response)?;
         ensure!(
             response
                 .content_length()

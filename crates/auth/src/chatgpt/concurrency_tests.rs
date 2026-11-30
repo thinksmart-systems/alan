@@ -81,6 +81,8 @@ async fn independent_refreshers_share_rotation_and_logout_wins_over_inflight_ref
             storage.clear_chatgpt().unwrap();
             None
         } else {
+            let other = storage.default_chatgpt_auth().unwrap().unwrap();
+            storage.upsert_chatgpt_auth("unrelated", other).unwrap();
             let refresh = tokio::spawn(async move { second.request_auth().await });
             tokio::task::yield_now().await;
             Some(refresh)
@@ -100,6 +102,14 @@ async fn independent_refreshers_share_rotation_and_logout_wins_over_inflight_ref
             assert_eq!(result.unwrap().access_token, new_token);
             assert_eq!(next.access_token, new_token);
             let stored = storage.load().unwrap();
+            assert_eq!(
+                stored
+                    .chatgpt_for("unrelated")
+                    .unwrap()
+                    .tokens
+                    .refresh_token,
+                "old-refresh"
+            );
             assert_eq!(
                 stored.default_chatgpt().unwrap().tokens.refresh_token,
                 "rotated"

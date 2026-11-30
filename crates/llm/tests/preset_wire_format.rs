@@ -7,8 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use alan_llm::anthropic_messages::AnthropicMessagesClient;
-use alan_llm::openai_chat_completions::OpenAiChatCompletionsClient;
+use alan_llm::factory::{ProviderConfig, create_provider};
 use alan_llm::routing::{ProtocolDriver, ProviderPreset};
 use alan_llm::{GenerationRequest, LlmProvider};
 use axum::{
@@ -195,7 +194,18 @@ async fn anthropic_router(path: &str) -> (Recorded, String, JoinHandle<()>) {
     (recorded, base, handle)
 }
 
-async fn generate(mut client: OpenAiChatCompletionsClient) {
+fn factory_client(
+    preset: ProviderPreset,
+    driver: ProtocolDriver,
+    key: &str,
+    base: &str,
+    model: &str,
+) -> Box<dyn LlmProvider> {
+    let config = ProviderConfig::for_preset(preset, driver, Some(key.to_owned()), model).unwrap();
+    create_provider(config.with_base_url(base)).unwrap()
+}
+
+async fn generate(mut client: Box<dyn LlmProvider>) {
     client
         .generate(GenerationRequest::new().with_user_message("hi"))
         .await
@@ -210,8 +220,13 @@ async fn opencode_go_openai_driver_posts_zen_go_chat_completions() {
         ProviderPreset::OpenCodeGo,
         ProtocolDriver::OpenAiChat,
     );
-    let client =
-        OpenAiChatCompletionsClient::compatible_with_params("go-key", &base, "qwen3-coder");
+    let client = factory_client(
+        ProviderPreset::OpenCodeGo,
+        ProtocolDriver::OpenAiChat,
+        "go-key",
+        &base,
+        "qwen3-coder",
+    );
 
     generate(client).await;
 
@@ -236,7 +251,13 @@ async fn opencode_go_anthropic_driver_posts_zen_go_v1_messages() {
         ProviderPreset::OpenCodeGo,
         ProtocolDriver::AnthropicMessages,
     );
-    let mut client = AnthropicMessagesClient::with_params("go-key", &base, "claude-sonnet-4-6");
+    let mut client = factory_client(
+        ProviderPreset::OpenCodeGo,
+        ProtocolDriver::AnthropicMessages,
+        "go-key",
+        &base,
+        "claude-sonnet-4-6",
+    );
 
     client
         .generate(GenerationRequest::new().with_user_message("hi"))
@@ -267,7 +288,13 @@ async fn opencode_zen_openai_driver_posts_zen_chat_completions() {
         ProviderPreset::OpenCodeZen,
         ProtocolDriver::OpenAiChat,
     );
-    let client = OpenAiChatCompletionsClient::compatible_with_params("public", &base, "zen-model");
+    let client = factory_client(
+        ProviderPreset::OpenCodeZen,
+        ProtocolDriver::OpenAiChat,
+        "public",
+        &base,
+        "zen-model",
+    );
 
     generate(client).await;
 
@@ -288,7 +315,13 @@ async fn opencode_zen_anthropic_driver_posts_zen_v1_messages() {
         ProviderPreset::OpenCodeZen,
         ProtocolDriver::AnthropicMessages,
     );
-    let mut client = AnthropicMessagesClient::with_params("zen-key", &base, "claude-sonnet-4-6");
+    let mut client = factory_client(
+        ProviderPreset::OpenCodeZen,
+        ProtocolDriver::AnthropicMessages,
+        "zen-key",
+        &base,
+        "claude-sonnet-4-6",
+    );
 
     client
         .generate(GenerationRequest::new().with_user_message("hi"))
@@ -311,7 +344,13 @@ async fn commandcode_openai_driver_posts_provider_v1_chat_completions() {
         ProviderPreset::CommandCode,
         ProtocolDriver::OpenAiChat,
     );
-    let client = OpenAiChatCompletionsClient::compatible_with_params("cc-key", &base, "cc-model");
+    let client = factory_client(
+        ProviderPreset::CommandCode,
+        ProtocolDriver::OpenAiChat,
+        "cc-key",
+        &base,
+        "cc-model",
+    );
 
     generate(client).await;
 
@@ -334,7 +373,13 @@ async fn commandcode_anthropic_driver_posts_provider_v1_messages() {
         ProviderPreset::CommandCode,
         ProtocolDriver::AnthropicMessages,
     );
-    let mut client = AnthropicMessagesClient::with_params("cc-key", &base, "claude-sonnet-4-6");
+    let mut client = factory_client(
+        ProviderPreset::CommandCode,
+        ProtocolDriver::AnthropicMessages,
+        "cc-key",
+        &base,
+        "claude-sonnet-4-6",
+    );
 
     client
         .generate(GenerationRequest::new().with_user_message("hi"))
@@ -354,8 +399,13 @@ async fn deepseek_openai_driver_posts_v1_chat_completions() {
         ProviderPreset::DeepSeek,
         ProtocolDriver::OpenAiChat,
     );
-    let client =
-        OpenAiChatCompletionsClient::compatible_with_params("ds-key", &base, "deepseek-chat");
+    let client = factory_client(
+        ProviderPreset::DeepSeek,
+        ProtocolDriver::OpenAiChat,
+        "ds-key",
+        &base,
+        "deepseek-chat",
+    );
 
     generate(client).await;
 
@@ -367,5 +417,98 @@ async fn deepseek_openai_driver_posts_v1_chat_completions() {
     let body = recorded.only_body();
     assert_eq!(body["model"], "deepseek-chat");
     assert_eq!(body["stream"], false);
+    handle.abort();
+}
+
+#[test]
+fn factory_builds_exactly_the_advertised_pairs() {
+    let dir = tempfile::tempdir().unwrap();
+    for preset in ProviderPreset::ALL {
+        for driver in ProtocolDriver::ALL {
+            let config =
+                ProviderConfig::for_preset(preset, driver, Some("key".into()), "jev-1.13.0");
+            assert_eq!(
+                config.is_ok(),
+                preset.supports_driver(driver),
+                "{preset}/{driver}"
+            );
+            if let Ok(config) = config {
+                assert_eq!(config.protocol_driver(), driver);
+                let calibration = config.decision_calibration();
+                let provider = create_provider(
+                    config.with_chatgpt_auth_storage_path(dir.path().join("auth.json")),
+                )
+                .unwrap();
+                assert_eq!(provider.supports_generation(), driver.supports_generation());
+                assert_eq!(provider.decision_calibration(), calibration);
+                if driver == ProtocolDriver::DecisionsNative {
+                    assert_eq!(calibration, Some(alan_llm::CalibrationKind::Calibrated));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn opencode_go_gemini_driver_posts_to_model_resource() {
+    let router = Router::new().route(
+        "/inference/go/v1/models/test:generateContent",
+        post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["x-goog-api-key"], "go-key");
+            assert_eq!(body["contents"][0]["parts"][0]["text"], "hi");
+            Json(
+                json!({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}),
+            )
+        }),
+    );
+    let (authority, handle) = spawn(router).await;
+    let preset = ProviderPreset::OpenCodeGo;
+    let driver = ProtocolDriver::GeminiGenerateContent;
+    let mut client = factory_client(
+        preset,
+        driver,
+        "go-key",
+        &mock_base(&authority, preset, driver),
+        "test",
+    );
+    assert_eq!(client.chat(None, "hi").await.unwrap(), "ok");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn opencode_zen_native_decisions_uses_selected_endpoint() {
+    let router = Router::new().route(
+        "/zen/v1/decisions",
+        post(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer zen-key");
+            axum::http::StatusCode::PAYMENT_REQUIRED
+        }),
+    );
+    let (authority, handle) = spawn(router).await;
+    let preset = ProviderPreset::OpenCodeZen;
+    let driver = ProtocolDriver::DecisionsNative;
+    let mut client = factory_client(
+        preset,
+        driver,
+        "zen-key",
+        &mock_base(&authority, preset, driver),
+        "test",
+    );
+    let request = alan_llm::DecisionRequest::new(
+        json!("state"),
+        std::collections::BTreeMap::from([(
+            "ok".into(),
+            alan_llm::DecisionQuestion::Predicate {
+                prompt: "Is it OK?".into(),
+            },
+        )]),
+    );
+    let err = client.decide(request).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<alan_llm::ProviderFailure>()
+            .unwrap()
+            .kind,
+        alan_llm::ProviderFailureKind::CreditExhausted
+    );
     handle.abort();
 }
