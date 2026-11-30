@@ -556,16 +556,11 @@ pub fn run_role_set(role: &str, target: &str) -> Result<()> {
     let target = target.trim();
     anyhow::ensure!(!target.is_empty(), "role target must not be empty");
     let store = RoutingStore::open()?;
-    let target = validate_role_target(&store, target)?;
+    let normalized = validate_role_target(&store, target)?;
     let path = store.roles_path();
     let mut roles = store.read_roles();
     roles.version = 1;
-    roles.set(
-        role,
-        Some(RoleTargetDoc {
-            target: target.clone(),
-        }),
-    )?;
+    roles.set(role, Some(RoleTargetDoc { target: normalized }))?;
     store
         .write_roles(&roles)
         .with_context(|| format!("write {}", path.display()))?;
