@@ -20,6 +20,9 @@ use crate::{ChatgptResponsesClient, OpenAiResponsesClient};
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
     pub provider_type: ProviderType,
+    preset_driver: Option<(ProviderPreset, ProtocolDriver)>,
+    /// Explicit managed OAuth grant in the Host store. None selects legacy auth.
+    pub credential_id: Option<String>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub model: String,
@@ -63,6 +66,8 @@ impl ProviderConfig {
             base_url: None,
             model: model.into(),
             expected_account_id: None,
+            preset_driver: None,
+            credential_id: None,
             chatgpt_auth_storage_path: None,
             project_id: Some(project_id.into()),
             location: Some("global".to_string()),
@@ -84,6 +89,8 @@ impl ProviderConfig {
             base_url: None,
             model: model.into(),
             expected_account_id: None,
+            preset_driver: None,
+            credential_id: None,
             chatgpt_auth_storage_path: None,
             project_id: None,
             location: Some("global".to_string()),
@@ -105,6 +112,8 @@ impl ProviderConfig {
             base_url: None,
             model: model.into(),
             expected_account_id: None,
+            preset_driver: None,
+            credential_id: None,
             chatgpt_auth_storage_path: None,
             project_id: None,
             location: None,
@@ -126,6 +135,8 @@ impl ProviderConfig {
             base_url: Some("https://api.openai.com/v1".to_string()),
             model: model.into(),
             expected_account_id: None,
+            preset_driver: None,
+            credential_id: None,
             chatgpt_auth_storage_path: None,
             project_id: None,
             location: None,
@@ -147,6 +158,8 @@ impl ProviderConfig {
             base_url: Some("https://api.openai.com/v1".to_string()),
             model: model.into(),
             expected_account_id: None,
+            preset_driver: None,
+            credential_id: None,
             chatgpt_auth_storage_path: None,
             project_id: None,
             location: None,
@@ -168,6 +181,8 @@ impl ProviderConfig {
             base_url: Some("https://api.openai.com/v1".to_string()),
             model: model.into(),
             expected_account_id: None,
+            preset_driver: None,
+            credential_id: None,
             chatgpt_auth_storage_path: None,
             project_id: None,
             location: None,
@@ -192,6 +207,8 @@ impl ProviderConfig {
             base_url: Some("https://api.openai.com/v1".to_string()),
             model: model.into(),
             expected_account_id: None,
+            preset_driver: None,
+            credential_id: None,
             chatgpt_auth_storage_path: None,
             project_id: None,
             location: None,
@@ -213,6 +230,8 @@ impl ProviderConfig {
             base_url: Some("https://api.anthropic.com".to_string()),
             model: model.into(),
             expected_account_id: None,
+            preset_driver: None,
+            credential_id: None,
             chatgpt_auth_storage_path: None,
             project_id: None,
             location: None,
@@ -234,6 +253,8 @@ impl ProviderConfig {
             base_url: Some(openrouter::OPENROUTER_BASE_URL.to_string()),
             model: model.into(),
             expected_account_id: None,
+            preset_driver: None,
+            credential_id: None,
             chatgpt_auth_storage_path: None,
             project_id: None,
             location: None,
@@ -333,6 +354,14 @@ impl ProviderConfig {
 
     /// Effective decision calibration reported by a provider created from this config.
     pub fn decision_calibration(&self) -> Option<CalibrationKind> {
+        if self.preset_driver
+            == Some((
+                ProviderPreset::OpenCodeGo,
+                ProtocolDriver::GeminiGenerateContent,
+            ))
+        {
+            return None;
+        }
         match self.provider_type {
             ProviderType::GoogleGeminiGenerateContent
             | ProviderType::OpenAiResponses
@@ -352,32 +381,29 @@ impl ProviderConfig {
         self.decision_calibration().is_some()
     }
 
-    /// Build a transitional configuration for a first-party provider preset.
-    ///
-    /// Presets with a dedicated legacy adapter keep it. Subscription presets
-    /// without a legacy adapter (`commandcode`, `opencode_go`, `opencode_zen`,
-    /// `deepseek`) route through the pure OpenAI Chat driver via
-    /// [`ProviderType::OpenAiChatCompletionsCompatible`] until Slice 3/4 add
-    /// account-owned adapters. Callers still provide project/location for
-    /// Vertex Gemini through the existing builders.
+    /// Construct a supported preset/driver pair. Omit the driver to use the preferred protocol.
     pub fn for_preset(
         preset: ProviderPreset,
+        driver: impl Into<Option<ProtocolDriver>>,
         api_key: Option<String>,
         model: impl Into<String>,
-    ) -> Self {
-        let driver = preset.preferred_driver();
+    ) -> Result<Self> {
+        let driver = driver.into().unwrap_or_else(|| preset.preferred_driver());
+        let provider_type = preset_adapter(preset, driver)?;
         let base_url = match preset {
             // Vertex derives its endpoint from project/location; TypeSafe owns a
             // fixed endpoint and rejects overrides.
             ProviderPreset::VertexGemini | ProviderPreset::Typesafe => None,
             _ => preset.base_url(driver).map(ToString::to_string),
         };
-        Self {
-            provider_type: preset.factory_provider_type(),
+        Ok(Self {
+            provider_type,
             api_key,
             base_url,
             model: model.into(),
             expected_account_id: None,
+            preset_driver: Some((preset, driver)),
+            credential_id: None,
             chatgpt_auth_storage_path: None,
             project_id: None,
             location: None,
@@ -388,11 +414,14 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
-        }
+        })
     }
 
     /// Pure protocol driver [`create_provider`] will use for this config.
     pub fn protocol_driver(&self) -> ProtocolDriver {
+        if let Some((_, driver)) = self.preset_driver {
+            return driver;
+        }
         match self.provider_type {
             ProviderType::OpenAiChatCompletions => ProtocolDriver::OpenAiChat,
             ProviderType::OpenAiChatCompletionsCompatible => ProtocolDriver::OpenAiChat,
@@ -407,8 +436,76 @@ impl ProviderConfig {
     }
 }
 
+fn preset_adapter(preset: ProviderPreset, driver: ProtocolDriver) -> Result<ProviderType> {
+    anyhow::ensure!(
+        preset.supports_driver(driver),
+        "{preset} does not support {driver}"
+    );
+    Ok(match driver {
+        ProtocolDriver::AnthropicMessages => ProviderType::AnthropicMessages,
+        ProtocolDriver::GeminiGenerateContent => ProviderType::GoogleGeminiGenerateContent,
+        ProtocolDriver::OpenAiChat if preset == ProviderPreset::OpenAi => {
+            ProviderType::OpenAiChatCompletions
+        }
+        ProtocolDriver::DecisionsNative if preset == ProviderPreset::OpenCodeZen => {
+            ProviderType::OpenAiResponses
+        }
+        _ => preset.factory_provider_type(),
+    })
+}
+
 /// Create an LLM provider from configuration
 pub fn create_provider(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
+    let pair = config.preset_driver;
+    if let Some((preset, driver)) = pair {
+        anyhow::ensure!(
+            config.provider_type == preset_adapter(preset, driver)?,
+            "adapter does not match {preset}/{driver}"
+        );
+    }
+    let provider = create_adapter(config)?;
+    if let Some((preset, ProtocolDriver::DecisionsNative)) = pair
+        && provider.supports_generation()
+    {
+        return Ok(Box::new(DecisionsOnly {
+            preset,
+            adapter: provider,
+        }));
+    }
+    Ok(provider)
+}
+
+// Native Decisions uses the vendor adapter's authentication and decoder while exposing
+// only the operation selected by the account's protocol driver.
+struct DecisionsOnly {
+    preset: ProviderPreset,
+    adapter: Box<dyn LlmProvider>,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for DecisionsOnly {
+    fn provider_name(&self) -> &'static str {
+        self.preset.as_str()
+    }
+    fn supports_generation(&self) -> bool {
+        false
+    }
+    fn supports_decisions(&self) -> bool {
+        self.adapter.supports_decisions()
+    }
+    fn decision_calibration(&self) -> Option<CalibrationKind> {
+        self.adapter.decision_calibration()
+    }
+    async fn decide(&mut self, request: crate::DecisionRequest) -> Result<crate::DecisionResponse> {
+        let mut response = self.adapter.decide(request).await?;
+        if self.preset == ProviderPreset::OpenCodeZen {
+            response.provider = self.preset.as_str().to_owned();
+        }
+        Ok(response)
+    }
+}
+
+fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
     match config.provider_type {
         ProviderType::TypesafeEvaluation => {
             anyhow::ensure!(
@@ -426,6 +523,29 @@ pub fn create_provider(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
         ProviderType::GoogleGeminiGenerateContent => {
             #[cfg(feature = "provider-vertex")]
             {
+                if config.preset_driver
+                    == Some((
+                        ProviderPreset::OpenCodeGo,
+                        ProtocolDriver::GeminiGenerateContent,
+                    ))
+                {
+                    let client = GoogleGeminiGenerateContentClient::compatible(
+                        config
+                            .api_key
+                            .as_deref()
+                            .ok_or_else(|| anyhow::anyhow!("Gemini driver requires api_key"))?,
+                        config
+                            .base_url
+                            .as_deref()
+                            .ok_or_else(|| anyhow::anyhow!("Gemini driver requires base_url"))?,
+                        &config.model,
+                    )?;
+                    return Ok(Box::new(client));
+                }
+                anyhow::ensure!(
+                    config.credential_id.is_none() || config.api_key.is_none(),
+                    "choose one Google OAuth credential or API key"
+                );
                 let location = config.location.unwrap_or_else(|| "global".to_string());
                 let auth = match config
                     .api_key
@@ -447,7 +567,12 @@ pub fn create_provider(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                                 "Google Gemini GenerateContent provider requires project_id (or api_key for Vertex Express Mode)"
                             );
                         }
-                        crate::google_gemini_generate_content::VertexAuth::Adc
+                        match config.credential_id {
+                            Some(id) => {
+                                crate::google_gemini_generate_content::VertexAuth::Managed(id)
+                            }
+                            None => crate::google_gemini_generate_content::VertexAuth::Adc,
+                        }
                     }
                 };
                 let client =
@@ -477,12 +602,13 @@ pub fn create_provider(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                 let base_url = config
                     .base_url
                     .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-                let client = ChatgptResponsesClient::with_params(
+                let client = ChatgptResponsesClient::with_credential_id(
                     &base_url,
                     &config.model,
                     config.custom_headers.unwrap_or_default(),
                     config.expected_account_id,
                     config.chatgpt_auth_storage_path,
+                    config.credential_id,
                 )?
                 .with_decision_fallback(config.decision_fallback);
                 Ok(Box::new(client))

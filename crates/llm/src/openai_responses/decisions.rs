@@ -45,11 +45,7 @@ impl OpenAiResponsesClient {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("OpenAI decision transport failed"))?;
-        ensure!(
-            response.status().is_success(),
-            "OpenAI decision HTTP {}",
-            response.status().as_u16()
-        );
+        crate::ProviderFailure::check_response(&response)?;
         ensure!(
             response
                 .content_length()

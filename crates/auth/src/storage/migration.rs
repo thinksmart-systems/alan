@@ -83,7 +83,7 @@ fn validate_v1_schema(value: &Value) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_v2_schema(value: &Value) -> io::Result<()> {
+pub(super) fn validate_v2_schema(value: &Value) -> io::Result<()> {
     validate_fields(value, AUTH_V2_FIELDS)?;
     for key in ["chatgpt_accounts", "google_accounts"] {
         let Some(map) = value.get(key).filter(|value| !value.is_null()) else {
@@ -110,21 +110,32 @@ fn validate_chatgpt_entry(auth: &Value) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_store_invariants(store: &AuthStore) -> io::Result<()> {
+pub(super) fn validate_store_invariants(store: &AuthStore) -> io::Result<()> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported or invalid managed auth schema",
         )
     };
+    if store
+        .chatgpt_accounts
+        .keys()
+        .chain(store.google_accounts.keys())
+        .any(|id| id.trim().is_empty() || id.contains('\0'))
+    {
+        return Err(invalid());
+    }
     for auth in store.chatgpt_accounts.values() {
         if auth.account_id.is_empty()
             || !auth.has_issued_client_id()
             || auth.tokens.id_token.effective_account_id() != Some(auth.account_id.as_str())
-            || auth.tokens.access_token.is_empty()
-            || auth.tokens.refresh_token.is_empty()
+            || auth.tokens.access_token.trim().is_empty()
+            || auth.tokens.refresh_token.trim().is_empty()
         {
-            return Err(invalid());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid managed ChatGPT credential entry",
+            ));
         }
     }
     for auth in store.google_accounts.values() {

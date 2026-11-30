@@ -47,10 +47,33 @@ impl ChatgptResponsesClient {
         expected_account_id: Option<String>,
         auth_storage_path: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::with_credential_id(
+            base_url,
+            model,
+            custom_headers,
+            expected_account_id,
+            auth_storage_path,
+            None,
+        )
+    }
+
+    /// Bind requests and any token rotations to the selected Host credential.
+    pub fn with_credential_id(
+        base_url: &str,
+        model: &str,
+        custom_headers: HashMap<String, String>,
+        expected_account_id: Option<String>,
+        auth_storage_path: Option<PathBuf>,
+        credential_id: Option<String>,
+    ) -> Result<Self> {
         let path =
             auth_storage_path.context("ChatGPT requires an explicit Host auth storage binding")?;
-        let auth_manager = ChatgptAuthManager::new(ChatgptAuthConfig::with_storage_path(path))
-            .context("Failed to initialize ChatGPT auth manager")?;
+        let config = ChatgptAuthConfig::with_storage_path(path);
+        let auth_manager = match credential_id {
+            Some(id) => ChatgptAuthManager::with_credential_id(config, id),
+            None => ChatgptAuthManager::new(config),
+        }
+        .context("Failed to initialize ChatGPT auth manager")?;
         let expected_account_id = auth_manager.bound_account_id(expected_account_id.as_deref())?;
         Ok(Self {
             client: reqwest::Client::new(),
@@ -150,8 +173,12 @@ impl ChatgptResponsesClient {
             operation,
             "ChatGPT request returned 401; refreshing managed auth once"
         );
+        let denied = crate::ProviderFailure::from_response(&response);
         drop(response);
-        let auth = self.request_auth(Some(&auth.access_token)).await?;
+        let auth = self
+            .request_auth(Some(&auth.access_token))
+            .await
+            .context(denied)?;
         self.authorize(build(), &auth)
             .send()
             .await
@@ -454,28 +481,30 @@ impl LlmProvider for ChatgptResponsesClient {
 
 async fn check_chatgpt_response_status(response: reqwest::Response) -> Result<reqwest::Response> {
     let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
+    if !status.is_success() {
+        let mut failure = crate::ProviderFailure::from_response(&response);
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(
+                anyhow::Error::new(ChatgptAuthError::UnauthorizedAfterRefresh(
+                    "HTTP 401".into(),
+                ))
+                .context(failure),
+            );
+        }
         let body = response.text().await.unwrap_or_default();
-        return Err(ChatgptAuthError::UnauthorizedAfterRefresh(body).into());
-    }
-    if let Err(status_err) = response.error_for_status_ref() {
-        let body = response.text().await.unwrap_or_default();
-        if body.contains("subscription_sharing_workplace_individual_usage_limit_exceeded") {
-            return Err(ChatgptSubscriptionLimitError {
-                kind: ChatgptSubscriptionLimitKind::WorkplaceIndividualUsageLimitExceeded,
-            }
-            .into());
+        let limit =
+            if body.contains("subscription_sharing_workplace_individual_usage_limit_exceeded") {
+                Some(ChatgptSubscriptionLimitKind::WorkplaceIndividualUsageLimitExceeded)
+            } else if body.contains("subscription_sharing_usage_limit_exceeded") {
+                Some(ChatgptSubscriptionLimitKind::SharedUsageLimitExceeded)
+            } else {
+                None
+            };
+        if let Some(kind) = limit {
+            failure.kind = crate::ProviderFailureKind::QuotaWindowExhausted;
+            return Err(anyhow::Error::new(failure).context(ChatgptSubscriptionLimitError { kind }));
         }
-        if body.contains("subscription_sharing_usage_limit_exceeded") {
-            return Err(ChatgptSubscriptionLimitError {
-                kind: ChatgptSubscriptionLimitKind::SharedUsageLimitExceeded,
-            }
-            .into());
-        }
-        if body.trim().is_empty() {
-            return Err(status_err.into());
-        }
-        return Err(anyhow::Error::new(status_err).context(body));
+        return Err(failure.into());
     }
     Ok(response)
 }

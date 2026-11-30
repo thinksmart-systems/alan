@@ -13,6 +13,8 @@ use tracing::debug;
 pub enum VertexAuth {
     /// OAuth/ADC priority chain (managed Google OAuth -> standard ADC JSON -> `gcloud`); requires a project.
     Adc,
+    /// Resolve only this named managed OAuth grant in the bound Host store.
+    Managed(String),
     /// Vertex AI Express Mode API key sent as `x-goog-api-key`.
     ApiKey(String),
 }
@@ -21,6 +23,7 @@ impl std::fmt::Debug for VertexAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Adc => f.write_str("Adc"),
+            Self::Managed(id) => f.debug_tuple("Managed").field(id).finish(),
             Self::ApiKey(_) => f.write_str("ApiKey(<redacted>)"),
         }
     }
@@ -33,6 +36,22 @@ impl std::fmt::Debug for VertexAuth {
 pub trait VertexAccessTokenSource: Send + Sync {
     /// Fetch a fresh access token.
     async fn access_token(&self) -> Result<String>;
+
+    /// Fetch a replacement after the provider rejected a token.
+    async fn refresh_rejected(&self, _rejected: &str) -> Result<String> {
+        self.access_token().await
+    }
+}
+
+#[async_trait::async_trait]
+impl VertexAccessTokenSource for alan_auth::google::GoogleAuthManager {
+    async fn access_token(&self) -> Result<String> {
+        Ok(self.access_token().await?)
+    }
+
+    async fn refresh_rejected(&self, rejected: &str) -> Result<String> {
+        Ok(self.refresh_rejected_access_token(rejected).await?)
+    }
 }
 
 /// Fetches tokens using the priority chain:
@@ -103,30 +122,6 @@ impl AdcTokenCache {
         }
     }
 
-    /// Return the cached token, fetching when absent or older than the TTL.
-    pub(super) async fn token(&self) -> Result<String> {
-        let mut cached = self.cached.lock().await;
-        if let Some(entry) = cached.as_ref()
-            && entry.fetched_at.elapsed() < self.ttl
-        {
-            return Ok(entry.token.clone());
-        }
-        self.fetch_into(&mut cached).await
-    }
-
-    /// Replace a token the server rejected. A concurrent caller that already
-    /// refreshed wins, so one rejection never triggers two fetches.
-    pub(super) async fn refresh_rejected(&self, rejected: &str) -> Result<String> {
-        let mut cached = self.cached.lock().await;
-        if let Some(entry) = cached.as_ref()
-            && entry.token != rejected
-            && entry.fetched_at.elapsed() < self.ttl
-        {
-            return Ok(entry.token.clone());
-        }
-        self.fetch_into(&mut cached).await
-    }
-
     async fn fetch_into(&self, cached: &mut Option<CachedToken>) -> Result<String> {
         *cached = None;
         let token = self.source.access_token().await?;
@@ -138,35 +133,50 @@ impl AdcTokenCache {
     }
 }
 
+#[async_trait::async_trait]
+impl VertexAccessTokenSource for AdcTokenCache {
+    /// Return the cached token, fetching when absent or older than the TTL.
+    async fn access_token(&self) -> Result<String> {
+        let mut cached = self.cached.lock().await;
+        if let Some(entry) = cached.as_ref()
+            && entry.fetched_at.elapsed() < self.ttl
+        {
+            return Ok(entry.token.clone());
+        }
+        self.fetch_into(&mut cached).await
+    }
+
+    /// Replace a token the server rejected. A concurrent caller that already
+    /// refreshed wins, so one rejection never triggers two fetches.
+    async fn refresh_rejected(&self, rejected: &str) -> Result<String> {
+        let mut cached = self.cached.lock().await;
+        if let Some(entry) = cached.as_ref()
+            && entry.token != rejected
+            && entry.fetched_at.elapsed() < self.ttl
+        {
+            return Ok(entry.token.clone());
+        }
+        self.fetch_into(&mut cached).await
+    }
+}
+
 /// Resolved credential state used by the transport.
 #[derive(Clone)]
 pub(super) enum AuthState {
-    Adc(Arc<AdcTokenCache>),
+    Bearer(Arc<dyn VertexAccessTokenSource>),
     ApiKey(Arc<str>),
 }
 
 impl AuthState {
-    pub(super) fn from_auth(auth: VertexAuth) -> Self {
-        Self::from_auth_with_storage_path(auth, None)
-    }
-
-    pub(super) fn from_auth_with_storage_path(
-        auth: VertexAuth,
-        storage_path: Option<PathBuf>,
-    ) -> Self {
-        match auth {
-            VertexAuth::Adc => {
-                let source = match storage_path {
-                    Some(path) => VertexChainTokenSource::with_storage_path(path),
-                    None => VertexChainTokenSource::default(),
-                };
-                Self::Adc(Arc::new(AdcTokenCache::new(
-                    Arc::new(source),
-                    ADC_TOKEN_TTL,
-                )))
-            }
-            VertexAuth::ApiKey(key) => Self::ApiKey(Arc::from(key)),
-        }
+    pub(super) fn ambient(storage_path: Option<PathBuf>) -> Self {
+        let source = match storage_path {
+            Some(path) => VertexChainTokenSource::with_storage_path(path),
+            None => VertexChainTokenSource::default(),
+        };
+        Self::Bearer(Arc::new(AdcTokenCache::new(
+            Arc::new(source),
+            ADC_TOKEN_TTL,
+        )))
     }
 }
 
@@ -189,8 +199,8 @@ mod tests {
     async fn caches_until_ttl_and_refreshes_rejected_once() {
         let source = Arc::new(Counting(AtomicUsize::new(0)));
         let cache = AdcTokenCache::new(source.clone(), ADC_TOKEN_TTL);
-        assert_eq!(cache.token().await.unwrap(), "token-1");
-        assert_eq!(cache.token().await.unwrap(), "token-1");
+        assert_eq!(cache.access_token().await.unwrap(), "token-1");
+        assert_eq!(cache.access_token().await.unwrap(), "token-1");
         assert_eq!(cache.refresh_rejected("token-1").await.unwrap(), "token-2");
         // A stale rejection of an already-replaced token does not refetch.
         assert_eq!(cache.refresh_rejected("token-1").await.unwrap(), "token-2");
@@ -201,8 +211,8 @@ mod tests {
     async fn expired_token_is_refetched() {
         let source = Arc::new(Counting(AtomicUsize::new(0)));
         let cache = AdcTokenCache::new(source.clone(), Duration::ZERO);
-        assert_eq!(cache.token().await.unwrap(), "token-1");
-        assert_eq!(cache.token().await.unwrap(), "token-2");
+        assert_eq!(cache.access_token().await.unwrap(), "token-1");
+        assert_eq!(cache.access_token().await.unwrap(), "token-2");
     }
 
     #[test]

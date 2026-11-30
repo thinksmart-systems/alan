@@ -30,9 +30,17 @@ impl OpenAiChatCompletionsClient {
     #[instrument(skip(self, request, tx))]
     pub async fn stream_openai_chat_completions(
         &self,
-        mut request: OpenAiChatCompletionsRequest,
+        request: OpenAiChatCompletionsRequest,
         tx: tokio::sync::mpsc::Sender<OpenAiChatCompletionsChunk>,
     ) -> Result<()> {
+        let response = self.open_chat_stream(request).await?;
+        Self::consume_chat_stream(response, tx).await
+    }
+
+    async fn open_chat_stream(
+        &self,
+        mut request: OpenAiChatCompletionsRequest,
+    ) -> Result<reqwest::Response> {
         let url = format!("{}/chat/completions", self.base_url);
 
         // Use the model from the client if not set in the request
@@ -52,8 +60,15 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send streaming request to OpenAI API")?;
 
-        let response = response.error_for_status()?;
+        crate::ProviderFailure::check_response(&response)?;
 
+        Ok(response)
+    }
+
+    async fn consume_chat_stream(
+        response: reqwest::Response,
+        tx: tokio::sync::mpsc::Sender<OpenAiChatCompletionsChunk>,
+    ) -> Result<()> {
         consume_chat_bytes(
             response.bytes_stream().map(|chunk| {
                 chunk
@@ -69,9 +84,19 @@ impl OpenAiChatCompletionsClient {
     #[instrument(skip(self, request, tx))]
     pub async fn stream_openai_responses(
         &self,
-        mut request: OpenAiResponsesRequest,
+        request: OpenAiResponsesRequest,
         tx: tokio::sync::mpsc::Sender<StreamChunk>,
     ) -> Result<()> {
+        let response = self.open_responses_stream(request).await?;
+        self.consume_openai_responses_stream_response(response, tx)
+            .await
+    }
+
+    #[cfg(feature = "provider-openai")]
+    pub(crate) async fn open_responses_stream(
+        &self,
+        mut request: OpenAiResponsesRequest,
+    ) -> Result<reqwest::Response> {
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
 
         if request.model.is_empty() {
@@ -88,10 +113,9 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send streaming request to OpenAI Responses API")?;
 
-        let response = response.error_for_status()?;
+        crate::ProviderFailure::check_response(&response)?;
 
-        self.consume_openai_responses_stream_response(response, tx)
-            .await
+        Ok(response)
     }
 
     #[cfg(feature = "provider-openai")]
@@ -124,14 +148,14 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to retrieve OpenAI Responses API stream")?;
 
-        let response = response.error_for_status()?;
+        crate::ProviderFailure::check_response(&response)?;
 
         self.consume_openai_responses_stream_response(response, tx)
             .await
     }
 
     #[cfg(feature = "provider-openai")]
-    async fn consume_openai_responses_stream_response(
+    pub(crate) async fn consume_openai_responses_stream_response(
         &self,
         response: reqwest::Response,
         tx: tokio::sync::mpsc::Sender<StreamChunk>,
@@ -201,18 +225,10 @@ impl OpenAiChatCompletionsClient {
         let (stream_status_tx, stream_status_rx) =
             tokio::sync::oneshot::channel::<Option<&'static str>>();
 
-        let client = self.clone_with_same_config();
+        let response = self.open_chat_stream(chat_request).await?;
         tokio::spawn(async move {
-            let outcome = match client
-                .stream_openai_chat_completions(chat_request, chunk_tx)
-                .await
-            {
-                Ok(()) => None,
-                Err(e) => {
-                    debug!(error = ?e, "OpenAI Chat Completions API stream failed");
-                    Some(crate::safe_failure_reason(&e))
-                }
-            };
+            let outcome = Self::consume_chat_stream(response, chunk_tx).await.err();
+            let outcome = outcome.as_ref().map(crate::safe_failure_reason);
             let _ = stream_status_tx.send(outcome);
         });
 

@@ -100,7 +100,7 @@ async fn browser_pkce_flow_persists_google_auth_and_preserves_chatgpt() {
                             user_id: Some("usr_1".to_string()),
                             subject: None,
                             nonce: None,
-                            raw_jwt: fake_id_token_with_email("gpt@example.com"),
+                            raw_jwt: format!("header.{}.sig", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_1"}}"#)),
                         },
                         access_token: fake_id_token_with_email("gpt@example.com"),
                         refresh_token: "gpt-refresh".to_string(),
@@ -159,15 +159,18 @@ async fn browser_pkce_flow_persists_google_auth_and_preserves_chatgpt() {
         form.get("code_verifier").cloned().unwrap()
     });
 
-    let manager = GoogleAuthManager::new(GoogleAuthConfig {
-        storage_path: storage_path.clone(),
-        auth_url: GOOGLE_AUTH_URL.to_string(),
-        token_url: format!("http://{token_addr}/token"),
-        projects_url: GOOGLE_PROJECTS_URL.to_string(),
-        client_id: Some("test-client-id".to_string()),
-        client_secret: Some("test-client-secret".to_string()),
-        callback_port: 0,
-    })
+    let manager = GoogleAuthManager::with_credential_id(
+        GoogleAuthConfig {
+            storage_path: storage_path.clone(),
+            auth_url: GOOGLE_AUTH_URL.to_string(),
+            token_url: format!("http://{token_addr}/token"),
+            projects_url: GOOGLE_PROJECTS_URL.to_string(),
+            client_id: Some("test-client-id".to_string()),
+            client_secret: Some("test-client-secret".to_string()),
+            callback_port: 0,
+        },
+        "vertex-work",
+    )
     .unwrap();
 
     let pending = manager.start_browser_login().await.unwrap();
@@ -212,7 +215,8 @@ async fn browser_pkce_flow_persists_google_auth_and_preserves_chatgpt() {
 
     let persisted = storage.load().unwrap();
     assert!(persisted.has_chatgpt());
-    let google = persisted.default_google().cloned().unwrap();
+    assert!(persisted.default_google().is_none());
+    let google = persisted.google_for("vertex-work").unwrap();
     assert_eq!(google.access_token, "goog-access-1");
     assert_eq!(google.refresh_token, "goog-refresh-1");
     assert_eq!(google.email.as_deref(), Some("vertex@example.com"));
@@ -277,20 +281,20 @@ async fn single_flight_refresh_coalesces_concurrent_requests() {
         })
         .unwrap();
 
-    let manager = GoogleAuthManager::new(GoogleAuthConfig {
-        storage_path: storage_path.clone(),
-        auth_url: GOOGLE_AUTH_URL.to_string(),
-        token_url: format!("http://{token_addr}/token"),
-        projects_url: GOOGLE_PROJECTS_URL.to_string(),
-        client_id: Some("cid".to_string()),
-        client_secret: Some("csec".to_string()),
-        callback_port: 0,
-    })
-    .unwrap();
-
+    let original = storage.default_google_auth().unwrap().unwrap();
+    storage
+        .upsert_google_auth("work", original.clone())
+        .unwrap();
+    let manager = || {
+        GoogleAuthManager::with_credential_id(
+            GoogleAuthConfig::with_storage_path(storage_path.clone()),
+            "work",
+        )
+        .unwrap()
+    };
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..5 {
-        let mgr = manager.clone();
+        let mgr = manager();
         set.spawn(async move { mgr.access_token().await });
     }
     while let Some(res) = set.join_next().await {
@@ -298,13 +302,15 @@ async fn single_flight_refresh_coalesces_concurrent_requests() {
     }
     assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        storage
-            .default_google_auth()
-            .unwrap()
-            .unwrap()
-            .refresh_token,
+        manager().stored_auth().unwrap().unwrap().refresh_token,
         "rotated-refresh"
     );
+    manager().logout().unwrap();
+    assert!(matches!(
+        manager().access_token().await,
+        Err(GoogleAuthError::NotLoggedIn)
+    ));
+    assert_eq!(storage.default_google_auth().unwrap(), Some(original));
 }
 
 #[tokio::test]
@@ -569,6 +575,7 @@ async fn drive_file_scope_single_flight_refresh_preserves_scope_and_isolation() 
         .unwrap();
     drive::persist_scope_metadata(
         &drive_storage,
+        crate::DEFAULT_GOOGLE_CREDENTIAL_ID,
         &[
             GOOGLE_DRIVE_READONLY_SCOPE.to_string(),
             GOOGLE_DRIVE_FILE_SCOPE.to_string(),
@@ -600,4 +607,34 @@ async fn drive_file_scope_single_flight_refresh_preserves_scope_and_isolation() 
             .access_token,
         "vertex-access"
     );
+}
+
+#[test]
+fn drive_scope_sidecars_are_keyed_by_credential_and_legacy_scopes_belong_to_default() {
+    let dir = TempDir::new().unwrap();
+    let config = GoogleDriveAuthConfig::with_storage_path(dir.path().join("auth.json"));
+    let storage = AuthStorage::new(config.storage_path.clone()).unwrap();
+    let default = GoogleDriveAuthManager::new(config.clone()).unwrap();
+    let named = GoogleDriveAuthManager::with_credential_id(config, "work").unwrap();
+    std::fs::write(
+        dir.path().join("drive_scopes.json"),
+        serde_json::json!({"scopes":[GOOGLE_DRIVE_FILE_SCOPE]}).to_string(),
+    )
+    .unwrap();
+    let grant: StoredGoogleAuth = serde_json::from_value(
+        serde_json::json!({"access_token":"access","refresh_token":"refresh"}),
+    )
+    .unwrap();
+    storage
+        .upsert_google_auth(default.credential_id(), grant.clone())
+        .unwrap();
+    assert!(default.has_file_write_scope());
+    assert!(named.granted_scopes().unwrap().is_empty());
+    storage.upsert_google_auth("work", grant).unwrap();
+    drive::persist_scope_metadata(&storage, "work", &[GOOGLE_DRIVE_READONLY_SCOPE.into()]).unwrap();
+    assert!(!named.has_file_write_scope());
+    assert!(default.has_file_write_scope());
+    named.logout().unwrap();
+    assert!(named.granted_scopes().unwrap().is_empty());
+    assert!(default.has_file_write_scope());
 }

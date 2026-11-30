@@ -86,17 +86,18 @@ impl ProductLlmClientFactory {
         };
         let mut core_config = base_config.clone();
         let secret_store = SecretStore::from_directory(&self.credentials_dir)?;
-        apply_profile_to_config(
+        let resolved = apply_profile_to_config(
             connections,
             Some(selected_profile),
             &secret_store,
             &mut core_config,
         )?;
-        LlmClient::from_core_config_with_chatgpt_auth_storage_path(
-            &core_config,
-            self.managed_auth.clone(),
-        )
-        .context("failed to create Root Agent LLM connection")
+        let mut config = core_config.to_provider_config()?;
+        config.chatgpt_auth_storage_path = self.managed_auth.clone();
+        if resolved.credential_kind != alan_service_manager::CredentialKind::SecretString {
+            config.credential_id = resolved.credential_id;
+        }
+        LlmClient::from_config(config).context("failed to create Root Agent LLM connection")
     }
 }
 
@@ -132,6 +133,8 @@ impl LlmClientFactory for ProductLlmClientFactory {
             provider_name,
             generation,
             evaluation,
+            decisions: client.supports_decisions(),
+            calibration: client.decision_calibration(),
             cached: Some(CachedSecretClient {
                 secret: initial_secret,
                 client,
@@ -158,6 +161,8 @@ struct LiveSecretProvider {
     provider_name: &'static str,
     generation: bool,
     evaluation: bool,
+    decisions: bool,
+    calibration: Option<alan_llm::CalibrationKind>,
     cached: Option<CachedSecretClient>,
 }
 
@@ -198,6 +203,18 @@ impl LlmProvider for LiveSecretProvider {
     }
     fn supports_choice_evaluation(&self) -> bool {
         self.evaluation
+    }
+    fn supports_decisions(&self) -> bool {
+        self.decisions
+    }
+    fn decision_calibration(&self) -> Option<alan_llm::CalibrationKind> {
+        self.calibration
+    }
+    async fn decide(
+        &mut self,
+        request: alan_llm::DecisionRequest,
+    ) -> Result<alan_llm::DecisionResponse> {
+        self.client_mut()?.decide(request).await
     }
     async fn evaluate_choice(
         &mut self,

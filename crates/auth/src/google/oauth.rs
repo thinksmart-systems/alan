@@ -3,7 +3,6 @@
 use base64::Engine;
 use chrono::Utc;
 use serde::Deserialize;
-use tokio::sync::Mutex;
 use url::Url;
 
 use crate::pkce::PkceCodes;
@@ -83,7 +82,7 @@ pub(super) async fn exchange_authorization_code(
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(GoogleAuthError::TokenExchangeFailed(format!(
-            "HTTP {status}: {body}"
+            "HTTP {status}"
         )));
     }
 
@@ -122,6 +121,12 @@ pub(super) async fn exchange_authorization_code(
     Ok((stored, parsed.scope))
 }
 
+pub(super) enum RefreshMode<'a> {
+    IfNeeded,
+    Force,
+    Rejected(&'a str),
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal single-flight refresh helper shared by Vertex and Drive OAuth managers"
@@ -129,19 +134,23 @@ pub(super) async fn exchange_authorization_code(
 pub(super) async fn refresh_stored_google_auth(
     storage: &AuthStorage,
     client: &reqwest::Client,
-    refresh_lock: &Mutex<()>,
     default_token_url: &str,
     default_client_id: Option<&str>,
     default_client_secret: Option<&str>,
     credential_id: &str,
-    force: bool,
+    mode: RefreshMode<'_>,
     missing_error: GoogleAuthError,
 ) -> Result<StoredGoogleAuth, GoogleAuthError> {
-    let _memory_guard = refresh_lock.lock().await;
-    let _file_guard = storage.lock("auth.refresh.lock")?;
+    let observed = storage.google_auth(credential_id)?;
+    let _file_guard = storage.lock_refresh("google", credential_id).await?;
 
     let Some(existing) = storage.google_auth(credential_id)? else {
         return Err(missing_error);
+    };
+    let force = match mode {
+        RefreshMode::IfNeeded => false,
+        RefreshMode::Force => observed.as_ref() == Some(&existing),
+        RefreshMode::Rejected(token) => token == existing.access_token,
     };
     if !force && !existing.should_refresh(Utc::now()) && !existing.access_token.trim().is_empty() {
         return Ok(existing);
@@ -182,7 +191,7 @@ pub(super) async fn refresh_stored_google_auth(
         refresh_token: token_resp
             .refresh_token
             .filter(|v| !v.trim().is_empty())
-            .unwrap_or(existing.refresh_token),
+            .unwrap_or_else(|| existing.refresh_token.clone()),
         access_token: token_resp.access_token,
         expires_at,
         client_id: Some(client_id.to_string()),
@@ -192,12 +201,23 @@ pub(super) async fn refresh_stored_google_auth(
             .id_token
             .as_deref()
             .and_then(parse_jwt_email)
-            .or(existing.email),
+            .or_else(|| existing.email.clone()),
         last_refresh_at: Some(Utc::now()),
     };
 
-    let saved_entry = updated.clone();
-    storage.upsert_google_auth(credential_id.to_string(), saved_entry)?;
+    if !storage.update_if(|store| {
+        if store.google_for(credential_id) != Some(&existing) {
+            return false;
+        }
+        store.upsert_google(credential_id, updated.clone());
+        true
+    })? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "Google credential changed during refresh",
+        )
+        .into());
+    }
 
     Ok(updated)
 }
@@ -229,7 +249,7 @@ pub(super) async fn exchange_refresh_token(
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("HTTP {status}: {body}"));
+        return Err(format!("HTTP {status}"));
     }
     serde_json::from_str(&body).map_err(|error| format!("invalid token JSON: {error}"))
 }

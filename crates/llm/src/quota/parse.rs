@@ -39,11 +39,17 @@ pub fn parse_openrouter_credits(value: &Value) -> Option<BalanceInfo> {
     let data = value.get("data").unwrap_or(value);
     let total = number_at(data, &["total_credits", "totalCredits", "credits"]);
     let used = number_at(data, &["total_usage", "totalUsage", "usage"]);
-    match (total, used) {
-        (Some(total), Some(used)) => Some(BalanceInfo::reported(total - used, "USD")),
-        (Some(total), None) => Some(BalanceInfo::reported(total, "USD")),
-        _ => None,
-    }
+    let remaining = number_at(
+        data,
+        &[
+            "remaining",
+            "remaining_credits",
+            "remaining_balance",
+            "balance",
+        ],
+    )
+    .or_else(|| Some(total? - used?))?;
+    Some(BalanceInfo::reported(remaining, "USD"))
 }
 
 /// Parse DeepSeek `GET /user/balance` into a reported balance.
@@ -51,9 +57,10 @@ pub fn parse_deepseek_balance(value: &Value) -> Option<BalanceInfo> {
     let infos = value.get("balance_infos").and_then(Value::as_array)?;
     let first = infos.first()?;
     let amount = number_at(first, &["total_balance", "totalBalance", "balance"])?;
-    // DeepSeek reports `currency`; CNY is its documented primary currency.
-    let currency = string_at(first, &["currency"]).unwrap_or_else(|| "CNY".to_string());
-    Some(BalanceInfo::reported(amount, currency))
+    Some(BalanceInfo::Reported {
+        amount,
+        currency: string_at(first, &["currency"]),
+    })
 }
 
 /// Best-effort Command Code usage/credits parse.
@@ -84,14 +91,17 @@ pub fn parse_commandcode_usage(value: &Value) -> CommandCodeUsage {
         "remainingCredits",
     ];
     if let Some(amount) = number_at(usage, &amount_keys) {
-        let currency = string_at(usage, &["currency"]).unwrap_or_else(|| "USD".to_string());
-        balance = BalanceInfo::reported(amount, currency);
-    } else if let Some(credits) = usage.get("credits").and_then(Value::as_object)
-        && let Some(remaining) = number_at(&Value::Object(credits.clone()), &["remaining", "left"])
+        balance = BalanceInfo::Reported {
+            amount,
+            currency: string_at(usage, &["currency"]),
+        };
+    } else if let Some(credits) = usage.get("credits")
+        && let Some(amount) = number_at(credits, &["remaining", "left"])
     {
-        let currency = string_at(&Value::Object(credits.clone()), &["currency"])
-            .unwrap_or_else(|| "USD".to_string());
-        balance = BalanceInfo::reported(remaining, currency);
+        balance = BalanceInfo::Reported {
+            amount,
+            currency: string_at(credits, &["currency"]),
+        };
     }
 
     CommandCodeUsage { windows, balance }

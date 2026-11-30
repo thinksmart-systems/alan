@@ -15,7 +15,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::process::Command;
-use tokio::sync::Mutex;
 use url::Url;
 
 pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -176,7 +175,6 @@ struct GoogleAuthManagerInner {
     credential_id: String,
     storage: AuthStorage,
     client: reqwest::Client,
-    refresh_lock: Mutex<()>,
 }
 
 /// Pending Google OAuth2 Desktop PKCE browser login waiting on callback or pasted input.
@@ -220,7 +218,6 @@ impl GoogleAuthManager {
                 credential_id,
                 storage,
                 client: reqwest::Client::new(),
-                refresh_lock: Mutex::new(()),
             }),
         })
     }
@@ -304,24 +301,36 @@ impl GoogleAuthManager {
         if !stored.should_refresh(Utc::now()) && !stored.access_token.trim().is_empty() {
             return Ok(stored.access_token);
         }
-        self.refresh_single_flight(false).await
+        self.refresh_single_flight(oauth::RefreshMode::IfNeeded)
+            .await
     }
 
     /// Force a single-flight refresh of the stored Google OAuth credentials.
     pub async fn force_refresh_access_token(&self) -> Result<String, GoogleAuthError> {
-        self.refresh_single_flight(true).await
+        self.refresh_single_flight(oauth::RefreshMode::Force).await
     }
 
-    async fn refresh_single_flight(&self, force: bool) -> Result<String, GoogleAuthError> {
+    /// Refresh only if the rejected token still belongs to this credential.
+    pub async fn refresh_rejected_access_token(
+        &self,
+        rejected: &str,
+    ) -> Result<String, GoogleAuthError> {
+        self.refresh_single_flight(oauth::RefreshMode::Rejected(rejected))
+            .await
+    }
+
+    async fn refresh_single_flight(
+        &self,
+        mode: oauth::RefreshMode<'_>,
+    ) -> Result<String, GoogleAuthError> {
         let updated = refresh_stored_google_auth(
             &self.inner.storage,
             &self.inner.client,
-            &self.inner.refresh_lock,
             &self.inner.config.token_url,
             self.inner.config.client_id.as_deref(),
             self.inner.config.client_secret.as_deref(),
             &self.inner.credential_id,
-            force,
+            mode,
             GoogleAuthError::NotLoggedIn,
         )
         .await?;

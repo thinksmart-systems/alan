@@ -205,6 +205,21 @@ async fn openrouter_decide_rejects_malformed_payloads_and_keeps_http_errors_secr
             "secret-openrouter-key unauthorized".to_string(),
             false,
         ),
+        (
+            StatusCode::PAYMENT_REQUIRED,
+            "secret-openrouter-key".into(),
+            false,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "secret-openrouter-key".into(),
+            false,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "secret-openrouter-key".into(),
+            false,
+        ),
     ] {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -216,7 +231,10 @@ async fn openrouter_decide_rejects_malformed_payloads_and_keeps_http_errors_secr
                     async move {
                         (
                             status,
-                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            [
+                                (axum::http::header::CONTENT_TYPE, "application/json"),
+                                (axum::http::header::RETRY_AFTER, "12"),
+                            ],
                             body,
                         )
                             .into_response()
@@ -254,6 +272,13 @@ async fn openrouter_decide_rejects_malformed_payloads_and_keeps_http_errors_secr
         let err = client.decide(req).await.unwrap_err();
         assert!(!format!("{err:#}").contains("secret-openrouter-key"));
         assert_eq!(err.is::<MalformedDecisionResponse>(), expect_malformed);
+        if !status.is_success() {
+            let failure = err.downcast_ref::<crate::ProviderFailure>().unwrap();
+            assert_eq!(
+                failure,
+                &crate::ProviderFailure::from_http(status.as_u16(), Some(12), "")
+            );
+        }
         server.abort();
     }
 }

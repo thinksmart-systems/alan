@@ -125,6 +125,7 @@ impl ResponsesWebSocket {
         api_key: &str,
         request: &OpenAiResponsesRequest,
         tx: &mpsc::Sender<StreamChunk>,
+        ready: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
     ) -> Result<WebSocketOutcome> {
         let Some(url) = self.url.as_deref() else {
             return Ok(WebSocketOutcome::Fallback);
@@ -155,7 +156,7 @@ impl ResponsesWebSocket {
             let Some(connection) = slot.as_mut() else {
                 return Ok(WebSocketOutcome::Fallback);
             };
-            match run_turn(&mut connection.socket, &frame, tx).await {
+            match run_turn(&mut connection.socket, &frame, tx, ready).await {
                 Turn::Done {
                     reusable,
                     trailing_chunks,
@@ -167,6 +168,9 @@ impl ResponsesWebSocket {
                     // so a caller that starts the next turn immediately upon
                     // observing `is_finished` reuses the connection cleanly.
                     drop(slot);
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(Ok(()));
+                    }
                     for chunk in trailing_chunks {
                         if tx.send(chunk).await.is_err() {
                             break;
@@ -231,7 +235,12 @@ impl ResponsesWebSocket {
     }
 }
 
-async fn run_turn(socket: &mut Socket, frame: &str, tx: &mpsc::Sender<StreamChunk>) -> Turn {
+async fn run_turn(
+    socket: &mut Socket,
+    frame: &str,
+    tx: &mpsc::Sender<StreamChunk>,
+    ready: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
+) -> Turn {
     if let Err(error) = socket.send(Message::text(frame.to_owned())).await {
         debug!(error = %error, "Failed to send response.create frame");
         return Turn::FailedEarly { error_event: false };
@@ -261,12 +270,15 @@ async fn run_turn(socket: &mut Socket, frame: &str, tx: &mpsc::Sender<StreamChun
         };
         let projected = projector.project_data(&text);
         if projected.outcome == EventOutcome::Error && !delivered && projected.chunks.is_empty() {
-            debug!(event = %text, "Responses WebSocket error event before output");
+            debug!("Responses WebSocket error event before output");
             return Turn::FailedEarly { error_event: true };
         }
         match projected.outcome {
             EventOutcome::Continue => {
                 for chunk in projected.chunks {
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(Ok(()));
+                    }
                     delivered = true;
                     if tx.send(chunk).await.is_err() {
                         return Turn::Done {

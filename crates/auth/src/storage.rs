@@ -301,8 +301,8 @@ impl AuthStore {
 /// legacy v1 singleton `chatgpt`/`google` slots.
 #[derive(Deserialize)]
 struct AuthStoreWire {
-    #[serde(default, rename = "version")]
-    _version: u32,
+    #[serde(default = "legacy_version")]
+    version: u32,
     #[serde(default)]
     ext_agent_host_id: Option<String>,
     #[serde(default)]
@@ -315,34 +315,41 @@ struct AuthStoreWire {
     google_accounts: BTreeMap<String, StoredGoogleAuth>,
 }
 
+fn legacy_version() -> u32 {
+    1
+}
+
 impl TryFrom<AuthStoreWire> for AuthStore {
-    type Error = &'static str;
+    type Error = io::Error;
 
     fn try_from(wire: AuthStoreWire) -> Result<Self, Self::Error> {
-        if wire._version > AUTH_STORE_VERSION {
-            return Err("unsupported managed auth schema version");
-        }
-        let mut chatgpt_accounts = wire.chatgpt_accounts;
-        if let Some(legacy) = wire.chatgpt {
-            chatgpt_accounts
-                .entry(DEFAULT_CHATGPT_CREDENTIAL_ID.to_string())
-                .or_insert(legacy);
-        }
-        // Pre-SIWC ChatGPT grants (missing an issued `client_id`) are treated as
-        // logged out while Google credentials and `ext_agent_host_id` stay intact.
-        chatgpt_accounts.retain(|_, auth| auth.has_issued_client_id());
-        let mut google_accounts = wire.google_accounts;
-        if let Some(legacy) = wire.google {
-            google_accounts
-                .entry(DEFAULT_GOOGLE_CREDENTIAL_ID.to_string())
-                .or_insert(legacy);
-        }
-        Ok(Self {
-            version: AUTH_STORE_VERSION,
+        let mut store = Self {
             ext_agent_host_id: wire.ext_agent_host_id,
-            chatgpt_accounts,
-            google_accounts,
-        })
+            chatgpt_accounts: wire.chatgpt_accounts,
+            google_accounts: wire.google_accounts,
+            ..Self::default()
+        };
+        match wire.version {
+            1 if store.chatgpt_accounts.is_empty() && store.google_accounts.is_empty() => {
+                // Pre-SIWC singleton logins cannot refresh. Preserve other v1 data.
+                if let Some(auth) = wire.chatgpt.filter(StoredChatgptAuth::has_issued_client_id) {
+                    store.upsert_chatgpt(DEFAULT_CHATGPT_CREDENTIAL_ID, auth);
+                }
+                if let Some(auth) = wire.google {
+                    store.upsert_google(DEFAULT_GOOGLE_CREDENTIAL_ID, auth);
+                }
+            }
+            AUTH_STORE_VERSION if wire.chatgpt.is_none() && wire.google.is_none() => {
+                migration::validate_store_invariants(&store)?;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported managed auth schema version or fields",
+                ));
+            }
+        }
+        Ok(store)
     }
 }
 
@@ -365,7 +372,21 @@ impl AuthStorage {
     pub fn load(&self) -> io::Result<AuthStore> {
         let path = self.resolve_path()?;
         match fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str(&raw).map_err(io::Error::other),
+            Ok(raw) => {
+                let invalid = |_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid managed auth credential or schema",
+                    )
+                };
+                let value: serde_json::Value = serde_json::from_str(&raw).map_err(invalid)?;
+                if value.get("version").and_then(|v| v.as_u64())
+                    == Some(u64::from(AUTH_STORE_VERSION))
+                {
+                    migration::validate_v2_schema(&value)?;
+                }
+                serde_json::from_value(value).map_err(invalid)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(AuthStore::default()),
             Err(error) => Err(error),
         }
@@ -392,6 +413,12 @@ impl AuthStorage {
     }
 
     pub(crate) fn lock(&self, name: &str) -> io::Result<fs::File> {
+        let lock = self.open_lock(name)?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn open_lock(&self, name: &str) -> io::Result<fs::File> {
         let root = self.resolve_root_dir()?;
         fs::create_dir_all(&root)?;
         let mut options = fs::OpenOptions::new();
@@ -407,23 +434,46 @@ impl AuthStorage {
         if !lock.metadata()?.is_file() {
             return Err(io::Error::other("auth lock is not a regular file"));
         }
-        lock.lock()?;
         Ok(lock)
     }
 
-    pub(crate) fn save_if_unchanged(
+    // Installation migration takes the global lock exclusively. Refreshes share it
+    // and serialize only requests for the same provider and credential.
+    pub(crate) async fn lock_refresh(
         &self,
-        expected: &AuthStore,
-        store: &AuthStore,
-    ) -> io::Result<()> {
-        let _guard = self.lock("auth.json.lock")?;
-        if self.load()? != *expected {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "auth state changed during refresh",
-            ));
-        }
-        self.save_locked(store)
+        provider: &'static str,
+        id: &str,
+    ) -> io::Result<RefreshGuard> {
+        use std::sync::{Arc, LazyLock, Mutex, Weak};
+        use tokio::sync::Mutex as AsyncMutex;
+        static IN_FLIGHT: LazyLock<Mutex<BTreeMap<PathBuf, Weak<AsyncMutex<()>>>>> =
+            LazyLock::new(Mutex::default);
+        let name = format!("{provider}.{}.refresh.lock", credential_file_key(id));
+        let path = self.resolve_root_dir()?.join(&name);
+        let lock = {
+            let mut locks = IN_FLIGHT.lock().unwrap_or_else(|err| err.into_inner());
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            let entry = locks.entry(path).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(AsyncMutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let memory = lock.lock_owned().await;
+        let storage = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let global = storage.open_lock("auth.refresh.lock")?;
+            global.lock_shared()?;
+            let account = storage.lock(&name)?;
+            Ok(RefreshGuard {
+                _account: account,
+                _global: global,
+                _memory: memory,
+            })
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     pub fn save(&self, store: &AuthStore) -> io::Result<()> {
@@ -474,6 +524,29 @@ impl AuthStorage {
         Ok(())
     }
 
+    /// Commit a rotated token to the latest snapshot only while its original grant is current.
+    pub(crate) fn replace_refreshed_chatgpt(
+        &self,
+        credential_id: &str,
+        original: &StoredChatgptAuth,
+        replacement: &StoredChatgptAuth,
+    ) -> io::Result<()> {
+        if self.update_if(|store| {
+            if store.chatgpt_for(credential_id) != Some(original) {
+                return false;
+            }
+            store.upsert_chatgpt(credential_id, replacement.clone());
+            true
+        })? {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "ChatGPT credential changed during refresh",
+            ))
+        }
+    }
+
     /// Insert or replace one Google grant without touching other accounts.
     pub fn upsert_google_auth(
         &self,
@@ -489,16 +562,12 @@ impl AuthStorage {
 
     /// Remove one ChatGPT grant by `credential_id`; returns whether it existed.
     pub fn remove_chatgpt_auth(&self, credential_id: &str) -> io::Result<bool> {
-        self.update_if("auth.json.lock", |store| {
-            store.remove_chatgpt(credential_id).is_some()
-        })
+        self.update_if(|store| store.remove_chatgpt(credential_id).is_some())
     }
 
     /// Remove one Google grant by `credential_id`; returns whether it existed.
     pub fn remove_google_auth(&self, credential_id: &str) -> io::Result<bool> {
-        self.update_if("auth.json.lock", |store| {
-            store.remove_google(credential_id).is_some()
-        })
+        self.update_if(|store| store.remove_google(credential_id).is_some())
     }
 
     /// Remove every managed ChatGPT credential.
@@ -514,12 +583,11 @@ impl AuthStorage {
     }
 
     /// Apply `mutate` under the store lock and persist only when it reports a change.
-    fn update_if(
+    pub(crate) fn update_if(
         &self,
-        lock_name: &str,
         mutate: impl FnOnce(&mut AuthStore) -> bool,
     ) -> io::Result<bool> {
-        let _guard = self.lock(lock_name)?;
+        let _guard = self.lock("auth.json.lock")?;
         let mut store = self.load()?;
         let changed = mutate(&mut store);
         if changed {
@@ -538,6 +606,7 @@ impl AuthStorage {
 
         let mut persisted = store.clone();
         persisted.version = AUTH_STORE_VERSION;
+        migration::validate_store_invariants(&persisted)?;
         let raw = serde_json::to_vec_pretty(&persisted).map_err(io::Error::other)?;
         let mut staged = tempfile::NamedTempFile::new_in(&root_dir)?;
         staged.write_all(&raw)?;
@@ -563,6 +632,18 @@ impl AuthStorage {
             Err(error) => Err(error),
         }
     }
+}
+
+pub(crate) struct RefreshGuard {
+    _account: fs::File,
+    _global: fs::File,
+    _memory: tokio::sync::OwnedMutexGuard<()>,
+}
+
+pub(crate) fn credential_file_key(id: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(id.as_bytes()))
 }
 
 fn new_ext_agent_host_id() -> String {

@@ -133,7 +133,10 @@ pub enum BalanceInfo {
     #[default]
     Unknown,
     /// An upstream-reported balance.
-    Reported { amount: f64, currency: String },
+    Reported {
+        amount: f64,
+        currency: Option<String>,
+    },
 }
 
 impl BalanceInfo {
@@ -141,7 +144,7 @@ impl BalanceInfo {
     pub fn reported(amount: f64, currency: impl Into<String>) -> Self {
         Self::Reported {
             amount,
-            currency: currency.into(),
+            currency: Some(currency.into()),
         }
     }
 
@@ -156,7 +159,7 @@ impl BalanceInfo {
     /// Reported currency, if any.
     pub fn currency(&self) -> Option<&str> {
         match self {
-            Self::Reported { currency, .. } => Some(currency),
+            Self::Reported { currency, .. } => currency.as_deref(),
             Self::None | Self::Unknown => None,
         }
     }

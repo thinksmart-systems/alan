@@ -430,3 +430,38 @@ fn structured_schema_request_serializes_response_json_schema_and_bounds_thinking
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn named_vertex_bearer_reads_grant_on_each_request_without_ambient_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.json");
+    let store = alan_auth::AuthStorage::new(path.clone()).unwrap();
+    for (id, token) in [("google", "default"), ("work", "work-access")] {
+        let grant = serde_json::from_value(serde_json::json!({
+            "access_token":token, "refresh_token":"refresh","expires_at":"2099-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        store.upsert_google_auth(id, grant).unwrap();
+    }
+    let client = super::GoogleGeminiGenerateContentClient::from_vertex_config_with_auth_storage(
+        super::VertexClientConfig {
+            project_id: Some("project".into()),
+            location: "global".into(),
+            model: "test".into(),
+            auth: super::VertexAuth::Managed("work".into()),
+            base_url: None,
+        },
+        Some(path),
+    )
+    .unwrap();
+    let super::auth::AuthState::Bearer(source) = &client.transport.auth else {
+        panic!("expected OAuth bearer");
+    };
+    assert_eq!(source.access_token().await.unwrap(), "work-access");
+    store.remove_google_auth("work").unwrap();
+    let err = source.access_token().await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref(),
+        Some(alan_auth::google::GoogleAuthError::NotLoggedIn)
+    ));
+}

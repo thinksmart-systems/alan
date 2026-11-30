@@ -85,17 +85,11 @@ impl OpenRouterClient {
             .send()
             .await
             .context("OpenRouter chat completion request failed")?;
-        let status = response.status();
+        crate::ProviderFailure::check_response(&response)?;
         let bytes = response
             .bytes()
             .await
             .context("failed to read OpenRouter chat completion response")?;
-        if !status.is_success() {
-            bail!(
-                "OpenRouter chat completion request failed with status {status}: {}",
-                String::from_utf8_lossy(&bytes)
-            );
-        }
         let response = serde_json::from_slice(&bytes)
             .context("failed to decode OpenRouter chat completion response")?;
         Ok(convert_openrouter_response(response))
@@ -114,7 +108,7 @@ impl OpenRouterClient {
             .send()
             .await
             .context("OpenRouter stream request failed")?;
-        let response = response.error_for_status()?;
+        crate::ProviderFailure::check_response(&response)?;
 
         let (tx, rx) = mpsc::channel(100);
 

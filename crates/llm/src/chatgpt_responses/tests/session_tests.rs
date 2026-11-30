@@ -315,7 +315,7 @@ async fn second_unauthorized_surfaces_error_without_looping() {
     let error = plain_request(&fixture.client()).await.unwrap_err();
     assert!(matches!(
         error.downcast_ref::<ChatgptAuthError>(),
-        Some(ChatgptAuthError::UnauthorizedAfterRefresh(body)) if body == "token rejected"
+        Some(ChatgptAuthError::UnauthorizedAfterRefresh(body)) if body == "HTTP 401"
     ));
     assert_eq!(fixture.refreshes(), 1);
     assert_eq!(fixture.seen().len(), 2);

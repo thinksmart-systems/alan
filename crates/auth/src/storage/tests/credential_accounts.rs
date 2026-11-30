@@ -193,3 +193,81 @@ fn metadata_projections_never_expose_token_or_client_secret_bytes() {
     // Non-secret account metadata remains available to diagnostics.
     assert!(projections[0].contains("acct_secret"));
 }
+
+#[test]
+fn invalid_named_v2_grant_rejects_unrelated_writes_without_changing_bytes() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("auth.json");
+    let storage = AuthStorage::new(path.clone()).unwrap();
+    let grant = stored_chatgpt("acct", "access", "secret-refresh");
+    for client_id in [None, Some(""), Some("dynamic_agent_client")] {
+        let mut entry = serde_json::to_value(&grant).unwrap();
+        entry.as_object_mut().unwrap().remove("client_id");
+        if let Some(id) = client_id {
+            entry["client_id"] = json!(id);
+        }
+        let original = json!({"version":2,"chatgpt_accounts":{"work":entry}}).to_string();
+        fs::write(&path, &original).unwrap();
+        assert!(storage.validate_for_migration().is_err());
+        let err = storage
+            .upsert_google_auth("other", stored_google("a", "b"))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!err.to_string().contains("secret-refresh"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn refresh_lock_allows_other_credentials_and_yields_while_waiting() {
+    use std::time::Duration;
+    let temp = TempDir::new().unwrap();
+    let storage = AuthStorage::new(temp.path().join("auth.json")).unwrap();
+    let first = storage.lock_refresh("google", "alpha").await.unwrap();
+    let other = storage.clone();
+    let waiter = tokio::spawn(async move { other.lock_refresh("google", "alpha").await });
+    let beta = tokio::time::timeout(
+        Duration::from_secs(2),
+        storage.lock_refresh("google", "beta"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let chat = storage.lock_refresh("chatgpt", "alpha").await.unwrap();
+    assert!(!waiter.is_finished());
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop((beta, chat));
+}
+
+#[test]
+fn rotated_grant_merges_with_latest_accounts_and_cannot_resurrect_a_logout() {
+    let temp = TempDir::new().unwrap();
+    let store = AuthStorage::new(temp.path().join("auth.json")).unwrap();
+    let original = stored_chatgpt("acct-a", "access", "old-refresh");
+    let rotated = stored_chatgpt("acct-a", "fresh-access", "new-refresh");
+    let other = stored_chatgpt("acct-b", "b-access", "b-refresh");
+    store.upsert_chatgpt_auth("a", original.clone()).unwrap();
+    store.upsert_chatgpt_auth("b", other.clone()).unwrap();
+    store
+        .replace_refreshed_chatgpt("a", &original, &rotated)
+        .unwrap();
+    assert_eq!(store.chatgpt_auth("a").unwrap(), Some(rotated.clone()));
+    assert_eq!(store.chatgpt_auth("b").unwrap(), Some(other));
+    assert!(
+        store
+            .replace_refreshed_chatgpt("a", &original, &rotated)
+            .is_err()
+    );
+    store.remove_chatgpt_auth("a").unwrap();
+    assert!(
+        store
+            .replace_refreshed_chatgpt("a", &rotated, &original)
+            .is_err()
+    );
+    assert!(store.chatgpt_auth("a").unwrap().is_none());
+}
