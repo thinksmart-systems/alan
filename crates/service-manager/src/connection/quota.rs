@@ -71,7 +71,7 @@ impl QuotaRefresher {
         let mut restored = 0;
         for (account, record) in store.read_cooldowns() {
             let remaining = record.until_unix.saturating_sub(now);
-            if remaining <= 0 {
+            if remaining <= 0 || !self.llmfs.has_account(&account) {
                 continue;
             }
             let Some(kind) = parse_failure_kind(&record.kind) else {
@@ -167,3 +167,147 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 #[path = "quota_tests.rs"]
 mod tests;
+
+use alan_llm::quota::{HttpQuotaProbe, QuotaProbe};
+use alan_llmfs::RuntimeCommand;
+use tokio::sync::oneshot;
+
+pub(super) struct QuotaWorker {
+    stop: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for QuotaWorker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl crate::connection::ConnectionService {
+    pub(super) fn start_quota_worker(self: &Arc<Self>, llmfs: Arc<alan_llmfs::LlmFs>) {
+        let mut commands = llmfs.attach_runtime_commands(32);
+        let mut changes = llmfs.cooldown_changes();
+        let (stop, stopped) = oneshot::channel();
+        let service = Arc::downgrade(self);
+        let refresher = QuotaRefresher::new(self.store.clone(), llmfs.clone());
+        let task = tokio::spawn(async move {
+            let controls = async {
+                while let Some(command) = commands.recv().await {
+                    let Some(service) = service.upgrade() else {
+                        break;
+                    };
+                    let result = match command {
+                        RuntimeCommand::Reload => service.reload_connections().await,
+                        RuntimeCommand::RefreshQuota(account) => {
+                            service.refresh_quotas(Some(account)).await
+                        }
+                        RuntimeCommand::RefreshAllQuotas => service.refresh_quotas(None).await,
+                    };
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "Connection control command failed");
+                    }
+                }
+            };
+            let persist = async {
+                while changes.changed().await.is_ok() {
+                    persist_cooldowns(&refresher, &llmfs);
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = stopped => {}
+                _ = controls => {}
+                _ = persist => {}
+            }
+            persist_cooldowns(&refresher, &llmfs);
+        });
+        *self.quota_worker.lock().unwrap() = Some(QuotaWorker {
+            stop: Some(stop),
+            task,
+        });
+    }
+
+    pub(crate) async fn shutdown_quota_worker(&self) -> anyhow::Result<()> {
+        let worker = self.quota_worker.lock().unwrap().take();
+        if let Some(mut worker) = worker {
+            if let Some(stop) = worker.stop.take() {
+                let _ = stop.send(());
+            }
+            (&mut worker.task).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_quotas(&self, requested: Option<String>) -> anyhow::Result<()> {
+        let connections = self.metadata();
+        let packages = self.package_service();
+        let (factory, live) = {
+            let callables = self.callables.lock().await;
+            let registry = callables
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("callable registry is not attached"))?;
+            (
+                registry.factory.clone(),
+                registry.published_profiles.clone(),
+            )
+        };
+        for (account, profile) in &live {
+            if requested.as_ref().is_some_and(|id| id != account) {
+                continue;
+            }
+            let hydrated = super::provider_packages::hydrate_connections_with_package_defaults(
+                packages.as_deref(),
+                &connections,
+                account,
+            );
+            let Some(hydrated_profile) = hydrated.profiles.get(account) else {
+                continue;
+            };
+            let settings = crate::normalize_profile_settings(
+                hydrated_profile.provider,
+                &hydrated_profile.settings,
+            );
+            let Some(preset) = super::project::account_preset(profile.provider, &settings) else {
+                continue;
+            };
+            let probe = HttpQuotaProbe::for_preset(preset);
+            // A preset label alone cannot authorize sending a credential to the preset's host.
+            let credential = if let (Some(endpoint), Some(usage)) =
+                (settings.get("base_url"), probe.usage_url())
+                && alan_llmfs::validate_base_url(endpoint).is_ok()
+                && let (Ok(endpoint), Ok(usage)) =
+                    (reqwest::Url::parse(endpoint), reqwest::Url::parse(usage))
+                && endpoint.origin() == usage.origin()
+            {
+                factory.quota_credential(account, &hydrated)?
+            } else {
+                None
+            };
+            let snapshot = probe.probe(credential.as_deref()).await;
+            if self.metadata().profiles.get(account) == Some(profile) {
+                self.record_account_quota(account, snapshot).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn persist_cooldowns(refresher: &QuotaRefresher, llmfs: &alan_llmfs::LlmFs) {
+    let records = llmfs
+        .active_cooldowns()
+        .into_iter()
+        .map(|(account, entry)| {
+            (
+                account,
+                CooldownRecord {
+                    kind: entry.kind.as_str().into(),
+                    until_unix: entry.until_unix,
+                    reason: entry.reason,
+                },
+            )
+        })
+        .collect();
+    if let Err(error) = refresher.persist_cooldowns(&records) {
+        tracing::warn!(%error, "persist Connection cooldowns");
+    }
+}

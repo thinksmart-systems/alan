@@ -336,10 +336,11 @@ async fn catalog_observes_published_authority_without_recapturing_on_idle_polls(
         selected_profile: std::sync::Mutex::new(None),
     };
     let published = authority.catalog().await.unwrap();
-    let bytes = std::fs::read(&bindings.metadata_path).unwrap();
+    let credentials = temp.path().join("connections/credentials.toml");
+    let bytes = std::fs::read(&credentials).unwrap();
     // This sentinel proves observation performs no disk read. It is not a fresh
     // external metadata assertion: only the already-published callable is observed.
-    std::fs::write(&bindings.metadata_path, "invalid = [").unwrap();
+    std::fs::write(&credentials, "invalid = [").unwrap();
     for _ in 0..100 {
         assert_eq!(authority.catalog().await.unwrap(), published);
     }
@@ -347,7 +348,7 @@ async fn catalog_observes_published_authority_without_recapturing_on_idle_polls(
         authority.capture(None).await.is_err(),
         "capture still validates durable metadata"
     );
-    std::fs::write(&bindings.metadata_path, bytes).unwrap();
+    std::fs::write(&credentials, bytes).unwrap();
     writer.refresh().await.unwrap();
     writer
         .apply(ConnectionCommand::AddProfile {

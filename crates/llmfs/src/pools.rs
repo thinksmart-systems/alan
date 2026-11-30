@@ -5,8 +5,7 @@
 //! `accounts/<account>/call/<model>`. `rules`, `status`, and `affinity` are
 //! inspectable JSON; `ctl` accepts `clear-affinity | pin <account> | unpin`.
 
-use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use crate::connection::Meter;
 
 use crate::render_json_doc;
 use crate::routing::{CandidateState, OrderedCandidates, PoolRules};
@@ -14,25 +13,21 @@ use crate::routing::{CandidateState, OrderedCandidates, PoolRules};
 /// A configured routing pool.
 pub(crate) struct Pool {
     pub name: String,
-    rules: StdMutex<PoolRules>,
-    version: AtomicU32,
+    rules: PoolRules,
+    pub(crate) meter: Meter,
 }
 
 impl Pool {
     pub(crate) fn new(name: impl Into<String>, rules: PoolRules) -> Self {
         Self {
             name: name.into(),
-            rules: StdMutex::new(rules),
-            version: AtomicU32::new(0),
+            rules,
+            meter: Meter::default(),
         }
     }
 
     pub(crate) fn rules(&self) -> PoolRules {
-        self.rules.lock().expect("pool rules poisoned").clone()
-    }
-
-    pub(crate) fn version(&self) -> u32 {
-        self.version.load(Ordering::Relaxed)
+        self.rules.clone()
     }
 
     /// `pools/<pool>/rules`: strategy, candidates, and fallback policy.
@@ -161,6 +156,8 @@ mod tests {
                 enabled: true,
                 cooling: false,
                 remaining: None,
+                window_basis: None,
+                balance: None,
                 calibrated: false,
             },
             CandidateState {
@@ -168,6 +165,8 @@ mod tests {
                 enabled: false,
                 cooling: false,
                 remaining: None,
+                window_basis: None,
+                balance: None,
                 calibrated: false,
             },
         ];

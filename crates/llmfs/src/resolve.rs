@@ -5,26 +5,21 @@
 
 use alan_ap::ErrorCode;
 
-use crate::State;
 use crate::drivers::driver_for_name;
-use crate::state::Shared;
 use crate::tree::{Callable, Node};
+use crate::{LlmFs, State, operation_key};
 
 /// Resolve the child of `node` named `name`.
-pub(crate) fn child(
-    state: &State,
-    shared: &Shared,
-    node: &Node,
-    name: &str,
-    connection_visible: &dyn Fn(&str) -> bool,
-) -> Result<Node, ErrorCode> {
+pub(crate) fn child(state: &State, fs: &LlmFs, node: &Node, name: &str) -> Result<Node, ErrorCode> {
+    let shared = &fs.shared;
+    let unrestricted = fs.allowed_connections.is_none();
     match node {
         Node::Root => match name {
             "drivers" => Ok(Node::DriversDir),
             "accounts" => Ok(Node::AccountsDir),
-            "pools" => Ok(Node::PoolsDir),
-            "events" => Ok(Node::Events),
-            "ctl" => Ok(Node::Ctl),
+            "pools" if unrestricted => Ok(Node::PoolsDir),
+            "events" if unrestricted => Ok(Node::Events),
+            "ctl" if unrestricted => Ok(Node::Ctl),
             "connections" => Ok(Node::ConnectionsDir),
             _ => Err(ErrorCode::NotFound),
         },
@@ -35,29 +30,29 @@ pub(crate) fn child(
             "status" => Ok(Node::DriverStatus(driver.clone())),
             _ => Err(ErrorCode::NotFound),
         },
-        Node::AccountsDir if shared.account(name).is_some() => Ok(Node::Account(name.to_string())),
+        Node::AccountsDir if fs.connection_visible(name) && shared.account(name).is_some() => {
+            Ok(Node::Account(name.to_string()))
+        }
         Node::AccountsDir => Err(ErrorCode::NotFound),
         Node::Account(account) => {
-            let entry = shared.account(account).ok_or(ErrorCode::NotFound)?;
+            shared.account(account).ok_or(ErrorCode::NotFound)?;
             match name {
                 "info" => Ok(Node::AccountInfo(account.clone())),
                 "models" => Ok(Node::AccountModels(account.clone())),
                 "quota" => Ok(Node::AccountQuota(account.clone())),
                 "cooldown" => Ok(Node::AccountCooldown(account.clone())),
-                "ctl" => Ok(Node::AccountCtl(account.clone())),
+                "ctl" if unrestricted => Ok(Node::AccountCtl(account.clone())),
                 "call" => Ok(Node::AccountCallDir(account.clone())),
-                _ => {
-                    let _ = entry;
-                    Err(ErrorCode::NotFound)
-                }
+                _ => Err(ErrorCode::NotFound),
             }
         }
         Node::AccountCallDir(account) => {
             let entry = shared.account(account).ok_or(ErrorCode::NotFound)?;
-            if entry.call(name).is_some() {
+            let model = decode_model_id(name);
+            if encode_model_id(&model) == name && entry.call(&model).is_some() {
                 Ok(Node::Callable(Callable::AccountCall {
                     account: account.clone(),
-                    model: name.to_string(),
+                    model,
                 }))
             } else {
                 Err(ErrorCode::NotFound)
@@ -77,20 +72,19 @@ pub(crate) fn child(
                 "decide" => Ok(Node::CallableDecide(Callable::Pool(pool.clone()))),
                 "capabilities" => Ok(Node::CallableCapabilities(Callable::Pool(pool.clone()))),
                 "meter" => Ok(Node::CallableMeter(Callable::Pool(pool.clone()))),
-                id if state.gens.get(id).is_some_and(|g| {
-                    g.connection_name() == Callable::Pool(entry.name.clone()).key()
-                }) =>
-                {
-                    Ok(Node::Gen(id.to_string()))
-                }
-                _ => Err(ErrorCode::NotFound),
+                id => generation_child(
+                    state,
+                    fs.view_id,
+                    &Callable::Pool(entry.name.clone()).key(),
+                    id,
+                ),
             }
         }
-        Node::ConnectionsDir if connection_visible(name) && shared.legacy(name).is_some() => {
+        Node::ConnectionsDir if fs.connection_visible(name) && shared.legacy(name).is_some() => {
             Ok(Node::Callable(Callable::Connection(name.to_string())))
         }
         Node::ConnectionsDir => Err(ErrorCode::NotFound),
-        Node::Callable(callable) => callable_child(state, callable, name),
+        Node::Callable(callable) => callable_child(state, callable, name, fs.view_id),
         Node::Gen(id) => match name {
             "data" => Ok(Node::GenData(id.clone())),
             "events" => Ok(Node::GenEvents(id.clone())),
@@ -103,7 +97,12 @@ pub(crate) fn child(
 }
 
 /// Resolve a child of a callable Connection directory.
-fn callable_child(state: &State, callable: &Callable, name: &str) -> Result<Node, ErrorCode> {
+fn callable_child(
+    state: &State,
+    callable: &Callable,
+    name: &str,
+    view_id: u64,
+) -> Result<Node, ErrorCode> {
     let key = callable.key();
     match name {
         "clone" => Ok(Node::CallableClone(callable.clone())),
@@ -129,13 +128,33 @@ fn callable_child(state: &State, callable: &Callable, name: &str) -> Result<Node
             };
             Ok(Node::ConnectionModels(name.clone()))
         }
-        id if state
-            .gens
-            .get(id)
-            .is_some_and(|generation| generation.connection_name() == key) =>
-        {
-            Ok(Node::Gen(id.to_string()))
-        }
-        _ => Err(ErrorCode::NotFound),
+        id => generation_child(state, view_id, &key, id),
     }
+}
+
+fn generation_child(
+    state: &State,
+    view_id: u64,
+    callable: &str,
+    id: &str,
+) -> Result<Node, ErrorCode> {
+    let key = operation_key(view_id, id);
+    if state
+        .gens
+        .get(&key)
+        .is_some_and(|g| g.connection_name() == callable)
+    {
+        Ok(Node::Gen(key))
+    } else {
+        Err(ErrorCode::NotFound)
+    }
+}
+
+/// Encode a provider model slug as one file-tree component.
+pub fn encode_model_id(model: &str) -> String {
+    model.replace('%', "%25").replace('/', "%2F")
+}
+
+fn decode_model_id(component: &str) -> String {
+    component.replace("%2F", "/").replace("%25", "%")
 }

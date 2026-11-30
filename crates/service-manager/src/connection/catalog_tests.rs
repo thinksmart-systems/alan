@@ -168,6 +168,12 @@ async fn chatgpt_catalog_publication_preserves_captured_bindings_and_retries_una
 
     *factory.models.lock().unwrap() = Some(vec![model("model-a"), model("model-b")]);
     let selected = authority.capture(Some("model-b")).await.unwrap();
+    let llmfs = service.shared_llmfs().await.unwrap();
+    let shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(llmfs));
+    assert_eq!(
+        shell.ls("/accounts/managed/call").await.unwrap(),
+        ["model-a", "model-b"]
+    );
     assert_eq!(selected.config.effective_model(), "model-b");
     assert_eq!(
         selected

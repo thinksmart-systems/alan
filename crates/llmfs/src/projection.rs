@@ -25,8 +25,10 @@ pub(crate) fn computed_bytes(
     shared: &Shared,
     node: &Node,
     allowed: Option<&HashSet<String>>,
+    view_id: u64,
 ) -> Result<Vec<u8>, ErrorCode> {
     let bytes = match node {
+        Node::Root if allowed.is_some() => b"drivers\naccounts\nconnections".to_vec(),
         Node::Root => b"drivers\naccounts\npools\nevents\nctl\nconnections".to_vec(),
         Node::DriversDir => known_driver_names().join("\n").into_bytes(),
         Node::Driver(_) => b"capabilities\nstatus".to_vec(),
@@ -38,12 +40,22 @@ pub(crate) fn computed_bytes(
             let driver = crate::drivers::driver_for_name(driver).ok_or(ErrorCode::NotFound)?;
             driver_status_doc(driver).into_bytes()
         }
-        Node::AccountsDir => shared.account_names().join("\n").into_bytes(),
+        Node::AccountsDir => shared
+            .account_names()
+            .into_iter()
+            .filter(|name| allowed.is_none_or(|allowed| allowed.contains(name)))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes(),
+        Node::Account(_) if allowed.is_some() => b"info\nmodels\nquota\ncooldown\ncall".to_vec(),
         Node::Account(_) => b"info\nmodels\nquota\ncooldown\nctl\ncall".to_vec(),
         Node::AccountCallDir(account) => shared
             .account(account)
             .ok_or(ErrorCode::NotFound)?
             .models()
+            .iter()
+            .map(|model| crate::encode_model_id(model))
+            .collect::<Vec<_>>()
             .join("\n")
             .into_bytes(),
         Node::AccountInfo(account) => shared
@@ -80,7 +92,11 @@ pub(crate) fn computed_bytes(
                 "capabilities".to_string(),
                 "meter".to_string(),
             ];
-            names.extend(generation_ids(state, &Callable::Pool(pool.name.clone())));
+            names.extend(generation_ids(
+                state,
+                &Callable::Pool(pool.name.clone()),
+                view_id,
+            ));
             names.join("\n").into_bytes()
         }
         Node::PoolRules(pool) => shared
@@ -145,7 +161,7 @@ pub(crate) fn computed_bytes(
                     "models".to_string(),
                 ]);
             }
-            names.extend(generation_ids(state, callable));
+            names.extend(generation_ids(state, callable, view_id));
             names.join("\n").into_bytes()
         }
         Node::CallableCapabilities(callable) => {
@@ -155,7 +171,7 @@ pub(crate) fn computed_bytes(
         Node::Gen(_) => b"data\nevents\nctl\nstatus".to_vec(),
         Node::GenStatus(id) => {
             let generation = state.gens.get(id).ok_or(ErrorCode::NotFound)?;
-            generation_status_doc(id, generation).into_bytes()
+            generation_status_doc(&generation.id(), generation).into_bytes()
         }
         // clone, evaluate, decide, data, ctl, events are open/write/stream surfaces.
         _ => return Err(ErrorCode::Unsupported),
@@ -167,13 +183,13 @@ fn legacy(shared: &Shared, name: &str) -> Result<std::sync::Arc<Connection>, Err
     shared.legacy(name).ok_or(ErrorCode::NotFound)
 }
 
-fn generation_ids(state: &State, callable: &Callable) -> Vec<String> {
+fn generation_ids(state: &State, callable: &Callable, view_id: u64) -> Vec<String> {
     let key = callable.key();
     let mut ids: Vec<_> = state
         .gens
-        .iter()
-        .filter(|(_, generation)| generation.connection_name() == key)
-        .map(|(id, _)| id.clone())
+        .values()
+        .filter(|generation| generation.view_id == view_id && generation.connection_name() == key)
+        .map(|generation| generation.id())
         .collect();
     ids.sort();
     ids
@@ -204,17 +220,26 @@ fn callable_capabilities_doc(shared: &Shared, callable: &Callable) -> Result<Str
         return Err(ErrorCode::NotFound);
     };
     let pool = shared.pool(name).ok_or(ErrorCode::NotFound)?;
-    let (_, ordered) = crate::generation::pool_exec::order_pool(&pool, shared, false);
-    let mut generation = false;
+    let rules = pool.rules();
+    let mut capabilities = None;
     let mut decisions = false;
     let mut choice = false;
     let mut calibrated = false;
-    for candidate in &ordered.eligible {
+    for candidate in &rules.candidates {
+        if !rules.allow_cross_model_fallback
+            && Some(candidate.model.as_str()) != rules.primary_model()
+        {
+            continue;
+        }
         if let Some(connection) = shared
             .account(&candidate.account)
             .and_then(|account| account.call(&candidate.model))
         {
-            generation |= connection.generation_supported;
+            if connection.generation_supported {
+                capabilities = Some(capabilities.map_or(connection.capabilities, |caps| {
+                    intersect_capabilities(caps, connection.capabilities)
+                }));
+            }
             decisions |= connection.decisions_supported;
             choice |= connection.choice_evaluation;
             calibrated |= connection.decision_calibration == Some(CalibrationKind::Calibrated);
@@ -224,7 +249,7 @@ fn callable_capabilities_doc(shared: &Shared, callable: &Callable) -> Result<Str
         "version": 1,
         "connection": callable.display_name(),
         "provider": "pool",
-        "capabilities": null,
+        "capabilities": capabilities,
         "evaluation": { "choice_v1": choice },
         "decisions": {
             "v1": decisions,
@@ -235,7 +260,7 @@ fn callable_capabilities_doc(shared: &Shared, callable: &Callable) -> Result<Str
             }),
         },
         "calibrated_decisions": calibrated,
-        "generation": generation,
+        "generation": capabilities.is_some(),
     })))
 }
 
@@ -263,9 +288,46 @@ fn callable_meter_doc(shared: &Shared, callable: &Callable) -> Result<String, Er
         "connection": callable.display_name(),
         "pool": pool.name,
         "candidates": candidates,
-        "meter": {
-            "total_cost_microusd": null,
-            "currency": "USD",
-        },
+        "meter": pool.meter.snapshot(),
     })))
+}
+
+fn intersect_capabilities(
+    mut a: alan_llm::ProviderCapabilities,
+    b: alan_llm::ProviderCapabilities,
+) -> alan_llm::ProviderCapabilities {
+    macro_rules! intersect {
+        ($($field:ident),+ $(,)?) => { $(a.$field &= b.$field;)+ };
+    }
+    intersect!(
+        supports_streaming_text,
+        supports_streaming_tool_calls,
+        supports_provider_response_id,
+        supports_provider_response_status,
+        supports_reasoning_text,
+        supports_reasoning_signature,
+        supports_reasoning_effort_control,
+        supports_redacted_thinking,
+        supports_multimodal_input,
+        supports_document_input,
+        supports_cached_token_usage,
+        supports_server_managed_continuation,
+        supports_background_execution,
+        supports_retrieve_cancel,
+        supports_provider_compaction,
+    );
+    if a.instruction_role != b.instruction_role {
+        a.instruction_role = alan_llm::InstructionRole::System;
+    }
+    use alan_llm::CompatibilityTier::*;
+    a.compatibility_tier = match (a.compatibility_tier, b.compatibility_tier) {
+        (TierCBestEffortCompatible, _) | (_, TierCBestEffortCompatible) => {
+            TierCBestEffortCompatible
+        }
+        (TierBFullFidelityStateless, _) | (_, TierBFullFidelityStateless) => {
+            TierBFullFidelityStateless
+        }
+        _ => TierAFullFidelityStateful,
+    };
+    a
 }

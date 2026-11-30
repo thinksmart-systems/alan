@@ -487,3 +487,366 @@ async fn account_call_and_pool_are_duck_typed() {
         }
     }
 }
+
+struct AsyncHandshakeFailure(&'static str);
+
+#[async_trait::async_trait]
+impl LlmProvider for AsyncHandshakeFailure {
+    async fn generate_stream(
+        &mut self,
+        _: GenerationRequest,
+    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let reason = self.0;
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            tx.send(StreamChunk {
+                text: None,
+                thinking: None,
+                thinking_signature: None,
+                redacted_thinking: None,
+                usage: None,
+                provider_response_id: None,
+                provider_response_status: None,
+                sequence_number: None,
+                tool_call_delta: None,
+                is_finished: true,
+                finish_reason: Some(reason.into()),
+            })
+            .await
+            .unwrap();
+        });
+        Ok(rx)
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "async-handshake-failure"
+    }
+}
+
+#[tokio::test]
+async fn asynchronous_handshake_errors_fail_over_before_selection_and_meter_the_serving_connection()
+{
+    for reason in [
+        "stream_error:rate_limit",
+        "stream_error:unavailable",
+        "stream_error:credit_exhausted",
+        "stream_error:authentication",
+        "stream_error:connect",
+    ] {
+        let fs = pool_fs(
+            Box::new(AsyncHandshakeFailure(reason)),
+            ok_provider(),
+            false,
+        );
+        let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+            .await
+            .unwrap();
+        commit(&fs, &["pools", "coding", &id, "data"], Fid(2), REQUEST)
+            .await
+            .unwrap();
+        assert!(
+            drain_events(&fs, &["pools", "coding", &id, "events"], Fid(3))
+                .await
+                .contains("\"done\"")
+        );
+        let routing = read_routing_events(&fs, Fid(4)).await;
+        assert_eq!(
+            routing
+                .iter()
+                .map(|record| record["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["cooldown", "fallback", "selection"],
+            "{reason}: {routing:?}"
+        );
+        assert_eq!(routing[2]["account"], "acc2");
+        for (path, starts, tokens) in [
+            (vec!["pools", "coding", "meter"], 1, 2),
+            (vec!["accounts", "acc1", "call", "m1", "meter"], 0, 0),
+            (vec!["accounts", "acc2", "call", "m1", "meter"], 1, 2),
+        ] {
+            let meter = read_status(&fs, &path, Fid(5)).await;
+            assert_eq!(meter["meter"]["generation_starts"], starts);
+            assert_eq!(meter["meter"]["total_tokens"], tokens);
+        }
+        assert!(
+            read_status(&fs, &["pools", "coding", "capabilities"], Fid(6)).await["capabilities"]
+                .is_object()
+        );
+    }
+}
+
+#[tokio::test]
+async fn configured_primary_survives_pin_and_unavailability() {
+    let fs = pool_fs(ok_provider(), ok_provider(), false);
+    fs.register_account(
+        "other",
+        None,
+        None,
+        None,
+        None,
+        vec![("m2".into(), ok_provider())],
+    );
+    let rules = PoolRules::new(
+        PoolStrategy::QuotaAware,
+        vec![
+            Candidate::new("acc1", "m1"),
+            Candidate::new("other", "m2"),
+            Candidate::new("acc2", "m1"),
+        ],
+    );
+    fs.register_pool("coding", rules.clone().with_cross_model_fallback(true));
+    commit(&fs, &["pools", "coding", "ctl"], Fid(1), b"pin other")
+        .await
+        .unwrap();
+    let status = read_status(&fs, &["pools", "coding", "status"], Fid(2)).await;
+    assert_eq!(status["order"][0]["account"], "acc1");
+    assert_eq!(status["order"][1]["account"], "acc2");
+    assert_eq!(status["order"][2]["account"], "other");
+
+    fs.register_pool("coding", rules);
+    fs.record_cooldown(
+        "acc1",
+        alan_llm::ProviderFailureKind::RateLimited,
+        Duration::from_secs(30),
+        "test",
+    );
+    commit(&fs, &["accounts", "acc2", "ctl"], Fid(3), b"disable")
+        .await
+        .unwrap();
+    assert_eq!(
+        open_clone(&fs, &["pools", "coding", "clone"], Fid(4)).await,
+        Err(ErrorCode::NoAccess)
+    );
+    assert_eq!(
+        open_clone(&fs, &["accounts", "acc1", "call", "m1", "clone"], Fid(5)).await,
+        Err(ErrorCode::NoAccess)
+    );
+    assert_eq!(
+        open_clone(&fs, &["accounts", "acc2", "call", "m1", "clone"], Fid(6)).await,
+        Err(ErrorCode::NoAccess)
+    );
+}
+
+#[tokio::test]
+async fn quota_ranking_compares_matching_balances_and_window_bases() {
+    use alan_llm::quota::{AccountQuotaSnapshot, BalanceInfo, QuotaUnit, QuotaWindow};
+    use alan_llm::routing::ProviderPreset;
+
+    let fs = pool_fs(ok_provider(), ok_provider(), false);
+    fs.register_pool(
+        "coding",
+        PoolRules::new(
+            PoolStrategy::QuotaAware,
+            vec![Candidate::new("acc1", "m1"), Candidate::new("acc2", "m1")],
+        ),
+    );
+    let snapshot = |unit, remaining, balance, currency| {
+        let mut window = QuotaWindow::new("weekly");
+        window.unit = unit;
+        window.remaining = Some(remaining);
+        AccountQuotaSnapshot::reported(
+            ProviderPreset::OpenRouter,
+            vec![window],
+            BalanceInfo::reported(balance, currency),
+        )
+    };
+    fs.set_account_quota(
+        "acc1",
+        Some(snapshot(QuotaUnit::Tokens, 1_000_000., 1., "USD")),
+    );
+    fs.set_account_quota("acc2", Some(snapshot(QuotaUnit::Requests, 1., 2., "USD")));
+    let status = read_status(&fs, &["pools", "coding", "status"], Fid(1)).await;
+    assert_eq!(status["order"][0]["account"], "acc2");
+    fs.set_account_quota("acc2", Some(snapshot(QuotaUnit::Requests, 1., 2., "EUR")));
+    let status = read_status(&fs, &["pools", "coding", "status"], Fid(1)).await;
+    assert_eq!(status["order"][0]["account"], "acc1");
+    fs.set_account_quota("acc1", Some(snapshot(QuotaUnit::Requests, 0., 1., "USD")));
+    let status = read_status(&fs, &["pools", "coding", "status"], Fid(1)).await;
+    assert_eq!(status["order"][0]["account"], "acc2");
+}
+
+#[tokio::test]
+async fn invalid_pool_request_is_terminal_and_retired_operations_are_unreachable() {
+    let fs = pool_fs(ok_provider(), ok_provider(), false);
+    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+        .await
+        .unwrap();
+    let data = ["pools", "coding", &id, "data"];
+    assert_eq!(
+        commit(&fs, &data, Fid(2), br#"{"version":2,"messages":[]}"#).await,
+        Err(ErrorCode::BadRequest)
+    );
+    let status = read_status(&fs, &["pools", "coding", &id, "status"], Fid(3)).await;
+    assert_eq!(status["status"], "rejected");
+
+    let direct = open_clone(&fs, &["accounts", "acc1", "call", "m1", "clone"], Fid(4))
+        .await
+        .unwrap();
+    commit(
+        &fs,
+        &["accounts", "acc1", "call", "m1", &direct, "data"],
+        Fid(5),
+        REQUEST,
+    )
+    .await
+    .unwrap();
+    drain_events(
+        &fs,
+        &["accounts", "acc1", "call", "m1", &direct, "events"],
+        Fid(6),
+    )
+    .await;
+    let status = read_status(
+        &fs,
+        &["accounts", "acc1", "call", "m1", &direct, "status"],
+        Fid(7),
+    )
+    .await;
+    assert_eq!(status["provenance"]["actual_account"], "acc1");
+
+    commit(&fs, &["pools", "coding", "ctl"], Fid(8), b"pin acc1")
+        .await
+        .unwrap();
+    fs.record_cooldown(
+        "acc1",
+        alan_llm::ProviderFailureKind::AuthFailed,
+        Duration::from_secs(30),
+        "test",
+    );
+    fs.register_account(
+        "acc1",
+        None,
+        None,
+        None,
+        None,
+        vec![("m1".into(), ok_provider())],
+    );
+    assert!(fs.active_cooldowns().is_empty());
+    assert!(read_status(&fs, &["pools", "coding", "affinity"], Fid(9)).await["pin"].is_null());
+    assert_eq!(
+        fs.walk(
+            Fid::ROOT,
+            Fid(10),
+            &[
+                "accounts".into(),
+                "acc1".into(),
+                "call".into(),
+                "m1".into(),
+                direct
+            ]
+        )
+        .await,
+        Err(ErrorCode::NotFound)
+    );
+
+    assert!(fs.unregister_pool("coding"));
+    fs.register_pool(
+        "coding",
+        PoolRules::new(PoolStrategy::Ordered, vec![Candidate::new("acc1", "m1")]),
+    );
+    assert_eq!(
+        fs.walk(Fid::ROOT, Fid(11), &["pools".into(), "coding".into(), id])
+            .await,
+        Err(ErrorCode::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn direct_stream_cooldown_uses_the_account_id_and_does_not_emit_fallback() {
+    let fs = pool_fs(
+        Box::new(AsyncHandshakeFailure("stream_error:authentication")),
+        ok_provider(),
+        false,
+    );
+    let id = open_clone(&fs, &["accounts", "acc1", "call", "m1", "clone"], Fid(1))
+        .await
+        .unwrap();
+    commit(
+        &fs,
+        &["accounts", "acc1", "call", "m1", &id, "data"],
+        Fid(2),
+        REQUEST,
+    )
+    .await
+    .unwrap();
+    let events = drain_events(
+        &fs,
+        &["accounts", "acc1", "call", "m1", &id, "events"],
+        Fid(3),
+    )
+    .await;
+    assert!(events.contains("stream_error:authentication"));
+    let cooling = fs.active_cooldowns();
+    assert_eq!(
+        cooling.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["acc1"]
+    );
+    let routing = read_routing_events(&fs, Fid(4)).await;
+    assert_eq!(routing.len(), 1);
+    assert_eq!(routing[0]["kind"], "cooldown");
+    assert_eq!(routing[0]["account"], "acc1");
+}
+
+#[tokio::test]
+async fn fallback_rechecks_candidate_health_after_the_first_attempt() {
+    struct GatedFailure {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for GatedFailure {
+        async fn generate_stream(
+            &mut self,
+            request: GenerationRequest,
+        ) -> anyhow::Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            AsyncHandshakeFailure("stream_error:rate_limit")
+                .generate_stream(request)
+                .await
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "gated-failure"
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let fs = pool_fs(
+        Box::new(GatedFailure {
+            entered: entered.clone(),
+            release: release.clone(),
+        }),
+        ok_provider(),
+        false,
+    );
+    let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))
+        .await
+        .unwrap();
+    let path = ["pools", "coding", &id, "data"];
+    let operation = commit(&fs, &path, Fid(2), REQUEST);
+    let disable = async {
+        entered.notified().await;
+        commit(&fs, &["accounts", "acc2", "ctl"], Fid(3), b"disable")
+            .await
+            .unwrap();
+        release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(operation, disable)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err(ErrorCode::Io));
+    let routing = read_routing_events(&fs, Fid(4)).await;
+    assert_eq!(
+        routing
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["control", "cooldown"]
+    );
+}

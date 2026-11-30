@@ -10,7 +10,7 @@
 //! runtime/cooldowns.json# sanitized CooldownTable projections
 //! ```
 //!
-//! Legacy `<connections-dir>/connections.toml` migrates in once. Secret bytes
+//! Legacy `connections.toml` migrates in once. Secret bytes
 //! (API keys, OAuth tokens) never enter this tree; only opaque `credential_id`
 //! references do.
 
@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use crate::connection_profile::{ConnectionCredential, ConnectionProfile, ConnectionsFile};
 
 pub(crate) const STORE_VERSION: u32 = 1;
+const MIGRATION_COMPLETE: &str = ".migration-complete";
+const UNBOUND_CREDENTIALS: &str = "credentials.toml";
 pub(crate) const ACCOUNTS_DIR: &str = "accounts";
 pub(crate) const POOLS_DIR: &str = "pools";
 pub(crate) const ROLES_FILE: &str = "roles.toml";
@@ -46,6 +48,14 @@ impl RoleTarget {
         Self {
             target: target.into(),
         }
+    }
+
+    /// Construct an account bind from its raw provider model slug.
+    pub fn account_call(account: &str, model: &str) -> Self {
+        Self::new(format!(
+            "accounts/{account}/call/{}",
+            alan_llmfs::encode_model_id(model)
+        ))
     }
 
     /// The account/connection name a role targets, if it names an account call.
@@ -165,20 +175,90 @@ pub(crate) struct ConnectionStore {
     root: PathBuf,
 }
 
+/// Read-only view of the current Connection metadata sources.
+pub struct ConnectionStoreInspection {
+    directory: ConnectionStore,
+    legacy: PathBuf,
+    directory_metadata: bool,
+}
+
+impl ConnectionStoreInspection {
+    pub(crate) fn open(metadata_path: &Path) -> Result<Self> {
+        let store = ConnectionStore::root_for(metadata_path)?;
+        if store.is_initialized() {
+            return Ok(Self {
+                directory: store,
+                legacy: metadata_path.to_path_buf(),
+                directory_metadata: true,
+            });
+        }
+        let (existing, legacy) = store.pre_migration_sources(metadata_path)?;
+        let directory_metadata = existing.accounts_dir().exists()
+            || (!legacy.is_file() && existing.roles_path().is_file());
+        let directory = if directory_metadata
+            || existing.roles_path().exists()
+            || existing.pools_dir().exists()
+            || existing.runtime_dir().exists()
+        {
+            existing
+        } else {
+            store
+        };
+        Ok(Self {
+            directory,
+            legacy,
+            directory_metadata,
+        })
+    }
+
+    /// Directory containing routing diagnostics for the selected layout.
+    pub fn directory(&self) -> &Path {
+        self.directory.root()
+    }
+
+    /// Path supplying the account/profile metadata.
+    pub fn metadata_path(&self) -> &Path {
+        if self.directory_metadata {
+            self.directory()
+        } else {
+            &self.legacy
+        }
+    }
+
+    /// Read profile metadata without initializing the store or taking a write lock.
+    pub fn read_metadata(&self) -> Result<Option<ConnectionsFile>> {
+        if self.directory_metadata {
+            return self.directory.load_aggregate().map(Some);
+        }
+        let mut connections = ConnectionsFile::read_legacy(&self.legacy)?;
+        if let Some(connections) = connections.as_mut()
+            && self.directory.roles_path().exists()
+        {
+            apply_default_role(connections, &self.directory.read_roles()?);
+        }
+        Ok(connections)
+    }
+}
+
 impl ConnectionStore {
     /// Derive the store root from the legacy metadata path's parent directory.
     pub(crate) fn root_for(metadata_path: &Path) -> Result<Self> {
-        let root = metadata_path
+        let parent = metadata_path
             .parent()
-            .context("connection metadata path has no parent")?
-            .to_path_buf();
-        Ok(Self { root })
+            .context("connection metadata path has no parent")?;
+        let system = if parent.ends_with("services/connections") {
+            parent
+                .parent()
+                .and_then(Path::parent)
+                .context("legacy Connection Store has no system root")?
+        } else {
+            parent
+        };
+        Ok(Self {
+            root: system.join("connections"),
+        })
     }
 
-    #[allow(
-        dead_code,
-        reason = "consumed by the `alan pool` CLI store-root inspection"
-    )]
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
@@ -207,31 +287,139 @@ impl ConnectionStore {
         self.runtime_dir().join(COOLDOWNS_FILE)
     }
 
-    /// Whether the directory store has been initialized (roles.toml present).
     pub(crate) fn is_initialized(&self) -> bool {
-        self.roles_path().is_file()
+        self.root.join(MIGRATION_COMPLETE).is_file()
     }
 
-    /// One-shot migration from the legacy `connections.toml` aggregate.
-    ///
-    /// Returns `true` when a migration ran. The directory store is validated by
-    /// re-reading it before the legacy file is left in place as a mirror.
-    pub(crate) fn migrate_from_legacy(&self, legacy: &ConnectionsFile) -> Result<bool> {
+    fn pre_migration_sources(&self, metadata_path: &Path) -> Result<(Self, PathBuf)> {
+        let directory = if self.root.exists() {
+            self.clone()
+        } else {
+            Self {
+                root: metadata_path
+                    .parent()
+                    .context("legacy Connection Store has no parent")?
+                    .to_path_buf(),
+            }
+        };
+        let system_legacy = self.root.with_extension("toml");
+        let legacy = if system_legacy.is_file() {
+            system_legacy
+        } else {
+            metadata_path.to_path_buf()
+        };
+        Ok((directory, legacy))
+    }
+
+    /// Import the former store or a legacy aggregate under the metadata lock.
+    pub(crate) fn initialize(&self, metadata_path: &Path) -> Result<()> {
+        let _lock = crate::connection_profile::lock_metadata(metadata_path)?;
         if self.is_initialized() {
-            return Ok(false);
+            return Ok(());
         }
-        self.write_accounts(legacy)?;
-        let roles = default_roles(legacy);
-        self.write_roles(&roles)?;
-        // Validate: accounts and roles round-trip cleanly before success.
-        self.read_account_ids()
-            .context("validate migrated accounts")?;
-        self.read_roles().context("validate migrated roles")?;
-        Ok(true)
+        let system = self
+            .root
+            .parent()
+            .context("Connection Store has no system root")?;
+        let (existing, source) = self.pre_migration_sources(metadata_path)?;
+        let staged = tempfile::tempdir_in(system)?;
+        let stage = Self {
+            root: staged.path().to_path_buf(),
+        };
+        let existing_accounts = existing.accounts_dir().exists();
+        let mut connections = if existing_accounts {
+            Some(existing.load_aggregate()?)
+        } else {
+            ConnectionsFile::read_legacy(&source)?
+        };
+        if let Some(connections) = connections.as_mut() {
+            // Old metadata could embed credentials before endpoint validation was enforced.
+            for profile in connections.profiles.values_mut() {
+                if let Some(url) = profile.settings.get_mut("base_url")
+                    && alan_llmfs::validate_base_url(url).is_err()
+                    && let Some(clean) = alan_llmfs::sanitized_base_url(url)
+                {
+                    *url = clean;
+                }
+            }
+            stage.write_accounts(connections)?;
+        }
+        let roles = if existing.roles_path().is_file() {
+            existing.read_roles()?
+        } else {
+            connections.as_ref().map(default_roles).unwrap_or_default()
+        };
+        stage.write_roles(&roles)?;
+        if existing.pools_dir().exists() {
+            stage.write_pools(&existing.read_pools()?)?;
+        }
+        stage_runtime_file::<QuotaRecords>(&existing.quotas_path(), &stage.quotas_path())?;
+        stage_runtime_file::<CooldownRecords>(&existing.cooldowns_path(), &stage.cooldowns_path())?;
+        stage
+            .load_aggregate()
+            .context("verify staged Connection accounts and roles")?;
+        stage
+            .read_pools()
+            .context("verify staged Connection pools")?;
+        if self.root.exists() {
+            // Keep files already authored in the canonical store.
+            if !existing_accounts && stage.accounts_dir().exists() {
+                std::fs::rename(stage.accounts_dir(), self.accounts_dir())?;
+                std::fs::rename(
+                    stage.root.join(UNBOUND_CREDENTIALS),
+                    self.root.join(UNBOUND_CREDENTIALS),
+                )?;
+            }
+            if !self.roles_path().exists() {
+                self.write_roles(&roles)?;
+            }
+            self.load_aggregate()?;
+            self.read_pools()?;
+            write_atomic(&self.root.join(MIGRATION_COMPLETE), b"verified\n")?;
+        } else {
+            write_atomic(&stage.root.join(MIGRATION_COMPLETE), b"verified\n")?;
+            std::fs::File::open(&stage.root)?.sync_all()?;
+            std::fs::rename(&stage.root, &self.root)
+                .context("publish verified Connection Store")?;
+        }
+        std::fs::File::open(system)?.sync_all()?;
+        if source.is_file() {
+            let retired = source.with_extension("toml.migrated");
+            if !retired.exists() {
+                std::fs::rename(&source, retired).context("retire legacy Connection metadata")?;
+                if let Some(parent) = source.parent() {
+                    std::fs::File::open(parent)?.sync_all()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_aggregate(
+        &self,
+        connections: &ConnectionsFile,
+        previous: &ConnectionsFile,
+        set_default: bool,
+    ) -> Result<()> {
+        let mut roles = self.read_roles()?;
+        self.write_accounts(connections)?;
+        let previous_default = default_roles(previous).default;
+        let next_default = default_roles(connections).default;
+        if set_default || (roles.default == previous_default && previous_default != next_default) {
+            roles.default = next_default;
+            self.write_roles(&roles)?;
+        }
+        Ok(())
     }
 
     /// Write one `accounts/<id>.toml` per profile plus its opaque credential.
     pub(crate) fn write_accounts(&self, connections: &ConnectionsFile) -> Result<()> {
+        validate_keys(connections)?;
+        for profile in connections.profiles.values() {
+            if let Some(url) = profile.settings.get("base_url") {
+                alan_llmfs::validate_base_url(url)?;
+            }
+        }
         let dir = self.accounts_dir();
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create accounts dir {}", dir.display()))?;
@@ -249,6 +437,19 @@ impl ConnectionStore {
             };
             write_toml(&dir.join(format!("{id}.toml")), &account)?;
         }
+        let unbound = connections
+            .credentials
+            .iter()
+            .filter(|(id, _)| {
+                !connections
+                    .profiles
+                    .values()
+                    .any(|profile| profile.credential_id.as_ref() == Some(*id))
+            })
+            .map(|(id, credential)| (id.clone(), credential.clone()))
+            .collect::<BTreeMap<_, _>>();
+        write_toml(&self.root.join(UNBOUND_CREDENTIALS), &unbound)?;
+
         // Remove accounts whose profiles disappeared.
         let keep: std::collections::BTreeSet<&str> =
             connections.profiles.keys().map(String::as_str).collect();
@@ -256,28 +457,12 @@ impl ConnectionStore {
         Ok(())
     }
 
-    /// Read the account ids currently present in the store.
-    pub(crate) fn read_account_ids(&self) -> Result<Vec<String>> {
-        let dir = self.accounts_dir();
-        let mut ids = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return Ok(ids);
-        };
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("toml")
-                && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
-            {
-                ids.push(stem.to_string());
-            }
-        }
-        ids.sort();
-        Ok(ids)
-    }
-
     /// Write `pools/<id>.toml` documents.
     #[allow(dead_code, reason = "consumed by the `alan pool` CLI authoring path")]
     pub(crate) fn write_pools(&self, pools: &BTreeMap<String, PoolFile>) -> Result<()> {
+        for (id, pool) in pools {
+            validate_pool(id, pool)?;
+        }
         let dir = self.pools_dir();
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create pools dir {}", dir.display()))?;
@@ -293,7 +478,7 @@ impl ConnectionStore {
     pub(crate) fn read_pools(&self) -> Result<BTreeMap<String, PoolFile>> {
         let dir = self.pools_dir();
         let mut pools = BTreeMap::new();
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Some(entries) = read_dir(&dir)? else {
             return Ok(pools);
         };
         for entry in entries {
@@ -305,6 +490,11 @@ impl ConnectionStore {
                 .with_context(|| format!("read pool {}", path.display()))?;
             let pool: PoolFile = toml::from_str(&content)
                 .with_context(|| format!("parse pool {}", path.display()))?;
+            let stem = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .context("invalid pool filename")?;
+            validate_pool(stem, &pool)?;
             pools.insert(pool.id.clone(), pool);
         }
         Ok(pools)
@@ -317,16 +507,14 @@ impl ConnectionStore {
     pub(crate) fn read_roles(&self) -> Result<RolesFile> {
         let content = std::fs::read_to_string(self.roles_path())
             .with_context(|| format!("read roles {}", self.roles_path().display()))?;
-        toml::from_str(&content).context("parse roles.toml")
+        let roles: RolesFile = toml::from_str(&content).context("parse roles.toml")?;
+        anyhow::ensure!(roles.version == STORE_VERSION, "unsupported roles version");
+        Ok(roles)
     }
 
     /// Load roles, defaulting to an empty set when the store is absent.
     pub(crate) fn load_roles(&self) -> RolesFile {
-        if self.is_initialized() {
-            self.read_roles().unwrap_or_default()
-        } else {
-            RolesFile::default()
-        }
+        self.read_roles().unwrap_or_default()
     }
 
     pub(crate) fn write_quotas(&self, quotas: &QuotaRecords) -> Result<()> {
@@ -349,18 +537,16 @@ impl ConnectionStore {
         read_json(&self.cooldowns_path()).unwrap_or_default()
     }
 
-    /// Reconstruct the legacy `ConnectionsFile` aggregate from the directory store.
-    ///
-    /// Used when the legacy `connections.toml` mirror is absent but the directory
-    /// store is initialized (the directory store is the durable owner).
+    /// Reconstruct the profile API's aggregate from the authoritative directory.
     pub(crate) fn load_aggregate(&self) -> Result<ConnectionsFile> {
         let mut aggregate = ConnectionsFile::default();
         let dir = self.accounts_dir();
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return Ok(aggregate);
-        };
+        if let Some(content) = read_optional(&self.root.join(UNBOUND_CREDENTIALS))? {
+            aggregate.credentials =
+                toml::from_str(&content).context("parse unbound credentials")?;
+        }
         let mut paths = Vec::new();
-        for entry in entries {
+        for entry in read_dir(&dir)?.into_iter().flatten() {
             let path = entry?.path();
             if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
                 paths.push(path);
@@ -372,45 +558,39 @@ impl ConnectionStore {
                 .with_context(|| format!("read account {}", path.display()))?;
             let account: AccountFile = toml::from_str(&content)
                 .with_context(|| format!("parse account {}", path.display()))?;
-            if let Some(credential) = account.credential.clone()
+            anyhow::ensure!(
+                account.version == STORE_VERSION
+                    && path.file_stem().and_then(|stem| stem.to_str()) == Some(&account.id),
+                "invalid account id or version"
+            );
+            if let Some(credential) = account.credential
                 && let Some(credential_id) = account.profile.credential_id.clone()
+                && let Some(previous) = aggregate
+                    .credentials
+                    .insert(credential_id, credential.clone())
             {
-                aggregate.credentials.insert(credential_id, credential);
+                anyhow::ensure!(previous == credential, "conflicting credential metadata");
             }
             aggregate.profiles.insert(account.id, account.profile);
         }
-        let roles = self.load_roles();
-        aggregate.default_profile = roles
-            .default
-            .as_ref()
-            .and_then(RoleTarget::account)
-            .filter(|account| aggregate.profiles.contains_key(*account))
-            .map(str::to_string);
-        Ok(aggregate)
-    }
-
-    /// Keep `roles.toml`'s `default` bind in sync with the aggregate default.
-    ///
-    /// Explicit `system1`/`system2` binds are preserved; only `default` is derived.
-    pub(crate) fn sync_roles_default(&self, connections: &ConnectionsFile) -> Result<()> {
-        let mut roles = if self.is_initialized() {
+        validate_keys(&aggregate)?;
+        let roles = if self.roles_path().exists() {
             self.read_roles()?
         } else {
             RolesFile::default()
         };
-        roles.default = connections
-            .default_profile
-            .as_deref()
-            .and_then(|profile_id| connections.profiles.get(profile_id))
-            .map(|profile| {
-                let model = profile.settings.get("model").cloned().unwrap_or_default();
-                RoleTarget::new(format!(
-                    "accounts/{}/call/{model}",
-                    connections.default_profile.as_deref().unwrap_or_default()
-                ))
-            });
-        self.write_roles(&roles)
+        apply_default_role(&mut aggregate, &roles);
+        Ok(aggregate)
     }
+}
+
+fn apply_default_role(aggregate: &mut ConnectionsFile, roles: &RolesFile) {
+    aggregate.default_profile = roles
+        .default
+        .as_ref()
+        .and_then(RoleTarget::account)
+        .filter(|account| aggregate.profiles.contains_key(*account))
+        .map(str::to_string);
 }
 
 /// Derive `roles.toml` bindings from a migrated aggregate.
@@ -422,16 +602,44 @@ pub(crate) fn default_roles(connections: &ConnectionsFile) -> RolesFile {
     if let Some(profile_id) = connections.default_profile.as_deref()
         && let Some(profile) = connections.profiles.get(profile_id)
     {
-        let model = profile.settings.get("model").cloned().unwrap_or_default();
-        roles.default = Some(RoleTarget::new(format!(
-            "accounts/{profile_id}/call/{model}"
-        )));
+        let settings = crate::connection_profile::normalize_profile_settings(
+            profile.provider,
+            &profile.settings,
+        );
+        let model = settings
+            .get("model")
+            .map(String::as_str)
+            .unwrap_or_default();
+        roles.default = Some(RoleTarget::account_call(profile_id, model));
     }
     roles
 }
 
-fn write_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+fn stage_runtime_file<T>(source: &Path, target: &Path) -> Result<()>
+where
+    T: Serialize + for<'de> Deserialize<'de> + PartialEq,
+{
+    if let Some(content) = read_optional(source)? {
+        let value: T = serde_json::from_str(&content)
+            .with_context(|| format!("parse {}", source.display()))?;
+        write_json(target, &value)?;
+        anyhow::ensure!(
+            read_json::<T>(target)? == value,
+            "runtime Connection metadata did not round trip"
+        );
+    }
+    Ok(())
+}
+
+fn write_toml<T: Serialize + for<'de> Deserialize<'de> + PartialEq>(
+    path: &Path,
+    value: &T,
+) -> Result<()> {
     let rendered = toml::to_string_pretty(value).context("encode toml")?;
+    anyhow::ensure!(
+        &toml::from_str::<T>(&rendered)? == value,
+        "Connection metadata did not round trip"
+    );
     write_atomic(path, rendered.as_bytes())
 }
 
@@ -458,11 +666,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     staged
         .persist(path)
         .with_context(|| format!("replace {}", path.display()))?;
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
 fn remove_stale(dir: &Path, keep: &std::collections::BTreeSet<&str>) -> Result<()> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Some(entries) = read_dir(dir)? else {
         return Ok(());
     };
     for entry in entries {
@@ -474,8 +683,57 @@ fn remove_stale(dir: &Path, keep: &std::collections::BTreeSet<&str>) -> Result<(
             continue;
         };
         if !keep.contains(stem) {
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path).context("remove retired Connection metadata")?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_keys(connections: &ConnectionsFile) -> Result<()> {
+    for id in connections
+        .profiles
+        .keys()
+        .chain(connections.credentials.keys())
+        .chain(
+            connections
+                .profiles
+                .values()
+                .filter_map(|profile| profile.credential_id.as_ref()),
+        )
+    {
+        super::validate_id(id)?;
+    }
+    Ok(())
+}
+
+fn validate_pool(id: &str, pool: &PoolFile) -> Result<()> {
+    super::validate_id(id)?;
+    anyhow::ensure!(
+        pool.id == id && pool.version == STORE_VERSION,
+        "invalid pool id or version"
+    );
+    anyhow::ensure!(
+        alan_llmfs::PoolStrategy::from_name(&pool.strategy).is_some(),
+        "invalid pool strategy"
+    );
+    for candidate in &pool.candidates {
+        super::validate_id(&candidate.account)?;
+    }
+    Ok(())
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn read_dir(path: &Path) -> Result<Option<std::fs::ReadDir>> {
+    match std::fs::read_dir(path) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
 }

@@ -55,7 +55,7 @@ impl Account {
     ) -> Self {
         self.preset = preset;
         self.driver = driver;
-        self.base_url = base_url;
+        self.base_url = base_url.as_deref().and_then(sanitized_base_url);
         self.credential_ref = credential_ref;
         self
     }
@@ -191,5 +191,92 @@ impl Account {
             "account": self.name,
             "cooldown": body,
         }))
+    }
+}
+
+fn secret_query_key(key: &str) -> bool {
+    let key: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    matches!(
+        key.as_str(),
+        "key" | "auth" | "authorization" | "bearer" | "signature" | "sig" | "credential" | "code"
+    ) || [
+        "apikey",
+        "accesskey",
+        "subscriptionkey",
+        "privatekey",
+        "token",
+        "secret",
+        "password",
+        "credential",
+        "signature",
+    ]
+    .iter()
+    .any(|part| key.contains(part))
+}
+
+/// Check that a provider endpoint is an HTTP(S) URL with no embedded credentials.
+pub fn validate_base_url(value: &str) -> anyhow::Result<()> {
+    let url = parse_base_url(value).ok_or_else(|| anyhow::anyhow!("invalid provider base_url"))?;
+    anyhow::ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && !url.query_pairs().any(|(key, _)| secret_query_key(&key)),
+        "provider base_url must not contain credentials"
+    );
+    Ok(())
+}
+
+/// Project an existing endpoint without credentials or a fragment.
+pub fn sanitized_base_url(value: &str) -> Option<String> {
+    let mut url = parse_base_url(value)?;
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    if url.query_pairs().any(|(key, _)| secret_query_key(&key)) {
+        let pairs: Vec<_> = url
+            .query_pairs()
+            .filter(|(key, _)| !secret_query_key(key))
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        url.set_query(None);
+        if !pairs.is_empty() {
+            url.query_pairs_mut().extend_pairs(pairs);
+        }
+    }
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+fn parse_base_url(value: &str) -> Option<url::Url> {
+    let url = url::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.has_host()).then_some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_urls_reject_encoded_secrets_and_sanitize_existing_metadata() {
+        let base = "https://private-user:secret@example.test/v1?api%5Fkey=secret&version=2#private";
+        assert!(validate_base_url(base).is_err());
+        assert_eq!(
+            sanitized_base_url(base).as_deref(),
+            Some("https://example.test/v1?version=2")
+        );
+        for url in [
+            "https://example.test/v1?X-Amz-Security-Token=secret",
+            "https://example.test/v1?access-token=secret",
+            "https://user@example.test/v1",
+        ] {
+            assert!(validate_base_url(url).is_err());
+        }
+        assert!(validate_base_url("https://example.test/v1?api-version=2").is_ok());
+        let account = Account::new("test").with_metadata(None, None, Some(base.into()), None);
+        let doc = account.info_doc();
+        assert!(!doc.contains("secret") && !doc.contains("private"));
     }
 }

@@ -27,8 +27,10 @@ use alan_ap::{ErrorCode, Fid, OpenMode, Qid, Stream};
 use alan_llm::{CalibrationKind, LlmProvider, ProviderModel};
 
 mod accounts;
+pub use accounts::{sanitized_base_url, validate_base_url};
 mod connection;
 mod ctl;
+pub use ctl::RuntimeCommand;
 mod drivers;
 mod events;
 mod generation;
@@ -37,12 +39,13 @@ mod projection;
 mod provider_catalog;
 mod request_wire;
 mod resolve;
+pub use resolve::encode_model_id;
 mod routing;
 mod server;
 mod state;
 mod tree;
 
-pub use routing::{Candidate, PoolRules, PoolStrategy};
+pub use routing::{Candidate, CooldownEntry, PoolRules, PoolStrategy};
 
 use connection::Connection;
 use generation::{Generation, abort_generation};
@@ -137,7 +140,8 @@ impl LlmFid {
 pub(crate) struct State {
     pub(crate) gens: HashMap<String, Arc<Generation>>,
     fids: HashMap<(u64, Fid), LlmFid>,
-    next_gen: u64,
+    projection_versions: StdMutex<HashMap<String, (Vec<u8>, u32)>>,
+    next_gen: HashMap<u64, u64>,
     next_view: u64,
     /// Version of directory listings, bumped when a Generation is allocated.
     listing_version: u32,
@@ -157,7 +161,7 @@ impl State {
                 .get(id)
                 .map(|generation| generation.version())
                 .unwrap_or(0),
-            Node::AccountInfo(a) | Node::AccountQuota(a) | Node::AccountCooldown(a) => shared
+            Node::AccountInfo(a) | Node::AccountQuota(a) => shared
                 .account(a)
                 .map(|account| account.info_version())
                 .unwrap_or(self.listing_version),
@@ -165,18 +169,33 @@ impl State {
                 .account(a)
                 .map(|account| account.models_version())
                 .unwrap_or(self.listing_version),
-            Node::Pool(p) | Node::PoolRules(p) | Node::PoolStatus(p) | Node::PoolAffinity(p) => {
-                shared
-                    .pool(p)
-                    .map(|pool| pool.version())
-                    .unwrap_or(self.listing_version)
+            Node::AccountCooldown(_)
+            | Node::PoolStatus(_)
+            | Node::PoolAffinity(_)
+            | Node::CallableMeter(Callable::Pool(_)) => {
+                let bytes =
+                    projection::computed_bytes(self, shared, node, None, 0).unwrap_or_default();
+                let mut versions = self.projection_versions.lock().unwrap();
+                let entry = versions
+                    .entry(key.clone())
+                    .or_insert_with(|| (Vec::new(), self.listing_version));
+                if entry.0 != bytes {
+                    *entry = (bytes, entry.1.wrapping_add(1));
+                }
+                entry.1
             }
+            Node::Pool(_) | Node::PoolRules(_) => self.listing_version,
             Node::CallableMeter(callable) => match callable {
                 Callable::Connection(name) => shared
                     .legacy(name)
-                    .map(|connection| connection.meter_version())
+                    .map(|connection| connection.meter.meter_version())
                     .unwrap_or(self.listing_version),
-                _ => self.listing_version,
+                Callable::AccountCall { account, model } => shared
+                    .account(account)
+                    .and_then(|account| account.call(model))
+                    .map(|connection| connection.meter.meter_version())
+                    .unwrap_or(self.listing_version),
+                Callable::Pool(_) => unreachable!(),
             },
             Node::ConnectionModels(name) => shared
                 .legacy(name)
@@ -231,7 +250,8 @@ impl LlmFs {
             state: Arc::new(StdMutex::new(State {
                 gens: HashMap::new(),
                 fids: HashMap::new(),
-                next_gen: 0,
+                projection_versions: StdMutex::new(HashMap::new()),
+                next_gen: HashMap::new(),
                 next_view: 1,
                 listing_version: 0,
             })),
@@ -249,6 +269,13 @@ impl LlmFs {
         } else {
             HashSet::new()
         };
+        let mut view = self.operation_view();
+        view.allowed_connections = Some(Arc::new(allowed_connections));
+        view
+    }
+
+    /// Share the routing registry with a separate mount's operation namespace.
+    pub fn operation_view(&self) -> Self {
         let view_id = {
             let mut state = self.state.lock().unwrap();
             let view_id = state.next_view;
@@ -261,7 +288,7 @@ impl LlmFs {
         Self {
             state: self.state.clone(),
             shared: self.shared.clone(),
-            allowed_connections: Some(Arc::new(allowed_connections)),
+            allowed_connections: self.allowed_connections.clone(),
             view_id,
         }
     }
@@ -274,9 +301,9 @@ impl LlmFs {
         if self.connection_visible(&name)
             && let Some(connection) = self.shared.legacy(&name)
         {
-            snapshot.shared.insert_legacy(name, connection);
+            snapshot.shared.insert_legacy(name.clone(), connection);
         }
-        snapshot
+        snapshot.connection_view(name)
     }
 
     /// Whether a visible captured callable supports the finite-choice operation.
@@ -486,33 +513,91 @@ impl LlmFs {
                 )),
             );
         }
+        let mut state = self.state.lock().unwrap();
+        if self.shared.remove_account(account) {
+            retire_operations(&mut state, |generation| generation.uses_account(account));
+        }
         self.shared.insert_account(Arc::new(entry));
-        self.state.lock().unwrap().listing_version += 1;
+        state.listing_version += 1;
+    }
+
+    /// Add a discovered model to an existing account while preserving live routing state.
+    pub fn add_account_model(&self, account: &str, model: &str, provider: Box<dyn LlmProvider>) {
+        let mut state = self.state.lock().unwrap();
+        let Some(account) = self.shared.account(account) else {
+            return;
+        };
+        if account.call(model).is_some() {
+            return;
+        }
+        let provider_name = provider.provider_name().to_string();
+        let capabilities = provider_catalog::provider_capabilities_for_name(&provider_name);
+        account.insert_call(
+            model,
+            Arc::new(Connection::new(
+                provider_name,
+                Some(model.to_string()),
+                account.credential_ref.clone(),
+                capabilities,
+                ConnectionLimits::default(),
+                provider,
+            )),
+        );
+        state.listing_version += 1;
     }
 
     /// Register (or replace) a routing pool.
     pub fn register_pool(&self, name: &str, rules: routing::PoolRules) {
+        let mut state = self.state.lock().unwrap();
+        if self.shared.remove_pool(name) {
+            retire_operations(&mut state, |generation| {
+                generation.pool_name().as_deref() == Some(name)
+            });
+        }
         self.shared
             .insert_pool(Arc::new(pools::Pool::new(name, rules)));
-        self.state.lock().unwrap().listing_version += 1;
+        state.listing_version += 1;
+    }
+
+    /// Keep an unchanged pool live when refreshing persisted registrations.
+    pub fn refresh_pool(&self, name: &str, rules: routing::PoolRules) {
+        if self
+            .shared
+            .pool(name)
+            .is_some_and(|pool| pool.rules() == rules)
+        {
+            return;
+        }
+        self.register_pool(name, rules);
     }
 
     /// Remove an account and its callables.
     pub fn unregister_account(&self, account: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
         let removed = self.shared.remove_account(account);
         if removed {
-            self.state.lock().unwrap().listing_version += 1;
+            retire_operations(&mut state, |generation| generation.uses_account(account));
+            state.listing_version += 1;
         }
         removed
     }
 
     /// Remove a pool.
     pub fn unregister_pool(&self, pool: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
         let removed = self.shared.remove_pool(pool);
         if removed {
-            self.state.lock().unwrap().listing_version += 1;
+            retire_operations(&mut state, |generation| {
+                generation.pool_name().as_deref() == Some(pool)
+            });
+            state.listing_version += 1;
         }
         removed
+    }
+
+    /// Whether an account is currently published in this view.
+    pub fn has_account(&self, account: &str) -> bool {
+        self.connection_visible(account) && self.shared.account(account).is_some()
     }
 
     /// Set an account's quota snapshot (honest `unknown` when `None`).
@@ -526,6 +611,26 @@ impl LlmFs {
         };
         entry.set_quota(snapshot);
         true
+    }
+
+    /// Attach the Connection Service as the consumer of bounded control work.
+    pub fn attach_runtime_commands(
+        &self,
+        capacity: usize,
+    ) -> tokio::sync::mpsc::Receiver<RuntimeCommand> {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+        *self.shared.commands.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// Subscribe to coalesced cooldown changes.
+    pub fn cooldown_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.shared.cooldowns.changes.subscribe()
+    }
+
+    /// Capture current cooldown deadlines for the Connection Service.
+    pub fn active_cooldowns(&self) -> std::collections::BTreeMap<String, CooldownEntry> {
+        self.shared.cooldowns.snapshot()
     }
 
     /// Record a cooldown for an account (used by callers and tests).
@@ -548,12 +653,37 @@ enum Len {
     Events(Stream),
 }
 
-fn reap_terminal_generations(state: &mut State, connection: &str) {
+impl Drop for LlmFs {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        state.fids.retain(|(view, _), _| *view != self.view_id);
+        state.next_gen.remove(&self.view_id);
+        retire_operations(&mut state, |operation| operation.view_id == self.view_id);
+    }
+}
+
+fn retire_operations(state: &mut State, matches: impl Fn(&Generation) -> bool) {
+    state.gens.retain(|_, generation| {
+        if !matches(generation) {
+            return true;
+        }
+        generation.schedule_abort();
+        false
+    });
+}
+
+fn operation_key(view_id: u64, id: &str) -> String {
+    format!("{view_id}:{id}")
+}
+
+fn reap_terminal_generations(state: &mut State, connection: &str, view_id: u64) {
     let mut terminal_generations = state
         .gens
         .iter()
         .filter(|(_, generation)| {
-            generation.connection_name() == connection && generation.is_terminal()
+            generation.view_id == view_id
+                && generation.connection_name() == connection
+                && generation.is_terminal()
         })
         .map(|(id, generation)| (id.clone(), generation.sequence()))
         .collect::<Vec<_>>();

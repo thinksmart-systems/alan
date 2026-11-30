@@ -59,6 +59,7 @@ pub fn validate_provider_package_for_profile(
     let export = record
         .provider_export
         .with_context(|| format!("package `{package_id}` lacks a provider adapter export"))?;
+    alan_llmfs::validate_base_url(&export.default_base_url)?;
     let expected_provider = protocol_to_llm_provider(&export.protocol)?;
     ensure!(
         expected_provider == profile.provider,

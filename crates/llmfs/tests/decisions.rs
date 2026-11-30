@@ -887,3 +887,6 @@ async fn decision_limits_and_meter_are_independent_of_generations_and_evaluation
     );
     fs.clunk(Fid(11)).await.unwrap();
 }
+
+#[path = "decisions/pool.rs"]
+mod pool;

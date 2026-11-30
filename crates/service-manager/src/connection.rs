@@ -189,6 +189,7 @@ pub struct ConnectionService {
     package_service: Arc<Mutex<Option<Arc<crate::PackageService>>>>,
     catalog_cache_lock: Arc<Mutex<()>>,
     closed: Arc<AtomicBool>,
+    quota_worker: Mutex<Option<quota::QuotaWorker>>,
     temporary_store: Option<crate::temporary_store::TemporaryStore>,
 }
 
@@ -255,14 +256,11 @@ impl LlmProvider for ConnectionLlmProvider {
 
 impl ConnectionService {
     pub fn open(bindings: &ConnectionStoreBindings) -> Result<Arc<Self>> {
-        let (connections, _) = ConnectionsFile::load_from_path(&bindings.metadata_path)?;
-        // One-shot migration from the legacy `connections.toml` aggregate into the
-        // directory-backed store. Legacy stays in place as a compatibility mirror
-        // (downstream crates keep reading it until Slice 5).
         let store = store::ConnectionStore::root_for(&bindings.metadata_path)?;
         store
-            .migrate_from_legacy(&connections)
-            .context("migrate legacy connections.toml to directory store")?;
+            .initialize(&bindings.metadata_path)
+            .context("initialize directory-backed Connection Store")?;
+        let connections = store.load_aggregate()?;
         let validation = connections
             .profiles
             .keys()
@@ -284,6 +282,7 @@ impl ConnectionService {
             package_service: Arc::new(Mutex::new(None)),
             catalog_cache_lock: Arc::new(Mutex::new(())),
             closed: Arc::new(AtomicBool::new(false)),
+            quota_worker: Mutex::new(None),
             temporary_store: None,
         }))
     }
@@ -306,6 +305,7 @@ impl ConnectionService {
             package_service: Arc::new(Mutex::new(None)),
             catalog_cache_lock: Arc::new(Mutex::new(())),
             closed: Arc::new(AtomicBool::new(false)),
+            quota_worker: Mutex::new(None),
             temporary_store: None,
         })
     }
@@ -314,6 +314,7 @@ impl ConnectionService {
         let temporary = crate::temporary_store::TemporaryStore::new("connection")?;
         let metadata_path = temporary.path().join("connections.toml");
         let store = store::ConnectionStore::root_for(&metadata_path)?;
+        store.initialize(&metadata_path)?;
         Ok(Arc::new(Self {
             metadata_path: Some(metadata_path),
             store: Some(store),
@@ -330,6 +331,7 @@ impl ConnectionService {
             package_service: Arc::new(Mutex::new(None)),
             catalog_cache_lock: Arc::new(Mutex::new(())),
             closed: Arc::new(AtomicBool::new(false)),
+            quota_worker: Mutex::new(None),
             temporary_store: Some(temporary),
         }))
     }
@@ -360,21 +362,6 @@ impl ConnectionService {
         Arc::new(FlatServiceFs::new(self.clone()))
     }
 
-    /// Materialize the directory-backed store as the durable owner of Connection
-    /// metadata. Legacy `connections.toml` remains a compatibility mirror for
-    /// downstream crates until Slice 5.
-    fn materialize_store(&self, connections: &ConnectionsFile) {
-        let Some(store) = self.store.as_ref() else {
-            return;
-        };
-        if let Err(error) = store.write_accounts(connections) {
-            tracing::warn!(%error, "failed to materialize Connection accounts store");
-        }
-        if let Err(error) = store.sync_roles_default(connections) {
-            tracing::warn!(%error, "failed to materialize Connection roles store");
-        }
-    }
-
     /// Role bindings projected from `roles.toml` (empty when unbound).
     pub fn role_bindings(&self) -> store::RolesFile {
         self.store
@@ -388,7 +375,7 @@ impl ConnectionService {
     /// The Host factory resolves credentials behind its adapter boundary. Only
     /// ready profile identifiers and provider clients enter the Alan OS tree.
     pub async fn attach_callable_registry(
-        &self,
+        self: &Arc<Self>,
         llmfs: Arc<alan_llmfs::LlmFs>,
         factory: Arc<dyn LlmClientFactory>,
         base_config: Config,
@@ -397,7 +384,7 @@ impl ConnectionService {
         let mut callables = self.callables.lock().await;
         ensure!(callables.is_none(), "callable registry is already attached");
         *callables = Some(CallableRegistry {
-            llmfs,
+            llmfs: llmfs.clone(),
             factory,
             base_config,
             bootstrap,
@@ -412,6 +399,8 @@ impl ConnectionService {
         });
         drop(callables);
         self.refresh_callables().await;
+        self.restore_runtime_cooldowns().await;
+        self.start_quota_worker(llmfs);
         Ok(())
     }
 
@@ -432,18 +421,9 @@ impl ConnectionService {
 
     /// Refresh shared metadata and its callable projection at an operation boundary.
     pub async fn refresh(&self) -> Result<()> {
-        if let Some(metadata_path) = &self.metadata_path {
+        if let Some(store) = &self.store {
             let mut state = self.state.lock().unwrap();
-            // The directory store is the durable owner; when the legacy mirror is
-            // absent (fresh deployment, or after it is retired in Slice 5) the
-            // aggregate is reconstructed from `accounts/` + `roles.toml`.
-            let connections = if metadata_path.exists() {
-                ConnectionsFile::load_from_path(metadata_path)?.0
-            } else if let Some(store) = self.store.as_ref().filter(|store| store.is_initialized()) {
-                store.load_aggregate()?
-            } else {
-                ConnectionsFile::default()
-            };
+            let connections = store.load_aggregate()?;
             if connections != state.connections {
                 state.replace_connections(connections);
             }
@@ -587,6 +567,7 @@ impl ConnectionService {
             let mut committed = self.state.lock().unwrap();
             let mut state = committed.clone();
             let mut persist = false;
+            let mut explicit_default = false;
             let mut refresh = false;
             match command {
                 ConnectionCommand::ReplaceMetadata {
@@ -634,11 +615,13 @@ impl ConnectionService {
                             .supports_generation(),
                         "evaluation-only profile cannot be the generation default"
                     );
+                    explicit_default = true;
                     state.connections.default_profile = Some(profile_id);
                     persist = true;
                     refresh = true;
                 }
                 ConnectionCommand::ClearDefault => {
+                    explicit_default = true;
                     state.connections.default_profile = None;
                     persist = true;
                     refresh = true;
@@ -687,13 +670,17 @@ impl ConnectionService {
             let save_result = match (persist, &self.metadata_path) {
                 (true, Some(metadata_path)) => state
                     .connections
-                    .save_if_unchanged(metadata_path, &committed.connections)
+                    .save_directory_if_unchanged(
+                        metadata_path,
+                        &committed.connections,
+                        explicit_default
+                            || (state.connections.default_profile.is_some()
+                                && state.connections.default_profile
+                                    != committed.connections.default_profile),
+                    )
                     .context("persist Connection Service metadata"),
                 _ => Ok(()),
             };
-            if persist && save_result.is_ok() {
-                self.materialize_store(&state.connections);
-            }
             let published = self.publish_saved_state(&mut committed, state, &save_result);
             (refresh && published, save_result)
         };
@@ -729,202 +716,6 @@ impl ConnectionService {
             committed.replace_connections(on_disk);
         }
         true
-    }
-
-    async fn refresh_callables(&self) {
-        let mut callables = self.callables.lock().await;
-        let (connections, pending_profiles, native_status) = {
-            let state = self.state.lock().unwrap();
-            (
-                state.connections.clone(),
-                state
-                    .requests
-                    .values()
-                    .map(|request| request.profile_id.clone())
-                    .collect::<BTreeSet<_>>(),
-                state.native_status.clone(),
-            )
-        };
-
-        let packages = self.package_service();
-        let mut validation = BTreeMap::new();
-        let mut ready_profiles = BTreeMap::new();
-        for (profile_id, profile) in &connections.profiles {
-            let status = if pending_profiles.contains(profile_id) {
-                "pending"
-            } else if provider_packages::validate_provider_package_for_profile(
-                packages.as_deref(),
-                profile,
-            )
-            .is_err()
-            {
-                "unavailable"
-            } else {
-                match native_status.get(profile_id).map(String::as_str) {
-                    Some("logged_out") => "logged_out",
-                    Some("failed" | "unavailable") => "unavailable",
-                    _ => {
-                        ready_profiles.insert(profile_id.clone(), profile.clone());
-                        "unavailable"
-                    }
-                }
-            };
-            validation.insert(profile_id.clone(), status.to_string());
-        }
-
-        let Some(registry) = callables.as_mut() else {
-            self.state.lock().unwrap().validation = validation;
-            return;
-        };
-
-        let stale_profiles = registry
-            .published_profiles
-            .iter()
-            .filter_map(|(profile_id, published)| {
-                (ready_profiles.get(profile_id) != Some(published)).then_some(profile_id.clone())
-            })
-            .collect::<Vec<_>>();
-        for profile_id in stale_profiles {
-            registry.llmfs.unregister_connection(&profile_id).await;
-            registry.llmfs.unregister_account(&profile_id);
-            registry.published_profiles.remove(&profile_id);
-            registry.published_catalogs.remove(&profile_id);
-            registry.published_accounts.remove(&profile_id);
-        }
-
-        let stale_fallbacks = registry
-            .published_fallbacks
-            .iter()
-            .filter(|name| connections.profiles.contains_key(*name))
-            .cloned()
-            .collect::<Vec<_>>();
-        for name in stale_fallbacks {
-            registry.llmfs.unregister_connection(&name).await;
-            registry.published_fallbacks.remove(&name);
-        }
-
-        let disk_cache = self
-            .metadata_path
-            .as_deref()
-            .map(catalog_cache::load_cache_file);
-        let mut catalog_requests = Vec::new();
-        for (profile_id, profile) in ready_profiles {
-            let provider_kind = profile.provider;
-            let already_published = registry.published_profiles.get(&profile_id) == Some(&profile);
-            let needs_catalog = needs_live_catalog_discovery(provider_kind)
-                && !registry.published_catalogs.contains_key(&profile_id);
-            if !already_published {
-                let hydrated = provider_packages::hydrate_connections_with_package_defaults(
-                    packages.as_deref(),
-                    &connections,
-                    &profile_id,
-                );
-                let client = match registry.bootstrap.take() {
-                    Some((name, client)) if name == profile_id => client,
-                    Some(bootstrap) => {
-                        registry.bootstrap = Some(bootstrap);
-                        match registry.factory.create(
-                            &registry.base_config,
-                            Some(&profile_id),
-                            &hydrated,
-                        ) {
-                            Ok(client) => client,
-                            Err(_) => continue,
-                        }
-                    }
-                    None => match registry.factory.create(
-                        &registry.base_config,
-                        Some(&profile_id),
-                        &hydrated,
-                    ) {
-                        Ok(client) => client,
-                        Err(_) => continue,
-                    },
-                };
-                if let Some(account) = client.account_identity() {
-                    registry
-                        .published_accounts
-                        .insert(profile_id.clone(), account.into());
-                }
-                let settings = crate::connection_profile::normalize_profile_settings(
-                    profile.provider,
-                    &profile.settings,
-                );
-                // Project both the legacy `connections/<id>` callable and the
-                // canonical `accounts/<id>/call/<model>` account that runtime
-                // roles bind onto.
-                project::project_account(&registry.llmfs, &profile_id, &profile, &settings, client);
-                registry
-                    .published_profiles
-                    .insert(profile_id.clone(), profile.clone());
-            }
-            if needs_catalog {
-                let cached = disk_cache.as_ref().and_then(|cache| {
-                    let account = registry
-                        .published_accounts
-                        .get(&profile_id)
-                        .map(String::as_str);
-                    let models = cache.lookup(&profile_id, &profile, account)?;
-                    build_published_catalog(
-                        provider_kind,
-                        registry.base_config.resolved_model_catalog(),
-                        models,
-                    )
-                });
-                if let Some(cached_pub) = &cached {
-                    registry
-                        .llmfs
-                        .set_connection_models(&profile_id, cached_pub.models.clone());
-                }
-                let publication = CatalogSlot::new(cached);
-                registry
-                    .published_catalogs
-                    .insert(profile_id.clone(), publication.clone());
-                catalog_requests.push((profile_id.clone(), provider_kind, publication));
-            }
-            validation.insert(profile_id, "ready".to_string());
-        }
-
-        let default_profile = connections
-            .default_profile
-            .as_ref()
-            .filter(|profile_id| {
-                registry
-                    .published_profiles
-                    .contains_key(profile_id.as_str())
-            })
-            .cloned();
-        if registry.published_default != default_profile {
-            if registry.published_fallbacks.remove("default")
-                || registry.published_default.take().is_some()
-            {
-                registry.llmfs.unregister_connection("default").await;
-            }
-            if let Some(profile_id) = default_profile {
-                registry
-                    .llmfs
-                    .register_connection_alias("default", &profile_id)
-                    .expect("published default profile is callable");
-                registry.published_default = Some(profile_id);
-            }
-        }
-
-        if let Some((name, _)) = registry.bootstrap.as_ref()
-            && !connections.profiles.contains_key(name)
-            && registry.published_default.is_none()
-        {
-            let (name, client) = registry.bootstrap.take().expect("bootstrap exists");
-            registry
-                .llmfs
-                .register_connection(&name, Box::new(ConnectionLlmProvider { client }));
-            registry.published_fallbacks.insert(name);
-        }
-        self.state.lock().unwrap().validation = validation;
-        drop(callables);
-        self.project_pools().await;
-        for (profile_id, provider_kind, publication) in catalog_requests {
-            self.spawn_catalog_discovery(profile_id, provider_kind, publication);
-        }
     }
 }
 

@@ -102,6 +102,20 @@ impl ProductLlmClientFactory {
 }
 
 impl LlmClientFactory for ProductLlmClientFactory {
+    fn quota_credential(
+        &self,
+        profile: &str,
+        connections: &ConnectionsFile,
+    ) -> Result<Option<String>> {
+        let resolved = connections.resolve_profile(Some(profile))?;
+        if resolved.credential_kind == alan_service_manager::CredentialKind::SecretString
+            && let Some(id) = resolved.credential_id
+        {
+            return SecretStore::from_directory(&self.credentials_dir)?.load(&id);
+        }
+        Ok(None)
+    }
+
     fn create(
         &self,
         base_config: &Config,

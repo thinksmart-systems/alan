@@ -104,7 +104,7 @@ async fn roles_bind_per_process_and_withhold_unbound_capabilities() {
     app.shutdown().await.unwrap();
 
     // Rebinding switches the exposed role on the next launch.
-    write_roles(&conn_dir, &["default", "system2"]);
+    write_roles(&system_root.join("connections"), &["default", "system2"]);
     let app = boot(&system_root).await.unwrap();
     let shell = app.shell();
     assert!(shell.ls("/mnt/llm/system1").await.is_err());

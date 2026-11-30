@@ -108,3 +108,22 @@ async fn cooldowns_persist_and_restore_into_llmfs_across_restart() {
     restarted.persist_cooldowns(&expired).unwrap();
     assert_eq!(restarted.restore_cooldowns(), 0, "expired cooldown dropped");
 }
+
+#[tokio::test]
+async fn worker_shutdown_flushes_cooldowns_and_joins() {
+    let service = crate::ConnectionService::ephemeral().unwrap();
+    let llmfs = live_llmfs_with_account("cooling");
+    service.start_quota_worker(llmfs.clone());
+    llmfs.record_cooldown(
+        "cooling",
+        alan_llm::ProviderFailureKind::RateLimited,
+        Duration::from_secs(60),
+        "stream_error:rate_limit",
+    );
+    service.shutdown_quota_worker().await.unwrap();
+    let store = service.store.as_ref().unwrap();
+    assert_eq!(store.read_cooldowns()["cooling"].kind, "rate_limited");
+    assert!(service.quota_worker.lock().unwrap().is_none());
+    let shell = Shell::new(InProcessTransport::new(llmfs));
+    assert!(shell.write("/ctl", b"reload").await.is_err());
+}

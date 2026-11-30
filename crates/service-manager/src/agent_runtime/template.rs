@@ -19,6 +19,7 @@ pub(crate) struct RootAgentTemplate {
     pub(super) host_capabilities: SkillHostCapabilities,
     pub(super) generation_capabilities: ProviderCapabilities,
     pub(super) llm_connection: String,
+    pub(super) llm_roles: crate::connection::roles::RoleMounts,
     pub(crate) allow_profile_switch: bool,
     pub(super) input_shadow: Option<crate::InputShadowSelection>,
     pub(super) task_budget_binding: alan_agent_engine::TaskBudgetBinding,
@@ -46,6 +47,7 @@ impl RootAgentTemplate {
             host_capabilities,
             generation_capabilities,
             llm_connection,
+            llm_roles: Default::default(),
             allow_profile_switch: false,
         }
     }

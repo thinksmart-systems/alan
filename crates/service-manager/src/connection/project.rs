@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use alan_agent_engine::LlmProvider as ProviderId;
-use alan_llm::routing::ProviderPreset;
+use alan_llm::routing::{ProtocolDriver, ProviderPreset};
 
 use super::*;
 
@@ -36,12 +36,14 @@ pub(super) fn project_account(
             client: reusable.client(),
         }),
     );
-    let preset = preset_for_provider(provider);
+    let preset = account_preset(provider, settings);
     llmfs.register_account(
         profile_id,
         preset,
-        preset.map(ProviderPreset::preferred_driver),
-        settings.get("base_url").cloned(),
+        Some(driver_for_provider(provider)),
+        settings
+            .get("base_url")
+            .and_then(|url| alan_llmfs::sanitized_base_url(url)),
         Some(credential_ref).filter(|value| !value.is_empty()),
         vec![(
             model,
@@ -50,6 +52,54 @@ pub(super) fn project_account(
             }) as Box<dyn alan_llm::LlmProvider>,
         )],
     );
+}
+
+pub(super) fn account_preset(
+    provider: ProviderId,
+    settings: &BTreeMap<String, String>,
+) -> Option<ProviderPreset> {
+    settings
+        .get("preset")
+        .and_then(|name| ProviderPreset::from_name(name))
+        .or_else(|| preset_for_provider(provider))
+}
+
+pub(crate) fn driver_for_provider(provider: ProviderId) -> ProtocolDriver {
+    match provider {
+        ProviderId::OpenAiResponses | ProviderId::Chatgpt => ProtocolDriver::OpenAiResponses,
+        ProviderId::OpenAiChatCompletions
+        | ProviderId::OpenAiChatCompletionsCompatible
+        | ProviderId::OpenRouter => ProtocolDriver::OpenAiChat,
+        ProviderId::GoogleGeminiGenerateContent => ProtocolDriver::GeminiGenerateContent,
+        ProviderId::TypesafeEvaluation => ProtocolDriver::DecisionsNative,
+        ProviderId::AnthropicMessages => ProtocolDriver::AnthropicMessages,
+    }
+}
+
+pub(super) fn project_models<'a>(
+    registry: &CallableRegistry,
+    connections: &ConnectionsFile,
+    profile_id: &str,
+    models: impl IntoIterator<Item = &'a str>,
+) {
+    let mut connections = connections.clone();
+    for model in models {
+        let Some(profile) = connections.profiles.get_mut(profile_id) else {
+            return;
+        };
+        profile.settings.insert("model".into(), model.into());
+        if let Ok(client) =
+            registry
+                .factory
+                .create(&registry.base_config, Some(profile_id), &connections)
+        {
+            registry.llmfs.add_account_model(
+                profile_id,
+                model,
+                Box::new(ConnectionLlmProvider { client }),
+            );
+        }
+    }
 }
 
 /// Map a Connection provider to its first-party preset, if one exists.
@@ -70,6 +120,225 @@ pub(super) fn preset_for_provider(provider: ProviderId) -> Option<ProviderPreset
 }
 
 impl ConnectionService {
+    pub(super) async fn refresh_callables(&self) {
+        let mut callables = self.callables.lock().await;
+        let (connections, pending_profiles, native_status) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.connections.clone(),
+                state
+                    .requests
+                    .values()
+                    .map(|request| request.profile_id.clone())
+                    .collect::<BTreeSet<_>>(),
+                state.native_status.clone(),
+            )
+        };
+
+        let packages = self.package_service();
+        let mut validation = BTreeMap::new();
+        let mut ready_profiles = BTreeMap::new();
+        for (profile_id, profile) in &connections.profiles {
+            let status = if pending_profiles.contains(profile_id) {
+                "pending"
+            } else if provider_packages::validate_provider_package_for_profile(
+                packages.as_deref(),
+                profile,
+            )
+            .is_err()
+            {
+                "unavailable"
+            } else {
+                match native_status.get(profile_id).map(String::as_str) {
+                    Some("logged_out") => "logged_out",
+                    Some("failed" | "unavailable") => "unavailable",
+                    _ => {
+                        ready_profiles.insert(profile_id.clone(), profile.clone());
+                        "unavailable"
+                    }
+                }
+            };
+            validation.insert(profile_id.clone(), status.to_string());
+        }
+
+        let Some(registry) = callables.as_mut() else {
+            self.state.lock().unwrap().validation = validation;
+            return;
+        };
+
+        let stale_profiles = registry
+            .published_profiles
+            .iter()
+            .filter_map(|(profile_id, published)| {
+                (ready_profiles.get(profile_id) != Some(published)).then_some(profile_id.clone())
+            })
+            .collect::<Vec<_>>();
+        for profile_id in stale_profiles {
+            registry.llmfs.unregister_connection(&profile_id).await;
+            registry.llmfs.unregister_account(&profile_id);
+            registry.published_profiles.remove(&profile_id);
+            registry.published_catalogs.remove(&profile_id);
+            registry.published_accounts.remove(&profile_id);
+        }
+
+        let stale_fallbacks = registry
+            .published_fallbacks
+            .iter()
+            .filter(|name| connections.profiles.contains_key(*name))
+            .cloned()
+            .collect::<Vec<_>>();
+        for name in stale_fallbacks {
+            registry.llmfs.unregister_connection(&name).await;
+            registry.published_fallbacks.remove(&name);
+        }
+
+        let disk_cache = self
+            .metadata_path
+            .as_deref()
+            .map(catalog_cache::load_cache_file);
+        let mut catalog_requests = Vec::new();
+        for (profile_id, profile) in ready_profiles {
+            let provider_kind = profile.provider;
+            let already_published = registry.published_profiles.get(&profile_id) == Some(&profile);
+            let needs_catalog = needs_live_catalog_discovery(provider_kind)
+                && !registry.published_catalogs.contains_key(&profile_id);
+            if !already_published {
+                let hydrated = provider_packages::hydrate_connections_with_package_defaults(
+                    packages.as_deref(),
+                    &connections,
+                    &profile_id,
+                );
+                let client = match registry.bootstrap.take() {
+                    Some((name, client)) if name == profile_id => client,
+                    Some(bootstrap) => {
+                        registry.bootstrap = Some(bootstrap);
+                        match registry.factory.create(
+                            &registry.base_config,
+                            Some(&profile_id),
+                            &hydrated,
+                        ) {
+                            Ok(client) => client,
+                            Err(_) => continue,
+                        }
+                    }
+                    None => match registry.factory.create(
+                        &registry.base_config,
+                        Some(&profile_id),
+                        &hydrated,
+                    ) {
+                        Ok(client) => client,
+                        Err(_) => continue,
+                    },
+                };
+                if let Some(account) = client.account_identity() {
+                    registry
+                        .published_accounts
+                        .insert(profile_id.clone(), account.into());
+                }
+                let settings = crate::connection_profile::normalize_profile_settings(
+                    profile.provider,
+                    &hydrated.profiles[&profile_id].settings,
+                );
+                // Project both the legacy `connections/<id>` callable and the
+                // canonical `accounts/<id>/call/<model>` account that runtime
+                // roles bind onto.
+                project_account(&registry.llmfs, &profile_id, &profile, &settings, client);
+                if let Ok(Some(export)) = provider_packages::validate_provider_package_for_profile(
+                    packages.as_deref(),
+                    &profile,
+                ) {
+                    project_models(
+                        registry,
+                        &hydrated,
+                        &profile_id,
+                        export.models.iter().map(String::as_str),
+                    );
+                }
+                registry
+                    .published_profiles
+                    .insert(profile_id.clone(), profile.clone());
+            }
+            if needs_catalog {
+                let cached = disk_cache.as_ref().and_then(|cache| {
+                    let account = registry
+                        .published_accounts
+                        .get(&profile_id)
+                        .map(String::as_str);
+                    let models = cache.lookup(&profile_id, &profile, account)?;
+                    build_published_catalog(
+                        provider_kind,
+                        registry.base_config.resolved_model_catalog(),
+                        models,
+                    )
+                });
+                if let Some(cached_pub) = &cached {
+                    let hydrated = provider_packages::hydrate_connections_with_package_defaults(
+                        packages.as_deref(),
+                        &connections,
+                        &profile_id,
+                    );
+                    project_models(
+                        registry,
+                        &hydrated,
+                        &profile_id,
+                        cached_pub.models.iter().map(|model| model.slug.as_str()),
+                    );
+
+                    registry
+                        .llmfs
+                        .set_connection_models(&profile_id, cached_pub.models.clone());
+                }
+                let publication = CatalogSlot::new(cached);
+                registry
+                    .published_catalogs
+                    .insert(profile_id.clone(), publication.clone());
+                catalog_requests.push((profile_id.clone(), provider_kind, publication));
+            }
+            validation.insert(profile_id, "ready".to_string());
+        }
+
+        let default_profile = connections
+            .default_profile
+            .as_ref()
+            .filter(|profile_id| {
+                registry
+                    .published_profiles
+                    .contains_key(profile_id.as_str())
+            })
+            .cloned();
+        if registry.published_default != default_profile {
+            if registry.published_fallbacks.remove("default")
+                || registry.published_default.take().is_some()
+            {
+                registry.llmfs.unregister_connection("default").await;
+            }
+            if let Some(profile_id) = default_profile {
+                registry
+                    .llmfs
+                    .register_connection_alias("default", &profile_id)
+                    .expect("published default profile is callable");
+                registry.published_default = Some(profile_id);
+            }
+        }
+
+        if let Some((name, _)) = registry.bootstrap.as_ref()
+            && !connections.profiles.contains_key(name)
+            && registry.published_default.is_none()
+        {
+            let (name, client) = registry.bootstrap.take().expect("bootstrap exists");
+            registry
+                .llmfs
+                .register_connection(&name, Box::new(ConnectionLlmProvider { client }));
+            registry.published_fallbacks.insert(name);
+        }
+        self.state.lock().unwrap().validation = validation;
+        drop(callables);
+        self.project_pools().await;
+        for (profile_id, provider_kind, publication) in catalog_requests {
+            self.spawn_catalog_discovery(profile_id, provider_kind, publication);
+        }
+    }
+
     /// Project `pools/<id>.toml` registrations into `/mnt/llm/pools/<id>`.
     ///
     /// Pools persist strategy, candidates, and the explicit cross-model fallback
@@ -94,7 +363,7 @@ impl ConnectionService {
                 .into_iter()
                 .map(|candidate| alan_llmfs::Candidate::new(candidate.account, candidate.model))
                 .collect();
-            registry.llmfs.register_pool(
+            registry.llmfs.refresh_pool(
                 &id,
                 alan_llmfs::PoolRules::new(strategy, candidates)
                     .with_cross_model_fallback(pool.cross_model_fallback),

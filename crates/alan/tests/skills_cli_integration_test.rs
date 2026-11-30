@@ -45,6 +45,7 @@ fn run_wrapper(wrapper_path: &Path, test_path: &str, marker: &Path) -> Output {
         match Command::new(wrapper_path)
             .arg("input")
             .env("PATH", test_path)
+            .env_remove("BASH_ENV")
             .env("WRAPPER_MARKER", marker)
             .output()
         {

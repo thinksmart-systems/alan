@@ -41,7 +41,12 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     std::fs::create_dir_all(&xdg).unwrap();
     let data = detected_data_dir(&home, &xdg);
     std::fs::create_dir_all(&data).unwrap();
-    let connections = data.join("Alan/System Store/services/connections");
+    let connections = alan_os_host::SystemStorePaths::from_data_dir(&data)
+        .unwrap()
+        .connection_bindings()
+        .unwrap()
+        .directory()
+        .unwrap();
     (temp, home, xdg, connections)
 }
 

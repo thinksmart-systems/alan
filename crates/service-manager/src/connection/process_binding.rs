@@ -710,7 +710,7 @@ impl ConnectionService {
         })
     }
 
-    /// Persist a validated Root interactive `/model` selection into `connections.toml`
+    /// Persist a validated Root interactive `/model` selection into the Connection Store
     /// and update `published_profiles` / `llmfs` in-place without dropping live catalogs
     /// or bumping `reload_epoch`.
     pub(crate) async fn persist_root_model_selection(
@@ -751,7 +751,7 @@ impl ConnectionService {
             }
             let save_result = match &self.metadata_path {
                 Some(metadata_path) => next_connections
-                    .save_if_unchanged(metadata_path, &committed.connections)
+                    .save_directory_if_unchanged(metadata_path, &committed.connections, true)
                     .context("persist Root model selection"),
                 None => Ok(()),
             };
@@ -796,6 +796,7 @@ impl ConnectionService {
                         .map(String::as_str)
             {
                 let live_models = registry.llmfs.connection_models(profile_id);
+                project::project_models(registry, &hydrated, profile_id, [model]);
                 let settings = crate::connection_profile::normalize_profile_settings(
                     candidate_profile.provider,
                     &candidate_profile.settings,

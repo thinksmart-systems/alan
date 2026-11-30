@@ -156,12 +156,6 @@ pub async fn run_account_remove(account_id: &str) -> Result<()> {
             let _ = auth.remove_google_auth(credential_id);
         }
     }
-    // Keep the directory projection consistent even when no service is running.
-    let _ = std::fs::remove_file(
-        RoutingStore::open()?
-            .accounts_dir()
-            .join(format!("{account_id}.toml")),
-    );
     println!(
         "Removed account {} (credential {}).",
         display_identifier(&account_id),
@@ -561,14 +555,14 @@ pub fn run_role_set(role: &str, target: &str) -> Result<()> {
     let target = target.trim();
     anyhow::ensure!(!target.is_empty(), "role target must not be empty");
     let store = RoutingStore::open()?;
-    validate_role_target(&store, target)?;
+    let target = validate_role_target(&store, target)?;
     let path = store.roles_path();
     let mut roles = store.read_roles();
     roles.version = 1;
     roles.set(
         role,
         Some(RoleTargetDoc {
-            target: target.to_string(),
+            target: target.clone(),
         }),
     )?;
     store
@@ -592,20 +586,24 @@ pub fn run_role_clear(role: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_role_target(store: &RoutingStore, target: &str) -> Result<()> {
+fn validate_role_target(store: &RoutingStore, target: &str) -> Result<String> {
     if let Some(rest) = target.strip_prefix("accounts/") {
         let (account, model) = rest.split_once("/call/").ok_or_else(|| {
             anyhow::anyhow!("role target must be `accounts/<account>/call/<model>`")
         })?;
         anyhow::ensure!(
-            !account.trim().is_empty() && !model.trim().is_empty() && !model.contains('/'),
+            !account.trim().is_empty() && !model.trim().is_empty(),
             "role target must be `accounts/<account>/call/<model>`"
         );
         anyhow::ensure!(
             store.read_account(account)?.is_some(),
             "Unknown account `{account}` for role target"
         );
-        return Ok(());
+        return Ok(if model.contains('/') {
+            alan_service_manager::RoleTarget::account_call(account, model).target
+        } else {
+            target.to_string()
+        });
     }
     if let Some(pool) = target.strip_prefix("pools/") {
         anyhow::ensure!(
@@ -616,7 +614,7 @@ fn validate_role_target(store: &RoutingStore, target: &str) -> Result<()> {
             store.read_pool(pool)?.is_some(),
             "Unknown routing pool `{pool}` for role target"
         );
-        return Ok(());
+        return Ok(target.to_string());
     }
     anyhow::bail!("role target must be `accounts/<account>/call/<model>` or `pools/<pool>`")
 }

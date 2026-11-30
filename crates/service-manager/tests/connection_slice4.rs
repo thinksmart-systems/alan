@@ -73,7 +73,7 @@ fn restricted_metadata_path(temp: &tempfile::TempDir) -> PathBuf {
 async fn legacy_v1_connections_migrate_once_into_the_directory_store() {
     let temp = tempfile::tempdir().unwrap();
     let metadata = restricted_metadata_path(&temp);
-    let store_root = metadata.parent().unwrap().to_path_buf();
+    let store_root = temp.path().join("connections");
 
     let service =
         ConnectionService::open(&ConnectionStoreBindings::new(metadata.clone()).unwrap()).unwrap();
@@ -99,12 +99,12 @@ async fn legacy_v1_connections_migrate_once_into_the_directory_store() {
     let roles = service.role_bindings();
     assert_eq!(
         roles.default.as_ref().map(|target| target.target.clone()),
-        Some("accounts/openrouter-main/call/moonshotai/kimi-k2.6".to_string())
+        Some("accounts/openrouter-main/call/moonshotai%2Fkimi-k2.6".to_string())
     );
     assert!(roles.system1.is_none());
     assert!(roles.system2.is_none());
 
-    // One-shot: reopening from the same legacy mirror does not rewrite roles.
+    assert!(!metadata.exists());
     let before = std::fs::read(store_root.join("roles.toml")).unwrap();
     let _second =
         ConnectionService::open(&ConnectionStoreBindings::new(metadata).unwrap()).unwrap();
@@ -118,7 +118,7 @@ async fn legacy_v1_connections_migrate_once_into_the_directory_store() {
 async fn quota_refresh_persists_and_survives_a_restart() {
     let temp = tempfile::tempdir().unwrap();
     let metadata = restricted_metadata_path(&temp);
-    let runtime_dir = metadata.parent().unwrap().join("runtime");
+    let runtime_dir = temp.path().join("connections/runtime");
 
     let service =
         ConnectionService::open(&ConnectionStoreBindings::new(metadata.clone()).unwrap()).unwrap();
@@ -188,5 +188,111 @@ async fn quota_refresh_persists_and_survives_a_restart() {
         restarted.restore_runtime_cooldowns().await,
         1,
         "active cooldown restored into the restarted /mnt/llm tree"
+    );
+}
+
+#[tokio::test]
+async fn llm_controls_drive_bounded_worker_and_restore_router_cooldowns() {
+    use alan_ap::InProcessTransport;
+    use alan_shell::Shell;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let metadata = temp.path().join("connections.toml");
+    let mut initial = legacy_aggregate();
+    let profile = initial.profiles.get_mut("openrouter-main").unwrap();
+    profile.provider = ProviderId::OpenAiChatCompletions;
+    profile.settings.insert("preset".into(), "openai".into());
+    initial
+        .credentials
+        .get_mut("openrouter-cred")
+        .unwrap()
+        .provider_family = profile.provider;
+    initial.save_to_path(&metadata).unwrap();
+    let bindings = ConnectionStoreBindings::new(metadata.clone()).unwrap();
+    let service = ConnectionService::open(&bindings).unwrap();
+    let fs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(fs.clone(), Arc::new(MockFactory), Config::default(), None)
+        .await
+        .unwrap();
+    let shell = Shell::new(InProcessTransport::new(fs.clone()));
+
+    shell
+        .write("/accounts/openrouter-main/ctl", b"refresh-quota")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !service.runtime_quotas().contains_key("openrouter-main") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let info: serde_json::Value =
+        serde_json::from_slice(&shell.cat("/accounts/openrouter-main/info").await.unwrap())
+            .unwrap();
+    assert_eq!(info["preset"], "openai");
+    assert_eq!(info["driver"], "openai_chat");
+    assert_eq!(
+        shell.ls("/accounts/openrouter-main/call").await.unwrap(),
+        ["moonshotai%2Fkimi-k2.6"]
+    );
+
+    let mut edited = service.metadata();
+    edited
+        .profiles
+        .get_mut("openrouter-main")
+        .unwrap()
+        .settings
+        .insert("model".into(), "openai/gpt-5".into());
+    edited.save_to_path(&metadata).unwrap();
+    shell.write("/ctl", b"reload").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while shell
+            .ls("/accounts/openrouter-main/call")
+            .await
+            .unwrap_or_default()
+            != ["openai%2Fgpt-5"]
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    shell.write("/ctl", b"refresh-all-quotas").await.unwrap();
+    fs.record_cooldown(
+        "openrouter-main",
+        alan_llm::ProviderFailureKind::RateLimited,
+        Duration::from_secs(120),
+        "stream_error:rate_limit",
+    );
+    let path = temp.path().join("connections/runtime/cooldowns.json");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !std::fs::read_to_string(&path)
+            .is_ok_and(|contents| contents.contains("rate_limited"))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(service);
+
+    let restarted = ConnectionService::open(&bindings).unwrap();
+    let restored = Arc::new(alan_llmfs::LlmFs::new());
+    restarted
+        .attach_callable_registry(
+            restored.clone(),
+            Arc::new(MockFactory),
+            Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.active_cooldowns()["openrouter-main"].kind,
+        alan_llm::ProviderFailureKind::RateLimited
     );
 }

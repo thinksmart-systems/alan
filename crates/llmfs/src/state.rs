@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::accounts::Account;
 use crate::connection::Connection;
-use crate::events::EventLog;
+use crate::events::{EventKind, EventLog, EventRecord};
 use crate::pools::Pool;
-use crate::routing::{AffinityTable, CooldownTable};
+use crate::routing::{AffinityTable, Candidate, CooldownTable};
 
 /// Long-lived routing state shared by the tree and every Generation.
 pub(crate) struct Shared {
@@ -22,6 +22,7 @@ pub(crate) struct Shared {
     pub(crate) cooldowns: CooldownTable,
     pub(crate) affinity: AffinityTable,
     pub(crate) events: EventLog,
+    pub(crate) commands: StdMutex<Option<tokio::sync::mpsc::Sender<crate::RuntimeCommand>>>,
 }
 
 impl Shared {
@@ -33,6 +34,7 @@ impl Shared {
             cooldowns: CooldownTable::new(),
             affinity: AffinityTable::new(),
             events: EventLog::new(),
+            commands: StdMutex::new(None),
         }
     }
 
@@ -99,19 +101,70 @@ impl Shared {
     }
 
     pub(crate) fn remove_account(&self, name: &str) -> bool {
-        self.accounts
-            .lock()
-            .expect("accounts poisoned")
-            .remove(name)
-            .is_some()
+        let mut accounts = self.accounts.lock().unwrap();
+        let removed = accounts.remove(name).is_some();
+        if removed {
+            self.cooldowns.clear(name);
+            self.affinity.clear_account(name);
+        }
+        removed
     }
 
     pub(crate) fn remove_pool(&self, name: &str) -> bool {
-        self.pools
-            .lock()
-            .expect("pools poisoned")
-            .remove(name)
-            .is_some()
+        let mut pools = self.pools.lock().unwrap();
+        let removed = pools.remove(name).is_some();
+        if removed {
+            self.affinity.clear(name);
+        }
+        removed
+    }
+
+    pub(crate) fn select_pool(
+        &self,
+        pool: &Arc<Pool>,
+        candidate: &Candidate,
+        connection: &Arc<Connection>,
+        model: &str,
+    ) {
+        let pools = self.pools.lock().unwrap();
+        let accounts = self.accounts.lock().unwrap();
+        if pools
+            .get(&pool.name)
+            .is_some_and(|live| Arc::ptr_eq(live, pool))
+            && accounts
+                .get(&candidate.account)
+                .and_then(|account| account.call(&candidate.model))
+                .is_some_and(|live| Arc::ptr_eq(&live, connection))
+        {
+            self.affinity.set_sticky(&pool.name, &candidate.account);
+            self.events.emit(
+                EventRecord::new(EventKind::Selection)
+                    .pool(&pool.name)
+                    .account(&candidate.account)
+                    .provider(&connection.provider_name)
+                    .model(model),
+            );
+        }
+    }
+
+    pub(crate) fn record_candidate_cooldown(
+        &self,
+        candidate: &Candidate,
+        connection: &Arc<Connection>,
+        kind: alan_llm::ProviderFailureKind,
+        duration: std::time::Duration,
+        reason: &str,
+    ) -> bool {
+        let accounts = self.accounts.lock().unwrap();
+        let live = accounts
+            .get(&candidate.account)
+            .and_then(|account| account.call(&candidate.model));
+        if live.is_some_and(|live| Arc::ptr_eq(&live, connection)) {
+            self.cooldowns
+                .record(&candidate.account, kind, duration, reason);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn account_names(&self) -> Vec<String> {

@@ -273,31 +273,23 @@ fn inspect_connections(
     host_store: &HostStorePaths,
     adc_present: bool,
 ) -> ConnectionsDiagnostics {
-    let metadata_path = system_store.connections_metadata().unwrap_or_else(|_| {
-        system_store
-            .root
-            .join("services/connections/connections.toml")
-    });
-    let metadata_exists = metadata_path.is_file();
-
-    if !metadata_exists {
-        return ConnectionsDiagnostics {
-            metadata_path: metadata_path.display().to_string(),
-            metadata_exists: false,
-            metadata_error: None,
-            default_profile: None,
-            missing_auth_profiles: Vec::new(),
-            profiles: Vec::new(),
-        };
-    }
-
-    let connections = match ConnectionsFile::load_from_path(&metadata_path) {
-        Ok((file, _)) => file,
-        Err(err) => {
+    let mut metadata_path = system_store.root.join("connections");
+    let metadata = system_store
+        .connection_bindings()
+        .and_then(|bindings| bindings.inspect())
+        .and_then(|inspection| {
+            metadata_path = inspection.metadata_path().to_path_buf();
+            inspection.read_metadata()
+        });
+    let connections = match metadata {
+        Ok(Some(file)) => file,
+        result => {
             return ConnectionsDiagnostics {
                 metadata_path: metadata_path.display().to_string(),
-                metadata_exists: true,
-                metadata_error: Some(format!("failed to read connections metadata: {err}")),
+                metadata_exists: result.is_err(),
+                metadata_error: result
+                    .err()
+                    .map(|_| "failed to read connections metadata".into()),
                 default_profile: None,
                 missing_auth_profiles: Vec::new(),
                 profiles: Vec::new(),

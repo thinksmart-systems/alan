@@ -57,12 +57,12 @@ fn legacy_connections_toml_migrates_once_into_directory_store() {
     // Directory layout materialized from the legacy aggregate.
     assert!(store.roles_path().is_file(), "roles.toml written");
     assert!(
-        temp.path().join("accounts/openai-main.toml").is_file(),
+        store.root().join("accounts/openai-main.toml").is_file(),
         "account file written"
     );
     // Account file carries only opaque credential metadata, never secrets.
     let account_toml =
-        std::fs::read_to_string(temp.path().join("accounts/openai-main.toml")).unwrap();
+        std::fs::read_to_string(store.root().join("accounts/openai-main.toml")).unwrap();
     assert!(account_toml.contains("openai-main"));
     assert!(!account_toml.contains("sk-"));
 
@@ -73,7 +73,8 @@ fn legacy_connections_toml_migrates_once_into_directory_store() {
         Some("accounts/openai-main/call/gpt-5.4".to_string())
     );
 
-    // Aggregate is still served for the legacy mirror so downstream stays green.
+    assert!(!metadata.exists());
+    assert!(metadata.with_extension("toml.migrated").exists());
     assert_eq!(service.metadata(), legacy_aggregate());
 
     // One-shot: a second open does not rewrite/migrate again (roles untouched).
@@ -91,8 +92,12 @@ fn directory_store_reconstructs_aggregate_without_legacy_mirror() {
     let service =
         ConnectionService::open(&ConnectionStoreBindings::new(metadata.clone()).unwrap()).unwrap();
 
-    // Retire the legacy mirror; the directory store must remain the owner.
-    std::fs::remove_file(&metadata).unwrap();
+    // A recreated legacy file has no effect once migration completes.
+    std::fs::write(&metadata, "version = 1\n").unwrap();
+    assert_eq!(
+        ConnectionsFile::load_from_path(&metadata).unwrap().0,
+        legacy_aggregate()
+    );
     let aggregate = service.store.as_ref().unwrap().load_aggregate().unwrap();
     assert_eq!(aggregate.profiles, legacy_aggregate().profiles);
     assert_eq!(aggregate.default_profile.as_deref(), Some("openai-main"));
@@ -149,4 +154,107 @@ fn pool_and_role_layout_round_trips_without_secrets() {
     );
     let raw = std::fs::read_to_string(store.roles_path()).unwrap();
     assert!(!raw.contains("sk-"));
+}
+
+#[test]
+fn migration_skips_magpie_and_verifies_files_before_retiring_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let metadata = temp.path().join("connections.toml");
+    let bindings = ConnectionStoreBindings::new(metadata.clone()).unwrap();
+    let store = store::ConnectionStore::root_for(&metadata).unwrap();
+    let mut legacy = legacy_aggregate();
+    legacy.default_profile = Some("retired".into());
+    let mut source = toml::to_string(&legacy).unwrap();
+    source.push_str("\n[profiles.retired]\nprovider = \"magpie\"\n");
+    std::fs::write(&metadata, &source).unwrap();
+    let service = ConnectionService::open(&bindings).unwrap();
+    assert_eq!(service.metadata().profiles.len(), 1);
+    assert!(service.metadata().default_profile.is_none());
+    assert!(store.is_initialized());
+    assert_eq!(
+        std::fs::read_to_string(metadata.with_extension("toml.migrated")).unwrap(),
+        source
+    );
+
+    let broken = tempfile::tempdir().unwrap();
+    let metadata = broken.path().join("connections.toml");
+    let bindings = ConnectionStoreBindings::new(metadata.clone()).unwrap();
+    let mut legacy = legacy_aggregate();
+    legacy.profiles.insert("../escape".into(), sample_profile());
+    std::fs::write(&metadata, toml::to_string(&legacy).unwrap()).unwrap();
+    assert!(ConnectionService::open(&bindings).is_err());
+    assert!(metadata.is_file());
+    assert!(
+        !store::ConnectionStore::root_for(&metadata)
+            .unwrap()
+            .is_initialized()
+    );
+    assert!(!broken.path().join("escape.toml").exists());
+}
+
+#[tokio::test]
+async fn editing_accounts_preserves_explicit_pool_and_cleared_default_roles() {
+    let temp = tempfile::tempdir().unwrap();
+    let metadata = temp.path().join("connections.toml");
+    let store = store::ConnectionStore::root_for(&metadata).unwrap();
+    store.write_accounts(&legacy_aggregate()).unwrap();
+    let roles = store::RolesFile {
+        default: Some(store::RoleTarget::new("pools/coding")),
+        ..Default::default()
+    };
+    store.write_roles(&roles).unwrap();
+    let service =
+        ConnectionService::open(&ConnectionStoreBindings::new(metadata).unwrap()).unwrap();
+    assert!(service.has_profile("openai-main"));
+
+    for target in [roles.default, None] {
+        let roles = store::RolesFile {
+            default: target,
+            ..Default::default()
+        };
+        store.write_roles(&roles).unwrap();
+        service.refresh().await.unwrap();
+        let mut next = service.metadata();
+        next.profiles.get_mut("openai-main").unwrap().label = Some(format!("{:?}", roles.default));
+        service
+            .apply(ConnectionCommand::ReplaceMetadata {
+                expected: service.metadata().fingerprint().unwrap(),
+                connections: next,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.read_roles().unwrap(), roles);
+    }
+}
+
+#[test]
+fn persistence_rejects_credential_urls_and_pool_path_traversal() {
+    let temp = tempfile::tempdir().unwrap();
+    let metadata = temp.path().join("connections.toml");
+    let mut connections = legacy_aggregate();
+    connections
+        .profiles
+        .get_mut("openai-main")
+        .unwrap()
+        .settings
+        .insert(
+            "base_url".into(),
+            "https://user:secret@example.test/v1?token=secret".into(),
+        );
+    assert!(connections.save_to_path(&metadata).is_err());
+    assert!(!metadata.exists());
+    let store = store::ConnectionStore::root_for(&metadata).unwrap();
+    let pool = store::PoolFile {
+        version: store::STORE_VERSION,
+        id: "../escaped".into(),
+        strategy: "ordered".into(),
+        candidates: vec![],
+        cross_model_fallback: false,
+    };
+    assert!(
+        store
+            .write_pools(&BTreeMap::from([(pool.id.clone(), pool)]))
+            .is_err()
+    );
+    assert!(!store.root().join("escaped.toml").exists());
 }

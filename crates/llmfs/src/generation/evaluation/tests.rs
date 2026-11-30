@@ -74,7 +74,7 @@ async fn abort_before_publication_discards_returned_result_and_usage() {
     aborted.unwrap();
     assert!(operation.status() == GenStatus::Aborted);
     assert!(operation.token_usage().is_none());
-    assert_eq!(connection.total_tokens(), 0);
+    assert_eq!(connection.meter.total_tokens(), 0);
     let bytes = operation.events.read(0, 65536).await;
     let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(event, serde_json::json!({"version":1,"aborted":true}));

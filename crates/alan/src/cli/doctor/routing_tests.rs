@@ -9,13 +9,7 @@ fn stores() -> (tempfile::TempDir, SystemStorePaths, HostStorePaths) {
 }
 
 fn connections_dir(system: &SystemStorePaths) -> std::path::PathBuf {
-    system
-        .connection_bindings()
-        .unwrap()
-        .metadata_path
-        .parent()
-        .unwrap()
-        .to_path_buf()
+    system.connection_bindings().unwrap().directory().unwrap()
 }
 
 #[test]

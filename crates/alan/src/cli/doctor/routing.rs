@@ -124,12 +124,11 @@ pub(super) fn inspect_auth_store(host_store: &HostStorePaths) -> AuthStoreDiagno
 
 /// Inspect pools, role bindings, and cooldowns from the directory-backed store.
 pub(super) fn inspect_routing(system_store: &SystemStorePaths) -> RoutingDiagnostics {
-    let dir = match system_store.connection_bindings() {
-        Ok(bindings) => bindings
-            .metadata_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default(),
+    let inspection = match system_store
+        .connection_bindings()
+        .and_then(|bindings| bindings.inspect())
+    {
+        Ok(inspection) => inspection,
         Err(error) => {
             return RoutingDiagnostics {
                 connections_dir: String::new(),
@@ -145,18 +144,27 @@ pub(super) fn inspect_routing(system_store: &SystemStorePaths) -> RoutingDiagnos
             };
         }
     };
-    let exists = dir.join("roles.toml").is_file() || dir.join("accounts").is_dir();
-    let cooldown_records = read_cooldowns(&dir);
+    let dir = inspection.directory();
+    let exists = ["roles.toml", "accounts", "pools", "runtime"]
+        .iter()
+        .any(|path| dir.join(path).exists());
+    let cooldown_records = read_cooldowns(dir);
     let now = chrono::Utc::now().timestamp();
     let mut error = None;
-    let pools = match read_pools(&dir, &cooldown_records, now) {
+    let pools = match read_pools(dir, &cooldown_records, now) {
         Ok(pools) => pools,
         Err(err) => {
             error = Some(format!("read pools: {err}"));
             Vec::new()
         }
     };
-    let roles = read_roles(&dir).unwrap_or_default();
+    let roles = match read_roles(dir) {
+        Ok(roles) => roles,
+        Err(_) => {
+            error.get_or_insert_with(|| "failed to read Connection roles".into());
+            RolesFile::default()
+        }
+    };
     let cooldowns = cooldown_records
         .into_iter()
         .map(|(account, record)| CooldownDiagnostics {

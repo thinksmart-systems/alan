@@ -325,17 +325,21 @@ impl AgentRuntimeService {
             )),
             Access::ReadWrite,
         );
-        // Replacing `/mnt/llm` drops any bind inherited from the system
-        // namespace, so project runtime roles onto this Process explicitly.
-        // A role with no configured target is simply not bound, which withholds
-        // that capability; a rebind replaces the mount for later launches.
-        if let Some(llmfs) = self.connection.shared_llmfs().await {
-            crate::connection::roles::apply_role_binds(
-                &launch.namespace,
-                llmfs,
-                &self.connection.role_bindings(),
-            );
+        if launch.request.is_none() {
+            if let Some(parent) = launch.parent_for_host_mounts {
+                let templates = self.process_templates.lock().unwrap();
+                let parent = templates
+                    .get(&parent.0)
+                    .context("parent Agent Process has no runtime template")?;
+                launch.template.llm_roles = parent.llm_roles.narrow(&invocation.namespace);
+            } else if let Some(llmfs) = self.connection.shared_llmfs().await {
+                launch.template.llm_roles = crate::connection::roles::RoleMounts::root(
+                    llmfs,
+                    &self.connection.role_bindings(),
+                );
+            }
         }
+        launch.template.llm_roles.mount(&launch.namespace);
         if let Some(parent) = launch.parent_for_host_mounts {
             let requested_mounts = launch
                 .request
@@ -895,6 +899,7 @@ fn child_template(
         ),
         generation_capabilities: alan_agent_engine::provider_capabilities_for_config(&effective),
         llm_connection,
+        llm_roles: parent.llm_roles.narrow(&invocation.namespace),
         allow_profile_switch: false,
     })
 }

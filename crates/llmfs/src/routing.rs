@@ -65,7 +65,7 @@ impl Candidate {
 }
 
 /// Declarative pool configuration served at `pools/<pool>/rules`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolRules {
     pub strategy: PoolStrategy,
     pub candidates: Vec<Candidate>,
@@ -97,9 +97,9 @@ impl PoolRules {
 
 /// A recorded cooldown for one account.
 #[derive(Debug, Clone)]
-pub(crate) struct CooldownEntry {
+pub struct CooldownEntry {
     pub kind: ProviderFailureKind,
-    pub until: Instant,
+    pub(crate) until: Instant,
     pub until_unix: i64,
     pub reason: String,
 }
@@ -126,6 +126,7 @@ pub(crate) fn default_cooldown(kind: ProviderFailureKind) -> Duration {
 #[derive(Default)]
 pub(crate) struct CooldownTable {
     entries: Mutex<HashMap<String, CooldownEntry>>,
+    pub(crate) changes: tokio::sync::watch::Sender<()>,
 }
 
 impl CooldownTable {
@@ -145,13 +146,18 @@ impl CooldownTable {
         let entry = CooldownEntry {
             kind,
             until: now + duration,
-            until_unix: unix_now() + i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+            until_unix: unix_now()
+                .saturating_add(i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)),
             reason: reason.into(),
         };
-        self.entries
-            .lock()
-            .expect("cooldown table poisoned")
-            .insert(account.to_string(), entry.clone());
+        let mut entries = self.entries.lock().expect("cooldown table poisoned");
+        if let Some(current) = entries.get(account)
+            && current.until >= entry.until
+        {
+            return current.clone();
+        }
+        entries.insert(account.to_string(), entry.clone());
+        self.changes.send_replace(());
         entry
     }
 
@@ -163,6 +169,7 @@ impl CooldownTable {
             Some(entry) if entry.until > now => Some(entry.clone()),
             Some(_) => {
                 entries.remove(account);
+                self.changes.send_replace(());
                 None
             }
             None => None,
@@ -175,18 +182,22 @@ impl CooldownTable {
 
     /// Clear a cooldown; returns whether one was present.
     pub(crate) fn clear(&self, account: &str) -> bool {
-        self.entries
-            .lock()
-            .expect("cooldown table poisoned")
-            .remove(account)
-            .is_some()
+        let removed = self.entries.lock().unwrap().remove(account).is_some();
+        if removed {
+            self.changes.send_replace(());
+        }
+        removed
     }
 
     /// Snapshot of active cooldowns, sorted by account.
     pub(crate) fn snapshot(&self) -> BTreeMap<String, CooldownEntry> {
         let now = Instant::now();
         let mut entries = self.entries.lock().expect("cooldown table poisoned");
+        let before = entries.len();
         entries.retain(|_, entry| entry.until > now);
+        if entries.len() != before {
+            self.changes.send_replace(());
+        }
         entries
             .iter()
             .map(|(account, entry)| (account.clone(), entry.clone()))
@@ -244,6 +255,17 @@ impl AffinityTable {
             .remove(pool)
     }
 
+    pub(crate) fn clear_account(&self, account: &str) {
+        self.sticky
+            .lock()
+            .unwrap()
+            .retain(|_, value| value != account);
+        self.pins
+            .lock()
+            .unwrap()
+            .retain(|_, value| value != account);
+    }
+
     /// Clear sticky affinity (and any pin) for a pool.
     pub(crate) fn clear(&self, pool: &str) {
         self.sticky
@@ -265,6 +287,8 @@ pub struct CandidateState {
     pub cooling: bool,
     /// Remaining quota/balance when the upstream reported one.
     pub remaining: Option<f64>,
+    pub(crate) window_basis: Option<(&'static str, &'static str, String)>,
+    pub(crate) balance: Option<(String, f64)>,
     /// Whether the candidate advertises calibrated decisions.
     pub calibrated: bool,
 }
@@ -316,17 +340,19 @@ impl PoolRouter {
         match strategy {
             PoolStrategy::Ordered => {}
             PoolStrategy::QuotaAware => {
-                eligible.sort_by(|(a_idx, a), (b_idx, b)| {
-                    let a_known = a.remaining.is_some();
-                    let b_known = b.remaining.is_some();
-                    b_known
-                        .cmp(&a_known)
-                        .then_with(|| {
-                            b.remaining
-                                .unwrap_or(f64::NEG_INFINITY)
-                                .total_cmp(&a.remaining.unwrap_or(f64::NEG_INFINITY))
-                        })
-                        .then_with(|| a_idx.cmp(b_idx))
+                eligible
+                    .sort_by_key(|(_, state)| state.remaining.is_none() && state.balance.is_none());
+                // Keep slots for incompatible metrics. Within a matching basis,
+                // a comparable window wins first, with monetary balance as its tie-break.
+                rank_metric(&mut eligible, |state| {
+                    let (currency, amount) = state.balance.as_ref()?;
+                    Some(((state.candidate.model.clone(), currency.clone()), *amount))
+                });
+                rank_metric(&mut eligible, |state| {
+                    Some((
+                        (state.candidate.model.clone(), state.window_basis.clone()),
+                        state.remaining?,
+                    ))
                 });
             }
             PoolStrategy::CalibratedFirst => {
@@ -369,6 +395,29 @@ impl PoolRouter {
     }
 }
 
+fn rank_metric<K: Ord>(
+    eligible: &mut [(usize, CandidateState)],
+    metric: impl Fn(&CandidateState) -> Option<(K, f64)>,
+) {
+    let mut groups = BTreeMap::<K, Vec<(usize, f64)>>::new();
+    for (position, (_, state)) in eligible.iter().enumerate() {
+        if let Some((basis, amount)) = metric(state) {
+            groups.entry(basis).or_default().push((position, amount));
+        }
+    }
+    for mut group in groups.into_values() {
+        let positions: Vec<_> = group.iter().map(|(position, _)| *position).collect();
+        group.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+        let ranked: Vec<_> = group
+            .iter()
+            .map(|(position, _)| eligible[*position].clone())
+            .collect();
+        for (position, entry) in positions.into_iter().zip(ranked) {
+            eligible[position] = entry;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,6 +433,8 @@ mod tests {
             enabled: true,
             cooling: false,
             remaining,
+            window_basis: None,
+            balance: None,
             calibrated,
         }
     }
@@ -443,12 +494,20 @@ mod tests {
     fn cooldown_table_records_and_clears() {
         let table = CooldownTable::new();
         assert!(!table.is_cooling("a"));
-        table.record(
+        let first = table.record(
             "a",
             ProviderFailureKind::RateLimited,
             Duration::from_secs(60),
             "429",
         );
+        let shorter = table.record(
+            "a",
+            ProviderFailureKind::UpstreamUnavailable,
+            Duration::from_secs(30),
+            "503",
+        );
+        assert_eq!(shorter.until, first.until);
+        assert_eq!(shorter.kind, first.kind);
         assert!(table.is_cooling("a"));
         assert_eq!(table.snapshot().len(), 1);
         assert!(table.clear("a"));
