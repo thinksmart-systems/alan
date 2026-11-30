@@ -58,6 +58,7 @@ fn parse_profile_model_selection(raw: &str) -> (Option<&str>, &str) {
 impl ConnectionAuthority for ProcessConnection {
     async fn capture_initial(&self) -> Result<Option<CapturedCallable>> {
         if let Some(roles) = &self.role_mounts {
+            self.sync_root_roles_if_reloaded().await?;
             let target = roles
                 .lock()
                 .expect("Process role mounts")

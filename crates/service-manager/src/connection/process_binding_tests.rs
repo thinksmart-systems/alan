@@ -805,3 +805,136 @@ async fn default_pool_capture_is_exact_and_withholding_does_not_use_the_launch_p
     assert!(authority.restore(&new.identity).await.is_err());
     assert!(authority.capture(Some("gpt-5.4")).await.is_err());
 }
+
+async fn unconfigured_role_root(path: &std::path::Path) -> ProcessConnection {
+    use crate::connection::roles::RoleMounts;
+    use alan_kernel::{Access, LiveNamespace, Namespace};
+
+    let bindings = ConnectionStoreBindings::new(path.join("connections.toml")).unwrap();
+    let service = ConnectionService::open(&bindings).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(TestLlmClientFactory::default()),
+            Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    let namespace = LiveNamespace::new(Namespace::new());
+    namespace.mount(
+        "/mnt/llm",
+        InProcessTransport::new(Arc::new(
+            service.capture_connection("default").await.unwrap(),
+        )),
+        Access::ReadWrite,
+    );
+    let mounts = RoleMounts::root(llmfs, &service.role_bindings());
+    mounts.mount(&namespace);
+    ProcessConnection {
+        service,
+        profile: "default".into(),
+        namespace,
+        role_mounts: Some(Arc::new(Mutex::new(mounts))),
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: true,
+        selected_profile: Mutex::new(None),
+    }
+}
+
+async fn persist_first_login(service: &ConnectionService) {
+    let mut connections = service.metadata();
+    connections.profiles.insert("openai-main".into(), profile());
+    connections.credentials.insert(
+        "openai-main".into(),
+        crate::connection_profile::ConnectionCredential {
+            kind: crate::connection_profile::CredentialKind::SecretString,
+            provider_family: ProviderId::OpenAiResponses,
+            label: "test credential".into(),
+            backend: "host_credential_store".into(),
+        },
+    );
+    connections.default_profile = Some("openai-main".into());
+    service
+        .apply(ConnectionCommand::ReplaceMetadata {
+            expected: service.metadata().fingerprint().unwrap(),
+            connections,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn root_generation_role_syncs_after_first_login_and_store_clear() {
+    const ROLE: &str = "/mnt/llm/default";
+    let temp = tempfile::tempdir().unwrap();
+    let root = unconfigured_role_root(temp.path()).await;
+    assert!(root.capture_initial().await.unwrap().is_none());
+    assert!(root.namespace.snapshot().union_at(ROLE).is_empty());
+
+    persist_first_login(&root.service).await;
+    assert!(root.capture_initial().await.unwrap().is_none());
+    root.service.reload_connections().await.unwrap();
+    assert_eq!(root.catalog().await.unwrap()["profile"], "openai-main");
+    let admitted = root.capture_initial().await.unwrap().unwrap();
+    assert_eq!(admitted.identity.profile, "openai-main");
+    assert_eq!(admitted.connection, ROLE);
+    assert!(!root.namespace.snapshot().union_at(ROLE).is_empty());
+
+    let mut selected = root.capture(Some("openai-main::gpt-5.2")).await.unwrap();
+    root.persist_selection(&mut selected).await;
+    assert_eq!(
+        root.service.metadata().profiles["openai-main"].settings["model"],
+        "gpt-5.2"
+    );
+    assert_eq!(
+        root.restore(&selected.identity).await.unwrap().identity,
+        selected.identity
+    );
+
+    root.service
+        .apply(ConnectionCommand::ReplaceMetadata {
+            expected: root.service.metadata().fingerprint().unwrap(),
+            connections: ConnectionsFile::default(),
+        })
+        .await
+        .unwrap();
+    assert!(root.capture_initial().await.unwrap().is_none());
+    assert!(!root.namespace.snapshot().union_at(ROLE).is_empty());
+    root.service.reload_connections().await.unwrap();
+    assert!(root.capture_initial().await.unwrap().is_none());
+    assert!(root.namespace.snapshot().union_at(ROLE).is_empty());
+}
+
+#[tokio::test]
+async fn connection_reload_preserves_a_childs_withheld_generation_role() {
+    use crate::connection::roles::RoleMounts;
+    use alan_kernel::LiveNamespace;
+
+    const ROLE: &str = "/mnt/llm/default";
+    let temp = tempfile::tempdir().unwrap();
+    let root = unconfigured_role_root(temp.path()).await;
+    persist_first_login(&root.service).await;
+    let mounts = RoleMounts::root(
+        root.service.shared_llmfs().await.unwrap(),
+        &root.service.role_bindings(),
+    );
+    let namespace = root.namespace.snapshot();
+    let withheld = mounts.narrow(&namespace);
+    assert!(mounts.default_target().is_some());
+    assert!(withheld.default_target().is_none());
+    let child = ProcessConnection {
+        namespace: LiveNamespace::new(namespace),
+        role_mounts: Some(Arc::new(Mutex::new(withheld))),
+        allow_profile_switch: false,
+        ..root
+    };
+
+    child.service.reload_connections().await.unwrap();
+    assert!(child.capture_initial().await.unwrap().is_none());
+    assert!(child.capture(Some("openai-main::gpt-5.4")).await.is_err());
+    assert!(child.namespace.snapshot().union_at(ROLE).is_empty());
+}

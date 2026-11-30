@@ -6,6 +6,44 @@ use alan_kernel::{Access, MountFs};
 use sha2::{Digest, Sha256};
 
 impl ProcessConnection {
+    pub(super) async fn sync_root_roles_if_reloaded(&self) -> Result<()> {
+        let Some(roles) = &self.role_mounts else {
+            return Ok(());
+        };
+        if !self.allow_profile_switch && self.profile != "default" {
+            return Ok(());
+        }
+        {
+            let callables = self.service.callables.lock().await;
+            if !callables.as_ref().is_some_and(|registry| {
+                registry.live_default_redirect
+                    && roles
+                        .lock()
+                        .expect("Process role mounts")
+                        .needs_root_reload_sync(registry.reload_epoch)
+            }) {
+                return Ok(());
+            }
+        }
+
+        self.service.refresh().await?;
+        let callables = self.service.callables.lock().await;
+        if let Some(registry) = callables.as_ref()
+            && registry.live_default_redirect
+        {
+            roles
+                .lock()
+                .expect("Process role mounts")
+                .sync_root_after_reload(
+                    &self.namespace,
+                    registry.llmfs.clone(),
+                    &self.service.role_bindings(),
+                    registry.reload_epoch,
+                );
+        }
+        Ok(())
+    }
+
     pub(super) async fn capture_default_role(
         &self,
         target: &str,

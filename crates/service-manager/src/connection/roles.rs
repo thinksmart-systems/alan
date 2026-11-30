@@ -16,6 +16,8 @@ use alan_llmfs::SubtreeFs;
 pub(crate) struct RoleMounts {
     llmfs: Option<Arc<alan_llmfs::LlmFs>>,
     roles: Vec<(&'static str, String, Access)>,
+    root_owned: bool,
+    synced_epoch: u64,
 }
 
 impl RoleMounts {
@@ -23,29 +25,34 @@ impl RoleMounts {
         llmfs: Arc<alan_llmfs::LlmFs>,
         configured: &super::store::RolesFile,
     ) -> Self {
-        let roles = super::store::ROLE_NAMES
-            .into_iter()
-            .filter_map(|role| {
-                let target = &configured.get(role)?.target;
-                let path = match target.split_once("/call/") {
-                    Some((account, model))
-                        if account.starts_with("accounts/") && model.contains('/') =>
-                    {
-                        super::store::RoleTarget::account_call(
-                            account.trim_start_matches("accounts/"),
-                            model,
-                        )
-                        .target
-                    }
-                    _ => target.clone(),
-                };
-                Some((role, path, Access::ReadWrite))
-            })
-            .collect();
         Self {
             llmfs: Some(llmfs),
-            roles,
+            roles: project_roles(configured),
+            root_owned: true,
+            synced_epoch: 0,
         }
+    }
+
+    /// Whether an explicit Connection reload can update this Process's roles.
+    pub(crate) fn needs_root_reload_sync(&self, reload_epoch: u64) -> bool {
+        self.root_owned && self.synced_epoch != reload_epoch
+    }
+
+    /// Apply the configured roles after an explicit reload of the Root's Connections.
+    pub(crate) fn sync_root_after_reload(
+        &mut self,
+        namespace: &LiveNamespace,
+        llmfs: Arc<alan_llmfs::LlmFs>,
+        configured: &super::store::RolesFile,
+        reload_epoch: u64,
+    ) {
+        if !self.needs_root_reload_sync(reload_epoch) {
+            return;
+        }
+        self.roles = project_roles(configured);
+        self.llmfs = Some(llmfs);
+        self.synced_epoch = reload_epoch;
+        self.mount(namespace);
     }
 
     pub(crate) fn default_target(&self) -> Option<&str> {
@@ -98,6 +105,8 @@ impl RoleMounts {
         Self {
             llmfs: self.llmfs.clone(),
             roles,
+            root_owned: false,
+            synced_epoch: self.synced_epoch,
         }
     }
 
@@ -116,6 +125,28 @@ impl RoleMounts {
             }
         }
     }
+}
+
+fn project_roles(configured: &super::store::RolesFile) -> Vec<(&'static str, String, Access)> {
+    super::store::ROLE_NAMES
+        .into_iter()
+        .filter_map(|role| {
+            let target = &configured.get(role)?.target;
+            let path = match target.split_once("/call/") {
+                Some((account, model))
+                    if account.starts_with("accounts/") && model.contains('/') =>
+                {
+                    super::store::RoleTarget::account_call(
+                        account.trim_start_matches("accounts/"),
+                        model,
+                    )
+                    .target
+                }
+                _ => target.clone(),
+            };
+            Some((role, path, Access::ReadWrite))
+        })
+        .collect()
 }
 
 pub(crate) fn apply_role_binds(
