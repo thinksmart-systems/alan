@@ -13,9 +13,7 @@ use super::connection::{
     run_connection_login, run_connection_logout, secret_store, validated_profile_id,
 };
 use anyhow::{Context, Result};
-use store::{
-    AffinityDoc, CooldownRecord, PoolAffinityDoc, PoolDoc, RoleTargetDoc, RolesDoc, RoutingStore,
-};
+use store::{CooldownRecord, PoolDoc, RoleTargetDoc, RolesDoc, RoutingStore};
 
 const LLM_ROOT: &str = "/mnt/llm";
 
@@ -438,14 +436,14 @@ fn print_pool(pool: &PoolDoc) {
 }
 
 fn print_affinity(store: &RoutingStore, pool_id: &str) {
-    match store.read_affinity().pools.get(pool_id) {
-        Some(entry) if entry.pin.is_some() => {
-            println!(
-                "pin: {}",
-                display_identifier(entry.pin.as_deref().unwrap_or(""))
-            );
-        }
-        _ => println!("pin: none"),
+    let affinity = store.read_affinity();
+    let entry = affinity.pools.get(pool_id);
+    let pin = entry
+        .and_then(|entry| entry.pin.as_deref())
+        .unwrap_or("none");
+    println!("pin: {}", display_identifier(pin));
+    if let Some(sticky) = entry.and_then(|entry| entry.sticky.as_deref()) {
+        println!("sticky: {}", display_identifier(sticky));
     }
 }
 
@@ -461,13 +459,9 @@ pub fn run_pool_pin(pool_id: &str, account: &str) -> Result<()> {
     );
     let mut affinity = store.read_affinity();
     affinity.version = 1;
-    affinity.pools.insert(
-        pool_id.to_string(),
-        PoolAffinityDoc {
-            pin: Some(account.to_string()),
-            updated_by: Some("alan pool pin".to_string()),
-        },
-    );
+    let entry = affinity.pools.entry(pool_id.to_string()).or_default();
+    entry.pin = Some(account.to_string());
+    entry.updated_by = Some("alan pool pin".to_string());
     store.write_affinity(&affinity)?;
     let live = live_ctl(
         &format!("{LLM_ROOT}/pools/{pool_id}/ctl"),
@@ -513,7 +507,7 @@ pub fn run_pool_unpin(pool_id: &str) -> Result<()> {
 pub fn run_pool_clear_affinity(pool_id: &str) -> Result<()> {
     let store = RoutingStore::open()?;
     ensure_pool(&store, pool_id)?;
-    let mut affinity: AffinityDoc = store.read_affinity();
+    let mut affinity = store.read_affinity();
     affinity.version = 1;
     affinity.pools.remove(pool_id);
     store.write_affinity(&affinity)?;

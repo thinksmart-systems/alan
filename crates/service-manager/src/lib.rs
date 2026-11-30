@@ -31,7 +31,9 @@ pub use boot_unit::{
     BootDescriptor, BootManifest, BootMount, BootUnit, MountAccess, RestartPolicy,
     SupervisionStrategy,
 };
-pub use connection::store::{ConnectionStoreInspection, CooldownRecord, RoleTarget, RolesFile};
+pub use connection::store::{
+    AffinityDoc, ConnectionStoreInspection, CooldownRecord, PoolAffinityDoc, RoleTarget, RolesFile,
+};
 pub use connection::{
     ConnectionService, NativeConnectionAction, NativeConnectionRequest, NativeConnectionResponse,
     provider_packages,

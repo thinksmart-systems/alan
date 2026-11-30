@@ -258,3 +258,69 @@ fn persistence_rejects_credential_urls_and_pool_path_traversal() {
     );
     assert!(!store.root().join("escaped.toml").exists());
 }
+
+#[test]
+fn migration_preserves_legacy_affinity_and_keeps_canonical_affinity_authoritative() {
+    use serde_json::json;
+
+    for (canonical_exists, canonical_affinity) in [
+        (false, None),
+        (true, None),
+        (
+            true,
+            Some(json!({"version": 1, "pools": {
+                "coding": {"pin": "canonical", "sticky": "canonical", "updated_by": "alan pool pin"},
+            }})),
+        ),
+        (true, Some(json!({"version": 1, "pools": {}}))),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join("services/connections");
+        let metadata = legacy.join("connections.toml");
+        let bindings = ConnectionStoreBindings::new(metadata.clone()).unwrap();
+        let store = store::ConnectionStore::root_for(&metadata).unwrap();
+        let former_affinity = legacy.join("runtime/affinity.json");
+        let affinity_path = store.root().join("runtime/affinity.json");
+        let old_affinity = json!({"version": 1, "pools": {
+            "coding": {"pin": "legacy-pin", "sticky": "legacy-sticky", "updated_by": "alan pool pin"},
+        }});
+        std::fs::create_dir_all(former_affinity.parent().unwrap()).unwrap();
+        std::fs::write(&former_affinity, old_affinity.to_string()).unwrap();
+        if canonical_exists {
+            std::fs::create_dir_all(affinity_path.parent().unwrap()).unwrap();
+        }
+        if let Some(affinity) = &canonical_affinity {
+            std::fs::write(&affinity_path, affinity.to_string()).unwrap();
+        }
+
+        ConnectionService::open(&bindings).unwrap();
+        assert!(store.is_initialized());
+        let bytes = std::fs::read(&affinity_path).expect("canonical store contains affinity");
+        let migrated: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(migrated, canonical_affinity.unwrap_or(old_affinity));
+        std::fs::write(&former_affinity, "invalid legacy document").unwrap();
+        ConnectionService::open(&bindings).unwrap();
+        assert_eq!(std::fs::read(&affinity_path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn migration_rejects_invalid_affinity_before_retiring_legacy_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let metadata = temp.path().join("services/connections/connections.toml");
+    let bindings = ConnectionStoreBindings::new(metadata.clone()).unwrap();
+    legacy_aggregate().save_to_path(&metadata).unwrap();
+    let source = metadata.parent().unwrap().join("runtime/affinity.json");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let invalid = r#"{"version":1,"pools":{"coding":{"pin":123}}}"#;
+    std::fs::write(&source, invalid).unwrap();
+
+    let error = ConnectionService::open(&bindings)
+        .err()
+        .expect("reject invalid affinity");
+    assert!(format!("{error:#}").contains("affinity.json"));
+    let store = store::ConnectionStore::root_for(&metadata).unwrap();
+    assert!(!store.is_initialized());
+    assert!(metadata.is_file());
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), invalid);
+}

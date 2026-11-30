@@ -3,7 +3,7 @@
 //! Reads and writes `<connections-dir>/{accounts,pools,roles.toml,runtime}` without
 //! exposing secret bytes. Opaque `credential_id` references only.
 
-use alan_service_manager::{ConnectionCredential, ConnectionProfile};
+use alan_service_manager::{AffinityDoc, ConnectionCredential, ConnectionProfile};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -86,22 +86,6 @@ impl RolesDoc {
         }
         Ok(())
     }
-}
-
-/// Durable operator pin/affinity intent for pools.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct AffinityDoc {
-    pub version: u32,
-    #[serde(default)]
-    pub pools: BTreeMap<String, PoolAffinityDoc>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct PoolAffinityDoc {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_by: Option<String>,
 }
 
 /// Sanitized runtime cooldown projection (`runtime/cooldowns.json`).

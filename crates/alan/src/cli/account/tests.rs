@@ -1,6 +1,6 @@
-use super::store::{AffinityDoc, CooldownRecord, PoolAffinityDoc, RolesDoc, RoutingStore};
+use super::store::{CooldownRecord, RolesDoc, RoutingStore};
 use super::*;
-use alan_service_manager::ConnectionProfile;
+use alan_service_manager::{AffinityDoc, ConnectionProfile, PoolAffinityDoc};
 
 fn profile(provider: alan_agent_engine::LlmProvider) -> ConnectionProfile {
     let now = chrono::Utc::now();
@@ -47,7 +47,7 @@ fn roles_document_round_trips_and_rejects_unknown_roles() {
 }
 
 #[test]
-fn affinity_document_persists_pin_and_clears() {
+fn affinity_document_persists_pin_and_sticky() {
     let (_dir, store) = fixture();
     let mut affinity = AffinityDoc {
         version: 1,
@@ -57,6 +57,7 @@ fn affinity_document_persists_pin_and_clears() {
         "coding".into(),
         PoolAffinityDoc {
             pin: Some("acc1".into()),
+            sticky: Some("acc2".into()),
             updated_by: Some("alan pool pin".into()),
         },
     );
@@ -66,6 +67,7 @@ fn affinity_document_persists_pin_and_clears() {
     assert!(text.contains("\"pools\""));
     let loaded = store.read_affinity();
     assert_eq!(loaded.pools["coding"].pin.as_deref(), Some("acc1"));
+    assert_eq!(loaded.pools["coding"].sticky.as_deref(), Some("acc2"));
 }
 
 #[test]

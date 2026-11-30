@@ -8,6 +8,7 @@
 //! roles.toml            # default/system1/system2 role bindings
 //! runtime/quotas.json   # sanitized AccountQuotaSnapshot projections
 //! runtime/cooldowns.json# sanitized CooldownTable projections
+//! runtime/affinity.json # persisted pool pins and sticky affinity
 //! ```
 //!
 //! Legacy `connections.toml` migrates in once. Secret bytes
@@ -32,6 +33,7 @@ pub(crate) const ROLES_FILE: &str = "roles.toml";
 pub(crate) const RUNTIME_DIR: &str = "runtime";
 pub(crate) const QUOTAS_FILE: &str = "quotas.json";
 pub(crate) const COOLDOWNS_FILE: &str = "cooldowns.json";
+const AFFINITY_FILE: &str = "affinity.json";
 
 /// Canonical runtime role names bound onto `/mnt/llm/<role>`.
 pub(crate) const ROLE_NAMES: [&str; 3] = ["default", "system1", "system2"];
@@ -154,6 +156,30 @@ pub(crate) struct PoolFile {
 pub(crate) struct PoolCandidate {
     pub account: String,
     pub model: String,
+}
+
+/// Persisted pool affinity in `runtime/affinity.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AffinityDoc {
+    /// Affinity document version.
+    pub version: u32,
+    /// Affinity keyed by pool ID.
+    #[serde(default)]
+    pub pools: BTreeMap<String, PoolAffinityDoc>,
+}
+
+/// An operator pin and sticky account for one pool.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolAffinityDoc {
+    /// Explicitly pinned account ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    /// Sticky account ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky: Option<String>,
+    /// Last operator command that updated the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
 }
 
 /// One persisted cooldown record.
@@ -301,6 +327,10 @@ impl ConnectionStore {
         self.runtime_dir().join(COOLDOWNS_FILE)
     }
 
+    fn affinity_path(&self) -> PathBuf {
+        self.runtime_dir().join(AFFINITY_FILE)
+    }
+
     pub(crate) fn is_initialized(&self) -> bool {
         self.root.join(MIGRATION_COMPLETE).is_file()
     }
@@ -375,6 +405,18 @@ impl ConnectionStore {
             &existing.cooldown_clears_path(),
             &stage.cooldown_clears_path(),
         )?;
+        let affinity_path = self.affinity_path();
+        let import_affinity = !affinity_path.try_exists()?;
+        let affinity_source = if import_affinity {
+            metadata_path
+                .parent()
+                .context("legacy Connection Store has no parent")?
+                .join(RUNTIME_DIR)
+                .join(AFFINITY_FILE)
+        } else {
+            affinity_path.clone()
+        };
+        stage_runtime_file::<AffinityDoc>(&affinity_source, &stage.affinity_path())?;
         stage
             .load_aggregate()
             .context("verify staged Connection accounts and roles")?;
@@ -395,6 +437,9 @@ impl ConnectionStore {
             }
             self.load_aggregate()?;
             self.read_pools()?;
+            if import_affinity && let Some(affinity) = read_optional(&stage.affinity_path())? {
+                write_atomic_if_missing(&affinity_path, affinity.as_bytes())?;
+            }
             write_atomic(&self.root.join(MIGRATION_COMPLETE), b"verified\n")?;
         } else {
             write_atomic(&stage.root.join(MIGRATION_COMPLETE), b"verified\n")?;
@@ -707,12 +752,12 @@ pub(crate) fn default_roles(connections: &ConnectionsFile) -> RolesFile {
 
 fn stage_runtime_file<T>(source: &Path, target: &Path) -> Result<()>
 where
-    T: Serialize + for<'de> Deserialize<'de> + PartialEq,
+    T: for<'de> Deserialize<'de> + PartialEq,
 {
     if let Some(content) = read_optional(source)? {
         let value: T = serde_json::from_str(&content)
             .with_context(|| format!("parse {}", source.display()))?;
-        write_json(target, &value)?;
+        write_atomic(target, content.as_bytes())?;
         anyhow::ensure!(
             read_json::<T>(target)? == value,
             "runtime Connection metadata did not round trip"
@@ -759,6 +804,28 @@ fn read_runtime_json<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Res
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let (staged, parent) = stage_atomic_write(path, bytes)?;
+    staged
+        .persist(path)
+        .with_context(|| format!("replace {}", path.display()))?;
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn write_atomic_if_missing(path: &Path, bytes: &[u8]) -> Result<()> {
+    let (staged, parent) = stage_atomic_write(path, bytes)?;
+    match staged.persist_noclobber(path) {
+        Ok(_) => std::fs::File::open(parent)?.sync_all()?,
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err).with_context(|| format!("publish {}", path.display())),
+    }
+    Ok(())
+}
+
+fn stage_atomic_write<'a>(
+    path: &'a Path,
+    bytes: &[u8],
+) -> Result<(tempfile::NamedTempFile, &'a Path)> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -767,11 +834,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
-    staged
-        .persist(path)
-        .with_context(|| format!("replace {}", path.display()))?;
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    Ok((staged, parent))
 }
 
 fn remove_stale(dir: &Path, keep: &std::collections::BTreeSet<&str>) -> Result<()> {

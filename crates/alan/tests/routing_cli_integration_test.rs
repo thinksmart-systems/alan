@@ -151,12 +151,14 @@ fn account_quota_and_cooldown_are_inspectable_and_clearable() {
 #[test]
 fn pool_pin_unpin_and_clear_affinity_persist_operator_intent() {
     let (_temp, home, xdg, connections) = fixture();
-    ok(
-        &home,
-        &xdg,
-        &["account", "add", "openai_responses", "--account", "acc1"],
-    );
-    write_pool(&connections, "coding", "quota_aware", "acc1", "gpt-5.4");
+    let legacy = connections.parent().unwrap().join("services/connections");
+    write_pool(&legacy, "coding", "quota_aware", "acc1", "gpt-5.4");
+    std::fs::create_dir_all(legacy.join("runtime")).unwrap();
+    std::fs::write(
+        legacy.join("runtime/affinity.json"),
+        r#"{"version":1,"pools":{"coding":{"pin":"acc1","sticky":"acc1"}}}"#,
+    )
+    .unwrap();
 
     let list = ok(&home, &xdg, &["pool", "list"]);
     assert!(list.contains("coding"), "{list}");
@@ -164,7 +166,8 @@ fn pool_pin_unpin_and_clear_affinity_persist_operator_intent() {
 
     let show = ok(&home, &xdg, &["pool", "status", "coding"]);
     assert!(show.contains("candidate: acc1/gpt-5.4"), "{show}");
-    assert!(show.contains("pin: none"), "{show}");
+    assert!(show.contains("pin: acc1"), "{show}");
+    assert!(show.contains("sticky: acc1"), "{show}");
 
     let pinned = ok(&home, &xdg, &["pool", "pin", "coding", "acc1"]);
     assert!(pinned.contains("Pinned pool coding to acc1"), "{pinned}");
@@ -173,6 +176,7 @@ fn pool_pin_unpin_and_clear_affinity_persist_operator_intent() {
     )
     .unwrap();
     assert_eq!(affinity["pools"]["coding"]["pin"], "acc1");
+    assert_eq!(affinity["pools"]["coding"]["sticky"], "acc1");
 
     let unpinned = ok(&home, &xdg, &["pool", "unpin", "coding"]);
     assert!(unpinned.contains("Unpinned pool coding"), "{unpinned}");
@@ -181,6 +185,7 @@ fn pool_pin_unpin_and_clear_affinity_persist_operator_intent() {
     )
     .unwrap();
     assert!(affinity["pools"]["coding"]["pin"].is_null());
+    assert_eq!(affinity["pools"]["coding"]["sticky"], "acc1");
 
     let cleared = ok(&home, &xdg, &["pool", "clear-affinity", "coding"]);
     assert!(
