@@ -216,6 +216,7 @@ impl RoutingStore {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub(super) fn write_cooldowns(&self, records: &CooldownRecords) -> Result<()> {
         write_json(&self.cooldowns_path(), records)
     }

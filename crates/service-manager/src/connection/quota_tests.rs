@@ -106,7 +106,12 @@ async fn cooldowns_persist_and_restore_into_llmfs_across_restart() {
         },
     );
     restarted.persist_cooldowns(&expired).unwrap();
-    assert_eq!(restarted.restore_cooldowns(), 0, "expired cooldown dropped");
+    assert_eq!(
+        restarted.restore_cooldowns(),
+        1,
+        "active cooldown remains restorable"
+    );
+    assert!(!store.read_cooldowns().contains_key("acc-old"));
 }
 
 #[tokio::test]
@@ -126,4 +131,177 @@ async fn worker_shutdown_flushes_cooldowns_and_joins() {
     assert!(service.quota_worker.lock().unwrap().is_none());
     let shell = Shell::new(InProcessTransport::new(llmfs));
     assert!(shell.write("/ctl", b"reload").await.is_err());
+}
+
+#[tokio::test]
+async fn worker_shutdown_preserves_other_invocations_cooldowns() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings =
+        crate::ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let a = crate::ConnectionService::open(&bindings).unwrap();
+    let b = crate::ConnectionService::open(&bindings).unwrap();
+    let llmfs_a = live_llmfs_with_account("acct_a");
+    let llmfs_b = live_llmfs_with_account("acct_b");
+    a.start_quota_worker(llmfs_a.clone());
+    b.start_quota_worker(llmfs_b);
+
+    llmfs_a.record_cooldown(
+        "acct_a",
+        ProviderFailureKind::RateLimited,
+        Duration::from_secs(60),
+        "stream_error:rate_limit",
+    );
+    a.shutdown_quota_worker().await.unwrap();
+    let store = a.store.as_ref().unwrap();
+    assert!(store.read_cooldowns().contains_key("acct_a"));
+
+    b.shutdown_quota_worker().await.unwrap();
+    assert!(
+        store.read_cooldowns().contains_key("acct_a"),
+        "B must preserve A's active cooldown"
+    );
+
+    a.start_quota_worker(llmfs_a.clone());
+    let shell = Shell::new(InProcessTransport::new(llmfs_a));
+    shell
+        .write("/accounts/acct_a/ctl", b"clear-cooldown")
+        .await
+        .unwrap();
+    a.shutdown_quota_worker().await.unwrap();
+    assert!(!store.read_cooldowns().contains_key("acct_a"));
+}
+
+#[tokio::test]
+async fn clearing_a_restored_cooldown_prevents_stale_worker_from_republishing_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings =
+        crate::ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let a = crate::ConnectionService::open(&bindings).unwrap();
+    let b = crate::ConnectionService::open(&bindings).unwrap();
+    let llmfs_a = live_llmfs_with_account("acct");
+    a.start_quota_worker(llmfs_a.clone());
+    llmfs_a.record_cooldown(
+        "acct",
+        ProviderFailureKind::RateLimited,
+        Duration::from_secs(60),
+        "stream_error:rate_limit",
+    );
+    a.shutdown_quota_worker().await.unwrap();
+
+    let llmfs_b = live_llmfs_with_account("acct");
+    let store = a.store.as_ref().unwrap().clone();
+    let restored = QuotaRefresher::new(Some(store.clone()), llmfs_b.clone());
+    assert_eq!(restored.restore_cooldowns(), 1);
+    b.start_quota_worker(llmfs_b);
+
+    a.start_quota_worker(llmfs_a.clone());
+    let shell = Shell::new(InProcessTransport::new(llmfs_a));
+    shell
+        .write("/accounts/acct/ctl", b"clear-cooldown")
+        .await
+        .unwrap();
+    a.shutdown_quota_worker().await.unwrap();
+    assert!(store.read_cooldowns().is_empty());
+    b.shutdown_quota_worker().await.unwrap();
+    assert!(store.read_cooldowns().is_empty());
+}
+
+#[test]
+fn cooldown_merge_keeps_longer_deadlines_and_respects_the_clear_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let store_a = store_for(&temp);
+    let store_b = store_for(&temp);
+    let clear_time = SystemTime::now() - Duration::from_secs(2);
+    let now = unix_timestamp();
+    let update = |account: &str, timestamp, remaining, kind: &str| {
+        [(
+            account.to_string(),
+            StoredCooldown {
+                record: CooldownRecord {
+                    kind: kind.into(),
+                    until_unix: now + remaining,
+                    reason: kind.into(),
+                },
+                recorded_at: Some(timestamp),
+            },
+        )]
+        .into()
+    };
+    let stale = update(
+        "acct",
+        clear_time - Duration::from_secs(1),
+        100,
+        "rate_limited",
+    );
+    let newer = update(
+        "acct",
+        clear_time + Duration::from_secs(1),
+        200,
+        "auth_failed",
+    );
+    let other = update("unrelated", clear_time, 60, "rate_limited");
+    let clears = [("acct".to_string(), clear_time)].into();
+
+    store_a
+        .reconcile_cooldowns(&stale, &CooldownClears::new())
+        .unwrap();
+    store_b
+        .reconcile_cooldowns(&other, &CooldownClears::new())
+        .unwrap();
+    store_b
+        .reconcile_cooldowns(&newer, &CooldownClears::new())
+        .unwrap();
+    store_a
+        .reconcile_cooldowns(&stale, &CooldownClears::new())
+        .unwrap();
+    let active = store_a.read_cooldowns();
+    assert_eq!(active["acct"].until_unix, now + 200);
+    assert_eq!(active["acct"].kind, "auth_failed");
+
+    // B published a newer cooldown after A issued its clear, before A flushed it.
+    assert!(
+        store_a
+            .reconcile_cooldowns(&Default::default(), &clears)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store_a.read_cooldowns(), active);
+    assert_eq!(
+        store_a.clear_runtime_cooldowns(&["acct".into()]).unwrap(),
+        ["acct"]
+    );
+    // A delayed pre-clear write must not restore the cleared account.
+    store_b
+        .reconcile_cooldowns(&newer, &CooldownClears::new())
+        .unwrap();
+    let active = store_b.read_cooldowns();
+    assert!(!active.contains_key("acct"));
+    assert_eq!(active["unrelated"].until_unix, now + 60);
+}
+
+#[test]
+fn shared_quota_updates_preserve_unrelated_accounts() {
+    let temp = tempfile::tempdir().unwrap();
+    let ready = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for id in ["acct_a", "acct_b"] {
+            let store = store_for(&temp);
+            let ready = &ready;
+            scope.spawn(move || {
+                let refresher = QuotaRefresher::new(Some(store), live_llmfs_with_account(id));
+                ready.wait();
+                refresher
+                    .record_quota(
+                        id,
+                        AccountQuotaSnapshot::unknown(ProviderPreset::OpenRouter),
+                    )
+                    .unwrap();
+            });
+        }
+    });
+    let quotas = store_for(&temp).read_quotas();
+    assert_eq!(
+        quotas.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["acct_a", "acct_b"]
+    );
 }

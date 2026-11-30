@@ -436,7 +436,7 @@ impl LlmFs {
                 );
             }
             AccountCommand::ClearCooldown => {
-                self.shared.cooldowns.clear(account);
+                self.shared.cooldowns.clear_explicitly(account);
                 self.shared.events.emit(
                     EventRecord::new(EventKind::Control)
                         .account(account)

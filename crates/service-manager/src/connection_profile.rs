@@ -34,6 +34,12 @@ impl ConnectionStoreBindings {
     pub fn inspect(&self) -> anyhow::Result<crate::ConnectionStoreInspection> {
         crate::ConnectionStoreInspection::open(&self.metadata_path)
     }
+
+    /// Clear the specified accounts' durable cooldowns without opening a live registry.
+    pub fn clear_runtime_cooldowns(&self, accounts: &[String]) -> anyhow::Result<Vec<String>> {
+        crate::connection::store::ConnectionStore::root_for(&self.metadata_path)?
+            .clear_runtime_cooldowns(accounts)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

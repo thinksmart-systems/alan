@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -157,7 +158,6 @@ pub(crate) struct PoolCandidate {
 
 /// One persisted cooldown record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CooldownRecord {
     pub kind: String,
     pub until_unix: i64,
@@ -169,10 +169,23 @@ pub(crate) type QuotaRecords = BTreeMap<String, serde_json::Value>;
 /// Sanitized runtime cooldown projection keyed by account.
 pub(crate) type CooldownRecords = BTreeMap<String, CooldownRecord>;
 
+/// Durable record with a timestamp for comparison against explicit clears.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct StoredCooldown {
+    #[serde(flatten)]
+    pub record: CooldownRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<SystemTime>,
+}
+
+type StoredCooldowns = BTreeMap<String, StoredCooldown>;
+pub(super) type CooldownClears = BTreeMap<String, SystemTime>;
+
 /// Directory-backed Connection metadata store rooted at the connections dir.
 #[derive(Clone)]
 pub(crate) struct ConnectionStore {
     root: PathBuf,
+    metadata_path: PathBuf,
 }
 
 /// Read-only view of the current Connection metadata sources.
@@ -256,6 +269,7 @@ impl ConnectionStore {
         };
         Ok(Self {
             root: system.join("connections"),
+            metadata_path: metadata_path.to_path_buf(),
         })
     }
 
@@ -300,6 +314,7 @@ impl ConnectionStore {
                     .parent()
                     .context("legacy Connection Store has no parent")?
                     .to_path_buf(),
+                ..self.clone()
             }
         };
         let system_legacy = self.root.with_extension("toml");
@@ -325,6 +340,7 @@ impl ConnectionStore {
         let staged = tempfile::tempdir_in(system)?;
         let stage = Self {
             root: staged.path().to_path_buf(),
+            ..self.clone()
         };
         let existing_accounts = existing.accounts_dir().exists();
         let mut connections = if existing_accounts {
@@ -354,7 +370,11 @@ impl ConnectionStore {
             stage.write_pools(&existing.read_pools()?)?;
         }
         stage_runtime_file::<QuotaRecords>(&existing.quotas_path(), &stage.quotas_path())?;
-        stage_runtime_file::<CooldownRecords>(&existing.cooldowns_path(), &stage.cooldowns_path())?;
+        stage_runtime_file::<StoredCooldowns>(&existing.cooldowns_path(), &stage.cooldowns_path())?;
+        stage_runtime_file::<CooldownClears>(
+            &existing.cooldown_clears_path(),
+            &stage.cooldown_clears_path(),
+        )?;
         stage
             .load_aggregate()
             .context("verify staged Connection accounts and roles")?;
@@ -517,24 +537,94 @@ impl ConnectionStore {
         self.read_roles().unwrap_or_default()
     }
 
-    pub(crate) fn write_quotas(&self, quotas: &QuotaRecords) -> Result<()> {
-        std::fs::create_dir_all(self.runtime_dir())
-            .with_context(|| format!("create runtime dir {}", self.runtime_dir().display()))?;
-        write_json(&self.quotas_path(), quotas)
+    pub(crate) fn record_quota(&self, account: &str, snapshot: serde_json::Value) -> Result<()> {
+        let _lock = crate::connection_profile::lock_metadata(&self.metadata_path)?;
+        let path = self.quotas_path();
+        let mut records: QuotaRecords = read_runtime_json(&path)?;
+        records.insert(account.to_string(), snapshot);
+        write_json(&path, &records)
     }
 
     pub(crate) fn read_quotas(&self) -> QuotaRecords {
-        read_json(&self.quotas_path()).unwrap_or_default()
+        read_runtime_json(&self.quotas_path()).unwrap_or_default()
     }
 
-    pub(crate) fn write_cooldowns(&self, cooldowns: &CooldownRecords) -> Result<()> {
-        std::fs::create_dir_all(self.runtime_dir())
-            .with_context(|| format!("create runtime dir {}", self.runtime_dir().display()))?;
-        write_json(&self.cooldowns_path(), cooldowns)
+    fn cooldown_clears_path(&self) -> PathBuf {
+        self.runtime_dir().join("cooldown-clears.json")
+    }
+
+    pub(crate) fn clear_runtime_cooldowns(&self, accounts: &[String]) -> Result<Vec<String>> {
+        let now = SystemTime::now();
+        let clears = accounts
+            .iter()
+            .map(|account| {
+                super::validate_id(account)?;
+                Ok((account.clone(), now))
+            })
+            .collect::<Result<_>>()?;
+        self.reconcile_cooldowns(&StoredCooldowns::new(), &clears)
+    }
+
+    /// Apply local changes to the shared cooldown file under the metadata lock.
+    pub(super) fn reconcile_cooldowns(
+        &self,
+        updates: &StoredCooldowns,
+        clears: &CooldownClears,
+    ) -> Result<Vec<String>> {
+        let _lock = crate::connection_profile::lock_metadata(&self.metadata_path)?;
+        let path = self.cooldowns_path();
+        let mut records: StoredCooldowns = read_runtime_json(&path)?;
+        let before = records.clone();
+        let cutoff_path = self.cooldown_clears_path();
+        let mut cutoffs: CooldownClears = read_runtime_json(&cutoff_path)?;
+        let now = alan_llm::quota::unix_timestamp();
+        let mut removed = Vec::new();
+        for (account, &cleared_at) in clears {
+            cutoffs
+                .entry(account.clone())
+                .and_modify(|current| {
+                    *current = (*current).max(cleared_at);
+                })
+                .or_insert(cleared_at);
+            if records.get(account).is_some_and(|entry| {
+                entry.record.until_unix > now && entry.recorded_at <= Some(cleared_at)
+            }) {
+                removed.push(account.clone());
+            }
+        }
+
+        records.retain(|account, entry| is_active(account, entry, &cutoffs, now));
+        for (account, entry) in updates {
+            if is_active(account, entry, &cutoffs, now)
+                && records.get(account).is_none_or(|current| {
+                    (current.record.until_unix, current.recorded_at)
+                        < (entry.record.until_unix, entry.recorded_at)
+                })
+            {
+                records.insert(account.clone(), entry.clone());
+            }
+        }
+
+        // Publish clears first so a partial write cannot restore an older cooldown.
+        if !clears.is_empty() {
+            write_json(&cutoff_path, &cutoffs)?;
+        }
+        if records != before {
+            write_json(&path, &records)?;
+        }
+        Ok(removed)
     }
 
     pub(crate) fn read_cooldowns(&self) -> CooldownRecords {
-        read_json(&self.cooldowns_path()).unwrap_or_default()
+        let records: StoredCooldowns =
+            read_runtime_json(&self.cooldowns_path()).unwrap_or_default();
+        let cutoffs = read_runtime_json(&self.cooldown_clears_path()).unwrap_or_default();
+        let now = alan_llm::quota::unix_timestamp();
+        records
+            .into_iter()
+            .filter(|(account, entry)| is_active(account, entry, &cutoffs, now))
+            .map(|(account, entry)| (account, entry.record))
+            .collect()
     }
 
     /// Reconstruct the profile API's aggregate from the authoritative directory.
@@ -651,6 +741,20 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     let content =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_str(&content).with_context(|| format!("parse {}", path.display()))
+}
+
+fn is_active(account: &str, cooldown: &StoredCooldown, clears: &CooldownClears, now: i64) -> bool {
+    cooldown.record.until_unix > now
+        && clears
+            .get(account)
+            .is_none_or(|&cleared_at| cooldown.recorded_at > Some(cleared_at))
+}
+
+fn read_runtime_json<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    let Some(content) = read_optional(path)? else {
+        return Ok(T::default());
+    };
     serde_json::from_str(&content).with_context(|| format!("parse {}", path.display()))
 }
 

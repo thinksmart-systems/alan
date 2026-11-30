@@ -237,29 +237,36 @@ pub fn run_account_quota(account_id: Option<String>, refresh: bool) -> Result<()
 /// Execute `alan account cooldown [<account>] [--clear]`.
 pub fn run_account_cooldown(account_id: Option<String>, clear: bool) -> Result<()> {
     let store = RoutingStore::open()?;
-    let mut records = store.read_cooldowns();
+    let records = store.read_cooldowns();
     if clear {
-        match account_id.as_deref() {
-            Some(id) => {
-                let removed = records.remove(id).is_some();
-                store.write_cooldowns(&records)?;
-                let live = live_ctl(&format!("{LLM_ROOT}/accounts/{id}/ctl"), "clear-cooldown\n");
-                println!(
-                    "Cleared cooldown for {} (recorded={}, live={}).",
-                    display_identifier(id),
-                    removed,
-                    live
-                );
-            }
-            None => {
-                let ids: Vec<String> = records.keys().cloned().collect();
-                records.clear();
-                store.write_cooldowns(&records)?;
-                for id in &ids {
-                    live_ctl(&format!("{LLM_ROOT}/accounts/{id}/ctl"), "clear-cooldown\n");
-                }
-                println!("Cleared {} recorded cooldown(s).", ids.len());
-            }
+        let ids: Vec<_> = match account_id.as_deref() {
+            Some(id) => vec![validated_profile_id(id)?],
+            None => records.keys().cloned().collect(),
+        };
+        let offline: Vec<_> = ids
+            .iter()
+            .filter(|id| !live_ctl(&format!("{LLM_ROOT}/accounts/{id}/ctl"), "clear-cooldown\n"))
+            .cloned()
+            .collect();
+        let bindings = alan_os_host::SystemStorePaths::detect()?.connection_bindings()?;
+        let removed = bindings.clear_runtime_cooldowns(&offline)?;
+        if let Some(id) = account_id.as_deref() {
+            let live = offline.is_empty();
+            println!(
+                "Cleared cooldown for {} (recorded={}, live={}).",
+                display_identifier(id),
+                if live {
+                    records.contains_key(id)
+                } else {
+                    !removed.is_empty()
+                },
+                live
+            );
+        } else {
+            println!(
+                "Cleared {} recorded cooldown(s).",
+                ids.len() - offline.len() + removed.len()
+            );
         }
         return Ok(());
     }

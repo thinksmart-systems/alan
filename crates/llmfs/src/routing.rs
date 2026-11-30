@@ -102,6 +102,8 @@ pub struct CooldownEntry {
     pub(crate) until: Instant,
     pub until_unix: i64,
     pub reason: String,
+    /// Time of the local routing decision, used to order an explicit clear.
+    pub recorded_at: SystemTime,
 }
 
 impl CooldownEntry {
@@ -125,8 +127,23 @@ pub(crate) fn default_cooldown(kind: ProviderFailureKind) -> Duration {
 /// Active cooldowns keyed by account name.
 #[derive(Default)]
 pub(crate) struct CooldownTable {
-    entries: Mutex<HashMap<String, CooldownEntry>>,
+    state: Mutex<CooldownState>,
     pub(crate) changes: tokio::sync::watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct CooldownState {
+    entries: HashMap<String, CooldownEntry>,
+    pending: CooldownChanges,
+}
+
+/// Local mutations awaiting persistence by the Connection Service.
+#[derive(Default)]
+pub struct CooldownChanges {
+    /// Locally recorded cooldowns.
+    pub recorded: BTreeMap<String, CooldownEntry>,
+    /// The most recent explicit clear for each affected account.
+    pub cleared: BTreeMap<String, SystemTime>,
 }
 
 impl CooldownTable {
@@ -142,33 +159,60 @@ impl CooldownTable {
         duration: Duration,
         reason: impl Into<String>,
     ) -> CooldownEntry {
-        let now = Instant::now();
+        self.insert(account, kind, duration, reason.into(), true)
+    }
+
+    pub(crate) fn restore(
+        &self,
+        account: &str,
+        kind: ProviderFailureKind,
+        duration: Duration,
+        reason: String,
+    ) {
+        self.insert(account, kind, duration, reason, false);
+    }
+
+    fn insert(
+        &self,
+        account: &str,
+        kind: ProviderFailureKind,
+        duration: Duration,
+        reason: String,
+        persist: bool,
+    ) -> CooldownEntry {
+        let mut state = self.state.lock().expect("cooldown table poisoned");
         let entry = CooldownEntry {
             kind,
-            until: now + duration,
+            until: Instant::now() + duration,
             until_unix: unix_now()
                 .saturating_add(i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)),
-            reason: reason.into(),
+            reason,
+            recorded_at: SystemTime::now(),
         };
-        let mut entries = self.entries.lock().expect("cooldown table poisoned");
-        if let Some(current) = entries.get(account)
+        if let Some(current) = state.entries.get(account)
             && current.until >= entry.until
         {
             return current.clone();
         }
-        entries.insert(account.to_string(), entry.clone());
-        self.changes.send_replace(());
+        state.entries.insert(account.to_string(), entry.clone());
+        if persist {
+            state
+                .pending
+                .recorded
+                .insert(account.to_string(), entry.clone());
+            self.changes.send_replace(());
+        }
         entry
     }
 
     /// The active cooldown for `account`, pruning an expired entry.
     pub(crate) fn active(&self, account: &str) -> Option<CooldownEntry> {
         let now = Instant::now();
-        let mut entries = self.entries.lock().expect("cooldown table poisoned");
-        match entries.get(account) {
+        let mut state = self.state.lock().expect("cooldown table poisoned");
+        match state.entries.get(account) {
             Some(entry) if entry.until > now => Some(entry.clone()),
             Some(_) => {
-                entries.remove(account);
+                state.entries.remove(account);
                 self.changes.send_replace(());
                 None
             }
@@ -180,25 +224,40 @@ impl CooldownTable {
         self.active(account).is_some()
     }
 
-    /// Clear a cooldown; returns whether one was present.
+    /// Forget the local cooldown when the account leaves this registry.
     pub(crate) fn clear(&self, account: &str) -> bool {
-        let removed = self.entries.lock().unwrap().remove(account).is_some();
-        if removed {
-            self.changes.send_replace(());
-        }
-        removed
+        let mut state = self.state.lock().unwrap();
+        state.pending.recorded.remove(account);
+        state.entries.remove(account).is_some()
+    }
+
+    /// Capture the explicit clear even when the live table has no entry for the account.
+    pub(crate) fn clear_explicitly(&self, account: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.entries.remove(account);
+        state.pending.recorded.remove(account);
+        state
+            .pending
+            .cleared
+            .insert(account.to_string(), SystemTime::now());
+        self.changes.send_replace(());
+    }
+
+    pub(crate) fn take_changes(&self) -> CooldownChanges {
+        std::mem::take(&mut self.state.lock().unwrap().pending)
     }
 
     /// Snapshot of active cooldowns, sorted by account.
     pub(crate) fn snapshot(&self) -> BTreeMap<String, CooldownEntry> {
         let now = Instant::now();
-        let mut entries = self.entries.lock().expect("cooldown table poisoned");
-        let before = entries.len();
-        entries.retain(|_, entry| entry.until > now);
-        if entries.len() != before {
+        let mut state = self.state.lock().expect("cooldown table poisoned");
+        let before = state.entries.len();
+        state.entries.retain(|_, entry| entry.until > now);
+        if state.entries.len() != before {
             self.changes.send_replace(());
         }
-        entries
+        state
+            .entries
             .iter()
             .map(|(account, entry)| (account.clone(), entry.clone()))
             .collect()

@@ -45,7 +45,7 @@ mod server;
 mod state;
 mod tree;
 
-pub use routing::{Candidate, CooldownEntry, PoolRules, PoolStrategy};
+pub use routing::{Candidate, CooldownChanges, CooldownEntry, PoolRules, PoolStrategy};
 
 use connection::Connection;
 use generation::{Generation, abort_generation};
@@ -626,6 +626,24 @@ impl LlmFs {
     /// Subscribe to coalesced cooldown changes.
     pub fn cooldown_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.shared.cooldowns.changes.subscribe()
+    }
+
+    /// Drain local cooldown records and explicit clears for the Connection Service.
+    pub fn take_cooldown_changes(&self) -> CooldownChanges {
+        self.shared.cooldowns.take_changes()
+    }
+
+    /// Seed routing from durable state without publishing a local cooldown update.
+    pub fn restore_cooldown(
+        &self,
+        account: &str,
+        kind: alan_llm::ProviderFailureKind,
+        duration: std::time::Duration,
+        reason: String,
+    ) {
+        self.shared
+            .cooldowns
+            .restore(account, kind, duration, reason);
     }
 
     /// Capture current cooldown deadlines for the Connection Service.
