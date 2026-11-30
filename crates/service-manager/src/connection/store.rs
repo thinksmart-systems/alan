@@ -22,7 +22,10 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::connection_profile::{ConnectionCredential, ConnectionProfile, ConnectionsFile};
+use crate::connection_profile::{
+    ConnectionCredential, ConnectionProfile, ConnectionsFile, lock_metadata,
+    read_with_metadata_lock,
+};
 
 pub(crate) const STORE_VERSION: u32 = 1;
 const MIGRATION_COMPLETE: &str = ".migration-complete";
@@ -223,6 +226,10 @@ pub struct ConnectionStoreInspection {
 
 impl ConnectionStoreInspection {
     pub(crate) fn open(metadata_path: &Path) -> Result<Self> {
+        read_with_metadata_lock(metadata_path, || Self::select_sources(metadata_path))
+    }
+
+    fn select_sources(metadata_path: &Path) -> Result<Self> {
         let store = ConnectionStore::root_for(metadata_path)?;
         if store.is_initialized() {
             return Ok(Self {
@@ -264,10 +271,26 @@ impl ConnectionStoreInspection {
         }
     }
 
-    /// Read profile metadata without initializing the store or taking a write lock.
+    /// Read profile metadata without modifying the store.
     pub fn read_metadata(&self) -> Result<Option<ConnectionsFile>> {
+        self.read_metadata_with_path().map(|(_, metadata)| metadata)
+    }
+
+    /// Read profile metadata and its source path in the same store snapshot.
+    pub fn read_metadata_with_path(&self) -> Result<(PathBuf, Option<ConnectionsFile>)> {
+        let metadata_path = &self.directory.metadata_path;
+        read_with_metadata_lock(metadata_path, || {
+            let selected = Self::select_sources(metadata_path)?;
+            Ok((
+                selected.metadata_path().to_path_buf(),
+                selected.read_selected_metadata()?,
+            ))
+        })
+    }
+
+    fn read_selected_metadata(&self) -> Result<Option<ConnectionsFile>> {
         if self.directory_metadata {
-            return self.directory.load_aggregate().map(Some);
+            return self.directory.load_aggregate_locked().map(Some);
         }
         let mut connections = ConnectionsFile::read_legacy(&self.legacy)?;
         if let Some(connections) = connections.as_mut()
@@ -358,7 +381,7 @@ impl ConnectionStore {
 
     /// Import the former store or a legacy aggregate under the metadata lock.
     pub(crate) fn initialize(&self, metadata_path: &Path) -> Result<()> {
-        let _lock = crate::connection_profile::lock_metadata(metadata_path)?;
+        let _lock = lock_metadata(metadata_path)?;
         if self.is_initialized() {
             return Ok(());
         }
@@ -374,7 +397,7 @@ impl ConnectionStore {
         };
         let existing_accounts = existing.accounts_dir().exists();
         let mut connections = if existing_accounts {
-            Some(existing.load_aggregate()?)
+            Some(existing.load_aggregate_locked()?)
         } else {
             ConnectionsFile::read_legacy(&source)?
         };
@@ -397,7 +420,7 @@ impl ConnectionStore {
         };
         stage.write_roles(&roles)?;
         if existing.pools_dir().exists() {
-            stage.write_pools(&existing.read_pools()?)?;
+            stage.write_pools(&existing.read_pools_locked()?)?;
         }
         stage_runtime_file::<QuotaRecords>(&existing.quotas_path(), &stage.quotas_path())?;
         stage_runtime_file::<StoredCooldowns>(&existing.cooldowns_path(), &stage.cooldowns_path())?;
@@ -418,10 +441,10 @@ impl ConnectionStore {
         };
         stage_runtime_file::<AffinityDoc>(&affinity_source, &stage.affinity_path())?;
         stage
-            .load_aggregate()
+            .load_aggregate_locked()
             .context("verify staged Connection accounts and roles")?;
         stage
-            .read_pools()
+            .read_pools_locked()
             .context("verify staged Connection pools")?;
         if self.root.exists() {
             // Keep files already authored in the canonical store.
@@ -435,8 +458,8 @@ impl ConnectionStore {
             if !self.roles_path().exists() {
                 self.write_roles(&roles)?;
             }
-            self.load_aggregate()?;
-            self.read_pools()?;
+            self.load_aggregate_locked()?;
+            self.read_pools_locked()?;
             if import_affinity && let Some(affinity) = read_optional(&stage.affinity_path())? {
                 write_atomic_if_missing(&affinity_path, affinity.as_bytes())?;
             }
@@ -541,6 +564,10 @@ impl ConnectionStore {
 
     /// Read all pool documents.
     pub(crate) fn read_pools(&self) -> Result<BTreeMap<String, PoolFile>> {
+        read_with_metadata_lock(&self.metadata_path, || self.read_pools_locked())
+    }
+
+    fn read_pools_locked(&self) -> Result<BTreeMap<String, PoolFile>> {
         let dir = self.pools_dir();
         let mut pools = BTreeMap::new();
         let Some(entries) = read_dir(&dir)? else {
@@ -579,11 +606,11 @@ impl ConnectionStore {
 
     /// Load roles, defaulting to an empty set when the store is absent.
     pub(crate) fn load_roles(&self) -> RolesFile {
-        self.read_roles().unwrap_or_default()
+        read_with_metadata_lock(&self.metadata_path, || self.read_roles()).unwrap_or_default()
     }
 
     pub(crate) fn record_quota(&self, account: &str, snapshot: serde_json::Value) -> Result<()> {
-        let _lock = crate::connection_profile::lock_metadata(&self.metadata_path)?;
+        let _lock = lock_metadata(&self.metadata_path)?;
         let path = self.quotas_path();
         let mut records: QuotaRecords = read_runtime_json(&path)?;
         records.insert(account.to_string(), snapshot);
@@ -616,7 +643,7 @@ impl ConnectionStore {
         updates: &StoredCooldowns,
         clears: &CooldownClears,
     ) -> Result<Vec<String>> {
-        let _lock = crate::connection_profile::lock_metadata(&self.metadata_path)?;
+        let _lock = lock_metadata(&self.metadata_path)?;
         let path = self.cooldowns_path();
         let mut records: StoredCooldowns = read_runtime_json(&path)?;
         let before = records.clone();
@@ -674,6 +701,11 @@ impl ConnectionStore {
 
     /// Reconstruct the profile API's aggregate from the authoritative directory.
     pub(crate) fn load_aggregate(&self) -> Result<ConnectionsFile> {
+        read_with_metadata_lock(&self.metadata_path, || self.load_aggregate_locked())
+    }
+
+    /// Read within a metadata transaction or from an unpublished staging directory.
+    pub(crate) fn load_aggregate_locked(&self) -> Result<ConnectionsFile> {
         let mut aggregate = ConnectionsFile::default();
         let dir = self.accounts_dir();
         if let Some(content) = read_optional(&self.root.join(UNBOUND_CREDENTIALS))? {

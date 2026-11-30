@@ -145,10 +145,48 @@ pub(crate) fn lock_metadata(path: &Path) -> anyhow::Result<std::fs::File> {
         path.parent()
             .context("connection metadata path has no parent")?,
     )?;
+    let lock = open_metadata_lock(path, true).context("open Connection Store lock")?;
+    lock.lock().context("lock Connection Store metadata")?;
+    Ok(lock)
+}
+
+pub(crate) fn read_with_metadata_lock<T>(
+    path: &Path,
+    read: impl Fn() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    validate_safe_absolute_path("connection metadata path", path)?;
+    if let Some(_lock) = lock_existing_metadata_shared(path)? {
+        return read();
+    }
+
+    // The first writer creates the lock before changing metadata and leaves it in place.
+    let result = read();
+    if let Some(_lock) = lock_existing_metadata_shared(path)? {
+        return read();
+    }
+    result
+}
+
+fn lock_existing_metadata_shared(path: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    let lock = match open_metadata_lock(path, false) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("open Connection Store lock"),
+    };
+    lock.lock_shared()
+        .context("lock Connection Store metadata for reading")?;
+    Ok(Some(lock))
+}
+
+fn open_metadata_lock(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
     let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -156,14 +194,12 @@ pub(crate) fn lock_metadata(path: &Path) -> anyhow::Result<std::fs::File> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let lock = options
-        .open(PathBuf::from(lock_path))
-        .context("open Connection Store lock")?;
-    anyhow::ensure!(
-        lock.metadata()?.is_file(),
-        "Connection Store lock is not a regular file"
-    );
-    lock.lock().context("lock Connection Store metadata")?;
+    let lock = options.open(PathBuf::from(lock_path))?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::other(
+            "Connection Store lock is not a regular file",
+        ));
+    }
     Ok(lock)
 }
 
@@ -174,14 +210,17 @@ impl ConnectionsFile {
     }
 
     pub fn load_from_path(path: &Path) -> anyhow::Result<(Self, Option<PathBuf>)> {
-        validate_safe_absolute_path("connection metadata path", path)?;
-        let store = crate::connection::store::ConnectionStore::root_for(path)?;
-        let connections = if store.is_initialized() {
-            store.load_aggregate()?
-        } else {
-            Self::read_legacy(path)?.unwrap_or_default()
-        };
+        let connections = read_with_metadata_lock(path, || Self::load_locked(path))?;
         Ok((connections, Some(path.to_path_buf())))
+    }
+
+    fn load_locked(path: &Path) -> anyhow::Result<Self> {
+        let store = crate::connection::store::ConnectionStore::root_for(path)?;
+        if store.is_initialized() {
+            store.load_aggregate_locked()
+        } else {
+            Ok(Self::read_legacy(path)?.unwrap_or_default())
+        }
     }
 
     pub(crate) fn read_legacy(path: &Path) -> anyhow::Result<Option<Self>> {
@@ -232,7 +271,7 @@ impl ConnectionsFile {
     pub fn save_if_unchanged(&self, path: &Path, expected: &Self) -> anyhow::Result<()> {
         let _lock = lock_metadata(path)?;
         anyhow::ensure!(
-            Self::load_from_path(path)?.0 == *expected,
+            Self::load_locked(path)? == *expected,
             "connection metadata changed; reload before retrying"
         );
         self.save_locked(path)
@@ -246,7 +285,7 @@ impl ConnectionsFile {
     ) -> anyhow::Result<()> {
         let _lock = lock_metadata(path)?;
         let store = crate::connection::store::ConnectionStore::root_for(path)?;
-        let current = store.load_aggregate()?;
+        let current = store.load_aggregate_locked()?;
         anyhow::ensure!(
             current == *expected,
             "connection metadata changed; reload before retrying"
@@ -267,7 +306,7 @@ impl ConnectionsFile {
         }
         let store = crate::connection::store::ConnectionStore::root_for(path)?;
         if store.is_initialized() {
-            let current = store.load_aggregate()?;
+            let current = store.load_aggregate_locked()?;
             return store.save_aggregate(
                 self,
                 &current,

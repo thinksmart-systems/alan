@@ -701,10 +701,10 @@ impl ConnectionService {
             return true;
         }
         // A failed save may follow publication or a commit by another instance.
-        let Some(metadata_path) = &self.metadata_path else {
+        let Some(store) = &self.store else {
             return false;
         };
-        let Ok((on_disk, _)) = ConnectionsFile::load_from_path(metadata_path) else {
+        let Ok(on_disk) = store.load_aggregate() else {
             return false;
         };
         if validate_connections(&on_disk).is_err() {

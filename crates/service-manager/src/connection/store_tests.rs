@@ -104,6 +104,110 @@ fn directory_store_reconstructs_aggregate_without_legacy_mirror() {
 }
 
 #[test]
+fn aggregate_readers_see_only_complete_account_updates() {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let metadata = temp.path().join("connections.toml");
+    let store = store::ConnectionStore::root_for(&metadata).unwrap();
+    let mut original = legacy_aggregate();
+    for id in ["openai-other", "openai-retired"] {
+        original.profiles.insert(id.into(), sample_profile());
+    }
+    original.save_to_path(&metadata).unwrap();
+    store.initialize(&metadata).unwrap();
+
+    let mut updated = original.clone();
+    updated.profiles.remove("openai-retired");
+    updated.credentials.get_mut("openai-main").unwrap().label = "Updated".into();
+    let timeout = Duration::from_secs(5);
+
+    std::thread::scope(|scope| {
+        let lock = crate::connection_profile::lock_metadata(&metadata).unwrap();
+        // Pause the writer after replacing one account with shared credential metadata.
+        let path = store.root().join("accounts/openai-main.toml");
+        let mut account: store::AccountFile =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        account.credential = updated.credentials.get("openai-main").cloned();
+        std::fs::write(path, toml::to_string(&account).unwrap()).unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (first_tx, first_rx) = mpsc::channel();
+        let (original, updated, store) = (&original, &updated, &store);
+        let reader = scope.spawn(move || {
+            started_tx.send(()).unwrap();
+            first_tx.send(store.load_aggregate()).unwrap();
+            for _ in 0..50 {
+                let snapshot = store.load_aggregate().unwrap();
+                assert!(snapshot == *original || snapshot == *updated);
+            }
+        });
+
+        started_rx.recv_timeout(timeout).unwrap();
+        let during_write = first_rx.recv_timeout(Duration::from_millis(150));
+        store.write_accounts(updated).unwrap();
+        drop(lock);
+
+        assert!(
+            matches!(during_write, Err(RecvTimeoutError::Timeout)),
+            "{during_write:?}"
+        );
+        assert_eq!(first_rx.recv_timeout(timeout).unwrap().unwrap(), *updated);
+        for _ in 0..12 {
+            original.save_to_path(&metadata).unwrap();
+            updated.save_to_path(&metadata).unwrap();
+        }
+        reader.join().unwrap();
+    });
+}
+
+#[test]
+fn pre_migration_directory_reads_without_creating_a_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let metadata = temp.path().join("connections.toml");
+    let bindings = ConnectionStoreBindings::new(metadata.clone()).unwrap();
+    let store = store::ConnectionStore::root_for(&metadata).unwrap();
+    let original = legacy_aggregate();
+    store.write_accounts(&original).unwrap();
+    store.write_roles(&store::default_roles(&original)).unwrap();
+
+    let inspection = bindings.inspect().unwrap();
+    assert_eq!(inspection.read_metadata().unwrap(), Some(original.clone()));
+    assert_eq!(inspection.metadata_path(), store.root());
+    assert_eq!(store.load_aggregate().unwrap(), original);
+    assert!(!store.is_initialized());
+    assert!(!metadata.with_extension("toml.lock").exists());
+}
+
+#[test]
+fn read_retries_when_the_first_writer_creates_the_lock() {
+    use crate::connection_profile::{lock_metadata, read_with_metadata_lock};
+    use std::cell::Cell;
+
+    let temp = tempfile::tempdir().unwrap();
+    let metadata = temp.path().join("connections.toml");
+    let store = store::ConnectionStore::root_for(&metadata).unwrap();
+    let mut updated = legacy_aggregate();
+    updated.default_profile = None;
+    let attempts = Cell::new(0);
+
+    let snapshot = read_with_metadata_lock(&metadata, || {
+        let snapshot = store.load_aggregate_locked()?;
+        attempts.set(attempts.get() + 1);
+        if attempts.get() == 1 {
+            let _lock = lock_metadata(&metadata)?;
+            store.write_accounts(&updated)?;
+        }
+        Ok(snapshot)
+    })
+    .unwrap();
+
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(snapshot, updated);
+}
+
+#[test]
 fn pool_and_role_layout_round_trips_without_secrets() {
     let temp = tempfile::tempdir().unwrap();
     let store = store::ConnectionStore::root_for(&temp.path().join("connections.toml")).unwrap();

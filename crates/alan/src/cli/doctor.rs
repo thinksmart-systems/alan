@@ -279,7 +279,9 @@ fn inspect_connections(
         .and_then(|bindings| bindings.inspect())
         .and_then(|inspection| {
             metadata_path = inspection.metadata_path().to_path_buf();
-            inspection.read_metadata()
+            let (path, metadata) = inspection.read_metadata_with_path()?;
+            metadata_path = path;
+            Ok(metadata)
         });
     let connections = match metadata {
         Ok(Some(file)) => file,
