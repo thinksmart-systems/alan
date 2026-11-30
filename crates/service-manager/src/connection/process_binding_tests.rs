@@ -602,6 +602,81 @@ async fn evaluation_capture_checks_callable_capability_and_preserves_generation_
 }
 
 #[tokio::test]
+async fn unconfigured_isolated_store_captures_its_injected_connection() {
+    use crate::connection::roles::RoleMounts;
+    use crate::connection::store::RoleTarget;
+    use alan_kernel::{Access, LiveNamespace, Namespace};
+
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let service = ConnectionService::open(&bindings).unwrap();
+    assert!(service.role_generation_enabled("default").await);
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(TestLlmClientFactory::default()),
+            Config::default(),
+            Some(("default".into(), LlmClient::new(MockLlmProvider::new()))),
+        )
+        .await
+        .unwrap();
+    assert!(service.role_generation_enabled("unrelated").await);
+
+    let namespace = LiveNamespace::new(Namespace::new());
+    namespace.mount(
+        "/mnt/llm",
+        InProcessTransport::new(Arc::new(
+            service.capture_connection("default").await.unwrap(),
+        )),
+        Access::ReadWrite,
+    );
+    let mounts = RoleMounts::root(llmfs, &service.role_bindings());
+    mounts.mount(&namespace);
+    let authority = ProcessConnection {
+        service: service.clone(),
+        profile: "default".into(),
+        namespace,
+        role_mounts: service
+            .role_generation_enabled("default")
+            .await
+            .then(|| Arc::new(Mutex::new(mounts))),
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: true,
+        selected_profile: Mutex::new(None),
+    };
+    let captured = authority.capture_initial().await.unwrap().unwrap();
+    assert_eq!(captured.connection, "default");
+    assert_eq!(captured.identity.revision, "injected-namespace-callable");
+    assert_eq!(
+        authority
+            .restore(&captured.identity)
+            .await
+            .unwrap()
+            .identity,
+        captured.identity
+    );
+
+    bindings
+        .set_role("system1", Some(RoleTarget::account_call("review", "model")))
+        .unwrap();
+    assert!(service.role_generation_enabled("default").await);
+    bindings.set_role("system1", None).unwrap();
+
+    service
+        .apply(ConnectionCommand::AddProfile {
+            profile_id: "managed".into(),
+            profile: profile(),
+        })
+        .await
+        .unwrap();
+    assert!(bindings.read_roles().unwrap().default.is_none());
+    assert!(service.role_generation_enabled("default").await);
+}
+
+#[tokio::test]
 async fn default_pool_capture_is_exact_and_withholding_does_not_use_the_launch_profile() {
     use crate::connection::roles::RoleMounts;
     use crate::connection::store::{PoolCandidate, PoolFile, RoleTarget};

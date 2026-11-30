@@ -447,6 +447,10 @@ impl AgentRuntimeService {
         let effective_core = alan_agent_engine::runtime::effective_core_config_for_runtime(
             &launch.template.process,
         )?;
+        let role_generation = self
+            .connection
+            .role_generation_enabled(&launch.template.llm_connection)
+            .await;
         let mut environment = alan_agent_engine::runtime::NamespaceRuntimeEnvironment::new(
             root.clone(),
             format!("/agent/{}", pid.0),
@@ -491,10 +495,7 @@ impl AgentRuntimeService {
                 service: self.connection.clone(),
                 profile: launch.template.llm_connection.clone(),
                 namespace: launch.namespace.clone(),
-                role_mounts: self
-                    .connection
-                    .role_generation_enabled()
-                    .then(|| launch.template.llm_roles.clone()),
+                role_mounts: role_generation.then(|| launch.template.llm_roles.clone()),
                 evaluator: evaluator.clone(),
                 guardian_profile: effective_core.guardian_profile,
                 smart_evaluator_profile: effective_core.smart_evaluator_profile,
@@ -505,7 +506,7 @@ impl AgentRuntimeService {
         ))
         .with_namespace_cwd(&launch.template.launch_context.cwd)
         .with_tool_process_context(pid.0, self.tool_runner.clone());
-        if self.connection.role_generation_enabled() {
+        if role_generation {
             environment = environment.with_default_generation_role();
         }
 

@@ -362,8 +362,21 @@ impl ConnectionService {
         Arc::new(FlatServiceFs::new(self.clone()))
     }
 
-    pub(crate) fn role_generation_enabled(&self) -> bool {
-        self.store.is_some() && self.temporary_store.is_none()
+    pub(crate) async fn role_generation_enabled(&self, profile: &str) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        if self.temporary_store.is_some() {
+            return false;
+        }
+        let injected = self
+            .callables
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|registry| registry.published_fallbacks.contains(profile));
+        // Isolated embeds can persist work while supplying their only callable in memory.
+        !(injected && store.is_unconfigured_for_generation())
     }
 
     /// Role bindings projected from `roles.toml` (empty when unbound).

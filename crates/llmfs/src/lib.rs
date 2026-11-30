@@ -163,9 +163,13 @@ impl State {
                 .get(id)
                 .map(|generation| generation.version())
                 .unwrap_or(0),
-            Node::AccountInfo(a) | Node::AccountQuota(a) => shared
+            Node::AccountInfo(a) => shared
                 .account(a)
                 .map(|account| account.info_version())
+                .unwrap_or(self.listing_version),
+            Node::AccountQuota(a) => shared
+                .account(a)
+                .map(|account| account.quota_version())
                 .unwrap_or(self.listing_version),
             Node::AccountModels(a) | Node::Account(a) => shared
                 .account(a)
@@ -317,8 +321,8 @@ impl LlmFs {
             .is_some_and(|connection| connection.generation_supported)
     }
 
-    /// Capture the callable clients and pool rules behind a role. Quota routing
-    /// continues to share cooldown and affinity state with the live registry.
+    /// Capture the callable clients and pool rules behind a role. Quotas,
+    /// cooldowns, and affinity remain shared with the live registry.
     pub fn generation_role_snapshot(&self, target: &str) -> Self {
         let mut snapshot = Self::new();
         snapshot.shared = Arc::new(self.shared.routing_snapshot());
@@ -352,9 +356,9 @@ impl LlmFs {
                 .shared
                 .account(&candidate.account)
                 .unwrap_or_else(|| {
-                    let account = Arc::new(accounts::Account::new(&candidate.account));
-                    snapshot.shared.insert_account(account.clone());
-                    account
+                    let captured = Arc::new(account.snapshot_for_role());
+                    snapshot.shared.insert_account(captured.clone());
+                    captured
                 });
             captured.insert_call(candidate.model, connection);
         }
