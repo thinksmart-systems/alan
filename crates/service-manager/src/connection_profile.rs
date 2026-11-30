@@ -23,6 +23,23 @@ impl ConnectionStoreBindings {
         validate_safe_absolute_path("connection metadata path", &metadata_path)?;
         Ok(Self { metadata_path })
     }
+
+    /// Canonical directory containing the Connection Service's durable metadata.
+    pub fn directory(&self) -> anyhow::Result<PathBuf> {
+        let store = crate::connection::store::ConnectionStore::root_for(&self.metadata_path)?;
+        Ok(store.root().to_path_buf())
+    }
+
+    /// Select the current Connection metadata sources without modifying the store.
+    pub fn inspect(&self) -> anyhow::Result<crate::ConnectionStoreInspection> {
+        crate::ConnectionStoreInspection::open(&self.metadata_path)
+    }
+
+    /// Clear the specified accounts' durable cooldowns without opening a live registry.
+    pub fn clear_runtime_cooldowns(&self, accounts: &[String]) -> anyhow::Result<Vec<String>> {
+        crate::connection::store::ConnectionStore::root_for(&self.metadata_path)?
+            .clear_runtime_cooldowns(accounts)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,16 +139,54 @@ pub struct ProviderDescriptor {
     pub default_settings: &'static [(&'static str, &'static str)],
 }
 
-fn lock_metadata(path: &Path) -> anyhow::Result<std::fs::File> {
+pub(crate) fn lock_metadata(path: &Path) -> anyhow::Result<std::fs::File> {
     validate_safe_absolute_path("connection metadata path", path)?;
     std::fs::create_dir_all(
         path.parent()
             .context("connection metadata path has no parent")?,
     )?;
+    let lock = open_metadata_lock(path, true).context("open Connection Store lock")?;
+    lock.lock().context("lock Connection Store metadata")?;
+    Ok(lock)
+}
+
+pub(crate) fn read_with_metadata_lock<T>(
+    path: &Path,
+    read: impl Fn() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    validate_safe_absolute_path("connection metadata path", path)?;
+    if let Some(_lock) = lock_existing_metadata_shared(path)? {
+        return read();
+    }
+
+    // The first writer creates the lock before changing metadata and leaves it in place.
+    let result = read();
+    if let Some(_lock) = lock_existing_metadata_shared(path)? {
+        return read();
+    }
+    result
+}
+
+fn lock_existing_metadata_shared(path: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    let lock = match open_metadata_lock(path, false) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("open Connection Store lock"),
+    };
+    lock.lock_shared()
+        .context("lock Connection Store metadata for reading")?;
+    Ok(Some(lock))
+}
+
+fn open_metadata_lock(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
     let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -139,14 +194,12 @@ fn lock_metadata(path: &Path) -> anyhow::Result<std::fs::File> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let lock = options
-        .open(PathBuf::from(lock_path))
-        .context("open Connection Store lock")?;
-    anyhow::ensure!(
-        lock.metadata()?.is_file(),
-        "Connection Store lock is not a regular file"
-    );
-    lock.lock().context("lock Connection Store metadata")?;
+    let lock = options.open(PathBuf::from(lock_path))?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::other(
+            "Connection Store lock is not a regular file",
+        ));
+    }
     Ok(lock)
 }
 
@@ -157,27 +210,56 @@ impl ConnectionsFile {
     }
 
     pub fn load_from_path(path: &Path) -> anyhow::Result<(Self, Option<PathBuf>)> {
-        validate_safe_absolute_path("connection metadata path", path)?;
-        match std::fs::read_to_string(path) {
-            Ok(content) => {
-                let parsed: Self = toml::from_str(&content).with_context(|| {
-                    format!("failed to parse connections file {}", path.display())
-                })?;
-                if parsed.version != CONNECTIONS_VERSION {
-                    anyhow::bail!(
-                        "unsupported connections file version {} in {}",
-                        parsed.version,
-                        path.display()
-                    );
-                }
-                Ok((parsed, Some(path.to_path_buf())))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok((Self::default(), Some(path.to_path_buf())))
-            }
-            Err(error) => Err(error)
-                .with_context(|| format!("failed to read connections file {}", path.display())),
+        let connections = read_with_metadata_lock(path, || Self::load_locked(path))?;
+        Ok((connections, Some(path.to_path_buf())))
+    }
+
+    fn load_locked(path: &Path) -> anyhow::Result<Self> {
+        let store = crate::connection::store::ConnectionStore::root_for(path)?;
+        if store.is_initialized() {
+            store.load_aggregate_locked()
+        } else {
+            Ok(Self::read_legacy(path)?.unwrap_or_default())
         }
+    }
+
+    pub(crate) fn read_legacy(path: &Path) -> anyhow::Result<Option<Self>> {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("read legacy Connection metadata"),
+        };
+        let mut document: toml::Value =
+            toml::from_str(&content).context("parse legacy Connection metadata")?;
+        let retired_default = document
+            .get("default_profile")
+            .and_then(toml::Value::as_str)
+            .and_then(|id| document.get("profiles")?.get(id)?.get("provider")?.as_str())
+            == Some("magpie");
+        for (table, field) in [("profiles", "provider"), ("credentials", "provider_family")] {
+            if let Some(entries) = document.get_mut(table).and_then(toml::Value::as_table_mut) {
+                entries.retain(|id, entry| {
+                    let supported =
+                        entry.get(field).and_then(toml::Value::as_str) != Some("magpie");
+                    if !supported {
+                        tracing::warn!(%id, "skipping retired magpie Connection metadata");
+                    }
+                    supported
+                });
+            }
+        }
+        if retired_default && let Some(table) = document.as_table_mut() {
+            table.remove("default_profile");
+        }
+        let parsed: Self = document
+            .try_into()
+            .context("parse legacy Connection profiles")?;
+        anyhow::ensure!(
+            parsed.version == CONNECTIONS_VERSION,
+            "unsupported connections file version {}",
+            parsed.version
+        );
+        Ok(Some(parsed))
     }
 
     pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
@@ -189,16 +271,47 @@ impl ConnectionsFile {
     pub fn save_if_unchanged(&self, path: &Path, expected: &Self) -> anyhow::Result<()> {
         let _lock = lock_metadata(path)?;
         anyhow::ensure!(
-            Self::load_from_path(path)?.0 == *expected,
+            Self::load_locked(path)? == *expected,
             "connection metadata changed; reload before retrying"
         );
         self.save_locked(path)
+    }
+
+    pub(crate) fn save_directory_if_unchanged(
+        &self,
+        path: &Path,
+        expected: &Self,
+        set_default: bool,
+    ) -> anyhow::Result<()> {
+        let _lock = lock_metadata(path)?;
+        let store = crate::connection::store::ConnectionStore::root_for(path)?;
+        let current = store.load_aggregate_locked()?;
+        anyhow::ensure!(
+            current == *expected,
+            "connection metadata changed; reload before retrying"
+        );
+        store.save_aggregate(self, &current, set_default)
     }
 
     fn save_locked(&self, path: &Path) -> anyhow::Result<()> {
         validate_safe_absolute_path("connection metadata path", path)?;
         if self.version != CONNECTIONS_VERSION {
             anyhow::bail!("unsupported connections file version {}", self.version);
+        }
+        crate::connection::store::validate_keys(self)?;
+        for profile in self.profiles.values() {
+            if let Some(url) = profile.settings.get("base_url") {
+                alan_llmfs::validate_base_url(url)?;
+            }
+        }
+        let store = crate::connection::store::ConnectionStore::root_for(path)?;
+        if store.is_initialized() {
+            let current = store.load_aggregate_locked()?;
+            return store.save_aggregate(
+                self,
+                &current,
+                self.default_profile != current.default_profile,
+            );
         }
         let rendered = toml::to_string_pretty(self)
             .context("failed to encode connections.toml while saving")?;
@@ -238,7 +351,7 @@ impl ConnectionsFile {
             .or_else(|| self.default_profile.clone())
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "No connection profile selected. Set connection_profile in agent.toml or default_profile in connections.toml."
+                    "No connection profile selected. Set connection_profile in agent.toml or a default Connection."
                 )
             })?;
         let profile = self
@@ -565,6 +678,22 @@ pub fn validate_profile_settings(
     let Some(descriptor) = provider_descriptor(provider) else {
         anyhow::bail!("Provider `{}` is retired or unknown", provider.as_str());
     };
+    if let Some(url) = settings.get("base_url") {
+        alan_llmfs::validate_base_url(url)?;
+    }
+    if let Some(preset) = settings.get("preset") {
+        anyhow::ensure!(
+            alan_llm::routing::ProviderPreset::from_name(preset).is_some(),
+            "unknown provider preset"
+        );
+    }
+    if let Some(driver) = settings.get("driver") {
+        anyhow::ensure!(
+            alan_llm::routing::ProtocolDriver::from_name(driver)
+                == Some(crate::connection::project::driver_for_provider(provider)),
+            "driver does not match provider adapter"
+        );
+    }
     for key in descriptor.required_settings {
         let value = settings
             .get(*key)
@@ -585,7 +714,7 @@ pub fn validate_profile_settings(
         .copied()
         .collect();
     for key in settings.keys() {
-        if !allowed_keys.contains(key.as_str()) {
+        if !allowed_keys.contains(key.as_str()) && !matches!(key.as_str(), "preset" | "driver") {
             anyhow::bail!(
                 "Provider `{}` does not support setting `{}`",
                 provider.as_str(),

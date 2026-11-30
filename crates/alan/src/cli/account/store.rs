@@ -3,7 +3,7 @@
 //! Reads and writes `<connections-dir>/{accounts,pools,roles.toml,runtime}` without
 //! exposing secret bytes. Opaque `credential_id` references only.
 
-use alan_service_manager::{ConnectionCredential, ConnectionProfile};
+use alan_service_manager::{AffinityDoc, ConnectionCredential, ConnectionProfile};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -88,22 +88,6 @@ impl RolesDoc {
     }
 }
 
-/// Durable operator pin/affinity intent for pools.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct AffinityDoc {
-    pub version: u32,
-    #[serde(default)]
-    pub pools: BTreeMap<String, PoolAffinityDoc>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct PoolAffinityDoc {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_by: Option<String>,
-}
-
 /// Sanitized runtime cooldown projection (`runtime/cooldowns.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CooldownRecord {
@@ -125,11 +109,8 @@ impl RoutingStore {
     /// Resolve the explicit product Connection Store directory.
     pub(super) fn open() -> Result<Self> {
         let bindings = alan_os_host::SystemStorePaths::detect()?.connection_bindings()?;
-        let root = bindings
-            .metadata_path
-            .parent()
-            .context("connection metadata path has no parent directory")?
-            .to_path_buf();
+        alan_service_manager::ConnectionService::open(&bindings)?;
+        let root = bindings.directory()?;
         Ok(Self { root })
     }
 
@@ -163,6 +144,7 @@ impl RoutingStore {
     }
 
     pub(super) fn read_account(&self, id: &str) -> Result<Option<AccountDoc>> {
+        validate_key(id)?;
         read_toml_opt(&self.accounts_dir().join(format!("{id}.toml")))
     }
 
@@ -178,6 +160,7 @@ impl RoutingStore {
     }
 
     pub(super) fn read_pool(&self, id: &str) -> Result<Option<PoolDoc>> {
+        validate_key(id)?;
         read_toml_opt(&self.pools_dir().join(format!("{id}.toml")))
     }
 
@@ -217,6 +200,7 @@ impl RoutingStore {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub(super) fn write_cooldowns(&self, records: &CooldownRecords) -> Result<()> {
         write_json(&self.cooldowns_path(), records)
     }
@@ -279,4 +263,12 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     std::fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
+}
+
+fn validate_key(id: &str) -> Result<()> {
+    anyhow::ensure!(
+        alan_service_manager::sanitize_identifier(id).as_deref() == Some(id),
+        "invalid Connection Store identifier"
+    );
+    Ok(())
 }

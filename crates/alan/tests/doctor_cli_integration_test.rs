@@ -183,6 +183,10 @@ fn doctor_cli_reports_profiles_rollouts_and_never_leaks_secrets() {
     std::fs::create_dir_all(&rollouts_dir).unwrap();
     std::fs::write(rollouts_dir.join("rollout-test-1.jsonl"), "{}\n").unwrap();
 
+    let bindings = system.connection_bindings().unwrap();
+    let directory = bindings.directory().unwrap();
+    assert!(!bindings.metadata_path.exists());
+    assert!(directory.join("accounts/openai-main.toml").is_file());
     let human_out = alan_doctor(&home, &xdg_data, &["doctor"]);
     let human = String::from_utf8(human_out.stdout).unwrap();
     let json_out = alan_doctor(&home, &xdg_data, &["doctor", "--json"]);
@@ -202,6 +206,16 @@ fn doctor_cli_reports_profiles_rollouts_and_never_leaks_secrets() {
     let report: serde_json::Value = serde_json::from_str(&json_text).unwrap();
     assert_eq!(report["healthy"], true);
     assert_eq!(report["connections"]["default_profile"], "openai-main");
+    assert_eq!(report["connections"]["metadata_exists"], true);
+    assert_eq!(
+        report["connections"]["metadata_path"],
+        directory.display().to_string()
+    );
+    assert_eq!(
+        report["routing"]["connections_dir"],
+        directory.display().to_string()
+    );
+
     assert_eq!(
         report["connections"]["missing_auth_profiles"]
             .as_array()
@@ -210,4 +224,86 @@ fn doctor_cli_reports_profiles_rollouts_and_never_leaks_secrets() {
         0
     );
     assert_eq!(report["rollouts"]["rollout_count"], 1);
+
+    // Once migrated, a reappearing legacy file has no diagnostic authority.
+    std::fs::write(&bindings.metadata_path, "invalid legacy metadata").unwrap();
+    let reopened: serde_json::Value =
+        serde_json::from_slice(&alan_doctor(&home, &xdg_data, &["doctor", "--json"]).stdout)
+            .unwrap();
+    assert_eq!(reopened["connections"], report["connections"]);
+    assert_eq!(
+        std::fs::read_to_string(bindings.metadata_path).unwrap(),
+        "invalid legacy metadata"
+    );
+}
+
+#[test]
+fn doctor_cli_reads_pre_migration_layouts_without_writing() {
+    for root_aggregate in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let xdg_data = temp.path().join("xdg");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg_data).unwrap();
+        let system = SystemStorePaths::from_data_dir(&detected_data_dir(&home, &xdg_data)).unwrap();
+        let bindings = system.connection_bindings().unwrap();
+        let former_dir = bindings.metadata_path.parent().unwrap();
+
+        let metadata = if root_aggregate {
+            system.root.join("connections.toml")
+        } else {
+            bindings.metadata_path.clone()
+        };
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        let profiles = r#"version = 1
+default_profile = "legacy-main"
+
+[profiles.legacy-main]
+provider = "openai_responses"
+credential_id = "legacy-key"
+
+[profiles.legacy-main.settings]
+model = "legacy-model"
+"#;
+        std::fs::write(&metadata, profiles).unwrap();
+
+        let roles_path = former_dir.join("roles.toml");
+        if !root_aggregate {
+            std::fs::write(
+                &roles_path,
+                "version = 1\n[system1]\ntarget = \"pools/example\"\n",
+            )
+            .unwrap();
+        }
+
+        let human = String::from_utf8(alan_doctor(&home, &xdg_data, &["doctor"]).stdout).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&alan_doctor(&home, &xdg_data, &["doctor", "--json"]).stdout)
+                .unwrap();
+        assert!(human.contains("legacy-main") && human.contains("legacy-model"));
+        assert_eq!(report["connections"]["metadata_exists"], true);
+        assert_eq!(
+            report["connections"]["metadata_path"],
+            metadata.display().to_string()
+        );
+        assert_eq!(
+            report["connections"]["missing_auth_profiles"],
+            json!(["legacy-main"])
+        );
+        if root_aggregate {
+            assert_eq!(report["connections"]["default_profile"], "legacy-main");
+        } else {
+            assert_eq!(
+                report["connections"]["default_profile"],
+                serde_json::Value::Null
+            );
+            assert_eq!(report["routing"]["roles"]["system1"], "pools/example");
+            assert!(human.contains("pools/example"));
+            assert!(roles_path.is_file());
+        }
+        assert_eq!(std::fs::read_to_string(&metadata).unwrap(), profiles);
+        assert!(!bindings.directory().unwrap().exists());
+        assert!(!former_dir.join("connections.toml.lock").exists());
+        assert!(!metadata.with_extension("toml.migrated").exists());
+    }
 }

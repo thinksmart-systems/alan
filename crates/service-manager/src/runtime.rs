@@ -391,6 +391,7 @@ impl ServiceManager {
             None
         };
         let _ = self.fileserver_manager.stop_all().await;
+        self.connection.shutdown_quota_worker().await?;
         if let Some(res) = task_res {
             res??;
         }

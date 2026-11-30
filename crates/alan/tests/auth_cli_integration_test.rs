@@ -149,8 +149,6 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
             "original-secret",
         ],
     );
-    let mock_addr = spawn_models_mock_server("sk-replacement");
-    let base_setting = format!("base_url=http://{mock_addr}/v1");
     alan_command(
         &home,
         &xdg_data,
@@ -162,7 +160,7 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
             "--credential",
             "replacement-secret",
             "--setting",
-            &base_setting,
+            "base_url=https://example.test/v1",
         ],
     );
     alan_command(
@@ -177,56 +175,11 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
             "sk-replacement",
         ],
     );
-    let tested = alan_command(
-        &home,
-        &xdg_data,
-        &runtime,
-        &["connection", "test", "openai-main"],
-    );
-    assert!(String::from_utf8_lossy(&tested.stdout).contains("status: success"));
-    // Invalid key fails real connectivity/auth check, while piped stdin updates the secret cleanly.
-    let mut pipe_child = Command::new(env!("CARGO_BIN_EXE_alan"))
-        .env("HOME", &home)
-        .env("XDG_DATA_HOME", &xdg_data)
-        .env("XDG_RUNTIME_DIR", runtime_base(&runtime))
-        .env("TMPDIR", &runtime)
-        .env_remove("ALAN_INSTALL_CHANNEL")
-        .args(["connection", "set-secret", "openai-main"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        use std::io::Write as _;
-        pipe_child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(b"sk-unauthorized\n")
-            .unwrap();
-    }
-    let pipe_out = pipe_child.wait_with_output().unwrap();
-    assert!(
-        pipe_out.status.success(),
-        "piped set-secret failed: {}",
-        String::from_utf8_lossy(&pipe_out.stderr)
-    );
-    let failed_test = Command::new(env!("CARGO_BIN_EXE_alan"))
-        .env("HOME", &home)
-        .env("XDG_DATA_HOME", &xdg_data)
-        .env("XDG_RUNTIME_DIR", runtime_base(&runtime))
-        .env("TMPDIR", &runtime)
-        .env_remove("ALAN_INSTALL_CHANNEL")
-        .args(["connection", "test", "openai-main"])
-        .output()
-        .unwrap();
-    assert!(!failed_test.status.success());
-    assert!(
-        String::from_utf8_lossy(&failed_test.stderr).contains("authentication failed"),
-        "expected HTTP auth error, got: {}",
-        String::from_utf8_lossy(&failed_test.stderr)
-    );
+    set_piped_secret(&home, &xdg_data, &runtime);
+    let data = detected_data_dir(&home, &xdg_data);
+    let host = alan_os_host::HostStorePaths::from_data_dir(&data).unwrap();
+    let secrets = alan_os_host::SecretStore::from_directory(&host.credentials).unwrap();
+    assert!(secrets.load("replacement-secret").unwrap().as_deref() == Some("sk-unauthorized"));
 
     // Non-first-party Anthropic is excluded from `connection add` and `connection list` built-ins.
     let anthropic_add = Command::new(env!("CARGO_BIN_EXE_alan"))
@@ -249,14 +202,16 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
         !paths.root.exists(),
         "metadata commands created a Host endpoint"
     );
-    let system = SystemStorePaths::from_data_dir(&detected_data_dir(&home, &xdg_data)).unwrap();
-    assert!(
-        system
-            .connection_bindings()
-            .unwrap()
-            .metadata_path
-            .is_file()
-    );
+    let system = SystemStorePaths::from_data_dir(&data).unwrap();
+    let bindings = system.connection_bindings().unwrap();
+    let directory = bindings.directory().unwrap();
+    let account = std::fs::read_to_string(directory.join("accounts/openai-main.toml")).unwrap();
+    assert!(account.contains("replacement-secret"));
+    assert!(account.contains("https://example.test/v1"));
+    assert!(!account.contains("sk-unauthorized"));
+    assert!(directory.join("accounts/chatgpt-main.toml").is_file());
+    assert!(directory.join("roles.toml").is_file());
+    assert!(!bindings.metadata_path.exists());
     assert!(!system.service("agent-runtime").unwrap().exists());
 
     let missing_target = Command::new(env!("CARGO_BIN_EXE_alan"))
@@ -276,6 +231,101 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
             .contains("select a live Alan instance with ALAN_INSTANCE_RUNTIME_DIR")
     );
     assert!(!paths.root.exists());
+}
+
+fn set_piped_secret(home: &Path, xdg_data: &Path, runtime: &Path) {
+    let mut pipe_child = Command::new(env!("CARGO_BIN_EXE_alan"))
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", xdg_data)
+        .env("XDG_RUNTIME_DIR", runtime_base(runtime))
+        .env("TMPDIR", runtime)
+        .env_remove("ALAN_INSTALL_CHANNEL")
+        .args(["connection", "set-secret", "openai-main"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        pipe_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"sk-unauthorized\n")
+            .unwrap();
+    }
+    let pipe_out = pipe_child.wait_with_output().unwrap();
+    assert!(
+        pipe_out.status.success(),
+        "piped set-secret failed: {}",
+        String::from_utf8_lossy(&pipe_out.stderr)
+    );
+}
+
+#[test]
+fn connection_cli_tests_replacement_credentials_against_provider() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = temp.path().join("runtime-root");
+    let home = temp.path().join("home");
+    let xdg_data = temp.path().join("data");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let mock_addr = spawn_models_mock_server("sk-replacement");
+    let base_setting = format!("base_url=http://{mock_addr}/v1");
+    alan_command(
+        &home,
+        &xdg_data,
+        &runtime,
+        &[
+            "connection",
+            "add",
+            "openai_responses",
+            "--profile",
+            "openai-main",
+            "--setting",
+            &base_setting,
+            "--credential",
+            "replacement-secret",
+        ],
+    );
+    alan_command(
+        &home,
+        &xdg_data,
+        &runtime,
+        &[
+            "connection",
+            "set-secret",
+            "openai-main",
+            "--value",
+            "sk-replacement",
+        ],
+    );
+    let tested = alan_command(
+        &home,
+        &xdg_data,
+        &runtime,
+        &["connection", "test", "openai-main"],
+    );
+    assert!(String::from_utf8_lossy(&tested.stdout).contains("status: success"));
+    // Invalid key fails real connectivity/auth check, while piped stdin updates the secret cleanly.
+    set_piped_secret(&home, &xdg_data, &runtime);
+    let failed_test = Command::new(env!("CARGO_BIN_EXE_alan"))
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_RUNTIME_DIR", runtime_base(&runtime))
+        .env("TMPDIR", &runtime)
+        .env_remove("ALAN_INSTALL_CHANNEL")
+        .args(["connection", "test", "openai-main"])
+        .output()
+        .unwrap();
+    assert!(!failed_test.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed_test.stderr).contains("authentication failed"),
+        "expected HTTP auth error, got: {}",
+        String::from_utf8_lossy(&failed_test.stderr)
+    );
 }
 
 fn spawn_models_mock_server(expected_token: &str) -> std::net::SocketAddr {

@@ -6,7 +6,7 @@ use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat}
 use async_trait::async_trait;
 
 use crate::connection::OperationKind;
-use crate::ctl::{self, AccountCommand, PoolCommand, RootCommand};
+use crate::ctl::{self, AccountCommand, PoolCommand, RootCommand, RuntimeCommand};
 use crate::events::{EventKind, EventRecord};
 use crate::generation::{
     Generation, Target, abort_generation, commit_request, fail_oversized_request,
@@ -32,8 +32,7 @@ impl LlmFs {
 
     fn child(&self, node: &Node, name: &str) -> Result<Node, ErrorCode> {
         let state = self.state.lock().unwrap();
-        let visible = |name: &str| self.connection_visible(name);
-        resolve::child(&state, &self.shared, node, name, &visible)
+        resolve::child(&state, self, node, name)
     }
 
     fn computed_bytes(&self, node: &Node) -> Result<Vec<u8>, ErrorCode> {
@@ -43,6 +42,7 @@ impl LlmFs {
             &self.shared,
             node,
             self.allowed_connections.as_deref(),
+            self.view_id,
         )
     }
 }
@@ -60,31 +60,19 @@ fn reserve_target(
             Ok(Target::Connection(connection))
         }
         Callable::AccountCall { account, model } => {
-            let connection = shared
-                .account(account)
-                .and_then(|account| account.call(model))
-                .ok_or(ErrorCode::NotFound)?;
+            let entry = shared.account(account).ok_or(ErrorCode::NotFound)?;
+            if !entry.enabled() || shared.cooldowns.is_cooling(account) {
+                return Err(ErrorCode::NoAccess);
+            }
+            let connection = entry.call(model).ok_or(ErrorCode::NotFound)?;
             connection.try_reserve(kind)?;
             Ok(Target::Connection(connection))
         }
         Callable::Pool(name) => {
             let pool = shared.pool(name).ok_or(ErrorCode::NotFound)?;
-            let (_, ordered) = crate::generation::pool_exec::order_pool(&pool, shared, false);
-            // Dial-time eligibility: every candidate disabled or cooling means no
-            // Generation can start, so fail here with an actionable code rather
-            // than allocating an operation that can never dispatch.
-            if ordered.is_empty() {
-                return Err(ErrorCode::NoAccess);
-            }
-            let supported = ordered.eligible.iter().any(|candidate| {
-                shared
-                    .account(&candidate.account)
-                    .and_then(|account| account.call(&candidate.model))
-                    .is_some_and(|connection| connection.supports(kind))
-            });
-            if !supported {
-                return Err(ErrorCode::Unsupported);
-            }
+            crate::generation::candidates::pool_candidates(&pool, shared, kind)?;
+            pool.meter
+                .reserve(kind, crate::ConnectionLimits::default())?;
             Ok(Target::Pool(pool))
         }
     }
@@ -147,27 +135,31 @@ impl FileServer for LlmFs {
                 _ => unreachable!(),
             };
             let target = reserve_target(&self.shared, callable, kind)?;
-            let id = format!("g{}", state.next_gen);
-            let sequence = state.next_gen;
-            state.next_gen += 1;
+            let next = state.next_gen.entry(self.view_id).or_default();
+            let sequence = *next;
+            *next += 1;
             state.listing_version += 1;
             let key = callable.key();
             let display_name = callable.display_name();
+            let mut generation = Generation::new(
+                target,
+                key.clone(),
+                display_name,
+                self.shared.clone(),
+                sequence,
+                kind,
+            );
+            generation.view_id = self.view_id;
+            generation.account = callable.account().map(str::to_string);
+            let id = generation.id();
             state.gens.insert(
-                id.clone(),
-                Arc::new(Generation::new(
-                    target,
-                    key.clone(),
-                    display_name,
-                    self.shared.clone(),
-                    sequence,
-                    kind,
-                )),
+                crate::operation_key(self.view_id, &id),
+                Arc::new(generation),
             );
             if let Some(f) = state.fids.get_mut(&fid_key) {
                 f.clone_gen = Some(id);
             }
-            crate::reap_terminal_generations(&mut state, &key);
+            crate::reap_terminal_generations(&mut state, &key, self.view_id);
         }
 
         let opened_events = if let Node::GenEvents(id) = &node {
@@ -292,7 +284,7 @@ impl FileServer for LlmFs {
                 Ok(data.len() as u32)
             }
             Action::Root(command) => {
-                self.apply_root_command(command);
+                self.apply_root_command(command)?;
                 Ok(data.len() as u32)
             }
             Action::Account(account, command) => {
@@ -336,6 +328,7 @@ impl FileServer for LlmFs {
                         &self.shared,
                         other,
                         self.allowed_connections.as_deref(),
+                        self.view_id,
                     )
                     .map(|b| b.len() as u64)
                     .unwrap_or(0),
@@ -402,19 +395,29 @@ impl FileServer for LlmFs {
 }
 
 impl LlmFs {
-    fn apply_root_command(&self, command: RootCommand) {
+    fn enqueue(&self, command: RuntimeCommand) -> Result<(), ErrorCode> {
+        if let Some(sender) = self.shared.commands.lock().unwrap().as_ref() {
+            sender.try_send(command).map_err(|_| ErrorCode::Io)?;
+        }
+        Ok(())
+    }
+
+    fn apply_root_command(&self, command: RootCommand) -> Result<(), ErrorCode> {
         match command {
             RootCommand::Reload => {
+                self.enqueue(RuntimeCommand::Reload)?;
                 self.shared
                     .events
                     .emit(EventRecord::new(EventKind::Control).reason("reload"));
             }
             RootCommand::RefreshAllQuotas => {
+                self.enqueue(RuntimeCommand::RefreshAllQuotas)?;
                 self.shared
                     .events
                     .emit(EventRecord::new(EventKind::Quota).reason("refresh-all-quotas"));
             }
         }
+        Ok(())
     }
 
     fn apply_account_command(
@@ -425,6 +428,7 @@ impl LlmFs {
         let entry = self.shared.account(account).ok_or(ErrorCode::NotFound)?;
         match command {
             AccountCommand::RefreshQuota => {
+                self.enqueue(RuntimeCommand::RefreshQuota(account.to_string()))?;
                 self.shared.events.emit(
                     EventRecord::new(EventKind::Quota)
                         .account(account)
@@ -432,7 +436,7 @@ impl LlmFs {
                 );
             }
             AccountCommand::ClearCooldown => {
-                self.shared.cooldowns.clear(account);
+                self.shared.cooldowns.clear_explicitly(account);
                 self.shared.events.emit(
                     EventRecord::new(EventKind::Control)
                         .account(account)

@@ -13,9 +13,7 @@ use super::connection::{
     run_connection_login, run_connection_logout, secret_store, validated_profile_id,
 };
 use anyhow::{Context, Result};
-use store::{
-    AffinityDoc, CooldownRecord, PoolAffinityDoc, PoolDoc, RoleTargetDoc, RolesDoc, RoutingStore,
-};
+use store::{CooldownRecord, PoolDoc, RoleTargetDoc, RolesDoc, RoutingStore};
 
 const LLM_ROOT: &str = "/mnt/llm";
 
@@ -156,12 +154,6 @@ pub async fn run_account_remove(account_id: &str) -> Result<()> {
             let _ = auth.remove_google_auth(credential_id);
         }
     }
-    // Keep the directory projection consistent even when no service is running.
-    let _ = std::fs::remove_file(
-        RoutingStore::open()?
-            .accounts_dir()
-            .join(format!("{account_id}.toml")),
-    );
     println!(
         "Removed account {} (credential {}).",
         display_identifier(&account_id),
@@ -243,29 +235,36 @@ pub fn run_account_quota(account_id: Option<String>, refresh: bool) -> Result<()
 /// Execute `alan account cooldown [<account>] [--clear]`.
 pub fn run_account_cooldown(account_id: Option<String>, clear: bool) -> Result<()> {
     let store = RoutingStore::open()?;
-    let mut records = store.read_cooldowns();
+    let records = store.read_cooldowns();
     if clear {
-        match account_id.as_deref() {
-            Some(id) => {
-                let removed = records.remove(id).is_some();
-                store.write_cooldowns(&records)?;
-                let live = live_ctl(&format!("{LLM_ROOT}/accounts/{id}/ctl"), "clear-cooldown\n");
-                println!(
-                    "Cleared cooldown for {} (recorded={}, live={}).",
-                    display_identifier(id),
-                    removed,
-                    live
-                );
-            }
-            None => {
-                let ids: Vec<String> = records.keys().cloned().collect();
-                records.clear();
-                store.write_cooldowns(&records)?;
-                for id in &ids {
-                    live_ctl(&format!("{LLM_ROOT}/accounts/{id}/ctl"), "clear-cooldown\n");
-                }
-                println!("Cleared {} recorded cooldown(s).", ids.len());
-            }
+        let ids: Vec<_> = match account_id.as_deref() {
+            Some(id) => vec![validated_profile_id(id)?],
+            None => records.keys().cloned().collect(),
+        };
+        let offline: Vec<_> = ids
+            .iter()
+            .filter(|id| !live_ctl(&format!("{LLM_ROOT}/accounts/{id}/ctl"), "clear-cooldown\n"))
+            .cloned()
+            .collect();
+        let bindings = alan_os_host::SystemStorePaths::detect()?.connection_bindings()?;
+        let removed = bindings.clear_runtime_cooldowns(&offline)?;
+        if let Some(id) = account_id.as_deref() {
+            let live = offline.is_empty();
+            println!(
+                "Cleared cooldown for {} (recorded={}, live={}).",
+                display_identifier(id),
+                if live {
+                    records.contains_key(id)
+                } else {
+                    !removed.is_empty()
+                },
+                live
+            );
+        } else {
+            println!(
+                "Cleared {} recorded cooldown(s).",
+                ids.len() - offline.len() + removed.len()
+            );
         }
         return Ok(());
     }
@@ -437,14 +436,14 @@ fn print_pool(pool: &PoolDoc) {
 }
 
 fn print_affinity(store: &RoutingStore, pool_id: &str) {
-    match store.read_affinity().pools.get(pool_id) {
-        Some(entry) if entry.pin.is_some() => {
-            println!(
-                "pin: {}",
-                display_identifier(entry.pin.as_deref().unwrap_or(""))
-            );
-        }
-        _ => println!("pin: none"),
+    let affinity = store.read_affinity();
+    let entry = affinity.pools.get(pool_id);
+    let pin = entry
+        .and_then(|entry| entry.pin.as_deref())
+        .unwrap_or("none");
+    println!("pin: {}", display_identifier(pin));
+    if let Some(sticky) = entry.and_then(|entry| entry.sticky.as_deref()) {
+        println!("sticky: {}", display_identifier(sticky));
     }
 }
 
@@ -460,13 +459,9 @@ pub fn run_pool_pin(pool_id: &str, account: &str) -> Result<()> {
     );
     let mut affinity = store.read_affinity();
     affinity.version = 1;
-    affinity.pools.insert(
-        pool_id.to_string(),
-        PoolAffinityDoc {
-            pin: Some(account.to_string()),
-            updated_by: Some("alan pool pin".to_string()),
-        },
-    );
+    let entry = affinity.pools.entry(pool_id.to_string()).or_default();
+    entry.pin = Some(account.to_string());
+    entry.updated_by = Some("alan pool pin".to_string());
     store.write_affinity(&affinity)?;
     let live = live_ctl(
         &format!("{LLM_ROOT}/pools/{pool_id}/ctl"),
@@ -512,7 +507,7 @@ pub fn run_pool_unpin(pool_id: &str) -> Result<()> {
 pub fn run_pool_clear_affinity(pool_id: &str) -> Result<()> {
     let store = RoutingStore::open()?;
     ensure_pool(&store, pool_id)?;
-    let mut affinity: AffinityDoc = store.read_affinity();
+    let mut affinity = store.read_affinity();
     affinity.version = 1;
     affinity.pools.remove(pool_id);
     store.write_affinity(&affinity)?;
@@ -561,16 +556,11 @@ pub fn run_role_set(role: &str, target: &str) -> Result<()> {
     let target = target.trim();
     anyhow::ensure!(!target.is_empty(), "role target must not be empty");
     let store = RoutingStore::open()?;
-    validate_role_target(&store, target)?;
+    let normalized = validate_role_target(&store, target)?;
     let path = store.roles_path();
     let mut roles = store.read_roles();
     roles.version = 1;
-    roles.set(
-        role,
-        Some(RoleTargetDoc {
-            target: target.to_string(),
-        }),
-    )?;
+    roles.set(role, Some(RoleTargetDoc { target: normalized }))?;
     store
         .write_roles(&roles)
         .with_context(|| format!("write {}", path.display()))?;
@@ -592,20 +582,24 @@ pub fn run_role_clear(role: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_role_target(store: &RoutingStore, target: &str) -> Result<()> {
+fn validate_role_target(store: &RoutingStore, target: &str) -> Result<String> {
     if let Some(rest) = target.strip_prefix("accounts/") {
         let (account, model) = rest.split_once("/call/").ok_or_else(|| {
             anyhow::anyhow!("role target must be `accounts/<account>/call/<model>`")
         })?;
         anyhow::ensure!(
-            !account.trim().is_empty() && !model.trim().is_empty() && !model.contains('/'),
+            !account.trim().is_empty() && !model.trim().is_empty(),
             "role target must be `accounts/<account>/call/<model>`"
         );
         anyhow::ensure!(
             store.read_account(account)?.is_some(),
             "Unknown account `{account}` for role target"
         );
-        return Ok(());
+        return Ok(if model.contains('/') {
+            alan_service_manager::RoleTarget::account_call(account, model).target
+        } else {
+            target.to_string()
+        });
     }
     if let Some(pool) = target.strip_prefix("pools/") {
         anyhow::ensure!(
@@ -616,7 +610,7 @@ fn validate_role_target(store: &RoutingStore, target: &str) -> Result<()> {
             store.read_pool(pool)?.is_some(),
             "Unknown routing pool `{pool}` for role target"
         );
-        return Ok(());
+        return Ok(target.to_string());
     }
     anyhow::bail!("role target must be `accounts/<account>/call/<model>` or `pools/<pool>`")
 }

@@ -6,7 +6,7 @@ use alan_llm::{
 use serde::Deserialize;
 use std::time::Duration;
 
-use super::candidates::{record_candidate_cooldown, resolve_candidates};
+use super::candidates::{Attempts, record_candidate_cooldown, resolve_candidates};
 use super::*;
 
 #[derive(Deserialize)]
@@ -68,32 +68,40 @@ pub(super) async fn commit(buf: Vec<u8>, operation: Arc<Generation>) -> Result<(
     if !operation.claim(GenStatus::Running) {
         return Err(ErrorCode::BadRequest);
     }
+    let account = operation
+        .account
+        .clone()
+        .unwrap_or_else(|| operation.display_name());
     let candidates = resolve_candidates(
         operation.target(),
         operation.shared(),
-        &operation.connection_name(),
-        false,
+        Some(&account),
+        operation.kind(),
     );
-    if candidates.is_empty() {
-        fail_generation(&operation, GenStatus::Error, "unsupported").await;
-        return Err(ErrorCode::Unsupported);
-    }
     let expires = tokio::time::Instant::now() + deadline;
-    let pool = operation.pool_name();
     tokio::spawn(async move {
+        let mut attempts = Attempts::default();
         for resolved in candidates {
+            if !resolved.is_live(&operation) {
+                continue;
+            }
             let connection = resolved.connection.clone();
             let result = tokio::select! {
                 biased;
                 _ = operation.abort.notified() => return,
                 result = tokio::time::timeout_at(expires, async {
                     let mut provider = connection.provider.lock().await;
-                    provider.evaluate_choice(request.clone()).await
+                    if operation.is_terminal() || !resolved.is_live(&operation) {
+                        return None;
+                    }
+                    attempts.start(&operation, &resolved);
+                    Some(provider.evaluate_choice(request.clone()).await)
                 }) => result,
             };
             let response = match result {
-                Ok(Ok(response)) => response,
-                Ok(Err(error)) => {
+                Ok(None) => continue,
+                Ok(Some(Ok(response))) => response,
+                Ok(Some(Err(error))) => {
                     if error.is::<alan_llm::MalformedEvaluationResponse>() {
                         fail_generation(
                             &operation,
@@ -106,13 +114,7 @@ pub(super) async fn commit(buf: Vec<u8>, operation: Arc<Generation>) -> Result<(
                     let reason = alan_llm::safe_failure_reason(&error);
                     match alan_llm::ProviderFailureKind::from_safe_failure_reason(reason) {
                         Some(kind) if kind.is_retryable_pre_stream() => {
-                            record_candidate_cooldown(
-                                operation.shared(),
-                                pool.as_deref(),
-                                &resolved.candidate,
-                                kind,
-                                reason,
-                            );
+                            record_candidate_cooldown(&operation, &resolved, kind, reason);
                             continue;
                         }
                         _ => {
@@ -152,15 +154,10 @@ async fn publish_result(
     if operation.is_terminal() {
         return;
     }
+    resolved.select(operation, None, None);
     if let Some(usage) = response.usage {
         operation.record_usage(usage);
     }
-    operation.set_provenance(super::Provenance {
-        actual_account: resolved.candidate.account.clone(),
-        actual_provider: resolved.connection.provider_name.clone(),
-        actual_model: resolved.candidate.model.clone(),
-        calibration: resolved.connection.decision_calibration,
-    });
     let record = render_json_doc(serde_json::json!({
         "version": 1,
         "done": true,

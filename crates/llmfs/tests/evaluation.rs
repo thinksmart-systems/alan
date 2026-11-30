@@ -368,3 +368,73 @@ async fn evaluation_only_callable_cannot_allocate_generation_or_spend_its_budget
     assert_eq!(meter["meter"]["generation_starts"], 0);
     assert_eq!(meter["meter"]["evaluation_starts"], 1);
 }
+
+#[tokio::test]
+async fn pool_evaluation_emits_selection_and_sets_sticky_affinity() {
+    use alan_llmfs::{Candidate, PoolRules, PoolStrategy};
+
+    let fs = LlmFs::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    fs.register_account(
+        "evaluator",
+        None,
+        None,
+        None,
+        None,
+        vec![(
+            "m".into(),
+            Box::new(Evaluator {
+                calls: calls.clone(),
+                selection: EvaluationSelection::NoMatch,
+                delay: Duration::ZERO,
+            }),
+        )],
+    );
+    fs.register_pool(
+        "pool",
+        PoolRules::new(
+            PoolStrategy::Ordered,
+            vec![Candidate::new("evaluator", "m")],
+        ),
+    );
+    open(
+        &fs,
+        Fid(1),
+        &["pools", "pool", "evaluate"],
+        OpenMode::ReadWrite,
+    )
+    .await
+    .unwrap();
+    let id = String::from_utf8(fs.read(Fid(1), 0, 100).await.unwrap()).unwrap();
+    open(
+        &fs,
+        Fid(2),
+        &["pools", "pool", &id, "data"],
+        OpenMode::Write,
+    )
+    .await
+    .unwrap();
+    fs.write(Fid(2), 0, &request(1000)).await.unwrap();
+    fs.clunk(Fid(2)).await.unwrap();
+    for (fid, path, expected) in [
+        (
+            Fid(3),
+            vec!["pools", "pool", &id, "events"],
+            "\"done\":true",
+        ),
+        (
+            Fid(4),
+            vec!["pools", "pool", "affinity"],
+            "\"sticky\":\"evaluator\"",
+        ),
+        (Fid(5), vec!["events"], "\"kind\":\"selection\""),
+    ] {
+        open(&fs, fid, &path, OpenMode::Read).await.unwrap();
+        let bytes = tokio::time::timeout(Duration::from_secs(1), fs.read(fid, 0, 65_536))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8(bytes).unwrap().contains(expected));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

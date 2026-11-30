@@ -126,3 +126,11 @@ mod tests {
         assert_eq!(parse_root(&[0xff, 0xfe]), Err(ErrorCode::BadRequest));
     }
 }
+
+/// Work submitted by the administrative LLM tree to the Connection Service.
+#[derive(Debug)]
+pub enum RuntimeCommand {
+    Reload,
+    RefreshAllQuotas,
+    RefreshQuota(String),
+}

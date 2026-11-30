@@ -54,6 +54,15 @@ pub struct ServiceManagerConfig {
 }
 
 pub trait LlmClientFactory: std::fmt::Debug + Send + Sync {
+    /// Resolve a quota probe's credential at the Host secret-store boundary.
+    fn quota_credential(
+        &self,
+        _profile: &str,
+        _connections: &ConnectionsFile,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     fn create(
         &self,
         base_config: &alan_agent_engine::Config,

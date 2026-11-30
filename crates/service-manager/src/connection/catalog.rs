@@ -1,6 +1,8 @@
 //! Connection-owned model catalog discovery, static provider catalogs, and model authorization.
 
-use super::{CallableRegistry, ConnectionService, State, catalog_cache, provider_packages};
+use super::{
+    CallableRegistry, ConnectionService, State, catalog_cache, project, provider_packages,
+};
 use alan_agent_engine::{Config, LlmProvider, ModelCatalog, ModelCatalogProvider};
 use alan_llm::{ProviderModel, ReasoningEffort};
 use anyhow::{Context, Result, ensure};
@@ -281,6 +283,15 @@ pub(super) async fn discover_catalog_with_context(
                 });
                 if still_current {
                     if let Some(registry) = callables.as_ref() {
+                        let connections = ctx.state.lock().unwrap().connections.clone();
+                        if connections.profiles.get(profile_id) == Some(&profile_snapshot) {
+                            project::project_models(
+                                registry,
+                                &connections,
+                                profile_id,
+                                published.models.iter().map(|model| model.slug.as_str()),
+                            );
+                        }
                         registry
                             .llmfs
                             .set_connection_models(profile_id, published.models.clone());

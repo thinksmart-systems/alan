@@ -47,6 +47,11 @@ pub(crate) struct Connection {
     limits: ConnectionLimits,
     live_models: StdMutex<Option<Vec<ProviderModel>>>,
     models_version: AtomicU32,
+    pub(crate) meter: Meter,
+}
+
+#[derive(Default)]
+pub(crate) struct Meter {
     evaluation_starts: AtomicU64,
     decision_starts: AtomicU64,
     generation_starts: AtomicU64,
@@ -80,11 +85,7 @@ impl Connection {
             limits,
             live_models: StdMutex::new(None),
             models_version: AtomicU32::new(0),
-            evaluation_starts: AtomicU64::new(0),
-            decision_starts: AtomicU64::new(0),
-            generation_starts: AtomicU64::new(0),
-            total_tokens: AtomicU64::new(0),
-            meter_version: AtomicU32::new(0),
+            meter: Meter::default(),
         }
     }
 
@@ -113,10 +114,33 @@ impl Connection {
         if !self.supports(kind) {
             return Err(ErrorCode::Unsupported);
         }
+        self.meter.reserve(kind, self.limits)
+    }
+
+    pub(crate) fn meter_doc(&self, connection: &str) -> String {
+        render_json_doc(serde_json::json!({
+            "version": 1,
+            "connection": connection,
+            "limits": {
+                "max_generations": self.limits.max_generations,
+                "max_evaluations": self.limits.max_evaluations,
+                "max_decisions": self.limits.max_decisions,
+            },
+            "meter": self.meter.snapshot(),
+        }))
+    }
+}
+
+impl Meter {
+    pub(crate) fn reserve(
+        &self,
+        kind: OperationKind,
+        limits: ConnectionLimits,
+    ) -> Result<(), ErrorCode> {
         let (starts, max) = match kind {
-            OperationKind::Generation => (&self.generation_starts, self.limits.max_generations),
-            OperationKind::Evaluation => (&self.evaluation_starts, self.limits.max_evaluations),
-            OperationKind::Decision => (&self.decision_starts, self.limits.max_decisions),
+            OperationKind::Generation => (&self.generation_starts, limits.max_generations),
+            OperationKind::Evaluation => (&self.evaluation_starts, limits.max_evaluations),
+            OperationKind::Decision => (&self.decision_starts, limits.max_decisions),
         };
         starts
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -149,23 +173,14 @@ impl Connection {
         self.meter_version.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn meter_doc(&self, connection: &str) -> String {
-        render_json_doc(serde_json::json!({
-            "version": 1,
-            "connection": connection,
-            "limits": {
-                "max_generations": self.limits.max_generations,
-                "max_evaluations": self.limits.max_evaluations,
-                "max_decisions": self.limits.max_decisions,
-            },
-            "meter": {
-                "generation_starts": self.generation_starts.load(Ordering::Relaxed),
-                "evaluation_starts": self.evaluation_starts.load(Ordering::Relaxed),
-                "decision_starts": self.decision_starts.load(Ordering::Relaxed),
-                "total_tokens": self.total_tokens.load(Ordering::Relaxed),
-                "total_cost_microusd": null,
-                "currency": "USD",
-            },
-        }))
+    pub(crate) fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "generation_starts": self.generation_starts.load(Ordering::Relaxed),
+            "evaluation_starts": self.evaluation_starts.load(Ordering::Relaxed),
+            "decision_starts": self.decision_starts.load(Ordering::Relaxed),
+            "total_tokens": self.total_tokens.load(Ordering::Relaxed),
+            "total_cost_microusd": null,
+            "currency": "USD",
+        })
     }
 }

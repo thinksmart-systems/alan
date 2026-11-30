@@ -12,7 +12,7 @@ use alan_ap::{ErrorCode, Stream};
 use alan_llm::{CalibrationKind, TokenUsage};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
-mod candidates;
+pub(crate) mod candidates;
 mod decisions;
 mod evaluation;
 pub(crate) mod pool_exec;
@@ -86,6 +86,11 @@ pub(crate) struct Generation {
     /// Shared routing state for pool resolution, cooldowns, and events.
     shared: Arc<Shared>,
     sequence: u64,
+    pub(crate) view_id: u64,
+    runtime: Option<tokio::runtime::Handle>,
+    pub(crate) account: Option<String>,
+    serving: StdMutex<Option<Arc<Connection>>>,
+    attempt_account: StdMutex<Option<String>>,
     kind: OperationKind,
     events: Stream,
     status: StdMutex<GenStatus>,
@@ -114,6 +119,11 @@ impl Generation {
             display_name,
             shared,
             sequence,
+            view_id: 0,
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            account: None,
+            serving: StdMutex::new(None),
+            attempt_account: StdMutex::new(None),
             kind,
             events: Stream::new(),
             status: StdMutex::new(GenStatus::Open),
@@ -141,7 +151,17 @@ impl Generation {
         self.provenance.lock().unwrap().clone()
     }
 
+    pub(crate) fn uses_account(&self, account: &str) -> bool {
+        self.account.as_deref() == Some(account)
+            || self.attempt_account.lock().unwrap().as_deref() == Some(account)
+    }
+
+    pub(crate) fn set_serving(&self, connection: Arc<Connection>) {
+        *self.serving.lock().unwrap() = Some(connection);
+    }
+
     pub(crate) fn set_provenance(&self, provenance: Provenance) {
+        self.version.fetch_add(1, Ordering::Relaxed);
         *self.provenance.lock().unwrap() = Some(provenance);
     }
 
@@ -160,6 +180,21 @@ impl Generation {
 
     pub(crate) fn kind(&self) -> OperationKind {
         self.kind
+    }
+
+    pub(crate) fn id(&self) -> String {
+        format!("g{}", self.sequence)
+    }
+
+    pub(crate) fn schedule_abort(self: &Arc<Self>) {
+        if !self.is_terminal()
+            && let Some(runtime) = &self.runtime
+        {
+            let generation = self.clone();
+            runtime.spawn(async move {
+                let _ = abort_generation(&generation).await;
+            });
+        }
     }
 
     pub(crate) fn version(&self) -> u32 {
@@ -196,8 +231,15 @@ impl Generation {
             previous_total
         };
         let next_total = usage.total_tokens.max(0) as u64;
-        if let Target::Connection(connection) = &self.target {
-            connection.record_token_delta(next_total.saturating_sub(previous_total));
+        let delta = next_total.saturating_sub(previous_total);
+        match &self.target {
+            Target::Connection(connection) => connection.meter.record_token_delta(delta),
+            Target::Pool(pool) => {
+                pool.meter.record_token_delta(delta);
+                if let Some(connection) = self.serving.lock().unwrap().as_ref() {
+                    connection.meter.record_token_delta(delta);
+                }
+            }
         }
         self.version.fetch_add(1, Ordering::Relaxed);
     }

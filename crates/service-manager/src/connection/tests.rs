@@ -71,7 +71,12 @@ async fn metadata_is_persistent_and_secret_bytes_never_enter_files() {
         .write("/ctl", &serde_json::to_vec(&command).unwrap())
         .await
         .unwrap();
-    assert!(bindings.metadata_path.is_file());
+    assert!(
+        temp.path()
+            .join("connections/accounts/openai-main.toml")
+            .is_file()
+    );
+    assert!(!bindings.metadata_path.exists());
     shell
         .write(
             "/ctl",
@@ -417,10 +422,16 @@ async fn failed_metadata_commit_preserves_profiles_and_dependent_state() {
         .await
         .unwrap();
     let before = service.metadata();
-    let disk = std::fs::read(&bindings.metadata_path).unwrap();
+    let account_path = service
+        .store
+        .as_ref()
+        .unwrap()
+        .root()
+        .join("accounts/main.toml");
+    let disk = std::fs::read(&account_path).unwrap();
     let backup = temp.path().join("committed.toml");
-    std::fs::rename(&bindings.metadata_path, &backup).unwrap();
-    std::fs::create_dir(&bindings.metadata_path).unwrap();
+    std::fs::rename(&account_path, &backup).unwrap();
+    std::fs::create_dir(&account_path).unwrap();
     for command in [
         ConnectionCommand::AddProfile {
             profile_id: "other".into(),
@@ -446,8 +457,8 @@ async fn failed_metadata_commit_preserves_profiles_and_dependent_state() {
         assert!(state.validation.contains_key("main"));
         assert_eq!(std::fs::read(&backup).unwrap(), disk);
     }
-    std::fs::remove_dir(&bindings.metadata_path).unwrap();
-    std::fs::rename(backup, &bindings.metadata_path).unwrap();
+    std::fs::remove_dir(&account_path).unwrap();
+    std::fs::rename(backup, &account_path).unwrap();
     service
         .apply(ConnectionCommand::RemoveProfile {
             profile_id: "main".into(),
@@ -753,6 +764,8 @@ async fn independent_reader_refreshes_callables_and_preserves_open_snapshot() {
     assert_eq!(bytes, expected);
     fs.clunk(fid).await.unwrap();
     std::fs::write(&bindings.metadata_path, "invalid = [").unwrap();
+    assert!(fresh.cat("/metadata").await.is_ok());
+    std::fs::write(temp.path().join("connections/roles.toml"), "invalid = [").unwrap();
     assert!(fresh.cat("/metadata").await.is_err());
 }
 
@@ -844,7 +857,7 @@ async fn temporary_store_lives_until_the_last_consumer_and_removes_lock_files() 
         })
         .await
         .unwrap();
-    assert!(service.metadata_path.as_deref().unwrap().is_file());
+    assert!(root.join("connections/accounts/main.toml").is_file());
     assert!(root.join("connections.toml.lock").is_file());
     let consumer = service.file_server();
     assert!(service.close_ephemeral().is_err());

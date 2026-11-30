@@ -30,6 +30,13 @@ impl Callable {
         }
     }
 
+    pub(crate) fn account(&self) -> Option<&str> {
+        match self {
+            Self::AccountCall { account, .. } => Some(account),
+            _ => None,
+        }
+    }
+
     /// Human-readable name used in `status` documents.
     pub(crate) fn display_name(&self) -> String {
         match self {

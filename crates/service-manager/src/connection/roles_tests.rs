@@ -102,3 +102,152 @@ async fn rebinding_a_role_switches_target_and_withholding_omits_bind() {
         "withheld system1 must be absent"
     );
 }
+
+#[tokio::test]
+async fn blocked_role_events_do_not_hold_the_fid_lock() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    use std::time::Duration;
+
+    let llmfs = llmfs_with_account();
+    let fs = SubtreeFs::new(
+        Arc::new(llmfs.operation_view()),
+        "accounts/acc1/call/gpt-5.4",
+    );
+    fs.walk(Fid::ROOT, Fid(1), &["clone".into()]).await.unwrap();
+    fs.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
+    let id = String::from_utf8(fs.read(Fid(1), 0, 64).await.unwrap()).unwrap();
+    fs.walk(Fid::ROOT, Fid(2), &[id.clone(), "events".into()])
+        .await
+        .unwrap();
+    fs.open(Fid(2), OpenMode::Read).await.unwrap();
+
+    let read = fs.read(Fid(2), 0, 4096);
+    tokio::pin!(read);
+    poll_fn(|cx| {
+        assert!(read.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        fs.walk(Fid::ROOT, Fid(3), &[id, "ctl".into()])
+            .await
+            .unwrap();
+        fs.open(Fid(3), OpenMode::Write).await.unwrap();
+        fs.write(Fid(3), 0, b"abort").await.unwrap();
+        assert!(
+            String::from_utf8(read.await.unwrap())
+                .unwrap()
+                .contains("aborted")
+        );
+    })
+    .await
+    .expect("role ctl must progress during an events read");
+}
+
+#[tokio::test]
+async fn role_mounts_narrow_child_access_and_isolate_operations() {
+    let llmfs = llmfs_with_account();
+    llmfs.register_account(
+        "router",
+        None,
+        None,
+        None,
+        None,
+        vec![("openai/gpt-5".into(), Box::new(MockLlmProvider::new()))],
+    );
+    let mut configured = RolesFile::default();
+    configured
+        .set(
+            "default",
+            Some(RoleTarget::new("accounts/router/call/openai/gpt-5")),
+        )
+        .unwrap();
+    configured
+        .set(
+            "system1",
+            Some(RoleTarget::new("accounts/acc1/call/gpt-5.4")),
+        )
+        .unwrap();
+    let parent = LiveNamespace::new(Namespace::new());
+    let roles = RoleMounts::root(llmfs, &configured);
+    roles.mount(&parent);
+    let parent_shell = shell_for(parent.clone());
+    let resolved = parent.snapshot().resolve("/mnt/llm/default").unwrap();
+    resolved
+        .call(alan_ap::Request::Walk {
+            fid: Fid::ROOT,
+            newfid: Fid(41),
+            names: vec!["clone".into()],
+        })
+        .await
+        .unwrap();
+    resolved
+        .call(alan_ap::Request::Open {
+            fid: Fid(41),
+            mode: OpenMode::ReadWrite,
+        })
+        .await
+        .unwrap();
+    let alan_ap::Response::Read { data } = resolved
+        .call(alan_ap::Request::Read {
+            fid: Fid(41),
+            offset: 0,
+            count: 64,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected clone id");
+    };
+    let id = String::from_utf8(data).unwrap();
+    assert!(
+        parent_shell
+            .ls("/mnt/llm/default")
+            .await
+            .unwrap()
+            .contains(&id)
+    );
+
+    let requested = parent
+        .snapshot()
+        .project_mounts([("/mnt/llm/default", "/mnt/llm/default", Access::ReadOnly)])
+        .unwrap();
+    let child = LiveNamespace::new(requested.clone());
+    roles.narrow(&requested).mount(&child);
+    assert_eq!(
+        child.snapshot().resolve("/mnt/llm/default").unwrap().access,
+        Access::ReadOnly
+    );
+    let child_shell = shell_for(child);
+    assert!(
+        !child_shell
+            .ls("/mnt/llm/default")
+            .await
+            .unwrap()
+            .contains(&id)
+    );
+    assert!(
+        child_shell
+            .write(&format!("/mnt/llm/default/{id}/ctl"), b"abort")
+            .await
+            .is_err()
+    );
+    assert!(child_shell.ls("/mnt/llm/system1").await.is_err());
+
+    let sibling = LiveNamespace::new(Namespace::new());
+    roles.mount(&sibling);
+    let sibling_shell = shell_for(sibling);
+    assert!(
+        sibling_shell
+            .cat(&format!("/mnt/llm/default/{id}/status"))
+            .await
+            .is_err()
+    );
+    assert!(
+        sibling_shell
+            .write(&format!("/mnt/llm/default/{id}/ctl"), b"abort")
+            .await
+            .is_err()
+    );
+}

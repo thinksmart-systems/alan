@@ -16,9 +16,13 @@ use crate::request_wire::WireRequestDocV2;
 
 /// Outcome of attempting to start a provider stream.
 pub(super) enum StartOutcome {
-    Started(Receiver<StreamChunk>),
+    Started {
+        rx: Receiver<StreamChunk>,
+        first: Option<Box<StreamChunk>>,
+    },
     Aborted,
-    Failed(anyhow::Error),
+    Skipped,
+    Failed(&'static str),
 }
 
 /// Parse a Generation request document against a candidate's capabilities.
@@ -57,7 +61,10 @@ pub(super) async fn commit_generation(
                 }
             };
             let provenance = Provenance {
-                actual_account: generation.connection_name(),
+                actual_account: generation
+                    .account
+                    .clone()
+                    .unwrap_or_else(|| generation.display_name()),
                 actual_provider: connection.provider_name.clone(),
                 actual_model: connection.model.clone().unwrap_or_default(),
                 calibration: connection.decision_calibration,
@@ -76,18 +83,55 @@ pub(super) async fn start_stream(
     connection: &Connection,
     request: GenerationRequest,
     generation: &Generation,
+    inspect_first: bool,
+    before_dispatch: impl FnOnce() -> bool,
 ) -> StartOutcome {
     tokio::select! {
         biased;
         _ = generation.abort.notified() => StartOutcome::Aborted,
         result = async {
             let mut provider = connection.provider.lock().await;
-            provider.generate_stream(request).await
-        } => match result {
-            Ok(rx) => StartOutcome::Started(rx),
-            Err(error) => StartOutcome::Failed(error),
-        },
+            if !before_dispatch() {
+                return StartOutcome::Skipped;
+            }
+            let result = provider.generate_stream(request).await;
+            drop(provider);
+            let mut rx = match result {
+                Ok(rx) => rx,
+                Err(error) => return StartOutcome::Failed(alan_llm::safe_failure_reason(&error)),
+            };
+            if !inspect_first {
+                return StartOutcome::Started { rx, first: None };
+            }
+            while let Some(chunk) = rx.recv().await {
+                if let Some(reason) = pre_output_error(&chunk) {
+                    return StartOutcome::Failed(reason);
+                }
+                let has_output = has_payload(&chunk);
+                if has_output || chunk.is_finished || chunk.finish_reason.is_some() {
+                    return StartOutcome::Started { rx, first: Some(Box::new(chunk)) };
+                }
+            }
+            StartOutcome::Failed("stream_error:closed")
+        } => result,
     }
+}
+
+fn has_payload(chunk: &StreamChunk) -> bool {
+    chunk.text.is_some()
+        || chunk.thinking.is_some()
+        || chunk.thinking_signature.is_some()
+        || chunk.redacted_thinking.is_some()
+        || chunk.usage.is_some()
+        || chunk.provider_response_id.is_some()
+        || chunk.provider_response_status.is_some()
+        || chunk.sequence_number.is_some()
+        || chunk.tool_call_delta.is_some()
+}
+
+fn pre_output_error(chunk: &StreamChunk) -> Option<&'static str> {
+    let reason = alan_llm::safe_finish_reason(chunk.finish_reason.as_deref()?);
+    (reason.starts_with("stream_error") && !has_payload(chunk)).then_some(reason)
 }
 
 /// Stream one request against a single connection, then drain it.
@@ -97,41 +141,77 @@ pub(super) async fn stream_single(
     provenance: Provenance,
     generation: Arc<Generation>,
 ) -> Result<(), ErrorCode> {
-    let rx = match start_stream(&connection, request, &generation).await {
-        StartOutcome::Started(rx) => rx,
+    let resolved = super::candidates::ResolvedCandidate {
+        candidate: crate::routing::Candidate::new(
+            &provenance.actual_account,
+            &provenance.actual_model,
+        ),
+        connection,
+    };
+    let rx = match start_stream(&resolved.connection, request, &generation, false, || {
+        !generation.is_terminal() && resolved.is_live(&generation)
+    })
+    .await
+    {
+        StartOutcome::Started { rx, .. } => rx,
         StartOutcome::Aborted => return Ok(()),
-        StartOutcome::Failed(error) => {
-            fail_generation(
-                &generation,
-                GenStatus::Error,
-                alan_llm::safe_failure_reason(&error),
-            )
-            .await;
+        StartOutcome::Skipped => {
+            fail_generation(&generation, GenStatus::Rejected, "rejected").await;
+            return Err(ErrorCode::NoAccess);
+        }
+        StartOutcome::Failed(reason) => {
+            if let Some(kind) = alan_llm::ProviderFailureKind::from_safe_failure_reason(reason)
+                && kind.is_retryable_pre_stream()
+            {
+                super::candidates::record_candidate_cooldown(&generation, &resolved, kind, reason);
+            }
+            fail_generation(&generation, GenStatus::Error, reason).await;
             return Err(ErrorCode::Io);
         }
     };
-    if generation.status() == GenStatus::Aborted {
+    let _guard = generation.finalize.lock().await;
+    if generation.is_terminal() {
         return Ok(());
     }
     generation.set_provenance(provenance);
-    spawn_drain(rx, generation);
+    spawn_drain(rx, None, generation.clone());
     Ok(())
 }
 
 /// Drain a provider stream into the Generation's `events` file.
-pub(super) fn spawn_drain(mut rx: Receiver<StreamChunk>, generation: Arc<Generation>) {
+pub(super) fn spawn_drain(
+    mut rx: Receiver<StreamChunk>,
+    mut first: Option<StreamChunk>,
+    generation: Arc<Generation>,
+) {
     let events = generation.events.clone();
     let abort = generation.abort.clone();
     tokio::spawn(async move {
+        let mut output_committed = false;
         loop {
             tokio::select! {
                 biased;
                 _ = abort.notified() => break,
-                chunk = rx.recv() => match chunk {
+                chunk = async { match first.take() {
+                    Some(chunk) => Some(chunk),
+                    None => rx.recv().await,
+                } } => match chunk {
                     Some(chunk) => {
                         let _guard = generation.finalize.lock().await;
                         if generation.status().is_terminal() {
                             break;
+                        }
+                        if !output_committed
+                            && let (Target::Connection(connection), Some(account)) = (generation.target(), generation.account.as_deref())
+                            && let Some(reason) = pre_output_error(&chunk)
+                            && let Some(kind) = alan_llm::ProviderFailureKind::from_safe_failure_reason(reason)
+                            && kind.is_retryable_pre_stream()
+                        {
+                            let resolved = super::candidates::ResolvedCandidate {
+                                candidate: crate::routing::Candidate::new(account, connection.model.clone().unwrap_or_default()),
+                                connection: connection.clone(),
+                            };
+                            super::candidates::record_candidate_cooldown(&generation, &resolved, kind, reason);
                         }
                         let mut chunk = chunk;
                         if let Some(reason) = chunk.finish_reason.as_deref() {
@@ -143,6 +223,7 @@ pub(super) fn spawn_drain(mut rx: Receiver<StreamChunk>, generation: Arc<Generat
                         }
                         if let Some(record) = chunk_record(&chunk) {
                             events.append(format!("{record}\n").as_bytes()).await;
+                            output_committed = true;
                         }
                         if chunk.is_finished {
                             let errored = chunk

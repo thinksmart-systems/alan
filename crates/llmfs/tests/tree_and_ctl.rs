@@ -365,3 +365,129 @@ async fn pool_with_no_eligible_candidate_fails_at_dial_time() {
         Err(ErrorCode::NoAccess)
     );
 }
+
+#[tokio::test]
+async fn narrow_view_filters_accounts_and_hides_global_routing_authority() {
+    let fs = LlmFs::new();
+    for account in ["admitted", "withheld"] {
+        fs.register_account(
+            account,
+            None,
+            None,
+            None,
+            None,
+            vec![(
+                "openai/gpt-5%2F".into(),
+                Box::new(alan_llm::MockLlmProvider::new()),
+            )],
+        );
+    }
+    fs.register_pool(
+        "cross",
+        PoolRules::new(
+            PoolStrategy::Ordered,
+            vec![Candidate::new("withheld", "openai/gpt-5%2F")],
+        ),
+    );
+    let view = fs.connection_view("admitted");
+    let root = String::from_utf8(view.read(Fid::ROOT, 0, 4096).await.unwrap()).unwrap();
+    for root_entry in ["pools", "events", "ctl"] {
+        assert!(!root.lines().any(|name| name == root_entry));
+        assert_eq!(
+            view.walk(Fid::ROOT, Fid(1), &[root_entry.into()]).await,
+            Err(ErrorCode::NotFound)
+        );
+    }
+    view.walk(Fid::ROOT, Fid(2), &["accounts".into()])
+        .await
+        .unwrap();
+    view.open(Fid(2), OpenMode::Read).await.unwrap();
+    assert_eq!(view.read(Fid(2), 0, 4096).await.unwrap(), b"admitted");
+    for path in [
+        vec!["accounts", "withheld", "info"],
+        vec!["accounts", "admitted", "ctl"],
+        vec!["accounts", "admitted", "call", "openai/gpt-5%2F"],
+    ] {
+        assert_eq!(
+            view.walk(
+                Fid::ROOT,
+                Fid(3),
+                &path.into_iter().map(str::to_string).collect::<Vec<_>>()
+            )
+            .await,
+            Err(ErrorCode::NotFound)
+        );
+    }
+    view.walk(
+        Fid::ROOT,
+        Fid(4),
+        &["accounts".into(), "admitted".into(), "call".into()],
+    )
+    .await
+    .unwrap();
+    view.open(Fid(4), OpenMode::Read).await.unwrap();
+    assert_eq!(
+        view.read(Fid(4), 0, 4096).await.unwrap(),
+        b"openai%2Fgpt-5%252F"
+    );
+    view.walk(
+        Fid(4),
+        Fid(5),
+        &["openai%2Fgpt-5%252F".into(), "clone".into()],
+    )
+    .await
+    .unwrap();
+    view.open(Fid(5), OpenMode::ReadWrite).await.unwrap();
+}
+
+#[tokio::test]
+async fn routing_projection_revisions_change_on_control_and_expiry() {
+    use std::time::Duration;
+    let fs = LlmFs::new();
+    fs.register_account(
+        "acc",
+        None,
+        None,
+        None,
+        None,
+        vec![("m".into(), Box::new(MockLlmProvider::new()))],
+    );
+    fs.register_pool(
+        "p",
+        PoolRules::new(PoolStrategy::Ordered, vec![Candidate::new("acc", "m")]),
+    );
+    for (fid, path) in [
+        (Fid(1), ["accounts", "acc", "cooldown"]),
+        (Fid(2), ["pools", "p", "status"]),
+        (Fid(3), ["pools", "p", "affinity"]),
+    ] {
+        fs.walk(Fid::ROOT, fid, &path.map(str::to_string))
+            .await
+            .unwrap();
+    }
+    let version = |fid| {
+        let fs = &fs;
+        async move { fs.stat(fid).await.unwrap().qid.version }
+    };
+    let status = version(Fid(2)).await;
+    let affinity = version(Fid(3)).await;
+    write_ctl(&fs, &["pools", "p", "ctl"], Fid(4), b"pin acc")
+        .await
+        .unwrap();
+    assert!(version(Fid(2)).await > status);
+    assert!(version(Fid(3)).await > affinity);
+
+    let cooldown = version(Fid(1)).await;
+    fs.record_cooldown(
+        "acc",
+        alan_llm::ProviderFailureKind::RateLimited,
+        Duration::from_millis(50),
+        "test",
+    );
+    let active = version(Fid(1)).await;
+    let active_status = version(Fid(2)).await;
+    assert!(active > cooldown);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(version(Fid(1)).await > active);
+    assert!(version(Fid(2)).await > active_status);
+}

@@ -1,185 +1,227 @@
-//! Pool execution: candidate resolution, pre-stream failover, and explicit
-//! cross-model fallback (ADR-0065 §7).
-//!
-//! Failover is transparent only *before* stream bytes commit. A retryable
-//! pre-stream failure records a cooldown, emits events, and tries the next
-//! eligible candidate. Mid-stream, `BadRequest`, `MalformedDecisionResponse`,
-//! `Cancelled`, and `TimedOut` fail closed with zero retry.
+//! Pool ordering and pre-output stream failover.
 
 use std::sync::Arc;
 
 use alan_ap::ErrorCode;
 use alan_llm::ProviderFailureKind;
+use alan_llm::quota::{AccountQuotaSnapshot, QuotaUnit};
 
+use super::candidates::{Attempts, record_candidate_cooldown, resolve_candidates};
 use super::stream::{StartOutcome, parse_request, spawn_drain, start_stream};
-use super::{GenStatus, Generation, Provenance, fail_generation};
-use crate::connection::Connection;
-use crate::events::{EventKind, EventRecord};
+use super::{GenStatus, Generation, Target, fail_generation};
 use crate::pools::Pool;
-use crate::routing::{Candidate, CandidateState, OrderedCandidates, PoolRouter};
+use crate::routing::{CandidateState, OrderedCandidates, PoolRouter};
 use crate::state::Shared;
 
-/// Build live candidate state for a pool from shared account/cooldown state.
-pub(crate) fn candidate_states(pool: &Pool, shared: &Shared) -> Vec<CandidateState> {
-    pool.rules()
-        .candidates
-        .into_iter()
-        .map(|candidate| {
-            let account = shared.account(&candidate.account);
-            let enabled = account.as_ref().is_some_and(|account| account.enabled());
-            let cooling = shared.cooldowns.is_cooling(&candidate.account);
-            let remaining = account.as_ref().and_then(|account| {
-                account.quota().and_then(|snapshot| {
-                    snapshot
-                        .windows
-                        .iter()
-                        .filter_map(|window| window.remaining_or_derived())
-                        .reduce(f64::min)
-                })
-            });
-            let calibrated = account
-                .as_ref()
-                .and_then(|account| account.call(&candidate.model))
-                .is_some_and(|connection| {
-                    connection.decision_calibration == Some(alan_llm::CalibrationKind::Calibrated)
-                });
-            CandidateState {
-                candidate,
-                enabled,
-                cooling,
-                remaining,
-                calibrated,
-            }
-        })
-        .collect()
-}
-
-/// Order a pool's candidates for the current operation.
+/// Order a pool's candidates while keeping the configured primary model first.
 pub(crate) fn order_pool(
     pool: &Pool,
     shared: &Shared,
     prefer_calibrated: bool,
 ) -> (Vec<CandidateState>, OrderedCandidates) {
-    let states = candidate_states(pool, shared);
     let rules = pool.rules();
-    let ordered = PoolRouter::order(
+    let (mut states, quotas): (Vec<_>, Vec<_>) = rules
+        .candidates
+        .iter()
+        .map(|candidate| {
+            let account = shared.account(&candidate.account);
+            let callable = account
+                .as_ref()
+                .and_then(|account| account.call(&candidate.model));
+            let calibrated = callable.as_ref().is_some_and(|connection| {
+                connection.decision_calibration == Some(alan_llm::CalibrationKind::Calibrated)
+            });
+            (
+                CandidateState {
+                    candidate: candidate.clone(),
+                    enabled: callable.is_some()
+                        && account.as_ref().is_some_and(|account| account.enabled()),
+                    cooling: shared.cooldowns.is_cooling(&candidate.account),
+                    remaining: None,
+                    window_basis: None,
+                    balance: None,
+                    calibrated,
+                },
+                account.and_then(|account| account.quota()),
+            )
+        })
+        .unzip();
+    rank_quotas(&mut states, quotas);
+    let mut ordered = PoolRouter::order(
         &states,
         rules.strategy,
         shared.affinity.pin_of(&pool.name).as_deref(),
         shared.affinity.sticky(&pool.name).as_deref(),
         prefer_calibrated,
     );
+    if !rules.allow_cross_model_fallback {
+        ordered.eligible.retain(|candidate| {
+            let primary = Some(candidate.model.as_str()) == rules.primary_model();
+            if !primary {
+                ordered
+                    .excluded
+                    .push((candidate.clone(), "cross_model_disabled".into()));
+            }
+            primary
+        });
+    }
+    ordered
+        .eligible
+        .sort_by_key(|candidate| Some(candidate.model.as_str()) != rules.primary_model());
     (states, ordered)
 }
 
-/// Resolve the callable Connection for a candidate.
-fn resolve(shared: &Shared, candidate: &Candidate) -> Option<Arc<Connection>> {
-    shared.account(&candidate.account)?.call(&candidate.model)
+fn rank_quotas(states: &mut [CandidateState], quotas: Vec<Option<AccountQuotaSnapshot>>) {
+    let mut basis_counts = std::collections::BTreeMap::new();
+    let mut metrics = Vec::with_capacity(states.len());
+    for (state, quota) in states.iter_mut().zip(quotas) {
+        let mut windows = std::collections::BTreeMap::new();
+        if let Some(quota) = quota {
+            state.balance = quota
+                .balance
+                .currency()
+                .zip(quota.balance.amount())
+                .filter(|(_, amount)| amount.is_finite())
+                .map(|(currency, amount)| (currency.to_ascii_uppercase(), amount));
+            for window in quota.windows {
+                if matches!(window.unit, QuotaUnit::Unspecified | QuotaUnit::Currency) {
+                    continue;
+                }
+                if let Some(remaining) = window
+                    .remaining_or_derived()
+                    .filter(|amount| amount.is_finite())
+                {
+                    let basis = (quota.preset.as_str(), window.unit.as_str(), window.id);
+                    windows.insert(basis, remaining);
+                }
+            }
+        }
+        if state.enabled && !state.cooling {
+            for basis in windows.keys() {
+                *basis_counts
+                    .entry((state.candidate.model.clone(), basis.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+        metrics.push(windows);
+    }
+    for (state, windows) in states.iter_mut().zip(metrics) {
+        // Prefer the window shared by the most candidates for this model.
+        if let Some((basis, amount)) = windows.into_iter().max_by_key(|(basis, _)| {
+            basis_counts
+                .get(&(state.candidate.model.clone(), basis.clone()))
+                .copied()
+                .unwrap_or(0)
+        }) {
+            state.window_basis = Some(basis);
+            state.remaining = Some(amount);
+        }
+    }
 }
 
-/// Stream a pool request with pre-stream failover.
+/// Stream a pool request, retrying only before the first output record.
 pub(super) async fn stream_pool(
     pool: Arc<Pool>,
     buf: Vec<u8>,
     generation: Arc<Generation>,
 ) -> Result<(), ErrorCode> {
-    let shared = generation.shared().clone();
-    let prefer_calibrated = generation.kind() == crate::connection::OperationKind::Decision;
-    let (_, ordered) = order_pool(&pool, &shared, prefer_calibrated);
-    if ordered.is_empty() {
-        generation.reject().await;
-        return Err(ErrorCode::NoAccess);
-    }
-    if !generation.claim(GenStatus::Running) {
-        return Err(ErrorCode::BadRequest);
-    }
-
-    let primary_model = ordered.eligible.first().map(|c| c.model.clone());
-    let mut tried_cross_model = false;
-    let mut index = 0;
-    while index < ordered.eligible.len() {
-        let candidate = ordered.eligible[index].clone();
-        index += 1;
-
-        // Cross-model fallback only when explicitly configured.
-        let cross_model = primary_model.as_deref() != Some(candidate.model.as_str());
-        if cross_model {
-            let rules = pool.rules();
-            if !rules.allow_cross_model_fallback {
-                continue;
-            }
-            if !tried_cross_model {
-                tried_cross_model = true;
-                shared.events.emit(
-                    EventRecord::new(EventKind::Fallback)
-                        .pool(pool.name.clone())
-                        .account(candidate.account.clone())
-                        .model(candidate.model.clone())
-                        .reason("cross_model_fallback"),
-                );
-            }
-        }
-
-        let Some(connection) = resolve(&shared, &candidate) else {
+    let target = Target::Pool(pool);
+    let shared = generation.shared();
+    let candidates = resolve_candidates(&target, shared, None, generation.kind());
+    let mut attempts = Attempts::default();
+    let mut claimed = false;
+    for resolved in candidates {
+        if !resolved.is_live(&generation) {
             continue;
-        };
-        let request = match parse_request(&buf, connection.capabilities) {
-            Ok(request) => request,
-            Err(()) => {
-                // A malformed request is not retryable: fail closed.
+        }
+        let Ok(request) = parse_request(&buf, resolved.connection.capabilities) else {
+            if claimed {
+                fail_generation(&generation, GenStatus::Rejected, "rejected").await;
+            } else {
                 generation.reject().await;
-                return Err(ErrorCode::BadRequest);
             }
+            return Err(ErrorCode::BadRequest);
         };
 
-        match start_stream(&connection, request, &generation).await {
-            StartOutcome::Started(rx) => {
-                if generation.status() == GenStatus::Aborted {
-                    return Ok(());
+        if !claimed && !generation.claim(GenStatus::Running) {
+            return Err(ErrorCode::BadRequest);
+        }
+        claimed = true;
+        match start_stream(&resolved.connection, request, &generation, true, || {
+            if generation.is_terminal() || !resolved.is_live(&generation) {
+                return false;
+            }
+            attempts.start(&generation, &resolved);
+            true
+        })
+        .await
+        {
+            StartOutcome::Started { rx, first } => {
+                let _guard = generation.finalize.lock().await;
+                if !generation.is_terminal() {
+                    resolved.select(&generation, None, None);
+                    spawn_drain(rx, first.map(|chunk| *chunk), generation.clone());
                 }
-                shared.events.emit(
-                    EventRecord::new(EventKind::Selection)
-                        .pool(pool.name.clone())
-                        .account(candidate.account.clone())
-                        .provider(connection.provider_name.clone())
-                        .model(candidate.model.clone()),
-                );
-                shared.affinity.set_sticky(&pool.name, &candidate.account);
-                generation.set_provenance(Provenance {
-                    actual_account: candidate.account.clone(),
-                    actual_provider: connection.provider_name.clone(),
-                    actual_model: candidate.model.clone(),
-                    calibration: connection.decision_calibration,
-                });
-                spawn_drain(rx, generation);
                 return Ok(());
             }
             StartOutcome::Aborted => return Ok(()),
-            StartOutcome::Failed(error) => {
-                let reason = alan_llm::safe_failure_reason(&error);
-                let kind = ProviderFailureKind::from_safe_failure_reason(reason);
-                match kind {
-                    Some(kind) if kind.is_retryable_pre_stream() => {
-                        crate::generation::candidates::record_candidate_cooldown(
-                            &shared,
-                            Some(&pool.name),
-                            &candidate,
-                            kind,
-                            reason,
-                        );
-                        continue;
-                    }
-                    _ => {
-                        // Fail-closed: no retry, no fallback.
-                        fail_generation(&generation, GenStatus::Error, reason).await;
-                        return Err(ErrorCode::Io);
-                    }
+            StartOutcome::Skipped => continue,
+            StartOutcome::Failed(reason) => {
+                if let Some(kind) = ProviderFailureKind::from_safe_failure_reason(reason)
+                    && kind.is_retryable_pre_stream()
+                {
+                    record_candidate_cooldown(&generation, &resolved, kind, reason);
+                    continue;
                 }
+                fail_generation(&generation, GenStatus::Error, reason).await;
+                return Err(ErrorCode::Io);
             }
         }
     }
 
-    // Every candidate failed pre-stream: fail closed with no fallback left.
+    if !attempts.started() {
+        if claimed {
+            fail_generation(&generation, GenStatus::Rejected, "rejected").await;
+        } else {
+            generation.reject().await;
+        }
+        return Err(ErrorCode::NoAccess);
+    }
     fail_generation(&generation, GenStatus::Error, "stream_error:unavailable").await;
     Err(ErrorCode::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::{Candidate, PoolRules, PoolStrategy};
+
+    #[test]
+    fn unavailable_primary_cannot_be_replaced_by_a_post_sort_primary() {
+        let fs = crate::LlmFs::new();
+        fs.register_account(
+            "secondary",
+            None,
+            None,
+            None,
+            None,
+            vec![(
+                "secondary".into(),
+                Box::new(alan_llm::MockLlmProvider::new()),
+            )],
+        );
+        let pool = Pool::new(
+            "p",
+            PoolRules::new(
+                PoolStrategy::QuotaAware,
+                vec![
+                    Candidate::new("missing", "primary"),
+                    Candidate::new("secondary", "secondary"),
+                ],
+            ),
+        );
+        let (_, ordered) = order_pool(&pool, &fs.shared, false);
+        assert!(ordered.is_empty());
+        assert_eq!(ordered.excluded[1].1, "cross_model_disabled");
+    }
 }
