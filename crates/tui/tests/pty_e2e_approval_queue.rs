@@ -435,6 +435,7 @@ async fn run_child(log_dir: PathBuf) -> Result<()> {
         control_source: UiModelControlSource::AgentConfig,
     };
     let model = UiModelSnapshot {
+        last_generation: None,
         version: 1,
         process_path: format!("/proc/{pid}"),
         publication_version: 1,

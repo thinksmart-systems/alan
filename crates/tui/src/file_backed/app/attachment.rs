@@ -32,6 +32,7 @@ impl FileBackedApp {
         self.model_chooser.active = false;
         self.model_chooser.catalog = None;
         self.model = super::super::model::ModelProjection::default();
+        self.routing = super::super::routing::RoutingProjection::default();
         self.usage = super::super::usage::UsageProjection::default();
         self.skills = super::super::skills::SkillProjection::default();
         self.completion_sources.skills.clear();

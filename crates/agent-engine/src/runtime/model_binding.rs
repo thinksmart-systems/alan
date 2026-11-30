@@ -22,11 +22,15 @@ pub struct InputBinding {
     pub request_controls: crate::ResolvedRequestControls,
 }
 
+/// Namespace path for the admitted ordinary generation role.
+pub const DEFAULT_GENERATION_ROLE: &str = "/mnt/llm/default";
+
 /// Immutable callable and private request configuration; never serialized.
 #[derive(Clone)]
 pub struct CapturedCallable {
     pub identity: CallableIdentity,
     pub root: InProcessTransport,
+    /// Legacy Connection name or the canonical default generation role path.
     pub connection: String,
     pub config: crate::Config,
 }
@@ -44,6 +48,13 @@ pub trait ConnectionAuthority: Send + Sync {
     /// Boot may explicitly have no callable; errors are not a no-callable signal.
     async fn capture_initial(&self) -> Result<Option<CapturedCallable>> {
         self.capture(None).await.map(Some)
+    }
+    /// Capture the callable admitted for a new generation submission.
+    async fn capture_admitted(
+        &self,
+        confirmed: Option<&CapturedCallable>,
+    ) -> Result<Option<CapturedCallable>> {
+        Ok(confirmed.cloned())
     }
     async fn capture(&self, model: Option<&str>) -> Result<CapturedCallable>;
     async fn restore(&self, identity: &CallableIdentity) -> Result<CapturedCallable>;

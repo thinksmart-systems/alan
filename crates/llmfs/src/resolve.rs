@@ -155,6 +155,7 @@ pub fn encode_model_id(model: &str) -> String {
     model.replace('%', "%25").replace('/', "%2F")
 }
 
-fn decode_model_id(component: &str) -> String {
+/// Decode a canonical callable path component into the raw model slug.
+pub fn decode_model_id(component: &str) -> String {
     component.replace("%2F", "/").replace("%25", "%")
 }

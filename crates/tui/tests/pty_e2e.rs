@@ -123,6 +123,7 @@ async fn boot_pty_agent_env(model_snapshot: Option<UiModelSnapshot>) -> Result<P
         selected_next: None,
         active: None,
         catalog: None,
+        last_generation: None,
         admitted: Vec::new(),
     });
     shell
@@ -166,6 +167,7 @@ async fn boot_pty_agent_env(model_snapshot: Option<UiModelSnapshot>) -> Result<P
 
 async fn run_child_file_backed(project_dir: PathBuf) -> Result<()> {
     let model_snapshot = UiModelSnapshot {
+        last_generation: None,
         version: 1,
         process_path: String::new(),
         publication_version: 1,
@@ -331,6 +333,7 @@ fn spawn_pty_control_task(
                 {
                     model_pub_ver += 1;
                     let next = UiModelSnapshot {
+                        last_generation: None,
                         version: 1,
                         process_path: control_process_path.clone(),
                         publication_version: model_pub_ver,
