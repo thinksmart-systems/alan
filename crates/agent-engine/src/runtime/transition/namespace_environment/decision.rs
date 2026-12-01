@@ -17,7 +17,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     NamespaceGeneration, NamespaceOperationCleanup, NamespaceRuntimeEnvironment,
-    NamespaceToolAuthorization,
     client::{NamespaceClient, NamespaceFidGuard},
 };
 
@@ -28,6 +27,10 @@ pub enum NamespaceDecisionFailure {
     Cancelled,
     #[error("decision deadline exceeded")]
     TimedOut,
+    #[error("decision request rejected (stream_error:bad_request)")]
+    BadRequest,
+    #[error("decision stream timed out (stream_error:timeout)")]
+    StreamTimeout,
     #[error("decision result malformed")]
     Malformed,
     #[error("decision unavailable")]
@@ -47,7 +50,7 @@ pub enum NamespaceDecisionUncertainty {
 /// Exact routing provenance returned by llmfs for one `decision.v1` result
 /// (ADR-0065 §7). Absent fields mean llmfs did not resolve a pool candidate, so
 /// callers must not invent one.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub(crate) struct DecisionProvenance {
     pub(crate) actual_account: Option<String>,
     pub(crate) actual_provider: Option<String>,
@@ -66,20 +69,6 @@ pub(crate) struct NamespaceDecisionConnection {
 }
 
 impl NamespaceDecisionConnection {
-    pub(crate) fn new(
-        root: InProcessTransport,
-        llm_connection: impl Into<String>,
-        operation_cleanup: NamespaceOperationCleanup,
-    ) -> Self {
-        let llm_connection = llm_connection.into();
-        Self {
-            root,
-            base_path: format!("/mnt/llm/connections/{llm_connection}"),
-            label: llm_connection,
-            operation_cleanup,
-        }
-    }
-
     /// Build a decision handle rooted at a bound runtime role (`system1`, `system2`, `default`).
     ///
     /// The role is a namespace `bind`/mount of an account-call or pool callable at
@@ -99,8 +88,16 @@ impl NamespaceDecisionConnection {
         }
     }
 
-    pub(crate) fn connection_name(&self) -> &str {
-        &self.label
+    pub(crate) async fn advertises_generation_only(&self) -> bool {
+        let path = format!("{}/capabilities", self.base_path);
+        let client = NamespaceClient::new(self.root.clone());
+        let Ok(bytes) = client.read_file(&path).await else {
+            return false;
+        };
+        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        doc["decisions"]["v1"].as_bool() == Some(false) && doc["generation"].as_bool() == Some(true)
     }
 
     /// Convert this decision handle into an unmetered generation handle for the same Connection
@@ -110,6 +107,7 @@ impl NamespaceDecisionConnection {
             root: self.root.clone(),
             llm_connection: self.label.clone(),
             base_path: Some(self.base_path.clone()),
+            provenance_sink: None,
             budget: None,
             operation_cleanup: self.operation_cleanup.clone(),
         }
@@ -155,21 +153,6 @@ fn valid_component(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
-impl NamespaceGeneration {
-    /// Convert this captured generation handle into a decision handle for the same Connection.
-    pub(crate) fn as_decision_connection(&self) -> NamespaceDecisionConnection {
-        NamespaceDecisionConnection {
-            root: self.root.clone(),
-            base_path: self
-                .base_path
-                .clone()
-                .unwrap_or_else(|| format!("/mnt/llm/connections/{}", self.llm_connection)),
-            label: self.llm_connection.clone(),
-            operation_cleanup: self.operation_cleanup.clone(),
-        }
-    }
-}
-
 impl NamespaceRuntimeEnvironment {
     /// Allocate a `decision.v1` operation on the active Connection under `/mnt/llm`.
     pub async fn allocate_decision(
@@ -206,46 +189,17 @@ impl NamespaceRuntimeEnvironment {
         {
             return (
                 callable.root.clone(),
-                format!("/mnt/llm/connections/{}", callable.connection),
+                if callable.connection == crate::runtime::model_binding::DEFAULT_GENERATION_ROLE {
+                    callable.connection.clone()
+                } else {
+                    format!("/mnt/llm/connections/{}", callable.connection)
+                },
             );
         }
         (
             self.root.clone(),
             format!("/mnt/llm/connections/{}", self.llm_connection),
         )
-    }
-}
-
-impl NamespaceToolAuthorization {
-    /// Capture an independently reachable smart-evaluator Connection for `decision.v1` calls
-    /// without mutating the main generation binding.
-    pub(crate) async fn capture_smart_decision_connection(
-        &self,
-        profile: &str,
-    ) -> Result<NamespaceDecisionConnection> {
-        let authority = self
-            .model_bindings
-            .lock()
-            .await
-            .authority
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("smart evaluator Connection authority unavailable"))?;
-        let captured = authority.capture_smart_evaluator(profile).await?;
-        Ok(NamespaceDecisionConnection::new(
-            captured.root,
-            captured.connection,
-            self.operation_cleanup.clone(),
-        ))
-    }
-
-    /// Capture the dedicated Guardian Connection for `decision.v1` fallback without mutating
-    /// main generation bindings.
-    pub(crate) async fn capture_guardian_decision_connection(
-        &self,
-        profile: &str,
-    ) -> Result<NamespaceDecisionConnection> {
-        let generation = self.capture_guardian_generation(profile).await?;
-        Ok(generation.as_decision_connection())
     }
 }
 
@@ -476,7 +430,12 @@ impl NamespaceDecision {
         {
             return Err(Malformed.into());
         }
-        ensure!(event.error.is_none(), Unavailable);
+        match event.error.as_deref() {
+            Some("stream_error:bad_request") => return Err(BadRequest.into()),
+            Some("stream_error:timeout") => return Err(StreamTimeout.into()),
+            Some(_) => return Err(Unavailable.into()),
+            None => {}
+        }
         ensure!(event.done == Some(true), Malformed);
         let result = event.decision.ok_or(Malformed)?;
         ensure!(
@@ -531,6 +490,8 @@ async fn read_operation_id(client: &NamespaceClient, fid: Fid) -> Result<String>
 fn classify(error: anyhow::Error) -> anyhow::Error {
     if error.downcast_ref::<NamespaceDecisionFailure>().is_some() {
         error
+    } else if error.downcast_ref::<alan_ap::ErrorCode>() == Some(&alan_ap::ErrorCode::BadRequest) {
+        error.context(BadRequest)
     } else {
         error.context(Unavailable)
     }

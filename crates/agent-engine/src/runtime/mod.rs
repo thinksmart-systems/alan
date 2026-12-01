@@ -55,6 +55,7 @@ pub use tool_policy_hook::{HookDecision, ToolPolicyHook};
 mod tool_presentation;
 mod tool_resolution;
 mod transition;
+pub(crate) use transition::DecisionProvenance;
 pub use transition::validate_response_schema;
 pub(crate) use transition::{NamespaceOperationUncertainty, read_action_evidence};
 mod turn_input;

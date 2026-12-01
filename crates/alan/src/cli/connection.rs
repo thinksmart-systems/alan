@@ -168,10 +168,31 @@ pub(super) fn secret_store(stores: &ConnectionStores) -> Result<SecretStore> {
     SecretStore::from_directory(&stores.credentials_dir)
 }
 
-pub(super) fn chatgpt_auth_manager(stores: &ConnectionStores) -> Result<ChatgptAuthManager> {
-    Ok(ChatgptAuthManager::new(
+pub(super) fn chatgpt_auth_manager(
+    stores: &ConnectionStores,
+    credential_id: &str,
+) -> Result<ChatgptAuthManager> {
+    Ok(ChatgptAuthManager::with_credential_id(
         ChatgptAuthConfig::with_storage_path(stores.managed_auth.clone()),
+        credential_id,
     )?)
+}
+
+pub(super) fn oauth_credential_id(profile: &ConnectionProfile, profile_id: &str) -> Result<String> {
+    if let Some(id) = &profile.credential_id {
+        return validated_profile_id(id);
+    }
+    let default = match profile.provider {
+        LlmProvider::Chatgpt => alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID,
+        LlmProvider::GoogleGeminiGenerateContent => alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID,
+        other => anyhow::bail!("{} does not use a managed OAuth credential", other.as_str()),
+    };
+    if !profile.settings.contains_key("preset")
+        && profile_id == suggested_profile_id(profile.provider, None)?
+    {
+        return Ok(default.to_string());
+    }
+    validated_profile_id(profile_id)
 }
 
 pub(super) fn require_non_empty(value: &Option<String>) -> Option<String> {
@@ -269,7 +290,7 @@ fn parse_provider_id(raw: &str) -> Result<LlmProvider> {
     Ok(provider)
 }
 
-fn parse_setting_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>> {
+pub(super) fn parse_setting_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>> {
     pairs
         .iter()
         .map(|pair| {
@@ -419,6 +440,27 @@ pub async fn run_connection_add(
         .as_ref()
         .map(|(pkg_id, _)| provider_packages::provider_package_source(pkg_id))
         .unwrap_or_else(|| "managed".to_string());
+    add_connection_profile(
+        provider,
+        profile_id,
+        label,
+        credential_id,
+        settings,
+        source,
+        make_default,
+    )
+    .await
+}
+
+pub(super) async fn add_connection_profile(
+    provider: LlmProvider,
+    profile_id: String,
+    label: Option<String>,
+    credential_id: Option<String>,
+    settings: BTreeMap<String, String>,
+    source: String,
+    make_default: bool,
+) -> Result<()> {
     let (mut stores, mut connections) = load_connections().await?;
     anyhow::ensure!(
         !connections.profiles.contains_key(&profile_id),
@@ -438,6 +480,10 @@ pub async fn run_connection_add(
     if let Some(credential_id) = credential_id.as_ref() {
         ensure_credential_metadata(&mut connections, credential_id, provider, label.as_deref())?;
     }
+    let first_generation_account = !connections
+        .profiles
+        .values()
+        .any(|p| p.provider.supports_generation());
     let now = Utc::now();
     connections.profiles.insert(
         profile_id.clone(),
@@ -455,10 +501,17 @@ pub async fn run_connection_add(
         !make_default || provider.supports_generation(),
         "evaluation-only profile cannot be the generation default"
     );
-    if make_default || (connections.default_profile.is_none() && provider.supports_generation()) {
+    if make_default
+        || (first_generation_account
+            && connections.default_profile.is_none()
+            && provider.supports_generation())
+    {
         connections.default_profile = Some(profile_id.clone());
     }
     save_connections(&mut stores, &connections).await?;
+    if make_default {
+        write_default_command(&stores, Some(&profile_id)).await?;
+    }
     println!(
         "Created connection profile {}",
         display_identifier(&profile_id)
@@ -571,7 +624,10 @@ pub async fn run_connection_login(profile_id: &str, open_browser: bool) -> Resul
     match provider {
         LlmProvider::Chatgpt => {
             let request_id = request_native(&stores, profile_id, "browser_login").await?;
-            let manager = chatgpt_auth_manager(&stores)?;
+            let credential_id =
+                oauth_credential_id(connection_profile(&connections, profile_id)?, profile_id)?;
+            ensure_credential_metadata(&mut connections, &credential_id, provider, None)?;
+            let manager = chatgpt_auth_manager(&stores, &credential_id)?;
             manager
                 .login_with_browser(BrowserLoginOptions {
                     open_browser,
@@ -580,19 +636,24 @@ pub async fn run_connection_login(profile_id: &str, open_browser: bool) -> Resul
                     login_id: None,
                 })
                 .await?;
-            if let Some(profile) = connections.profiles.get_mut(profile_id) {
-                let normalized = normalize_profile_settings(profile.provider, &profile.settings);
-                if normalized != profile.settings {
-                    validate_profile_settings(profile.provider, &normalized)?;
-                    profile.settings = normalized;
-                    profile.updated_at = Utc::now();
-                    save_connections(&mut stores, &connections).await?;
-                }
+            let profile = connections
+                .profiles
+                .get_mut(profile_id)
+                .expect("validated profile");
+            let normalized = normalize_profile_settings(profile.provider, &profile.settings);
+            validate_profile_settings(profile.provider, &normalized)?;
+            if profile.credential_id.as_deref() != Some(&credential_id)
+                || normalized != profile.settings
+            {
+                profile.credential_id = Some(credential_id.clone());
+                profile.settings = normalized;
+                profile.updated_at = Utc::now();
+                save_connections(&mut stores, &connections).await?;
             }
             respond_native(
                 &stores,
                 &request_id,
-                Some(format!("host-managed-auth:{profile_id}")),
+                Some(format!("host-managed-auth:{credential_id}")),
                 "ready",
             )
             .await?;
@@ -628,14 +689,31 @@ pub async fn run_connection_logout(profile_id: &str) -> Result<()> {
     let (stores, connections) = load_connections().await?;
     let profile = connection_profile(&connections, profile_id)?;
     let request_id = request_native(&stores, profile_id, "logout").await?;
-    let removed = if profile.provider == LlmProvider::Chatgpt {
-        chatgpt_auth_manager(&stores)?.logout().await?
-    } else {
-        let credential_id = profile
-            .credential_id
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Profile `{profile_id}` has no credential"))?;
-        secret_store(&stores)?.delete(credential_id)?
+    let removed = match profile.provider {
+        LlmProvider::Chatgpt => {
+            let credential_id = oauth_credential_id(profile, profile_id)?;
+            chatgpt_auth_manager(&stores, &credential_id)?
+                .logout()
+                .await?
+        }
+        LlmProvider::GoogleGeminiGenerateContent
+            if !profile
+                .credential_id
+                .as_ref()
+                .and_then(|id| connections.credentials.get(id))
+                .is_some_and(|credential| credential.kind == CredentialKind::SecretString) =>
+        {
+            let credential_id = oauth_credential_id(profile, profile_id)?;
+            alan_auth::AuthStorage::new(stores.managed_auth.clone())?
+                .remove_google_auth(&credential_id)?
+        }
+        _ => {
+            let credential_id = profile
+                .credential_id
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Profile `{profile_id}` has no credential"))?;
+            secret_store(&stores)?.delete(credential_id)?
+        }
     };
     respond_native(&stores, &request_id, None, "logged_out").await?;
     println!(
@@ -671,13 +749,8 @@ pub async fn run_connection_current() -> Result<()> {
 
 pub async fn run_connection_default_set(profile_id: &str) -> Result<()> {
     let profile_id = validated_profile_id(profile_id)?;
-    let (mut stores, mut connections) = load_connections().await?;
-    anyhow::ensure!(
-        connections.profiles.contains_key(&profile_id),
-        "Unknown connection profile `{profile_id}`"
-    );
-    connections.default_profile = Some(profile_id.clone());
-    save_connections(&mut stores, &connections).await?;
+    let (stores, _) = load_connections().await?;
+    write_default_command(&stores, Some(&profile_id)).await?;
     println!(
         "Default profile set to {}.",
         display_identifier(&profile_id)
@@ -686,11 +759,22 @@ pub async fn run_connection_default_set(profile_id: &str) -> Result<()> {
 }
 
 pub async fn run_connection_default_clear() -> Result<()> {
-    let (mut stores, mut connections) = load_connections().await?;
-    connections.default_profile = None;
-    save_connections(&mut stores, &connections).await?;
-    println!("Cleared default profile.");
+    let (stores, _) = load_connections().await?;
+    write_default_command(&stores, None).await?;
+    println!("Cleared the default connection profile.");
     Ok(())
+}
+
+async fn write_default_command(stores: &ConnectionStores, profile: Option<&str>) -> Result<()> {
+    let command = match profile {
+        Some(profile_id) => serde_json::json!({"op": "set_default", "profile_id": profile_id}),
+        None => serde_json::json!({"op": "clear_default"}),
+    };
+    stores
+        .shell
+        .write("/mnt/connections/ctl", &serde_json::to_vec(&command)?)
+        .await
+        .map_err(|error| anyhow::anyhow!("update default Connection role: {error}"))
 }
 
 pub async fn run_connection_test(profile_id: Option<String>) -> Result<()> {
@@ -712,7 +796,14 @@ pub async fn run_connection_test(profile_id: Option<String>) -> Result<()> {
         &mut config,
     )?;
     let _provider_config = config.to_provider_config()?;
-    verify_connection_connectivity(&stores, &profile_id, resolved.provider, &config).await?;
+    verify_connection_connectivity(
+        &stores,
+        &profile_id,
+        resolved.provider,
+        resolved.credential_id.as_deref(),
+        &config,
+    )
+    .await?;
     println!("profile_id: {}", display_identifier(&profile_id));
     println!("provider: {}", profile.provider.as_str());
     println!("status: success");

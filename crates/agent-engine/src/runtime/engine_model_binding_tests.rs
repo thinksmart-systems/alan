@@ -22,9 +22,10 @@ async fn runtime_api_and_file_admission_capture_callable_before_dispatch() {
     let mock = MockLlmProvider::new();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let registry = alan_llmfs::LlmFs::new();
+    let registry = Arc::new(alan_llmfs::LlmFs::new());
+    registry.register_connection("profile-a", Box::new(MockLlmProvider::new()));
     registry.register_connection_profile(
-        "profile-a",
+        "role-a",
         alan_llmfs::ConnectionProfile::new("openai_responses", "gpt-5.4", "credential-a"),
         Box::new(GatedFirstGeneration {
             mock: mock.clone(),
@@ -43,6 +44,14 @@ async fn runtime_api_and_file_admission_capture_callable_before_dispatch() {
         InProcessTransport::new(Arc::new(registry.connection_snapshot("profile-a"))),
         alan_kernel::Access::ReadWrite,
     );
+    namespace.mount(
+        "/mnt/llm/default",
+        InProcessTransport::new(Arc::new(alan_llmfs::SubtreeFs::new(
+            registry,
+            "connections/role-a",
+        ))),
+        alan_kernel::Access::ReadWrite,
+    );
     let root = InProcessTransport::new(Arc::new(alan_kernel::MountFs::new(namespace)));
     let shell = alan_shell::Shell::new(root.clone());
     let mut core =
@@ -57,7 +66,8 @@ async fn runtime_api_and_file_admission_capture_callable_before_dispatch() {
             store_bindings: Some(stores),
             ..Default::default()
         },
-        NamespaceRuntimeEnvironment::new(root, "/agent/1", "profile-a"),
+        NamespaceRuntimeEnvironment::new(root, "/agent/1", "profile-a")
+            .with_default_generation_role(),
         crate::skills::SkillHostCapabilities::default(),
         capabilities,
     )
@@ -190,4 +200,66 @@ async fn runtime_api_and_file_admission_capture_callable_before_dispatch() {
             "admission lacks resolved controls: {payload}"
         );
     }
+}
+
+#[tokio::test]
+async fn ordinary_generation_uses_the_namespace_default_pool_and_publishes_actual_evidence() {
+    use alan_llmfs::{Candidate, PoolRules, PoolStrategy, SubtreeFs};
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    let legacy = MockLlmProvider::new();
+    let routed = MockLlmProvider::new();
+    llmfs.register_connection("legacy", Box::new(legacy.clone()));
+    llmfs.register_account(
+        "routed",
+        None,
+        None,
+        None,
+        None,
+        vec![("gpt-5.4".into(), Box::new(routed.clone()))],
+    );
+    llmfs.register_pool(
+        "coding",
+        PoolRules::new(
+            PoolStrategy::Ordered,
+            vec![Candidate::new("routed", "gpt-5.4")],
+        ),
+    );
+    let mut namespace = alan_kernel::Namespace::new();
+    namespace.mount(
+        "/mnt/llm",
+        InProcessTransport::new(llmfs.clone()),
+        alan_kernel::Access::ReadWrite,
+    );
+    namespace.mount(
+        "/mnt/llm/default",
+        InProcessTransport::new(Arc::new(SubtreeFs::new(llmfs, "pools/coding"))),
+        alan_kernel::Access::ReadWrite,
+    );
+    let root = InProcessTransport::new(Arc::new(alan_kernel::MountFs::new(namespace.clone())));
+    let env =
+        NamespaceRuntimeEnvironment::new(root, "/agent/1", "legacy").with_default_generation_role();
+    let request = alan_llm::GenerationRequest::new().with_user_message("test role binding");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    env.generation()
+        .generate_with_text_events_controlled(&request, &mut |_| async {}, 1, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(routed.recorded_requests().len(), 1);
+    assert!(legacy.recorded_requests().is_empty());
+    let captured = env.generation_provenance.lock().unwrap().clone().unwrap();
+    assert_eq!(captured.actual_account, "routed");
+    assert_eq!(captured.actual_model, "gpt-5.4");
+
+    namespace.unmount("/mnt/llm/default");
+    let root = InProcessTransport::new(Arc::new(alan_kernel::MountFs::new(namespace)));
+    let withheld =
+        NamespaceRuntimeEnvironment::new(root, "/agent/1", "legacy").with_default_generation_role();
+    assert!(
+        withheld
+            .generation()
+            .generate_controlled(&request, 1, &cancel)
+            .await
+            .is_err()
+    );
+    assert!(legacy.recorded_requests().is_empty());
 }

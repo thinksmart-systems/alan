@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use alan_ap::InProcessTransport;
+use alan_ap::{Fid, FileServer, InProcessTransport, OpenMode};
 use alan_kernel::{Access, LiveNamespace, MountFs, Namespace};
 use alan_llm::MockLlmProvider;
 use alan_llm::routing::ProviderPreset;

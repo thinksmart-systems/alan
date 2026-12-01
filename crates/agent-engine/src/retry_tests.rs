@@ -168,3 +168,15 @@ fn untyped_legacy_heuristics_are_unchanged() {
     .context("429 Too Many Requests");
     assert!(!is_retryable(&limit_err));
 }
+
+#[test]
+fn decision_failures_are_terminal_even_when_wrapped() {
+    use crate::runtime::NamespaceDecisionFailure;
+    for outcome in [
+        NamespaceDecisionFailure::BadRequest,
+        NamespaceDecisionFailure::StreamTimeout,
+    ] {
+        let error = anyhow::Error::new(outcome).context("review dispatch");
+        assert!(!super::is_retryable(&error));
+    }
+}
