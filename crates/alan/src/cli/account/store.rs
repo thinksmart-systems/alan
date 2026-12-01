@@ -3,13 +3,15 @@
 //! Reads and writes `<connections-dir>/{accounts,pools,roles.toml,runtime}` without
 //! exposing secret bytes. Opaque `credential_id` references only.
 
-use alan_service_manager::{AffinityDoc, ConnectionCredential, ConnectionProfile};
+use alan_service_manager::{
+    AffinityDoc, ConnectionCredential, ConnectionProfile, ConnectionStoreBindings, RoleTarget,
+    RolesFile,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const STORE_VERSION: u32 = 1;
 pub(super) const ROLES: [&str; 3] = ["default", "system1", "system2"];
 
 /// One `accounts/<id>.toml` document (mirrors the Connection Service owner).
@@ -40,54 +42,6 @@ pub(super) struct PoolCandidateDoc {
     pub model: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct RoleTargetDoc {
-    pub target: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct RolesDoc {
-    pub version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<RoleTargetDoc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system1: Option<RoleTargetDoc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system2: Option<RoleTargetDoc>,
-}
-
-impl Default for RolesDoc {
-    fn default() -> Self {
-        Self {
-            version: STORE_VERSION,
-            default: None,
-            system1: None,
-            system2: None,
-        }
-    }
-}
-
-impl RolesDoc {
-    pub(super) fn get(&self, role: &str) -> Option<&RoleTargetDoc> {
-        match role {
-            "default" => self.default.as_ref(),
-            "system1" => self.system1.as_ref(),
-            "system2" => self.system2.as_ref(),
-            _ => None,
-        }
-    }
-
-    pub(super) fn set(&mut self, role: &str, target: Option<RoleTargetDoc>) -> Result<()> {
-        match role {
-            "default" => self.default = target,
-            "system1" => self.system1 = target,
-            "system2" => self.system2 = target,
-            other => anyhow::bail!("unknown runtime role `{other}` (default | system1 | system2)"),
-        }
-        Ok(())
-    }
-}
-
 /// Sanitized runtime cooldown projection (`runtime/cooldowns.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CooldownRecord {
@@ -102,7 +56,8 @@ pub(super) type CooldownRecords = BTreeMap<String, CooldownRecord>;
 /// Directory-backed store rooted at the Connection Service connections dir.
 #[derive(Debug, Clone)]
 pub(super) struct RoutingStore {
-    root: PathBuf,
+    pub(super) root: PathBuf,
+    pub(super) bindings: ConnectionStoreBindings,
 }
 
 impl RoutingStore {
@@ -111,12 +66,15 @@ impl RoutingStore {
         let bindings = alan_os_host::SystemStorePaths::detect()?.connection_bindings()?;
         alan_service_manager::ConnectionService::open(&bindings)?;
         let root = bindings.directory()?;
-        Ok(Self { root })
+        Ok(Self { root, bindings })
     }
 
     #[cfg(test)]
     pub(super) fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        let bindings =
+            ConnectionStoreBindings::new(root.parent().unwrap().join("connections.toml")).unwrap();
+        Self { root, bindings }
     }
 
     pub(super) fn accounts_dir(&self) -> PathBuf {
@@ -125,10 +83,6 @@ impl RoutingStore {
 
     pub(super) fn pools_dir(&self) -> PathBuf {
         self.root.join("pools")
-    }
-
-    pub(super) fn roles_path(&self) -> PathBuf {
-        self.root.join("roles.toml")
     }
 
     pub(super) fn affinity_path(&self) -> PathBuf {
@@ -164,15 +118,12 @@ impl RoutingStore {
         read_toml_opt(&self.pools_dir().join(format!("{id}.toml")))
     }
 
-    pub(super) fn read_roles(&self) -> RolesDoc {
-        read_toml_opt(&self.roles_path())
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+    pub(super) fn read_roles(&self) -> Result<RolesFile> {
+        self.bindings.read_roles()
     }
 
-    pub(super) fn write_roles(&self, roles: &RolesDoc) -> Result<()> {
-        write_toml(&self.roles_path(), roles)
+    pub(super) fn set_role(&self, name: &str, target: Option<RoleTarget>) -> Result<()> {
+        self.bindings.set_role(name, target)
     }
 
     pub(super) fn read_affinity(&self) -> AffinityDoc {
@@ -182,8 +133,8 @@ impl RoutingStore {
             .unwrap_or_default()
     }
 
-    pub(super) fn write_affinity(&self, affinity: &AffinityDoc) -> Result<()> {
-        write_json(&self.affinity_path(), affinity)
+    pub(super) fn edit_affinity(&self, edit: impl FnOnce(&mut AffinityDoc)) -> Result<()> {
+        self.bindings.edit_affinity(edit)
     }
 
     pub(super) fn read_quotas(&self) -> QuotaRecords {
@@ -248,16 +199,13 @@ fn read_json_opt<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>>
     ))
 }
 
-pub(super) fn write_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let rendered = toml::to_string_pretty(value).context("encode toml")?;
-    write_file(path, rendered.as_bytes())
-}
-
-pub(super) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+#[cfg(test)]
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let rendered = serde_json::to_string_pretty(value).context("encode json")?;
     write_file(path, rendered.as_bytes())
 }
 
+#[cfg(test)]
 fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;

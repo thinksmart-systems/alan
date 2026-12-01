@@ -41,7 +41,6 @@ fn routing(account: &str) -> RoutingSnapshot {
         cooling: 1,
         actual_account: Some("acc2".into()),
         actual_model: Some("gpt-5.4".into()),
-        calibration: Some("Calibrated".into()),
     }
 }
 
@@ -83,10 +82,7 @@ fn status_panel_shows_active_routing_and_actual_provenance() {
         text.contains("quota       q 5h 42% · cool 30s · 1 cooling"),
         "{text}"
     );
-    assert!(
-        text.contains("actual acc2 / gpt-5.4 · Calibrated"),
-        "{text}"
-    );
+    assert!(text.contains("actual acc2 / gpt-5.4"), "{text}");
 }
 
 #[test]
@@ -115,4 +111,33 @@ fn routing_suffix_omits_empty_fields() {
     let empty = RoutingSnapshot::default();
     assert!(empty.bar_suffix().is_none());
     assert!(empty.provenance_line().is_none());
+}
+
+#[tokio::test]
+async fn routing_projection_reads_generation_evidence_only() {
+    use alan_agent_protocol::{UiGenerationProvenance, UiSystem1Snapshot};
+    use alan_ap::{InProcessTransport, reference::MemFs};
+    let shell =
+        alan_shell::Shell::new(InProcessTransport::new(std::sync::Arc::new(MemFs::empty())));
+    let mut app = app_with_model();
+    let mut model = app.model.known().unwrap().clone();
+    app.system1.apply(
+        "/agent/1",
+        Some(UiSystem1Snapshot {
+            actual_account: Some("reviewer-only".into()),
+            actual_model: Some("review-model".into()),
+            ..UiSystem1Snapshot::empty()
+        }),
+    );
+    let snapshot = super::read_routing_for_model(&shell, &model).await.unwrap();
+    assert!(snapshot.provenance_line().is_none());
+    model.last_generation = Some(UiGenerationProvenance {
+        actual_account: "generation-account".into(),
+        actual_model: "generation-model".into(),
+    });
+    let snapshot = super::read_routing_for_model(&shell, &model).await.unwrap();
+    assert_eq!(
+        snapshot.provenance_line().as_deref(),
+        Some("actual generation-account / generation-model")
+    );
 }

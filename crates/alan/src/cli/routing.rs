@@ -40,7 +40,7 @@ pub enum AccountAction {
     /// Inspect recorded quota snapshots
     Quota {
         account_id: Option<String>,
-        /// Request a live `/mnt/llm` quota refresh when mounted
+        /// Report live refresh availability
         #[arg(long)]
         refresh: bool,
     },
@@ -60,7 +60,7 @@ pub enum PoolAction {
     List,
     /// Show one routing pool and its candidates
     Show { pool_id: String },
-    /// Show one pool's live status and affinity when mounted
+    /// Show one pool and its recorded affinity
     Status { pool_id: String },
     /// Pin a pool to a candidate account
     Pin { pool_id: String, account: String },
@@ -97,7 +97,7 @@ pub async fn dispatch_account(action: AccountAction) -> Result<()> {
         } => {
             account::run_account_add(&provider, account, label, &settings, default).await?;
         }
-        AccountAction::Remove { account_id } => account::run_account_remove(&account_id).await?,
+        AccountAction::Remove { account_id } => account::run_account_remove(&account_id)?,
         AccountAction::Login {
             account_id,
             no_browser,
@@ -106,7 +106,7 @@ pub async fn dispatch_account(action: AccountAction) -> Result<()> {
         AccountAction::Quota {
             account_id,
             refresh,
-        } => account::run_account_quota(account_id, refresh)?,
+        } => account::run_account_quota(account_id, refresh).await?,
         AccountAction::Cooldown { account_id, clear } => {
             account::run_account_cooldown(account_id, clear)?;
         }

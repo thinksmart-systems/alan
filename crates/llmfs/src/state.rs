@@ -19,9 +19,9 @@ pub(crate) struct Shared {
     pools: StdMutex<BTreeMap<String, Arc<Pool>>>,
     /// Deprecated `connections/<name>` callables, kept until Slice 4.
     legacy: StdMutex<BTreeMap<String, Arc<Connection>>>,
-    pub(crate) cooldowns: CooldownTable,
-    pub(crate) affinity: AffinityTable,
-    pub(crate) events: EventLog,
+    pub(crate) cooldowns: Arc<CooldownTable>,
+    pub(crate) affinity: Arc<AffinityTable>,
+    pub(crate) events: Arc<EventLog>,
     pub(crate) commands: StdMutex<Option<tokio::sync::mpsc::Sender<crate::RuntimeCommand>>>,
 }
 
@@ -31,10 +31,19 @@ impl Shared {
             accounts: StdMutex::new(BTreeMap::new()),
             pools: StdMutex::new(BTreeMap::new()),
             legacy: StdMutex::new(BTreeMap::new()),
-            cooldowns: CooldownTable::new(),
-            affinity: AffinityTable::new(),
-            events: EventLog::new(),
+            cooldowns: Arc::new(CooldownTable::new()),
+            affinity: Arc::new(AffinityTable::new()),
+            events: Arc::new(EventLog::new()),
             commands: StdMutex::new(None),
+        }
+    }
+
+    pub(crate) fn routing_snapshot(&self) -> Self {
+        Self {
+            cooldowns: self.cooldowns.clone(),
+            affinity: self.affinity.clone(),
+            events: self.events.clone(),
+            ..Self::new()
         }
     }
 

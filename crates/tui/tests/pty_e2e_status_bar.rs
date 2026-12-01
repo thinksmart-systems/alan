@@ -132,6 +132,18 @@ async fn run_status_bar_child(dumb: bool) -> Result<()> {
         Access::ReadOnly,
     );
 
+    let quota = serde_json::json!({
+        "availability": "reported",
+        "windows": [{"id": "5h", "unit": "percent", "remaining": 42}],
+    });
+    live.mount(
+        "/mnt/llm/accounts/openai-main",
+        InProcessTransport::new(Arc::new(MemFs::with_read_only_file(
+            "quota",
+            serde_json::to_vec(&quota)?,
+        ))),
+        Access::ReadOnly,
+    );
     let owner = format!("/agent/{pid}");
     let process_path = format!("/proc/{pid}");
     let models = UiModelSnapshot {
@@ -158,12 +170,29 @@ async fn run_status_bar_child(dumb: bool) -> Result<()> {
             }],
             profiles: Vec::new(),
         }),
+        last_generation: Some(alan_agent_protocol::UiGenerationProvenance {
+            actual_account: "generation-account".into(),
+            actual_model: "generation-model".into(),
+        }),
         admitted: Vec::new(),
     };
     shell
         .write(
             &format!("{owner}/machine/ui/models"),
             &serde_json::to_vec(&models)?,
+        )
+        .await?;
+    let reviewer = alan_agent_protocol::UiSystem1Snapshot {
+        evaluator_profile: Some("system1".into()),
+        actual_account: Some("reviewer-account".into()),
+        actual_model: Some("reviewer-model".into()),
+        calibration: alan_agent_protocol::UiSystem1Calibration::Calibrated,
+        ..alan_agent_protocol::UiSystem1Snapshot::empty()
+    };
+    shell
+        .write(
+            &format!("{owner}/machine/ui/system1"),
+            &serde_json::to_vec(&reviewer)?,
         )
         .await?;
     shell
@@ -285,6 +314,7 @@ fn pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8() -> Result<()> {
         let startup =
             screen.wait_for("wide 2-row status bar", Duration::from_secs(6), |s, _| {
                 s.contains("openai-main/gpt-5.4 · high")
+                    && s.contains("q 5h 42%")
                     && s.contains("ctx 75%")
                     && s.contains("18m/30m 84/256t 43/64m")
                     && s.contains("^T status")
@@ -333,6 +363,16 @@ fn pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8() -> Result<()> {
                 && s.contains("rev 5")
         })?;
         assert!(panel.contains("[s:Status]"), "{panel}");
+        assert!(
+            panel.lines().any(|line| line.contains("last generation")
+                && line.contains("generation-account / generation-model")),
+            "{panel}"
+        );
+        assert!(
+            panel.lines().any(|line| line.contains("provenance")
+                && line.contains("reviewer-account / reviewer-model")),
+            "{panel}"
+        );
 
         let modal_open_raw = screen.raw_slice_from(before_modal_raw);
         assert!(

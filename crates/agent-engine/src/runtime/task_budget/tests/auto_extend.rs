@@ -190,6 +190,14 @@ async fn setup_smart_budget_state(
     posture: TrustPosture,
     provider: MockBudgetDecisionProvider,
 ) -> (RuntimeLoopState, alan_shell::Shell, String) {
+    setup_budget_state_with_role(posture, provider, true).await
+}
+
+async fn setup_budget_state_with_role(
+    posture: TrustPosture,
+    provider: MockBudgetDecisionProvider,
+    bind_role: bool,
+) -> (RuntimeLoopState, alan_shell::Shell, String) {
     let llmfs = alan_llmfs::LlmFs::new();
     llmfs.register_connection_profile(
         "default",
@@ -200,6 +208,7 @@ async fn setup_smart_budget_state(
         ),
         Box::new(provider),
     );
+    let llmfs = Arc::new(llmfs);
     let procfs = Arc::new(ProcFs::new());
     let agent_root = Arc::new(AgentRootFs::new_with_process_events(
         procfs.clone(),
@@ -215,9 +224,19 @@ async fn setup_smart_budget_state(
     );
     live.mount(
         "/mnt/llm",
-        InProcessTransport::new(Arc::new(llmfs)),
+        InProcessTransport::new(llmfs.clone()),
         Access::ReadWrite,
     );
+    if bind_role {
+        live.mount(
+            "/mnt/llm/system1",
+            InProcessTransport::new(Arc::new(alan_llmfs::SubtreeFs::new(
+                llmfs,
+                "connections/default",
+            ))),
+            Access::ReadWrite,
+        );
+    }
     let root = InProcessTransport::new(mount_fs);
     let shell = alan_shell::Shell::new(root.clone());
     let pid = shell
@@ -329,8 +348,10 @@ async fn confined_smart_auto_extends_once_updates_ui_and_escalates_beyond_cap() 
     .unwrap();
     assert_eq!(ui_sys1.budget_extensions, 1);
     assert_eq!(ui_sys1.escalations, 0);
-    assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("default"));
+    assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("system1"));
     assert_eq!(ui_sys1.evaluator_model.as_deref(), Some("eval-small"));
+    assert_eq!(ui_sys1.actual_account.as_deref(), Some("default"));
+    assert_eq!(ui_sys1.actual_model.as_deref(), Some("eval-small"));
     assert_eq!(ui_sys1.calibration, UiSystem1Calibration::Calibrated);
     assert!(events.iter().any(|ev| matches!(
         ev,
@@ -597,12 +618,12 @@ fn tier2_budget_json(
 }
 
 #[tokio::test]
-async fn tier2_uncalibrated_fallback_auto_extends_on_unavailable_and_records_uncalibrated() {
+async fn bound_generation_only_role_auto_extends_and_records_uncalibrated() {
     let (provider, decide_calls) = MockBudgetDecisionProvider::new(vec![Err(anyhow::anyhow!(
         "native decide endpoint unavailable"
     ))]);
     let (provider, gen_calls, schemas) = provider.with_tier2(
-        true,
+        false,
         vec![Ok(tier2_budget_json(
             (0.95, 0.92),
             BUDGET_VERDICT_EXTEND,
@@ -630,7 +651,7 @@ async fn tier2_uncalibrated_fallback_auto_extends_on_unavailable_and_records_unc
         extended,
         "high-confidence Tier 2 Uncalibrated fallback should auto-extend once"
     );
-    assert_eq!(decide_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(decide_calls.load(Ordering::SeqCst), 0);
     assert_eq!(gen_calls.load(Ordering::SeqCst), 1);
     {
         let recorded = schemas.lock().unwrap();
@@ -655,8 +676,10 @@ async fn tier2_uncalibrated_fallback_auto_extends_on_unavailable_and_records_unc
     assert_eq!(ui_sys1.budget_extensions, 1);
     assert_eq!(ui_sys1.escalations, 0);
     assert_eq!(ui_sys1.calibration, UiSystem1Calibration::Uncalibrated);
-    assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("default"));
+    assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("system1"));
     assert_eq!(ui_sys1.evaluator_model.as_deref(), Some("eval-small"));
+    assert_eq!(ui_sys1.actual_account.as_deref(), Some("default"));
+    assert_eq!(ui_sys1.actual_model.as_deref(), Some("eval-small"));
     assert!(events.iter().any(|ev| matches!(
         ev,
         Event::Warning { message } if message.contains("auto-extended task budget (1/1)")
@@ -706,11 +729,11 @@ async fn tier2_uncalibrated_fallback_enforces_stricter_threshold_and_fails_close
     assert_eq!(ui_sys1.escalations, 1);
     assert_eq!(ui_sys1.calibration, UiSystem1Calibration::Uncalibrated);
 
-    // 2. Double failure: native Unavailable + malformed Tier 2 JSON fails closed to human.
+    // 2. Malformed structured evaluation fails closed to human.
     let (bad_provider, bad_decide_calls) =
         MockBudgetDecisionProvider::new(vec![Err(anyhow::anyhow!("native decide unavailable"))]);
     let (bad_provider, bad_gen_calls, _) =
-        bad_provider.with_tier2(true, vec![Ok("extend please".to_string())]);
+        bad_provider.with_tier2(false, vec![Ok("extend please".to_string())]);
     let (mut bad_state, bad_shell, bad_owner) =
         setup_smart_budget_state(TrustPosture::ConfinedSmart, bad_provider).await;
     let mut bad_events = Vec::new();
@@ -721,7 +744,7 @@ async fn tier2_uncalibrated_fallback_enforces_stricter_threshold_and_fails_close
     .await
     .unwrap();
     assert!(!bad_extended);
-    assert_eq!(bad_decide_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bad_decide_calls.load(Ordering::SeqCst), 0);
     assert_eq!(bad_gen_calls.load(Ordering::SeqCst), 1);
     let bad_snap = bad_state
         .machine
@@ -746,4 +769,38 @@ async fn tier2_uncalibrated_fallback_enforces_stricter_threshold_and_fails_close
         ev,
         Event::Warning { message } if message.contains("failed closed") && message.contains("malformed")
     )));
+}
+
+#[tokio::test]
+async fn withheld_system1_leaves_budget_for_human_approval() {
+    let (provider, calls) = MockBudgetDecisionProvider::new(vec![Ok(budget_decision_response(
+        CalibrationKind::Calibrated,
+        (0.99, 0.99),
+        BUDGET_VERDICT_EXTEND,
+        0.99,
+        0.01,
+        0.99,
+    ))]);
+    let (mut state, _, _) =
+        setup_budget_state_with_role(TrustPosture::ConfinedSmart, provider, false).await;
+    let exhausted = Exhausted {
+        dimension: Dimension::ModelCalls,
+    };
+    assert!(
+        !try_auto_extend(
+            &mut state,
+            &exhausted,
+            &CancellationToken::new(),
+            &mut |_| async {}
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let snapshot = state.machine.task_budget.as_ref().unwrap().snapshot().await;
+    assert_eq!(snapshot.auto_extensions_used, 0);
+    assert_eq!(
+        state.machine.system1_snapshot().calibration,
+        UiSystem1Calibration::Unavailable
+    );
 }

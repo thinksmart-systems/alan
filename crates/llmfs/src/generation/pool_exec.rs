@@ -195,6 +195,51 @@ pub(super) async fn stream_pool(
 mod tests {
     use super::*;
     use crate::routing::{Candidate, PoolRules, PoolStrategy};
+    use alan_llm::MockLlmProvider;
+    use alan_llm::routing::{ProtocolDriver, ProviderPreset};
+
+    #[test]
+    fn role_snapshot_preserves_account_metadata_and_captures_only_pool_callables() {
+        let fs = crate::LlmFs::new();
+        fs.register_account(
+            "account",
+            Some(ProviderPreset::OpenRouter),
+            Some(ProtocolDriver::OpenAiChat),
+            Some("https://example.test/v1".into()),
+            Some("credential-ref".into()),
+            vec![
+                ("selected".into(), Box::new(MockLlmProvider::new())),
+                ("unrelated".into(), Box::new(MockLlmProvider::new())),
+            ],
+        );
+        fs.register_pool(
+            "coding",
+            PoolRules::new(
+                PoolStrategy::QuotaAware,
+                vec![Candidate::new("account", "selected")],
+            ),
+        );
+        let snapshot = fs.generation_role_snapshot("pools/coding");
+        let live = fs.shared.account("account").unwrap();
+        let captured = snapshot.shared.account("account").unwrap();
+        assert_eq!(captured.preset, live.preset);
+        assert_eq!(captured.driver, live.driver);
+        assert_eq!(captured.base_url, live.base_url);
+        assert_eq!(captured.credential_ref, live.credential_ref);
+        assert_eq!(captured.enabled(), live.enabled());
+        assert_eq!(captured.models(), ["selected"]);
+        assert!(Arc::ptr_eq(
+            &captured.call("selected").unwrap(),
+            &live.call("selected").unwrap(),
+        ));
+        fs.add_account_model("account", "added-later", Box::new(MockLlmProvider::new()));
+        assert_eq!(captured.models(), ["selected"]);
+        assert!(Arc::ptr_eq(
+            &fs.shared.cooldowns,
+            &snapshot.shared.cooldowns
+        ));
+        assert!(Arc::ptr_eq(&fs.shared.affinity, &snapshot.shared.affinity));
+    }
 
     #[test]
     fn unavailable_primary_cannot_be_replaced_by_a_post_sort_primary() {

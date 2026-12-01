@@ -57,6 +57,14 @@ pub struct UiAdmittedModel {
     pub binding: Option<UiModelBinding>,
 }
 
+/// Account and model reported by llmfs for the last ordinary generation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UiGenerationProvenance {
+    pub actual_account: String,
+    pub actual_model: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UiModelSnapshot {
@@ -69,6 +77,8 @@ pub struct UiModelSnapshot {
     pub selected_next: Option<UiModelBinding>,
     pub active: Option<UiModelBinding>,
     pub admitted: Vec<UiAdmittedModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_generation: Option<UiGenerationProvenance>,
 }
 impl Default for UiModelSnapshot {
     fn default() -> Self {
@@ -81,6 +91,7 @@ impl Default for UiModelSnapshot {
             selected_next: None,
             active: None,
             admitted: Vec::new(),
+            last_generation: None,
         }
     }
 }

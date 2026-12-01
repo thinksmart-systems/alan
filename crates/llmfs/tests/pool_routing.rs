@@ -10,7 +10,7 @@ use alan_llm::{
     ChatgptSubscriptionLimitError, ChatgptSubscriptionLimitKind, GenerationRequest,
     GenerationResponse, LlmProvider, StreamChunk, TokenUsage, mock::MockLlmProvider,
 };
-use alan_llmfs::{Candidate, LlmFs, PoolRules, PoolStrategy};
+use alan_llmfs::{Candidate, LlmFs, PoolRules, PoolStrategy, SubtreeFs};
 
 const REQUEST: &[u8] = br#"{"version":2,"messages":[{"role":"user","content":"hi"}]}"#;
 
@@ -129,7 +129,7 @@ fn ok_provider() -> Box<dyn LlmProvider> {
     }))
 }
 
-async fn open_clone(fs: &LlmFs, path: &[&str], fid: Fid) -> Result<String, ErrorCode> {
+async fn open_clone(fs: &impl FileServer, path: &[&str], fid: Fid) -> Result<String, ErrorCode> {
     let names: Vec<String> = path.iter().map(|s| s.to_string()).collect();
     fs.walk(Fid::ROOT, fid, &names).await?;
     fs.open(fid, OpenMode::ReadWrite).await?;
@@ -138,7 +138,12 @@ async fn open_clone(fs: &LlmFs, path: &[&str], fid: Fid) -> Result<String, Error
     Ok(id)
 }
 
-async fn commit(fs: &LlmFs, path: &[&str], fid: Fid, body: &[u8]) -> Result<(), ErrorCode> {
+async fn commit(
+    fs: &impl FileServer,
+    path: &[&str],
+    fid: Fid,
+    body: &[u8],
+) -> Result<(), ErrorCode> {
     let names: Vec<String> = path.iter().map(|s| s.to_string()).collect();
     fs.walk(Fid::ROOT, fid, &names).await?;
     fs.open(fid, OpenMode::Write).await?;
@@ -146,7 +151,7 @@ async fn commit(fs: &LlmFs, path: &[&str], fid: Fid, body: &[u8]) -> Result<(), 
     fs.clunk(fid).await
 }
 
-async fn read_status(fs: &LlmFs, path: &[&str], fid: Fid) -> serde_json::Value {
+async fn read_status(fs: &impl FileServer, path: &[&str], fid: Fid) -> serde_json::Value {
     let names: Vec<String> = path.iter().map(|s| s.to_string()).collect();
     fs.walk(Fid::ROOT, fid, &names).await.unwrap();
     fs.open(fid, OpenMode::Read).await.unwrap();
@@ -168,7 +173,7 @@ async fn read_routing_events(fs: &LlmFs, fid: Fid) -> Vec<serde_json::Value> {
         .collect()
 }
 
-async fn drain_events(fs: &LlmFs, path: &[&str], fid: Fid) -> String {
+async fn drain_events(fs: &impl FileServer, path: &[&str], fid: Fid) -> String {
     let names: Vec<String> = path.iter().map(|s| s.to_string()).collect();
     fs.walk(Fid::ROOT, fid, &names).await.unwrap();
     fs.open(fid, OpenMode::Read).await.unwrap();
@@ -626,6 +631,57 @@ async fn configured_primary_survives_pin_and_unavailability() {
         open_clone(&fs, &["accounts", "acc2", "call", "m1", "clone"], Fid(6)).await,
         Err(ErrorCode::NoAccess)
     );
+}
+
+#[tokio::test]
+async fn default_role_generation_routes_using_live_candidate_quota() {
+    use alan_llm::quota::{AccountQuotaSnapshot, BalanceInfo};
+    use alan_llm::routing::ProviderPreset;
+
+    let fs = pool_fs(ok_provider(), ok_provider(), false);
+    fs.register_pool(
+        "coding",
+        PoolRules::new(
+            PoolStrategy::QuotaAware,
+            vec![Candidate::new("acc1", "m1"), Candidate::new("acc2", "m1")],
+        ),
+    );
+    let quota = |amount| {
+        Some(AccountQuotaSnapshot::reported(
+            ProviderPreset::OpenRouter,
+            Vec::new(),
+            BalanceInfo::reported(amount, "USD"),
+        ))
+    };
+    fs.set_account_quota("acc1", quota(1.));
+    fs.set_account_quota("acc2", quota(10.));
+    let role = SubtreeFs::new(
+        Arc::new(fs.generation_role_snapshot("pools/coding")),
+        "pools/coding",
+    );
+
+    // Drive the same subtree that Service Manager mounts at /mnt/llm/default.
+    for (refresh, expected) in [(None, "acc2"), (Some(20.), "acc1")] {
+        if let Some(amount) = refresh {
+            // Clear the live sticky preference before ranking the refreshed quota.
+            commit(&fs, &["pools", "coding", "ctl"], Fid(5), b"clear-affinity")
+                .await
+                .unwrap();
+            fs.set_account_quota("acc1", quota(amount));
+        }
+        let id = open_clone(&role, &["clone"], Fid(1)).await.unwrap();
+        commit(&role, &[&id, "data"], Fid(2), REQUEST)
+            .await
+            .unwrap();
+        assert!(
+            drain_events(&role, &[&id, "events"], Fid(3))
+                .await
+                .contains(r#""done""#)
+        );
+        role.clunk(Fid(3)).await.unwrap();
+        let status = read_status(&role, &[&id, "status"], Fid(4)).await;
+        assert_eq!(status["provenance"]["actual_account"], expected);
+    }
 }
 
 #[tokio::test]

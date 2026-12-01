@@ -64,7 +64,7 @@ OpenSpec and the ADRs.
   static shell-text bans or Guardian prompts for effects the confinement already
   contains (ADR-0061). Mounted `AGENTS.md`/`CLAUDE.md` are non-authoritative
   knowledge, never grants.
-- first-party providers are exactly `magpie`, OpenAI Responses/Codex, Google Cloud
+- first-party providers are OpenAI Responses/Codex, Google Cloud
   Vertex AI and OpenRouter; Anthropic is a protocol adapter/`q` package, and
   Quartermaster `q` is the extension hub for `skill`, `mcp`, `tool` and
   `provider` packages (ADR-0061).

@@ -68,19 +68,12 @@ impl RuntimeSubmissionQueues {
                 if let Err(err) = ui_surfaces::warning(&files, message).await {
                     warn!(error = %err, "Failed to emit trust posture update notice");
                 }
-                let configured_profile = if next == TrustPosture::ConfinedSmart {
-                    state
-                        .runtime_config
-                        .smart_evaluator_profile
-                        .clone()
-                        .or_else(|| state.runtime_config.guardian_profile.clone())
-                } else {
-                    None
-                };
-                let system1_snapshot =
-                    state
-                        .machine
-                        .set_system1_evaluator_metadata(configured_profile, None, None);
+                let role = (next == TrustPosture::ConfinedSmart).then(|| "system1".to_string());
+                let system1_snapshot = state.machine.set_system1_evaluator_metadata(
+                    role,
+                    None,
+                    Some(alan_agent_protocol::UiSystem1Calibration::Unavailable),
+                );
                 super::super::smart_approval::publish_system1_snapshot(&files, &system1_snapshot)
                     .await;
                 task_budget::publish_state(state).await;

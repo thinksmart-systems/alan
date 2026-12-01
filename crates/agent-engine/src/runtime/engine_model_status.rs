@@ -178,6 +178,11 @@ impl RuntimeSubmissionQueues {
             selected_next,
             active,
             admitted,
+            last_generation: environment
+                .generation_provenance
+                .lock()
+                .expect("generation provenance")
+                .clone(),
             publication_version: last.publication_version,
             ..Default::default()
         };

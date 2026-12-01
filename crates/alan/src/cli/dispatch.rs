@@ -572,6 +572,9 @@ pub fn uses_product_stores(command: Option<&Commands>) -> bool {
     matches!(
         command,
         None | Some(Commands::Connection { .. })
+            | Some(Commands::Account { .. })
+            | Some(Commands::Pool { .. })
+            | Some(Commands::Role { .. })
             | Some(Commands::Login { .. })
             | Some(Commands::Reset(_))
             | Some(Commands::Q(_))

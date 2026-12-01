@@ -20,7 +20,7 @@ use crate::runtime::tool_authorization::{
 use crate::runtime::transition::NamespaceRuntimeEnvironment;
 
 #[tokio::test]
-async fn smart_calibrated_safe_silently_auto_allows_on_smart_profile_and_records_rollout() {
+async fn smart_calibrated_safe_silently_auto_allows_on_bound_system1_and_records_rollout() {
     let smart_p = MockSmartProvider::new(Ok(safe_calibrated_response()), Err("unused".into()));
     let smart_decides = smart_p.decide_calls.clone();
     let main_p = MockSmartProvider::new(Err("unused".into()), Err("unused".into()));
@@ -146,17 +146,17 @@ async fn smart_violation_denies_and_trips_circuit_breaker_to_human() {
 }
 
 #[tokio::test]
-async fn smart_fallback_chain_smart_to_guardian_to_bounded_main() {
-    // 1. smart_evaluator_profile down -> guardian_profile handles decide() without touching main.
-    let guardian_p = MockSmartProvider::new(Ok(safe_calibrated_response()), Err("unused".into()));
-    let guardian_decides = guardian_p.decide_calls.clone();
-    let main_p = MockSmartProvider::new(Ok(safe_calibrated_response()), Err("unused".into()));
-    let main_decides = main_p.decide_calls.clone();
-    let auth = Arc::new(MockSmartAuthority {
-        smart: Err("smart down".into()),
-        guardian: Ok(build_captured_profile("guardian-sec", guardian_p)),
-    });
-    let (env, mut machine) = setup_smart_env(main_p, Some(auth), Arc::new(AtomicU64::new(1))).await;
+async fn withheld_system1_fails_closed_with_callable_legacy_profiles_and_main() {
+    let smart = MockSmartProvider::new(Ok(safe_calibrated_response()), Err("unused".into()));
+    let guardian = smart.clone();
+    let main = smart.clone();
+    let calls = smart.decide_calls.clone();
+    let generations = smart.generate_calls.clone();
+    let (env, mut machine) = setup_smart_env(main, None, Arc::new(AtomicU64::new(1))).await;
+    let env = env.with_connection_authority(Arc::new(MockSmartAuthority {
+        smart: Ok(build_captured_profile("smart-eval", smart)),
+        guardian: Ok(build_captured_profile("guardian-sec", guardian)),
+    }));
     let mut details = json!({});
     let (out, _) = invoke_smart_review(
         &env,
@@ -168,49 +168,51 @@ async fn smart_fallback_chain_smart_to_guardian_to_bounded_main() {
         &mut details,
     )
     .await;
-    assert_eq!(out, EscalationReviewOutcome::Authorized);
-    assert_eq!(guardian_decides.load(Ordering::SeqCst), 1);
-    assert_eq!(main_decides.load(Ordering::SeqCst), 0);
+    assert_eq!(out, EscalationReviewOutcome::Human);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(generations.load(Ordering::SeqCst), 0);
+    assert_eq!(details["smart_approval"]["outcome"], "fail_closed_human");
+}
 
-    // 2. Both dedicated profiles down -> fail closed to Human without ever falling
-    //    through to the unrelated main conversation connection. Repeated calls stay pending.
-    let main_p2 = MockSmartProvider::new(Ok(safe_calibrated_response()), Err("unused".into()));
-    let main_decides2 = main_p2.decide_calls.clone();
-    let auth2 = Arc::new(MockSmartAuthority {
-        smart: Err("smart down".into()),
-        guardian: Err("guardian down".into()),
-    });
-    let (env2, mut machine2) =
-        setup_smart_env(main_p2, Some(auth2), Arc::new(AtomicU64::new(1))).await;
-
-    let mut d1 = json!({});
-    let (out1, _) = invoke_smart_review(
-        &env2,
-        &mut machine2,
-        "cargo test",
-        Some("smart-eval"),
-        Some("guardian-sec"),
-        GuardianConfig::default(),
-        &mut d1,
+#[tokio::test]
+async fn policy_change_during_evaluation_invalidates_allow() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.md");
+    std::fs::write(&path, "Only allow local test commands").unwrap();
+    let mut smart = MockSmartProvider::new(Ok(safe_calibrated_response()), Err("unused".into()));
+    smart.expected_policy = Some("Only allow local test commands".into());
+    let updated = path.clone();
+    smart.bump_posture_fn = Some(Arc::new(move || {
+        std::fs::write(&updated, "Require human confirmation for all commands").unwrap();
+    }));
+    let (env, mut machine) = setup_smart_env(
+        MockSmartProvider::new(Err("unused".into()), Err("unused".into())),
+        Some(Arc::new(MockSmartAuthority {
+            smart: Ok(build_captured_profile("smart-eval", smart)),
+            guardian: Err("unused".into()),
+        })),
+        Arc::new(AtomicU64::new(1)),
     )
     .await;
-    assert_eq!(out1, EscalationReviewOutcome::Human);
-    assert_eq!(main_decides2.load(Ordering::SeqCst), 0);
-    assert_eq!(d1["smart_approval"]["outcome"], "fail_closed_human");
-
-    let mut d2 = json!({});
-    let (out2, _) = invoke_smart_review(
-        &env2,
-        &mut machine2,
+    let mut details = json!({});
+    let (outcome, _) = invoke_smart_review(
+        &env,
+        &mut machine,
         "cargo test",
-        Some("smart-eval"),
-        Some("guardian-sec"),
-        GuardianConfig::default(),
-        &mut d2,
+        None,
+        None,
+        GuardianConfig {
+            policy_path: Some(path),
+            ..Default::default()
+        },
+        &mut details,
     )
     .await;
-    assert_eq!(out2, EscalationReviewOutcome::Human);
-    assert_eq!(main_decides2.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome, EscalationReviewOutcome::Human);
+    assert_eq!(
+        details["smart_approval"]["outcome"],
+        "invalidated_stale_authority"
+    );
 }
 
 #[tokio::test]
