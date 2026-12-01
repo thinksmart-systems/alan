@@ -135,6 +135,7 @@ async fn managed_connection(
         service: service.clone(),
         profile: "managed".into(),
         namespace: alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new()),
+        role_mounts: None,
         evaluator: None,
         guardian_profile: None,
         smart_evaluator_profile: None,
@@ -281,6 +282,7 @@ async fn implicit_account_replacement_cannot_select_or_restore_with_old_catalog_
         service: replacement,
         profile: "managed".into(),
         namespace: authority.namespace.clone(),
+        role_mounts: None,
         evaluator: None,
         guardian_profile: None,
         smart_evaluator_profile: None,
@@ -366,6 +368,7 @@ async fn slow_discovery_does_not_block_published_observation_or_publish_into_rep
         service,
         profile: "slow".into(),
         namespace: authority.namespace.clone(),
+        role_mounts: None,
         evaluator: None,
         guardian_profile: None,
         smart_evaluator_profile: None,
@@ -428,6 +431,7 @@ async fn openrouter_live_catalogs_and_static_provider_catalogs_publish_cleanly()
             service: service.clone(),
             profile: "p".into(),
             namespace: alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new()),
+            role_mounts: None,
             evaluator: None,
             guardian_profile: None,
             smart_evaluator_profile: None,
@@ -504,6 +508,7 @@ async fn openrouter_live_catalogs_and_static_provider_catalogs_publish_cleanly()
             service,
             profile: "p".into(),
             namespace: alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new()),
+            role_mounts: None,
             evaluator: None,
             guardian_profile: None,
             smart_evaluator_profile: None,
@@ -547,6 +552,7 @@ async fn reload_connections_redirects_unconfigured_default_after_live_login() {
         service: service.clone(),
         profile: "default".into(),
         namespace: alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new()),
+        role_mounts: None,
         evaluator: None,
         guardian_profile: None,
         smart_evaluator_profile: None,
@@ -661,6 +667,73 @@ impl LlmProvider for NamedCatalogClient {
 }
 
 #[tokio::test]
+async fn default_role_capture_preserves_discovered_openrouter_context_window() {
+    use crate::connection::roles::RoleMounts;
+    use alan_kernel::{LiveNamespace, Namespace};
+
+    const ACCOUNT: &str = "openrouter-main";
+    const MODEL: &str = "moonshotai/kimi-k2.6";
+    let dir = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(dir.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    let kind = ConnectionsFile::profile_descriptor(ProviderId::OpenRouter).credential_kind;
+    connections.credentials.insert(
+        ACCOUNT.into(),
+        crate::connection_profile::ConnectionCredential {
+            kind,
+            provider_family: ProviderId::OpenRouter,
+            label: "OpenRouter".into(),
+            backend: crate::connection_profile::default_credential_backend(kind).into(),
+        },
+    );
+    let mut account = profile();
+    account.provider = ProviderId::OpenRouter;
+    account.credential_id = Some(ACCOUNT.into());
+    account.settings = BTreeMap::from([("model".into(), MODEL.into())]);
+    connections.profiles.insert(ACCOUNT.into(), account);
+    connections.default_profile = Some(ACCOUNT.into());
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let service = ConnectionService::open(&bindings).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(MultiProviderCatalogFactory),
+            Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    service.wait_for_catalog_discovery().await;
+
+    let namespace = LiveNamespace::new(Namespace::new());
+    let mounts = RoleMounts::root(llmfs, &service.role_bindings());
+    mounts.mount(&namespace);
+    let authority = ProcessConnection {
+        service,
+        profile: ACCOUNT.into(),
+        namespace,
+        role_mounts: Some(Arc::new(Mutex::new(mounts))),
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: false,
+        selected_profile: Mutex::new(None),
+    };
+    let captured = authority.capture_initial().await.unwrap().unwrap();
+    assert_eq!(captured.connection, "/mnt/llm/default");
+    assert_eq!(captured.identity.model, MODEL);
+    assert_eq!(captured.config.effective_context_window_tokens(), 1_048_576);
+
+    let selected = authority.capture(Some(MODEL)).await.unwrap();
+    let restored = authority.restore(&captured.identity).await.unwrap();
+    for captured in [selected, restored] {
+        assert_eq!(captured.config.effective_context_window_tokens(), 1_048_576);
+    }
+}
+
+#[tokio::test]
 async fn root_profile_switch_redirects_after_live_login_publishes_all_profiles_and_restores_across_profiles()
  {
     let dir = tempfile::tempdir().unwrap();
@@ -705,6 +778,7 @@ async fn root_profile_switch_redirects_after_live_login_publishes_all_profiles_a
         service: service.clone(),
         profile: "chatgpt-main".into(),
         namespace: alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new()),
+        role_mounts: None,
         evaluator: None,
         guardian_profile: None,
         smart_evaluator_profile: None,
@@ -715,6 +789,7 @@ async fn root_profile_switch_redirects_after_live_login_publishes_all_profiles_a
         service: service.clone(),
         profile: "chatgpt-main".into(),
         namespace: alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new()),
+        role_mounts: None,
         evaluator: None,
         guardian_profile: None,
         smart_evaluator_profile: None,

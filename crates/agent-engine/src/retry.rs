@@ -79,6 +79,7 @@ impl std::error::Error for GenerationCause {}
 /// Check typed namespace causes before legacy LLM/provider error heuristics.
 pub fn is_retryable(error: &anyhow::Error) -> bool {
     if error.is::<crate::runtime::NamespaceOperationUncertainty>()
+        || error.is::<crate::runtime::NamespaceDecisionFailure>()
         || error
             .chain()
             .any(|source| source.is::<alan_llm::ChatgptSubscriptionLimitError>())

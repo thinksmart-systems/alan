@@ -127,7 +127,7 @@ fn init_fake_git_repo(dir: &Path, remote_url: &str) {
 fn mock_boot_config() -> HostBootConfig {
     HostBootConfig::ephemeral(
         alan_agent_engine::AgentProcessConfig::default(),
-        alan_agent_engine::LlmClient::new(alan_llm::MockLlmProvider::new()),
+        alan_agent_engine::LlmClient::new(alan_agent_engine::MockLlmProvider::new()),
         alan_agent_engine::ToolRegistry::new(),
     )
 }

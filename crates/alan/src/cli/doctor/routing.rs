@@ -5,6 +5,7 @@
 
 use alan_auth::AuthStorage;
 use alan_os_host::{HostStorePaths, SystemStorePaths};
+use alan_service_manager::{PoolStrategy, RolesFile};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -16,6 +17,7 @@ pub struct AuthStoreDiagnostics {
     pub version: u32,
     pub chatgpt_accounts: usize,
     pub google_accounts: usize,
+    pub error: Option<String>,
 }
 
 /// One routing pool's offline health summary.
@@ -59,8 +61,8 @@ pub struct RoutingDiagnostics {
 
 #[derive(Debug, Clone, Deserialize)]
 struct PoolFile {
+    version: u32,
     id: String,
-    #[serde(default)]
     strategy: String,
     #[serde(default)]
     candidates: Vec<CandidateFile>,
@@ -71,21 +73,6 @@ struct PoolFile {
 #[derive(Debug, Clone, Deserialize)]
 struct CandidateFile {
     account: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RoleTargetFile {
-    target: String,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct RolesFile {
-    #[serde(default)]
-    default: Option<RoleTargetFile>,
-    #[serde(default)]
-    system1: Option<RoleTargetFile>,
-    #[serde(default)]
-    system2: Option<RoleTargetFile>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,15 +89,19 @@ pub(super) fn inspect_auth_store(host_store: &HostStorePaths) -> AuthStoreDiagno
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|value| value.get("version").and_then(serde_json::Value::as_u64))
         .unwrap_or(0) as u32;
-    let loaded = AuthStorage::new(host_store.managed_auth.clone())
-        .ok()
-        .and_then(|storage| storage.load().ok());
+    let loaded =
+        AuthStorage::new(host_store.managed_auth.clone()).and_then(|storage| storage.load());
+    let error = loaded
+        .as_ref()
+        .err()
+        .map(|_| "failed to read Host AuthStore".to_string());
     let (chatgpt_accounts, google_accounts) = loaded
         .as_ref()
         .map(|store| (store.chatgpt_accounts.len(), store.google_accounts.len()))
         .unwrap_or((0, 0));
     AuthStoreDiagnostics {
         schema: match raw_version {
+            _ if error.is_some() => "unreadable",
             0 => "not configured",
             1 => "v1 (migrates to v2 on next write)",
             _ => "v2",
@@ -119,6 +110,7 @@ pub(super) fn inspect_auth_store(host_store: &HostStorePaths) -> AuthStoreDiagno
         version: raw_version,
         chatgpt_accounts,
         google_accounts,
+        error,
     }
 }
 
@@ -148,9 +140,34 @@ pub(super) fn inspect_routing(system_store: &SystemStorePaths) -> RoutingDiagnos
     let exists = ["roles.toml", "accounts", "pools", "runtime"]
         .iter()
         .any(|path| dir.join(path).exists());
-    let cooldown_records = read_cooldowns(dir);
-    let now = chrono::Utc::now().timestamp();
     let mut error = None;
+    let cooldown_records = read_cooldowns(dir).unwrap_or_else(|_| {
+        error = Some("failed to read Connection cooldowns".into());
+        BTreeMap::new()
+    });
+    for (name, result) in [
+        (
+            "quota",
+            read_runtime::<BTreeMap<String, serde_json::Value>>(dir, "quotas.json").map(|_| ()),
+        ),
+        (
+            "affinity",
+            read_runtime::<alan_service_manager::AffinityDoc>(dir, "affinity.json").and_then(
+                |doc| {
+                    anyhow::ensure!(
+                        doc.is_none_or(|doc| doc.version == 1),
+                        "invalid affinity version"
+                    );
+                    Ok(())
+                },
+            ),
+        ),
+    ] {
+        if result.is_err() {
+            error.get_or_insert_with(|| format!("failed to read Connection {name}"));
+        }
+    }
+    let now = chrono::Utc::now().timestamp();
     let pools = match read_pools(dir, &cooldown_records, now) {
         Ok(pools) => pools,
         Err(err) => {
@@ -194,8 +211,10 @@ fn read_pools(
     now: i64,
 ) -> anyhow::Result<Vec<PoolHealthDiagnostics>> {
     let pools_dir = dir.join("pools");
-    let Ok(entries) = std::fs::read_dir(&pools_dir) else {
-        return Ok(Vec::new());
+    let entries = match std::fs::read_dir(&pools_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
     };
     let mut paths = Vec::new();
     for entry in entries {
@@ -208,9 +227,15 @@ fn read_pools(
     let mut pools = Vec::with_capacity(paths.len());
     for path in paths {
         let text = std::fs::read_to_string(&path)?;
-        let Ok(pool) = toml::from_str::<PoolFile>(&text) else {
-            continue;
-        };
+        let pool: PoolFile = toml::from_str(&text)
+            .map_err(|_| anyhow::anyhow!("invalid pool document {}", path.display()))?;
+        anyhow::ensure!(
+            pool.version == 1
+                && path.file_stem().and_then(|stem| stem.to_str()) == Some(pool.id.as_str())
+                && PoolStrategy::from_name(&pool.strategy).is_some(),
+            "invalid pool document {}",
+            path.display()
+        );
         let cooling = pool
             .candidates
             .iter()
@@ -234,17 +259,29 @@ fn read_pools(
 
 fn read_roles(dir: &Path) -> anyhow::Result<RolesFile> {
     let path = dir.join("roles.toml");
-    if !path.is_file() {
-        return Ok(RolesFile::default());
-    }
-    let text = std::fs::read_to_string(&path)?;
-    Ok(toml::from_str(&text)?)
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RolesFile::default());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let roles: RolesFile = toml::from_str(&text)?;
+    anyhow::ensure!(roles.version == 1, "invalid roles version");
+    Ok(roles)
 }
 
-fn read_cooldowns(dir: &Path) -> BTreeMap<String, CooldownFile> {
-    let path = dir.join("runtime").join("cooldowns.json");
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+fn read_cooldowns(dir: &Path) -> anyhow::Result<BTreeMap<String, CooldownFile>> {
+    Ok(read_runtime(dir, "cooldowns.json")?.unwrap_or_default())
+}
+
+fn read_runtime<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    name: &str,
+) -> anyhow::Result<Option<T>> {
+    match std::fs::read_to_string(dir.join("runtime").join(name)) {
+        Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }

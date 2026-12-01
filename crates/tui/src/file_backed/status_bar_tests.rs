@@ -90,6 +90,7 @@ fn populated_app() -> FileBackedApp {
                 ],
                 profiles: Vec::new(),
             }),
+            last_generation: None,
             admitted: Vec::new(),
         }),
     );

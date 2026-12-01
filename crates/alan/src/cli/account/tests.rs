@@ -1,4 +1,4 @@
-use super::store::{CooldownRecord, RolesDoc, RoutingStore};
+use super::store::{CooldownRecord, RoutingStore};
 use super::*;
 use alan_service_manager::{AffinityDoc, ConnectionProfile, PoolAffinityDoc};
 
@@ -26,24 +26,28 @@ fn fixture() -> (tempfile::TempDir, RoutingStore) {
 #[test]
 fn roles_document_round_trips_and_rejects_unknown_roles() {
     let (_dir, store) = fixture();
-    let mut roles = RolesDoc::default();
-    roles
-        .set(
+    std::fs::write(store.root.join("roles.toml"), "version = 1\n").unwrap();
+    store
+        .set_role(
             "system1",
-            Some(RoleTargetDoc {
+            Some(RoleTarget {
                 target: "pools/coding".into(),
             }),
         )
         .unwrap();
-    store.write_roles(&roles).unwrap();
-    let loaded = store.read_roles();
-    assert_eq!(
-        loaded.get("system1").unwrap().target,
-        "pools/coding".to_string()
-    );
-    assert!(loaded.get("default").is_none());
-    let mut loaded = loaded;
-    assert!(loaded.set("unknown", None).is_err());
+    store
+        .set_role(
+            "default",
+            Some(RoleTarget {
+                target: "pools/other".into(),
+            }),
+        )
+        .unwrap();
+    store.set_role("default", None).unwrap();
+    let loaded = store.read_roles().unwrap();
+    assert_eq!(loaded.system1.unwrap().target, "pools/coding");
+    assert!(loaded.default.is_none());
+    assert!(store.set_role("unknown", None).is_err());
 }
 
 #[test]
@@ -61,7 +65,7 @@ fn affinity_document_persists_pin_and_sticky() {
             updated_by: Some("alan pool pin".into()),
         },
     );
-    store.write_affinity(&affinity).unwrap();
+    store.edit_affinity(|stored| *stored = affinity).unwrap();
     let text = std::fs::read_to_string(store.affinity_path()).unwrap();
     assert!(text.contains("\"pin\": \"acc1\""));
     assert!(text.contains("\"pools\""));
@@ -101,6 +105,10 @@ fn role_target_requires_existing_account_or_pool_shape() {
     .unwrap();
 
     assert!(validate_role_target(&store, "accounts/acc1/call/gpt-5.4").is_ok());
+    let raw = "accounts/acc1/call/vendor/model%2F";
+    let canonical = validate_role_target(&store, raw).unwrap();
+    assert_eq!(canonical, "accounts/acc1/call/vendor%2Fmodel%252F");
+    assert_eq!(validate_role_target(&store, &canonical).unwrap(), canonical);
     assert!(validate_role_target(&store, "pools/coding").is_ok());
     assert!(validate_role_target(&store, "accounts/missing/call/gpt-5.4").is_err());
     assert!(validate_role_target(&store, "pools/missing").is_err());
@@ -162,5 +170,5 @@ fn quota_and_cooldown_lines_never_invent_a_zero_balance() {
         json_number(unknown.get("balance").unwrap().get("amount")),
         "unknown"
     );
-    assert_eq!(one_line("  reported \n"), "reported");
+    assert_eq!(json_number(Some(&serde_json::json!(0.004))), "0.004");
 }

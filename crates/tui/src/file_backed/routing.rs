@@ -4,8 +4,6 @@
 
 use serde_json::Value;
 
-use alan_agent_protocol::UiSystem1Calibration;
-
 /// Concise routing state for the status bar, `/model`, and Ctrl+T panel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RoutingSnapshot {
@@ -18,7 +16,6 @@ pub(super) struct RoutingSnapshot {
     pub cooling: usize,
     pub actual_account: Option<String>,
     pub actual_model: Option<String>,
-    pub calibration: Option<String>,
 }
 
 impl RoutingSnapshot {
@@ -43,22 +40,11 @@ impl RoutingSnapshot {
         }
     }
 
-    /// Provenance line (`actual acc1 / gpt-5.4 · Calibrated`).
+    /// Actual account and model stamped by the ordinary generation operation.
     pub(super) fn provenance_line(&self) -> Option<String> {
-        let account = self
-            .actual_account
-            .as_deref()
-            .or(self.account.as_deref())
-            .filter(|value| !value.is_empty())?;
-        let model = self
-            .actual_model
-            .as_deref()
-            .or(self.model.as_deref())
-            .unwrap_or("unknown");
-        Some(format!(
-            "actual {account} / {model} · {}",
-            self.calibration.as_deref().unwrap_or("Unavailable")
-        ))
+        let account = super::model::safe(self.actual_account.as_deref()?);
+        let model = super::model::safe(self.actual_model.as_deref()?);
+        Some(format!("actual {account} / {model}"))
     }
 }
 
@@ -71,10 +57,7 @@ pub(super) struct RoutingProjection {
 
 impl RoutingProjection {
     pub(super) fn apply(&mut self, owner: &str, snapshot: Option<RoutingSnapshot>) {
-        if self.owner != owner {
-            self.owner = owner.into();
-            self.snapshot = None;
-        }
+        owner.clone_into(&mut self.owner);
         self.snapshot = snapshot;
     }
 
@@ -89,6 +72,13 @@ pub(super) async fn read_routing(
     owner: &str,
 ) -> Option<RoutingSnapshot> {
     let model = super::model::read_model(shell, owner).await?;
+    read_routing_for_model(shell, &model).await
+}
+
+pub(super) async fn read_routing_for_model(
+    shell: &alan_shell::Shell,
+    model: &alan_agent_protocol::UiModelSnapshot,
+) -> Option<RoutingSnapshot> {
     let binding = model.active.as_ref().or(model.selected_next.as_ref())?;
     let account = binding.profile.clone();
     let model_name = binding.model.clone();
@@ -98,7 +88,10 @@ pub(super) async fn read_routing(
         ..Default::default()
     };
 
-    if let Some(status) = read_json(shell, &format!("/mnt/llm/pools/{account}/status")).await {
+    if binding.provider == "pool" {
+        let status = read_json(shell, &format!("/mnt/llm/pools/{account}/status"))
+            .await
+            .unwrap_or_default();
         snapshot.pool = Some(account.clone());
         snapshot.pin = status
             .get("pin")
@@ -121,15 +114,9 @@ pub(super) async fn read_routing(
         }
     }
 
-    if let Some(system1) = super::system1::read_system1(shell, owner).await {
-        snapshot.actual_account = system1.actual_account.clone();
-        snapshot.actual_model = system1.actual_model.clone().or_else(|| {
-            system1
-                .evaluator_model
-                .clone()
-                .filter(|value| !value.is_empty())
-        });
-        snapshot.calibration = Some(calibration_label(system1.calibration).to_string());
+    if let Some(actual) = &model.last_generation {
+        snapshot.actual_account = Some(actual.actual_account.clone());
+        snapshot.actual_model = Some(actual.actual_model.clone());
     }
     Some(snapshot)
 }
@@ -180,14 +167,6 @@ pub(super) fn cooldown_summary(value: &Value) -> String {
         format!("cool {remaining}s")
     } else {
         "cool none".to_string()
-    }
-}
-
-fn calibration_label(calibration: UiSystem1Calibration) -> &'static str {
-    match calibration {
-        UiSystem1Calibration::Calibrated => "Calibrated",
-        UiSystem1Calibration::Uncalibrated => "Uncalibrated",
-        UiSystem1Calibration::Unavailable => "Unavailable",
     }
 }
 
