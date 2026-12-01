@@ -1,11 +1,71 @@
 //! Pool capture and admission preserve the mounted routing rules.
 
 use super::*;
+use crate::{PoolCandidate, PoolFile};
+
+fn pool_for(account: &str, strategy: &str) -> PoolFile {
+    PoolFile {
+        version: 1,
+        id: "coding".into(),
+        strategy: strategy.into(),
+        candidates: vec![PoolCandidate {
+            account: account.into(),
+            model: "gpt-5.4".into(),
+        }],
+        cross_model_fallback: false,
+    }
+}
+
+#[test]
+fn create_pool_rejects_duplicate_without_overwriting_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let store = store::ConnectionStore::root_for(&bindings.metadata_path).unwrap();
+    let first = pool_for("primary", "ordered");
+    bindings.create_pool(first.clone()).unwrap();
+    let error = bindings
+        .create_pool(pool_for("backup", "quota_aware"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Routing pool `coding` already exists");
+    assert_eq!(store.read_pools().unwrap()["coding"], first);
+}
+
+#[test]
+fn concurrent_pool_creation_persists_only_the_winning_payload() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let store = store::ConnectionStore::root_for(&bindings.metadata_path).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let [(primary, first_result), (backup, second_result)] = std::thread::scope(|scope| {
+        let create = |pool: PoolFile| {
+            let (bindings, barrier) = (&bindings, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                let result = bindings.create_pool(pool.clone());
+                (pool, result)
+            })
+        };
+        let first = create(pool_for("primary", "ordered"));
+        let second = create(pool_for("backup", "quota_aware"));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+
+    let (winner, duplicate) = match (first_result, second_result) {
+        (Ok(()), Err(error)) => (primary, error),
+        (Err(error), Ok(())) => (backup, error),
+        results => panic!("expected one successful create, got {results:?}"),
+    };
+    assert_eq!(
+        duplicate.to_string(),
+        "Routing pool `coding` already exists"
+    );
+    assert_eq!(store.read_pools().unwrap()["coding"], winner);
+}
 
 #[tokio::test]
 async fn default_pool_capture_is_exact_and_withholding_does_not_use_the_launch_profile() {
+    use crate::RoleTarget;
     use crate::connection::roles::RoleMounts;
-    use crate::connection::store::{PoolCandidate, PoolFile, RoleTarget};
     use alan_kernel::{Access, LiveNamespace, Namespace};
 
     let temp = tempfile::tempdir().unwrap();
@@ -31,16 +91,7 @@ async fn default_pool_capture_is_exact_and_withholding_does_not_use_the_launch_p
         .await
         .unwrap();
 
-    let pool = |account: &str| PoolFile {
-        version: 1,
-        id: "coding".into(),
-        strategy: "ordered".into(),
-        candidates: vec![PoolCandidate {
-            account: account.into(),
-            model: "gpt-5.4".into(),
-        }],
-        cross_model_fallback: false,
-    };
+    let pool = |account| pool_for(account, "ordered");
     let mut invalid = pool("routed");
     invalid.candidates.clear();
     assert!(bindings.upsert_pool(invalid).is_err());

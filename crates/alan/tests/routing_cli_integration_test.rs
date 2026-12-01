@@ -189,7 +189,6 @@ fn pool_create_edit_remove_preserves_omitted_fields_and_protects_bound_pools() {
         "--cross-model-fallback",
     ];
     ok(&home, &xdg, &create);
-    assert!(!alan(&home, &xdg, &create).status.success());
     let path = connections.join("pools/coding.toml");
     let pool = || {
         toml::from_str::<alan_service_manager::PoolFile>(&std::fs::read_to_string(&path).unwrap())
@@ -200,6 +199,25 @@ fn pool_create_edit_remove_preserves_omitted_fields_and_protects_bound_pools() {
     assert!(initial.cross_model_fallback);
     assert_eq!(initial.candidates[0].model, "vendor/model");
     assert_eq!(initial.candidates[1].account, "work");
+
+    let duplicate = alan(
+        &home,
+        &xdg,
+        &[
+            "pool",
+            "create",
+            "coding",
+            "--strategy",
+            "ordered",
+            "--candidate",
+            "work/gpt-5.4",
+        ],
+    );
+    assert!(!duplicate.status.success());
+    assert!(
+        String::from_utf8_lossy(&duplicate.stderr).contains("Routing pool `coding` already exists")
+    );
+    assert_eq!(pool(), initial);
 
     ok(
         &home,

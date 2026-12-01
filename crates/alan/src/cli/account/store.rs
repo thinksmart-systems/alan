@@ -143,15 +143,16 @@ impl RoutingStore {
     }
 
     pub(crate) fn create_pool(&self, pool: PoolFile) -> Result<()> {
-        anyhow::ensure!(
-            self.read_pool(&pool.id)?.is_none(),
-            "Routing pool `{}` already exists",
-            pool.id
-        );
-        self.save_pool(pool)
+        self.validate_pool_candidates(&pool)?;
+        self.bindings.create_pool(pool)
     }
 
     pub(super) fn save_pool(&self, pool: PoolFile) -> Result<()> {
+        self.validate_pool_candidates(&pool)?;
+        self.bindings.upsert_pool(pool)
+    }
+
+    fn validate_pool_candidates(&self, pool: &PoolFile) -> Result<()> {
         for candidate in &pool.candidates {
             anyhow::ensure!(
                 self.read_account(&candidate.account)?.is_some(),
@@ -159,7 +160,7 @@ impl RoutingStore {
                 candidate.account
             );
         }
-        self.bindings.upsert_pool(pool)
+        Ok(())
     }
 
     pub(super) fn require_pool(&self, id: &str) -> Result<PoolFile> {
