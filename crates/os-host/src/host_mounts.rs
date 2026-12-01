@@ -314,6 +314,15 @@ pub(crate) fn native_export(
     host_path: &Path,
     access: HostMountAccess,
 ) -> Result<Arc<dyn HostMountExport>> {
+    native_export_checked(namespace_path, host_path, access, None)
+}
+
+fn native_export_checked(
+    namespace_path: &str,
+    host_path: &Path,
+    access: HostMountAccess,
+    validated: Option<&std::fs::File>,
+) -> Result<Arc<dyn HostMountExport>> {
     let kernel_access = match access {
         HostMountAccess::ReadOnly => Access::ReadOnly,
         HostMountAccess::ReadWrite => Access::ReadWrite,
@@ -334,6 +343,12 @@ pub(crate) fn native_export(
                 )
             })?,
     );
+    if let Some(directory) = validated {
+        anyhow::ensure!(
+            tree.root_matches(&directory.metadata()?),
+            "saved grant directory changed before activation"
+        );
+    }
     Ok(Arc::new(NativeHostMountExport {
         tree,
         host_path,
