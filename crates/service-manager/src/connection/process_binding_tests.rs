@@ -721,15 +721,16 @@ async fn default_pool_capture_is_exact_and_withholding_does_not_use_the_launch_p
     let mut invalid = pool("routed");
     invalid.candidates.clear();
     assert!(bindings.upsert_pool(invalid).is_err());
-    let mut invalid = pool("routed");
-    invalid.strategy = "invalid".into();
-    assert!(bindings.upsert_pool(invalid).is_err());
-    let mut round_robin = pool("routed");
-    round_robin.strategy = "round_robin".into();
-    bindings.upsert_pool(round_robin.clone()).unwrap();
+    for strategy in ["invalid", "round_robin"] {
+        let mut invalid = pool("routed");
+        invalid.strategy = strategy.into();
+        assert!(bindings.upsert_pool(invalid).is_err());
+    }
+    let mut calibrated = pool("routed");
+    calibrated.strategy = "calibrated_first".into();
+    bindings.upsert_pool(calibrated.clone()).unwrap();
     let store = service.store.as_ref().unwrap();
-    assert_eq!(store.read_pools().unwrap()["coding"], round_robin);
-    bindings.upsert_pool(pool("routed")).unwrap();
+    assert_eq!(store.read_pools().unwrap()["coding"], calibrated);
     bindings
         .set_role(
             "default",
@@ -804,6 +805,7 @@ async fn default_pool_capture_is_exact_and_withholding_does_not_use_the_launch_p
     let rules: serde_json::Value =
         serde_json::from_slice(&admitted_shell.cat("/mnt/llm/default/rules").await.unwrap())
             .unwrap();
+    assert_eq!(rules["strategy"], "calibrated_first");
     assert_eq!(rules["candidates"][0]["account"], "routed");
     assert!(authority.restore(&admitted.identity).await.is_err());
 

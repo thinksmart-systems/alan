@@ -184,15 +184,9 @@ pub(crate) struct ConnectionStore {
 
 impl ConnectionStoreBindings {
     /// Create or replace a single pool in the durable Connection Store.
-    pub fn upsert_pool(&self, pool: PoolFile) -> Result<()> {
-        validate_pool(&pool.id, &pool)?;
-        anyhow::ensure!(
-            matches!(
-                pool.strategy.as_str(),
-                "ordered" | "quota_aware" | "round_robin"
-            ),
-            "invalid pool strategy"
-        );
+    pub fn upsert_pool(&self, mut pool: PoolFile) -> Result<()> {
+        let id = pool.id.clone();
+        validate_and_normalize_pool(&id, &mut pool)?;
         anyhow::ensure!(
             !pool.candidates.is_empty(),
             "pool requires at least one candidate"
@@ -208,7 +202,7 @@ impl ConnectionStoreBindings {
         }
         let store = ConnectionStore::root_for(&self.metadata_path)?;
         let _lock = lock_metadata(&self.metadata_path)?;
-        write_toml(&store.pools_dir().join(format!("{}.toml", pool.id)), &pool)
+        write_toml(&store.pools_dir().join(format!("{id}.toml")), &pool)
     }
 
     /// Remove a pool if it exists and no runtime role binds it.
@@ -573,13 +567,14 @@ impl ConnectionStore {
     /// Write `pools/<id>.toml` documents.
     #[allow(dead_code, reason = "consumed by the `alan pool` CLI authoring path")]
     pub(crate) fn write_pools(&self, pools: &BTreeMap<String, PoolFile>) -> Result<()> {
-        for (id, pool) in pools {
-            validate_pool(id, pool)?;
+        let mut pools = pools.clone();
+        for (id, pool) in &mut pools {
+            validate_and_normalize_pool(id, pool)?;
         }
         let dir = self.pools_dir();
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create pools dir {}", dir.display()))?;
-        for (id, pool) in pools {
+        for (id, pool) in &pools {
             write_toml(&dir.join(format!("{id}.toml")), pool)?;
         }
         let keep: std::collections::BTreeSet<&str> = pools.keys().map(String::as_str).collect();
@@ -605,13 +600,13 @@ impl ConnectionStore {
             }
             let content = std::fs::read_to_string(&path)
                 .with_context(|| format!("read pool {}", path.display()))?;
-            let pool: PoolFile = toml::from_str(&content)
+            let mut pool: PoolFile = toml::from_str(&content)
                 .with_context(|| format!("parse pool {}", path.display()))?;
             let stem = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .context("invalid pool filename")?;
-            validate_pool(stem, &pool)?;
+            validate_and_normalize_pool(stem, &mut pool)?;
             pools.insert(pool.id.clone(), pool);
         }
         Ok(pools)
@@ -963,20 +958,18 @@ pub(crate) fn validate_keys(connections: &ConnectionsFile) -> Result<()> {
     Ok(())
 }
 
-fn validate_pool(id: &str, pool: &PoolFile) -> Result<()> {
+fn validate_and_normalize_pool(id: &str, pool: &mut PoolFile) -> Result<()> {
     super::validate_id(id)?;
     anyhow::ensure!(
         pool.id == id && pool.version == STORE_VERSION,
         "invalid pool id or version"
     );
-    anyhow::ensure!(
-        pool.strategy == "round_robin"
-            || alan_llmfs::PoolStrategy::from_name(&pool.strategy).is_some(),
-        "invalid pool strategy"
-    );
+    let strategy =
+        alan_llmfs::PoolStrategy::from_name(&pool.strategy).context("invalid pool strategy")?;
     for candidate in &pool.candidates {
         super::validate_id(&candidate.account)?;
     }
+    pool.strategy = strategy.as_str().into();
     Ok(())
 }
 

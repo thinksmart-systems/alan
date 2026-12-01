@@ -65,7 +65,7 @@ pub enum PoolAction {
     /// Create a routing pool
     Create {
         pool_id: String,
-        #[arg(long, value_parser = ["ordered", "quota_aware", "round_robin"])]
+        #[arg(long, value_parser = ["ordered", "quota_aware", "calibrated_first"])]
         strategy: String,
         /// Candidate in account/model form. Repeat for multiple candidates.
         #[arg(long = "candidate", required = true, value_parser = parse_candidate)]
@@ -76,7 +76,7 @@ pub enum PoolAction {
     /// Update the supplied routing pool settings
     Edit {
         pool_id: String,
-        #[arg(long, value_parser = ["ordered", "quota_aware", "round_robin"])]
+        #[arg(long, value_parser = ["ordered", "quota_aware", "calibrated_first"])]
         strategy: Option<String>,
         /// Replace candidates with this ordered list
         #[arg(long = "candidate", value_parser = parse_candidate)]

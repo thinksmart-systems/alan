@@ -204,10 +204,10 @@ fn pool_create_edit_remove_preserves_omitted_fields_and_protects_bound_pools() {
     ok(
         &home,
         &xdg,
-        &["pool", "edit", "coding", "--strategy", "round_robin"],
+        &["pool", "edit", "coding", "--strategy", "calibrated_first"],
     );
     let edited = pool();
-    assert_eq!(edited.strategy, "round_robin");
+    assert_eq!(edited.strategy, "calibrated_first");
     assert_eq!(edited.candidates, initial.candidates);
     assert!(edited.cross_model_fallback);
     for candidate in ["router", "router/", "missing/model"] {
@@ -232,7 +232,7 @@ fn pool_create_edit_remove_preserves_omitted_fields_and_protects_bound_pools() {
         ],
     );
     let edited = pool();
-    assert_eq!(edited.strategy, "round_robin");
+    assert_eq!(edited.strategy, "calibrated_first");
     assert_eq!(edited.candidates.len(), 1);
     assert_eq!(edited.candidates[0].account, "work");
     assert!(!edited.cross_model_fallback);
@@ -253,6 +253,36 @@ fn pool_create_edit_remove_preserves_omitted_fields_and_protects_bound_pools() {
     let missing = alan(&home, &xdg, &["pool", "remove", "coding"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("Unknown routing pool"));
+}
+
+#[test]
+fn pool_create_and_edit_reject_unsupported_strategy() {
+    let (_temp, home, xdg, _) = fixture();
+    for action in ["create", "edit"] {
+        let invalid = alan(
+            &home,
+            &xdg,
+            &[
+                "pool",
+                action,
+                "coding",
+                "--strategy",
+                "round_robin",
+                "--candidate",
+                "work/gpt-5.4",
+            ],
+        );
+        assert_eq!(invalid.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&invalid.stderr);
+        assert!(
+            stderr.contains("invalid value 'round_robin' for '--strategy"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("ordered, quota_aware, calibrated_first"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
