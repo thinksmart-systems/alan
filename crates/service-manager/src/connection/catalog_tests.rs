@@ -157,7 +157,10 @@ async fn chatgpt_catalog_publication_preserves_captured_bindings_and_retries_una
         1,
         "startup must not retry unavailable discovery"
     );
-    assert!(authority.catalog().await.is_err());
+    assert_eq!(
+        authority.catalog().await.unwrap()["models"][0]["model"],
+        "gpt-5.4"
+    );
     assert_eq!(
         authority
             .restore(&original.identity)
@@ -221,7 +224,10 @@ async fn chatgpt_catalog_publication_preserves_captured_bindings_and_retries_una
         })
         .await
         .unwrap();
-    assert!(authority.catalog().await.is_err());
+    assert_eq!(
+        authority.catalog().await.unwrap()["models"][0]["model"],
+        "gpt-5.4"
+    );
     assert!(authority.restore(&selected.identity).await.is_err());
     assert_eq!(selected.config.effective_model(), "model-b");
     assert_eq!(
@@ -593,8 +599,73 @@ async fn reload_connections_redirects_unconfigured_default_after_live_login() {
     assert_eq!(cat["models"][0]["model"], "moonshotai/kimi-k2.6");
 }
 
-#[derive(Debug)]
-struct MultiProviderCatalogFactory;
+#[derive(Debug, Default)]
+pub(super) struct MultiProviderCatalogFactory {
+    pub(super) chatgpt_gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+pub(super) async fn unconfigured_role_root(
+    path: &std::path::Path,
+    factory: Arc<dyn LlmClientFactory>,
+) -> ProcessConnection {
+    use crate::connection::roles::RoleMounts;
+    use alan_kernel::{Access, LiveNamespace, Namespace};
+
+    let bindings = ConnectionStoreBindings::new(path.join("connections.toml")).unwrap();
+    let service = ConnectionService::open(&bindings).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(llmfs.clone(), factory, Config::default(), None)
+        .await
+        .unwrap();
+    let namespace = LiveNamespace::new(Namespace::new());
+    namespace.mount(
+        "/mnt/llm",
+        InProcessTransport::new(Arc::new(
+            service.capture_connection("default").await.unwrap(),
+        )),
+        Access::ReadWrite,
+    );
+    let mounts = RoleMounts::root(llmfs, &service.role_bindings());
+    mounts.mount(&namespace);
+    ProcessConnection {
+        service,
+        profile: "default".into(),
+        namespace,
+        role_mounts: Some(Arc::new(Mutex::new(mounts))),
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: true,
+        selected_profile: Mutex::new(None),
+    }
+}
+
+pub(super) fn add_login_profile(
+    connections: &mut ConnectionsFile,
+    id: &str,
+    provider: ProviderId,
+    credential_id: Option<&str>,
+) {
+    if let Some(credential_id) = credential_id {
+        let kind = ConnectionsFile::profile_descriptor(provider).credential_kind;
+        connections.credentials.insert(
+            credential_id.into(),
+            crate::ConnectionCredential {
+                kind,
+                provider_family: provider,
+                label: "test credential".into(),
+                backend: crate::default_credential_backend(kind).into(),
+            },
+        );
+    }
+    let mut account = profile();
+    account.provider = provider;
+    account.credential_id = credential_id.map(str::to_owned);
+    account.settings = crate::normalize_profile_settings(provider, &BTreeMap::new());
+    connections.profiles.insert(id.into(), account);
+    connections.default_profile = Some(id.into());
+}
 
 impl LlmClientFactory for MultiProviderCatalogFactory {
     fn create(
@@ -629,6 +700,9 @@ impl LlmClientFactory for MultiProviderCatalogFactory {
             name,
             account,
             models,
+            gate: (provider == ProviderId::Chatgpt)
+                .then(|| self.chatgpt_gate.clone())
+                .flatten(),
             mock: MockLlmProvider::new(),
         }))
     }
@@ -638,6 +712,7 @@ struct NamedCatalogClient {
     name: &'static str,
     account: Option<String>,
     models: Option<Vec<ProviderModel>>,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
     mock: MockLlmProvider,
 }
 
@@ -647,6 +722,9 @@ impl LlmProvider for NamedCatalogClient {
         self.account.as_deref()
     }
     async fn model_catalog(&self) -> Result<Option<Vec<ProviderModel>>> {
+        if let Some(gate) = self.gate.as_ref() {
+            gate.acquire().await.unwrap().forget();
+        }
         Ok(self.models.clone())
     }
     async fn generate(&mut self, request: GenerationRequest) -> Result<GenerationResponse> {
@@ -699,7 +777,7 @@ async fn default_role_capture_preserves_discovered_openrouter_context_window() {
     service
         .attach_callable_registry(
             llmfs.clone(),
-            Arc::new(MultiProviderCatalogFactory),
+            Arc::new(MultiProviderCatalogFactory::default()),
             Config::default(),
             None,
         )
@@ -767,7 +845,7 @@ async fn root_profile_switch_redirects_after_live_login_publishes_all_profiles_a
     service
         .attach_callable_registry(
             Arc::new(alan_llmfs::LlmFs::new()),
-            Arc::new(MultiProviderCatalogFactory),
+            Arc::new(MultiProviderCatalogFactory::default()),
             Config::default(),
             None,
         )

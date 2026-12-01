@@ -118,7 +118,7 @@ fn account_quota_and_cooldown_are_inspectable_and_clearable() {
                 "captured_at_unix": 1_900_000_000,
                 "availability": "reported",
                 "windows": [{"id": "5h", "unit": "tokens", "remaining": 100.0, "resets_at_unix": 1_900_000_100}],
-                "balance": {"kind": "reported", "amount": 0.004, "currency": "USD"}
+                "balance": {"kind": "reported", "amount": 12.34, "currency": "USD"}
             }
         })
         .to_string(),
@@ -137,13 +137,19 @@ fn account_quota_and_cooldown_are_inspectable_and_clearable() {
     let quota = ok(&home, &xdg, &["account", "quota", "acc1"]);
     assert!(quota.contains("quota reported"), "{quota}");
     assert!(quota.contains("window 5h"), "{quota}");
-    assert!(quota.contains("balance: 0.004 USD"), "{quota}");
+    assert!(quota.contains("balance: $12.34 USD"), "{quota}");
+    let list = ok(&home, &xdg, &["account", "list"]);
+    assert!(list.contains("balance=$12.34 USD"), "{list}");
+    assert!(list.contains("windows=5h 100 tokens"), "{list}");
     let offline = ok(&home, &xdg, &["account", "quota", "acc1", "--refresh"]);
-    assert!(
-        offline.contains("requires a selected Alan instance"),
-        "{offline}"
-    );
-    assert!(offline.contains("balance: 0.004 USD"), "{offline}");
+    assert!(offline.contains("acc1: quota unknown"), "{offline}");
+    let updated: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(connections.join("runtime/quotas.json")).unwrap())
+            .unwrap();
+    assert_eq!(updated["acc1"]["availability"], "unknown");
+    let missing = alan(&home, &xdg, &["account", "quota", "missing", "--refresh"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("unknown account"));
 
     let cooldown = ok(&home, &xdg, &["account", "cooldown", "acc1"]);
     assert!(cooldown.contains("kind=rate_limited"), "{cooldown}");
@@ -155,6 +161,146 @@ fn account_quota_and_cooldown_are_inspectable_and_clearable() {
     );
     let after = ok(&home, &xdg, &["account", "cooldown", "acc1"]);
     assert!(after.contains("no active cooldown"), "{after}");
+}
+
+#[test]
+fn pool_create_edit_remove_preserves_omitted_fields_and_protects_bound_pools() {
+    let (_temp, home, xdg, connections) = fixture();
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "openrouter", "--account", "router"],
+    );
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "openai", "--account", "work"],
+    );
+    let create = [
+        "pool",
+        "create",
+        "coding",
+        "--strategy",
+        "quota_aware",
+        "--candidate",
+        "router/vendor/model",
+        "--candidate",
+        "work/gpt-5.4",
+        "--cross-model-fallback",
+    ];
+    ok(&home, &xdg, &create);
+    let path = connections.join("pools/coding.toml");
+    let pool = || {
+        toml::from_str::<alan_service_manager::PoolFile>(&std::fs::read_to_string(&path).unwrap())
+            .unwrap()
+    };
+    let initial = pool();
+    assert_eq!(initial.strategy, "quota_aware");
+    assert!(initial.cross_model_fallback);
+    assert_eq!(initial.candidates[0].model, "vendor/model");
+    assert_eq!(initial.candidates[1].account, "work");
+
+    let duplicate = alan(
+        &home,
+        &xdg,
+        &[
+            "pool",
+            "create",
+            "coding",
+            "--strategy",
+            "ordered",
+            "--candidate",
+            "work/gpt-5.4",
+        ],
+    );
+    assert!(!duplicate.status.success());
+    assert!(
+        String::from_utf8_lossy(&duplicate.stderr).contains("Routing pool `coding` already exists")
+    );
+    assert_eq!(pool(), initial);
+
+    ok(
+        &home,
+        &xdg,
+        &["pool", "edit", "coding", "--strategy", "calibrated_first"],
+    );
+    let edited = pool();
+    assert_eq!(edited.strategy, "calibrated_first");
+    assert_eq!(edited.candidates, initial.candidates);
+    assert!(edited.cross_model_fallback);
+    for candidate in ["router", "router/", "missing/model"] {
+        let invalid = alan(
+            &home,
+            &xdg,
+            &["pool", "edit", "coding", "--candidate", candidate],
+        );
+        assert!(!invalid.status.success(), "{candidate}");
+        assert_eq!(pool(), edited);
+    }
+    ok(
+        &home,
+        &xdg,
+        &[
+            "pool",
+            "edit",
+            "coding",
+            "--candidate",
+            "work/gpt-5.4",
+            "--no-cross-model-fallback",
+        ],
+    );
+    let edited = pool();
+    assert_eq!(edited.strategy, "calibrated_first");
+    assert_eq!(edited.candidates.len(), 1);
+    assert_eq!(edited.candidates[0].account, "work");
+    assert!(!edited.cross_model_fallback);
+
+    ok(&home, &xdg, &["role", "set", "system1", "pools/coding"]);
+    let refused = alan(&home, &xdg, &["pool", "remove", "coding"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("bound to role `system1`"));
+    assert!(path.is_file());
+    ok(&home, &xdg, &["role", "clear", "system1"]);
+    ok(&home, &xdg, &["pool", "pin", "coding", "work"]);
+    ok(&home, &xdg, &["pool", "remove", "coding"]);
+    assert!(!path.exists());
+    let affinity: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(connections.join("runtime/affinity.json")).unwrap())
+            .unwrap();
+    assert!(affinity["pools"].get("coding").is_none());
+    let missing = alan(&home, &xdg, &["pool", "remove", "coding"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Unknown routing pool"));
+}
+
+#[test]
+fn pool_create_and_edit_reject_unsupported_strategy() {
+    let (_temp, home, xdg, _) = fixture();
+    for action in ["create", "edit"] {
+        let invalid = alan(
+            &home,
+            &xdg,
+            &[
+                "pool",
+                action,
+                "coding",
+                "--strategy",
+                "round_robin",
+                "--candidate",
+                "work/gpt-5.4",
+            ],
+        );
+        assert_eq!(invalid.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&invalid.stderr);
+        assert!(
+            stderr.contains("invalid value 'round_robin' for '--strategy"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("ordered, quota_aware, calibrated_first"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]

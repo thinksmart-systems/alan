@@ -723,6 +723,27 @@ async fn quota_ranking_compares_matching_balances_and_window_bases() {
 }
 
 #[tokio::test]
+async fn restoring_affinity_replaces_previous_values_and_versions_status() {
+    let fs = pool_fs(ok_provider(), ok_provider(), false);
+    let path = ["pools", "coding", "status"].map(str::to_owned);
+    let fid = Fid(1);
+    fs.walk(Fid::ROOT, fid, &path).await.unwrap();
+    let initial = fs.stat(fid).await.unwrap().qid.version;
+
+    fs.restore_pool_affinity("coding", Some("acc2"), Some("acc1"));
+    let pinned = fs.stat(fid).await.unwrap().qid.version;
+    assert_ne!(pinned, initial);
+    fs.restore_pool_affinity("coding", Some("acc2"), Some("acc1"));
+    assert_eq!(fs.stat(fid).await.unwrap().qid.version, pinned);
+
+    fs.restore_pool_affinity("coding", None, Some("outside-pool"));
+    assert_ne!(fs.stat(fid).await.unwrap().qid.version, pinned);
+    let status = read_status(&fs, &["pools", "coding", "status"], Fid(2)).await;
+    assert!(status["pin"].is_null());
+    assert!(status["sticky"].is_null());
+}
+
+#[tokio::test]
 async fn invalid_pool_request_is_terminal_and_retired_operations_are_unreachable() {
     let fs = pool_fs(ok_provider(), ok_provider(), false);
     let id = open_clone(&fs, &["pools", "coding", "clone"], Fid(1))

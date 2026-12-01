@@ -23,9 +23,12 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::connection_profile::{
-    ConnectionCredential, ConnectionProfile, ConnectionsFile, lock_metadata,
-    read_with_metadata_lock,
+    ConnectionCredential, ConnectionProfile, ConnectionStoreBindings, ConnectionsFile,
+    lock_metadata, read_with_metadata_lock,
 };
+
+#[path = "store_pools.rs"]
+mod pools;
 
 pub(crate) const STORE_VERSION: u32 = 1;
 const MIGRATION_COMPLETE: &str = ".migration-complete";
@@ -47,46 +50,6 @@ pub(crate) const ROLE_NAMES: [&str; 3] = ["default", "system1", "system2"];
 pub struct RoleTarget {
     /// llmfs-relative target path (`accounts/<acc>/call/<model>` | `pools/<pool>`).
     pub target: String,
-}
-
-impl RoleTarget {
-    pub(crate) fn new(target: impl Into<String>) -> Self {
-        Self {
-            target: target.into(),
-        }
-    }
-
-    /// Construct an account bind from its raw provider model slug.
-    pub fn account_call(account: &str, model: &str) -> Self {
-        Self::new(format!(
-            "accounts/{account}/call/{}",
-            alan_llmfs::encode_model_id(model)
-        ))
-    }
-
-    /// Normalize a role target supplied with a raw model slug or an encoded path component.
-    pub fn account_call_from_path(account: &str, model: &str) -> Self {
-        if model.contains('/') {
-            Self::account_call(account, model)
-        } else {
-            Self::account_call(account, &alan_llmfs::decode_model_id(model))
-        }
-    }
-
-    /// The account/connection name a role targets, if it names an account call.
-    pub(crate) fn account(&self) -> Option<&str> {
-        let rest = self.target.strip_prefix("accounts/")?;
-        rest.split_once('/').map(|(account, _)| account)
-    }
-
-    /// The pool name a role targets, if it names a pool.
-    #[allow(
-        dead_code,
-        reason = "consumed by the `alan role` CLI role-target inspection"
-    )]
-    pub(crate) fn pool(&self) -> Option<&str> {
-        self.target.strip_prefix("pools/")
-    }
 }
 
 /// `roles.toml`: named role -> target bind.
@@ -123,10 +86,6 @@ impl RolesFile {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "consumed by the `alan role` CLI role-binding setter"
-    )]
     pub(crate) fn set(&mut self, role: &str, target: Option<RoleTarget>) -> Result<()> {
         match role {
             "default" => self.default = target,
@@ -152,7 +111,7 @@ pub(crate) struct AccountFile {
 /// One `pools/<id>.toml` document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PoolFile {
+pub struct PoolFile {
     pub version: u32,
     pub id: String,
     pub strategy: String,
@@ -165,7 +124,7 @@ pub(crate) struct PoolFile {
 /// A pool candidate `(account, model)` pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PoolCandidate {
+pub struct PoolCandidate {
     pub account: String,
     pub model: String,
 }
@@ -224,6 +183,12 @@ pub(super) type CooldownClears = BTreeMap<String, SystemTime>;
 pub(crate) struct ConnectionStore {
     root: PathBuf,
     metadata_path: PathBuf,
+}
+
+impl ConnectionStoreBindings {
+    pub(super) fn reconcile_quotas(&self, updates: QuotaRecords) -> Result<()> {
+        ConnectionStore::root_for(&self.metadata_path)?.reconcile_quotas(updates)
+    }
 }
 
 /// Read-only view of the current Connection metadata sources.
@@ -557,13 +522,14 @@ impl ConnectionStore {
     /// Write `pools/<id>.toml` documents.
     #[allow(dead_code, reason = "consumed by the `alan pool` CLI authoring path")]
     pub(crate) fn write_pools(&self, pools: &BTreeMap<String, PoolFile>) -> Result<()> {
-        for (id, pool) in pools {
-            validate_pool(id, pool)?;
+        let mut pools = pools.clone();
+        for (id, pool) in &mut pools {
+            validate_and_normalize_pool(id, pool)?;
         }
         let dir = self.pools_dir();
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create pools dir {}", dir.display()))?;
-        for (id, pool) in pools {
+        for (id, pool) in &pools {
             write_toml(&dir.join(format!("{id}.toml")), pool)?;
         }
         let keep: std::collections::BTreeSet<&str> = pools.keys().map(String::as_str).collect();
@@ -589,13 +555,13 @@ impl ConnectionStore {
             }
             let content = std::fs::read_to_string(&path)
                 .with_context(|| format!("read pool {}", path.display()))?;
-            let pool: PoolFile = toml::from_str(&content)
+            let mut pool: PoolFile = toml::from_str(&content)
                 .with_context(|| format!("parse pool {}", path.display()))?;
             let stem = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .context("invalid pool filename")?;
-            validate_pool(stem, &pool)?;
+            validate_and_normalize_pool(stem, &mut pool)?;
             pools.insert(pool.id.clone(), pool);
         }
         Ok(pools)
@@ -631,10 +597,17 @@ impl ConnectionStore {
     }
 
     pub(crate) fn record_quota(&self, account: &str, snapshot: serde_json::Value) -> Result<()> {
+        self.reconcile_quotas(BTreeMap::from([(account.to_string(), snapshot)]))
+    }
+
+    fn reconcile_quotas(&self, updates: QuotaRecords) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
         let _lock = lock_metadata(&self.metadata_path)?;
         let path = self.quotas_path();
         let mut records: QuotaRecords = read_runtime_json(&path)?;
-        records.insert(account.to_string(), snapshot);
+        records.extend(updates);
         write_json(&path, &records)
     }
 
@@ -774,6 +747,7 @@ impl ConnectionStore {
             }
             aggregate.profiles.insert(account.id, account.profile);
         }
+        super::normalize_chatgpt_default_credential(&mut aggregate);
         validate_keys(&aggregate)?;
         let roles = if self.roles_path().exists() {
             self.read_roles()?
@@ -939,19 +913,18 @@ pub(crate) fn validate_keys(connections: &ConnectionsFile) -> Result<()> {
     Ok(())
 }
 
-fn validate_pool(id: &str, pool: &PoolFile) -> Result<()> {
+fn validate_and_normalize_pool(id: &str, pool: &mut PoolFile) -> Result<()> {
     super::validate_id(id)?;
     anyhow::ensure!(
         pool.id == id && pool.version == STORE_VERSION,
         "invalid pool id or version"
     );
-    anyhow::ensure!(
-        alan_llmfs::PoolStrategy::from_name(&pool.strategy).is_some(),
-        "invalid pool strategy"
-    );
+    let strategy =
+        alan_llmfs::PoolStrategy::from_name(&pool.strategy).context("invalid pool strategy")?;
     for candidate in &pool.candidates {
         super::validate_id(&candidate.account)?;
     }
+    pool.strategy = strategy.as_str().into();
     Ok(())
 }
 

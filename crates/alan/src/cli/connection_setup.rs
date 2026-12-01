@@ -7,8 +7,8 @@ use alan_os_host::{
 };
 use alan_service_manager::{
     ConnectionCredential, ConnectionProfile, ConnectionService, ConnectionStoreBindings,
-    ConnectionsFile, CredentialKind, default_credential_backend, normalize_profile_settings,
-    validate_profile_settings,
+    ConnectionsFile, CredentialKind, ProviderPreset, default_credential_backend,
+    normalize_profile_settings, validate_profile_settings,
 };
 use alan_shell::Shell;
 use anyhow::{Context, Result};
@@ -33,13 +33,143 @@ pub(crate) fn open_connection_shell(bindings: &ConnectionStoreBindings) -> Resul
 
 /// Read current Connection metadata via `/mnt/connections/metadata`.
 pub(crate) async fn load_connections_readonly() -> Result<ConnectionsFile> {
-    let system = SystemStorePaths::detect()?;
-    let shell = open_connection_shell(&system.connection_bindings()?)?;
-    let bytes = shell
-        .cat("/mnt/connections/metadata")
-        .await
-        .map_err(|error| anyhow::anyhow!("read Connection Service metadata: {error}"))?;
-    serde_json::from_slice(&bytes).context("decode Connection Service metadata")
+    Ok(connection_metadata().await?.1)
+}
+
+/// API-key presets offered by both guided login surfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ApiKeyLoginPreset {
+    pub(crate) preset: ProviderPreset,
+    pub(crate) label: &'static str,
+    pub(crate) env_var: &'static str,
+    model: &'static str,
+}
+
+impl ApiKeyLoginPreset {
+    // ProviderPreset currently owns endpoints and drivers. These are login defaults.
+    pub(crate) const ALL: [Self; 4] = [
+        Self {
+            preset: ProviderPreset::CommandCode,
+            label: "Command Code",
+            env_var: "COMMANDCODE_API_KEY",
+            model: "deepseek/deepseek-v4-flash",
+        },
+        Self {
+            preset: ProviderPreset::OpenCodeGo,
+            label: "OpenCode Go",
+            env_var: "OPENCODE_API_KEY",
+            model: "kimi-k3",
+        },
+        Self {
+            preset: ProviderPreset::OpenCodeZen,
+            label: "OpenCode Zen",
+            env_var: "OPENCODE_API_KEY",
+            model: "deepseek-v4.1-flash-free",
+        },
+        Self {
+            preset: ProviderPreset::DeepSeek,
+            label: "DeepSeek",
+            env_var: "DEEPSEEK_API_KEY",
+            model: "deepseek-flash",
+        },
+    ];
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        let preset = ProviderPreset::from_name(name)?;
+        Self::ALL.into_iter().find(|login| login.preset == preset)
+    }
+
+    pub(crate) fn env_key(self) -> Option<String> {
+        std::env::var(self.env_var)
+            .ok()
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty())
+    }
+
+    pub(crate) fn supports_public_key(self) -> bool {
+        self.preset == ProviderPreset::OpenCodeZen
+    }
+
+    pub(crate) fn is_configured(self, connections: &ConnectionsFile) -> bool {
+        connections.profiles.values().any(|profile| {
+            profile.settings.get("preset").map(String::as_str) == Some(self.preset.as_str())
+        })
+    }
+}
+
+/// Suggest an unoccupied name for a new login profile.
+pub(crate) fn fresh_login_profile_id(connections: &ConnectionsFile, prefix: &str) -> String {
+    std::iter::once(format!("{prefix}-main"))
+        .chain((2..).map(|suffix| format!("{prefix}-{suffix}")))
+        .find(|id| {
+            !connections.profiles.contains_key(id) && !connections.credentials.contains_key(id)
+        })
+        .expect("a finite Connection store cannot exhaust profile names")
+}
+
+/// Persist a preset login through the Connection Service and Host credential store.
+pub(crate) async fn save_preset_login(
+    login: ApiKeyLoginPreset,
+    requested_profile: Option<&str>,
+    allow_overwrite: bool,
+    api_key: &str,
+) -> Result<(String, Option<String>)> {
+    let (shell, connections) = connection_metadata().await?;
+    let preset = login.preset;
+    let profile_id = match requested_profile {
+        Some(id) => super::connection::validated_profile_id(id)?,
+        None => fresh_login_profile_id(&connections, preset.as_str()),
+    };
+    let provider = LlmProvider::OpenAiChatCompletionsCompatible;
+    let driver = preset.preferred_driver();
+    let mut settings = BTreeMap::from([
+        ("preset".into(), preset.as_str().into()),
+        ("driver".into(), driver.as_str().into()),
+        (
+            "base_url".into(),
+            preset
+                .base_url(driver)
+                .context("preset endpoint missing")?
+                .into(),
+        ),
+        ("model".into(), login.model.into()),
+    ]);
+    let existing = connections.profiles.get(&profile_id);
+    if let Some(existing) = existing {
+        anyhow::ensure!(
+            allow_overwrite,
+            "Profile `{profile_id}` already exists. Choose another profile ID."
+        );
+        anyhow::ensure!(
+            existing.provider == provider
+                && existing.settings.get("preset").map(String::as_str) == Some(preset.as_str()),
+            "Profile `{profile_id}` does not belong to the `{}` login preset",
+            preset.as_str()
+        );
+        settings.retain(|key, _| !existing.settings.contains_key(key));
+    }
+
+    // A new account stages its own key before metadata CAS, even if another login picks the same name.
+    let credential_id = existing
+        .and_then(|profile| profile.credential_id.as_deref())
+        .filter(|id| {
+            !connections.profiles.iter().any(|(name, profile)| {
+                name != &profile_id && profile.credential_id.as_deref() == Some(*id)
+            })
+        })
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("login-{}", uuid::Uuid::new_v4().simple()));
+    let model = persist_profile(
+        (shell, connections),
+        &profile_id,
+        provider,
+        Some(&credential_id),
+        Some(api_key),
+        settings,
+        true,
+    )
+    .await?;
+    Ok((profile_id, model))
 }
 
 /// Atomically validate profile metadata, persist any Host secret, and commit
@@ -54,26 +184,91 @@ pub(crate) async fn atomic_upsert_profile(
     overrides: BTreeMap<String, String>,
     set_default: bool,
 ) -> Result<Option<String>> {
+    persist_profile(
+        connection_metadata().await?,
+        profile_id,
+        provider,
+        credential_id,
+        secret,
+        overrides,
+        set_default,
+    )
+    .await
+}
+
+async fn connection_metadata() -> Result<(Shell, ConnectionsFile)> {
     let system = SystemStorePaths::detect()?;
-    let host = HostStorePaths::detect()?;
     let shell = open_connection_shell(&system.connection_bindings()?)?;
     let bytes = shell
         .cat("/mnt/connections/metadata")
         .await
         .map_err(|error| anyhow::anyhow!("read Connection Service metadata: {error}"))?;
-    let mut connections: ConnectionsFile =
+    let connections =
         serde_json::from_slice(&bytes).context("decode Connection Service metadata")?;
-    let expected = connections.fingerprint()?;
+    Ok((shell, connections))
+}
 
+async fn persist_profile(
+    (shell, mut connections): (Shell, ConnectionsFile),
+    profile_id: &str,
+    provider: LlmProvider,
+    credential_id: Option<&str>,
+    secret: Option<&str>,
+    overrides: BTreeMap<String, String>,
+    set_default: bool,
+) -> Result<Option<String>> {
+    let expected = connections.fingerprint()?;
+    let effective_model = prepare_profile(
+        &mut connections,
+        profile_id,
+        provider,
+        credential_id,
+        secret,
+        overrides,
+        set_default,
+    )?;
+
+    // Write secret only after metadata validation succeeded, before ctl commit triggers reload.
+    if let (Some(cred_id), Some(secret_value)) = (
+        credential_id,
+        secret.map(str::trim).filter(|value| !value.is_empty()),
+    ) {
+        let host = HostStorePaths::detect()?;
+        SecretStore::from_directory(&host.credentials)?.save(cred_id, secret_value)?;
+    }
+
+    let command = serde_json::json!({
+        "op": "replace_metadata",
+        "expected": expected,
+        "connections": connections,
+    });
+    shell
+        .write(
+            "/mnt/connections/ctl",
+            &serde_json::to_vec(&command).context("encode Connection Service command")?,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("update Connection Service metadata: {error}"))?;
+    Ok(effective_model)
+}
+
+fn prepare_profile(
+    connections: &mut ConnectionsFile,
+    profile_id: &str,
+    provider: LlmProvider,
+    credential_id: Option<&str>,
+    secret: Option<&str>,
+    overrides: BTreeMap<String, String>,
+    set_default: bool,
+) -> Result<Option<String>> {
     let descriptor = ConnectionsFile::profile_descriptor(provider);
     if let Some(cred_id) = credential_id {
-        let expected_kind = if descriptor.credential_kind == CredentialKind::AmbientCloudAuth
-            && descriptor.supports_secret_entry
-        {
-            CredentialKind::SecretString
-        } else {
-            descriptor.credential_kind
-        };
+        let expected_kind =
+            if descriptor.credential_kind == CredentialKind::AmbientCloudAuth && secret.is_some() {
+                CredentialKind::SecretString
+            } else {
+                descriptor.credential_kind
+            };
         if let Some(existing) = connections.credentials.get(cred_id) {
             anyhow::ensure!(
                 existing.provider_family == provider,
@@ -137,34 +332,12 @@ pub(crate) async fn atomic_upsert_profile(
         connections.default_profile = Some(profile_id.to_string());
     }
 
-    let effective_model =
+    Ok(
         normalize_profile_settings(provider, &connections.profiles[profile_id].settings)
             .get("model")
             .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-
-    // Write secret only after metadata validation succeeded, before ctl commit triggers reload.
-    if let (Some(cred_id), Some(secret_value)) = (
-        credential_id,
-        secret.map(str::trim).filter(|value| !value.is_empty()),
-    ) {
-        SecretStore::from_directory(&host.credentials)?.save(cred_id, secret_value)?;
-    }
-
-    let command = serde_json::json!({
-        "op": "replace_metadata",
-        "expected": expected,
-        "connections": connections,
-    });
-    shell
-        .write(
-            "/mnt/connections/ctl",
-            &serde_json::to_vec(&command).context("encode Connection Service command")?,
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("update Connection Service metadata: {error}"))?;
-
-    Ok(effective_model)
+            .filter(|value| !value.is_empty()),
+    )
 }
 
 /// Atomically persist Connection metadata/secrets and notify the running Host to reload callables.
@@ -230,6 +403,58 @@ pub(crate) fn vertex_auth_error_guidance() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_oauth_upsert_binds_the_scoped_credential_with_the_provider_kind() {
+        let mut connections = ConnectionsFile::default();
+        for (profile_id, credential_id, provider, kind, settings) in [
+            (
+                "chatgpt-work",
+                "chatgpt-work",
+                LlmProvider::Chatgpt,
+                CredentialKind::ManagedOauth,
+                BTreeMap::new(),
+            ),
+            (
+                "vertex-work",
+                "work-google",
+                LlmProvider::GoogleGeminiGenerateContent,
+                CredentialKind::AmbientCloudAuth,
+                BTreeMap::from([("project_id".into(), "work-project".into())]),
+            ),
+        ] {
+            prepare_profile(
+                &mut connections,
+                profile_id,
+                provider,
+                Some(credential_id),
+                None,
+                settings,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                connections.profiles[profile_id].credential_id.as_deref(),
+                Some(credential_id)
+            );
+            assert_eq!(connections.credentials[credential_id].kind, kind);
+        }
+
+        prepare_profile(
+            &mut connections,
+            "vertex-express",
+            LlmProvider::GoogleGeminiGenerateContent,
+            Some("vertex-express"),
+            Some("test-key"),
+            BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            connections.credentials["vertex-express"].kind,
+            CredentialKind::SecretString
+        );
+    }
 
     #[test]
     fn prioritize_gcp_projects_moves_matching_project_first() {

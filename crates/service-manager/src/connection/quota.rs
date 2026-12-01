@@ -6,18 +6,26 @@
 //! only `AccountQuotaSnapshot::to_json()` (already redacted) and failure-kind
 //! names are written.
 //!
-//! Quotas are persisted for inspection; cooldowns are also *restored* into
-//! `LlmFs` on boot so a restart keeps routing away from still-cooling accounts.
+//! Startup and reload restore persisted quotas and active cooldowns into `LlmFs`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use alan_llm::ProviderFailureKind;
-use alan_llm::quota::AccountQuotaSnapshot;
+use alan_llm::quota::{
+    AccountQuotaSnapshot, BalanceInfo, HttpQuotaProbe, QuotaAvailability, QuotaProbe, QuotaUnit,
+    QuotaWindow,
+};
+use alan_llm::routing::{PresetQuotaStrategy, ProviderPreset};
+use alan_llmfs::RuntimeCommand;
+use anyhow::{Context, Result, ensure};
+use tokio::sync::{Notify, oneshot};
 
 use crate::connection::store::{
     ConnectionStore, CooldownClears, CooldownRecord, CooldownRecords, StoredCooldown,
 };
+use crate::{ConnectionStoreBindings, ConnectionsFile, CredentialKind};
 
 /// Persists runtime quota/cooldown state and projects it into `LlmFs`.
 pub(crate) struct QuotaRefresher {
@@ -52,6 +60,19 @@ impl QuotaRefresher {
     #[cfg(test)]
     pub(crate) fn persist_cooldowns(&self, records: &CooldownRecords) -> anyhow::Result<()> {
         persist_records(self.store.as_ref(), records)
+    }
+
+    /// Restore persisted quota snapshots and count the live accounts updated.
+    pub(crate) fn restore_quotas(&self) -> usize {
+        let mut restored = 0;
+        for (account, value) in self.persisted_quotas() {
+            if let Some(snapshot) = quota_snapshot_from_json(&value)
+                && self.llmfs.set_account_quota(&account, Some(snapshot))
+            {
+                restored += 1;
+            }
+        }
+        restored
     }
 
     /// Restore persisted cooldowns into `LlmFs` so restarts honor them.
@@ -90,14 +111,18 @@ impl QuotaRefresher {
             .map(ConnectionStore::read_quotas)
             .unwrap_or_default()
     }
-
-    /// Restore persisted cooldown state and return the refreshed quota records.
-    pub(crate) fn restore(&self) -> usize {
-        self.restore_cooldowns()
-    }
 }
 
 impl crate::connection::ConnectionService {
+    /// Restore durable quota snapshots into the live account files.
+    pub async fn restore_runtime_quotas(&self) -> usize {
+        let callables = self.callables.lock().await;
+        let Some(registry) = callables.as_ref() else {
+            return 0;
+        };
+        QuotaRefresher::new(self.store.clone(), registry.llmfs.clone()).restore_quotas()
+    }
+
     /// Restore runtime cooldown state from `<connections>/runtime/` and project it
     /// into the live `/mnt/llm` tree. Returns the number of active cooldowns
     /// restored (0 when this service has no durable store or registry).
@@ -106,7 +131,7 @@ impl crate::connection::ConnectionService {
         let Some(registry) = callables.as_ref() else {
             return 0;
         };
-        QuotaRefresher::new(self.store.clone(), registry.llmfs.clone()).restore()
+        QuotaRefresher::new(self.store.clone(), registry.llmfs.clone()).restore_cooldowns()
     }
 
     /// Record a fresh account quota snapshot: persist it under `runtime/quotas.json`
@@ -137,6 +162,48 @@ impl crate::connection::ConnectionService {
         QuotaRefresher::new(self.store.clone(), Arc::new(alan_llmfs::LlmFs::new()))
             .persisted_quotas()
     }
+}
+
+fn quota_snapshot_from_json(value: &serde_json::Value) -> Option<AccountQuotaSnapshot> {
+    let preset = ProviderPreset::from_name(value["preset"].as_str()?)?;
+    let captured_at_unix = value["captured_at_unix"].as_i64()?;
+    let availability = match value["availability"].as_str()? {
+        "reported" => QuotaAvailability::Reported,
+        "unknown" => QuotaAvailability::Unknown,
+        "unavailable" => QuotaAvailability::Unavailable,
+        _ => return None,
+    };
+    let windows = value["windows"]
+        .as_array()?
+        .iter()
+        .map(|window| {
+            Some(QuotaWindow {
+                id: window["id"].as_str()?.into(),
+                unit: QuotaUnit::from_name(window["unit"].as_str()?),
+                limit: window["limit"].as_f64(),
+                used: window["used"].as_f64(),
+                remaining: window["remaining"].as_f64(),
+                resets_at_unix: window["resets_at_unix"].as_i64(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let balance = &value["balance"];
+    let balance = match balance["kind"].as_str()? {
+        "none" => BalanceInfo::None,
+        "unknown" => BalanceInfo::Unknown,
+        "reported" => BalanceInfo::Reported {
+            amount: balance["amount"].as_f64()?,
+            currency: balance["currency"].as_str().map(str::to_owned),
+        },
+        _ => return None,
+    };
+    Some(AccountQuotaSnapshot {
+        preset,
+        captured_at_unix,
+        windows,
+        balance,
+        availability,
+    })
 }
 
 fn persist_records(
@@ -180,13 +247,12 @@ fn unix_now() -> i64 {
 #[path = "quota_tests.rs"]
 mod tests;
 
-use alan_llm::quota::{HttpQuotaProbe, QuotaProbe};
-use alan_llmfs::RuntimeCommand;
-use tokio::sync::oneshot;
+const QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 pub(super) struct QuotaWorker {
     stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
+    refresh: Arc<Notify>,
 }
 
 impl Drop for QuotaWorker {
@@ -202,18 +268,33 @@ impl crate::connection::ConnectionService {
         let (stop, stopped) = oneshot::channel();
         let service = Arc::downgrade(self);
         let store = self.store.clone();
+        let refresh = Arc::new(Notify::new());
+        let reloaded = refresh.clone();
         let task = tokio::spawn(async move {
             let controls = async {
-                while let Some(command) = commands.recv().await {
+                let mut interval = tokio::time::interval(QUOTA_REFRESH_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    let command = tokio::select! {
+                        command = commands.recv() => {
+                            let Some(command) = command else { break };
+                            Some(command)
+                        }
+                        _ = interval.tick() => None,
+                        _ = reloaded.notified() => None,
+                    };
                     let Some(service) = service.upgrade() else {
                         break;
                     };
                     let result = match command {
-                        RuntimeCommand::Reload => service.reload_connections().await,
-                        RuntimeCommand::RefreshQuota(account) => {
-                            service.refresh_quotas(Some(account)).await
+                        Some(RuntimeCommand::Reload) => service.reload_connections().await,
+                        Some(RuntimeCommand::RefreshQuota(account)) => {
+                            service.refresh_quotas(Some(&account), false).await
                         }
-                        RuntimeCommand::RefreshAllQuotas => service.refresh_quotas(None).await,
+                        Some(RuntimeCommand::RefreshAllQuotas) => {
+                            service.refresh_quotas(None, false).await
+                        }
+                        None => service.refresh_quotas(None, true).await,
                     };
                     if let Err(error) = result {
                         tracing::warn!(%error, "Connection control command failed");
@@ -238,7 +319,14 @@ impl crate::connection::ConnectionService {
         *self.quota_worker.lock().unwrap() = Some(QuotaWorker {
             stop: Some(stop),
             task,
+            refresh,
         });
+    }
+
+    pub(super) fn schedule_quota_refresh(&self) {
+        if let Some(worker) = self.quota_worker.lock().unwrap().as_ref() {
+            worker.refresh.notify_one();
+        }
     }
 
     pub(crate) async fn shutdown_quota_worker(&self) -> anyhow::Result<()> {
@@ -252,21 +340,23 @@ impl crate::connection::ConnectionService {
         Ok(())
     }
 
-    async fn refresh_quotas(&self, requested: Option<String>) -> anyhow::Result<()> {
+    async fn refresh_quotas(&self, requested: Option<&str>, automatic: bool) -> Result<()> {
         let connections = self.metadata();
         let packages = self.package_service();
         let (factory, live) = {
             let callables = self.callables.lock().await;
-            let registry = callables
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("callable registry is not attached"))?;
+            let Some(registry) = callables.as_ref() else {
+                return Ok(());
+            };
             (
                 registry.factory.clone(),
                 registry.published_profiles.clone(),
             )
         };
         for (account, profile) in &live {
-            if requested.as_ref().is_some_and(|id| id != account) {
+            if requested.is_some_and(|id| id != account)
+                || connections.profiles.get(account) != Some(profile)
+            {
                 continue;
             }
             let hydrated = super::provider_packages::hydrate_connections_with_package_defaults(
@@ -274,36 +364,121 @@ impl crate::connection::ConnectionService {
                 &connections,
                 account,
             );
-            let Some(hydrated_profile) = hydrated.profiles.get(account) else {
-                continue;
-            };
-            let settings = crate::normalize_profile_settings(
-                hydrated_profile.provider,
-                &hydrated_profile.settings,
-            );
-            let Some(preset) = super::project::account_preset(profile.provider, &settings) else {
-                continue;
-            };
-            let probe = HttpQuotaProbe::for_preset(preset);
-            // A preset label alone cannot authorize sending a credential to the preset's host.
-            let credential = if let (Some(endpoint), Some(usage)) =
-                (settings.get("base_url"), probe.usage_url())
-                && alan_llmfs::validate_base_url(endpoint).is_ok()
-                && let (Ok(endpoint), Ok(usage)) =
-                    (reqwest::Url::parse(endpoint), reqwest::Url::parse(usage))
-                && endpoint.origin() == usage.origin()
+            if let Some(snapshot) = probe_account_quota(
+                &hydrated,
+                account,
+                automatic,
+                || factory.quota_credential(account, &hydrated),
+                HttpQuotaProbe::for_preset,
+            )
+            .await?
+                && self.metadata().profiles.get(account) == Some(profile)
             {
-                factory.quota_credential(account, &hydrated)?
-            } else {
-                None
-            };
-            let snapshot = probe.probe(credential.as_deref()).await;
-            if self.metadata().profiles.get(account) == Some(profile) {
                 self.record_account_quota(account, snapshot).await?;
             }
         }
         Ok(())
     }
+}
+
+/// Refresh durable quota snapshots without a running Alan instance.
+///
+/// Pass a Host secret resolver keyed by opaque credential ID. It is called only
+/// for a supported usage endpoint whose origin matches the account's endpoint.
+/// With no account filter, all configured accounts with a known preset are refreshed.
+pub async fn probe_and_persist_account_quotas(
+    bindings: &ConnectionStoreBindings,
+    account: Option<&str>,
+    resolve_secret: impl Fn(&str) -> Result<Option<String>> + Send + Sync,
+) -> Result<()> {
+    let connections = bindings.inspect()?.read_metadata()?.unwrap_or_default();
+    if let Some(account) = account {
+        ensure!(
+            connections.profiles.contains_key(account),
+            "unknown account `{account}`"
+        );
+    }
+    let mut records = BTreeMap::new();
+    for id in connections.profiles.keys() {
+        if account.is_some_and(|account| account != id) {
+            continue;
+        }
+        let credential = || {
+            let resolved = connections.resolve_profile(Some(id))?;
+            match resolved.credential_id.as_deref() {
+                Some(id) if resolved.credential_kind == CredentialKind::SecretString => {
+                    resolve_secret(id)
+                }
+                _ => Ok(None),
+            }
+        };
+        if let Some(snapshot) = probe_account_quota(
+            &connections,
+            id,
+            false,
+            credential,
+            HttpQuotaProbe::for_preset,
+        )
+        .await?
+        {
+            records.insert(id.clone(), snapshot.to_json());
+        }
+    }
+    bindings.reconcile_quotas(records)
+}
+
+async fn probe_account_quota<P: QuotaProbe>(
+    connections: &ConnectionsFile,
+    account: &str,
+    automatic: bool,
+    resolve_credential: impl FnOnce() -> Result<Option<String>>,
+    make_probe: impl FnOnce(ProviderPreset) -> P,
+) -> Result<Option<AccountQuotaSnapshot>> {
+    let profile = connections
+        .profiles
+        .get(account)
+        .context("unknown quota account")?;
+    let settings = &profile.settings;
+    let Some(preset) = super::project::account_preset(profile.provider, settings) else {
+        return Ok(None);
+    };
+    let strategy = preset.quota_strategy();
+    // Only the preset's canonical usage origin can receive its account credential.
+    let endpoint = settings
+        .get("base_url")
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            let endpoint =
+                preset.base_url(super::project::driver_for_provider(profile.provider))?;
+            let default = ConnectionsFile::profile_descriptor(profile.provider)
+                .default_settings
+                .iter()
+                .find_map(|&(key, value)| (key == "base_url").then_some(value));
+            // An implicit preset endpoint must agree with the adapter's configured default.
+            (!profile.source.starts_with("pkg:")
+                && default.is_none_or(|default| same_quota_origin(default, endpoint)))
+            .then_some(endpoint)
+        });
+    if let (Some(endpoint), Some(usage)) = (endpoint, strategy.usage_url())
+        && same_quota_origin(endpoint, usage)
+        && let Some(credential) = resolve_credential()?
+        && !credential.trim().is_empty()
+    {
+        return Ok(Some(make_probe(preset).probe(Some(&credential)).await));
+    }
+    Ok((!automatic).then(|| match strategy {
+        PresetQuotaStrategy::Active { .. } => AccountQuotaSnapshot::unavailable(preset),
+        _ => AccountQuotaSnapshot::unknown(preset),
+    }))
+}
+
+fn same_quota_origin(endpoint: &str, usage: &str) -> bool {
+    alan_llmfs::validate_base_url(endpoint).is_ok()
+        && matches!(
+            (reqwest::Url::parse(endpoint), reqwest::Url::parse(usage)),
+            (Ok(endpoint), Ok(usage)) if endpoint.origin() == usage.origin()
+        )
 }
 
 fn flush_cooldowns(

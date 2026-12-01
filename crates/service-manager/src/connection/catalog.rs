@@ -8,7 +8,40 @@ use alan_llm::{ProviderModel, ReasoningEffort};
 use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+
+static CHATGPT_BASELINE: LazyLock<PublishedCatalog> = LazyLock::new(|| {
+    let config = Config::default();
+    build_published_catalog(
+        LlmProvider::Chatgpt,
+        config.resolved_model_catalog(),
+        vec![ProviderModel {
+            slug: config.chatgpt_model.clone(),
+            context_window_tokens: 1_050_000,
+            supported_reasoning_efforts: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+            default_reasoning_effort: Some(ReasoningEffort::Medium),
+        }],
+    )
+    .expect("baseline ChatGPT catalog is valid")
+});
+
+pub(super) fn chatgpt_baseline_contains(model: &str) -> bool {
+    CHATGPT_BASELINE
+        .models
+        .iter()
+        .any(|entry| entry.slug == model)
+}
+
+pub(super) fn with_catalog_fallback(
+    provider: LlmProvider,
+    published: Option<&PublishedCatalog>,
+) -> Option<&PublishedCatalog> {
+    published.or_else(|| (provider == LlmProvider::Chatgpt).then(|| &*CHATGPT_BASELINE))
+}
 
 /// Published catalog payload cached per Connection profile revision.
 #[derive(Clone)]
@@ -390,7 +423,7 @@ pub(crate) fn catalog_entries_for_config(
     published: Option<&PublishedCatalog>,
 ) -> Result<Vec<serde_json::Value>> {
     if needs_live_catalog_discovery(config.llm_provider) {
-        if let Some(published) = published {
+        if let Some(published) = with_catalog_fallback(config.llm_provider, published) {
             if let Some(engine_catalog) = &published.engine_catalog
                 && let Some(provider) = published_engine_catalog_provider(config.llm_provider)
             {

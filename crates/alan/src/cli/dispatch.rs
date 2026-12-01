@@ -76,7 +76,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: AccountAction,
     },
-    /// Inspect routing pools (strategy, candidates, fallbacks)
+    /// Inspect or manage routing pools (create, edit, pin, strategy)
     Pool {
         #[command(subcommand)]
         action: PoolAction,
@@ -88,7 +88,7 @@ pub enum Commands {
     },
     /// Authenticate and configure a first-party LLM provider profile
     Login {
-        /// Provider id: chatgpt, openrouter, vertex, or openai
+        /// Provider id: chatgpt, openrouter, vertex, openai, commandcode, opencode_go, opencode_zen, or deepseek
         provider: Option<String>,
         /// Print authorization URL instead of launching a web browser
         #[arg(long = "no-browser")]

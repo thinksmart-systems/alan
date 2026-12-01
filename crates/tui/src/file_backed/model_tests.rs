@@ -640,3 +640,86 @@ fn unknown_effort_omits_effort_unknown_from_prompt_status_bar_while_preserving_s
     let status = app.model.status();
     assert!(status.contains("reasoning unknown"), "{status}");
 }
+
+#[test]
+fn empty_model_query_features_all_profiles_and_fuzzy_search_reaches_catalog_tail() {
+    use alan_agent_protocol::UiProfileModelCatalog;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let model = |model: String| UiModelChoice {
+        model,
+        supported_reasoning_efforts: vec![],
+        default_reasoning_effort: None,
+    };
+    let mut app = ready();
+    let mut snapshot = snapshot("1", 4);
+    let mut selected = binding("router-model-299");
+    selected.profile = "router".into();
+    snapshot.selected_next = Some(selected);
+    snapshot.catalog = Some(UiModelCatalog {
+        profile: "router".into(),
+        models: vec![],
+        profiles: vec![
+            UiProfileModelCatalog {
+                profile: "router".into(),
+                provider: "openrouter".into(),
+                models: (0..305)
+                    .map(|index| model(format!("router-model-{index:03}")))
+                    .collect(),
+            },
+            UiProfileModelCatalog {
+                profile: "chat".into(),
+                provider: "chatgpt".into(),
+                models: (0..6)
+                    .map(|index| model(format!("chat-model-{index}")))
+                    .collect(),
+            },
+            UiProfileModelCatalog {
+                profile: "vertex".into(),
+                provider: "vertex_gemini".into(),
+                models: vec![model("gemini-pro".into()), model("gemini-flash".into())],
+            },
+        ],
+    });
+    app.model.apply("/agent/1", Some(snapshot));
+    app.handle_command("/model");
+    let matches = &app.completion.as_ref().unwrap().matches;
+    assert_eq!(matches.len(), 313);
+    let first_six = matches
+        .iter()
+        .take(6)
+        .map(|entry| entry.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        first_six,
+        [
+            "router-model-299",
+            "chat-model-0",
+            "gemini-pro",
+            "router-model-000",
+            "chat-model-1",
+            "gemini-flash",
+        ]
+    );
+    assert_eq!(
+        matches
+            .iter()
+            .filter(|entry| entry.label == "router-model-299")
+            .count(),
+        1
+    );
+    assert_eq!(matches[12].label, "router-model-004");
+
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_command("/model rm304");
+    let matches = &app.completion.as_ref().unwrap().matches;
+    assert_eq!(matches[0].label, "router-model-304");
+    let Some(FileBackedAction::SelectModel { op, .. }) = app.handle_key(key(KeyCode::Enter)) else {
+        panic!("expected model selection");
+    };
+    let alan_agent_protocol::Op::SelectModel { model } = op else {
+        panic!("expected model selection op");
+    };
+    assert_eq!(model, "router::router-model-304");
+}

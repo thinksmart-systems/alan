@@ -34,7 +34,7 @@ pub(in crate::file_backed) mod presentation;
 mod project;
 mod slash;
 mod submit;
-use project::default_commands;
+use slash::slash_commands;
 
 mod events;
 pub(super) use events::{FileBackedAction, FileBackedEvent};
@@ -50,6 +50,7 @@ pub(super) struct FileBackedApp {
     pub(super) login_available: bool,
     pub(super) settings: super::settings_flow::SettingsFlowState,
     pub(super) settings_available: bool,
+    pub(super) routing_flow: super::routing_flow::RoutingFlowState,
     pub(super) issue: super::issue_flow::IssueFlowState,
     pub(super) issue_available: bool,
     pub(super) issue_repo: String,
@@ -150,14 +151,6 @@ pub(super) struct FileBackedApp {
 }
 
 impl FileBackedApp {
-    pub(super) fn apply_routing(
-        &mut self,
-        owner: &str,
-        snapshot: Option<super::routing::RoutingSnapshot>,
-    ) {
-        self.routing.apply(owner, snapshot);
-    }
-
     pub(super) fn new(agent_path: String) -> Self {
         Self {
             tape_consumed_offset: 0,
@@ -172,6 +165,7 @@ impl FileBackedApp {
             login_available: false,
             settings: super::settings_flow::SettingsFlowState::default(),
             settings_available: false,
+            routing_flow: super::routing_flow::RoutingFlowState::default(),
             issue: super::issue_flow::IssueFlowState::default(),
             issue_available: false,
             issue_repo: super::issue_flow::DEFAULT_ISSUE_REPO.to_string(),
@@ -217,7 +211,7 @@ impl FileBackedApp {
             viewport_size: (80, 24),
             completion: None,
             completion_sources: CompletionSources {
-                commands: default_commands(),
+                commands: slash_commands(),
                 ..CompletionSources::default()
             },
             project_candidate: None,
@@ -252,10 +246,6 @@ impl FileBackedApp {
             active_turn_has_user_boundary: false,
             scrollback_front_is_partial: false,
         }
-    }
-
-    pub(super) fn set_effective_model(&mut self, model: Option<String>) {
-        self.effective_model = model;
     }
 
     pub(super) fn set_file_candidates(&mut self, files: Vec<CompletionCandidate>) {
@@ -421,6 +411,10 @@ impl FileBackedApp {
                 self.handle_key_with_pending_submission(key, has_pending_submission)
             }
             FileBackedEvent::Terminal(TerminalEvent::Paste(text)) => {
+                if self.routing_flow.is_active() {
+                    self.routing_flow.paste(&text);
+                    return None;
+                }
                 if self.login.is_entering_input() {
                     self.login_paste(&text);
                     return None;
@@ -463,7 +457,9 @@ impl FileBackedApp {
                 self.viewport_size = (cols.max(1), rows.max(1));
                 None
             }
-            FileBackedEvent::Terminal(TerminalEvent::Mouse(mouse)) => {
+            FileBackedEvent::Terminal(TerminalEvent::Mouse(mouse))
+                if !self.routing_flow.is_active() =>
+            {
                 self.handle_mouse(mouse, has_pending_submission)
             }
             FileBackedEvent::Terminal(_) => None,
@@ -489,6 +485,7 @@ impl FileBackedApp {
                         if !success_notice.is_empty()
                             && !self.login.is_active()
                             && !self.settings.is_active()
+                            && !self.routing_flow.is_active()
                         {
                             self.notice = Some(success_notice.into());
                         }
@@ -502,10 +499,14 @@ impl FileBackedApp {
                 None
             }
             FileBackedEvent::ModelReceipt { owner, event } => {
+                self.login.forward_sync_receipt(&owner, &event);
                 self.observe_model_receipt(&owner, &event);
                 None
             }
             FileBackedEvent::Ui(event) => {
+                if self.login.consume_sync_event(&event) {
+                    return None;
+                }
                 match &event {
                     UiEvent::Notice { snapshot }
                         if snapshot.kind != UiNoticeKind::None
@@ -587,6 +588,10 @@ impl FileBackedApp {
         if key.kind == KeyEventKind::Release {
             return None;
         }
+        if self.routing_flow.is_active() {
+            self.routing_key(key);
+            return None;
+        }
         if self.model_chooser.active {
             return self.model_key(key, has_pending_submission);
         }
@@ -637,51 +642,10 @@ impl FileBackedApp {
         if self.project_selection.is_some() {
             return self.handle_project_key(key);
         }
-        let plain_enter = key.code == KeyCode::Enter
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
-        if pending_input
-            || self.input_intent == InputIntent::Command
-            || (self.input_intent == InputIntent::ForceAgent
-                && self
-                    .completion
-                    .as_ref()
-                    .is_some_and(|state| state.kind == completion::CompletionKind::Command))
+        if let std::ops::ControlFlow::Break(action) =
+            self.handle_completion_input(key, pending_input, has_pending_submission)
         {
-            self.completion = None;
-        } else if plain_enter
-            && self.confirmation.is_none()
-            && self.exact_slash_command_match().is_some_and(|exact| {
-                self.completion.as_ref().is_none_or(|state| {
-                    state.kind != completion::CompletionKind::Command
-                        || state
-                            .selected_candidate()
-                            .is_some_and(|candidate| candidate.value == exact)
-                })
-            })
-        {
-            self.completion = None;
-            return self.handle_submit();
-        } else if plain_enter
-            && self.confirmation.is_none()
-            && self
-                .completion
-                .as_ref()
-                .is_some_and(|state| state.kind == completion::CompletionKind::Command)
-        {
-            self.accept_command_completion_for_submit();
-            return self.handle_submit();
-        } else if self.completion.is_some()
-            && ((key.code == KeyCode::Esc
-                && !self.interruptible_work_active(has_pending_submission)
-                && {
-                    self.completion = None;
-                    true
-                })
-                || (key.code != KeyCode::Esc && self.consume_completion_key(key)))
-        {
-            return None;
+            return action;
         }
         if self.form.is_some() {
             return self.handle_form_key(key);
@@ -856,64 +820,6 @@ impl FileBackedApp {
         } else if !was_recalling {
             self.history_draft_intent = None;
         }
-    }
-
-    pub(super) fn consume_completion_key(&mut self, key: KeyEvent) -> bool {
-        match key.code {
-            KeyCode::Up => {
-                if let Some(state) = self.completion.as_mut() {
-                    state.move_up();
-                }
-                true
-            }
-            KeyCode::Down => {
-                if let Some(state) = self.completion.as_mut() {
-                    state.move_down();
-                }
-                true
-            }
-            KeyCode::Tab => {
-                self.accept_completion();
-                true
-            }
-            KeyCode::Enter
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
-            {
-                self.accept_completion();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn accept_completion(&mut self) {
-        let Some(state) = self.completion.take() else {
-            return;
-        };
-        if let Some(candidate) = state.selected_candidate() {
-            let value = candidate.value.clone();
-            let (new_text, cursor) = completion::apply(self.composer.text(), &state, &value);
-            self.composer.set_text_with_cursor(new_text, cursor);
-        }
-        self.refresh_completion();
-    }
-
-    pub(super) fn refresh_completion(&mut self) {
-        if self.pending_yield.is_some() || self.input_intent == InputIntent::Command {
-            self.completion = None;
-            return;
-        }
-        self.completion = completion::detect(
-            self.composer.text(),
-            self.composer.cursor(),
-            &self.completion_sources,
-        )
-        .filter(|state| {
-            self.input_intent != InputIntent::ForceAgent
-                || state.kind != completion::CompletionKind::Command
-        });
     }
 
     pub(super) fn turn_active(&self) -> bool {

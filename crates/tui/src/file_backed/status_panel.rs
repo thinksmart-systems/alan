@@ -108,8 +108,11 @@ pub(in crate::file_backed) fn build_rows(app: &FileBackedApp) -> Vec<Line<'stati
             active.push(format!("pin {pin}"));
         }
         rows.push(kv_row("routing", &active.join(" · "), label_style));
-        let mut budget = Vec::new();
-        budget.push(routing.quota.as_deref().unwrap_or("q unknown").to_string());
+        let quota = routing
+            .quota
+            .as_deref()
+            .unwrap_or(super::routing::UNKNOWN_QUOTA);
+        let mut budget = vec![quota.strip_prefix("quota ").unwrap_or(quota).to_string()];
         if let Some(cooldown) = routing.cooldown.as_deref() {
             budget.push(cooldown.to_string());
         }

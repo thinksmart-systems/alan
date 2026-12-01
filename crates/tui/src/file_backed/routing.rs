@@ -1,8 +1,164 @@
-//! Read-only provider routing projection: active account/pool, quota/cooldown, and failover provenance.
+//! Provider routing control contract and read-only Process routing projection.
 //!
 //! Reads only `/mnt/llm` and the Process-owned `machine/ui` projections. Never reads secrets.
 
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
+
 use serde_json::Value;
+
+/// A configured Connection account and its public runtime telemetry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoutingAccount {
+    /// Connection account ID.
+    pub id: String,
+    /// Provider preset.
+    pub provider: String,
+    /// Configured model, if available.
+    pub model: Option<String>,
+    /// Public JSON from the account's quota file.
+    pub quota: Option<Value>,
+    /// Public JSON from the account's cooldown file.
+    pub cooldown: Option<Value>,
+}
+
+impl RoutingAccount {
+    pub(super) fn quota_label(&self) -> String {
+        self.quota
+            .as_ref()
+            .map_or_else(|| UNKNOWN_QUOTA.into(), quota_summary)
+    }
+}
+
+/// A model in the ordered candidate list of a routing pool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutingCandidate {
+    /// Connection account ID.
+    pub account: String,
+    /// Raw provider model ID, including its provider prefix if any.
+    pub model: String,
+}
+
+/// Pool rules and recorded affinity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoutingPool {
+    /// Pool ID.
+    pub id: String,
+    /// Routing strategy.
+    pub strategy: String,
+    /// Ordered candidates.
+    pub candidates: Vec<RoutingCandidate>,
+    /// Explicit account pin.
+    pub pin: Option<String>,
+    /// Sticky account from recorded affinity.
+    pub sticky: Option<String>,
+    /// Whether the pool may use an alternative model.
+    pub cross_model_fallback: bool,
+}
+
+/// A named Connection role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RoutingRole {
+    /// Ordinary generation.
+    Default,
+    /// Fast evaluation.
+    System1,
+    /// Deep evaluation.
+    System2,
+}
+
+impl RoutingRole {
+    pub(super) const ALL: [Self; 3] = [Self::Default, Self::System1, Self::System2];
+
+    /// Name in the alan9 namespace.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::System1 => "system1",
+            Self::System2 => "system2",
+        }
+    }
+}
+
+/// Secret-free Connection Service snapshot for the routing modal.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoutingOverview {
+    /// Configured accounts and their telemetry.
+    pub accounts: Vec<RoutingAccount>,
+    /// Configured pools and their affinity.
+    pub pools: Vec<RoutingPool>,
+    /// Configured role targets as llmfs-relative paths. Absent roles are withheld.
+    pub roles: BTreeMap<RoutingRole, String>,
+}
+
+impl RoutingOverview {
+    pub(super) fn pool_in_use(&self, id: &str) -> bool {
+        self.roles
+            .values()
+            .any(|target| target.strip_prefix("pools/") == Some(id))
+    }
+}
+
+/// Request to the Host's Connection Service adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoutingControl {
+    /// Read the current overview.
+    Overview,
+    /// Refresh a single account, or all accounts when absent.
+    RefreshQuotas {
+        /// Account to refresh.
+        account: Option<String>,
+    },
+    /// Bind a role to a callable target, or withhold it when absent.
+    SetRole {
+        /// Role to change.
+        role: RoutingRole,
+        /// llmfs-relative callable path. The Host validates and normalizes it.
+        target: Option<String>,
+    },
+    /// Pin or unpin a pool's account while keeping sticky affinity.
+    SetPoolPin {
+        /// Pool to change.
+        pool: String,
+        /// Candidate account to pin.
+        account: Option<String>,
+    },
+    /// Clear sticky affinity and the explicit pin.
+    ClearPoolAffinity {
+        /// Pool to change.
+        pool: String,
+    },
+    /// Create an ordered pool with cross-model fallback disabled.
+    CreatePool {
+        /// New pool ID. The Host rejects an existing ID.
+        id: String,
+        /// Candidates in priority order.
+        candidates: Vec<RoutingCandidate>,
+    },
+    /// Remove an unused pool. The Host revalidates that it is unreferenced before removal.
+    RemovePool {
+        /// Pool to remove.
+        pool: String,
+    },
+}
+
+/// Fresh overview returned after reading or applying a routing control.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoutingResult {
+    /// Current Connection Service projection.
+    pub overview: RoutingOverview,
+    /// Optional user-facing receipt, including when saved changes take effect.
+    pub notice: Option<String>,
+}
+
+/// Future returned by the routing handler.
+pub type RoutingControlFuture =
+    Pin<Box<dyn Future<Output = anyhow::Result<RoutingResult>> + Send + 'static>>;
+
+/// Host-local routing handler supplied to the file-backed TUI.
+pub type RoutingControlHandler =
+    Arc<dyn Fn(RoutingControl) -> RoutingControlFuture + Send + Sync + 'static>;
+
+pub(super) const UNKNOWN_QUOTA: &str = "quota unknown";
 
 /// Concise routing state for the status bar, `/model`, and Ctrl+T panel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -19,13 +175,26 @@ pub(super) struct RoutingSnapshot {
 }
 
 impl RoutingSnapshot {
-    /// One-line suffix for the status bar (`pool coding · q 5h 42% · cool 30s`).
+    /// One-line suffix for the status bar (`pool coding · quota 5h 42% · cool 30s`).
     pub(super) fn bar_suffix(&self) -> Option<String> {
+        self.suffix(false)
+    }
+
+    pub(super) fn status_suffix(&self) -> Option<String> {
+        self.suffix(true)
+    }
+
+    fn suffix(&self, include_unknown_quota: bool) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(pool) = self.pool.as_deref().filter(|value| !value.is_empty()) {
             parts.push(format!("pool {pool}"));
         }
-        if let Some(quota) = self.quota.as_deref().filter(|value| !value.is_empty()) {
+        let quota = self
+            .quota
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(UNKNOWN_QUOTA);
+        if include_unknown_quota || quota != UNKNOWN_QUOTA {
             parts.push(quota.to_string());
         }
         if let Some(cooldown) = self.cooldown.as_deref()
@@ -63,6 +232,12 @@ impl RoutingProjection {
 
     pub(super) fn known(&self) -> Option<&RoutingSnapshot> {
         self.snapshot.as_ref()
+    }
+}
+
+impl super::FileBackedApp {
+    pub(super) fn apply_routing(&mut self, owner: &str, snapshot: Option<RoutingSnapshot>) {
+        self.routing.apply(owner, snapshot);
     }
 }
 
@@ -131,29 +306,52 @@ async fn read_json(shell: &alan_shell::Shell, path: &str) -> Option<Value> {
 /// Render `accounts/<account>/quota` honestly (never invent a zero).
 pub(super) fn quota_summary(value: &Value) -> String {
     let body = value.get("quota").unwrap_or(value);
-    let availability = body
-        .get("availability")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    if let Some(windows) = body.get("windows").and_then(Value::as_array) {
-        for window in windows {
-            let id = window.get("id").and_then(Value::as_str).unwrap_or("?");
-            let unit = window
-                .get("unit")
-                .and_then(Value::as_str)
-                .unwrap_or("unspecified");
-            if let Some(remaining) = window.get("remaining").and_then(Value::as_f64) {
-                return match unit {
-                    "percent" => format!("q {id} {remaining:.0}%"),
-                    "tokens" => format!("q {id} {remaining:.0}t"),
-                    "requests" => format!("q {id} {remaining:.0}r"),
-                    "currency" => format!("q {id} {remaining:.2}"),
-                    _ => format!("q {id} {remaining:.0}"),
-                };
-            }
+    let mut parts = Vec::new();
+    if let Some(balance) = body.get("balance")
+        && balance.get("kind").and_then(Value::as_str) == Some("reported")
+        && let Some(amount) = balance.get("amount").and_then(Value::as_f64)
+    {
+        let currency = balance
+            .get("currency")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        parts.push(match super::model::safe(currency).trim() {
+            "USD" => format!("${amount:.2}"),
+            "" => format!("{amount:.2}"),
+            currency => format!("{amount:.2} {currency}"),
+        });
+    }
+    for window in body
+        .get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let metric = |field: &str| window.get(field).and_then(Value::as_f64);
+        if let Some(remaining) =
+            metric("remaining").or_else(|| Some(metric("limit")? - metric("used")?))
+        {
+            let id = super::model::safe(window.get("id").and_then(Value::as_str).unwrap_or("?"));
+            let amount = match window.get("unit").and_then(Value::as_str) {
+                Some("percent") => format!("{remaining:.0}%"),
+                Some("tokens") => format!("{remaining:.0}t"),
+                Some("requests") => format!("{remaining:.0}r"),
+                Some("currency") => format!("{remaining:.2}"),
+                _ => format!("{remaining:.0}"),
+            };
+            parts.push(format!("{id} {amount}"));
         }
     }
-    format!("q {availability}")
+    if parts.is_empty() {
+        match body.get("availability").and_then(Value::as_str) {
+            Some("unavailable") => "quota unavailable".into(),
+            Some("none") => "quota none".into(),
+            Some("reported") => "quota remaining unknown".into(),
+            _ => UNKNOWN_QUOTA.into(),
+        }
+    } else {
+        format!("quota {}", parts.join(" / "))
+    }
 }
 
 /// Render `accounts/<account>/cooldown` honestly.

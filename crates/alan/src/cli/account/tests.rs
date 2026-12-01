@@ -1,6 +1,6 @@
 use super::store::{CooldownRecord, RoutingStore};
 use super::*;
-use alan_service_manager::{AffinityDoc, ConnectionProfile, PoolAffinityDoc};
+use alan_service_manager::{AffinityDoc, ConnectionProfile, PoolAffinityDoc, PoolCandidate};
 
 fn profile(provider: alan_agent_engine::LlmProvider) -> ConnectionProfile {
     let now = chrono::Utc::now();
@@ -90,11 +90,11 @@ fn role_target_requires_existing_account_or_pool_shape() {
     .unwrap();
     std::fs::write(
         store.pools_dir().join("coding.toml"),
-        toml::to_string_pretty(&PoolDoc {
+        toml::to_string_pretty(&PoolFile {
             version: 1,
             id: "coding".into(),
             strategy: "ordered".into(),
-            candidates: vec![store::PoolCandidateDoc {
+            candidates: vec![PoolCandidate {
                 account: "acc1".into(),
                 model: "gpt-5.4".into(),
             }],
@@ -160,15 +160,28 @@ fn malformed_account_documents_are_skipped_not_fatal() {
 }
 
 #[test]
-fn quota_and_cooldown_lines_never_invent_a_zero_balance() {
+fn quota_fields_keep_unknown_values_and_format_small_reported_balances() {
     let unknown = serde_json::json!({
         "availability": "unknown",
         "windows": [],
         "balance": {"kind": "unknown"}
     });
+    assert_eq!(quota_list_fields(None), "quota=unknown");
     assert_eq!(
-        json_number(unknown.get("balance").unwrap().get("amount")),
-        "unknown"
+        quota_list_fields(Some(&unknown)),
+        "quota=unknown | balance=unknown"
     );
-    assert_eq!(json_number(Some(&serde_json::json!(0.004))), "0.004");
+    let reported = serde_json::json!({
+        "availability": "reported",
+        "windows": [
+            {"id": "weekly", "unit": "percent", "limit": 100, "used": 20},
+            {"id": "monthly", "unit": "tokens"}
+        ],
+        "balance": {"kind": "reported", "amount": 0.004, "currency": "USD"}
+    });
+    assert_eq!(quota_balance(&reported).as_deref(), Some("$0.004 USD"));
+    assert_eq!(
+        quota_list_fields(Some(&reported)),
+        "quota=reported | balance=$0.004 USD | windows=weekly 80 percent, monthly unknown tokens"
+    );
 }

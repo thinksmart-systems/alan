@@ -15,6 +15,10 @@ pub(in crate::file_backed) struct ModelChooser {
 }
 
 impl FileBackedApp {
+    pub(in crate::file_backed) fn set_effective_model(&mut self, model: Option<String>) {
+        self.effective_model = model;
+    }
+
     pub(super) fn model_submit_command(&self) -> bool {
         self.input_intent == InputIntent::Agent
             && (self.composer.text().trim() == "/model"
@@ -44,7 +48,7 @@ impl FileBackedApp {
         let routing = self
             .routing
             .known()
-            .and_then(super::super::routing::RoutingSnapshot::bar_suffix)
+            .and_then(super::super::routing::RoutingSnapshot::status_suffix)
             .map_or_else(String::new, |suffix| format!(" · {suffix}"));
         self.notice = Some(
             format!(
@@ -63,6 +67,7 @@ impl FileBackedApp {
             && self.model.owner != "/agent/root"
             && self.model.owner == self.queue.owner
             && self.model.known().is_some()
+            && !self.login.is_syncing_model()
             && self.model_chooser.pending.is_none()
             && self.model_chooser.uncertain.is_none()
     }
@@ -167,27 +172,29 @@ impl FileBackedApp {
 
         let entries = flattened_catalog_choices(catalog);
         let query = self.model_chooser.query.clone();
-        let mut filtered: Vec<(i32, usize)> = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, entry)| {
-                let haystack = if entry.is_multi_profile {
-                    format!(
-                        "{} {} {}",
-                        entry.choice.model,
-                        entry.profile,
-                        entry.provider.unwrap_or("")
-                    )
-                } else {
-                    entry.choice.model.clone()
-                };
-                crate::completion::fuzzy_score(&haystack, &query).map(|score| (score, idx))
-            })
-            .collect();
-        if !query.is_empty() {
+        self.model_chooser.filtered = if query.is_empty() {
+            featured_catalog_order(snapshot, catalog, entries.len())
+        } else {
+            let mut filtered: Vec<_> = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, entry)| {
+                    let haystack = if entry.is_multi_profile {
+                        format!(
+                            "{} {} {}",
+                            entry.choice.model,
+                            entry.profile,
+                            entry.provider.unwrap_or("")
+                        )
+                    } else {
+                        entry.choice.model.clone()
+                    };
+                    completion::fuzzy_score(&haystack, &query).map(|score| (score, idx))
+                })
+                .collect();
             filtered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        }
-        self.model_chooser.filtered = filtered.iter().map(|(_, idx)| *idx).collect();
+            filtered.into_iter().map(|(_, idx)| idx).collect()
+        };
         if self.model_chooser.filtered.is_empty() {
             self.model_chooser.index = 0;
         } else {
@@ -538,6 +545,45 @@ fn flattened_catalog_choices(
             is_multi_profile: false,
         })
         .collect()
+}
+
+fn featured_catalog_order(
+    snapshot: &alan_agent_protocol::UiModelSnapshot,
+    catalog: &alan_agent_protocol::UiModelCatalog,
+    len: usize,
+) -> Vec<usize> {
+    const FEATURED_PER_PROFILE: usize = 5;
+    if catalog.profiles.len() <= 1 {
+        return (0..len).collect();
+    }
+    let mut offset = 0;
+    let groups: Vec<Vec<usize>> = catalog
+        .profiles
+        .iter()
+        .map(|group| {
+            let preferred = [snapshot.selected_next.as_ref(), snapshot.active.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|binding| binding.profile == group.profile)
+                .find_map(|binding| group.models.iter().position(|m| m.model == binding.model));
+            let indices = preferred
+                .into_iter()
+                .chain((0..group.models.len()).filter(|idx| Some(*idx) != preferred))
+                .map(|idx| offset + idx)
+                .collect();
+            offset += group.models.len();
+            indices
+        })
+        .collect();
+    let featured = (0..FEATURED_PER_PROFILE).flat_map(|rank| {
+        groups
+            .iter()
+            .filter_map(move |group| group.get(rank).copied())
+    });
+    let tail = groups
+        .iter()
+        .flat_map(|group| group.iter().skip(FEATURED_PER_PROFILE).copied());
+    featured.chain(tail).collect()
 }
 
 fn parse_reasoning_effort(raw: &str) -> Option<alan_agent_protocol::ReasoningEffort> {

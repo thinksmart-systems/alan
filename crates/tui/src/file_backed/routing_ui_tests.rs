@@ -35,7 +35,7 @@ fn routing(account: &str) -> RoutingSnapshot {
         account: Some(account.into()),
         model: Some("gpt-5.4".into()),
         pool: Some("coding".into()),
-        quota: Some("q 5h 42%".into()),
+        quota: Some("quota 5h 42%".into()),
         cooldown: Some("cool 30s".into()),
         pin: Some("acc1".into()),
         cooling: 1,
@@ -60,7 +60,7 @@ fn status_bar_shows_pool_account_quota_and_cooldown() {
     let row = crate::file_backed::status_bar::row1_line(&app, 200).to_string();
     assert!(row.contains("acc1/gpt-5.4"), "{row}");
     assert!(row.contains("pool coding"), "{row}");
-    assert!(row.contains("q 5h 42%"), "{row}");
+    assert!(row.contains("quota 5h 42%"), "{row}");
     assert!(row.contains("cool 30s"), "{row}");
 }
 
@@ -79,7 +79,7 @@ fn status_panel_shows_active_routing_and_actual_provenance() {
         "{text}"
     );
     assert!(
-        text.contains("quota       q 5h 42% · cool 30s · 1 cooling"),
+        text.contains("quota       5h 42% · cool 30s · 1 cooling"),
         "{text}"
     );
     assert!(text.contains("actual acc2 / gpt-5.4"), "{text}");
@@ -88,14 +88,14 @@ fn status_panel_shows_active_routing_and_actual_provenance() {
 #[test]
 fn quota_and_cooldown_summaries_are_honest() {
     let unknown = json!({"quota": {"availability": "unknown", "windows": []}});
-    assert_eq!(quota_summary(&unknown), "q unknown");
+    assert_eq!(quota_summary(&unknown), "quota unknown");
     let percent = json!({
         "quota": {
             "availability": "reported",
             "windows": [{"id": "5h", "unit": "percent", "remaining": 42.0}]
         }
     });
-    assert_eq!(quota_summary(&percent), "q 5h 42%");
+    assert_eq!(quota_summary(&percent), "quota 5h 42%");
     let inactive = json!({"cooldown": {"active": false}});
     assert_eq!(cooldown_summary(&inactive), "cool none");
     let active = json!({"cooldown": {"active": true, "remaining_secs": 30}});
@@ -107,7 +107,7 @@ fn routing_suffix_omits_empty_fields() {
     let mut snapshot = routing("acc1");
     snapshot.pool = None;
     snapshot.cooldown = Some("cool none".into());
-    assert_eq!(snapshot.bar_suffix().as_deref(), Some("q 5h 42%"));
+    assert_eq!(snapshot.bar_suffix().as_deref(), Some("quota 5h 42%"));
     let empty = RoutingSnapshot::default();
     assert!(empty.bar_suffix().is_none());
     assert!(empty.provenance_line().is_none());
@@ -140,4 +140,45 @@ async fn routing_projection_reads_generation_evidence_only() {
         snapshot.provenance_line().as_deref(),
         Some("actual generation-account / generation-model")
     );
+}
+
+#[test]
+fn reported_balance_and_windows_keep_amounts_and_units() {
+    let body = |currency| {
+        json!({
+            "balance": {"kind": "reported", "amount": 12.34, "currency": currency},
+            "windows": [{"id": "1d", "unit": "tokens", "limit": 1000, "used": 500}],
+        })
+    };
+    assert_eq!(quota_summary(&body("USD")), "quota $12.34 / 1d 500t");
+    assert_eq!(quota_summary(&body("EUR")), "quota 12.34 EUR / 1d 500t");
+    assert_eq!(
+        quota_summary(&json!({"balance": {"kind": "reported", "amount": 0.0, "currency": "USD"}})),
+        "quota $0.00"
+    );
+    assert_eq!(
+        quota_summary(&json!({"balance": {"kind": "unknown"}})),
+        "quota unknown"
+    );
+}
+
+#[test]
+fn status_bar_omits_unknown_quota_while_status_panel_keeps_it() {
+    let mut app = app_with_model();
+    let mut snapshot = routing("acc1");
+    snapshot.quota = Some("quota unknown".into());
+    assert_eq!(
+        snapshot.bar_suffix().as_deref(),
+        Some("pool coding · cool 30s")
+    );
+    app.routing.apply("/agent/1", Some(snapshot));
+    let row = crate::file_backed::status_bar::row1_line(&app, 200).to_string();
+    assert!(!row.contains("quota unknown"), "{row}");
+    assert!(
+        status_panel::build_rows(&app)
+            .iter()
+            .any(|line| line.to_string().contains("quota       unknown"))
+    );
+    app.handle_command("/status");
+    assert!(app.notice.unwrap().contains("quota unknown"));
 }

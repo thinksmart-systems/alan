@@ -358,13 +358,9 @@ async fn warm_disk_cache_hydrates_immediately_before_network_and_respects_accoun
         metadata_path: conn_path,
     })
     .unwrap();
+    let llmfs_b = Arc::new(alan_llmfs::LlmFs::new());
     service_b
-        .attach_callable_registry(
-            Arc::new(alan_llmfs::LlmFs::new()),
-            factory_b,
-            Config::default(),
-            None,
-        )
+        .attach_callable_registry(llmfs_b.clone(), factory_b, Config::default(), None)
         .await
         .unwrap();
     let root_b = ProcessConnection {
@@ -378,9 +374,27 @@ async fn warm_disk_cache_hydrates_immediately_before_network_and_respects_accoun
         allow_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
+    let fallback_cat = root_b.catalog().await.unwrap();
+    let fallback_slugs: Vec<&str> = fallback_cat["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["model"].as_str())
+        .collect();
     assert!(
-        root_b.catalog().await.is_err(),
-        "account B must not hydrate account A's disk cache"
+        !fallback_slugs.contains(&"gpt-5.3-codex"),
+        "account B must not hydrate account A's disk cache: {fallback_slugs:?}"
+    );
+    let doc_b = read_llmfs_json(&llmfs_b, "/mnt/llm/connections/chatgpt-main/models").await;
+    let doc_b_slugs: Vec<&str> = doc_b["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["slug"].as_str())
+        .collect();
+    assert!(
+        !doc_b_slugs.contains(&"gpt-5.3-codex"),
+        "account B must not project account A's disk cache into llmfs: {doc_b_slugs:?}"
     );
     gate_b.add_permits(2);
 }

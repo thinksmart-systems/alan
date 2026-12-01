@@ -416,17 +416,32 @@ impl ConnectionService {
         });
         drop(callables);
         self.refresh_callables().await;
-        if let Some(store) = &self.store {
-            for (pool, affinity) in store.read_affinity()?.pools {
-                llmfs.restore_pool_affinity(
-                    &pool,
-                    affinity.pin.as_deref(),
-                    affinity.sticky.as_deref(),
-                );
+        self.restore_runtime_state().await?;
+        self.start_quota_worker(llmfs);
+        Ok(())
+    }
+
+    async fn restore_runtime_state(&self) -> Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        {
+            let callables = self.callables.lock().await;
+            if let Some(registry) = callables.as_ref() {
+                let pools = store.read_pools()?;
+                let affinity = store.read_affinity()?;
+                for pool in pools.keys() {
+                    let saved = affinity.pools.get(pool);
+                    registry.llmfs.restore_pool_affinity(
+                        pool,
+                        saved.and_then(|entry| entry.pin.as_deref()),
+                        saved.and_then(|entry| entry.sticky.as_deref()),
+                    );
+                }
             }
         }
+        self.restore_runtime_quotas().await;
         self.restore_runtime_cooldowns().await;
-        self.start_quota_worker(llmfs);
         Ok(())
     }
 
@@ -481,7 +496,10 @@ impl ConnectionService {
                 registry.reload_epoch = registry.reload_epoch.saturating_add(1);
             }
         }
-        self.refresh().await
+        self.refresh().await?;
+        self.restore_runtime_state().await?;
+        self.schedule_quota_refresh();
+        Ok(())
     }
 
     /// Capture a refreshed Process binding while registry replacement is excluded.
@@ -598,12 +616,13 @@ impl ConnectionService {
             match command {
                 ConnectionCommand::ReplaceMetadata {
                     expected,
-                    connections,
+                    mut connections,
                 } => {
                     ensure!(
                         state.connections.fingerprint()? == expected,
                         "connection metadata changed; reload before retrying"
                     );
+                    normalize_chatgpt_default_credential(&mut connections);
                     validate_connections(&connections)?;
                     state.replace_connections(connections);
                     persist = true;
@@ -623,6 +642,7 @@ impl ConnectionService {
                         .connections
                         .profiles
                         .insert(profile_id.clone(), profile);
+                    normalize_chatgpt_default_credential(&mut state.connections);
                     state
                         .validation
                         .insert(profile_id, "unavailable".to_string());
@@ -751,6 +771,35 @@ fn validate_id(id: &str) -> Result<()> {
         "invalid Connection Service identifier"
     );
     Ok(())
+}
+
+fn normalize_chatgpt_default_credential(connections: &mut ConnectionsFile) {
+    use alan_agent_engine::LlmProvider::Chatgpt;
+
+    let Some(profile) = connections
+        .profiles
+        .get_mut("chatgpt-main")
+        .filter(|profile| {
+            profile.provider == Chatgpt
+                && profile.credential_id.is_none()
+                && !profile.settings.contains_key("preset")
+        })
+    else {
+        return;
+    };
+    // Legacy logins for chatgpt-main write to the Host's default ChatGPT auth slot.
+    let id = Chatgpt.as_str();
+    let kind = crate::CredentialKind::ManagedOauth;
+    connections
+        .credentials
+        .entry(id.into())
+        .or_insert_with(|| crate::ConnectionCredential {
+            kind,
+            provider_family: Chatgpt,
+            label: "ChatGPT credential".into(),
+            backend: crate::default_credential_backend(kind).into(),
+        });
+    profile.credential_id = Some(id.into());
 }
 
 fn validate_connections(connections: &ConnectionsFile) -> Result<()> {
