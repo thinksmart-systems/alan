@@ -398,6 +398,7 @@ async fn run_issue_pty_session() -> Result<()> {
         }),
         active: None,
         catalog: None,
+        last_generation: None,
         admitted: Vec::new(),
     };
     shell

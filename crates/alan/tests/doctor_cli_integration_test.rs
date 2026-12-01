@@ -143,7 +143,7 @@ fn doctor_cli_reports_profiles_rollouts_and_never_leaks_secrets() {
             version: 2,
             ext_agent_host_id: None,
             chatgpt_accounts: std::collections::BTreeMap::from([(
-                alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID.to_string(),
+                "chatgpt-main".to_string(),
                 StoredChatgptAuth::from_tokens(
                     ChatgptTokenData {
                         id_token: ChatgptIdTokenInfo {
@@ -306,4 +306,35 @@ model = "legacy-model"
         assert!(!former_dir.join("connections.toml.lock").exists());
         assert!(!metadata.with_extension("toml.migrated").exists());
     }
+}
+
+#[test]
+fn doctor_marks_corrupt_routing_and_auth_unhealthy() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let xdg = temp.path().join("xdg");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    let data = detected_data_dir(&home, &xdg);
+    let connections = SystemStorePaths::from_data_dir(&data)
+        .unwrap()
+        .connection_bindings()
+        .unwrap()
+        .directory()
+        .unwrap();
+    std::fs::create_dir_all(connections.join("pools")).unwrap();
+    std::fs::write(connections.join("pools/broken.toml"), "[broken").unwrap();
+    let host = HostStorePaths::from_data_dir(&data).unwrap();
+    std::fs::create_dir_all(host.managed_auth.parent().unwrap()).unwrap();
+    std::fs::write(&host.managed_auth, "{broken").unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&alan_doctor(&home, &xdg, &["doctor", "--json"]).stdout).unwrap();
+    assert_eq!(report["healthy"], false);
+    assert!(
+        report["routing"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid pool document")
+    );
+    assert_eq!(report["auth_store"]["schema"], "unreadable");
 }

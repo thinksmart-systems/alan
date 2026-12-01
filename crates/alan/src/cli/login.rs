@@ -1,20 +1,19 @@
 //! Guided provider authentication CLI (`alan login [provider]`) and shared OAuth helpers.
 
 use super::connection::{
-    ConnectionStores, chatgpt_auth_manager, connection_profile, display_identifier,
-    ensure_credential_metadata, load_connections, prompt_secret_line, request_native,
-    respond_native, run_connection_login, save_connections, secret_store, suggested_profile_id,
+    ConnectionStores, connection_profile, display_identifier, ensure_credential_metadata,
+    load_connections, oauth_credential_id, prompt_secret_line, request_native, respond_native,
+    run_connection_login, save_connections, secret_store, suggested_profile_id,
     validated_profile_id,
 };
 use super::connection_setup::{
-    atomic_upsert_profile, load_connections_readonly, prioritize_gcp_projects,
-    resolve_valid_vertex_token, vertex_auth_error_guidance,
+    load_connections_readonly, prioritize_gcp_projects, vertex_auth_error_guidance,
 };
 use alan_agent_engine::LlmProvider;
 use alan_auth::google::{
-    GcpProject, GoogleAuthError, GoogleAuthManager, ResolvedGoogleToken, gcloud_default_project,
-    gcloud_is_available, list_active_gcp_projects, resolve_adc_credentials_path,
-    resolve_vertex_access_token, run_gcloud_adc_login,
+    GcpProject, GoogleAuthConfig, GoogleAuthError, GoogleAuthManager, GoogleCredentialSource,
+    ResolvedGoogleToken, gcloud_default_project, gcloud_is_available, list_active_gcp_projects,
+    resolve_adc_credentials_path, resolve_vertex_access_token, run_gcloud_adc_login,
 };
 use alan_auth::openrouter::{
     DEFAULT_OPENROUTER_KEY_EXCHANGE_URL, OpenRouterOAuthConfig, PendingOpenRouterBrowserLogin,
@@ -22,7 +21,8 @@ use alan_auth::openrouter::{
 };
 use alan_os_host::HostStorePaths;
 use alan_service_manager::{
-    ConnectionProfile, ConnectionsFile, normalize_profile_settings, validate_profile_settings,
+    ConnectionCredential, ConnectionProfile, ConnectionsFile, CredentialKind,
+    default_credential_backend, normalize_profile_settings, validate_profile_settings,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -187,39 +187,48 @@ async fn login_openrouter_command(profile_id: &str, open_browser: bool) -> Resul
 
 async fn login_vertex_command(profile_id: &str, open_browser: bool) -> Result<()> {
     let host_store = HostStorePaths::detect()?;
-    let existing_project = load_connections_readonly()
+    let existing = load_connections_readonly()
         .await
         .ok()
-        .and_then(|connections| {
-            connections
-                .profiles
-                .get(profile_id)
-                .and_then(|profile| profile.settings.get("project_id").cloned())
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let (_, selected_project) = authenticate_vertex_and_select_project(
+        .and_then(|mut connections| connections.profiles.remove(profile_id));
+    let credential_id = existing
+        .as_ref()
+        .map(|profile| oauth_credential_id(profile, profile_id))
+        .transpose()?
+        .unwrap_or(default_vertex_credential_id(profile_id)?);
+    let ambient_allowed = existing.as_ref().is_none_or(|p| p.credential_id.is_none())
+        && credential_id == alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID;
+    let (resolved, selected_project) = authenticate_vertex_and_select_project(
         &host_store.managed_auth,
-        existing_project.as_deref(),
+        &credential_id,
+        ambient_allowed,
+        existing
+            .as_ref()
+            .and_then(|profile| profile.settings.get("project_id"))
+            .map(String::as_str),
         open_browser,
     )
     .await?;
 
-    let project_id = selected_project.context(
-        "Vertex AI ADC requires a GCP `project_id`. Configure `gcloud config set project <id>` or re-run `alan login vertex`.",
-    )?;
-    let overrides = BTreeMap::from([("project_id".to_string(), project_id)]);
-    let model = atomic_upsert_profile(
+    let project_id = selected_project.context("Vertex AI requires a GCP project_id")?;
+    let (mut stores, mut connections) = load_connections().await?;
+    if let Some(profile) = connections.profiles.get(profile_id) {
+        validate_vertex_login_profile(&connections, profile)?;
+    }
+    ensure_profile_exists(
+        &mut stores,
+        &mut connections,
         profile_id,
         LlmProvider::GoogleGeminiGenerateContent,
         None,
-        None,
-        overrides,
+        BTreeMap::from([("project_id".to_string(), project_id)]),
         true,
     )
-    .await?
-    .unwrap_or_else(|| "<default>".to_string());
+    .await?;
+    if matches!(resolved.source, GoogleCredentialSource::ManagedOAuth) {
+        record_google_credential(&mut stores, &mut connections, profile_id, &credential_id).await?;
+    }
+    let model = effective_profile_model(&connections, profile_id);
     println!(
         "Connected {} (provider=google_gemini_generate_content, model={}) and set as default profile.",
         display_identifier(profile_id),
@@ -353,91 +362,172 @@ pub(super) async fn login_vertex_into_profile(
     profile_id: &str,
     open_browser: bool,
 ) -> Result<()> {
-    let existing_project = connection_profile(connections, profile_id)?
-        .settings
-        .get("project_id")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
+    let profile = connection_profile(connections, profile_id)?;
+    validate_vertex_login_profile(connections, profile)?;
+    let credential_id = oauth_credential_id(profile, profile_id)?;
+    let ambient_allowed =
+        profile.credential_id.is_none() && credential_id == alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID;
+    let existing_project = profile.settings.get("project_id").map(String::as_str);
     let request_id = request_native(stores, profile_id, "browser_login").await?;
-    let (_, selected_project) = authenticate_vertex_and_select_project(
+    let (resolved, selected_project) = authenticate_vertex_and_select_project(
         &stores.managed_auth,
-        existing_project.as_deref(),
+        &credential_id,
+        ambient_allowed,
+        existing_project,
         open_browser,
     )
     .await?;
-
-    if let Some(selected_project) = selected_project
-        && let Some(profile) = connections.profiles.get_mut(profile_id)
-    {
+    if let Some(selected_project) = selected_project {
+        let profile = connections
+            .profiles
+            .get_mut(profile_id)
+            .expect("validated profile");
         profile
             .settings
             .insert("project_id".to_string(), selected_project);
         profile.updated_at = Utc::now();
+    }
+    let managed = matches!(resolved.source, GoogleCredentialSource::ManagedOAuth);
+    if managed {
+        record_google_credential(stores, connections, profile_id, &credential_id).await?;
+    } else {
         save_connections(stores, connections).await?;
     }
-
     respond_native(
         stores,
         &request_id,
-        Some(format!("host-managed-auth:{profile_id}")),
+        managed.then(|| format!("host-managed-auth:{credential_id}")),
         "ready",
     )
     .await?;
     Ok(())
 }
 
+fn default_vertex_credential_id(profile_id: &str) -> Result<String> {
+    if profile_id == suggested_profile_id(LlmProvider::GoogleGeminiGenerateContent, None)? {
+        Ok(alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID.into())
+    } else {
+        validated_profile_id(profile_id)
+    }
+}
+
+fn validate_vertex_login_profile(
+    connections: &ConnectionsFile,
+    profile: &ConnectionProfile,
+) -> Result<()> {
+    anyhow::ensure!(
+        profile.provider == LlmProvider::GoogleGeminiGenerateContent,
+        "profile is not a Vertex account"
+    );
+    anyhow::ensure!(
+        !profile
+            .credential_id
+            .as_ref()
+            .and_then(|id| connections.credentials.get(id))
+            .is_some_and(|credential| credential.kind == CredentialKind::SecretString),
+        "Vertex Express accounts use an API key; use connection set-secret"
+    );
+    Ok(())
+}
+
+async fn record_google_credential(
+    stores: &mut ConnectionStores,
+    connections: &mut ConnectionsFile,
+    profile_id: &str,
+    credential_id: &str,
+) -> Result<()> {
+    let credential = connections
+        .credentials
+        .entry(credential_id.into())
+        .or_insert_with(|| ConnectionCredential {
+            kind: CredentialKind::AmbientCloudAuth,
+            provider_family: LlmProvider::GoogleGeminiGenerateContent,
+            label: "Google OAuth credential".into(),
+            backend: default_credential_backend(CredentialKind::AmbientCloudAuth).into(),
+        });
+    anyhow::ensure!(
+        credential.kind == CredentialKind::AmbientCloudAuth
+            && credential.provider_family == LlmProvider::GoogleGeminiGenerateContent,
+        "credential id is already registered to another provider or kind"
+    );
+    let profile = connections
+        .profiles
+        .get_mut(profile_id)
+        .expect("validated profile");
+    profile.credential_id = Some(credential_id.into());
+    profile.updated_at = Utc::now();
+    save_connections(stores, connections).await
+}
+
 async fn authenticate_vertex_and_select_project(
     managed_auth: &Path,
+    credential_id: &str,
+    ambient_allowed: bool,
     existing_project: Option<&str>,
     open_browser: bool,
 ) -> Result<(ResolvedGoogleToken, Option<String>)> {
-    let resolved = match resolve_valid_vertex_token(managed_auth).await {
+    let manager = GoogleAuthManager::with_credential_id(
+        GoogleAuthConfig::with_storage_path(managed_auth.to_path_buf()),
+        credential_id,
+    )?;
+    let existing = if ambient_allowed {
+        resolve_vertex_access_token(Some(managed_auth)).await.ok()
+    } else {
+        manager
+            .access_token()
+            .await
+            .ok()
+            .map(|access_token| ResolvedGoogleToken {
+                access_token,
+                source: GoogleCredentialSource::ManagedOAuth,
+            })
+    };
+    let resolved = match existing {
         Some(token) => token,
-        None => {
-            let manager = GoogleAuthManager::with_storage_path(managed_auth.to_path_buf())?;
-            match manager.start_browser_login().await {
-                Ok(pending) => {
-                    let authorize_url = pending.authorize_url().to_string();
-                    if open_browser && let Err(err) = pending.open_browser() {
-                        eprintln!("Could not launch browser automatically ({err}).");
-                    }
-                    println!("Open this URL in your browser:\n{authorize_url}");
-                    if open_browser || !io::stdin().is_terminal() {
+        None => match manager.start_browser_login().await {
+            Ok(pending) => {
+                let authorize_url = pending.authorize_url().to_string();
+                if open_browser && let Err(err) = pending.open_browser() {
+                    eprintln!("Could not launch browser automatically ({err}).");
+                }
+                println!("Open this URL in your browser:\n{authorize_url}");
+                if open_browser || !io::stdin().is_terminal() {
+                    pending.wait_and_exchange(Duration::from_secs(300)).await?;
+                } else {
+                    println!(
+                        "Waiting for callback, or paste the redirected URL / code and press Enter:"
+                    );
+                    let mut pasted = String::new();
+                    io::stdin().read_line(&mut pasted)?;
+                    let trimmed = pasted.trim();
+                    if trimmed.is_empty() {
                         pending.wait_and_exchange(Duration::from_secs(300)).await?;
                     } else {
-                        println!(
-                            "Waiting for callback, or paste the redirected URL / code and press Enter:"
-                        );
-                        let mut pasted = String::new();
-                        io::stdin().read_line(&mut pasted)?;
-                        let trimmed = pasted.trim();
-                        if trimmed.is_empty() {
-                            pending.wait_and_exchange(Duration::from_secs(300)).await?;
-                        } else {
-                            pending.exchange_pasted_input(trimmed).await?;
-                        }
+                        pending.exchange_pasted_input(trimmed).await?;
                     }
-                    resolve_vertex_access_token(Some(managed_auth)).await?
                 }
-                Err(GoogleAuthError::OAuthClientNotConfigured) => {
-                    anyhow::ensure!(gcloud_is_available(), "{}", vertex_auth_error_guidance());
-                    if let Some(adc_path) = resolve_adc_credentials_path() {
-                        println!(
-                            "Existing Google Application Default Credentials at {} could not be refreshed; running `gcloud auth application-default login`...",
-                            adc_path.display()
-                        );
-                    } else {
-                        println!(
-                            "No Google Desktop OAuth client configured (ALAN_GOOGLE_OAUTH_CLIENT_ID); running `gcloud auth application-default login`..."
-                        );
-                    }
-                    run_gcloud_adc_login().await?;
-                    resolve_vertex_access_token(Some(managed_auth)).await?
+                ResolvedGoogleToken {
+                    access_token: manager.access_token().await?,
+                    source: GoogleCredentialSource::ManagedOAuth,
                 }
-                Err(err) => return Err(err.into()),
             }
-        }
+            Err(GoogleAuthError::OAuthClientNotConfigured) if ambient_allowed => {
+                anyhow::ensure!(gcloud_is_available(), "{}", vertex_auth_error_guidance());
+                if let Some(adc_path) = resolve_adc_credentials_path() {
+                    println!(
+                        "Existing Google Application Default Credentials at {} could not be refreshed; running `gcloud auth application-default login`...",
+                        adc_path.display()
+                    );
+                } else {
+                    println!(
+                        "No Google Desktop OAuth client configured (ALAN_GOOGLE_OAUTH_CLIENT_ID); running `gcloud auth application-default login`..."
+                    );
+                }
+                run_gcloud_adc_login().await?;
+                resolve_vertex_access_token(Some(managed_auth)).await?
+            }
+            Err(err) => return Err(err.into()),
+        },
     };
 
     println!("Authenticated via {}.", resolved.source.label());
@@ -514,7 +604,6 @@ async fn ensure_profile_exists(
     if changed {
         save_connections(stores, connections).await?;
     }
-    let _ = chatgpt_auth_manager(stores);
     Ok(())
 }
 

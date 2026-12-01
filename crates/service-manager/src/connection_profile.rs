@@ -35,6 +35,63 @@ impl ConnectionStoreBindings {
         crate::ConnectionStoreInspection::open(&self.metadata_path)
     }
 
+    /// Read the role document under the Connection Store metadata lock.
+    pub fn read_roles(&self) -> anyhow::Result<crate::RolesFile> {
+        let store = crate::connection::store::ConnectionStore::root_for(&self.metadata_path)?;
+        read_with_metadata_lock(&self.metadata_path, || store.read_roles())
+    }
+
+    /// Edit one role under the same lock used for account and default updates.
+    pub fn set_role(&self, name: &str, target: Option<crate::RoleTarget>) -> anyhow::Result<()> {
+        let store = crate::connection::store::ConnectionStore::root_for(&self.metadata_path)?;
+        let _lock = lock_metadata(&self.metadata_path)?;
+        let mut roles = store.read_roles()?;
+        roles.set(name, target)?;
+        store.write_roles(&roles)
+    }
+
+    /// Remove an account after deleting its unshared Host credential.
+    /// A failed deletion leaves the directory metadata available for retry.
+    pub fn remove_account(
+        &self,
+        id: &str,
+        delete_credential: impl FnOnce(&str, &ConnectionCredential) -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        let store = crate::connection::store::ConnectionStore::root_for(&self.metadata_path)?;
+        let _lock = lock_metadata(&self.metadata_path)?;
+        let previous = store.load_aggregate_locked()?;
+        let mut next = previous.clone();
+        let account = next
+            .profiles
+            .remove(id)
+            .with_context(|| format!("Unknown account `{id}`"))?;
+        if next.default_profile.as_deref() == Some(id) {
+            next.default_profile = None;
+        }
+        let mut removed_credential = false;
+        if let Some(credential_id) = account.credential_id.as_deref()
+            && !next
+                .profiles
+                .values()
+                .any(|profile| profile.credential_id.as_deref() == Some(credential_id))
+        {
+            let credential = next
+                .credentials
+                .remove(credential_id)
+                .context("account credential metadata is missing")?;
+            delete_credential(credential_id, &credential)?;
+            removed_credential = true;
+        }
+        store.save_aggregate(&next, &previous, false)?;
+        Ok(removed_credential)
+    }
+
+    /// Edit durable pool affinity as one locked read-modify-write.
+    pub fn edit_affinity(&self, edit: impl FnOnce(&mut crate::AffinityDoc)) -> anyhow::Result<()> {
+        crate::connection::store::ConnectionStore::root_for(&self.metadata_path)?
+            .edit_affinity(edit)
+    }
+
     /// Clear the specified accounts' durable cooldowns without opening a live registry.
     pub fn clear_runtime_cooldowns(&self, accounts: &[String]) -> anyhow::Result<Vec<String>> {
         crate::connection::store::ConnectionStore::root_for(&self.metadata_path)?

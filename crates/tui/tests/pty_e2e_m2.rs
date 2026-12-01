@@ -382,6 +382,7 @@ async fn run_child_m2_tui(project_dir: PathBuf) -> Result<()> {
     let owner = format!("/agent/{pid}");
     let process_path = format!("/proc/{pid}");
     let model_snapshot = UiModelSnapshot {
+        last_generation: None,
         version: 1,
         process_path,
         publication_version: 1,

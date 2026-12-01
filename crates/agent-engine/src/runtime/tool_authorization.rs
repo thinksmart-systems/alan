@@ -336,6 +336,7 @@ pub(super) struct AuthoritySnapshot {
     pub(super) guardian_profile: Option<String>,
     pub(super) smart_evaluator_profile: Option<String>,
     pub(super) governance_json: String,
+    pub(super) reviewer_policy: String,
     pub(super) host_mount_revision: Option<u64>,
     pub(super) posture_authority_revision: Option<u64>,
 }
@@ -347,6 +348,9 @@ impl AuthoritySnapshot {
             guardian_profile: runtime.guardian_profile.map(str::to_string),
             smart_evaluator_profile: runtime.smart_evaluator_profile.map(str::to_string),
             governance_json: serde_json::to_string(runtime.governance).unwrap_or_default(),
+            reviewer_policy: resolve_guardian_policy(
+                runtime.guardian_config.policy_path.as_deref(),
+            ),
             host_mount_revision: runtime
                 .authority
                 .as_ref()

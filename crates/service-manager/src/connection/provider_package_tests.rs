@@ -287,6 +287,7 @@ async fn bundled_anthropic_provider_install_bind_invoke_and_uninstall_revokes_av
         service: Arc::clone(&connections),
         profile: "claude-main".to_string(),
         namespace: LiveNamespace::new(conn_ns),
+        role_mounts: None,
         evaluator: None,
         guardian_profile: None,
         smart_evaluator_profile: None,

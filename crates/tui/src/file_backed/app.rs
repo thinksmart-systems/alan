@@ -150,6 +150,14 @@ pub(super) struct FileBackedApp {
 }
 
 impl FileBackedApp {
+    pub(super) fn apply_routing(
+        &mut self,
+        owner: &str,
+        snapshot: Option<super::routing::RoutingSnapshot>,
+    ) {
+        self.routing.apply(owner, snapshot);
+    }
+
     pub(super) fn new(agent_path: String) -> Self {
         Self {
             tape_consumed_offset: 0,

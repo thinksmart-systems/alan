@@ -16,6 +16,12 @@ use crate::generation::Connection;
 use crate::render_json_doc;
 use crate::routing::CooldownTable;
 
+#[derive(Default)]
+struct QuotaState {
+    snapshot: Option<AccountQuotaSnapshot>,
+    version: u32,
+}
+
 /// One configured account and its per-model callable Connections.
 pub(crate) struct Account {
     pub name: String,
@@ -24,7 +30,7 @@ pub(crate) struct Account {
     pub base_url: Option<String>,
     pub credential_ref: Option<String>,
     enabled: AtomicBool,
-    quota: StdMutex<Option<AccountQuotaSnapshot>>,
+    quota: Arc<StdMutex<QuotaState>>,
     calls: StdMutex<BTreeMap<String, Arc<Connection>>>,
     models_version: AtomicU32,
     info_version: AtomicU32,
@@ -39,7 +45,7 @@ impl Account {
             base_url: None,
             credential_ref: None,
             enabled: AtomicBool::new(true),
-            quota: StdMutex::new(None),
+            quota: Arc::default(),
             calls: StdMutex::new(BTreeMap::new()),
             models_version: AtomicU32::new(0),
             info_version: AtomicU32::new(0),
@@ -58,6 +64,22 @@ impl Account {
         self.base_url = base_url.as_deref().and_then(sanitized_base_url);
         self.credential_ref = credential_ref;
         self
+    }
+
+    /// Capture account metadata and share quota updates. The role fills its own callable map.
+    pub(crate) fn snapshot_for_role(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            preset: self.preset,
+            driver: self.driver,
+            base_url: self.base_url.clone(),
+            credential_ref: self.credential_ref.clone(),
+            enabled: AtomicBool::new(self.enabled()),
+            quota: self.quota.clone(),
+            calls: StdMutex::new(BTreeMap::new()),
+            models_version: AtomicU32::new(0),
+            info_version: AtomicU32::new(0),
+        }
     }
 
     /// Register (or replace) the callable Connection for `model`.
@@ -96,12 +118,22 @@ impl Account {
     }
 
     pub(crate) fn set_quota(&self, snapshot: Option<AccountQuotaSnapshot>) {
-        *self.quota.lock().expect("account quota poisoned") = snapshot;
+        let mut quota = self.quota.lock().expect("account quota poisoned");
+        quota.snapshot = snapshot;
+        quota.version = quota.version.wrapping_add(1);
         self.info_version.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn quota(&self) -> Option<AccountQuotaSnapshot> {
-        self.quota.lock().expect("account quota poisoned").clone()
+        self.quota
+            .lock()
+            .expect("account quota poisoned")
+            .snapshot
+            .clone()
+    }
+
+    pub(crate) fn quota_version(&self) -> u32 {
+        self.quota.lock().expect("account quota poisoned").version
     }
 
     pub(crate) fn models_version(&self) -> u32 {

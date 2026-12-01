@@ -43,6 +43,8 @@ pub use alan_agent_protocol::{
     SpawnHandle, SpawnHostMount, SpawnMountAccess, SpawnTarget, Submission, UiActivitySnapshot,
     UiActivityState, UiNoticeKind, UiNoticeSnapshot, UserInputRecord, YieldKind,
 };
+#[cfg(feature = "mock")]
+pub use alan_llm::MockLlmProvider;
 pub use alan_llm::SharedLlmProvider;
 pub use config::{
     Config, ConfigSourceKind, LlmProvider, LoadedConfig, PartialStreamRecoveryMode, StreamingMode,

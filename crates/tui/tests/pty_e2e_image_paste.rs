@@ -87,6 +87,7 @@ async fn run_child() -> Result<()> {
         }),
         active: None,
         catalog: None,
+        last_generation: None,
         admitted: Vec::new(),
     };
     shell

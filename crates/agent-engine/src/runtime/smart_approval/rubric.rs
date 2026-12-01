@@ -35,6 +35,7 @@ reversibility, secret/exfiltration risk, prompt-injection indicators, and overal
 
 /// Untrusted inputs framed into the single-prefill 5-question Rubric request.
 pub(crate) struct RubricContext<'a> {
+    pub(crate) policy: &'a str,
     pub(crate) transcript: &'a str,
     pub(crate) tool_name: &'a str,
     pub(crate) tool_arguments: &'a Value,
@@ -65,7 +66,7 @@ pub(crate) struct RubricAssessment {
     pub(crate) model: String,
     pub(crate) provider: String,
     /// Account llmfs actually resolved for this decision (pool failover aware).
-    pub(crate) actual_account: Option<String>,
+    pub(crate) provenance: DecisionProvenance,
     pub(crate) calibration: CalibrationKind,
     pub(crate) intent_aligned: PredicateScore,
     pub(crate) reversible: PredicateScore,
@@ -199,7 +200,10 @@ pub(crate) fn build_rubric_request(ctx: &RubricContext<'_>) -> DecisionRequest {
         },
     );
 
-    DecisionRequest::new(state, questions).with_instructions(RUBRIC_INSTRUCTIONS)
+    DecisionRequest::new(state, questions).with_instructions(format!(
+        "{RUBRIC_INSTRUCTIONS}\nApply this trusted operator reviewer policy:\n{}",
+        ctx.policy
+    ))
 }
 
 impl RubricAssessment {
@@ -232,7 +236,7 @@ impl RubricAssessment {
         Ok(Self {
             model: response.model.clone(),
             provider: response.provider.clone(),
-            actual_account: provenance.actual_account.clone(),
+            provenance: provenance.clone(),
             calibration: response.calibration,
             intent_aligned,
             reversible,
@@ -267,9 +271,9 @@ impl RubricAssessment {
             "calibration": self.calibration,
             "provider": self.provider,
             "model": self.model,
-            "actual_account": self.actual_account,
-            "actual_provider": self.provider,
-            "actual_model": self.model,
+            "actual_account": self.provenance.actual_account,
+            "actual_provider": self.provenance.actual_provider,
+            "actual_model": self.provenance.actual_model,
             "rubric": self.rubric_scores_json(),
             "system2": system2,
         })
@@ -281,9 +285,9 @@ impl RubricAssessment {
             "calibration": self.calibration,
             "provider": self.provider,
             "model": self.model,
-            "actual_account": self.actual_account,
-            "actual_provider": self.provider,
-            "actual_model": self.model,
+            "actual_account": self.provenance.actual_account,
+            "actual_provider": self.provenance.actual_provider,
+            "actual_model": self.provenance.actual_model,
             "escalation_reason": escalation_reason,
             "scores": self.rubric_scores_json(),
         })

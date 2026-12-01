@@ -9,26 +9,13 @@
 mod store;
 
 use super::connection::{
-    connection_profile, display_identifier, load_connections, run_connection_add,
-    run_connection_login, run_connection_logout, secret_store, validated_profile_id,
+    add_connection_profile, connection_profile, display_identifier, load_connections,
+    run_connection_add, run_connection_login, run_connection_logout, validated_profile_id,
 };
+use alan_agent_engine::LlmProvider;
+use alan_service_manager::{CredentialKind, ProtocolDriver, ProviderPreset, RoleTarget};
 use anyhow::{Context, Result};
-use store::{CooldownRecord, PoolDoc, RoleTargetDoc, RolesDoc, RoutingStore};
-
-const LLM_ROOT: &str = "/mnt/llm";
-
-/// Write a live `/mnt/llm` control command when the tree is mounted.
-fn live_ctl(path: &str, command: &str) -> bool {
-    let target = std::path::Path::new(path);
-    if !target.is_file() {
-        return false;
-    }
-    std::fs::write(target, command.as_bytes()).is_ok()
-}
-
-fn live_read(path: &str) -> Option<String> {
-    std::fs::read_to_string(path).ok()
-}
+use store::{CooldownRecord, PoolDoc, RoutingStore};
 
 fn unix_now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -100,15 +87,8 @@ pub async fn run_account_show(account_id: &str) -> Result<()> {
         );
     }
     let store = RoutingStore::open()?;
-    let model = profile.settings.get("model").cloned().unwrap_or_default();
     print_quota_summary(account_id, store.read_quotas().get(account_id));
     print_cooldown_summary(account_id, store.read_cooldowns().get(account_id));
-    if !model.is_empty() {
-        let live = format!("{LLM_ROOT}/accounts/{account_id}/quota");
-        if let Some(text) = live_read(&live) {
-            println!("live_quota: {}", one_line(&text));
-        }
-    }
     Ok(())
 }
 
@@ -120,40 +100,94 @@ pub async fn run_account_add(
     settings: &[String],
     make_default: bool,
 ) -> Result<()> {
-    run_connection_add(provider, account, label, None, settings, make_default).await
+    let Some(preset) = ProviderPreset::from_name(provider) else {
+        return run_connection_add(provider, account, label, None, settings, make_default).await;
+    };
+    let mut overrides = super::connection::parse_setting_pairs(settings)?;
+    let driver = overrides
+        .get("driver")
+        .map(|driver| driver.parse())
+        .transpose()?
+        .unwrap_or(preset.endpoints()[0].driver);
+    let base_url = preset.base_url(driver).with_context(|| {
+        format!(
+            "preset {} does not support driver {driver}",
+            preset.as_str()
+        )
+    })?;
+    let provider = match (preset, driver) {
+        (ProviderPreset::Chatgpt, _) => LlmProvider::Chatgpt,
+        (ProviderPreset::VertexGemini, _) => LlmProvider::GoogleGeminiGenerateContent,
+        (ProviderPreset::OpenRouter, ProtocolDriver::OpenAiChat) => LlmProvider::OpenRouter,
+        (ProviderPreset::Typesafe, _) => LlmProvider::TypesafeEvaluation,
+        (_, ProtocolDriver::OpenAiResponses) => LlmProvider::OpenAiResponses,
+        (ProviderPreset::OpenAi, ProtocolDriver::OpenAiChat) => LlmProvider::OpenAiChatCompletions,
+        (_, ProtocolDriver::OpenAiChat) => LlmProvider::OpenAiChatCompletionsCompatible,
+        (_, ProtocolDriver::AnthropicMessages) => LlmProvider::AnthropicMessages,
+        _ => anyhow::bail!(
+            "preset {} has no configured adapter for {driver}",
+            preset.as_str()
+        ),
+    };
+    if !matches!(
+        preset,
+        ProviderPreset::VertexGemini | ProviderPreset::Typesafe
+    ) {
+        overrides
+            .entry("base_url".into())
+            .or_insert_with(|| base_url.into());
+    }
+    overrides.insert("preset".into(), preset.as_str().into());
+    overrides.insert("driver".into(), driver.as_str().into());
+    let settings = alan_service_manager::normalize_profile_settings(provider, &overrides);
+    alan_service_manager::validate_profile_settings(provider, &settings)?;
+    let account = validated_profile_id(account.as_deref().unwrap_or(preset.as_str()))?;
+    add_connection_profile(
+        provider,
+        account,
+        label,
+        None,
+        settings,
+        "managed".into(),
+        make_default,
+    )
+    .await
 }
 
 /// Execute `alan account remove <account>`.
-pub async fn run_account_remove(account_id: &str) -> Result<()> {
+pub fn run_account_remove(account_id: &str) -> Result<()> {
     let account_id = validated_profile_id(account_id)?;
-    let (mut stores, mut connections) = load_connections().await?;
-    let profile = connections
-        .profiles
-        .remove(&account_id)
-        .ok_or_else(|| anyhow::anyhow!("Unknown account `{account_id}`"))?;
-    if connections.default_profile.as_deref() == Some(account_id.as_str()) {
-        connections.default_profile = None;
-    }
-    let credential_id = profile.credential_id.clone();
-    let mut removed_credential = false;
-    if let Some(credential_id) = credential_id.as_deref() {
-        let still_used = connections
-            .profiles
-            .values()
-            .any(|profile| profile.credential_id.as_deref() == Some(credential_id));
-        if !still_used {
-            connections.credentials.remove(credential_id);
-            removed_credential = true;
-        }
-    }
-    super::connection::save_connections(&mut stores, &connections).await?;
-    if removed_credential && let Some(credential_id) = credential_id.as_deref() {
-        let _ = secret_store(&stores)?.delete(credential_id);
-        if let Ok(auth) = alan_auth::AuthStorage::new(stores.managed_auth.clone()) {
-            let _ = auth.remove_chatgpt_auth(credential_id);
-            let _ = auth.remove_google_auth(credential_id);
-        }
-    }
+    let store = RoutingStore::open()?;
+    let host = alan_os_host::HostStorePaths::detect()?;
+    let removed_credential =
+        store
+            .bindings
+            .remove_account(&account_id, |credential_id, credential| {
+                let remove = || -> Result<()> {
+                    match credential.kind {
+                        CredentialKind::SecretString => {
+                            alan_os_host::SecretStore::from_directory(&host.credentials)?
+                                .delete(credential_id)?;
+                        }
+                        CredentialKind::ManagedOauth => {
+                            alan_auth::AuthStorage::new(host.managed_auth.clone())?
+                                .remove_chatgpt_auth(credential_id)?;
+                        }
+                        CredentialKind::AmbientCloudAuth => {
+                            alan_auth::AuthStorage::new(host.managed_auth.clone())?
+                                .remove_google_auth(credential_id)?;
+                        }
+                    }
+                    Ok(())
+                };
+                remove().map_err(|_| {
+                    // Store parse errors may quote credential material.
+                    anyhow::anyhow!(
+                        "remove Host credential for account {account_id}: {} store deletion failed",
+                        credential.kind.as_str(),
+                    )
+                })
+            })?;
     println!(
         "Removed account {} (credential {}).",
         display_identifier(&account_id),
@@ -201,33 +235,52 @@ pub async fn run_account_logout(account_id: &str) -> Result<()> {
 }
 
 /// Execute `alan account quota [<account>] [--refresh]`.
-pub fn run_account_quota(account_id: Option<String>, refresh: bool) -> Result<()> {
+pub async fn run_account_quota(account_id: Option<String>, refresh: bool) -> Result<()> {
     let store = RoutingStore::open()?;
     let quotas = store.read_quotas();
-    let ids = selected_ids(account_id, quotas.keys().cloned().collect());
     if refresh {
-        for id in &ids {
-            let path = format!("{LLM_ROOT}/accounts/{id}/ctl");
-            if live_ctl(&path, "refresh-quota\n") {
-                println!(
-                    "Requested live quota refresh for {}.",
-                    display_identifier(id)
-                );
-            } else {
-                println!(
-                    "Live quota refresh unavailable for {} ({} not mounted).",
-                    display_identifier(id),
-                    path
-                );
-            }
-        }
+        request_quota_refresh(account_id.as_deref()).await?;
     }
+    let ids = selected_ids(account_id, quotas.keys().cloned().collect());
     if ids.is_empty() {
         println!("No quota snapshots recorded.");
         return Ok(());
     }
     for id in ids {
         print_quota_summary(&id, quotas.get(&id));
+    }
+    Ok(())
+}
+
+async fn request_quota_refresh(account: Option<&str>) -> Result<()> {
+    if std::env::var_os(super::host::INSTANCE_RUNTIME_DIR_ENV).is_none() {
+        println!(
+            "Live quota refresh requires a selected Alan instance. Showing recorded snapshots."
+        );
+        return Ok(());
+    }
+    let paths = super::host::explicit_instance_paths()?;
+    let root = alan_os_host::LocalAttachment::new(paths)
+        .connect()
+        .await?
+        .root;
+    let shell = alan_shell::Shell::new(root);
+    let ids = match account {
+        Some(id) => vec![validated_profile_id(id)?],
+        None => shell.ls("/mnt/llm/accounts").await?,
+    };
+    for id in ids {
+        let id = validated_profile_id(&id)?;
+        shell
+            .write(&format!("/mnt/llm/accounts/{id}/ctl"), b"refresh-quota\n")
+            .await
+            .with_context(|| {
+                format!("request live quota refresh for {}", display_identifier(&id))
+            })?;
+        println!(
+            "Requested live quota refresh for {}.",
+            display_identifier(&id)
+        );
     }
     Ok(())
 }
@@ -241,31 +294,13 @@ pub fn run_account_cooldown(account_id: Option<String>, clear: bool) -> Result<(
             Some(id) => vec![validated_profile_id(id)?],
             None => records.keys().cloned().collect(),
         };
-        let offline: Vec<_> = ids
-            .iter()
-            .filter(|id| !live_ctl(&format!("{LLM_ROOT}/accounts/{id}/ctl"), "clear-cooldown\n"))
-            .cloned()
-            .collect();
         let bindings = alan_os_host::SystemStorePaths::detect()?.connection_bindings()?;
-        let removed = bindings.clear_runtime_cooldowns(&offline)?;
-        if let Some(id) = account_id.as_deref() {
-            let live = offline.is_empty();
-            println!(
-                "Cleared cooldown for {} (recorded={}, live={}).",
-                display_identifier(id),
-                if live {
-                    records.contains_key(id)
-                } else {
-                    !removed.is_empty()
-                },
-                live
-            );
-        } else {
-            println!(
-                "Cleared {} recorded cooldown(s).",
-                ids.len() - offline.len() + removed.len()
-            );
-        }
+        let removed = bindings.clear_runtime_cooldowns(&ids)?;
+        println!(
+            "Recorded cooldown clear for {} account(s) ({} active record(s) removed).",
+            ids.len(),
+            removed.len()
+        );
         return Ok(());
     }
     let ids: Vec<String> = match account_id {
@@ -363,14 +398,9 @@ fn print_cooldown_summary(account_id: &str, record: Option<&CooldownRecord>) {
 
 fn json_number(value: Option<&serde_json::Value>) -> String {
     value
-        .and_then(serde_json::Value::as_f64)
-        .map(|number| format!("{number:.0}"))
+        .and_then(serde_json::Value::as_number)
+        .map(ToString::to_string)
         .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn one_line(text: &str) -> String {
-    let trimmed = text.trim();
-    trimmed.chars().take(200).collect()
 }
 
 fn selected_ids(requested: Option<String>, known: Vec<String>) -> Vec<String> {
@@ -416,9 +446,6 @@ pub fn run_pool_show(pool_id: &str) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("Unknown routing pool `{pool_id}`"))?;
     print_pool(&pool);
     print_affinity(&store, pool_id);
-    if let Some(status) = live_read(&format!("{LLM_ROOT}/pools/{pool_id}/status")) {
-        println!("live_status: {}", one_line(&status));
-    }
     Ok(())
 }
 
@@ -457,25 +484,15 @@ pub fn run_pool_pin(pool_id: &str, account: &str) -> Result<()> {
         pool.candidates.iter().any(|c| c.account == account),
         "Account `{account}` is not a candidate of pool `{pool_id}`"
     );
-    let mut affinity = store.read_affinity();
-    affinity.version = 1;
-    let entry = affinity.pools.entry(pool_id.to_string()).or_default();
-    entry.pin = Some(account.to_string());
-    entry.updated_by = Some("alan pool pin".to_string());
-    store.write_affinity(&affinity)?;
-    let live = live_ctl(
-        &format!("{LLM_ROOT}/pools/{pool_id}/ctl"),
-        &format!("pin {account}\n"),
-    );
+    store.edit_affinity(|affinity| {
+        let entry = affinity.pools.entry(pool_id.to_string()).or_default();
+        entry.pin = Some(account.to_string());
+        entry.updated_by = Some("alan pool pin".into());
+    })?;
     println!(
-        "Pinned pool {} to {}{}",
+        "Recorded pin for pool {} to {}. New instances load it at startup.",
         display_identifier(pool_id),
-        display_identifier(account),
-        if live {
-            " (live applied)"
-        } else {
-            " (recorded; applies on next live refresh)"
-        }
+        display_identifier(account)
     );
     Ok(())
 }
@@ -484,21 +501,14 @@ pub fn run_pool_pin(pool_id: &str, account: &str) -> Result<()> {
 pub fn run_pool_unpin(pool_id: &str) -> Result<()> {
     let store = RoutingStore::open()?;
     ensure_pool(&store, pool_id)?;
-    let mut affinity = store.read_affinity();
-    affinity.version = 1;
-    let entry = affinity.pools.entry(pool_id.to_string()).or_default();
-    entry.pin = None;
-    entry.updated_by = Some("alan pool unpin".to_string());
-    store.write_affinity(&affinity)?;
-    let live = live_ctl(&format!("{LLM_ROOT}/pools/{pool_id}/ctl"), "unpin\n");
+    store.edit_affinity(|affinity| {
+        let entry = affinity.pools.entry(pool_id.to_string()).or_default();
+        entry.pin = None;
+        entry.updated_by = Some("alan pool unpin".into());
+    })?;
     println!(
-        "Unpinned pool {}{}",
-        display_identifier(pool_id),
-        if live {
-            " (live applied)"
-        } else {
-            " (recorded; applies on next live refresh)"
-        }
+        "Recorded unpin for pool {}. New instances load it at startup.",
+        display_identifier(pool_id)
     );
     Ok(())
 }
@@ -507,22 +517,12 @@ pub fn run_pool_unpin(pool_id: &str) -> Result<()> {
 pub fn run_pool_clear_affinity(pool_id: &str) -> Result<()> {
     let store = RoutingStore::open()?;
     ensure_pool(&store, pool_id)?;
-    let mut affinity = store.read_affinity();
-    affinity.version = 1;
-    affinity.pools.remove(pool_id);
-    store.write_affinity(&affinity)?;
-    let live = live_ctl(
-        &format!("{LLM_ROOT}/pools/{pool_id}/ctl"),
-        "clear-affinity\n",
-    );
+    store.edit_affinity(|affinity| {
+        affinity.pools.remove(pool_id);
+    })?;
     println!(
-        "Cleared affinity for pool {}{}",
-        display_identifier(pool_id),
-        if live {
-            " (live applied)"
-        } else {
-            " (recorded; applies on next live refresh)"
-        }
+        "Cleared recorded affinity for pool {}. New instances load it at startup.",
+        display_identifier(pool_id)
     );
     Ok(())
 }
@@ -539,11 +539,23 @@ fn ensure_pool(store: &RoutingStore, pool_id: &str) -> Result<()> {
 // Roles
 // ---------------------------------------------------------------------------
 
+fn role_target<'a>(
+    roles: &'a alan_service_manager::RolesFile,
+    role: &str,
+) -> Option<&'a RoleTarget> {
+    match role {
+        "default" => roles.default.as_ref(),
+        "system1" => roles.system1.as_ref(),
+        "system2" => roles.system2.as_ref(),
+        _ => None,
+    }
+}
+
 /// Execute `alan role list`.
 pub fn run_role_list() -> Result<()> {
-    let roles = RoutingStore::open()?.read_roles();
+    let roles = RoutingStore::open()?.read_roles()?;
     for role in store::ROLES {
-        match roles.get(role) {
+        match role_target(&roles, role) {
             Some(target) => println!("{role}: {}", target.target),
             None => println!("{role}: (unbound)"),
         }
@@ -557,28 +569,16 @@ pub fn run_role_set(role: &str, target: &str) -> Result<()> {
     anyhow::ensure!(!target.is_empty(), "role target must not be empty");
     let store = RoutingStore::open()?;
     let normalized = validate_role_target(&store, target)?;
-    let path = store.roles_path();
-    let mut roles = store.read_roles();
-    roles.version = 1;
-    roles.set(role, Some(RoleTargetDoc { target: normalized }))?;
-    store
-        .write_roles(&roles)
-        .with_context(|| format!("write {}", path.display()))?;
-    println!("Bound role `{role}` -> {target}");
+    store.set_role(role, Some(RoleTarget { target: normalized }))?;
+    println!("Recorded role `{role}` -> {target} for new instances.");
     Ok(())
 }
 
 /// Execute `alan role clear <role>`.
 pub fn run_role_clear(role: &str) -> Result<()> {
     let store = RoutingStore::open()?;
-    let path = store.roles_path();
-    let mut roles: RolesDoc = store.read_roles();
-    roles.version = 1;
-    roles.set(role, None)?;
-    store
-        .write_roles(&roles)
-        .with_context(|| format!("write {}", path.display()))?;
-    println!("Cleared role `{role}` (capability withheld)");
+    store.set_role(role, None)?;
+    println!("Cleared recorded role `{role}`. New instances withhold this capability.");
     Ok(())
 }
 
@@ -595,11 +595,7 @@ fn validate_role_target(store: &RoutingStore, target: &str) -> Result<String> {
             store.read_account(account)?.is_some(),
             "Unknown account `{account}` for role target"
         );
-        return Ok(if model.contains('/') {
-            alan_service_manager::RoleTarget::account_call(account, model).target
-        } else {
-            target.to_string()
-        });
+        return Ok(RoleTarget::account_call_from_path(account, model).target);
     }
     if let Some(pool) = target.strip_prefix("pools/") {
         anyhow::ensure!(
@@ -618,8 +614,8 @@ fn validate_role_target(store: &RoutingStore, target: &str) -> Result<String> {
 /// Execute `alan role show <role>` for one binding.
 pub fn run_role_show(role: &str) -> Result<()> {
     let store = RoutingStore::open()?;
-    let roles = store.read_roles();
-    match roles.get(role) {
+    let roles = store.read_roles()?;
+    match role_target(&roles, role) {
         Some(target) => println!("{role}: {}", target.target),
         None => println!("{role}: (unbound)"),
     }

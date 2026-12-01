@@ -68,6 +68,9 @@ fn pending_publication_blocks_data_commands_before_any_store_is_opened() {
         vec!["connection", "list"],
         vec!["connection", "current"],
         vec!["connection", "logout", "main"],
+        vec!["role", "clear", "default"],
+        vec!["pool", "unpin", "coding"],
+        vec!["account", "cooldown", "--clear"],
         vec!["host", "legacy-state", "cleanup", "--from", "stable"],
     ] {
         let output = fixture.command().args(&args).output().unwrap();

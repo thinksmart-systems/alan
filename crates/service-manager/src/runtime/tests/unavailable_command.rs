@@ -324,6 +324,7 @@ async fn unconfigured_boot_reports_none_root_model_and_publishes_no_fake_fallbac
         service: manager.connection(),
         profile: "default".into(),
         namespace: alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new()),
+        role_mounts: None,
         evaluator: None,
         guardian_profile: None,
         smart_evaluator_profile: None,

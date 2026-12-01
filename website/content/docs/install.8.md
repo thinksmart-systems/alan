@@ -31,7 +31,7 @@ and starts no background services.
 After installing:
 
 ```text
-alan login    # chatgpt, openrouter, vertex, magpie or openai
+alan login    # chatgpt, openrouter, vertex or openai
 alan          # launch the foreground alan9 TUI
 ```
 

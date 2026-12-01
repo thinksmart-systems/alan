@@ -323,6 +323,7 @@ async fn run_file_backed_graphics_child() -> Result<()> {
         }),
         active: None,
         catalog: None,
+        last_generation: None,
         admitted: Vec::new(),
     };
     shell

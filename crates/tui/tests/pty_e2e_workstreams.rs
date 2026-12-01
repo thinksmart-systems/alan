@@ -191,6 +191,7 @@ async fn init_agent_ui(shell: &Shell, owner: &str, process_path: &str, model: &s
         }),
         active: None,
         catalog: None,
+        last_generation: None,
         admitted: Vec::new(),
     };
     shell

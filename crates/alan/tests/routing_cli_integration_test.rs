@@ -118,7 +118,7 @@ fn account_quota_and_cooldown_are_inspectable_and_clearable() {
                 "captured_at_unix": 1_900_000_000,
                 "availability": "reported",
                 "windows": [{"id": "5h", "unit": "tokens", "remaining": 100.0, "resets_at_unix": 1_900_000_100}],
-                "balance": {"kind": "unknown"}
+                "balance": {"kind": "reported", "amount": 0.004, "currency": "USD"}
             }
         })
         .to_string(),
@@ -137,13 +137,22 @@ fn account_quota_and_cooldown_are_inspectable_and_clearable() {
     let quota = ok(&home, &xdg, &["account", "quota", "acc1"]);
     assert!(quota.contains("quota reported"), "{quota}");
     assert!(quota.contains("window 5h"), "{quota}");
-    assert!(quota.contains("balance: unknown"), "{quota}");
+    assert!(quota.contains("balance: 0.004 USD"), "{quota}");
+    let offline = ok(&home, &xdg, &["account", "quota", "acc1", "--refresh"]);
+    assert!(
+        offline.contains("requires a selected Alan instance"),
+        "{offline}"
+    );
+    assert!(offline.contains("balance: 0.004 USD"), "{offline}");
 
     let cooldown = ok(&home, &xdg, &["account", "cooldown", "acc1"]);
     assert!(cooldown.contains("kind=rate_limited"), "{cooldown}");
 
     let cleared = ok(&home, &xdg, &["account", "cooldown", "acc1", "--clear"]);
-    assert!(cleared.contains("Cleared cooldown for acc1"), "{cleared}");
+    assert!(
+        cleared.contains("Recorded cooldown clear for 1 account(s)"),
+        "{cleared}"
+    );
     let after = ok(&home, &xdg, &["account", "cooldown", "acc1"]);
     assert!(after.contains("no active cooldown"), "{after}");
 }
@@ -170,7 +179,10 @@ fn pool_pin_unpin_and_clear_affinity_persist_operator_intent() {
     assert!(show.contains("sticky: acc1"), "{show}");
 
     let pinned = ok(&home, &xdg, &["pool", "pin", "coding", "acc1"]);
-    assert!(pinned.contains("Pinned pool coding to acc1"), "{pinned}");
+    assert!(
+        pinned.contains("Recorded pin for pool coding to acc1"),
+        "{pinned}"
+    );
     let affinity: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(connections.join("runtime/affinity.json")).unwrap(),
     )
@@ -179,7 +191,10 @@ fn pool_pin_unpin_and_clear_affinity_persist_operator_intent() {
     assert_eq!(affinity["pools"]["coding"]["sticky"], "acc1");
 
     let unpinned = ok(&home, &xdg, &["pool", "unpin", "coding"]);
-    assert!(unpinned.contains("Unpinned pool coding"), "{unpinned}");
+    assert!(
+        unpinned.contains("Recorded unpin for pool coding"),
+        "{unpinned}"
+    );
     let affinity: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(connections.join("runtime/affinity.json")).unwrap(),
     )
@@ -189,7 +204,7 @@ fn pool_pin_unpin_and_clear_affinity_persist_operator_intent() {
 
     let cleared = ok(&home, &xdg, &["pool", "clear-affinity", "coding"]);
     assert!(
-        cleared.contains("Cleared affinity for pool coding"),
+        cleared.contains("Cleared recorded affinity for pool coding"),
         "{cleared}"
     );
     let affinity: serde_json::Value = serde_json::from_str(
@@ -214,7 +229,7 @@ fn role_set_list_show_and_clear_round_trip() {
 
     let bound = ok(&home, &xdg, &["role", "set", "system1", "pools/coding"]);
     assert!(
-        bound.contains("Bound role `system1` -> pools/coding"),
+        bound.contains("Recorded role `system1` -> pools/coding"),
         "{bound}"
     );
     let listed = ok(&home, &xdg, &["role", "list"]);
@@ -224,7 +239,10 @@ fn role_set_list_show_and_clear_round_trip() {
     assert!(shown.contains("system1: pools/coding"), "{shown}");
 
     let cleared = ok(&home, &xdg, &["role", "clear", "system1"]);
-    assert!(cleared.contains("Cleared role `system1`"), "{cleared}");
+    assert!(
+        cleared.contains("Cleared recorded role `system1`"),
+        "{cleared}"
+    );
     let listed = ok(&home, &xdg, &["role", "list"]);
     assert!(listed.contains("system1: (unbound)"), "{listed}");
 
@@ -287,4 +305,76 @@ fn login_rejects_conflicting_account_and_profile_flags() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[test]
+fn account_add_persists_canonical_preset_and_driver_for_each_first_party_preset() {
+    use alan_llm::routing::ProviderPreset;
+    let (_temp, home, xdg, connections) = fixture();
+    for preset in ProviderPreset::ALL {
+        let id = preset.as_str();
+        ok(&home, &xdg, &["account", "add", id, "--account", id]);
+        let document =
+            std::fs::read_to_string(connections.join(format!("accounts/{id}.toml"))).unwrap();
+        let account: toml::Value = toml::from_str(&document).unwrap();
+        let settings = &account["profile"]["settings"];
+        assert_eq!(settings["preset"].as_str(), Some(id));
+        assert_eq!(
+            settings["driver"].as_str(),
+            Some(preset.endpoints()[0].driver.as_str())
+        );
+    }
+}
+
+#[test]
+fn account_remove_keeps_metadata_when_host_delete_fails_and_can_retry() {
+    let (_temp, home, xdg, connections) = fixture();
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "openai", "--account", "retryable"],
+    );
+    let data = detected_data_dir(&home, &xdg);
+    let host = alan_os_host::HostStorePaths::from_data_dir(&data).unwrap();
+    let store = alan_os_host::SecretStore::from_directory(&host.credentials).unwrap();
+    store.save("retryable", "fake-retry-credential").unwrap();
+    let path = host.credentials.join("secrets.toml");
+    let original = std::fs::read(&path).unwrap();
+    let malformed_marker = "fake-credential-in-a-malformed-line";
+    std::fs::write(&path, format!("[{malformed_marker}")).unwrap();
+
+    let failed = alan(&home, &xdg, &["account", "remove", "retryable"]);
+    assert!(!failed.status.success());
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(error.contains("remove Host credential"));
+    assert!(!error.contains(malformed_marker));
+    assert!(connections.join("accounts/retryable.toml").is_file());
+    std::fs::write(path, original).unwrap();
+    ok(&home, &xdg, &["account", "remove", "retryable"]);
+    assert!(store.load("retryable").unwrap().is_none());
+    assert!(!connections.join("accounts/retryable.toml").exists());
+}
+
+#[test]
+fn account_remove_preserves_oauth_metadata_if_host_auth_store_is_unreadable() {
+    let (_temp, home, xdg, connections) = fixture();
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "chatgpt", "--account", "retry-oauth"],
+    );
+    let data = detected_data_dir(&home, &xdg);
+    let host = alan_os_host::HostStorePaths::from_data_dir(&data).unwrap();
+    std::fs::create_dir_all(host.managed_auth.parent().unwrap()).unwrap();
+    std::fs::write(&host.managed_auth, "{broken").unwrap();
+    let failed = alan(&home, &xdg, &["account", "remove", "retry-oauth"]);
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("managed_oauth store deletion failed")
+    );
+    assert!(connections.join("accounts/retry-oauth.toml").is_file());
+
+    std::fs::write(&host.managed_auth, r#"{"version":2}"#).unwrap();
+    ok(&home, &xdg, &["account", "remove", "retry-oauth"]);
+    assert!(!connections.join("accounts/retry-oauth.toml").exists());
 }
