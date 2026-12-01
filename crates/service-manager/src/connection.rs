@@ -416,17 +416,32 @@ impl ConnectionService {
         });
         drop(callables);
         self.refresh_callables().await;
-        if let Some(store) = &self.store {
-            for (pool, affinity) in store.read_affinity()?.pools {
-                llmfs.restore_pool_affinity(
-                    &pool,
-                    affinity.pin.as_deref(),
-                    affinity.sticky.as_deref(),
-                );
+        self.restore_runtime_state().await?;
+        self.start_quota_worker(llmfs);
+        Ok(())
+    }
+
+    async fn restore_runtime_state(&self) -> Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        {
+            let callables = self.callables.lock().await;
+            if let Some(registry) = callables.as_ref() {
+                let pools = store.read_pools()?;
+                let affinity = store.read_affinity()?;
+                for pool in pools.keys() {
+                    let saved = affinity.pools.get(pool);
+                    registry.llmfs.restore_pool_affinity(
+                        pool,
+                        saved.and_then(|entry| entry.pin.as_deref()),
+                        saved.and_then(|entry| entry.sticky.as_deref()),
+                    );
+                }
             }
         }
+        self.restore_runtime_quotas().await;
         self.restore_runtime_cooldowns().await;
-        self.start_quota_worker(llmfs);
         Ok(())
     }
 
@@ -482,6 +497,7 @@ impl ConnectionService {
             }
         }
         self.refresh().await?;
+        self.restore_runtime_state().await?;
         self.schedule_quota_refresh();
         Ok(())
     }

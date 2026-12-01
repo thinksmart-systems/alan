@@ -6,15 +6,17 @@
 //! only `AccountQuotaSnapshot::to_json()` (already redacted) and failure-kind
 //! names are written.
 //!
-//! Quotas are persisted for inspection; cooldowns are also *restored* into
-//! `LlmFs` on boot so a restart keeps routing away from still-cooling accounts.
+//! Startup and reload restore persisted quotas and active cooldowns into `LlmFs`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use alan_llm::ProviderFailureKind;
-use alan_llm::quota::{AccountQuotaSnapshot, HttpQuotaProbe, QuotaProbe};
+use alan_llm::quota::{
+    AccountQuotaSnapshot, BalanceInfo, HttpQuotaProbe, QuotaAvailability, QuotaProbe, QuotaUnit,
+    QuotaWindow,
+};
 use alan_llm::routing::{PresetQuotaStrategy, ProviderPreset};
 use alan_llmfs::RuntimeCommand;
 use anyhow::{Context, Result, ensure};
@@ -60,6 +62,19 @@ impl QuotaRefresher {
         persist_records(self.store.as_ref(), records)
     }
 
+    /// Restore persisted quota snapshots and count the live accounts updated.
+    pub(crate) fn restore_quotas(&self) -> usize {
+        let mut restored = 0;
+        for (account, value) in self.persisted_quotas() {
+            if let Some(snapshot) = quota_snapshot_from_json(&value)
+                && self.llmfs.set_account_quota(&account, Some(snapshot))
+            {
+                restored += 1;
+            }
+        }
+        restored
+    }
+
     /// Restore persisted cooldowns into `LlmFs` so restarts honor them.
     ///
     /// Only still-active cooldowns (future `until_unix`) are reapplied; expired
@@ -96,14 +111,18 @@ impl QuotaRefresher {
             .map(ConnectionStore::read_quotas)
             .unwrap_or_default()
     }
-
-    /// Restore persisted cooldown state and return the refreshed quota records.
-    pub(crate) fn restore(&self) -> usize {
-        self.restore_cooldowns()
-    }
 }
 
 impl crate::connection::ConnectionService {
+    /// Restore durable quota snapshots into the live account files.
+    pub async fn restore_runtime_quotas(&self) -> usize {
+        let callables = self.callables.lock().await;
+        let Some(registry) = callables.as_ref() else {
+            return 0;
+        };
+        QuotaRefresher::new(self.store.clone(), registry.llmfs.clone()).restore_quotas()
+    }
+
     /// Restore runtime cooldown state from `<connections>/runtime/` and project it
     /// into the live `/mnt/llm` tree. Returns the number of active cooldowns
     /// restored (0 when this service has no durable store or registry).
@@ -112,7 +131,7 @@ impl crate::connection::ConnectionService {
         let Some(registry) = callables.as_ref() else {
             return 0;
         };
-        QuotaRefresher::new(self.store.clone(), registry.llmfs.clone()).restore()
+        QuotaRefresher::new(self.store.clone(), registry.llmfs.clone()).restore_cooldowns()
     }
 
     /// Record a fresh account quota snapshot: persist it under `runtime/quotas.json`
@@ -143,6 +162,48 @@ impl crate::connection::ConnectionService {
         QuotaRefresher::new(self.store.clone(), Arc::new(alan_llmfs::LlmFs::new()))
             .persisted_quotas()
     }
+}
+
+fn quota_snapshot_from_json(value: &serde_json::Value) -> Option<AccountQuotaSnapshot> {
+    let preset = ProviderPreset::from_name(value["preset"].as_str()?)?;
+    let captured_at_unix = value["captured_at_unix"].as_i64()?;
+    let availability = match value["availability"].as_str()? {
+        "reported" => QuotaAvailability::Reported,
+        "unknown" => QuotaAvailability::Unknown,
+        "unavailable" => QuotaAvailability::Unavailable,
+        _ => return None,
+    };
+    let windows = value["windows"]
+        .as_array()?
+        .iter()
+        .map(|window| {
+            Some(QuotaWindow {
+                id: window["id"].as_str()?.into(),
+                unit: QuotaUnit::from_name(window["unit"].as_str()?),
+                limit: window["limit"].as_f64(),
+                used: window["used"].as_f64(),
+                remaining: window["remaining"].as_f64(),
+                resets_at_unix: window["resets_at_unix"].as_i64(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let balance = &value["balance"];
+    let balance = match balance["kind"].as_str()? {
+        "none" => BalanceInfo::None,
+        "unknown" => BalanceInfo::Unknown,
+        "reported" => BalanceInfo::Reported {
+            amount: balance["amount"].as_f64()?,
+            currency: balance["currency"].as_str().map(str::to_owned),
+        },
+        _ => return None,
+    };
+    Some(AccountQuotaSnapshot {
+        preset,
+        captured_at_unix,
+        windows,
+        balance,
+        availability,
+    })
 }
 
 fn persist_records(

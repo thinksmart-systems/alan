@@ -436,6 +436,54 @@ impl crate::LlmClientFactory for MissingQuotaCredential {
 }
 
 #[tokio::test]
+async fn startup_and_reload_project_durable_quotas_into_live_accounts() {
+    const ACCOUNT: &str = "openrouter-main";
+    const QUOTA: &str = "/mnt/llm/accounts/openrouter-main/quota";
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    openrouter_connections()
+        .save_to_path(&bindings.metadata_path)
+        .unwrap();
+    let service = crate::ConnectionService::open(&bindings).unwrap();
+    let store = store_for(&temp);
+    let before = AccountQuotaSnapshot::unavailable(ProviderPreset::OpenRouter).to_json();
+    store.record_quota(ACCOUNT, before.clone()).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(MissingQuotaCredential::default()),
+            alan_agent_engine::Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_llmfs_json(&llmfs, QUOTA).await["quota"], before);
+
+    let fresh = AccountQuotaSnapshot {
+        captured_at_unix: 1_800_000_000,
+        ..AccountQuotaSnapshot::reported(
+            ProviderPreset::OpenRouter,
+            vec![QuotaWindow {
+                id: "window".into(),
+                unit: QuotaUnit::Requests,
+                limit: Some(500.0),
+                used: Some(120.0),
+                remaining: None,
+                resets_at_unix: Some(1_800_001_000),
+            }],
+            BalanceInfo::reported(18.25, "USD"),
+        )
+    }
+    .to_json();
+    store.record_quota(ACCOUNT, fresh.clone()).unwrap();
+    assert_eq!(read_llmfs_json(&llmfs, QUOTA).await["quota"], before);
+
+    service.reload_connections().await.unwrap();
+    assert_eq!(read_llmfs_json(&llmfs, QUOTA).await["quota"], fresh);
+}
+
+#[tokio::test]
 async fn worker_checks_quota_at_start_and_reload_and_skips_missing_credentials() {
     let temp = tempfile::tempdir().unwrap();
     let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();

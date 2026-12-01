@@ -35,10 +35,7 @@ async fn handle_routing_control(
     control: RoutingControl,
     reload: impl AsyncFnOnce() -> Result<()>,
 ) -> Result<RoutingResult> {
-    let should_reload = !matches!(
-        control,
-        RoutingControl::Overview | RoutingControl::RefreshQuotas { .. }
-    );
+    let should_reload = !matches!(control, RoutingControl::Overview);
     let notice = match control {
         RoutingControl::Overview => None,
         RoutingControl::RefreshQuotas { account } => {
@@ -318,6 +315,7 @@ mod tests {
         let result = request(removed.clone()).await.unwrap();
         assert!(result.overview.pools.is_empty());
         assert!(request(removed).await.is_err());
+        assert_eq!(reloads.get(), 9);
 
         let refreshed = request(RoutingControl::RefreshQuotas {
             account: Some("work".into()),
@@ -333,6 +331,6 @@ mod tests {
             "unknown"
         );
         assert_eq!(store.read_quotas()["work"]["availability"], "unknown");
-        assert_eq!(reloads.get(), 9);
+        assert_eq!(reloads.get(), 10);
     }
 }

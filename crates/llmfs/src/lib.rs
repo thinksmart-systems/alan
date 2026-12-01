@@ -630,20 +630,30 @@ impl LlmFs {
         self.register_pool(name, rules);
     }
 
-    /// Restore saved affinity for candidates still present in the pool.
+    /// Reconcile saved affinity for candidates still present in the pool.
     pub fn restore_pool_affinity(&self, name: &str, pin: Option<&str>, sticky: Option<&str>) {
+        let mut state = self.state.lock().unwrap();
         let Some(pool) = self.shared.pool(name) else {
             return;
         };
         let rules = pool.rules();
         let is_candidate =
             |account: &&str| rules.candidates.iter().any(|item| item.account == *account);
-        if let Some(account) = pin.filter(is_candidate) {
+        let pin = pin.filter(is_candidate);
+        let sticky = sticky.filter(is_candidate);
+        if self.shared.affinity.pin_of(name).as_deref() == pin
+            && self.shared.affinity.sticky(name).as_deref() == sticky
+        {
+            return;
+        }
+        self.shared.affinity.clear(name);
+        if let Some(account) = pin {
             self.shared.affinity.pin(name, account);
         }
-        if let Some(account) = sticky.filter(is_candidate) {
+        if let Some(account) = sticky {
             self.shared.affinity.set_sticky(name, account);
         }
+        state.listing_version = state.listing_version.wrapping_add(1);
     }
 
     /// Remove an account and its callables.

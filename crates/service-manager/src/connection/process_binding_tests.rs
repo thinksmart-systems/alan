@@ -4,6 +4,9 @@ use super::*;
 use crate::connection::process_binding::ProcessConnection;
 use alan_agent_engine::runtime::model_binding::ConnectionAuthority;
 
+#[path = "process_binding_tests/pool_capture.rs"]
+mod pool_capture;
+
 #[tokio::test]
 async fn managed_none_catalog_exact_restore_preserves_full_authority() {
     for provider in [
@@ -680,72 +683,32 @@ async fn unconfigured_isolated_store_captures_its_injected_connection() {
 }
 
 #[tokio::test]
-async fn default_pool_capture_is_exact_and_withholding_does_not_use_the_launch_profile() {
-    use crate::connection::roles::RoleMounts;
-    use crate::connection::store::{PoolCandidate, PoolFile, RoleTarget};
-    use alan_kernel::{Access, LiveNamespace, Namespace};
+async fn connection_reload_reconciles_live_pool_affinity() {
+    use super::catalog_tests::add_login_profile;
+    use crate::{PoolCandidate, PoolFile};
 
     let temp = tempfile::tempdir().unwrap();
     let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
-    let service = ConnectionService::open(&bindings).unwrap();
-    let mut connections = service.metadata();
-    connections.profiles.insert("legacy".into(), profile());
-    connections.profiles.insert("routed".into(), profile());
-    connections.credentials.insert(
-        "openai-main".into(),
-        crate::connection_profile::ConnectionCredential {
-            kind: crate::connection_profile::CredentialKind::SecretString,
-            provider_family: ProviderId::OpenAiResponses,
-            label: "test credential".into(),
-            backend: "host_credential_store".into(),
-        },
-    );
-    service
-        .apply(ConnectionCommand::ReplaceMetadata {
-            expected: service.metadata().fingerprint().unwrap(),
-            connections,
-        })
-        .await
-        .unwrap();
-
-    let pool = |account: &str| PoolFile {
-        version: 1,
-        id: "coding".into(),
-        strategy: "ordered".into(),
-        candidates: vec![PoolCandidate {
-            account: account.into(),
-            model: "gpt-5.4".into(),
-        }],
-        cross_model_fallback: false,
-    };
-    let mut invalid = pool("routed");
-    invalid.candidates.clear();
-    assert!(bindings.upsert_pool(invalid).is_err());
-    for strategy in ["invalid", "round_robin"] {
-        let mut invalid = pool("routed");
-        invalid.strategy = strategy.into();
-        assert!(bindings.upsert_pool(invalid).is_err());
+    let mut connections = ConnectionsFile::default();
+    for id in ["primary", "backup"] {
+        add_login_profile(&mut connections, id, ProviderId::OpenAiResponses, Some(id));
     }
-    let mut calibrated = pool("routed");
-    calibrated.strategy = "calibrated_first".into();
-    bindings.upsert_pool(calibrated.clone()).unwrap();
-    let store = service.store.as_ref().unwrap();
-    assert_eq!(store.read_pools().unwrap()["coding"], calibrated);
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+    let service = ConnectionService::open(&bindings).unwrap();
     bindings
-        .set_role(
-            "default",
-            Some(RoleTarget {
-                target: "pools/coding".into(),
-            }),
-        )
+        .upsert_pool(PoolFile {
+            version: 1,
+            id: "coding".into(),
+            strategy: "ordered".into(),
+            candidates: ["primary", "backup"]
+                .map(|account| PoolCandidate {
+                    account: account.into(),
+                    model: "gpt-5.4".into(),
+                })
+                .to_vec(),
+            cross_model_fallback: false,
+        })
         .unwrap();
-    assert!(
-        bindings
-            .remove_pool("coding")
-            .unwrap_err()
-            .to_string()
-            .contains("default")
-    );
     let llmfs = Arc::new(alan_llmfs::LlmFs::new());
     service
         .attach_callable_registry(
@@ -756,74 +719,32 @@ async fn default_pool_capture_is_exact_and_withholding_does_not_use_the_launch_p
         )
         .await
         .unwrap();
+    let shell = Shell::new(InProcessTransport::new(llmfs));
 
-    let namespace = LiveNamespace::new(Namespace::new());
-    namespace.mount(
-        "/mnt/llm",
-        InProcessTransport::new(llmfs.clone()),
-        Access::ReadWrite,
-    );
-    let mounts = RoleMounts::root(llmfs.clone(), &service.role_bindings());
-    mounts.mount(&namespace);
-    let mut authority = ProcessConnection {
-        service: service.clone(),
-        profile: "legacy".into(),
-        namespace: namespace.clone(),
-        role_mounts: Some(Arc::new(std::sync::Mutex::new(mounts))),
-        evaluator: None,
-        guardian_profile: None,
-        smart_evaluator_profile: None,
-        allow_profile_switch: true,
-        selected_profile: std::sync::Mutex::new(None),
-    };
-    let initial = authority.capture_initial().await.unwrap().unwrap();
-    let admitted = authority
-        .capture_admitted(Some(&initial))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(admitted.identity.profile, "coding");
-    assert_eq!(admitted.identity.provider, "pool");
-    assert_eq!(admitted.connection, "/mnt/llm/default");
-    assert_eq!(
-        authority
-            .restore(&admitted.identity)
-            .await
-            .unwrap()
-            .identity,
-        admitted.identity
-    );
-
-    bindings.upsert_pool(pool("legacy")).unwrap();
-    let new = authority
-        .capture_admitted(Some(&initial))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(new.identity.revision, admitted.identity.revision);
-    let admitted_shell = Shell::new(admitted.root);
-    let rules: serde_json::Value =
-        serde_json::from_slice(&admitted_shell.cat("/mnt/llm/default/rules").await.unwrap())
+    for (pin, sticky) in [
+        (Some("backup"), Some("primary")),
+        (None, Some("primary")),
+        (Some("backup"), Some("primary")),
+        (None, None),
+    ] {
+        bindings
+            .edit_affinity(|doc| {
+                if let Some(sticky) = sticky {
+                    let entry = doc.pools.entry("coding".into()).or_default();
+                    entry.pin = pin.map(str::to_owned);
+                    entry.sticky = Some(sticky.into());
+                } else {
+                    doc.pools.remove("coding");
+                }
+            })
             .unwrap();
-    assert_eq!(rules["strategy"], "calibrated_first");
-    assert_eq!(rules["candidates"][0]["account"], "routed");
-    assert!(authority.restore(&admitted.identity).await.is_err());
-
-    bindings.set_role("default", None).unwrap();
-    assert!(bindings.remove_pool("coding").unwrap());
-    assert!(!bindings.remove_pool("coding").unwrap());
-    let withheld = RoleMounts::root(llmfs, &service.role_bindings());
-    withheld.mount(&namespace);
-    authority.role_mounts = Some(Arc::new(std::sync::Mutex::new(withheld)));
-    assert!(
-        authority
-            .capture_admitted(Some(&new))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(authority.restore(&new.identity).await.is_err());
-    assert!(authority.capture(Some("gpt-5.4")).await.is_err());
+        service.reload_connections().await.unwrap();
+        let status: serde_json::Value =
+            serde_json::from_slice(&shell.cat("/pools/coding/status").await.unwrap()).unwrap();
+        assert_eq!(status["pin"].as_str(), pin);
+        assert_eq!(status["sticky"].as_str(), sticky);
+        assert_eq!(status["order"][0]["account"], pin.unwrap_or("primary"));
+    }
 }
 
 async fn persist_first_login(service: &ConnectionService) {
