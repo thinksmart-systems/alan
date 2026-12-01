@@ -2,10 +2,12 @@
 //!
 //! Saved grants live strictly in System Store (`services/host-mount/grants.json`),
 //! never auto-discovered from repository files. Each grant binds a canonical directory
-//! path + Unix `(dev, ino)` identity + monotonic revision and rejects symlinks,
+//! path + persistent filesystem identity + monotonic revision and rejects symlinks,
 //! directory replacements, or revoked revisions before activation.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,7 +17,10 @@ use alan_service_manager::{HostMountAccess, HostMountGrantRecord, HostMountServi
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::native_export;
+#[path = "directory_identity.rs"]
+mod directory_identity;
+
+use super::native_export_checked;
 
 const STORE_VERSION: u32 = 1;
 
@@ -40,6 +45,9 @@ pub struct SavedProjectGrantRecord {
     pub canonical_path: PathBuf,
     pub dev: u64,
     pub ino: u64,
+    /// Filesystem-issued identity captured by explicit authorization. Absent in legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_id: Option<Vec<u8>>,
     pub access: HostMountAccess,
     pub revision: u64,
     pub revoked: bool,
@@ -90,7 +98,7 @@ impl SavedProjectGrantStore {
     }
 
     /// Save or update an explicit standing project delegation grant after validating
-    /// non-symlink canonical directory identity and Unix `(dev, ino)` metadata.
+    /// the persistent identity of the non-symlink directory.
     pub fn save_grant(
         &self,
         id: &str,
@@ -102,7 +110,8 @@ impl SavedProjectGrantStore {
         validate_grant_id(id)?;
         validate_git_push_rules(&git_push_rules)?;
 
-        let (canonical_path, dev, ino) = inspect_non_symlink_directory(host_path)?;
+        let root = inspect_non_symlink_directory(host_path)?;
+        let canonical_path = root.path;
         let label = label
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -127,8 +136,9 @@ impl SavedProjectGrantStore {
             label,
             namespace_path,
             canonical_path,
-            dev,
-            ino,
+            dev: root.meta.dev(),
+            ino: root.meta.ino(),
+            directory_id: Some(root.id),
             access,
             revision,
             revoked: false,
@@ -173,34 +183,30 @@ impl SavedProjectGrantStore {
         Ok(cloned)
     }
 
-    /// Revalidate canonical path, non-symlink status, Unix `(dev, ino)`, and non-revoked
-    /// state before mounting or replaying a saved grant.
+    /// Validate the saved authorization before replay.
     pub fn revalidate_grant(&self, id: &str) -> Result<SavedProjectGrantRecord> {
+        Ok(self.validated_directory(id)?.0)
+    }
+
+    fn validated_directory(&self, id: &str) -> Result<(SavedProjectGrantRecord, File)> {
         let record = self.get_grant(id)?;
         ensure!(
             !record.revoked,
             "saved project grant `{id}` has been revoked"
         );
-        let (canonical_now, dev_now, ino_now) =
-            inspect_non_symlink_directory(&record.canonical_path).with_context(|| {
-                format!(
-                    "saved project grant `{id}` directory {} is no longer valid",
-                    record.canonical_path.display()
-                )
-            })?;
+        let expected = record.directory_id.as_ref().with_context(|| {
+            format!("saved project grant `{id}` predates persistent directory identity; authorize it again")
+        })?;
+        let root = inspect_non_symlink_directory(&record.canonical_path)
+            .with_context(|| format!("validate saved project grant `{id}`"))?;
         ensure!(
-            canonical_now == record.canonical_path
-                && dev_now == record.dev
-                && ino_now == record.ino,
-            "saved project grant `{id}` identity mismatch (expected {} dev={} ino={}, got {} dev={} ino={}); directory replaced or moved",
-            record.canonical_path.display(),
-            record.dev,
-            record.ino,
-            canonical_now.display(),
-            dev_now,
-            ino_now
+            record.canonical_path == root.path
+                && record.dev == root.meta.dev()
+                && record.ino == root.meta.ino()
+                && *expected == root.id,
+            "saved project grant `{id}` directory identity mismatch; authorize it again"
         );
-        Ok(record)
+        Ok((record, root.file))
     }
 
     /// Revalidate and activate a saved grant onto a running Process in `HostMountService`.
@@ -210,8 +216,13 @@ impl SavedProjectGrantStore {
         service: &HostMountService,
         pid: Pid,
     ) -> Result<HostMountGrantRecord> {
-        let grant = self.revalidate_grant(id)?;
-        let export = native_export(&grant.namespace_path, &grant.canonical_path, grant.access)?;
+        let (grant, directory) = self.validated_directory(id)?;
+        let export = native_export_checked(
+            &grant.namespace_path,
+            &grant.canonical_path,
+            grant.access,
+            Some(&directory),
+        )?;
         let scopes = grant
             .git_push_rules
             .iter()
@@ -310,43 +321,35 @@ fn validate_git_push_rules(rules: &[SavedGitPushRule]) -> Result<()> {
     Ok(())
 }
 
-fn inspect_non_symlink_directory(path: &Path) -> Result<(PathBuf, u64, u64)> {
-    let symlink_meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect directory {}", path.display()))?;
+struct InspectedDirectory {
+    path: PathBuf,
+    file: File,
+    meta: std::fs::Metadata,
+    id: Vec<u8>,
+}
+
+fn inspect_non_symlink_directory(path: &Path) -> Result<InspectedDirectory> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("open non-symlink directory {}", path.display()))?;
+    let meta = file.metadata()?;
+    let canonical = dunce::canonicalize(path)?;
+    let current = std::fs::symlink_metadata(&canonical)?;
     ensure!(
-        !symlink_meta.file_type().is_symlink(),
-        "host grant directory {} must not be a symlink",
+        current.is_dir() && current.dev() == meta.dev() && current.ino() == meta.ino(),
+        "host grant directory {} changed during validation",
         path.display()
     );
-    ensure!(
-        symlink_meta.is_dir(),
-        "host grant target {} is not a directory",
-        path.display()
-    );
-    let canonical = dunce::canonicalize(path)
-        .with_context(|| format!("canonicalize directory {}", path.display()))?;
-    let canonical_meta = std::fs::symlink_metadata(&canonical)
-        .with_context(|| format!("inspect canonical directory {}", canonical.display()))?;
-    ensure!(
-        canonical_meta.is_dir() && !canonical_meta.file_type().is_symlink(),
-        "canonical grant directory {} must be a real directory",
-        canonical.display()
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            symlink_meta.dev() == canonical_meta.dev()
-                && symlink_meta.ino() == canonical_meta.ino(),
-            "host grant path {} crosses symlinked parent identity mismatch",
-            path.display()
-        );
-        Ok((canonical, canonical_meta.dev(), canonical_meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok((canonical, 0, 0))
-    }
+    let id = directory_identity::read(&file)
+        .with_context(|| format!("obtain persistent identity for {}", path.display()))?;
+    Ok(InspectedDirectory {
+        path: canonical,
+        file,
+        meta,
+        id,
+    })
 }
 
 fn now_ms() -> u128 {
@@ -361,6 +364,60 @@ mod tests {
     use super::*;
     use alan_agent_engine::tools::ToolExecutionAuthority;
     use std::sync::Arc;
+
+    #[test]
+    fn saved_grant_requires_a_matching_persistent_id_even_when_path_dev_and_inode_match() {
+        let work = tempfile::tempdir().unwrap();
+        let store = SavedProjectGrantStore::from_path(work.path().join("grants.json"));
+        let save = || {
+            store.save_grant(
+                "project",
+                work.path(),
+                HostMountAccess::ReadOnly,
+                None,
+                vec![],
+            )
+        };
+        save().unwrap();
+        std::fs::write(work.path().join("edited.txt"), "ordinary edit").unwrap();
+        assert!(store.revalidate_grant("project").is_ok());
+
+        let mut file = store.load().unwrap();
+        file.grants
+            .get_mut("project")
+            .unwrap()
+            .directory_id
+            .as_mut()
+            .unwrap()[0] ^= 1;
+        store.persist(&file).unwrap();
+        assert!(store.revalidate_grant("project").is_err());
+
+        // An older store has no identity field. Keep the record manageable, but require renewal.
+        file.grants.get_mut("project").unwrap().directory_id = None;
+        store.persist(&file).unwrap();
+        assert!(store.get_grant("project").unwrap().directory_id.is_none());
+        assert!(store.revalidate_grant("project").is_err());
+        assert!(store.revoke_grant("project").unwrap().revoked);
+        let renewed = save().unwrap();
+        assert_eq!(store.revalidate_grant("project").unwrap(), renewed);
+        assert_eq!(renewed.revision, 3);
+    }
+
+    #[test]
+    fn saved_grant_export_must_match_the_validated_directory() {
+        let validated = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let root = File::open(validated.path()).unwrap();
+        assert!(
+            native_export_checked(
+                "/mnt/project",
+                other.path(),
+                HostMountAccess::ReadOnly,
+                Some(&root)
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn saved_grant_revalidates_inode_rejects_replacement_and_revokes_instantly() {

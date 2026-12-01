@@ -137,11 +137,15 @@ impl HostDirFs {
 
     /// Whether the backing path still names the directory retained by this export.
     pub fn backing_root_is_current(&self) -> bool {
-        let Ok(retained) = self.root_dir.metadata() else {
-            return false;
-        };
-        std::fs::symlink_metadata(&self.root).is_ok_and(|current| {
-            current.is_dir() && current.dev() == retained.dev() && current.ino() == retained.ino()
+        std::fs::symlink_metadata(&self.root).is_ok_and(|current| self.root_matches(&current))
+    }
+
+    /// Compare an opened directory with the live root retained by this export.
+    pub fn root_matches(&self, directory: &std::fs::Metadata) -> bool {
+        self.root_dir.metadata().is_ok_and(|retained| {
+            directory.is_dir()
+                && directory.dev() == retained.dev()
+                && directory.ino() == retained.ino()
         })
     }
 
