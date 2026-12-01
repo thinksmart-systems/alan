@@ -490,8 +490,9 @@ impl NamespaceAgentFiles {
         serde_json::from_slice(
             &self
                 .client()
-                .read_file(&ui_activity_path(&self.agent_path))
-                .await?,
+                .try_read_snapshot(&ui_activity_path(&self.agent_path))
+                .await?
+                .ok_or(alan_ap::ErrorCode::NotFound)?,
         )
         .context("parse agent activity snapshot")
     }
@@ -506,8 +507,9 @@ impl NamespaceAgentFiles {
         serde_json::from_slice(
             &self
                 .client()
-                .read_file(&ui_notice_path(&self.agent_path))
-                .await?,
+                .try_read_snapshot(&ui_notice_path(&self.agent_path))
+                .await?
+                .ok_or(alan_ap::ErrorCode::NotFound)?,
         )
         .context("parse agent notice snapshot")
     }
