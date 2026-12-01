@@ -23,8 +23,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::connection_profile::{
-    ConnectionCredential, ConnectionProfile, ConnectionsFile, lock_metadata,
-    read_with_metadata_lock,
+    ConnectionCredential, ConnectionProfile, ConnectionStoreBindings, ConnectionsFile,
+    lock_metadata, read_with_metadata_lock,
 };
 
 pub(crate) const STORE_VERSION: u32 = 1;
@@ -47,46 +47,6 @@ pub(crate) const ROLE_NAMES: [&str; 3] = ["default", "system1", "system2"];
 pub struct RoleTarget {
     /// llmfs-relative target path (`accounts/<acc>/call/<model>` | `pools/<pool>`).
     pub target: String,
-}
-
-impl RoleTarget {
-    pub(crate) fn new(target: impl Into<String>) -> Self {
-        Self {
-            target: target.into(),
-        }
-    }
-
-    /// Construct an account bind from its raw provider model slug.
-    pub fn account_call(account: &str, model: &str) -> Self {
-        Self::new(format!(
-            "accounts/{account}/call/{}",
-            alan_llmfs::encode_model_id(model)
-        ))
-    }
-
-    /// Normalize a role target supplied with a raw model slug or an encoded path component.
-    pub fn account_call_from_path(account: &str, model: &str) -> Self {
-        if model.contains('/') {
-            Self::account_call(account, model)
-        } else {
-            Self::account_call(account, &alan_llmfs::decode_model_id(model))
-        }
-    }
-
-    /// The account/connection name a role targets, if it names an account call.
-    pub(crate) fn account(&self) -> Option<&str> {
-        let rest = self.target.strip_prefix("accounts/")?;
-        rest.split_once('/').map(|(account, _)| account)
-    }
-
-    /// The pool name a role targets, if it names a pool.
-    #[allow(
-        dead_code,
-        reason = "consumed by the `alan role` CLI role-target inspection"
-    )]
-    pub(crate) fn pool(&self) -> Option<&str> {
-        self.target.strip_prefix("pools/")
-    }
 }
 
 /// `roles.toml`: named role -> target bind.
@@ -123,10 +83,6 @@ impl RolesFile {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "consumed by the `alan role` CLI role-binding setter"
-    )]
     pub(crate) fn set(&mut self, role: &str, target: Option<RoleTarget>) -> Result<()> {
         match role {
             "default" => self.default = target,
@@ -152,7 +108,7 @@ pub(crate) struct AccountFile {
 /// One `pools/<id>.toml` document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PoolFile {
+pub struct PoolFile {
     pub version: u32,
     pub id: String,
     pub strategy: String,
@@ -165,7 +121,7 @@ pub(crate) struct PoolFile {
 /// A pool candidate `(account, model)` pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PoolCandidate {
+pub struct PoolCandidate {
     pub account: String,
     pub model: String,
 }
@@ -224,6 +180,66 @@ pub(super) type CooldownClears = BTreeMap<String, SystemTime>;
 pub(crate) struct ConnectionStore {
     root: PathBuf,
     metadata_path: PathBuf,
+}
+
+impl ConnectionStoreBindings {
+    /// Create or replace a single pool in the durable Connection Store.
+    pub fn upsert_pool(&self, pool: PoolFile) -> Result<()> {
+        validate_pool(&pool.id, &pool)?;
+        anyhow::ensure!(
+            matches!(
+                pool.strategy.as_str(),
+                "ordered" | "quota_aware" | "round_robin"
+            ),
+            "invalid pool strategy"
+        );
+        anyhow::ensure!(
+            !pool.candidates.is_empty(),
+            "pool requires at least one candidate"
+        );
+        for candidate in &pool.candidates {
+            let model = candidate.model.as_str();
+            anyhow::ensure!(
+                !matches!(model, "" | "." | "..")
+                    && model.trim() == model
+                    && !model.chars().any(char::is_control),
+                "invalid pool candidate model"
+            );
+        }
+        let store = ConnectionStore::root_for(&self.metadata_path)?;
+        let _lock = lock_metadata(&self.metadata_path)?;
+        write_toml(&store.pools_dir().join(format!("{}.toml", pool.id)), &pool)
+    }
+
+    /// Remove a pool if it exists and no runtime role binds it.
+    pub fn remove_pool(&self, pool_id: &str) -> Result<bool> {
+        super::validate_id(pool_id)?;
+        let store = ConnectionStore::root_for(&self.metadata_path)?;
+        let _lock = lock_metadata(&self.metadata_path)?;
+        if store.roles_path().try_exists()? {
+            let roles = store.read_roles()?;
+            for role in ROLE_NAMES {
+                anyhow::ensure!(
+                    roles.get(role).and_then(RoleTarget::pool) != Some(pool_id),
+                    "pool `{pool_id}` is bound to role `{role}`"
+                );
+            }
+        }
+        let dir = store.pools_dir();
+        let path = dir.join(format!("{pool_id}.toml"));
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                std::fs::File::open(dir)?.sync_all()?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+        }
+    }
+
+    pub(super) fn reconcile_quotas(&self, updates: QuotaRecords) -> Result<()> {
+        ConnectionStore::root_for(&self.metadata_path)?.reconcile_quotas(updates)
+    }
 }
 
 /// Read-only view of the current Connection metadata sources.
@@ -631,10 +647,17 @@ impl ConnectionStore {
     }
 
     pub(crate) fn record_quota(&self, account: &str, snapshot: serde_json::Value) -> Result<()> {
+        self.reconcile_quotas(BTreeMap::from([(account.to_string(), snapshot)]))
+    }
+
+    fn reconcile_quotas(&self, updates: QuotaRecords) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
         let _lock = lock_metadata(&self.metadata_path)?;
         let path = self.quotas_path();
         let mut records: QuotaRecords = read_runtime_json(&path)?;
-        records.insert(account.to_string(), snapshot);
+        records.extend(updates);
         write_json(&path, &records)
     }
 
@@ -774,6 +797,7 @@ impl ConnectionStore {
             }
             aggregate.profiles.insert(account.id, account.profile);
         }
+        super::normalize_chatgpt_default_credential(&mut aggregate);
         validate_keys(&aggregate)?;
         let roles = if self.roles_path().exists() {
             self.read_roles()?
@@ -946,7 +970,8 @@ fn validate_pool(id: &str, pool: &PoolFile) -> Result<()> {
         "invalid pool id or version"
     );
     anyhow::ensure!(
-        alan_llmfs::PoolStrategy::from_name(&pool.strategy).is_some(),
+        pool.strategy == "round_robin"
+            || alan_llmfs::PoolStrategy::from_name(&pool.strategy).is_some(),
         "invalid pool strategy"
     );
     for candidate in &pool.candidates {

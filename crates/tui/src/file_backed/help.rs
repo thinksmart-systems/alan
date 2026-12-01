@@ -14,6 +14,10 @@ const COMMAND_ROWS: &[(&str, &str)] = &[
         "connect, pick model, or settings & reset",
     ),
     (
+        "/routing",
+        "accounts, roles, pools (/accounts /roles /quota)",
+    ),
+    (
         "/new /resume /fork [query]",
         "fresh session, pick rollout, or fork",
     ),
@@ -30,8 +34,10 @@ const COMMAND_ROWS: &[(&str, &str)] = &[
         "/streams /focus /root",
         "list streams or switch agent focus",
     ),
-    ("/compact /rollback", "summarize context or undo last turn"),
-    ("/continue /discard", "resume or clear a paused queue"),
+    (
+        "/continue /discard",
+        "paused queue · /compact context · /rollback turn",
+    ),
     ("/clear /help /quit", "clear view, show help, exit alan"),
 ];
 
@@ -184,6 +190,11 @@ mod tests {
             lines.len() <= 21,
             "help should fit comfortably in 80x24 without hiding Commands header: {}",
             lines.len()
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.to_string().contains("/accounts /roles /quota"))
         );
         let rendered: Vec<String> = lines.iter().map(ToString::to_string).collect();
         let ctrl_o_idx = rendered

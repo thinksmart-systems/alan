@@ -3,9 +3,10 @@
 //! Reads and writes `<connections-dir>/{accounts,pools,roles.toml,runtime}` without
 //! exposing secret bytes. Opaque `credential_id` references only.
 
+pub(crate) use alan_service_manager::CooldownRecord;
 use alan_service_manager::{
-    AffinityDoc, ConnectionCredential, ConnectionProfile, ConnectionStoreBindings, RoleTarget,
-    RolesFile,
+    AffinityDoc, ConnectionCredential, ConnectionProfile, ConnectionStoreBindings, PoolFile,
+    RoleTarget, RolesFile,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,40 +25,14 @@ pub(super) struct AccountDoc {
     pub credential: Option<ConnectionCredential>,
 }
 
-/// One `pools/<id>.toml` document.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct PoolDoc {
-    pub version: u32,
-    pub id: String,
-    pub strategy: String,
-    #[serde(default)]
-    pub candidates: Vec<PoolCandidateDoc>,
-    #[serde(default)]
-    pub cross_model_fallback: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct PoolCandidateDoc {
-    pub account: String,
-    pub model: String,
-}
-
-/// Sanitized runtime cooldown projection (`runtime/cooldowns.json`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct CooldownRecord {
-    pub kind: String,
-    pub until_unix: i64,
-    pub reason: String,
-}
-
-pub(super) type QuotaRecords = BTreeMap<String, serde_json::Value>;
-pub(super) type CooldownRecords = BTreeMap<String, CooldownRecord>;
+pub(crate) type QuotaRecords = BTreeMap<String, serde_json::Value>;
+pub(crate) type CooldownRecords = BTreeMap<String, CooldownRecord>;
 
 /// Directory-backed store rooted at the Connection Service connections dir.
 #[derive(Debug, Clone)]
-pub(super) struct RoutingStore {
+pub(crate) struct RoutingStore {
     pub(super) root: PathBuf,
-    pub(super) bindings: ConnectionStoreBindings,
+    pub(crate) bindings: ConnectionStoreBindings,
 }
 
 impl RoutingStore {
@@ -65,6 +40,10 @@ impl RoutingStore {
     pub(super) fn open() -> Result<Self> {
         let bindings = alan_os_host::SystemStorePaths::detect()?.connection_bindings()?;
         alan_service_manager::ConnectionService::open(&bindings)?;
+        Self::from_bindings(bindings)
+    }
+
+    pub(crate) fn from_bindings(bindings: ConnectionStoreBindings) -> Result<Self> {
         let root = bindings.directory()?;
         Ok(Self { root, bindings })
     }
@@ -107,18 +86,18 @@ impl RoutingStore {
         read_dir_toml::<AccountDoc>(&self.accounts_dir())
     }
 
-    pub(super) fn read_pools(&self) -> Result<Vec<PoolDoc>> {
-        let mut pools = read_dir_toml::<PoolDoc>(&self.pools_dir())?;
+    pub(crate) fn read_pools(&self) -> Result<Vec<PoolFile>> {
+        let mut pools = read_dir_toml::<PoolFile>(&self.pools_dir())?;
         pools.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(pools)
     }
 
-    pub(super) fn read_pool(&self, id: &str) -> Result<Option<PoolDoc>> {
+    pub(super) fn read_pool(&self, id: &str) -> Result<Option<PoolFile>> {
         validate_key(id)?;
         read_toml_opt(&self.pools_dir().join(format!("{id}.toml")))
     }
 
-    pub(super) fn read_roles(&self) -> Result<RolesFile> {
+    pub(crate) fn read_roles(&self) -> Result<RolesFile> {
         self.bindings.read_roles()
     }
 
@@ -126,7 +105,7 @@ impl RoutingStore {
         self.bindings.set_role(name, target)
     }
 
-    pub(super) fn read_affinity(&self) -> AffinityDoc {
+    pub(crate) fn read_affinity(&self) -> AffinityDoc {
         read_json_opt(&self.affinity_path())
             .ok()
             .flatten()
@@ -137,18 +116,101 @@ impl RoutingStore {
         self.bindings.edit_affinity(edit)
     }
 
-    pub(super) fn read_quotas(&self) -> QuotaRecords {
+    pub(crate) fn read_quotas(&self) -> QuotaRecords {
         read_json_opt(&self.quotas_path())
             .ok()
             .flatten()
             .unwrap_or_default()
     }
 
-    pub(super) fn read_cooldowns(&self) -> CooldownRecords {
+    pub(crate) fn read_cooldowns(&self) -> CooldownRecords {
         read_json_opt(&self.cooldowns_path())
             .ok()
             .flatten()
             .unwrap_or_default()
+    }
+
+    pub(crate) async fn refresh_quotas(
+        &self,
+        account: Option<&str>,
+        host: &alan_os_host::HostStorePaths,
+    ) -> Result<()> {
+        let secrets = alan_os_host::SecretStore::from_directory(&host.credentials)?;
+        alan_service_manager::probe_and_persist_account_quotas(&self.bindings, account, |id| {
+            secrets.load(id)
+        })
+        .await
+    }
+
+    pub(crate) fn create_pool(&self, pool: PoolFile) -> Result<()> {
+        anyhow::ensure!(
+            self.read_pool(&pool.id)?.is_none(),
+            "Routing pool `{}` already exists",
+            pool.id
+        );
+        self.save_pool(pool)
+    }
+
+    pub(super) fn save_pool(&self, pool: PoolFile) -> Result<()> {
+        for candidate in &pool.candidates {
+            anyhow::ensure!(
+                self.read_account(&candidate.account)?.is_some(),
+                "Unknown account `{}` for pool candidate",
+                candidate.account
+            );
+        }
+        self.bindings.upsert_pool(pool)
+    }
+
+    pub(super) fn require_pool(&self, id: &str) -> Result<PoolFile> {
+        self.read_pool(id)?
+            .with_context(|| format!("Unknown routing pool `{id}`"))
+    }
+
+    pub(crate) fn remove_pool(&self, id: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.bindings.remove_pool(id)?,
+            "Unknown routing pool `{id}`"
+        );
+        if self.read_affinity().pools.contains_key(id) {
+            self.forget_pool_affinity(id).with_context(|| {
+                format!("Removed pool `{id}`, but could not clear its affinity")
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_pool_pin(
+        &self,
+        id: &str,
+        account: Option<&str>,
+        updated_by: &str,
+    ) -> Result<()> {
+        let pool = self.require_pool(id)?;
+        if let Some(account) = account {
+            anyhow::ensure!(
+                pool.candidates
+                    .iter()
+                    .any(|candidate| candidate.account == account),
+                "Account `{account}` is not a candidate of pool `{id}`"
+            );
+        }
+        self.edit_affinity(|affinity| {
+            let entry = affinity.pools.entry(id.to_string()).or_default();
+            entry.pin = account.map(ToOwned::to_owned);
+            entry.updated_by = Some(updated_by.to_string());
+        })
+    }
+
+    pub(crate) fn clear_pool_affinity(&self, id: &str) -> Result<()> {
+        self.require_pool(id)?;
+        self.forget_pool_affinity(id)
+    }
+
+    fn forget_pool_affinity(&self, id: &str) -> Result<()> {
+        self.edit_affinity(|affinity| {
+            affinity.pools.remove(id);
+        })
     }
 
     #[cfg(test)]

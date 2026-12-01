@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use alan_auth::{AuthStorage, AuthStore, ChatgptIdTokenInfo, ChatgptTokenData, StoredChatgptAuth};
-use alan_os_host::{HostEndpointPaths, SystemStorePaths};
+use alan_os_host::{HostEndpointPaths, HostStorePaths, SecretStore, SystemStorePaths};
 use base64::Engine;
 use serde_json::json;
 
@@ -27,19 +27,25 @@ fn runtime_base(root: &Path) -> PathBuf {
 }
 
 fn alan_command(home: &Path, xdg_data: &Path, runtime: &Path, args: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_alan"))
+    let output = isolated_alan(home, xdg_data, runtime)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "args={args:?} output={output:?}");
+    output
+}
+
+fn isolated_alan(home: &Path, xdg_data: &Path, runtime: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_alan"));
+    command
         .env("HOME", home)
         .env("XDG_DATA_HOME", xdg_data)
         .env("XDG_RUNTIME_DIR", runtime_base(runtime))
         .env("TMPDIR", runtime)
         .env_remove("ALAN_INSTALL_CHANNEL")
         .env_remove("ALAN_NATIVE_CONNECTION_REQUEST_ID")
-        .env_remove("ALAN_INSTANCE_RUNTIME_DIR")
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "args={args:?} output={output:?}");
-    output
+        .env_remove("ALAN_INSTANCE_RUNTIME_DIR");
+    command
 }
 
 fn build_jwt(payload: serde_json::Value) -> String {
@@ -573,4 +579,147 @@ fn named_google_logout_removes_its_credential_and_preserves_default_oauth() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn login_api_key_presets_store_canonical_settings_and_keep_named_accounts_separate() {
+    use alan_service_manager::ProviderPreset;
+    use std::io::Write as _;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = temp.path().join("home");
+    let xdg = temp.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    let data_dir = detected_data_dir(&home, &xdg);
+    let bindings = SystemStorePaths::from_data_dir(&data_dir)
+        .unwrap()
+        .connection_bindings()
+        .unwrap();
+
+    for (name, env_var, model) in [
+        (
+            "commandcode",
+            "COMMANDCODE_API_KEY",
+            "deepseek/deepseek-v4-flash",
+        ),
+        ("opencode_go", "OPENCODE_API_KEY", "kimi-k3"),
+        (
+            "opencode_zen",
+            "OPENCODE_API_KEY",
+            "deepseek-v4.1-flash-free",
+        ),
+        ("deepseek", "DEEPSEEK_API_KEY", "deepseek-flash"),
+    ] {
+        for (profile, key) in [
+            (format!("{name}-main"), "first-key"),
+            (format!("{name}-2"), "second-key"),
+            (format!("{name}-3"), "third-key"),
+        ] {
+            let output = isolated_alan(&home, &xdg, temp.path())
+                .env(env_var, format!(" {key} "))
+                .args(["login", name])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(&format!("Connected {profile}"))
+            );
+        }
+
+        let custom = format!("{name}-work");
+        let manual_key = if name == "opencode_zen" {
+            "public"
+        } else {
+            "manual-key"
+        };
+        let mut child = isolated_alan(&home, &xdg, temp.path())
+            .env_remove(env_var)
+            .args(["login", name, "--profile", &custom])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{manual_key}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        if name == "opencode_zen" {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("Enter `public`"));
+        }
+
+        let connections = bindings
+            .inspect()
+            .unwrap()
+            .read_metadata()
+            .unwrap()
+            .unwrap();
+        let secret_store = SecretStore::from_directory(
+            &HostStorePaths::from_data_dir(&data_dir)
+                .unwrap()
+                .credentials,
+        )
+        .unwrap();
+        let preset = ProviderPreset::from_name(name).unwrap();
+        let driver = preset.preferred_driver();
+        assert_eq!(
+            connections.default_profile.as_deref(),
+            Some(custom.as_str())
+        );
+        for (id, key) in [
+            (format!("{name}-main"), "first-key"),
+            (format!("{name}-2"), "second-key"),
+            (format!("{name}-3"), "third-key"),
+            (custom, manual_key),
+        ] {
+            let profile = &connections.profiles[&id];
+            assert_eq!(profile.settings["preset"], name);
+            assert_eq!(profile.settings["driver"], driver.as_str());
+            assert_eq!(
+                profile.settings["base_url"],
+                preset.base_url(driver).unwrap()
+            );
+            assert_eq!(profile.settings["model"], model);
+            let credential_id = profile.credential_id.as_deref().unwrap();
+            assert_eq!(
+                secret_store.load(credential_id).unwrap().as_deref(),
+                Some(key)
+            );
+        }
+    }
+
+    let replacement = isolated_alan(&home, &xdg, temp.path())
+        .env("DEEPSEEK_API_KEY", "replacement-key")
+        .args(["login", "deepseek", "--profile", "deepseek-main"])
+        .output()
+        .unwrap();
+    assert!(replacement.status.success(), "{replacement:?}");
+    let collision = isolated_alan(&home, &xdg, temp.path())
+        .env("OPENCODE_API_KEY", "unrelated-key")
+        .args(["login", "opencode_go", "--profile", "deepseek-main"])
+        .output()
+        .unwrap();
+    assert!(!collision.status.success());
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("does not belong"));
+
+    let metadata = bindings
+        .inspect()
+        .unwrap()
+        .read_metadata()
+        .unwrap()
+        .unwrap();
+    let host = HostStorePaths::from_data_dir(&data_dir).unwrap();
+    let secrets = SecretStore::from_directory(&host.credentials).unwrap();
+    for (id, key) in [
+        ("deepseek-main", "replacement-key"),
+        ("deepseek-2", "second-key"),
+    ] {
+        let profile = &metadata.profiles[id];
+        assert_eq!(
+            secrets
+                .load(profile.credential_id.as_deref().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(key)
+        );
+    }
 }

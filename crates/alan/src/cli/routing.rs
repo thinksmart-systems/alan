@@ -40,7 +40,7 @@ pub enum AccountAction {
     /// Inspect recorded quota snapshots
     Quota {
         account_id: Option<String>,
-        /// Report live refresh availability
+        /// Refresh quota before showing the recorded snapshot
         #[arg(long)]
         refresh: bool,
     },
@@ -62,12 +62,49 @@ pub enum PoolAction {
     Show { pool_id: String },
     /// Show one pool and its recorded affinity
     Status { pool_id: String },
+    /// Create a routing pool
+    Create {
+        pool_id: String,
+        #[arg(long, value_parser = ["ordered", "quota_aware", "round_robin"])]
+        strategy: String,
+        /// Candidate in account/model form. Repeat for multiple candidates.
+        #[arg(long = "candidate", required = true, value_parser = parse_candidate)]
+        candidates: Vec<alan_service_manager::PoolCandidate>,
+        #[arg(long)]
+        cross_model_fallback: bool,
+    },
+    /// Update the supplied routing pool settings
+    Edit {
+        pool_id: String,
+        #[arg(long, value_parser = ["ordered", "quota_aware", "round_robin"])]
+        strategy: Option<String>,
+        /// Replace candidates with this ordered list
+        #[arg(long = "candidate", value_parser = parse_candidate)]
+        candidates: Vec<alan_service_manager::PoolCandidate>,
+        #[arg(long, conflicts_with = "no_cross_model_fallback")]
+        cross_model_fallback: bool,
+        #[arg(long)]
+        no_cross_model_fallback: bool,
+    },
+    /// Remove a pool that has no role binding
+    Remove { pool_id: String },
     /// Pin a pool to a candidate account
     Pin { pool_id: String, account: String },
     /// Remove an explicit pin while keeping sticky affinity
     Unpin { pool_id: String },
     /// Clear sticky affinity and any pin
     ClearAffinity { pool_id: String },
+}
+
+fn parse_candidate(raw: &str) -> Result<alan_service_manager::PoolCandidate> {
+    let (account, model) = raw
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("candidate must be `<account>/<model>`"))?;
+    anyhow::ensure!(!model.trim().is_empty(), "candidate requires a model");
+    Ok(alan_service_manager::PoolCandidate {
+        account: super::connection::validated_profile_id(account)?,
+        model: model.to_string(),
+    })
 }
 
 /// Runtime role binding subcommands (ADR-0065 §4).
@@ -121,6 +158,25 @@ pub fn dispatch_pool(action: PoolAction) -> Result<()> {
         PoolAction::Show { pool_id } | PoolAction::Status { pool_id } => {
             account::run_pool_show(&pool_id)?;
         }
+        PoolAction::Create {
+            pool_id,
+            strategy,
+            candidates,
+            cross_model_fallback,
+        } => account::run_pool_create(&pool_id, strategy, candidates, cross_model_fallback)?,
+        PoolAction::Edit {
+            pool_id,
+            strategy,
+            candidates,
+            cross_model_fallback,
+            no_cross_model_fallback,
+        } => account::run_pool_edit(
+            &pool_id,
+            strategy,
+            candidates,
+            (cross_model_fallback || no_cross_model_fallback).then_some(cross_model_fallback),
+        )?,
+        PoolAction::Remove { pool_id } => account::run_pool_remove(&pool_id)?,
         PoolAction::Pin { pool_id, account } => account::run_pool_pin(&pool_id, &account)?,
         PoolAction::Unpin { pool_id } => account::run_pool_unpin(&pool_id)?,
         PoolAction::ClearAffinity { pool_id } => account::run_pool_clear_affinity(&pool_id)?,

@@ -3,12 +3,14 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
-use alan_agent_protocol::InputIntent;
+use alan_agent_protocol::{InputIntent, InputMode, UiInputStatus, UserInputRecord};
 use anyhow::Result;
 use tokio::sync::mpsc;
 
-use super::app::FileBackedEvent;
+use super::FileBackedApp;
+use super::app::{FileBackedEvent, Notice};
 pub(in crate::file_backed) use super::login_flow::LoginFlowState;
 
 /// Interaction style hint for a provider listed in `/login`.
@@ -296,41 +298,179 @@ pub(in crate::file_backed) fn spawn_login_submit(
     handle.abort_handle()
 }
 
-pub(in crate::file_backed) fn spawn_post_login_model_sync(
-    transport: alan_ap::InProcessTransport,
-    owner: String,
+pub(super) type LoginSyncReceipt = (String, UiInputStatus);
+pub(super) type LoginSyncTasks = tokio::task::JoinSet<(u64, Result<(), &'static str>)>;
+pub(super) const MODEL_SYNC_ATTEMPTS: usize = 3;
+
+pub(super) async fn sync_login_model(
+    shell: alan_shell::Shell,
+    mut owner: String,
+    follows_root: bool,
     profile: String,
-    model: Option<String>,
+    model: String,
+    attempts: Vec<(String, mpsc::UnboundedReceiver<LoginSyncReceipt>)>,
     model_reads: super::observation_io::Request,
+) -> Result<(), &'static str> {
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        let selection = if profile.is_empty() {
+            model.clone()
+        } else {
+            format!("{profile}::{model}")
+        };
+        let mut reason = "the Agent Process is still starting";
+        for (attempt, (id, mut receipts)) in attempts.into_iter().enumerate() {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(150 * attempt as u64)).await;
+            }
+            if follows_root {
+                let Some(pid) = super::current_root_agent_pid(&shell).await.ok().flatten() else {
+                    continue;
+                };
+                let current = format!("/agent/{pid}");
+                if owner == "/agent/root" {
+                    owner = current;
+                } else if owner != current {
+                    return Err("the Root Agent changed");
+                }
+            }
+            if super::model::read_model(&shell, &owner)
+                .await
+                .and_then(|snapshot| snapshot.selected_next)
+                .is_some_and(|binding| {
+                    (profile.is_empty() || binding.profile == profile) && binding.model == model
+                })
+            {
+                return Ok(());
+            }
+            let command = format!("select-model {id} {selection}");
+            if super::file_surface::write_machine_ctl(&shell, &owner, &command)
+                .await
+                .is_err()
+            {
+                reason = "the model control file is unavailable";
+                continue;
+            }
+            match tokio::time::timeout(Duration::from_millis(800), receipts.recv()).await {
+                Ok(Some((received_owner, UiInputStatus::Completed))) if received_owner == owner => {
+                    return Ok(());
+                }
+                Ok(Some((received_owner, UiInputStatus::Failed))) if received_owner == owner => {
+                    reason = "the Connection could not bind the model";
+                }
+                _ => return Err("the Agent Process did not confirm the binding"),
+            }
+        }
+        Err(reason)
+    })
+    .await
+    .unwrap_or(Err("the Agent Process did not confirm the binding"));
+    if owner != "/agent/root" {
+        super::observation_io::request(&model_reads, owner);
+    }
+    result
+}
+
+pub(super) fn dispatch_login_action(
+    handler: Option<&LoginControlHandler>,
+    action: super::FileBackedAction,
+    tx: &mpsc::Sender<FileBackedEvent>,
+    task: &mut Option<(u64, tokio::task::AbortHandle)>,
 ) {
-    tokio::spawn(async move {
-        if let Some(model) = model
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-            && !owner.is_empty()
-            && owner != "/agent/root"
-        {
-            let selection = if profile.trim().is_empty() {
-                model
-            } else {
-                format!("{}::{model}", profile.trim())
-            };
-            let shell = alan_shell::Shell::new(transport);
-            let id = alan_agent_protocol::UserInputRecord::new(
-                InputIntent::Agent,
-                alan_agent_protocol::InputMode::FollowUp,
-                "",
-            )
-            .submission_id;
-            let _ = super::file_surface::write_machine_ctl(
-                &shell,
-                &owner,
-                &format!("select-model {id} {selection}"),
+    if let Some((_, previous)) = task.take() {
+        previous.abort();
+    }
+    let Some(handler) = handler.cloned() else {
+        return;
+    };
+    *task = match action {
+        super::FileBackedAction::LoginListProviders { generation } => Some((
+            generation,
+            spawn_list_providers(handler, tx.clone(), generation),
+        )),
+        super::FileBackedAction::LoginSubmit {
+            generation,
+            submission,
+            progress_rx,
+        } => Some((
+            generation,
+            spawn_login_submit(handler, tx.clone(), generation, submission, progress_rx),
+        )),
+        super::FileBackedAction::CancelLogin => None,
+        _ => unreachable!("non-login action"),
+    };
+}
+
+impl FileBackedApp {
+    pub(super) fn start_post_login_model_sync(
+        &mut self,
+        shell: &alan_shell::Shell,
+        owner: String,
+        profile: String,
+        model: Option<String>,
+        model_reads: &super::observation_io::Request,
+        tasks: &mut LoginSyncTasks,
+    ) {
+        let Some(model) = model else {
+            if owner != "/agent/root" {
+                super::observation_io::request(model_reads, owner);
+            }
+            return;
+        };
+        let summary = self
+            .notice
+            .as_ref()
+            .map_or_else(|| "Login saved".into(), ToString::to_string);
+        self.login.sync_pending = Some(summary.clone());
+        self.notice = Some(format!("{summary} · syncing model…").into());
+        let attempts = (0..MODEL_SYNC_ATTEMPTS)
+            .map(|_| {
+                let id =
+                    UserInputRecord::new(InputIntent::Agent, InputMode::FollowUp, "").submission_id;
+                let (tx, rx) = mpsc::unbounded_channel();
+                self.login.sync_receipts.insert(id.clone(), tx);
+                (id, rx)
+            })
+            .collect();
+        let follows_root = self.agent_path == "/agent/root";
+        let generation = self.login.generation;
+        let shell = shell.clone();
+        let model_reads = model_reads.clone();
+        tasks.spawn(async move {
+            let result = sync_login_model(
+                shell,
+                owner,
+                follows_root,
+                profile,
+                model,
+                attempts,
+                model_reads,
             )
             .await;
+            (generation, result)
+        });
+    }
+
+    pub(super) fn finish_post_login_model_sync(
+        &mut self,
+        generation: u64,
+        result: Result<(), &'static str>,
+    ) {
+        if generation != self.login.generation {
+            return;
         }
-        if !owner.is_empty() {
-            super::observation_io::request(&model_reads, owner);
+        let Some(summary) = self.login.sync_pending.take() else {
+            return;
+        };
+        if let Err(reason) = result {
+            self.notice = Some(Notice::warning(format!(
+                "{summary}\nLogin saved; model sync deferred ({reason}). Use /model to choose a binding."
+            )));
+        } else if self.notice.as_deref() == Some(&format!("{summary} · syncing model…")) {
+            self.notice = Some(format!("{summary} · model ready").into());
         }
-    });
+    }
 }
+
+#[cfg(test)]
+#[path = "login_sync_tests.rs"]
+mod tests;

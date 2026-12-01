@@ -481,7 +481,9 @@ impl ConnectionService {
                 registry.reload_epoch = registry.reload_epoch.saturating_add(1);
             }
         }
-        self.refresh().await
+        self.refresh().await?;
+        self.schedule_quota_refresh();
+        Ok(())
     }
 
     /// Capture a refreshed Process binding while registry replacement is excluded.
@@ -598,12 +600,13 @@ impl ConnectionService {
             match command {
                 ConnectionCommand::ReplaceMetadata {
                     expected,
-                    connections,
+                    mut connections,
                 } => {
                     ensure!(
                         state.connections.fingerprint()? == expected,
                         "connection metadata changed; reload before retrying"
                     );
+                    normalize_chatgpt_default_credential(&mut connections);
                     validate_connections(&connections)?;
                     state.replace_connections(connections);
                     persist = true;
@@ -623,6 +626,7 @@ impl ConnectionService {
                         .connections
                         .profiles
                         .insert(profile_id.clone(), profile);
+                    normalize_chatgpt_default_credential(&mut state.connections);
                     state
                         .validation
                         .insert(profile_id, "unavailable".to_string());
@@ -751,6 +755,35 @@ fn validate_id(id: &str) -> Result<()> {
         "invalid Connection Service identifier"
     );
     Ok(())
+}
+
+fn normalize_chatgpt_default_credential(connections: &mut ConnectionsFile) {
+    use alan_agent_engine::LlmProvider::Chatgpt;
+
+    let Some(profile) = connections
+        .profiles
+        .get_mut("chatgpt-main")
+        .filter(|profile| {
+            profile.provider == Chatgpt
+                && profile.credential_id.is_none()
+                && !profile.settings.contains_key("preset")
+        })
+    else {
+        return;
+    };
+    // Legacy logins for chatgpt-main write to the Host's default ChatGPT auth slot.
+    let id = Chatgpt.as_str();
+    let kind = crate::CredentialKind::ManagedOauth;
+    connections
+        .credentials
+        .entry(id.into())
+        .or_insert_with(|| crate::ConnectionCredential {
+            kind,
+            provider_family: Chatgpt,
+            label: "ChatGPT credential".into(),
+            backend: crate::default_credential_backend(kind).into(),
+        });
+    profile.credential_id = Some(id.into());
 }
 
 fn validate_connections(connections: &ConnectionsFile) -> Result<()> {

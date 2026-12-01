@@ -305,3 +305,160 @@ fn shared_quota_updates_preserve_unrelated_accounts() {
         ["acct_a", "acct_b"]
     );
 }
+
+fn openrouter_connections() -> ConnectionsFile {
+    toml::from_str(
+        r#"
+        version = 1
+        [profiles.openrouter-main]
+        provider = "openrouter"
+        credential_id = "router-key"
+        [profiles.openrouter-main.settings]
+        model = "moonshotai/kimi-k2.6"
+        [credentials.router-key]
+        kind = "secret_string"
+        provider_family = "openrouter"
+        label = "OpenRouter"
+        backend = "host_credential_store"
+        "#,
+    )
+    .unwrap()
+}
+
+struct OpenRouterBalanceProbe;
+
+#[async_trait::async_trait]
+impl QuotaProbe for OpenRouterBalanceProbe {
+    fn preset(&self) -> ProviderPreset {
+        ProviderPreset::OpenRouter
+    }
+
+    async fn probe(&self, credential: Option<&str>) -> AccountQuotaSnapshot {
+        assert_eq!(credential, Some("test-quota-key"));
+        AccountQuotaSnapshot::reported(self.preset(), vec![], BalanceInfo::reported(74.75, "USD"))
+    }
+}
+
+#[tokio::test]
+async fn default_openrouter_origin_sends_credential_and_records_balance() {
+    const ACCOUNT: &str = "openrouter-main";
+    let connections = openrouter_connections();
+    let snapshot = probe_account_quota(
+        &connections,
+        ACCOUNT,
+        true,
+        || Ok(Some("test-quota-key".into())),
+        |preset| {
+            assert_eq!(
+                preset.quota_strategy().usage_url(),
+                Some("https://openrouter.ai/api/v1/credits")
+            );
+            OpenRouterBalanceProbe
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(snapshot.balance, BalanceInfo::reported(74.75, "USD"));
+
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    bindings
+        .reconcile_quotas(BTreeMap::from([(ACCOUNT.into(), snapshot.to_json())]))
+        .unwrap();
+    assert_eq!(
+        store_for(&temp).read_quotas()[ACCOUNT]["balance"]["amount"],
+        74.75
+    );
+}
+
+#[tokio::test]
+async fn standalone_quota_refresh_withholds_credential_for_custom_origin() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = openrouter_connections();
+    connections
+        .profiles
+        .get_mut("openrouter-main")
+        .unwrap()
+        .settings
+        .insert("base_url".into(), "https://example.test/api/v1".into());
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+    probe_and_persist_account_quotas(&bindings, Some("openrouter-main"), |_| {
+        panic!("a custom origin must not resolve or send its credential")
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        store_for(&temp).read_quotas()["openrouter-main"]["availability"],
+        "unavailable"
+    );
+}
+
+#[tokio::test]
+async fn a_preset_label_cannot_override_the_adapters_implicit_origin() {
+    let mut connections = openrouter_connections();
+    let profile = connections.profiles.get_mut("openrouter-main").unwrap();
+    profile.provider = alan_agent_engine::LlmProvider::OpenAiChatCompletionsCompatible;
+    profile.settings.insert("preset".into(), "deepseek".into());
+    let snapshot = probe_account_quota(
+        &connections,
+        "openrouter-main",
+        true,
+        || panic!("the DeepSeek preset cannot send a credential for the OpenAI adapter default"),
+        HttpQuotaProbe::for_preset,
+    )
+    .await
+    .unwrap();
+    assert!(snapshot.is_none());
+}
+
+#[derive(Debug, Default)]
+struct MissingQuotaCredential(Notify);
+
+impl crate::LlmClientFactory for MissingQuotaCredential {
+    fn quota_credential(&self, profile: &str, _: &ConnectionsFile) -> Result<Option<String>> {
+        assert_eq!(profile, "openrouter-main");
+        self.0.notify_one();
+        Ok(None)
+    }
+
+    fn create(
+        &self,
+        _: &alan_agent_engine::Config,
+        _: Option<&str>,
+        _: &ConnectionsFile,
+    ) -> Result<alan_agent_engine::LlmClient> {
+        Ok(alan_agent_engine::LlmClient::new(
+            alan_llm::MockLlmProvider::new(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn worker_checks_quota_at_start_and_reload_and_skips_missing_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    openrouter_connections()
+        .save_to_path(&bindings.metadata_path)
+        .unwrap();
+    let service = crate::ConnectionService::open(&bindings).unwrap();
+    let factory = Arc::new(MissingQuotaCredential::default());
+    service
+        .attach_callable_registry(
+            Arc::new(alan_llmfs::LlmFs::new()),
+            factory.clone(),
+            alan_agent_engine::Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(1), factory.0.notified())
+            .await
+            .unwrap();
+        assert!(service.runtime_quotas().is_empty());
+        service.reload_connections().await.unwrap();
+    }
+    service.shutdown_quota_worker().await.unwrap();
+}

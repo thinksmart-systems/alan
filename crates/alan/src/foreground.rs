@@ -3,6 +3,7 @@ use super::*;
 mod issue_submit;
 mod login;
 mod oneshot_cwd;
+mod routing;
 mod workstreams;
 
 #[cfg_attr(
@@ -227,7 +228,11 @@ pub(super) async fn run_bare_in_foreground_instance(
                         candidate_cwd.clone(),
                         &store,
                         trust_posture,
-                    )?;
+                    )?
+                    .with_routing_control(routing::build_routing_control_handler(
+                        store.connection_bindings()?,
+                        paths.clone(),
+                    )?);
                     config.initial_attachments = initial_attachments;
                     config.initial_project_mount = initial_project_mount;
                     config.ephemeral = ephemeral;

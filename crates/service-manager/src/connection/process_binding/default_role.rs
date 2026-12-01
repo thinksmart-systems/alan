@@ -5,6 +5,42 @@ use alan_agent_engine::runtime::model_binding::DEFAULT_GENERATION_ROLE;
 use alan_kernel::{Access, MountFs};
 use sha2::{Digest, Sha256};
 
+impl store::RoleTarget {
+    pub(crate) fn new(target: impl Into<String>) -> Self {
+        Self {
+            target: target.into(),
+        }
+    }
+
+    /// Construct an account bind from its raw provider model slug.
+    pub fn account_call(account: &str, model: &str) -> Self {
+        Self::new(format!(
+            "accounts/{account}/call/{}",
+            alan_llmfs::encode_model_id(model)
+        ))
+    }
+
+    /// Normalize a role target supplied with a raw model slug or an encoded path component.
+    pub fn account_call_from_path(account: &str, model: &str) -> Self {
+        if model.contains('/') {
+            Self::account_call(account, model)
+        } else {
+            Self::account_call(account, &alan_llmfs::decode_model_id(model))
+        }
+    }
+
+    /// The account/connection name a role targets, if it names an account call.
+    pub(crate) fn account(&self) -> Option<&str> {
+        let rest = self.target.strip_prefix("accounts/")?;
+        rest.split_once('/').map(|(account, _)| account)
+    }
+
+    /// The pool name a role targets, if it names a pool.
+    pub(crate) fn pool(&self) -> Option<&str> {
+        self.target.strip_prefix("pools/")
+    }
+}
+
 impl ProcessConnection {
     pub(super) async fn sync_root_roles_if_reloaded(&self) -> Result<()> {
         let Some(roles) = &self.role_mounts else {

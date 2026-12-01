@@ -16,7 +16,10 @@ use alan_ap::InProcessTransport;
 use alan_ap::reference::MemFs;
 use alan_kernel::{Access, MountFs, Namespace, ProcFs};
 use alan_shell::Shell;
-use alan_tui::{FileBackedRunConfig, run_file_backed, terminal};
+use alan_tui::{
+    FileBackedRunConfig, RoutingAccount, RoutingControl, RoutingOverview, RoutingResult,
+    run_file_backed, terminal,
+};
 use anyhow::{Context, Result};
 use pty_support::{
     CHILD_MODE_ENV, ChildGuard, PtyScreen, open_pty, resize_pty, spawn_in_pty, spawn_master_reader,
@@ -41,7 +44,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn run_status_bar_child(dumb: bool) -> Result<()> {
+async fn run_status_bar_child(dumb: bool, quota: serde_json::Value) -> Result<()> {
     terminal::install_panic_hook();
 
     let procfs = Arc::new(ProcFs::new());
@@ -132,10 +135,6 @@ async fn run_status_bar_child(dumb: bool) -> Result<()> {
         Access::ReadOnly,
     );
 
-    let quota = serde_json::json!({
-        "availability": "reported",
-        "windows": [{"id": "5h", "unit": "percent", "remaining": 42}],
-    });
     live.mount(
         "/mnt/llm/accounts/openai-main",
         InProcessTransport::new(Arc::new(MemFs::with_read_only_file(
@@ -262,7 +261,34 @@ async fn run_status_bar_child(dumb: bool) -> Result<()> {
         )
         .await?;
 
-    let mut cfg = FileBackedRunConfig::new(root_transport, "/agent/root");
+    let mut cfg = FileBackedRunConfig::new(root_transport, "/agent/root").with_routing_control(
+        Arc::new(move |control| {
+            let mut account_quota = quota.clone();
+            Box::pin(async move {
+                match control {
+                    RoutingControl::Overview => {}
+                    RoutingControl::RefreshQuotas { account } => {
+                        assert_eq!(account.as_deref(), Some("openai-main"));
+                        account_quota["balance"]["amount"] = serde_json::json!(23.45);
+                    }
+                    other => anyhow::bail!("unexpected control: {other:?}"),
+                }
+                Ok(RoutingResult {
+                    overview: RoutingOverview {
+                        accounts: vec![RoutingAccount {
+                            id: "openai-main".into(),
+                            provider: "openai".into(),
+                            model: Some("gpt-5.4".into()),
+                            quota: Some(account_quota),
+                            cooldown: None,
+                        }],
+                        ..Default::default()
+                    },
+                    notice: None,
+                })
+            })
+        }),
+    );
     cfg.effective_model = Some("gpt-5.4".into());
     cfg.sandbox_backend = Some("seatbelt".into());
     cfg.ephemeral = true;
@@ -283,7 +309,14 @@ fn run_mouse_panic_child() -> Result<()> {
 #[test]
 fn pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8() -> Result<()> {
     if std::env::var_os(CHILD_MODE_ENV).as_deref() == Some(OsStr::new("status_bar")) {
-        run_status_bar_child(false)?;
+        run_status_bar_child(
+            false,
+            serde_json::json!({
+                "availability": "reported",
+                "balance": {"kind": "reported", "amount": 12.34, "currency": "USD"},
+                "windows": []
+            }),
+        )?;
         assert!(
             stdin_restored_canon_and_echo()?,
             "expected cooked tty restoration after Ctrl+Q"
@@ -300,7 +333,7 @@ fn pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8() -> Result<()> {
         master_fd,
         "pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8",
         "status_bar",
-        &[],
+        &[("NO_COLOR", OsStr::new(""))],
     )?;
     drop(slave);
     let mut child = ChildGuard::new(child);
@@ -314,7 +347,7 @@ fn pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8() -> Result<()> {
         let startup =
             screen.wait_for("wide 2-row status bar", Duration::from_secs(6), |s, _| {
                 s.contains("openai-main/gpt-5.4 · high")
-                    && s.contains("q 5h 42%")
+                    && s.contains("quota $12.34")
                     && s.contains("ctx 75%")
                     && s.contains("18m/30m 84/256t 43/64m")
                     && s.contains("^T status")
@@ -364,6 +397,12 @@ fn pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8() -> Result<()> {
         })?;
         assert!(panel.contains("[s:Status]"), "{panel}");
         assert!(
+            panel
+                .lines()
+                .any(|line| line.contains("quota") && line.contains("$12.34")),
+            "{panel}"
+        );
+        assert!(
             panel.lines().any(|line| line.contains("last generation")
                 && line.contains("generation-account / generation-model")),
             "{panel}"
@@ -403,6 +442,31 @@ fn pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8() -> Result<()> {
             "expected DisableMouseCapture when modal closes"
         );
 
+        write_master(&master_write, b"/quota\r")?;
+        screen.wait_for(
+            "routing alias opens accounts",
+            Duration::from_secs(4),
+            |s, _| s.contains("Routing  /  Accounts") && s.contains("Refresh all quotas"),
+        )?;
+        write_master(&master_write, b"\r")?;
+        screen.wait_for("routing account details", Duration::from_secs(4), |s, _| {
+            s.contains("quota $12.34") && s.contains("> Refresh quota")
+        })?;
+        write_master(&master_write, b"\r")?;
+        screen.wait_for(
+            "routing refresh reflected in account",
+            Duration::from_secs(4),
+            |s, _| s.contains("quota $23.45") && s.contains("Quota refresh requested."),
+        )?;
+        write_master(&master_write, b"\x1b")?;
+        screen.wait_for("routing account back", Duration::from_secs(4), |s, _| {
+            s.contains("Refresh all quotas") && !s.contains("> Refresh quota")
+        })?;
+        write_master(&master_write, b"\x1b")?;
+        screen.wait_for("routing modal closes", Duration::from_secs(4), |s, _| {
+            !s.contains("Refresh all quotas") && s.contains("^T status")
+        })?;
+
         write_master(&master_write, b"\x11")?; // Ctrl+Q
         let status = child.wait_with_timeout(Duration::from_secs(5))?;
         assert!(status.success(), "child exited with {status:?}");
@@ -419,7 +483,7 @@ fn pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8() -> Result<()> {
 fn pty_e2e_dumb_ascii_status_bar_disables_osc8_and_mouse_and_panic_cleans_mouse() -> Result<()> {
     match std::env::var_os(CHILD_MODE_ENV).as_deref() {
         Some(v) if v == OsStr::new("dumb_status") => {
-            run_status_bar_child(true)?;
+            run_status_bar_child(true, serde_json::json!({"availability": "unknown"}))?;
             return Ok(());
         }
         Some(v) if v == OsStr::new("mouse_panic") => {
@@ -453,6 +517,7 @@ fn pty_e2e_dumb_ascii_status_bar_disables_osc8_and_mouse_and_panic_cleans_mouse(
                 screen.wait_for("dumb status bar", Duration::from_secs(6), |s, _| {
                     s.contains("! unsandboxed") && s.contains("ctx 75%") && s.contains("^T status")
                 })?;
+            assert!(!dumb_screen.contains("quota unknown"), "{dumb_screen}");
             for line in dumb_screen
                 .lines()
                 .filter(|l| l.contains("! unsandboxed") || l.contains("ctx 75%"))
@@ -463,7 +528,10 @@ fn pty_e2e_dumb_ascii_status_bar_disables_osc8_and_mouse_and_panic_cleans_mouse(
             // Open Ctrl+T in dumb mode -> mouse capture must stay OFF.
             write_master(&master_write, b"\x14")?;
             screen.wait_for("dumb Ctrl+T panel", Duration::from_secs(4), |s, _| {
-                s.contains("Task Budget") && s.contains("[s:Status]")
+                s.contains("Task Budget")
+                    && s.contains("[s:Status]")
+                    && s.lines()
+                        .any(|line| line.contains("quota") && line.contains("unknown"))
             })?;
             write_master(&master_write, b"\x1b")?;
             screen.wait_for("Esc closes dumb modal", Duration::from_secs(4), |s, _| {

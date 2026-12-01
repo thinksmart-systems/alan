@@ -197,8 +197,13 @@ impl ConnectionAuthority for ProcessConnection {
         ) else {
             return;
         };
-        if current_rev != callable.identity.revision
-            && !revisions_match_ignoring_default_model(&current_rev, &callable.identity.revision)
+        let admitted_rev = callable
+            .identity
+            .revision
+            .strip_prefix("default-account:")
+            .unwrap_or(&callable.identity.revision);
+        if current_rev != admitted_rev
+            && !revisions_match_ignoring_default_model(&current_rev, admitted_rev)
         {
             return;
         }
@@ -579,11 +584,23 @@ impl ConnectionService {
                     if slot.is_live_settled() {
                         return None;
                     }
+                    let published = slot.published();
                     let already_cached = !retried_failed
-                        && slot.published().is_some_and(|cat| {
+                        && published.as_ref().is_some_and(|cat| {
                             cat.models.iter().any(|m| m.slug == requested_model)
                         });
-                    (!already_cached).then(|| slot.clone())
+                    let chatgpt_ready =
+                        registry
+                            .published_profiles
+                            .get(profile_id)
+                            .is_some_and(|profile| {
+                                profile.provider == alan_agent_engine::LlmProvider::Chatgpt
+                                    && (profile.settings.get("model").map(String::as_str)
+                                        == Some(requested_model)
+                                        || (published.is_none()
+                                            && catalog::chatgpt_baseline_contains(requested_model)))
+                            });
+                    (!already_cached && !chatgpt_ready).then(|| slot.clone())
                 })
             };
             if let Some(slot) = pending_slot {
@@ -656,12 +673,17 @@ impl ConnectionService {
                 .insert("model".into(), model.into());
             connections.apply_profile_metadata_to_config(Some(profile_id), &mut config)?;
         }
-        catalog::apply_published_catalog_to_config(&mut config, published_catalog.as_ref())?;
+        let published = if model.is_some() {
+            catalog::with_catalog_fallback(config.llm_provider, published_catalog.as_ref())
+        } else {
+            published_catalog.as_ref()
+        };
+        catalog::apply_published_catalog_to_config(&mut config, published)?;
         if let Some(model) = model {
             let current_default_model = original.settings.get("model").map(String::as_str);
             ensure!(
                 current_default_model == Some(model)
-                    || catalog::is_model_authorized(&config, model, published_catalog.as_ref()),
+                    || catalog::is_model_authorized(&config, model, published),
                 "model is unavailable in Connection catalog"
             );
         }

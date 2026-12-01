@@ -1,6 +1,10 @@
 //! Interactive `/login` TUI flow state machine and key/result handling.
 
+use std::collections::BTreeMap;
+
+use alan_agent_protocol::UiEvent;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tokio::sync::mpsc;
 
 use crate::completion::{self, CompletionCandidate, CompletionKind, CompletionState};
 
@@ -8,7 +12,7 @@ use super::FileBackedApp;
 use super::app::{FileBackedAction, Notice};
 use super::login::{
     LoginInputField, LoginProgress, LoginProgressSender, LoginProviderChoice, LoginResult,
-    LoginSelectOption, LoginSubmission,
+    LoginSelectOption, LoginSubmission, LoginSyncReceipt,
 };
 
 #[derive(Clone, Default)]
@@ -16,6 +20,8 @@ pub(in crate::file_backed) struct LoginFlowState {
     pub generation: u64,
     pub first_run_setup: bool,
     phase: LoginPhase,
+    pub(super) sync_receipts: BTreeMap<String, mpsc::UnboundedSender<LoginSyncReceipt>>,
+    pub(super) sync_pending: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -57,6 +63,33 @@ enum LoginPhase {
 }
 
 impl LoginFlowState {
+    pub(in crate::file_backed) fn is_syncing_model(&self) -> bool {
+        self.sync_pending.is_some()
+    }
+
+    pub(in crate::file_backed) fn forward_sync_receipt(&self, owner: &str, event: &UiEvent) {
+        if let UiEvent::InputCompleted {
+            submission_ids,
+            status,
+            ..
+        } = event
+            && let [id] = submission_ids.as_slice()
+            && let Some(tx) = self.sync_receipts.get(id)
+        {
+            let _ = tx.send((owner.into(), *status));
+        }
+    }
+
+    /// A post-login model control produces its own terminal receipt.
+    pub(in crate::file_backed) fn consume_sync_event(&mut self, event: &UiEvent) -> bool {
+        if let UiEvent::InputCompleted { submission_ids, .. } = event
+            && let [id] = submission_ids.as_slice()
+        {
+            return self.sync_receipts.remove(id).is_some();
+        }
+        false
+    }
+
     pub(in crate::file_backed) fn is_active(&self) -> bool {
         !matches!(self.phase, LoginPhase::Idle)
     }
@@ -81,10 +114,12 @@ impl LoginFlowState {
         self.generation = self.generation.saturating_add(1);
         self.first_run_setup = false;
         self.phase = LoginPhase::Idle;
+        self.sync_pending = None;
     }
 
     fn next_generation(&mut self) -> u64 {
         self.generation = self.generation.saturating_add(1);
+        self.sync_pending = None;
         self.generation
     }
 
@@ -139,6 +174,10 @@ impl FileBackedApp {
             self.notice = Some(Notice::warning(
                 "Finish or cancel the active project selection before /login.",
             ));
+            return None;
+        }
+        if self.login.is_syncing_model() {
+            self.notice = Some("Wait for the saved login to finish syncing its model.".into());
             return None;
         }
         if !self.login_available {
@@ -261,8 +300,12 @@ impl FileBackedApp {
             ref message,
         }) = result
         {
-            let connected_profile = profile.clone();
-            let connected_model = model.clone().filter(|m| !m.trim().is_empty());
+            let connected_profile = profile.trim().to_owned();
+            let connected_model = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
             let was_setup = self.login.first_run_setup;
             self.login.close();
             self.completion = None;

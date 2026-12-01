@@ -7,7 +7,8 @@ use super::connection::{
     validated_profile_id,
 };
 use super::connection_setup::{
-    load_connections_readonly, prioritize_gcp_projects, vertex_auth_error_guidance,
+    ApiKeyLoginPreset, load_connections_readonly, prioritize_gcp_projects, save_preset_login,
+    vertex_auth_error_guidance,
 };
 use alan_agent_engine::LlmProvider;
 use alan_auth::google::{
@@ -32,11 +33,12 @@ use std::path::Path;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LoginProviderTarget {
+enum LoginProviderTarget {
     Chatgpt,
     OpenRouter,
     Vertex,
     OpenAi,
+    ApiKey(ApiKeyLoginPreset),
 }
 
 impl LoginProviderTarget {
@@ -48,20 +50,24 @@ impl LoginProviderTarget {
                 Ok(Self::Vertex)
             }
             "openai" | "openai_responses" => Ok(Self::OpenAi),
-            other => anyhow::bail!(
-                "Unknown login provider `{other}`. Supported providers: chatgpt, openrouter, vertex, openai"
-            ),
+            other => ApiKeyLoginPreset::from_name(other)
+                .map(Self::ApiKey)
+                .with_context(|| {
+                    format!(
+                        "Unknown login provider `{other}`. Supported providers: {}",
+                        login_provider_names()
+                    )
+                }),
         }
     }
+}
 
-    fn as_llm_provider(self) -> LlmProvider {
-        match self {
-            Self::Chatgpt => LlmProvider::Chatgpt,
-            Self::OpenRouter => LlmProvider::OpenRouter,
-            Self::Vertex => LlmProvider::GoogleGeminiGenerateContent,
-            Self::OpenAi => LlmProvider::OpenAiResponses,
-        }
-    }
+fn login_provider_names() -> String {
+    ["chatgpt", "openrouter", "vertex", "openai"]
+        .into_iter()
+        .chain(ApiKeyLoginPreset::ALL.map(|login| login.preset.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Execute top-level `alan login [provider]`.
@@ -76,22 +82,36 @@ pub async fn run_login(
     };
 
     let open_browser = !no_browser;
-    let profile_id = suggested_profile_id(target.as_llm_provider(), profile_override)?;
+    let profile = |provider| suggested_profile_id(provider, profile_override.clone());
 
     match target {
-        LoginProviderTarget::Chatgpt => login_chatgpt_command(&profile_id, open_browser).await,
-        LoginProviderTarget::OpenRouter => {
-            login_openrouter_command(&profile_id, open_browser).await
+        LoginProviderTarget::Chatgpt => {
+            login_chatgpt_command(&profile(LlmProvider::Chatgpt)?, open_browser).await
         }
-        LoginProviderTarget::Vertex => login_vertex_command(&profile_id, open_browser).await,
-        LoginProviderTarget::OpenAi => login_openai_command(&profile_id).await,
+        LoginProviderTarget::OpenRouter => {
+            login_openrouter_command(&profile(LlmProvider::OpenRouter)?, open_browser).await
+        }
+        LoginProviderTarget::Vertex => {
+            login_vertex_command(
+                &profile(LlmProvider::GoogleGeminiGenerateContent)?,
+                open_browser,
+            )
+            .await
+        }
+        LoginProviderTarget::OpenAi => {
+            login_openai_command(&profile(LlmProvider::OpenAiResponses)?).await
+        }
+        LoginProviderTarget::ApiKey(login) => {
+            login_preset_command(login, profile_override.as_deref()).await
+        }
     }
 }
 
 async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
     anyhow::ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
-        "Provider argument required in non-interactive mode: `alan login <chatgpt|openrouter|vertex|openai>`"
+        "Provider argument required in non-interactive mode. Supported providers: {}",
+        login_provider_names()
     );
     let (_, connections) = load_connections().await?;
     let has_provider = |provider: LlmProvider| {
@@ -124,7 +144,20 @@ async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
         "  4) openai     - OpenAI Responses API key{}",
         status(LlmProvider::OpenAiResponses)
     );
-    print!("Choice [1-4]: ");
+    for (index, login) in ApiKeyLoginPreset::ALL.iter().enumerate() {
+        let configured = if login.is_configured(&connections) {
+            " (configured)"
+        } else {
+            ""
+        };
+        println!(
+            "  {}) {} - {} API key{configured}",
+            index + 5,
+            login.preset.as_str(),
+            login.label
+        );
+    }
+    print!("Choice [1-{}]: ", 4 + ApiKeyLoginPreset::ALL.len());
     io::stdout().flush()?;
     let mut choice = String::new();
     io::stdin().read_line(&mut choice)?;
@@ -134,7 +167,17 @@ async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
         "2" => Ok(LoginProviderTarget::OpenRouter),
         "3" => Ok(LoginProviderTarget::Vertex),
         "4" => Ok(LoginProviderTarget::OpenAi),
-        other => LoginProviderTarget::from_str(other),
+        other => {
+            let preset = other
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(5))
+                .and_then(|index| ApiKeyLoginPreset::ALL.get(index));
+            match preset {
+                Some(&login) => Ok(LoginProviderTarget::ApiKey(login)),
+                None => LoginProviderTarget::from_str(other),
+            }
+        }
     }
 }
 
@@ -187,23 +230,14 @@ async fn login_openrouter_command(profile_id: &str, open_browser: bool) -> Resul
 
 async fn login_vertex_command(profile_id: &str, open_browser: bool) -> Result<()> {
     let host_store = HostStorePaths::detect()?;
-    let existing = load_connections_readonly()
-        .await
-        .ok()
-        .and_then(|mut connections| connections.profiles.remove(profile_id));
-    let credential_id = existing
-        .as_ref()
-        .map(|profile| oauth_credential_id(profile, profile_id))
-        .transpose()?
-        .unwrap_or(default_vertex_credential_id(profile_id)?);
-    let ambient_allowed = existing.as_ref().is_none_or(|p| p.credential_id.is_none())
-        && credential_id == alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID;
+    let connections = load_connections_readonly().await?;
+    let existing = connections.profiles.get(profile_id);
+    let (credential_id, ambient_allowed) = vertex_login_credential(&connections, profile_id)?;
     let (resolved, selected_project) = authenticate_vertex_and_select_project(
         &host_store.managed_auth,
         &credential_id,
         ambient_allowed,
         existing
-            .as_ref()
             .and_then(|profile| profile.settings.get("project_id"))
             .map(String::as_str),
         open_browser,
@@ -233,6 +267,40 @@ async fn login_vertex_command(profile_id: &str, open_browser: bool) -> Result<()
         "Connected {} (provider=google_gemini_generate_content, model={}) and set as default profile.",
         display_identifier(profile_id),
         model
+    );
+    Ok(())
+}
+
+async fn login_preset_command(login: ApiKeyLoginPreset, profile: Option<&str>) -> Result<()> {
+    let profile_id = profile.map(validated_profile_id).transpose()?;
+    let profile = profile_id.as_deref();
+    let api_key = match login.env_key() {
+        Some(key)
+            if !io::stdin().is_terminal()
+                || prompt_yes_no(
+                    &format!(
+                        "Detected {} in environment. Import it? [Y/n]: ",
+                        login.env_var
+                    ),
+                    true,
+                )? =>
+        {
+            key
+        }
+        _ => {
+            if login.supports_public_key() {
+                println!("Enter `public` to use OpenCode Zen's free models.");
+            }
+            prompt_secret_line(profile.unwrap_or(login.preset.as_str()))?
+        }
+    };
+    let (profile_id, model) =
+        save_preset_login(login, profile, profile.is_some(), &api_key).await?;
+    println!(
+        "Connected {} (provider={}, model={}) and set as default profile.",
+        display_identifier(&profile_id),
+        login.preset.as_str(),
+        model.as_deref().unwrap_or("<default>")
     );
     Ok(())
 }
@@ -403,12 +471,49 @@ pub(super) async fn login_vertex_into_profile(
     Ok(())
 }
 
-fn default_vertex_credential_id(profile_id: &str) -> Result<String> {
-    if profile_id == suggested_profile_id(LlmProvider::GoogleGeminiGenerateContent, None)? {
-        Ok(alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID.into())
-    } else {
-        validated_profile_id(profile_id)
+/// Resolve the managed OAuth slot with the same legacy default and explicit binding as CLI login.
+pub(crate) fn login_oauth_credential_id(
+    existing: Option<&ConnectionProfile>,
+    profile_id: &str,
+    provider: LlmProvider,
+) -> Result<String> {
+    if let Some(existing) = existing {
+        anyhow::ensure!(
+            existing.provider == provider,
+            "Profile `{profile_id}` already exists for `{}`",
+            existing.provider.as_str()
+        );
+        return oauth_credential_id(existing, profile_id);
     }
+    if profile_id == suggested_profile_id(provider, None)? {
+        match provider {
+            LlmProvider::Chatgpt => return Ok(alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID.into()),
+            LlmProvider::GoogleGeminiGenerateContent => {
+                return Ok(alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID.into());
+            }
+            _ => {}
+        }
+    }
+    validated_profile_id(profile_id)
+}
+
+/// Resolve the Vertex OAuth slot and whether this profile can use ambient cloud auth.
+pub(crate) fn vertex_login_credential(
+    connections: &ConnectionsFile,
+    profile_id: &str,
+) -> Result<(String, bool)> {
+    let existing = connections.profiles.get(profile_id);
+    if let Some(profile) = existing {
+        validate_vertex_login_profile(connections, profile)?;
+    }
+    let credential_id = login_oauth_credential_id(
+        existing,
+        profile_id,
+        LlmProvider::GoogleGeminiGenerateContent,
+    )?;
+    let ambient_allowed = existing.is_none_or(|p| p.credential_id.is_none())
+        && credential_id == alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID;
+    Ok((credential_id, ambient_allowed))
 }
 
 fn validate_vertex_login_profile(

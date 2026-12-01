@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
+use crate::FileBackedRunConfig;
 #[cfg(test)]
 use alan_agent_protocol::UiActivitySnapshot;
 #[cfg(test)]
@@ -9,6 +10,7 @@ use alan_agent_protocol::{
     YieldKind,
 };
 use alan_agent_protocol::{UiActivityState, UiEvent};
+#[cfg(test)]
 use alan_ap::InProcessTransport;
 use anyhow::{Context, Result, bail};
 #[cfg(test)]
@@ -63,6 +65,11 @@ mod queue_removed_hint_tests;
 mod queue_root_lifetime_tests;
 mod resume_picker;
 mod routing;
+mod routing_flow;
+pub use routing::{
+    RoutingAccount, RoutingCandidate, RoutingControl, RoutingControlFuture, RoutingControlHandler,
+    RoutingOverview, RoutingPool, RoutingResult, RoutingRole,
+};
 mod settings;
 mod settings_flow;
 mod streams;
@@ -133,15 +140,14 @@ use file_surface::{
     spawn_ui_watch, sync_action_from_file, sync_requests_from_files, write_agent_input,
     write_machine_ctl, write_request_response,
 };
-use layout::{
-    activity_elapsed_second, frame_needs_redraw, history_prefix_to_drain, inline_viewport_height,
-};
+use layout::{activity_elapsed_second, frame_needs_redraw, history_prefix_to_drain};
 #[cfg(test)]
-use layout::{draw, live_region_height};
+use layout::{draw, inline_viewport_height, live_region_height};
 #[cfg(test)]
 use tail::{StdioTailAttachment, close_stdio_tails, open_stdio_tail_attachment};
 use tail::{current_root_agent_pid, root_agent_path_for_pid, spawn_root_agent_pid_refresh};
 
+#[cfg(test)]
 use crate::completion::CompletionCandidate;
 use crate::composer::Composer;
 #[cfg(test)]
@@ -172,96 +178,6 @@ const MAX_COMPOSER_LINES: usize = 10;
 const MAX_COMPLETION_ROWS: usize = 6;
 const SPINNER: [&str; 10] = ["|", "/", "-", "\\", "|", "/", "-", "\\", "|", "/"];
 
-/// Configuration for rendering an Agent Process through a mounted file-backed surface.
-#[derive(Clone)]
-pub struct FileBackedRunConfig {
-    /// Mounted namespace surface for the local renderer host.
-    pub root_transport: InProcessTransport,
-    /// Concrete launched agent path, for example `/agent/1`.
-    pub agent_path: String,
-    /// Effective model selected for this invocation, when supplied by the Host.
-    pub effective_model: Option<String>,
-    /// Optional explicitly authorized Host directory used for local `@` file completion.
-    pub host_file_completion_root: Option<PathBuf>,
-    /// Whether stdin/stdout must be interactive before entering the UI.
-    pub require_interactive_terminal: bool,
-    /// Optional file used to persist composer input history across launches.
-    pub history_path: Option<PathBuf>,
-    /// Legacy compatibility field; ignored by the file-backed renderer.
-    /// `$` candidates come exclusively from the pinned Process skill snapshot.
-    pub skill_candidates: Vec<CompletionCandidate>,
-    /// Host cwd offered as the initial path in `/project`.
-    pub project_candidate: Option<PathBuf>,
-    /// Host-local project grant/revoke control for this Alan invocation.
-    pub project_control: Option<ProjectControlHandler>,
-    /// Active OS sandbox backend name used for diagnostics and access badge gating.
-    pub sandbox_backend: Option<String>,
-    /// Optional explicit invocation permission/trust badge (for example `"smart"`,
-    /// `"trust"`, or `"unsandboxed"`). `None` keeps standard governed status display.
-    pub trust_posture_label: Option<String>,
-    /// Optional image/content attachments queued for the first user prompt (from `--image`).
-    pub initial_attachments: Vec<alan_agent_protocol::ContentPart>,
-    /// Host-local interactive login/connection handler for `/login`.
-    pub login_control: Option<LoginControlHandler>,
-    /// Host-local `/settings` reset handler supplied by the CLI to the TUI.
-    pub settings_control: Option<SettingsControlHandler>,
-    /// Host-local `/issue` submission handler supplied by the CLI to the TUI.
-    pub issue_control: Option<IssueControlHandler>,
-    /// Optional target `owner/repo` slug for `/issue` (defaults to `thinksmart-systems/alan`).
-    pub issue_repo: Option<String>,
-    /// Automatically enter First-Run Setup Wizard on launch when unconfigured.
-    pub auto_setup_on_unconfigured: bool,
-    /// Pre-mounted project receipt + canonical Host root hydrated on frame 1.
-    pub initial_project_mount: Option<(ProjectMountReceipt, PathBuf)>,
-    /// Explicit Host report of whether any callable model connection is configured at boot.
-    pub connection_configured: Option<bool>,
-    /// Optional passive update notice shown in the initial welcome header.
-    pub update_notice: Option<String>,
-    /// Effective persisted or binary release channel (`"stable"` or `"beta"`).
-    pub release_channel: Option<String>,
-    /// Host-local workstream ledger and focus control handler (`/streams`, `/focus`, `/root`).
-    pub workstream_control: Option<WorkstreamControlHandler>,
-    /// Initial read-only workstream and inbox overview hydrated on frame 1.
-    pub initial_workstream_overview: Option<WorkstreamOverviewDto>,
-    /// Whether this invocation runs with `--ephemeral` (no persistent rollout/summary).
-    pub ephemeral: bool,
-    /// Whether this invocation runs with `--no-resume-update`.
-    pub no_resume_update: bool,
-}
-
-impl FileBackedRunConfig {
-    /// Create a renderer configuration for a mounted Agent Process.
-    pub fn new(root_transport: InProcessTransport, agent_path: impl Into<String>) -> Self {
-        Self {
-            root_transport,
-            agent_path: agent_path.into(),
-            effective_model: None,
-            host_file_completion_root: None,
-            require_interactive_terminal: true,
-            history_path: None,
-            skill_candidates: Vec::new(),
-            project_candidate: None,
-            project_control: None,
-            sandbox_backend: None,
-            trust_posture_label: None,
-            initial_attachments: Vec::new(),
-            login_control: None,
-            settings_control: None,
-            issue_control: None,
-            issue_repo: None,
-            auto_setup_on_unconfigured: false,
-            initial_project_mount: None,
-            connection_configured: None,
-            update_notice: None,
-            release_channel: None,
-            workstream_control: None,
-            initial_workstream_overview: None,
-            ephemeral: false,
-            no_resume_update: false,
-        }
-    }
-}
-
 /// Run the inline renderer for a mounted Agent Process.
 pub async fn run(config: FileBackedRunConfig) -> Result<()> {
     if config.require_interactive_terminal && !crate::terminal::is_interactive_terminal() {
@@ -279,6 +195,7 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
     app.trust_posture_label = config.trust_posture_label.clone();
     app.login_available = config.login_control.is_some();
     app.settings_available = config.settings_control.is_some();
+    app.routing_flow.available = config.routing_control.is_some();
     app.issue_available = config.issue_control.is_some();
     app.connection_configured = config.connection_configured;
     app.update_notice = config.update_notice.clone();
@@ -361,6 +278,8 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
     });
     let mut grant_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     let mut grant_read_pending = false;
+    let mut routing_tasks = routing_flow::RoutingTasks::new();
+    let mut login_sync_tasks = login::LoginSyncTasks::new();
     let mut active_login_task: Option<(u64, tokio::task::AbortHandle)> = None;
     let mut active_settings_task: Option<(u64, tokio::task::AbortHandle)> = None;
     let mut active_issue_task: Option<(u64, tokio::task::AbortHandle)> = None;
@@ -465,17 +384,10 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
                         if let Some((connected_profile, connected_model)) =
                             app.apply_login_step_result(generation, result)
                         {
-                            let owner = watchers
-                                .root_agent_pid
+                            let owner = watchers.root_agent_pid
                                 .and_then(|pid| root_agent_path_for_pid(&app.agent_path, pid))
-                                .unwrap_or_else(|| app.model.owner.clone());
-                            login::spawn_post_login_model_sync(
-                                config.root_transport.clone(),
-                                owner,
-                                connected_profile,
-                                connected_model,
-                                observation_readers.model.clone(),
-                            );
+                                .unwrap_or_else(|| app.agent_path.clone());
+                            app.start_post_login_model_sync(&shell, owner, connected_profile, connected_model, &observation_readers.model, &mut login_sync_tasks);
                         }
                     }
                     FileBackedEvent::SettingsCompleted { generation, result } => {
@@ -755,20 +667,9 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
                                 FileBackedAction::EditProjectSummary { text, expected_revision } => summary_view::spawn_edit(&shell, &tx, text, expected_revision),
                                 FileBackedAction::DeleteProjectSummary { expected_revision } => summary_view::spawn_delete(&shell, &tx, expected_revision),
                                 FileBackedAction::RollbackProjectSummary { target_revision, expected_revision } => summary_view::spawn_rollback(&shell, &tx, target_revision, expected_revision),
-                                FileBackedAction::LoginListProviders { generation } => {
-                                    if let Some((_, prev)) = active_login_task.take() { prev.abort(); }
-                                    if let Some(handler) = config.login_control.clone() {
-                                        active_login_task = Some((generation, login::spawn_list_providers(handler, tx.clone(), generation)));
-                                    }
-                                }
-                                FileBackedAction::LoginSubmit { generation, submission, progress_rx } => {
-                                    if let Some((_, prev)) = active_login_task.take() { prev.abort(); }
-                                    if let Some(handler) = config.login_control.clone() {
-                                        active_login_task = Some((generation, login::spawn_login_submit(handler, tx.clone(), generation, submission, progress_rx)));
-                                    }
-                                }
-                                FileBackedAction::CancelLogin => {
-                                    if let Some((_, prev)) = active_login_task.take() { prev.abort(); }
+                                action @ (FileBackedAction::LoginListProviders { .. }
+                                | FileBackedAction::LoginSubmit { .. } | FileBackedAction::CancelLogin) => {
+                                    login::dispatch_login_action(config.login_control.as_ref(), action, &tx, &mut active_login_task);
                                 }
                                 FileBackedAction::SettingsControl { generation, control } => {
                                     settings::dispatch_settings_action(&config, &mut app, &tx, generation, control, &mut active_settings_task);
@@ -881,6 +782,19 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
                         app.project_host_root.clone(),
                     );
                 }
+                if let Some(handler) = &config.routing_control {
+                    routing_flow::dispatch(&mut app.routing_flow, handler, &mut routing_tasks);
+                }
+                dirty = true;
+            }
+            Some(Ok((generation, result))) = login_sync_tasks.join_next(), if !login_sync_tasks.is_empty() => {
+                app.finish_post_login_model_sync(generation, result);
+                dirty = true;
+            }
+            Some(Ok((generation, result))) = routing_tasks.join_next(), if !routing_tasks.is_empty() => {
+                if app.routing_flow.apply(generation, result) && !app.model.owner.is_empty() {
+                    observation_io::request(&observation_readers.model, app.model.owner.clone());
+                }
                 dirty = true;
             }
             _ = jobs.join_next(), if !jobs.is_empty() => {}
@@ -902,18 +816,7 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
                 if frame_needs_redraw(dirty, &app, now_ms, last_drawn_second)
                     && let Some(active_terminal) = terminal.as_mut()
                 {
-                    let (viewport_width, terminal_height) = active_terminal.viewport_size();
-                    app.viewport_size = (
-                        viewport_width.clamp(1, u16::MAX as usize) as u16,
-                        terminal_height.clamp(1, u16::MAX as usize) as u16,
-                    );
-                    let committed =
-                        app.drain_committed_scrollback_items(viewport_width, terminal_height);
-                    draw_result = active_terminal.draw_inline_frame_items(&committed, inline_viewport_height(
-                        &app,
-                        viewport_width,
-                        terminal_height,
-                    ), layout::base_viewport_height(&app, viewport_width, terminal_height), |frame| layout::draw_at(frame, &app, now_ms));
+                    draw_result = routing_flow::draw_inline_frame(active_terminal, &mut app, now_ms);
                     if draw_result.is_err() { break; }
                     // Record only successfully drawn seconds on the existing frame tick.
                     last_drawn_second = Some(activity_elapsed_second(&app, now_ms));
@@ -936,6 +839,8 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
             prev.abort();
         }
     }
+    routing_tasks.shutdown().await;
+    login_sync_tasks.shutdown().await;
     jobs.abort_all();
     while jobs.join_next().await.is_some() {}
     watchers.stop().await;

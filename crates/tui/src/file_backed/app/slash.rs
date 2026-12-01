@@ -1,5 +1,19 @@
 use super::*;
 
+pub(super) fn slash_commands() -> Vec<CompletionCandidate> {
+    let routing = [
+        ("routing", "manage provider accounts, roles, and pools"),
+        ("accounts", "view routing accounts"),
+        ("roles", "manage routing role bindings"),
+        ("quota", "view and refresh account quotas"),
+    ]
+    .map(|(name, detail)| CompletionCandidate::new(name, Some(detail.into())));
+    super::project::default_commands()
+        .into_iter()
+        .chain(routing)
+        .collect()
+}
+
 impl FileBackedApp {
     pub(in crate::file_backed) fn handle_command(
         &mut self,
@@ -10,6 +24,10 @@ impl FileBackedApp {
         match name {
             "login" => self.login_command(command.strip_prefix("login").unwrap_or("")),
             "settings" => self.settings_command(command.strip_prefix("settings").unwrap_or("")),
+            "routing" | "roles" | "accounts" | "quota" => {
+                self.routing_command(name);
+                None
+            }
             "status" => self.model_status_command(),
             "doctor" => self.doctor_command(),
             "issue" => self.issue_command(command.strip_prefix("issue").unwrap_or("")),
@@ -270,5 +288,117 @@ impl FileBackedApp {
             command: "reset-session".to_string(),
             success_notice: "Started a fresh session.".to_string(),
         })
+    }
+    pub(super) fn handle_completion_input(
+        &mut self,
+        key: KeyEvent,
+        pending_input: bool,
+        has_pending_submission: bool,
+    ) -> std::ops::ControlFlow<Option<FileBackedAction>> {
+        let plain_enter = key.code == KeyCode::Enter
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+        if pending_input
+            || self.input_intent == InputIntent::Command
+            || (self.input_intent == InputIntent::ForceAgent
+                && self
+                    .completion
+                    .as_ref()
+                    .is_some_and(|state| state.kind == completion::CompletionKind::Command))
+        {
+            self.completion = None;
+        } else if plain_enter
+            && self.confirmation.is_none()
+            && self.exact_slash_command_match().is_some_and(|exact| {
+                self.completion.as_ref().is_none_or(|state| {
+                    state.kind != completion::CompletionKind::Command
+                        || state
+                            .selected_candidate()
+                            .is_some_and(|candidate| candidate.value == exact)
+                })
+            })
+        {
+            self.completion = None;
+            return std::ops::ControlFlow::Break(self.handle_submit());
+        } else if plain_enter
+            && self.confirmation.is_none()
+            && self
+                .completion
+                .as_ref()
+                .is_some_and(|state| state.kind == completion::CompletionKind::Command)
+        {
+            self.accept_command_completion_for_submit();
+            return std::ops::ControlFlow::Break(self.handle_submit());
+        } else if self.completion.is_some()
+            && ((key.code == KeyCode::Esc
+                && !self.interruptible_work_active(has_pending_submission)
+                && {
+                    self.completion = None;
+                    true
+                })
+                || (key.code != KeyCode::Esc && self.consume_completion_key(key)))
+        {
+            return std::ops::ControlFlow::Break(None);
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    pub(in crate::file_backed) fn consume_completion_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Up => {
+                if let Some(state) = self.completion.as_mut() {
+                    state.move_up();
+                }
+                true
+            }
+            KeyCode::Down => {
+                if let Some(state) = self.completion.as_mut() {
+                    state.move_down();
+                }
+                true
+            }
+            KeyCode::Tab => {
+                self.accept_completion();
+                true
+            }
+            KeyCode::Enter
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.accept_completion();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(in crate::file_backed) fn accept_completion(&mut self) {
+        let Some(state) = self.completion.take() else {
+            return;
+        };
+        if let Some(candidate) = state.selected_candidate() {
+            let value = candidate.value.clone();
+            let (new_text, cursor) = completion::apply(self.composer.text(), &state, &value);
+            self.composer.set_text_with_cursor(new_text, cursor);
+        }
+        self.refresh_completion();
+    }
+
+    pub(in crate::file_backed) fn refresh_completion(&mut self) {
+        if self.pending_yield.is_some() || self.input_intent == InputIntent::Command {
+            self.completion = None;
+            return;
+        }
+        self.completion = completion::detect(
+            self.composer.text(),
+            self.composer.cursor(),
+            &self.completion_sources,
+        )
+        .filter(|state| {
+            self.input_intent != InputIntent::ForceAgent
+                || state.kind != completion::CompletionKind::Command
+        });
     }
 }

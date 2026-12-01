@@ -6,16 +6,19 @@
 //! projection. They never expose secret bytes: only opaque credential
 //! references and derived presence booleans.
 
-mod store;
+pub(crate) mod store;
 
 use super::connection::{
     add_connection_profile, connection_profile, display_identifier, load_connections,
     run_connection_add, run_connection_login, run_connection_logout, validated_profile_id,
 };
 use alan_agent_engine::LlmProvider;
-use alan_service_manager::{CredentialKind, ProtocolDriver, ProviderPreset, RoleTarget};
+use alan_service_manager::{
+    CredentialKind, PoolCandidate, PoolFile, ProtocolDriver, ProviderPreset, RoleTarget,
+};
 use anyhow::{Context, Result};
-use store::{CooldownRecord, PoolDoc, RoutingStore};
+use serde_json::Value;
+use store::{CooldownRecord, RoutingStore};
 
 fn unix_now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -36,13 +39,9 @@ pub async fn run_account_list() -> Result<()> {
     let quotas = store.read_quotas();
     for (id, profile) in &connections.profiles {
         let model = profile.settings.get("model").cloned().unwrap_or_default();
-        let quota = quotas
-            .get(id)
-            .and_then(|value| value.get("availability"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
+        let snapshot = quotas.get(id);
         println!(
-            "{} | provider={} | model={} | credential={} | quota={}{}",
+            "{} | provider={} | model={} | credential={} | {}{}",
             display_identifier(id),
             profile.provider.as_str(),
             model,
@@ -51,7 +50,7 @@ pub async fn run_account_list() -> Result<()> {
             } else {
                 "unset"
             },
-            quota,
+            quota_list_fields(snapshot),
             if connections.default_profile.as_deref() == Some(id) {
                 " | default"
             } else {
@@ -236,11 +235,24 @@ pub async fn run_account_logout(account_id: &str) -> Result<()> {
 
 /// Execute `alan account quota [<account>] [--refresh]`.
 pub async fn run_account_quota(account_id: Option<String>, refresh: bool) -> Result<()> {
+    let account_id = account_id
+        .as_deref()
+        .map(validated_profile_id)
+        .transpose()?;
     let store = RoutingStore::open()?;
-    let quotas = store.read_quotas();
     if refresh {
-        request_quota_refresh(account_id.as_deref()).await?;
+        if std::env::var_os(super::host::INSTANCE_RUNTIME_DIR_ENV).is_some() {
+            request_quota_refresh(account_id.as_deref()).await?;
+        } else {
+            store
+                .refresh_quotas(
+                    account_id.as_deref(),
+                    &alan_os_host::HostStorePaths::detect()?,
+                )
+                .await?;
+        }
     }
+    let quotas = store.read_quotas();
     let ids = selected_ids(account_id, quotas.keys().cloned().collect());
     if ids.is_empty() {
         println!("No quota snapshots recorded.");
@@ -253,12 +265,6 @@ pub async fn run_account_quota(account_id: Option<String>, refresh: bool) -> Res
 }
 
 async fn request_quota_refresh(account: Option<&str>) -> Result<()> {
-    if std::env::var_os(super::host::INSTANCE_RUNTIME_DIR_ENV).is_none() {
-        println!(
-            "Live quota refresh requires a selected Alan instance. Showing recorded snapshots."
-        );
-        return Ok(());
-    }
     let paths = super::host::explicit_instance_paths()?;
     let root = alan_os_host::LocalAttachment::new(paths)
         .connect()
@@ -327,7 +333,77 @@ pub fn run_account_cooldown(account_id: Option<String>, clear: bool) -> Result<(
     Ok(())
 }
 
-fn print_quota_summary(account_id: &str, snapshot: Option<&serde_json::Value>) {
+fn quota_availability(snapshot: Option<&Value>) -> &str {
+    snapshot
+        .and_then(|value| value.get("availability"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+}
+
+fn quota_windows(snapshot: &Value) -> impl Iterator<Item = &Value> {
+    snapshot
+        .get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+fn remaining_quota(window: &Value) -> String {
+    window
+        .get("remaining")
+        .and_then(Value::as_f64)
+        .map(|remaining| remaining.to_string())
+        .or_else(|| {
+            let limit = window.get("limit")?.as_f64()?;
+            let used = window.get("used")?.as_f64()?;
+            Some((limit - used).max(0.0).to_string())
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn quota_balance(snapshot: &Value) -> Option<String> {
+    let balance = snapshot.get("balance")?;
+    let kind = balance.get("kind")?.as_str()?;
+    if kind != "reported" {
+        return Some(kind.to_string());
+    }
+    let amount = balance.get("amount")?.as_f64()?;
+    let amount = if amount != 0.0 && amount.abs() < 0.01 {
+        amount.to_string()
+    } else {
+        format!("{amount:.2}")
+    };
+    Some(match balance.get("currency").and_then(Value::as_str) {
+        Some("USD") => format!("${amount} USD"),
+        Some(currency) if !currency.is_empty() => format!("{amount} {currency}"),
+        _ => amount,
+    })
+}
+
+fn quota_list_fields(snapshot: Option<&Value>) -> String {
+    let mut fields = vec![format!("quota={}", quota_availability(snapshot))];
+    if let Some(snapshot) = snapshot {
+        if let Some(balance) = quota_balance(snapshot) {
+            fields.push(format!("balance={balance}"));
+        }
+        let windows = quota_windows(snapshot)
+            .map(|window| {
+                let id = window.get("id").and_then(Value::as_str).unwrap_or("?");
+                let unit = window
+                    .get("unit")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unspecified");
+                format!("{id} {} {unit}", remaining_quota(window))
+            })
+            .collect::<Vec<_>>();
+        if !windows.is_empty() {
+            fields.push(format!("windows={}", windows.join(", ")));
+        }
+    }
+    fields.join(" | ")
+}
+
+fn print_quota_summary(account_id: &str, snapshot: Option<&Value>) {
     let Some(value) = snapshot else {
         println!(
             "{}: quota unknown (no snapshot recorded)",
@@ -335,50 +411,27 @@ fn print_quota_summary(account_id: &str, snapshot: Option<&serde_json::Value>) {
         );
         return;
     };
-    let availability = value
-        .get("availability")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
+    let availability = quota_availability(snapshot);
     println!("{}: quota {availability}", display_identifier(account_id));
-    if let Some(windows) = value.get("windows").and_then(serde_json::Value::as_array) {
-        for window in windows {
-            let id = window
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("?");
-            let unit = window
-                .get("unit")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unspecified");
-            let remaining = json_number(window.get("remaining"));
-            let reset = window
-                .get("resets_at_unix")
-                .and_then(serde_json::Value::as_i64)
-                .map(|ts| ts.to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            println!("  window {id}: remaining={remaining} unit={unit} reset={reset}");
-        }
+    for window in quota_windows(value) {
+        let id = window
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?");
+        let unit = window
+            .get("unit")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unspecified");
+        let remaining = remaining_quota(window);
+        let reset = window
+            .get("resets_at_unix")
+            .and_then(serde_json::Value::as_i64)
+            .map(|ts| ts.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        println!("  window {id}: remaining={remaining} unit={unit} reset={reset}");
     }
-    match value.get("balance") {
-        Some(balance) => {
-            let kind = balance
-                .get("kind")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown");
-            match kind {
-                "reported" => println!(
-                    "  balance: {} {}",
-                    json_number(balance.get("amount")),
-                    balance
-                        .get("currency")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                ),
-                other => println!("  balance: {other}"),
-            }
-        }
-        None => println!("  balance: unknown"),
-    }
+    let balance = quota_balance(value).unwrap_or_else(|| "unknown".to_string());
+    println!("  balance: {balance}");
 }
 
 fn print_cooldown_summary(account_id: &str, record: Option<&CooldownRecord>) {
@@ -394,13 +447,6 @@ fn print_cooldown_summary(account_id: &str, record: Option<&CooldownRecord>) {
         }
         None => println!("{}: no active cooldown", display_identifier(account_id)),
     }
-}
-
-fn json_number(value: Option<&serde_json::Value>) -> String {
-    value
-        .and_then(serde_json::Value::as_number)
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn selected_ids(requested: Option<String>, known: Vec<String>) -> Vec<String> {
@@ -441,15 +487,66 @@ pub fn run_pool_list() -> Result<()> {
 /// Execute `alan pool show <pool>` / `alan pool status <pool>`.
 pub fn run_pool_show(pool_id: &str) -> Result<()> {
     let store = RoutingStore::open()?;
-    let pool = store
-        .read_pool(pool_id)?
-        .ok_or_else(|| anyhow::anyhow!("Unknown routing pool `{pool_id}`"))?;
+    let pool = store.require_pool(pool_id)?;
     print_pool(&pool);
     print_affinity(&store, pool_id);
     Ok(())
 }
 
-fn print_pool(pool: &PoolDoc) {
+/// Execute `alan pool create <pool>`.
+pub fn run_pool_create(
+    pool_id: &str,
+    strategy: String,
+    candidates: Vec<PoolCandidate>,
+    cross_model_fallback: bool,
+) -> Result<()> {
+    let id = validated_profile_id(pool_id)?;
+    RoutingStore::open()?.create_pool(PoolFile {
+        version: 1,
+        id: id.clone(),
+        strategy,
+        candidates,
+        cross_model_fallback,
+    })?;
+    println!("Created routing pool {id}.");
+    Ok(())
+}
+
+/// Execute `alan pool edit <pool>`.
+pub fn run_pool_edit(
+    pool_id: &str,
+    strategy: Option<String>,
+    candidates: Vec<PoolCandidate>,
+    cross_model_fallback: Option<bool>,
+) -> Result<()> {
+    let store = RoutingStore::open()?;
+    let mut pool = store.require_pool(pool_id)?;
+    if strategy.is_none() && candidates.is_empty() && cross_model_fallback.is_none() {
+        println!("No changes supplied for routing pool {pool_id}.");
+        return Ok(());
+    }
+    if let Some(strategy) = strategy {
+        pool.strategy = strategy;
+    }
+    if !candidates.is_empty() {
+        pool.candidates = candidates;
+    }
+    if let Some(enabled) = cross_model_fallback {
+        pool.cross_model_fallback = enabled;
+    }
+    store.save_pool(pool)?;
+    println!("Updated routing pool {pool_id}.");
+    Ok(())
+}
+
+/// Execute `alan pool remove <pool>`.
+pub fn run_pool_remove(pool_id: &str) -> Result<()> {
+    RoutingStore::open()?.remove_pool(pool_id)?;
+    println!("Removed routing pool {pool_id}.");
+    Ok(())
+}
+
+fn print_pool(pool: &PoolFile) {
     println!("pool: {}", display_identifier(&pool.id));
     println!("strategy: {}", pool.strategy);
     println!("cross_model_fallback: {}", pool.cross_model_fallback);
@@ -476,19 +573,7 @@ fn print_affinity(store: &RoutingStore, pool_id: &str) {
 
 /// Execute `alan pool pin <pool> <account>`.
 pub fn run_pool_pin(pool_id: &str, account: &str) -> Result<()> {
-    let store = RoutingStore::open()?;
-    let pool = store
-        .read_pool(pool_id)?
-        .ok_or_else(|| anyhow::anyhow!("Unknown routing pool `{pool_id}`"))?;
-    anyhow::ensure!(
-        pool.candidates.iter().any(|c| c.account == account),
-        "Account `{account}` is not a candidate of pool `{pool_id}`"
-    );
-    store.edit_affinity(|affinity| {
-        let entry = affinity.pools.entry(pool_id.to_string()).or_default();
-        entry.pin = Some(account.to_string());
-        entry.updated_by = Some("alan pool pin".into());
-    })?;
+    RoutingStore::open()?.set_pool_pin(pool_id, Some(account), "alan pool pin")?;
     println!(
         "Recorded pin for pool {} to {}. New instances load it at startup.",
         display_identifier(pool_id),
@@ -499,13 +584,7 @@ pub fn run_pool_pin(pool_id: &str, account: &str) -> Result<()> {
 
 /// Execute `alan pool unpin <pool>`.
 pub fn run_pool_unpin(pool_id: &str) -> Result<()> {
-    let store = RoutingStore::open()?;
-    ensure_pool(&store, pool_id)?;
-    store.edit_affinity(|affinity| {
-        let entry = affinity.pools.entry(pool_id.to_string()).or_default();
-        entry.pin = None;
-        entry.updated_by = Some("alan pool unpin".into());
-    })?;
+    RoutingStore::open()?.set_pool_pin(pool_id, None, "alan pool unpin")?;
     println!(
         "Recorded unpin for pool {}. New instances load it at startup.",
         display_identifier(pool_id)
@@ -515,22 +594,10 @@ pub fn run_pool_unpin(pool_id: &str) -> Result<()> {
 
 /// Execute `alan pool clear-affinity <pool>`.
 pub fn run_pool_clear_affinity(pool_id: &str) -> Result<()> {
-    let store = RoutingStore::open()?;
-    ensure_pool(&store, pool_id)?;
-    store.edit_affinity(|affinity| {
-        affinity.pools.remove(pool_id);
-    })?;
+    RoutingStore::open()?.clear_pool_affinity(pool_id)?;
     println!(
         "Cleared recorded affinity for pool {}. New instances load it at startup.",
         display_identifier(pool_id)
-    );
-    Ok(())
-}
-
-fn ensure_pool(store: &RoutingStore, pool_id: &str) -> Result<()> {
-    anyhow::ensure!(
-        store.read_pool(pool_id)?.is_some(),
-        "Unknown routing pool `{pool_id}`"
     );
     Ok(())
 }
@@ -539,7 +606,7 @@ fn ensure_pool(store: &RoutingStore, pool_id: &str) -> Result<()> {
 // Roles
 // ---------------------------------------------------------------------------
 
-fn role_target<'a>(
+pub(crate) fn role_target<'a>(
     roles: &'a alan_service_manager::RolesFile,
     role: &str,
 ) -> Option<&'a RoleTarget> {
@@ -566,20 +633,34 @@ pub fn run_role_list() -> Result<()> {
 /// Execute `alan role set <role> <target>`.
 pub fn run_role_set(role: &str, target: &str) -> Result<()> {
     let target = target.trim();
-    anyhow::ensure!(!target.is_empty(), "role target must not be empty");
-    let store = RoutingStore::open()?;
-    let normalized = validate_role_target(&store, target)?;
-    store.set_role(role, Some(RoleTarget { target: normalized }))?;
+    set_routing_role(&RoutingStore::open()?, role, Some(target))?;
     println!("Recorded role `{role}` -> {target} for new instances.");
     Ok(())
 }
 
 /// Execute `alan role clear <role>`.
 pub fn run_role_clear(role: &str) -> Result<()> {
-    let store = RoutingStore::open()?;
-    store.set_role(role, None)?;
+    set_routing_role(&RoutingStore::open()?, role, None)?;
     println!("Cleared recorded role `{role}`. New instances withhold this capability.");
     Ok(())
+}
+
+/// Validate and persist one role binding for CLI and TUI routing controls.
+pub(crate) fn set_routing_role(
+    store: &RoutingStore,
+    role: &str,
+    target: Option<&str>,
+) -> Result<()> {
+    let target = target
+        .map(|target| {
+            let target = target.trim();
+            anyhow::ensure!(!target.is_empty(), "role target must not be empty");
+            Ok(RoleTarget {
+                target: validate_role_target(store, target)?,
+            })
+        })
+        .transpose()?;
+    store.set_role(role, target)
 }
 
 fn validate_role_target(store: &RoutingStore, target: &str) -> Result<String> {
