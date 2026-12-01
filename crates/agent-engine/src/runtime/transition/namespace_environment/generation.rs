@@ -302,7 +302,7 @@ impl NamespaceAgentFiles {
     ) -> Result<alan_agent_protocol::UiUsageSnapshot> {
         let path = format!("{}/machine/ui/usage", self.agent_path);
         let Some(raw) = NamespaceClient::new(self.root.clone())
-            .try_read_file(&path)
+            .try_read_snapshot(&path)
             .await?
         else {
             return Ok(alan_agent_protocol::UiUsageSnapshot::empty());
