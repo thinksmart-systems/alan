@@ -4,8 +4,36 @@ use super::super::generation::read_generation_response_with_text_events;
 use super::*;
 
 #[tokio::test]
+async fn activity_snapshot_reads_the_complete_document_when_it_grows_after_stat() {
+    use alan_agent_protocol::UiActivitySnapshot;
+
+    let mut expected = UiActivitySnapshot::running(123);
+    expected.waiting_submission_ids.push("a".repeat(65_536));
+    let data = serde_json::to_vec(&expected).unwrap();
+    let old_length = serde_json::to_vec(&UiActivitySnapshot::idle())
+        .unwrap()
+        .len() as u64;
+    let fs = Arc::new(ScriptedReadFs::file_with_reported_length(data, old_length));
+    let runtime = NamespaceRuntimeEnvironment::new(
+        InProcessTransport::new(fs.clone()),
+        "/agent/1",
+        "default",
+    );
+
+    assert_eq!(
+        runtime
+            .agent_files()
+            .read_ui_activity_snapshot()
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(fs.clunk_count.load(AtomicOrdering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn read_file_accepts_regular_file_shrinking_after_stat() {
-    let fs = Arc::new(ScriptedReadFs::shrinking_file(b"exited\n", 8));
+    let fs = Arc::new(ScriptedReadFs::file_with_reported_length(b"exited\n", 8));
     let client = NamespaceClient::new(InProcessTransport::new(fs.clone()));
 
     assert_eq!(
@@ -17,7 +45,10 @@ async fn read_file_accepts_regular_file_shrinking_after_stat() {
 
 #[tokio::test]
 async fn read_file_stops_at_reported_regular_file_length() {
-    let fs = Arc::new(ScriptedReadFs::shrinking_file(b"ready\nignored", 6));
+    let fs = Arc::new(ScriptedReadFs::file_with_reported_length(
+        b"ready\nignored",
+        6,
+    ));
     let client = NamespaceClient::new(InProcessTransport::new(fs.clone()));
 
     assert_eq!(

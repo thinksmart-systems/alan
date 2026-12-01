@@ -306,7 +306,7 @@ impl ScriptedReadFs {
         }
     }
 
-    fn shrinking_file(data: impl Into<Vec<u8>>, reported_length: u64) -> Self {
+    fn file_with_reported_length(data: impl Into<Vec<u8>>, reported_length: u64) -> Self {
         Self {
             data: data.into(),
             kind: FileKind::File,

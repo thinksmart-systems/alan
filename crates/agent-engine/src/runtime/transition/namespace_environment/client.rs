@@ -49,6 +49,11 @@ impl InputFrame {
     }
 }
 
+enum ReadExtent {
+    ReportedLength,
+    AgentFsSnapshot,
+}
+
 #[derive(Clone)]
 pub(super) struct NamespaceClient {
     fs: InProcessTransport,
@@ -156,10 +161,17 @@ impl NamespaceClient {
         }
     }
 
-    async fn read_all_opened(&self, fid: Fid) -> Result<Vec<u8>> {
+    async fn read_all_opened(&self, fid: Fid, extent: ReadExtent) -> Result<Vec<u8>> {
         let stat = self.stat(fid).await?;
-        let bounded_length =
-            matches!(stat.qid.kind, FileKind::File | FileKind::Stream).then_some(stat.length);
+        let bounded_length = match extent {
+            ReadExtent::ReportedLength => {
+                matches!(stat.qid.kind, FileKind::File | FileKind::Stream).then_some(stat.length)
+            }
+            // AgentFS pins a finite document on the first read. A prior stat may
+            // describe an older, shorter version, so read that pinned copy to EOF.
+            ReadExtent::AgentFsSnapshot if stat.qid.kind == FileKind::File => None,
+            ReadExtent::AgentFsSnapshot => bail!("expected a finite AgentFS snapshot file"),
+        };
         let mut offset = 0_u64;
         let mut data = Vec::new();
         loop {
@@ -180,14 +192,9 @@ impl NamespaceClient {
     }
 
     pub(super) async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
-        let fid = self.open_path_guarded(path, OpenMode::Read).await?;
-        let data = self.read_all_opened(fid.fid()).await;
-        let clunk = fid.close().await;
-        match (data, clunk) {
-            (Ok(data), Ok(())) => Ok(data),
-            (Err(err), _) => Err(err),
-            (_, Err(err)) => Err(err),
-        }
+        self.try_read_file(path)
+            .await?
+            .ok_or_else(|| ErrorCode::NotFound.into())
     }
 
     pub(super) async fn try_read_directory_names(&self, path: &str) -> Result<Option<Vec<String>>> {
@@ -226,6 +233,14 @@ impl NamespaceClient {
     }
 
     pub(super) async fn try_read_file(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        self.try_read(path, ReadExtent::ReportedLength).await
+    }
+
+    pub(super) async fn try_read_snapshot(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        self.try_read(path, ReadExtent::AgentFsSnapshot).await
+    }
+
+    async fn try_read(&self, path: &str, extent: ReadExtent) -> Result<Option<Vec<u8>>> {
         let fid = Fid(NEXT_FID.fetch_add(1, Ordering::Relaxed));
         match self
             .fs
@@ -243,7 +258,7 @@ impl NamespaceClient {
         }
 
         let fid = self.open_guarded_fid(fid, OpenMode::Read).await?;
-        let data = self.read_all_opened(fid.fid()).await;
+        let data = self.read_all_opened(fid.fid(), extent).await;
         let clunk = fid.close().await;
         match (data, clunk) {
             (Ok(data), Ok(())) => Ok(Some(data)),
