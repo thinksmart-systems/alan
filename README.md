@@ -21,7 +21,7 @@
 
 ```bash
 curl -fsSL https://alanworks.app/install.sh | sh   # install signed/notarized binary (macOS/Linux)
-alan login            # connect ChatGPT, OpenRouter, Vertex AI, Magpie, or OpenAI
+alan login            # connect ChatGPT, OpenRouter, Vertex AI, or OpenAI
 alan                  # boot a foreground alan9 instance & open the terminal UI
 git diff | alan       # pipe stdin for a single task -> stdout
 alan update           # update to the latest release
@@ -208,7 +208,7 @@ alan skills ...
 Examples:
 
 ```bash
-alan login            # guided OAuth/key onboarding (chatgpt, openrouter, vertex, magpie, openai)
+alan login            # guided OAuth/key onboarding (chatgpt, openrouter, vertex, openai)
 alan update --check   # check for a newer release via https://alanworks.app/latest.json
 
 alan host legacy-state inspect

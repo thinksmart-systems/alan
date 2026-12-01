@@ -18,7 +18,7 @@ use crate::agent_machine::NormalizedToolCall;
 use super::{
     guardian::{
         ReviewContext, ReviewOutcome, build_review_request, build_transcript,
-        resolve_guardian_policy, review_generation_result,
+        review_generation_result,
     },
     tool_authorization::{
         AuthoritySnapshot, EscalationReviewOutcome, ToolAuthorizationRuntime,
@@ -41,10 +41,7 @@ pub(crate) use rubric::{
     RubricAssessment, RubricContext, SmartRubricDecision, aggregate_rubric, build_rubric_request,
     classify_action_risk,
 };
-use tier2_fallback::{
-    DecisionAttempt, Tier2Attempt, evaluate_tier2_structured_rubric, remaining_duration,
-    try_decision_with_tier2, try_native_decision,
-};
+use tier2_fallback::{DecisionAttempt, remaining_duration, try_decision_with_tier2};
 
 pub(crate) const SMART_APPROVAL_ROLLOUT_EVENT: &str = "smart_approval_decision";
 
@@ -52,22 +49,6 @@ pub(crate) fn map_calibration(calibration: CalibrationKind) -> UiSystem1Calibrat
     match calibration {
         CalibrationKind::Calibrated => UiSystem1Calibration::Calibrated,
         CalibrationKind::Uncalibrated => UiSystem1Calibration::Uncalibrated,
-    }
-}
-
-/// Extract only the safe Connection/profile name from an evaluator source tag.
-/// Never carries credentials, secrets, or request IDs.
-pub(crate) fn profile_name_from_source(source: &str) -> Option<String> {
-    let name = source
-        .strip_prefix("smart_evaluator_profile:")
-        .or_else(|| source.strip_prefix("guardian_profile:"))
-        .or_else(|| source.strip_prefix("main_connection:"))
-        .unwrap_or(source)
-        .trim();
-    if name.is_empty() || matches!(name, "cancelled" | "dedicated_profile") {
-        None
-    } else {
-        Some(name.to_string())
     }
 }
 
@@ -81,23 +62,9 @@ pub(crate) async fn publish_system1_snapshot(
     }
 }
 
-/// Seed configured evaluator metadata (when in `ConfinedSmart`) and publish `machine/ui/system1`.
+/// Publish the latest System 1 observation.
 pub(crate) async fn publish_state_system1(state: &mut super::transition::RuntimeLoopState) {
-    let files = state.agent_files();
-    let snapshot =
-        if state.runtime_config.trust_posture == crate::policy::TrustPosture::ConfinedSmart {
-            let configured_profile = state
-                .runtime_config
-                .smart_evaluator_profile
-                .clone()
-                .or_else(|| state.runtime_config.guardian_profile.clone());
-            state
-                .machine
-                .set_system1_evaluator_metadata(configured_profile, None, None)
-        } else {
-            state.machine.system1_snapshot()
-        };
-    publish_system1_snapshot(&files, &snapshot).await;
+    publish_system1_snapshot(&state.agent_files(), &state.machine.system1_snapshot()).await;
 }
 
 enum System1Outcome {
@@ -133,6 +100,7 @@ where
 {
     let transcript = build_transcript(runtime.machine.messages());
     let rubric_request = build_rubric_request(&RubricContext {
+        policy: &pre_review_authority.reviewer_policy,
         transcript: &transcript,
         tool_name: &tool_call.name,
         tool_arguments,
@@ -148,7 +116,7 @@ where
     let deadline = Instant::now() + std::time::Duration::from_secs(aggregate_secs);
 
     let (assessment, evaluator_source) =
-        match evaluate_system1(runtime, rubric_request, deadline, cancel, emit).await? {
+        match evaluate_system1(runtime, rubric_request, deadline, cancel).await {
             System1Outcome::Assessed { assessment, source } => (assessment, source),
             System1Outcome::FailedClosed { reason, source } => {
                 details["smart_approval"] = json!({
@@ -157,9 +125,10 @@ where
                     "reason": reason,
                 });
                 let snap = runtime.machine.record_system1_escalation(
-                    profile_name_from_source(&source),
+                    Some("system1".into()),
                     None,
                     UiSystem1Calibration::Unavailable,
+                    DecisionProvenance::default(),
                 );
                 publish_system1_snapshot(&runtime.agent_files, &snap).await;
                 record_smart_rollout(
@@ -178,34 +147,30 @@ where
             }
         };
 
+    if authority_changed(runtime, pre_review_authority) {
+        return fail_stale_authority(
+            runtime,
+            tool_call,
+            tool_capability,
+            details,
+            &assessment,
+            &evaluator_source,
+            "authority, posture, or grants changed during smart review",
+            None,
+            true,
+            emit,
+        )
+        .await;
+    }
     let risk = classify_action_risk(&tool_call.name, tool_arguments, tool_capability, audit);
     match aggregate_rubric(&assessment, risk) {
         SmartRubricDecision::SilentAllow => {
-            if authority_changed(runtime, pre_review_authority) {
-                return fail_stale_authority(
-                    runtime,
-                    tool_call,
-                    tool_capability,
-                    details,
-                    &assessment,
-                    &evaluator_source,
-                    "authority, posture, or grants changed during smart review",
-                    None,
-                    true,
-                    emit,
-                )
-                .await;
-            }
             runtime.machine.record_guardian_review(false);
-            runtime.machine.record_system1_allow(
-                profile_name_from_source(&evaluator_source),
+            let snap = runtime.machine.record_system1_allow(
+                Some("system1".into()),
                 Some(assessment.model.clone()),
                 map_calibration(assessment.calibration),
-            );
-            let snap = runtime.machine.set_system1_actual_provenance(
-                assessment.actual_account.clone(),
-                Some(assessment.provider.clone()),
-                Some(assessment.model.clone()),
+                assessment.provenance.clone(),
             );
             publish_system1_snapshot(&runtime.agent_files, &snap).await;
             record_smart_rollout(
@@ -225,15 +190,11 @@ where
             triggered_dimensions,
         } => {
             let tripped = runtime.machine.record_guardian_review(true);
-            runtime.machine.record_system1_deny(
-                profile_name_from_source(&evaluator_source),
+            let snap = runtime.machine.record_system1_deny(
+                Some("system1".into()),
                 Some(assessment.model.clone()),
                 map_calibration(assessment.calibration),
-            );
-            let snap = runtime.machine.set_system1_actual_provenance(
-                assessment.actual_account.clone(),
-                Some(assessment.provider.clone()),
-                Some(assessment.model.clone()),
+                assessment.provenance.clone(),
             );
             publish_system1_snapshot(&runtime.agent_files, &snap).await;
             let meta = json!({
@@ -266,15 +227,11 @@ where
             }
         }
         SmartRubricDecision::EscalateToSystem2 { reason } => {
-            runtime.machine.record_system1_escalation(
-                profile_name_from_source(&evaluator_source),
+            let snap = runtime.machine.record_system1_escalation(
+                Some("system1".into()),
                 Some(assessment.model.clone()),
                 map_calibration(assessment.calibration),
-            );
-            let snap = runtime.machine.set_system1_actual_provenance(
-                assessment.actual_account.clone(),
-                Some(assessment.provider.clone()),
-                Some(assessment.model.clone()),
+                assessment.provenance.clone(),
             );
             publish_system1_snapshot(&runtime.agent_files, &snap).await;
             handle_system2_escalation(
@@ -325,8 +282,23 @@ where
     let mut s2_details = details.clone();
     s2_details["smart_approval_rubric"] = assessment.summary_for_system2(reason);
 
-    let s2_outcome =
-        run_bounded_system2(runtime, transcript, &s2_details, deadline, cancel, emit).await?;
+    let s2_outcome = if assessment.calibration == CalibrationKind::Uncalibrated
+        || authority_changed(runtime, pre_review_authority)
+    {
+        ReviewOutcome::Unavailable {
+            reason: "System 1 assessment requires human review".into(),
+        }
+    } else {
+        run_bounded_system2(
+            runtime,
+            transcript,
+            &s2_details,
+            &pre_review_authority.reviewer_policy,
+            deadline,
+            cancel,
+        )
+        .await
+    };
 
     if matches!(s2_outcome, ReviewOutcome::Allow)
         && authority_changed(runtime, pre_review_authority)
@@ -457,15 +429,11 @@ where
     F: std::future::Future<Output = ()>,
 {
     if record_escalation {
-        runtime.machine.record_system1_escalation(
-            profile_name_from_source(evaluator_source),
+        let snap = runtime.machine.record_system1_escalation(
+            Some("system1".into()),
             Some(assessment.model.clone()),
             map_calibration(assessment.calibration),
-        );
-        let snap = runtime.machine.set_system1_actual_provenance(
-            assessment.actual_account.clone(),
-            Some(assessment.provider.clone()),
-            Some(assessment.model.clone()),
+            assessment.provenance.clone(),
         );
         publish_system1_snapshot(&runtime.agent_files, &snap).await;
     }
@@ -538,9 +506,9 @@ fn record_smart_rollout(
             "calibration": assessment.calibration,
             "provider": assessment.provider,
             "model": assessment.model,
-            "actual_account": assessment.actual_account,
-            "actual_provider": assessment.provider,
-            "actual_model": assessment.model,
+            "actual_account": assessment.provenance.actual_account,
+            "actual_provider": assessment.provenance.actual_provider,
+            "actual_model": assessment.provenance.actual_model,
             "reason": reason,
             "rubric": assessment.rubric_scores_json(),
             "system2": system2,
@@ -560,214 +528,34 @@ fn record_smart_rollout(
         .record_event(SMART_APPROVAL_ROLLOUT_EVENT, payload);
 }
 
-/// Dispatch the System 1 Rubric reviewer over the namespace-bound
-/// `/mnt/llm/system1` role.
-///
-/// The reviewer consumes `/mnt/llm/system1` directly; pool/account routing and
-/// same-model failover happen behind llmfs. When that role is unbound or
-/// unavailable the reviewer falls back only to explicitly configured dedicated
-/// evaluator profiles and otherwise fails closed to one pending human decision —
-/// never to the unrelated main conversation connection.
-///
-/// Tier 1 native `decide()` runs first; when native `decide()` returns
-/// `NamespaceDecisionFailure::Unavailable`, seamlessly falls back to Tier 2
-/// `Uncalibrated` no-tools structured generation on the same captured Connection,
-/// failing strictly closed to Human on double failure, timeout, cancellation, or
-/// malformed output.
-async fn evaluate_system1<E, F>(
-    runtime: &mut ToolAuthorizationRuntime<'_>,
+/// Evaluate the rubric through the bound System 1 role. llmfs owns pool routing.
+async fn evaluate_system1(
+    runtime: &ToolAuthorizationRuntime<'_>,
     request: DecisionRequest,
     deadline: Instant,
     cancel: &CancellationToken,
-    emit: &mut E,
-) -> Result<System1Outcome>
-where
-    E: FnMut(Event) -> F,
-    F: std::future::Future<Output = ()>,
-{
-    const LABEL: &str = "smart evaluation";
-    if cancel.is_cancelled() {
-        return Ok(System1Outcome::FailedClosed {
-            reason: "smart evaluation cancelled".to_string(),
-            source: "cancelled".to_string(),
-        });
-    }
-
-    // Prefer the namespace-bound `/mnt/llm/system1` role capability (ADR-0065 §4).
-    // Pool/account routing and same-model failover happen behind llmfs; the engine
-    // never resolves profiles, pools, or fallback tiers for the reviewer itself.
-    // When `/mnt/llm/system1` is unbound or unavailable we fail closed rather than
-    // silently dispatching the review through the unrelated main connection.
-    let system1_unavailable: Option<String> = if let Some(authority) = runtime.authority.as_ref() {
-        let system1 = authority.system1_decision_connection();
-        match try_decision_with_tier2(&system1, request.clone(), deadline, cancel, LABEL).await {
-            DecisionAttempt::Success(success) => {
-                return Ok(finalize_system1_response(
-                    success.response,
-                    "system1".to_string(),
-                    success.provenance,
-                ));
-            }
-            DecisionAttempt::FailClosed(reason) => {
-                return Ok(System1Outcome::FailedClosed {
-                    reason,
-                    source: "system1".to_string(),
-                });
-            }
-            // `/mnt/llm/system1` is unbound or unavailable.
-            DecisionAttempt::RetryNext { reason, .. } => Some(reason),
-        }
-    } else {
-        Some("smart evaluator namespace authority unavailable".to_string())
+) -> System1Outcome {
+    let source = "system1".to_string();
+    let Some(authority) = &runtime.authority else {
+        return System1Outcome::FailedClosed {
+            reason: "system1 namespace authority unavailable".into(),
+            source,
+        };
     };
-
-    let mut last_unavailable: Option<(String, String)> = None;
-    let mut smart_fallback: Option<(String, NamespaceGeneration)> = None;
-    let smart_profile = runtime.smart_evaluator_profile;
-    let guardian_profile = runtime.guardian_profile;
-
-    if let Some(profile) = smart_profile {
-        let source = format!("smart_evaluator_profile:{profile}");
-        match try_dedicated_decision(runtime, profile, true, request.clone(), deadline, cancel)
-            .await
-        {
-            DecisionAttempt::Success(success) => {
-                return Ok(finalize_system1_response(
-                    success.response,
-                    source,
-                    success.provenance,
-                ));
-            }
-            DecisionAttempt::FailClosed(reason) => {
-                return Ok(System1Outcome::FailedClosed { reason, source });
-            }
-            DecisionAttempt::RetryNext {
-                reason,
-                fallback_generation,
-            } => {
-                if let Some(generation) = fallback_generation {
-                    smart_fallback = Some((source.clone(), generation));
-                }
-                last_unavailable = Some((source, reason));
-            }
-        }
-    }
-
-    if let Some(profile) = guardian_profile
-        && smart_profile != Some(profile)
+    match try_decision_with_tier2(
+        &authority.system1_decision_connection(),
+        request,
+        deadline,
+        cancel,
+        "smart evaluation",
+    )
+    .await
     {
-        if let Some((prev_src, prev_reason)) = &last_unavailable {
-            let msg = format!(
-                "{prev_src} unavailable ({prev_reason}); falling back to guardian profile `{profile}` for smart evaluation"
-            );
-            publish_inline_notice(runtime, msg, emit).await?;
+        DecisionAttempt::Success(success) => {
+            finalize_system1_response(success.response, source, success.provenance)
         }
-        let source = format!("guardian_profile:{profile}");
-        match try_dedicated_decision(runtime, profile, false, request.clone(), deadline, cancel)
-            .await
-        {
-            DecisionAttempt::Success(success) => {
-                return Ok(finalize_system1_response(
-                    success.response,
-                    source,
-                    success.provenance,
-                ));
-            }
-            DecisionAttempt::FailClosed(reason) => {
-                return Ok(System1Outcome::FailedClosed { reason, source });
-            }
-            DecisionAttempt::RetryNext {
-                reason,
-                fallback_generation,
-            } => {
-                if let Some(generation) = fallback_generation {
-                    tracing::debug!(
-                        profile,
-                        %reason,
-                        "Guardian native decide() unavailable; falling back to Tier 2 uncalibrated structured rubric"
-                    );
-                    match evaluate_tier2_structured_rubric(
-                        &generation,
-                        &request,
-                        deadline,
-                        cancel,
-                        LABEL,
-                    )
-                    .await
-                    {
-                        Tier2Attempt::Success(resp) => {
-                            return Ok(finalize_system1_response(
-                                resp,
-                                source,
-                                DecisionProvenance::default(),
-                            ));
-                        }
-                        Tier2Attempt::FailClosed(t2_reason) => {
-                            return Ok(System1Outcome::FailedClosed {
-                                reason: t2_reason,
-                                source,
-                            });
-                        }
-                        Tier2Attempt::Unavailable(t2_reason) => {
-                            last_unavailable = Some((source, format!("{reason}; {t2_reason}")));
-                        }
-                    }
-                } else {
-                    last_unavailable = Some((source, reason));
-                }
-            }
-        }
+        DecisionAttempt::FailClosed(reason) => System1Outcome::FailedClosed { reason, source },
     }
-
-    if let Some((smart_source, smart_generation)) = smart_fallback {
-        tracing::debug!(
-            source = %smart_source,
-            "Smart evaluator native decide() unavailable; trying Tier 2 uncalibrated structured rubric"
-        );
-        match evaluate_tier2_structured_rubric(&smart_generation, &request, deadline, cancel, LABEL)
-            .await
-        {
-            Tier2Attempt::Success(resp) => {
-                return Ok(finalize_system1_response(
-                    resp,
-                    smart_source,
-                    DecisionProvenance::default(),
-                ));
-            }
-            Tier2Attempt::FailClosed(t2_reason) => {
-                return Ok(System1Outcome::FailedClosed {
-                    reason: t2_reason,
-                    source: smart_source,
-                });
-            }
-            Tier2Attempt::Unavailable(t2_reason) => {
-                let reason = match last_unavailable.take() {
-                    Some((_, prev)) => format!("{prev}; {t2_reason}"),
-                    None => t2_reason,
-                };
-                last_unavailable = Some((smart_source, reason));
-            }
-        }
-    }
-
-    // Fail closed: `/mnt/llm/system1` is the reviewer capability. An unbound or
-    // unavailable role is never replaced by the main conversation connection or
-    // any other unrelated profile. Leave exactly one human decision pending.
-    let reason = match (last_unavailable, system1_unavailable) {
-        (Some((source, reason)), _) => {
-            format!(
-                "dedicated evaluator `{source}` unavailable ({reason}); no human-independent reviewer"
-            )
-        }
-        (None, Some(reason)) => {
-            format!("/mnt/llm/system1 is unbound or unavailable ({reason})")
-        }
-        (None, None) => "/mnt/llm/system1 is unbound or unavailable".to_string(),
-    };
-    Ok(System1Outcome::FailedClosed {
-        reason,
-        source: "system1".to_string(),
-    })
 }
 
 fn finalize_system1_response(
@@ -784,153 +572,28 @@ fn finalize_system1_response(
     }
 }
 
-async fn try_dedicated_decision(
+async fn run_bounded_system2(
     runtime: &ToolAuthorizationRuntime<'_>,
-    profile: &str,
-    is_smart_profile: bool,
-    request: DecisionRequest,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> DecisionAttempt {
-    if cancel.is_cancelled() {
-        return DecisionAttempt::FailClosed("smart evaluation cancelled".to_string());
-    }
-    let Some(remaining) = remaining_duration(deadline) else {
-        return DecisionAttempt::FailClosed(
-            "smart evaluation aggregate deadline expired".to_string(),
-        );
-    };
-    let Some(authority) = runtime.authority.as_ref() else {
-        return DecisionAttempt::RetryNext {
-            reason: "smart evaluator Connection authority unavailable".to_string(),
-            fallback_generation: None,
-        };
-    };
-
-    let capture_fut = async {
-        if is_smart_profile {
-            authority.capture_smart_decision_connection(profile).await
-        } else {
-            authority
-                .capture_guardian_decision_connection(profile)
-                .await
-        }
-    };
-    let connection = match tokio::time::timeout(remaining, capture_fut).await {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(error)) => {
-            return DecisionAttempt::RetryNext {
-                reason: format!("profile capture failed: {error:#}"),
-                fallback_generation: None,
-            };
-        }
-        Err(_) => {
-            return DecisionAttempt::FailClosed("profile capture timed out".to_string());
-        }
-    };
-
-    try_native_decision(&connection, request, deadline, cancel, "smart evaluation").await
-}
-
-/// Bounded System 2 (Guardian): at most ONE no-tools generation call with the System 1 Rubric summary.
-async fn run_bounded_system2<E, F>(
-    runtime: &mut ToolAuthorizationRuntime<'_>,
     transcript: &str,
     enriched_details: &Value,
+    policy: &str,
     deadline: Instant,
     cancel: &CancellationToken,
-    emit: &mut E,
-) -> Result<ReviewOutcome>
-where
-    E: FnMut(Event) -> F,
-    F: std::future::Future<Output = ()>,
-{
-    if cancel.is_cancelled() {
-        return Ok(ReviewOutcome::Unavailable {
-            reason: "system 2 guardian review cancelled".to_string(),
-        });
-    }
-    if remaining_duration(deadline).is_none() {
-        return Ok(ReviewOutcome::Unavailable {
-            reason: "system 2 guardian aggregate deadline expired".to_string(),
-        });
-    }
-
-    let policy = resolve_guardian_policy(runtime.guardian_config.policy_path.as_deref());
+) -> ReviewOutcome {
+    let Some(authority) = &runtime.authority else {
+        return ReviewOutcome::Unavailable {
+            reason: "system2 namespace authority unavailable".into(),
+        };
+    };
+    let generation = authority
+        .role_decision_connection("system2")
+        .as_unmetered_generation();
     let request = build_review_request(&ReviewContext {
-        policy: &policy,
+        policy,
         transcript,
         approval_request: enriched_details,
     });
-    debug_assert!(
-        request.tools.is_empty(),
-        "System 2 Guardian review request must carry zero tools"
-    );
-
-    if let Some(profile) = runtime.guardian_profile {
-        let capture_result = match runtime.authority.as_ref() {
-            Some(authority) => match remaining_duration(deadline) {
-                Some(remaining) => {
-                    match tokio::time::timeout(
-                        remaining,
-                        authority.capture_guardian_generation(profile),
-                    )
-                    .await
-                    {
-                        Ok(Ok(generation)) => Ok(generation),
-                        Ok(Err(error)) => {
-                            Err(format!("guardian profile capture failed: {error:#}"))
-                        }
-                        Err(_) => {
-                            return Ok(ReviewOutcome::Unavailable {
-                                reason: "guardian profile capture timed out".to_string(),
-                            });
-                        }
-                    }
-                }
-                None => {
-                    return Ok(ReviewOutcome::Unavailable {
-                        reason: "system 2 guardian aggregate deadline expired".to_string(),
-                    });
-                }
-            },
-            None => Err("guardian Connection authority unavailable".to_string()),
-        };
-
-        match capture_result {
-            Ok(captured) => {
-                return Ok(run_single_guardian_call(&captured, &request, deadline, cancel).await);
-            }
-            Err(reason) => {
-                if remaining_duration(deadline).is_none() {
-                    return Ok(ReviewOutcome::Unavailable { reason });
-                }
-                if !runtime
-                    .machine
-                    .try_consume_guardian_fallback(runtime.guardian_config.max_fallbacks_per_turn)
-                {
-                    let msg = format!(
-                        "dedicated guardian `{profile}` fallback budget exhausted; pausing for human"
-                    );
-                    publish_inline_notice(runtime, msg, emit).await?;
-                    return Ok(ReviewOutcome::Unavailable { reason });
-                }
-                let msg = format!(
-                    "dedicated guardian `{profile}` unavailable ({reason}); falling back to primary connection for bounded System 2 review"
-                );
-                publish_inline_notice(runtime, msg, emit).await?;
-                return Ok(run_single_guardian_call(
-                    &runtime.generation,
-                    &request,
-                    deadline,
-                    cancel,
-                )
-                .await);
-            }
-        }
-    }
-
-    Ok(run_single_guardian_call(&runtime.generation, &request, deadline, cancel).await)
+    run_single_guardian_call(&generation, &request, deadline, cancel).await
 }
 
 async fn run_single_guardian_call(

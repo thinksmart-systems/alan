@@ -1,5 +1,7 @@
 //! Process-scoped callable authority; profile resolution stays in Connection Service.
 use super::*;
+
+mod default_role;
 use alan_agent_engine::runtime::model_binding::{
     CallableIdentity, CapturedCallable, ConnectionAuthority,
 };
@@ -8,6 +10,7 @@ pub(crate) struct ProcessConnection {
     pub service: Arc<ConnectionService>,
     pub profile: String,
     pub namespace: alan_kernel::LiveNamespace,
+    pub role_mounts: Option<Arc<std::sync::Mutex<super::roles::RoleMounts>>>,
     pub evaluator: Option<CapturedCallable>,
     pub guardian_profile: Option<String>,
     pub smart_evaluator_profile: Option<String>,
@@ -54,6 +57,18 @@ fn parse_profile_model_selection(raw: &str) -> (Option<&str>, &str) {
 #[async_trait::async_trait]
 impl ConnectionAuthority for ProcessConnection {
     async fn capture_initial(&self) -> Result<Option<CapturedCallable>> {
+        if let Some(roles) = &self.role_mounts {
+            self.sync_root_roles_if_reloaded().await?;
+            let target = roles
+                .lock()
+                .expect("Process role mounts")
+                .default_target()
+                .map(str::to_owned);
+            return match target {
+                Some(target) => self.capture_default_role(&target).await,
+                None => Ok(None),
+            };
+        }
         self.service.refresh().await?;
         let callables = self.service.callables.lock().await;
         let registry = callables
@@ -83,7 +98,27 @@ impl ConnectionAuthority for ProcessConnection {
         self.capture(None).await.map(Some)
     }
 
+    async fn capture_admitted(
+        &self,
+        confirmed: Option<&CapturedCallable>,
+    ) -> Result<Option<CapturedCallable>> {
+        if self.role_mounts.is_some() {
+            self.capture_initial().await
+        } else {
+            Ok(confirmed.cloned())
+        }
+    }
+
     async fn capture(&self, model: Option<&str>) -> Result<CapturedCallable> {
+        if self.role_mounts.is_some() {
+            if let Some(model) = model {
+                return self.capture_role_selection(model).await;
+            }
+            return self
+                .capture_initial()
+                .await?
+                .context("default generation role is unavailable");
+        }
         let (target_id, _) = self.resolve_effective_profile().await;
         match model.map(parse_profile_model_selection) {
             Some((Some(explicit_profile), actual_model)) => {
@@ -123,6 +158,10 @@ impl ConnectionAuthority for ProcessConnection {
     }
 
     async fn persist_selection(&self, captured: &mut CapturedCallable) {
+        if self.role_mounts.is_some() {
+            self.persist_role_selection(captured).await;
+            return;
+        }
         if !self.allow_profile_switch {
             return;
         }
@@ -185,6 +224,9 @@ impl ConnectionAuthority for ProcessConnection {
     }
 
     async fn restore(&self, identity: &CallableIdentity) -> Result<CapturedCallable> {
+        if self.role_mounts.is_some() {
+            return self.restore_default_role(identity).await;
+        }
         let (target_id, epoch, is_published_gen) = {
             let callables = self.service.callables.lock().await;
             let registry = callables
@@ -603,16 +645,9 @@ impl ConnectionService {
             .published_catalogs
             .get(profile_id)
             .and_then(|publication| publication.published());
-        if let Some(catalog) = published_catalog
-            .as_ref()
-            .and_then(|cat| cat.engine_catalog.as_ref())
-        {
-            config.set_model_catalog(catalog.clone());
-        }
         connections.apply_profile_metadata_to_config(Some(profile_id), &mut config)?;
         if let Some(model) = model {
             ensure!(!model.trim().is_empty(), "model selection is empty");
-            let current_default_model = original.settings.get("model").map(String::as_str);
             connections
                 .profiles
                 .get_mut(profile_id)
@@ -620,36 +655,15 @@ impl ConnectionService {
                 .settings
                 .insert("model".into(), model.into());
             connections.apply_profile_metadata_to_config(Some(profile_id), &mut config)?;
+        }
+        catalog::apply_published_catalog_to_config(&mut config, published_catalog.as_ref())?;
+        if let Some(model) = model {
+            let current_default_model = original.settings.get("model").map(String::as_str);
             ensure!(
                 current_default_model == Some(model)
-                    || crate::connection::catalog::is_model_authorized(
-                        &config,
-                        model,
-                        published_catalog.as_ref(),
-                    ),
+                    || catalog::is_model_authorized(&config, model, published_catalog.as_ref()),
                 "model is unavailable in Connection catalog"
             );
-        }
-        if config.llm_provider == alan_agent_engine::LlmProvider::GoogleGeminiGenerateContent
-            && config.effective_model_info().is_none()
-            && alan_llm::gemini_catalog::is_valid_gemini_publisher_slug(config.effective_model())
-        {
-            let inferred =
-                alan_llm::gemini_catalog::infer_gemini_provider_model(config.effective_model());
-            let updated_catalog = config
-                .resolved_model_catalog()
-                .with_google_gemini_model(inferred)?;
-            config.set_model_catalog(Arc::new(updated_catalog));
-        }
-        if config.context_window_tokens.is_none()
-            && config.effective_model_info().is_none()
-            && let Some(published) = published_catalog.as_ref()
-            && let Some(model_meta) = published
-                .models
-                .iter()
-                .find(|entry| entry.slug == config.effective_model())
-        {
-            config.context_window_tokens = Some(model_meta.context_window_tokens);
         }
         let llmfs = if model.is_none()
             || model == Some(config.effective_model())

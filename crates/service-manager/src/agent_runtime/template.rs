@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use alan_agent_engine::{AgentProcessConfig, skills::SkillHostCapabilities};
 use alan_ap::InProcessTransport;
 use alan_kernel::Pid;
@@ -19,7 +21,7 @@ pub(crate) struct RootAgentTemplate {
     pub(super) host_capabilities: SkillHostCapabilities,
     pub(super) generation_capabilities: ProviderCapabilities,
     pub(super) llm_connection: String,
-    pub(super) llm_roles: crate::connection::roles::RoleMounts,
+    pub(super) llm_roles: Arc<Mutex<crate::connection::roles::RoleMounts>>,
     pub(crate) allow_profile_switch: bool,
     pub(super) input_shadow: Option<crate::InputShadowSelection>,
     pub(super) task_budget_binding: alan_agent_engine::TaskBudgetBinding,

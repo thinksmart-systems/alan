@@ -24,13 +24,10 @@ use crate::agent_machine::task_budget::{Exhausted, Extension, Phase, Snapshot};
 use crate::policy::TrustPosture;
 use crate::runtime::guardian::build_transcript;
 use crate::runtime::smart_approval::{
-    map_calibration, profile_name_from_source, publish_system1_snapshot,
-    tier2_fallback::{
-        DecisionAttempt, Tier2Attempt, evaluate_tier2_structured_rubric, remaining_decision_ms,
-        remaining_duration, try_decision_with_tier2, try_native_decision,
-    },
+    map_calibration, publish_system1_snapshot,
+    tier2_fallback::{DecisionAttempt, try_decision_with_tier2},
 };
-use crate::runtime::transition::{NamespaceGeneration, RuntimeLoopState};
+use crate::runtime::transition::{DecisionProvenance, RuntimeLoopState};
 
 /// Maximum number of automatic budget extensions permitted per task under `ConfinedSmart`.
 pub(crate) const MAX_SMART_AUTO_EXTENSIONS: u32 = 1;
@@ -71,6 +68,7 @@ pub(crate) struct BudgetVerdictScore {
 pub(crate) struct ProgressAssessment {
     pub(crate) model: String,
     pub(crate) provider: String,
+    pub(crate) provenance: DecisionProvenance,
     pub(crate) calibration: CalibrationKind,
     pub(crate) converging_healthy: PredicateScore,
     pub(crate) verdict: BudgetVerdictScore,
@@ -168,7 +166,15 @@ pub(crate) fn build_progress_rubric_request(
 }
 
 impl ProgressAssessment {
+    #[cfg(test)]
     pub(crate) fn from_response(response: &DecisionResponse) -> Result<Self> {
+        Self::from_response_with_provenance(response, DecisionProvenance::default())
+    }
+
+    fn from_response_with_provenance(
+        response: &DecisionResponse,
+        provenance: DecisionProvenance,
+    ) -> Result<Self> {
         response.validate()?;
         ensure!(
             response.answers.len() == 2,
@@ -222,6 +228,7 @@ impl ProgressAssessment {
         Ok(Self {
             model: response.model.clone(),
             provider: response.provider.clone(),
+            provenance,
             calibration: response.calibration,
             converging_healthy,
             verdict,
@@ -318,7 +325,19 @@ where
 
     let additional = super::compute_extension(state, &snapshot, exhausted)?;
     let progress_summary = build_transcript(state.machine.messages());
-    let request = build_progress_rubric_request(&snapshot, exhausted, &progress_summary);
+    let mut request = build_progress_rubric_request(&snapshot, exhausted, &progress_summary);
+    let policy_path = state.runtime_config.guardian.policy_path.as_deref();
+    let policy =
+        policy_path.map(|path| crate::runtime::guardian::resolve_guardian_policy(Some(path)));
+    if let Some(policy) = &policy {
+        request.instructions = Some(format!(
+            "{PROGRESS_RUBRIC_INSTRUCTIONS}\nTrusted operator reviewer policy:\n{policy}"
+        ));
+    }
+    let posture_revision = state
+        .environment
+        .tool_authorization()
+        .posture_authority_revision();
 
     let aggregate_secs = state
         .runtime_config
@@ -334,9 +353,10 @@ where
         ProgressSystem1Outcome::Assessed { assessment, source } => (assessment, source),
         ProgressSystem1Outcome::FailedClosed { reason, source } => {
             let sys1 = state.machine.record_system1_escalation(
-                profile_name_from_source(&source),
+                Some("system1".into()),
                 None,
                 UiSystem1Calibration::Unavailable,
+                DecisionProvenance::default(),
             );
             publish_system1_snapshot(&files, &sys1).await;
             record_rollout(
@@ -354,7 +374,28 @@ where
         }
     };
 
-    match evaluate_progress_assessment(&assessment) {
+    let policy_changed = state
+        .runtime_config
+        .guardian
+        .policy_path
+        .as_deref()
+        .map(|path| crate::runtime::guardian::resolve_guardian_policy(Some(path)))
+        != policy;
+    let stale = policy_changed
+        || state
+            .environment
+            .tool_authorization()
+            .posture_authority_revision()
+            != posture_revision
+        || cancel.is_cancelled();
+    let decision = if stale {
+        ProgressDecision::Escalate {
+            reason: "review authority changed during budget evaluation".into(),
+        }
+    } else {
+        evaluate_progress_assessment(&assessment)
+    };
+    match decision {
         ProgressDecision::Extend => {
             let extended = budget
                 .auto_extend(&additional, MAX_SMART_AUTO_EXTENSIONS)
@@ -367,15 +408,11 @@ where
                 return Ok(false);
             }
             let updated = budget.snapshot().await;
-            state.machine.record_system1_budget_extension(
-                profile_name_from_source(&source),
+            let sys1 = state.machine.record_system1_budget_extension(
+                Some("system1".into()),
                 Some(assessment.model.clone()),
                 map_calibration(assessment.calibration),
-            );
-            let sys1 = state.machine.set_system1_actual_provenance(
-                None,
-                Some(assessment.provider.clone()),
-                Some(assessment.model.clone()),
+                assessment.provenance.clone(),
             );
             publish_system1_snapshot(&files, &sys1).await;
             super::publish_state(state).await;
@@ -399,15 +436,11 @@ where
             Ok(true)
         }
         ProgressDecision::Escalate { reason } => {
-            state.machine.record_system1_escalation(
-                profile_name_from_source(&source),
+            let sys1 = state.machine.record_system1_escalation(
+                Some("system1".into()),
                 Some(assessment.model.clone()),
                 map_calibration(assessment.calibration),
-            );
-            let sys1 = state.machine.set_system1_actual_provenance(
-                None,
-                Some(assessment.provider.clone()),
-                Some(assessment.model.clone()),
+                assessment.provenance.clone(),
             );
             publish_system1_snapshot(&files, &sys1).await;
             record_rollout(
@@ -429,219 +462,37 @@ where
 }
 
 async fn evaluate_progress_system1(
-    state: &mut RuntimeLoopState,
+    state: &RuntimeLoopState,
     request: DecisionRequest,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> ProgressSystem1Outcome {
-    const LABEL: &str = "smart budget evaluation";
-    if cancel.is_cancelled() {
-        return ProgressSystem1Outcome::FailedClosed {
-            reason: "smart budget evaluation cancelled".to_string(),
-            source: "cancelled".to_string(),
-        };
-    }
-
     let authority = state.environment.tool_authorization();
-    let smart_profile = state.runtime_config.smart_evaluator_profile.clone();
-    let guardian_profile = state.runtime_config.guardian_profile.clone();
-    let used_dedicated = smart_profile.is_some() || guardian_profile.is_some();
-    let mut last_unavailable: Option<(String, String)> = None;
-    let mut smart_fallback: Option<(String, NamespaceGeneration)> = None;
-
-    if let Some(profile) = smart_profile.as_deref() {
-        let source = format!("smart_evaluator_profile:{profile}");
-        match try_dedicated_decision(&authority, profile, true, request.clone(), deadline, cancel)
-            .await
-        {
-            DecisionAttempt::Success(success) => {
-                return finalize_progress_response(success.response, source);
-            }
-            DecisionAttempt::FailClosed(reason) => {
-                return ProgressSystem1Outcome::FailedClosed { reason, source };
-            }
-            DecisionAttempt::RetryNext {
-                reason,
-                fallback_generation,
-            } => {
-                if let Some(generation) = fallback_generation {
-                    smart_fallback = Some((source.clone(), generation));
-                }
-                last_unavailable = Some((source, reason));
-            }
-        }
-    }
-
-    if let Some(profile) = guardian_profile.as_deref()
-        && smart_profile.as_deref() != Some(profile)
-    {
-        let source = format!("guardian_profile:{profile}");
-        match try_dedicated_decision(
-            &authority,
-            profile,
-            false,
-            request.clone(),
-            deadline,
-            cancel,
-        )
-        .await
-        {
-            DecisionAttempt::Success(success) => {
-                return finalize_progress_response(success.response, source);
-            }
-            DecisionAttempt::FailClosed(reason) => {
-                return ProgressSystem1Outcome::FailedClosed { reason, source };
-            }
-            DecisionAttempt::RetryNext {
-                reason,
-                fallback_generation,
-            } => {
-                if let Some(generation) = fallback_generation {
-                    tracing::debug!(
-                        profile,
-                        %reason,
-                        "Guardian native decide() unavailable; falling back to Tier 2 uncalibrated structured budget rubric"
-                    );
-                    match evaluate_tier2_structured_rubric(
-                        &generation,
-                        &request,
-                        deadline,
-                        cancel,
-                        LABEL,
-                    )
-                    .await
-                    {
-                        Tier2Attempt::Success(resp) => {
-                            return finalize_progress_response(resp, source);
-                        }
-                        Tier2Attempt::FailClosed(t2_reason) => {
-                            return ProgressSystem1Outcome::FailedClosed {
-                                reason: t2_reason,
-                                source,
-                            };
-                        }
-                        Tier2Attempt::Unavailable(t2_reason) => {
-                            last_unavailable = Some((source, format!("{reason}; {t2_reason}")));
-                        }
-                    }
-                } else {
-                    last_unavailable = Some((source, reason));
-                }
-            }
-        }
-    }
-
-    if let Some((smart_source, smart_generation)) = smart_fallback {
-        tracing::debug!(
-            source = %smart_source,
-            "Smart evaluator native decide() unavailable; trying Tier 2 uncalibrated structured budget rubric"
-        );
-        match evaluate_tier2_structured_rubric(&smart_generation, &request, deadline, cancel, LABEL)
-            .await
-        {
-            Tier2Attempt::Success(resp) => return finalize_progress_response(resp, smart_source),
-            Tier2Attempt::FailClosed(t2_reason) => {
-                return ProgressSystem1Outcome::FailedClosed {
-                    reason: t2_reason,
-                    source: smart_source,
-                };
-            }
-            Tier2Attempt::Unavailable(t2_reason) => {
-                let reason = match last_unavailable {
-                    Some((_, prev)) => format!("{prev}; {t2_reason}"),
-                    None => t2_reason,
-                };
-                last_unavailable = Some((smart_source, reason));
-            }
-        }
-    }
-
-    if used_dedicated {
-        let (prev_src, prev_reason) = last_unavailable.unwrap_or_else(|| {
-            (
-                "dedicated_profile".to_string(),
-                "dedicated smart evaluator unavailable".to_string(),
-            )
-        });
-        if remaining_decision_ms(deadline).is_none() {
-            return ProgressSystem1Outcome::FailedClosed {
-                reason: format!("{prev_reason}; aggregate deadline exhausted"),
-                source: prev_src,
-            };
-        }
-        if !state
-            .machine
-            .try_consume_guardian_fallback(state.runtime_config.guardian.max_fallbacks_per_turn)
-        {
-            return ProgressSystem1Outcome::FailedClosed {
-                reason: format!("fallback budget exhausted after {prev_src}: {prev_reason}"),
-                source: prev_src,
-            };
-        }
-    }
-
-    let main_conn = state.namespace_generation().as_decision_connection();
-    let source = format!("main_connection:{}", main_conn.connection_name());
-    match try_decision_with_tier2(&main_conn, request, deadline, cancel, LABEL).await {
-        DecisionAttempt::Success(success) => finalize_progress_response(success.response, source),
-        DecisionAttempt::RetryNext { reason, .. } | DecisionAttempt::FailClosed(reason) => {
-            ProgressSystem1Outcome::FailedClosed { reason, source }
-        }
-    }
-}
-
-async fn try_dedicated_decision(
-    authority: &crate::runtime::transition::NamespaceToolAuthorization,
-    profile: &str,
-    is_smart_profile: bool,
-    request: DecisionRequest,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> DecisionAttempt {
-    if cancel.is_cancelled() {
-        return DecisionAttempt::FailClosed("smart budget evaluation cancelled".to_string());
-    }
-    let Some(remaining) = remaining_duration(deadline) else {
-        return DecisionAttempt::FailClosed(
-            "smart budget evaluation aggregate deadline expired".to_string(),
-        );
-    };
-    let capture_fut = async {
-        if is_smart_profile {
-            authority.capture_smart_decision_connection(profile).await
-        } else {
-            authority
-                .capture_guardian_decision_connection(profile)
-                .await
-        }
-    };
-    let connection = match tokio::time::timeout(remaining, capture_fut).await {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(error)) => {
-            return DecisionAttempt::RetryNext {
-                reason: format!("profile capture failed: {error:#}"),
-                fallback_generation: None,
-            };
-        }
-        Err(_) => {
-            return DecisionAttempt::FailClosed("profile capture timed out".to_string());
-        }
-    };
-    try_native_decision(
-        &connection,
+    let source = "system1".to_string();
+    match try_decision_with_tier2(
+        &authority.system1_decision_connection(),
         request,
         deadline,
         cancel,
         "smart budget evaluation",
     )
     .await
+    {
+        DecisionAttempt::Success(success) => {
+            finalize_progress_response(success.response, success.provenance, source)
+        }
+        DecisionAttempt::FailClosed(reason) => {
+            ProgressSystem1Outcome::FailedClosed { reason, source }
+        }
+    }
 }
 
 fn finalize_progress_response(
     response: DecisionResponse,
+    provenance: DecisionProvenance,
     source: String,
 ) -> ProgressSystem1Outcome {
-    match ProgressAssessment::from_response(&response) {
+    match ProgressAssessment::from_response_with_provenance(&response, provenance) {
         Ok(assessment) => ProgressSystem1Outcome::Assessed { assessment, source },
         Err(err) => ProgressSystem1Outcome::FailedClosed {
             reason: format!("malformed budget rubric assessment: {err}"),
@@ -681,6 +532,9 @@ fn record_rollout(
             "calibration": assessment.calibration,
             "provider": assessment.provider,
             "model": assessment.model,
+            "actual_account": assessment.provenance.actual_account,
+            "actual_provider": assessment.provenance.actual_provider,
+            "actual_model": assessment.provenance.actual_model,
             "reason": reason,
             "additional": additional,
             "rubric": assessment.scores_json(),

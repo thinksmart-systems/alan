@@ -463,6 +463,38 @@ fn serialize_engine_catalog_entries(
         .collect()
 }
 
+/// Apply catalog metadata for the provider and model already selected in `config`.
+pub(super) fn apply_published_catalog_to_config(
+    config: &mut Config,
+    published: Option<&PublishedCatalog>,
+) -> Result<()> {
+    if let Some(catalog) = published.and_then(|catalog| catalog.engine_catalog.as_ref()) {
+        config.set_model_catalog(Arc::clone(catalog));
+    }
+    if config.llm_provider == LlmProvider::GoogleGeminiGenerateContent
+        && config.effective_model_info().is_none()
+        && alan_llm::gemini_catalog::is_valid_gemini_publisher_slug(config.effective_model())
+    {
+        let inferred =
+            alan_llm::gemini_catalog::infer_gemini_provider_model(config.effective_model());
+        let updated_catalog = config
+            .resolved_model_catalog()
+            .with_google_gemini_model(inferred)?;
+        config.set_model_catalog(Arc::new(updated_catalog));
+    }
+    if config.context_window_tokens.is_none()
+        && config.effective_model_info().is_none()
+        && let Some(published) = published
+        && let Some(model) = published
+            .models
+            .iter()
+            .find(|entry| entry.slug == config.effective_model())
+    {
+        config.context_window_tokens = Some(model.context_window_tokens);
+    }
+    Ok(())
+}
+
 /// Check whether `requested_model` is authorized by either the engine catalog,
 /// Connection-owned live/static catalogs, or explicit official `gemini-*` Vertex slugs.
 pub(crate) fn is_model_authorized(

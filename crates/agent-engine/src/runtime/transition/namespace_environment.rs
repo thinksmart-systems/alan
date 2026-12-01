@@ -200,6 +200,9 @@ pub struct NamespaceRuntimeEnvironment {
     root: InProcessTransport,
     agent_path: String,
     llm_connection: String,
+    strict_generation_role: bool,
+    pub(crate) generation_provenance:
+        Arc<std::sync::Mutex<Option<alan_agent_protocol::UiGenerationProvenance>>>,
     namespace_cwd: PathBuf,
     tool_process_context: Option<NamespaceToolProcessContext>,
     input_offset: Arc<AtomicU64>,
@@ -234,6 +237,8 @@ pub(crate) struct NamespaceGeneration {
     /// Optional explicit callable base path (e.g. a bound role `/mnt/llm/system1`);
     /// `None` derives `/mnt/llm/connections/<llm_connection>`.
     base_path: Option<String>,
+    provenance_sink:
+        Option<Arc<std::sync::Mutex<Option<alan_agent_protocol::UiGenerationProvenance>>>>,
     budget: Option<crate::agent_machine::task_budget::TaskBudget>,
     operation_cleanup: NamespaceOperationCleanup,
 }
@@ -310,9 +315,16 @@ impl NamespaceToolAuthorization {
     /// System 1 smart approval reads this handle directly; the pool/account routing
     /// (and any pre-stream failover) happens behind llmfs, not in engine code.
     pub(crate) fn system1_decision_connection(&self) -> super::NamespaceDecisionConnection {
+        self.role_decision_connection("system1")
+    }
+
+    pub(crate) fn role_decision_connection(
+        &self,
+        role: &str,
+    ) -> super::NamespaceDecisionConnection {
         super::NamespaceDecisionConnection::from_role(
             self.root.clone(),
-            "system1",
+            role,
             self.operation_cleanup.clone(),
         )
     }
@@ -350,6 +362,7 @@ impl NamespaceToolAuthorization {
             root: captured.root,
             llm_connection: captured.connection,
             base_path: None,
+            provenance_sink: None,
             budget: None,
             operation_cleanup: self.operation_cleanup.clone(),
         })
@@ -402,6 +415,8 @@ impl NamespaceRuntimeEnvironment {
             namespace_cwd: PathBuf::from("/"),
             model_bindings: Default::default(),
             active_binding: Default::default(),
+            strict_generation_role: false,
+            generation_provenance: Default::default(),
             tool_process_context: None,
             input_offset: Arc::new(AtomicU64::new(0)),
             control_offset: Arc::new(AtomicU64::new(0)),
@@ -472,13 +487,27 @@ impl NamespaceRuntimeEnvironment {
         self.service_activation.as_ref()
     }
 
+    /// Use the role surface exclusively, including while the role is withheld.
+    pub fn with_default_generation_role(mut self) -> Self {
+        self.strict_generation_role = true;
+        self
+    }
+
+    pub(crate) fn has_default_generation_role(&self) -> bool {
+        self.strict_generation_role
+    }
+
     pub(crate) fn generation(&self) -> NamespaceGeneration {
+        use super::super::model_binding::DEFAULT_GENERATION_ROLE;
         if let Some((_, callable)) = &*self.active_binding.read().expect("active binding snapshot")
         {
             return NamespaceGeneration {
                 root: callable.root.clone(),
                 llm_connection: callable.connection.clone(),
-                base_path: None,
+                base_path: (self.strict_generation_role
+                    || callable.connection == DEFAULT_GENERATION_ROLE)
+                    .then(|| DEFAULT_GENERATION_ROLE.to_string()),
+                provenance_sink: Some(self.generation_provenance.clone()),
                 budget: None,
                 operation_cleanup: self.operation_cleanup.clone(),
             };
@@ -486,7 +515,10 @@ impl NamespaceRuntimeEnvironment {
         NamespaceGeneration {
             root: self.root.clone(),
             llm_connection: self.llm_connection.clone(),
-            base_path: None,
+            base_path: self
+                .strict_generation_role
+                .then(|| DEFAULT_GENERATION_ROLE.to_string()),
+            provenance_sink: Some(self.generation_provenance.clone()),
             budget: None,
             operation_cleanup: self.operation_cleanup.clone(),
         }
