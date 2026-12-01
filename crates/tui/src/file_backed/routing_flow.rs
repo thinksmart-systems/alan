@@ -489,9 +489,21 @@ fn edit_control(edit: &Edit, overview: &RoutingOverview) -> Result<RoutingContro
                     if !overview.accounts.iter().any(|entry| entry.id == account) {
                         return Err("Each candidate must use a configured account.");
                     }
+                    let model = if model.contains('/') {
+                        model.to_owned()
+                    } else {
+                        decode_callable_model(model)
+                    };
+                    if model.is_empty()
+                        || model
+                            .chars()
+                            .any(|ch| ch.is_whitespace() || ch.is_control())
+                    {
+                        return Err("Use a non-empty model ID without whitespace or controls.");
+                    }
                     Ok(RoutingCandidate {
                         account: account.into(),
-                        model: model.into(),
+                        model,
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -504,6 +516,24 @@ fn edit_control(edit: &Edit, overview: &RoutingOverview) -> Result<RoutingContro
             })
         }
     }
+}
+
+/// Decode the slash and percent escapes used in callable path components.
+fn decode_callable_model(mut component: &str) -> String {
+    let mut model = String::with_capacity(component.len());
+    while let Some(index) = component.find('%') {
+        let (literal, escape) = component.split_at(index);
+        model.push_str(literal);
+        let (ch, len) = match escape.as_bytes() {
+            [b'%', b'2', b'F' | b'f', ..] => ('/', 3),
+            [b'%', b'2', b'5', ..] => ('%', 3),
+            _ => ('%', 1),
+        };
+        model.push(ch);
+        component = &escape[len..];
+    }
+    model.push_str(component);
+    model
 }
 
 fn account_target(path: &str) -> Option<(&str, &str)> {

@@ -275,6 +275,37 @@ fn pools_show_affinity_and_allow_pin_unpin_clear_create_and_remove() {
     assert!(labels(&app)[1].starts_with("review"));
 }
 
+#[test]
+fn pool_creation_converts_callable_paths_to_raw_model_ids() {
+    for (path, model) in [
+        ("accounts/router/call/vendor%2Fmodel", "vendor/model"),
+        ("accounts/router/call/vendor%2fmodel", "vendor/model"),
+        ("accounts/router/call/vendor/model", "vendor/model"),
+        ("accounts/router/call/a%252Fb", "a%2Fb"),
+        ("accounts/router/call/vendor/a%2Fb", "vendor/a%2Fb"),
+    ] {
+        let mut app = opened("/routing");
+        key(&mut app, KeyCode::BackTab);
+        key(&mut app, KeyCode::End);
+        key(&mut app, KeyCode::Enter);
+        paste(&mut app, "review");
+        key(&mut app, KeyCode::Tab);
+        paste(&mut app, path);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.routing_flow.request,
+            Some(RoutingControl::CreatePool {
+                id: "review".into(),
+                candidates: vec![RoutingCandidate {
+                    account: "router".into(),
+                    model: model.into(),
+                }],
+            }),
+            "{path}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn routing_dispatch_ignores_stale_results_and_can_retry_host_errors() {
     let mut app = FileBackedApp::new("/agent/1".into());
