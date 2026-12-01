@@ -159,10 +159,13 @@ async fn hydrate_pinned_agent(
             agent_path,
             super::super::skills::read_skills(shell, agent_path).await,
         );
-        app.model.apply(
-            agent_path,
-            super::super::model::read_model(shell, agent_path).await,
-        );
+        let model = super::super::model::read_model(shell, agent_path).await;
+        let routing = match &model {
+            Some(model) => super::super::routing::read_routing_for_model(shell, model).await,
+            None => None,
+        };
+        app.model.apply(agent_path, model);
+        app.apply_routing(agent_path, routing);
         app.usage.apply(
             agent_path,
             super::super::usage::read_usage(shell, agent_path).await,

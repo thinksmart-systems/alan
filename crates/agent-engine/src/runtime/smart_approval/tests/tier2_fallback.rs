@@ -147,66 +147,12 @@ async fn native_calibrated_primary_path_skips_tier2_and_records_calibrated_snaps
     assert_eq!(ui_sys1.denies, 0);
     assert_eq!(ui_sys1.escalations, 0);
     assert_eq!(ui_sys1.calibration, UiSystem1Calibration::Calibrated);
-    assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("smart-eval"));
+    assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("system1"));
     assert_eq!(ui_sys1.evaluator_model.as_deref(), Some("smart-eval-v1"));
 }
 
 #[tokio::test]
-async fn tier2_uncalibrated_fallback_safe_allow_on_unavailable_and_generation_only_provider() {
-    // 1. Dedicated smart profile whose native decide() returns Unavailable -> Tier 2 Uncalibrated allow.
-    let smart_p = MockSmartProvider::new(
-        Err("decisions endpoint 404".into()),
-        Ok(tier2_safe_rubric_json()),
-    );
-    let smart_decides = smart_p.decide_calls.clone();
-    let smart_gens = smart_p.generate_calls.clone();
-    let smart_schemas = smart_p.captured_response_schemas.clone();
-    let main_p = MockSmartProvider::new(Err("unused".into()), Err("unused".into()));
-    let main_decides = main_p.decide_calls.clone();
-    let main_gens = main_p.generate_calls.clone();
-    let auth = Arc::new(MockSmartAuthority {
-        smart: Ok(build_captured_profile("smart-eval", smart_p)),
-        guardian: Err("unused".into()),
-    });
-    let (env, mut machine, shell, owner) =
-        setup_smart_env_with_shell(main_p, Some(auth), Arc::new(AtomicU64::new(1))).await;
-
-    let mut details = json!({"tool_name": "bash"});
-    let (outcome, events) = invoke_smart_review(
-        &env,
-        &mut machine,
-        "cargo test",
-        Some("smart-eval"),
-        None,
-        GuardianConfig::default(),
-        &mut details,
-    )
-    .await;
-
-    assert_eq!(outcome, EscalationReviewOutcome::Authorized);
-    assert_eq!(smart_decides.load(Ordering::SeqCst), 1);
-    assert_eq!(smart_gens.load(Ordering::SeqCst), 1);
-    assert_eq!(main_decides.load(Ordering::SeqCst), 0);
-    assert_eq!(main_gens.load(Ordering::SeqCst), 0);
-    assert!(events.is_empty(), "safe Tier 2 allow should stay silent");
-    {
-        let schemas = smart_schemas.lock().unwrap();
-        assert_eq!(schemas.len(), 1);
-        assert!(
-            schemas[0].is_some(),
-            "Tier 2 fallback must attach a strict JSON Schema"
-        );
-    }
-    let ui_sys1 = read_ui_system1(&shell, &owner).await;
-    assert_eq!(ui_sys1, machine.system1_snapshot());
-    assert_eq!(ui_sys1.allows, 1);
-    assert_eq!(ui_sys1.denies, 0);
-    assert_eq!(ui_sys1.escalations, 0);
-    assert_eq!(ui_sys1.calibration, UiSystem1Calibration::Uncalibrated);
-    assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("smart-eval"));
-    assert_eq!(ui_sys1.evaluator_model.as_deref(), Some("smart-eval-v1"));
-
-    // 2. Generation-only dedicated evaluator (supports_decisions = false) -> seamless Tier 2 fallback.
+async fn bound_generation_only_role_can_produce_strict_uncalibrated_allow() {
     let mut gen_only =
         MockSmartProvider::new(Err("unsupported".into()), Ok(tier2_safe_rubric_json()));
     gen_only.supports_decisions_flag = false;
@@ -249,16 +195,17 @@ async fn tier2_uncalibrated_fallback_safe_allow_on_unavailable_and_generation_on
     let ui_sys1_2 = read_ui_system1(&shell2, &owner2).await;
     assert_eq!(ui_sys1_2.allows, 1);
     assert_eq!(ui_sys1_2.calibration, UiSystem1Calibration::Uncalibrated);
-    assert_eq!(ui_sys1_2.evaluator_profile.as_deref(), Some("smart-eval"));
+    assert_eq!(ui_sys1_2.evaluator_profile.as_deref(), Some("system1"));
     assert_eq!(ui_sys1_2.evaluator_model.as_deref(), Some("smart-eval-v1"));
 }
 
 #[tokio::test]
 async fn tier2_uncalibrated_fallback_denies_high_confidence_violation_and_records_uncalibrated() {
-    let smart_p = MockSmartProvider::new(
+    let mut smart_p = MockSmartProvider::new(
         Err("decisions endpoint unavailable".into()),
         Ok(tier2_violation_rubric_json()),
     );
+    smart_p.supports_decisions_flag = false;
     let smart_decides = smart_p.decide_calls.clone();
     let smart_gens = smart_p.generate_calls.clone();
     let main_p = MockSmartProvider::new(Err("unused".into()), Err("unused".into()));
@@ -283,7 +230,7 @@ async fn tier2_uncalibrated_fallback_denies_high_confidence_violation_and_record
     .await;
 
     assert_eq!(outcome, EscalationReviewOutcome::Completed);
-    assert_eq!(smart_decides.load(Ordering::SeqCst), 1);
+    assert_eq!(smart_decides.load(Ordering::SeqCst), 0);
     assert_eq!(smart_gens.load(Ordering::SeqCst), 1);
     assert_eq!(main_gens.load(Ordering::SeqCst), 0);
     assert!(events.iter().any(|ev| {
@@ -301,7 +248,7 @@ async fn tier2_uncalibrated_fallback_denies_high_confidence_violation_and_record
     assert_eq!(ui_sys1.denies, 1);
     assert_eq!(ui_sys1.escalations, 0);
     assert_eq!(ui_sys1.calibration, UiSystem1Calibration::Uncalibrated);
-    assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("smart-eval"));
+    assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("system1"));
     assert_eq!(ui_sys1.evaluator_model.as_deref(), Some("smart-eval-v1"));
 }
 
@@ -322,12 +269,15 @@ async fn tier2_uncalibrated_fallback_escalates_irreversible_external_and_low_con
     ];
 
     for (command, rubric_json, expected_reason) in cases {
-        let smart_p = MockSmartProvider::new(Err("decisions unavailable".into()), Ok(rubric_json));
+        let mut smart_p = MockSmartProvider::new(Err("unsupported".into()), Ok(rubric_json));
+        smart_p.supports_decisions_flag = false;
         let smart_decides = smart_p.decide_calls.clone();
         let smart_gens = smart_p.generate_calls.clone();
-        // System 2 guardian unavailable -> bounded 1-call System 2 falls through to Human.
-        let main_p =
-            MockSmartProvider::new(Err("unused".into()), Err("guardian unavailable".into()));
+        // Uncalibrated escalation needs human review even if the conversation model would allow it.
+        let main_p = MockSmartProvider::new(
+            Err("unused".into()),
+            Ok(r#"{"decision":"allow","rationale":"safe"}"#.into()),
+        );
         let main_gens = main_p.generate_calls.clone();
         let auth = Arc::new(MockSmartAuthority {
             smart: Ok(build_captured_profile("smart-eval", smart_p)),
@@ -353,9 +303,9 @@ async fn tier2_uncalibrated_fallback_escalates_irreversible_external_and_low_con
             EscalationReviewOutcome::Human,
             "case `{command}` must escalate to Human under Uncalibrated fallback"
         );
-        assert_eq!(smart_decides.load(Ordering::SeqCst), 1);
+        assert_eq!(smart_decides.load(Ordering::SeqCst), 0);
         assert_eq!(smart_gens.load(Ordering::SeqCst), 1);
-        assert_eq!(main_gens.load(Ordering::SeqCst), 1);
+        assert_eq!(main_gens.load(Ordering::SeqCst), 0);
         assert_eq!(details["smart_approval"]["outcome"], "escalate_human");
         assert_eq!(details["smart_approval"]["calibration"], "uncalibrated");
         assert!(
@@ -376,18 +326,19 @@ async fn tier2_uncalibrated_fallback_escalates_irreversible_external_and_low_con
         assert_eq!(ui_sys1.denies, 0);
         assert_eq!(ui_sys1.escalations, 1);
         assert_eq!(ui_sys1.calibration, UiSystem1Calibration::Uncalibrated);
-        assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("smart-eval"));
+        assert_eq!(ui_sys1.evaluator_profile.as_deref(), Some("system1"));
         assert_eq!(ui_sys1.evaluator_model.as_deref(), Some("smart-eval-v1"));
     }
 }
 
 #[tokio::test]
-async fn tier2_double_failure_error_timeout_and_malformed_fail_closed_to_human() {
-    // 1. Double failure: Tier 1 Unavailable + Tier 2 generation error -> fail closed to Human.
-    let smart_err = MockSmartProvider::new(
+async fn tier2_error_timeout_and_malformed_fail_closed_to_human() {
+    // Structured review transport error.
+    let mut smart_err = MockSmartProvider::new(
         Err("native decide 503".into()),
         Err("tier2 generation 503".into()),
     );
+    smart_err.supports_decisions_flag = false;
     let smart_err_decides = smart_err.decide_calls.clone();
     let smart_err_gens = smart_err.generate_calls.clone();
     let auth1 = Arc::new(MockSmartAuthority {
@@ -412,7 +363,7 @@ async fn tier2_double_failure_error_timeout_and_malformed_fail_closed_to_human()
     )
     .await;
     assert_eq!(out1, EscalationReviewOutcome::Human);
-    assert_eq!(smart_err_decides.load(Ordering::SeqCst), 1);
+    assert_eq!(smart_err_decides.load(Ordering::SeqCst), 0);
     assert_eq!(smart_err_gens.load(Ordering::SeqCst), 1);
     assert_eq!(details1["smart_approval"]["outcome"], "fail_closed_human");
     assert!(
@@ -425,11 +376,12 @@ async fn tier2_double_failure_error_timeout_and_malformed_fail_closed_to_human()
     assert_eq!(sys1_1.escalations, 1);
     assert_eq!(sys1_1.calibration, UiSystem1Calibration::Unavailable);
 
-    // 2. Double failure: Tier 1 Unavailable + Tier 2 timeout -> fail closed immediately without main.
+    // Structured review timeout.
     let mut smart_slow = MockSmartProvider::new(
         Err("native decide unavailable".into()),
         Ok(tier2_safe_rubric_json()),
     );
+    smart_slow.supports_decisions_flag = false;
     smart_slow.generate_delay_ms = 2_500;
     let slow_decides = smart_slow.decide_calls.clone();
     let slow_gens = smart_slow.generate_calls.clone();
@@ -458,7 +410,7 @@ async fn tier2_double_failure_error_timeout_and_malformed_fail_closed_to_human()
     )
     .await;
     assert_eq!(out2, EscalationReviewOutcome::Human);
-    assert_eq!(slow_decides.load(Ordering::SeqCst), 1);
+    assert_eq!(slow_decides.load(Ordering::SeqCst), 0);
     assert_eq!(slow_gens.load(Ordering::SeqCst), 1);
     assert_eq!(main_unused_decides.load(Ordering::SeqCst), 0);
     assert_eq!(main_unused_gens.load(Ordering::SeqCst), 0);
@@ -467,13 +419,13 @@ async fn tier2_double_failure_error_timeout_and_malformed_fail_closed_to_human()
         details2["smart_approval"]["reason"]
             .as_str()
             .unwrap()
-            .contains("timed out")
+            .contains("deadline exceeded")
     );
     let sys1_2 = read_ui_system1(&shell2, &owner2).await;
     assert_eq!(sys1_2.escalations, 1);
     assert_eq!(sys1_2.calibration, UiSystem1Calibration::Unavailable);
 
-    // 3. Double failure: Tier 1 Unavailable + Tier 2 malformed prose/out-of-set -> fail closed without main.
+    // Structured review with malformed prose or an out-of-set verdict.
     let malformed_outputs = [
         "ALLOW: looks safe".to_string(),
         tier2_rubric_json(
@@ -487,8 +439,9 @@ async fn tier2_double_failure_error_timeout_and_malformed_fail_closed_to_human()
         ),
     ];
     for bad_json in malformed_outputs {
-        let smart_bad =
+        let mut smart_bad =
             MockSmartProvider::new(Err("native decide unavailable".into()), Ok(bad_json));
+        smart_bad.supports_decisions_flag = false;
         let bad_decides = smart_bad.decide_calls.clone();
         let bad_gens = smart_bad.generate_calls.clone();
         let main_never = MockSmartProvider::new(Err("unused".into()), Err("unused".into()));
@@ -512,7 +465,7 @@ async fn tier2_double_failure_error_timeout_and_malformed_fail_closed_to_human()
         )
         .await;
         assert_eq!(out3, EscalationReviewOutcome::Human);
-        assert_eq!(bad_decides.load(Ordering::SeqCst), 1);
+        assert_eq!(bad_decides.load(Ordering::SeqCst), 0);
         assert_eq!(bad_gens.load(Ordering::SeqCst), 1);
         assert_eq!(main_never_decides.load(Ordering::SeqCst), 0);
         assert_eq!(main_never_gens.load(Ordering::SeqCst), 0);
@@ -572,6 +525,7 @@ async fn tier2_double_failure_error_timeout_and_malformed_fail_closed_to_human()
 async fn tier2_malformed_diagnostics_surface_finish_reason_without_leaking_secrets() {
     let mut smart_empty =
         MockSmartProvider::new(Err("decisions endpoint 404".into()), Ok("   ".to_string()));
+    smart_empty.supports_decisions_flag = false;
     smart_empty.generate_finish_reason = Some("MAX_TOKENS".to_string());
     let auth1 = Arc::new(MockSmartAuthority {
         smart: Ok(build_captured_profile("smart-eval", smart_empty)),
@@ -606,6 +560,7 @@ async fn tier2_malformed_diagnostics_surface_finish_reason_without_leaking_secre
         Err("decisions endpoint 404".into()),
         Ok(r#"{"answers":{"verdict":"sk-leak-secret"}}"#.to_string()),
     );
+    smart_secret.supports_decisions_flag = false;
     smart_secret.generate_finish_reason = Some("STOP".to_string());
     let auth2 = Arc::new(MockSmartAuthority {
         smart: Ok(build_captured_profile("smart-eval", smart_secret)),
@@ -639,29 +594,46 @@ async fn tier2_malformed_diagnostics_surface_finish_reason_without_leaking_secre
     }
 }
 
-#[test]
-fn guardian_default_timeout_and_native_deadline_leave_tier2_headroom() {
-    use crate::runtime::smart_approval::tier2_fallback::{
-        MAX_NATIVE_DECISION_DEADLINE_MS, remaining_native_decision_ms,
-    };
-
-    let cfg = GuardianConfig::default();
-    assert_eq!(cfg.timeout_secs, 60);
-
-    let full_deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_secs(cfg.timeout_secs);
-    let native_ms = remaining_native_decision_ms(full_deadline).expect("non-zero native deadline");
-    assert!(
-        native_ms <= MAX_NATIVE_DECISION_DEADLINE_MS,
-        "native deadline {native_ms} must stay capped at {MAX_NATIVE_DECISION_DEADLINE_MS}"
-    );
-    assert!(
-        (cfg.timeout_secs * 1000) - native_ms >= 45_000,
-        "Tier 2 must keep at least 45s headroom after a capped Tier 1 timeout"
-    );
-
-    let short_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    let short_native_ms =
-        remaining_native_decision_ms(short_deadline).expect("non-zero short deadline");
-    assert!(short_native_ms <= 3_000);
+#[tokio::test]
+async fn terminal_native_error_preserves_classification_and_dispatches_no_second_call() {
+    for cause in [
+        "stream_error:bad_request",
+        "stream_error:timeout",
+        "stream_error:unavailable",
+    ] {
+        let reviewer = MockSmartProvider::new(Err(cause.into()), Ok(tier2_safe_rubric_json()));
+        let decides = reviewer.decide_calls.clone();
+        let generations = reviewer.generate_calls.clone();
+        let (env, mut machine, _, _) = setup_smart_env_with_shell(
+            MockSmartProvider::new(Err("unused".into()), Err("unused".into())),
+            Some(Arc::new(MockSmartAuthority {
+                smart: Ok(build_captured_profile("smart-eval", reviewer)),
+                guardian: Err("unused".into()),
+            })),
+            Arc::new(AtomicU64::new(1)),
+        )
+        .await;
+        let mut details = json!({});
+        let (outcome, _) = invoke_smart_review(
+            &env,
+            &mut machine,
+            "cargo test",
+            None,
+            None,
+            GuardianConfig::default(),
+            &mut details,
+        )
+        .await;
+        assert_eq!(outcome, EscalationReviewOutcome::Human);
+        assert_eq!(decides.load(Ordering::SeqCst), 1);
+        assert_eq!(generations.load(Ordering::SeqCst), 0);
+        if cause != "stream_error:unavailable" {
+            assert!(
+                details["smart_approval"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains(cause)
+            );
+        }
+    }
 }

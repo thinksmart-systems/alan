@@ -64,6 +64,15 @@ impl RoleTarget {
         ))
     }
 
+    /// Normalize a role target supplied with a raw model slug or an encoded path component.
+    pub fn account_call_from_path(account: &str, model: &str) -> Self {
+        if model.contains('/') {
+            Self::account_call(account, model)
+        } else {
+            Self::account_call(account, &alan_llmfs::decode_model_id(model))
+        }
+    }
+
     /// The account/connection name a role targets, if it names an account call.
     pub(crate) fn account(&self) -> Option<&str> {
         let rest = self.target.strip_prefix("accounts/")?;
@@ -609,6 +618,18 @@ impl ConnectionStore {
         read_with_metadata_lock(&self.metadata_path, || self.read_roles()).unwrap_or_default()
     }
 
+    pub(crate) fn read_affinity(&self) -> Result<AffinityDoc> {
+        read_runtime_json(&self.affinity_path())
+    }
+
+    pub(crate) fn edit_affinity(&self, edit: impl FnOnce(&mut AffinityDoc)) -> Result<()> {
+        let _lock = lock_metadata(&self.metadata_path)?;
+        let mut affinity = self.read_affinity()?;
+        affinity.version = STORE_VERSION;
+        edit(&mut affinity);
+        write_json(&self.affinity_path(), &affinity)
+    }
+
     pub(crate) fn record_quota(&self, account: &str, snapshot: serde_json::Value) -> Result<()> {
         let _lock = lock_metadata(&self.metadata_path)?;
         let path = self.quotas_path();
@@ -704,8 +725,21 @@ impl ConnectionStore {
         read_with_metadata_lock(&self.metadata_path, || self.load_aggregate_locked())
     }
 
+    pub(super) fn is_unconfigured_for_generation(&self) -> bool {
+        read_with_metadata_lock(&self.metadata_path, || {
+            let (connections, roles) = self.load_configuration_locked()?;
+            Ok(connections.profiles.is_empty() && roles == RolesFile::default())
+        })
+        .unwrap_or(false)
+    }
+
     /// Read within a metadata transaction or from an unpublished staging directory.
     pub(crate) fn load_aggregate_locked(&self) -> Result<ConnectionsFile> {
+        self.load_configuration_locked()
+            .map(|(connections, _)| connections)
+    }
+
+    fn load_configuration_locked(&self) -> Result<(ConnectionsFile, RolesFile)> {
         let mut aggregate = ConnectionsFile::default();
         let dir = self.accounts_dir();
         if let Some(content) = read_optional(&self.root.join(UNBOUND_CREDENTIALS))? {
@@ -747,7 +781,7 @@ impl ConnectionStore {
             RolesFile::default()
         };
         apply_default_role(&mut aggregate, &roles);
-        Ok(aggregate)
+        Ok((aggregate, roles))
     }
 }
 

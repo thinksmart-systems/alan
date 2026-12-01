@@ -49,7 +49,7 @@ fn build_jwt(payload: serde_json::Value) -> String {
     format!("{header}.{payload}.sig")
 }
 
-fn seed_chatgpt_auth(data_dir: &Path) {
+fn seed_chatgpt_auth(data_dir: &Path, credential_id: &str) {
     let host_store = alan_os_host::HostStorePaths::from_data_dir(data_dir).unwrap();
     std::fs::create_dir_all(host_store.managed_auth.parent().unwrap()).unwrap();
     let storage = AuthStorage::new(host_store.managed_auth).unwrap();
@@ -68,7 +68,7 @@ fn seed_chatgpt_auth(data_dir: &Path) {
             version: 2,
             ext_agent_host_id: Some("urn:uuid:e61bbe28-07ef-466d-8e5d-a344f94ab305".into()),
             chatgpt_accounts: std::collections::BTreeMap::from([(
-                alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID.to_string(),
+                credential_id.to_string(),
                 StoredChatgptAuth::from_tokens(
                     ChatgptTokenData {
                         id_token: ChatgptIdTokenInfo {
@@ -109,7 +109,18 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
         &runtime,
         &["connection", "add", "chatgpt", "--profile", "chatgpt-main"],
     );
-    seed_chatgpt_auth(&detected_data_dir(&home, &xdg_data));
+    let data = detected_data_dir(&home, &xdg_data);
+    seed_chatgpt_auth(&data, "chatgpt-main");
+    let storage = AuthStorage::new(
+        alan_os_host::HostStorePaths::from_data_dir(&data)
+            .unwrap()
+            .managed_auth,
+    )
+    .unwrap();
+    let named = storage.chatgpt_auth("chatgpt-main").unwrap().unwrap();
+    storage
+        .upsert_chatgpt_auth(alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID, named)
+        .unwrap();
     let show = alan_command(
         &home,
         &xdg_data,
@@ -133,6 +144,13 @@ fn connection_cli_uses_the_connection_service_without_starting_a_host_or_root() 
     );
     assert!(
         String::from_utf8_lossy(&logout.stdout).contains("Removed credentials for chatgpt-main.")
+    );
+    assert!(storage.chatgpt_auth("chatgpt-main").unwrap().is_none());
+    assert!(
+        storage
+            .chatgpt_auth(alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID)
+            .unwrap()
+            .is_some()
     );
 
     alan_command(
@@ -465,7 +483,7 @@ fn connection_edit_merges_settings_chatgpt_test_validates_token_and_login_openai
     assert!(!chatgpt_fail.status.success());
 
     // Now seed valid JWT with a mismatched Bearer token -> must fail HTTP 401 instead of faking success.
-    seed_chatgpt_auth(&detected_data_dir(&home, &xdg_data));
+    seed_chatgpt_auth(&detected_data_dir(&home, &xdg_data), "chatgpt-fail");
     let chatgpt_http_fail = Command::new(env!("CARGO_BIN_EXE_alan"))
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &xdg_data)
@@ -480,5 +498,79 @@ fn connection_edit_merges_settings_chatgpt_test_validates_token_and_login_openai
         String::from_utf8_lossy(&chatgpt_http_fail.stderr).contains("authentication failed"),
         "expected HTTP 401 from mock server, got: {}",
         String::from_utf8_lossy(&chatgpt_http_fail.stderr)
+    );
+}
+
+#[test]
+fn named_google_logout_removes_its_credential_and_preserves_default_oauth() {
+    use alan_service_manager::{
+        ConnectionCredential, ConnectionProfile, ConnectionsFile, CredentialKind,
+        default_credential_backend,
+    };
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = temp.path().join("home");
+    let xdg = temp.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    let data = detected_data_dir(&home, &xdg);
+    let provider = alan_agent_engine::LlmProvider::GoogleGeminiGenerateContent;
+    let kind = CredentialKind::AmbientCloudAuth;
+    let mut connections = ConnectionsFile::default();
+    connections.credentials.insert(
+        "work-google".into(),
+        ConnectionCredential {
+            kind,
+            provider_family: provider,
+            label: "Work Google".into(),
+            backend: default_credential_backend(kind).into(),
+        },
+    );
+    connections.profiles.insert(
+        "work-vertex".into(),
+        ConnectionProfile {
+            provider,
+            label: None,
+            credential_id: Some("work-google".into()),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            source: "managed".into(),
+            settings: std::collections::BTreeMap::from([(
+                "project_id".into(),
+                "work-project".into(),
+            )]),
+        },
+    );
+    let bindings = SystemStorePaths::from_data_dir(&data)
+        .unwrap()
+        .connection_bindings()
+        .unwrap();
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+    let host = alan_os_host::HostStorePaths::from_data_dir(&data).unwrap();
+    let storage = AuthStorage::new(host.managed_auth).unwrap();
+    let token = || alan_auth::StoredGoogleAuth {
+        refresh_token: "mock-google-refresh".into(),
+        access_token: "mock-google-access".into(),
+        expires_at: None,
+        client_id: None,
+        client_secret: None,
+        token_uri: None,
+        email: None,
+        last_refresh_at: None,
+    };
+    storage.upsert_google_auth("work-google", token()).unwrap();
+    storage
+        .upsert_google_auth(alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID, token())
+        .unwrap();
+    alan_command(
+        &home,
+        &xdg,
+        temp.path(),
+        &["account", "logout", "work-vertex"],
+    );
+    assert!(storage.google_auth("work-google").unwrap().is_none());
+    assert!(
+        storage
+            .google_auth(alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID)
+            .unwrap()
+            .is_some()
     );
 }

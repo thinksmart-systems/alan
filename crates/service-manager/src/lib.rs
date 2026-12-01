@@ -27,6 +27,8 @@ mod runtime;
 mod supervised_handle;
 mod temporary_store;
 
+pub use alan_llm::routing::{ProtocolDriver, ProviderPreset};
+pub use alan_llmfs::PoolStrategy;
 pub use boot_unit::{
     BootDescriptor, BootManifest, BootMount, BootUnit, MountAccess, RestartPolicy,
     SupervisionStrategy,

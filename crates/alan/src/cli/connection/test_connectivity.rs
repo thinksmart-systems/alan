@@ -7,6 +7,7 @@ pub(super) async fn verify_connection_connectivity(
     stores: &ConnectionStores,
     profile_id: &str,
     provider: LlmProvider,
+    credential_id: Option<&str>,
     config: &Config,
 ) -> Result<()> {
     if provider == LlmProvider::TypesafeEvaluation {
@@ -28,12 +29,15 @@ pub(super) async fn verify_connection_connectivity(
 
     let request = match provider {
         LlmProvider::Chatgpt => {
-            let auth = chatgpt_auth_manager(stores)?
-                .request_auth_for_account(config.chatgpt_account_id.as_deref())
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!("ChatGPT profile `{profile_id}` authentication failed: {err}")
-                })?;
+            let auth = chatgpt_auth_manager(
+                stores,
+                credential_id.unwrap_or(alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID),
+            )?
+            .request_auth_for_account(config.chatgpt_account_id.as_deref())
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!("ChatGPT profile `{profile_id}` authentication failed: {err}")
+            })?;
             let base = require_base(profile_id, &config.chatgpt_base_url)?;
             let url = reqwest::Url::parse(&format!("{}/models", base.trim_end_matches('/')))
                 .with_context(|| format!("invalid ChatGPT base URL for `{profile_id}`"))?;
@@ -105,15 +109,20 @@ pub(super) async fn verify_connection_connectivity(
                 let url = "https://aiplatform.googleapis.com/v1/publishers/google/models";
                 client.get(url).header("x-goog-api-key", key)
             } else {
-                let resolved = alan_auth::google::resolve_vertex_access_token(Some(
-                    &stores.managed_auth,
-                ))
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!(
-                        "Google Vertex credentials unavailable for profile `{profile_id}`: {err}"
-                    )
-                })?;
+                let access_token = if let Some(credential_id) = credential_id {
+                    alan_auth::google::GoogleAuthManager::with_credential_id(
+                        alan_auth::google::GoogleAuthConfig::with_storage_path(
+                            stores.managed_auth.clone(),
+                        ),
+                        credential_id,
+                    )?
+                    .access_token()
+                    .await?
+                } else {
+                    alan_auth::google::resolve_vertex_access_token(Some(&stores.managed_auth))
+                        .await?
+                        .access_token
+                };
                 if let Some(project_id) =
                     require_non_empty(&config.google_gemini_generate_content_project_id)
                 {
@@ -131,11 +140,11 @@ pub(super) async fn verify_connection_connectivity(
                     let url = format!(
                         "https://{host}/v1/projects/{project_id}/locations/{location}/publishers/google/models"
                     );
-                    client.get(&url).bearer_auth(&resolved.access_token)
+                    client.get(&url).bearer_auth(&access_token)
                 } else {
                     client
                         .get(alan_auth::google::GOOGLE_PROJECTS_URL)
-                        .bearer_auth(&resolved.access_token)
+                        .bearer_auth(&access_token)
                 }
             }
         }

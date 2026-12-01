@@ -118,7 +118,7 @@ pub(in crate::file_backed) fn build_rows(app: &FileBackedApp) -> Vec<Line<'stati
         }
         rows.push(kv_row("quota", &budget.join(" · "), label_style));
         if let Some(provenance) = routing.provenance_line() {
-            rows.push(kv_row("provenance", &provenance, label_style));
+            rows.push(kv_row("last generation", &provenance, label_style));
         }
     }
     rows.push(Line::default());

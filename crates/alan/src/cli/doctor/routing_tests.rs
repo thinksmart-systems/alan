@@ -102,7 +102,7 @@ target = "pools/coding"
 }
 
 #[test]
-fn routing_diagnostics_tolerate_missing_and_malformed_store() {
+fn routing_diagnostics_report_malformed_store() {
     let (_dir, system, _host) = stores();
     let dir = connections_dir(&system);
     std::fs::create_dir_all(dir.join("pools")).unwrap();
@@ -111,6 +111,12 @@ fn routing_diagnostics_tolerate_missing_and_malformed_store() {
     let report = inspect_routing(&system);
     assert!(report.pools.is_empty());
     assert!(report.cooldowns.is_empty());
-    assert!(report.error.is_none());
+    assert!(
+        report
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("invalid pool document")
+    );
     assert_eq!(report.roles.default, None);
 }
