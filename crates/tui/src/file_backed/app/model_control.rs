@@ -179,15 +179,28 @@ impl FileBackedApp {
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, entry)| {
-                    let haystack = if entry.is_multi_profile {
-                        format!(
-                            "{} {} {}",
-                            entry.choice.model,
-                            entry.profile,
-                            entry.provider.unwrap_or("")
-                        )
-                    } else {
-                        entry.choice.model.clone()
+                    let haystack = match entry {
+                        FlattenedCatalogEntry::Pool(pool) => {
+                            format!("pools/{} {}", pool.pool, pool.strategy)
+                        }
+                        FlattenedCatalogEntry::Model {
+                            profile,
+                            provider,
+                            choice,
+                            is_multi_profile,
+                        } => {
+                            if *is_multi_profile || choice.driver.is_some() {
+                                format!(
+                                    "{} {} {} {}",
+                                    choice.model,
+                                    profile,
+                                    provider.unwrap_or(""),
+                                    choice.driver.as_deref().unwrap_or("")
+                                )
+                            } else {
+                                choice.model.clone()
+                            }
+                        }
                     };
                     completion::fuzzy_score(&haystack, &query).map(|score| (score, idx))
                 })
@@ -210,53 +223,80 @@ impl FileBackedApp {
             .filtered
             .iter()
             .enumerate()
-            .map(|(visible_idx, &entry_idx)| {
-                let entry = &entries[entry_idx];
-                let m = entry.choice;
-                let name = super::super::model::safe(&m.model);
-                let detail = if !entry.is_multi_profile
-                    && m.supported_reasoning_efforts.is_empty()
-                    && query.is_empty()
-                {
-                    "selected-next only".to_string()
-                } else {
-                    let mut detail_parts = if entry.is_multi_profile {
-                        let mut parts = vec![super::super::model::safe(entry.profile)];
-                        if let Some(provider) = entry.provider
-                            && !provider.trim().is_empty()
-                        {
-                            parts.push(super::super::model::safe(provider));
-                        }
-                        parts
-                    } else {
-                        vec![format!(
-                            "next turn · profile {}",
-                            super::super::model::safe(entry.profile)
-                        )]
-                    };
-                    if !m.supported_reasoning_efforts.is_empty() {
-                        let active_effort = if visible_idx == self.model_chooser.index {
-                            highlighted_effort
-                        } else {
-                            m.default_reasoning_effort
-                        };
-                        let levels = m
-                            .supported_reasoning_efforts
-                            .iter()
-                            .map(|effort| {
-                                if active_effort == Some(*effort) {
-                                    format!("{effort}*")
-                                } else {
-                                    effort.to_string()
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        detail_parts.push(format!("effort: {levels}"));
+            .map(|(visible_idx, &entry_idx)| match &entries[entry_idx] {
+                FlattenedCatalogEntry::Pool(pool) => {
+                    let name = format!("pools/{}", super::super::model::safe(&pool.pool));
+                    let mut parts = vec![
+                        "pool".to_string(),
+                        super::super::model::safe(&pool.strategy),
+                        format!(
+                            "{} candidate{}",
+                            pool.candidates,
+                            if pool.candidates == 1 { "" } else { "s" }
+                        ),
+                    ];
+                    if pool.cross_model_fallback {
+                        parts.push("cross-model".to_string());
                     }
-                    detail_parts.join(" · ")
-                };
-                CompletionCandidate::new(name, Some(detail))
+                    CompletionCandidate::new(name, Some(parts.join(" · ")))
+                }
+                FlattenedCatalogEntry::Model {
+                    profile,
+                    provider,
+                    choice: m,
+                    is_multi_profile,
+                } => {
+                    let name = super::super::model::safe(&m.model);
+                    let detail = if !*is_multi_profile
+                        && m.supported_reasoning_efforts.is_empty()
+                        && query.is_empty()
+                        && m.driver.is_none()
+                    {
+                        "selected-next only".to_string()
+                    } else {
+                        let mut detail_parts = if *is_multi_profile {
+                            let mut parts = vec![super::super::model::safe(profile)];
+                            if let Some(provider) = provider
+                                && !provider.trim().is_empty()
+                            {
+                                parts.push(super::super::model::safe(provider));
+                            }
+                            parts
+                        } else {
+                            vec![format!(
+                                "next turn · profile {}",
+                                super::super::model::safe(profile)
+                            )]
+                        };
+                        if let Some(driver) = m.driver.as_deref()
+                            && !driver.trim().is_empty()
+                        {
+                            detail_parts.push(super::super::model::safe(driver));
+                        }
+                        if !m.supported_reasoning_efforts.is_empty() {
+                            let active_effort = if visible_idx == self.model_chooser.index {
+                                highlighted_effort
+                            } else {
+                                m.default_reasoning_effort
+                            };
+                            let levels = m
+                                .supported_reasoning_efforts
+                                .iter()
+                                .map(|effort| {
+                                    if active_effort == Some(*effort) {
+                                        format!("{effort}*")
+                                    } else {
+                                        effort.to_string()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("/");
+                            detail_parts.push(format!("effort: {levels}"));
+                        }
+                        detail_parts.join(" · ")
+                    };
+                    CompletionCandidate::new(name, Some(detail))
+                }
             })
             .collect::<Vec<_>>();
 
@@ -289,7 +329,9 @@ impl FileBackedApp {
     ) -> Option<alan_agent_protocol::ReasoningEffort> {
         let entry_idx = *self.model_chooser.filtered.get(self.model_chooser.index)?;
         let entries = flattened_catalog_choices(catalog);
-        let choice = entries.get(entry_idx)?.choice;
+        let FlattenedCatalogEntry::Model { choice, .. } = entries.get(entry_idx)? else {
+            return None;
+        };
         choice
             .supported_reasoning_efforts
             .get(self.model_chooser.effort_index)
@@ -362,23 +404,43 @@ impl FileBackedApp {
                 let catalog = self.model.known()?.catalog.as_ref()?;
                 let entries = flattened_catalog_choices(catalog);
                 let entry_idx = *self.model_chooser.filtered.get(self.model_chooser.index)?;
-                let entry = entries.get(entry_idx)?;
-                let choice = entry.choice.model.clone();
-                if choice.is_empty() || choice.chars().any(char::is_control) {
-                    self.notice = Some("invalid catalog choice".into());
-                    return None;
-                }
-                let selection = if entry.is_multi_profile {
-                    format!("{}::{choice}", entry.profile)
-                } else {
-                    choice.clone()
+                let (selection, display_label, effort) = match entries.get(entry_idx)? {
+                    FlattenedCatalogEntry::Pool(pool) => {
+                        if pool.pool.is_empty() || pool.pool.chars().any(char::is_control) {
+                            self.notice = Some("invalid catalog choice".into());
+                            return None;
+                        }
+                        let target = format!("pools/{}", pool.pool);
+                        (target.clone(), target, None)
+                    }
+                    FlattenedCatalogEntry::Model {
+                        profile,
+                        choice,
+                        is_multi_profile,
+                        ..
+                    } => {
+                        let model = choice.model.clone();
+                        if model.is_empty() || model.chars().any(char::is_control) {
+                            self.notice = Some("invalid catalog choice".into());
+                            return None;
+                        }
+                        let selection = if *is_multi_profile || !catalog.pools.is_empty() {
+                            format!("{profile}::{model}")
+                        } else {
+                            model.clone()
+                        };
+                        let display_label = if *is_multi_profile {
+                            format!("{model} ({profile})")
+                        } else {
+                            model
+                        };
+                        (
+                            selection,
+                            display_label,
+                            self.selected_effort_for_highlighted(catalog),
+                        )
+                    }
                 };
-                let display_label = if entry.is_multi_profile {
-                    format!("{choice} ({})", entry.profile)
-                } else {
-                    choice
-                };
-                let effort = self.selected_effort_for_highlighted(catalog);
                 if let Some(effort) = effort {
                     self.model_chooser.preferred_effort = Some(effort);
                 }
@@ -417,7 +479,11 @@ impl FileBackedApp {
         let Some(entry) = entries.get(entry_idx) else {
             return;
         };
-        let efforts = &entry.choice.supported_reasoning_efforts;
+        let FlattenedCatalogEntry::Model { choice, .. } = entry else {
+            self.notice = Some("Pools use candidate reasoning effort settings.".into());
+            return;
+        };
+        let efforts = &choice.supported_reasoning_efforts;
         if efforts.is_empty() {
             self.notice =
                 Some("Selected model does not advertise alternate reasoning effort levels.".into());
@@ -510,41 +576,51 @@ impl FileBackedApp {
     }
 }
 
-struct FlattenedModelChoice<'a> {
-    profile: &'a str,
-    provider: Option<&'a str>,
-    choice: &'a alan_agent_protocol::UiModelChoice,
-    is_multi_profile: bool,
+enum FlattenedCatalogEntry<'a> {
+    Pool(&'a alan_agent_protocol::UiPoolChoice),
+    Model {
+        profile: &'a str,
+        provider: Option<&'a str>,
+        choice: &'a alan_agent_protocol::UiModelChoice,
+        is_multi_profile: bool,
+    },
 }
 
 fn flattened_catalog_choices(
     catalog: &alan_agent_protocol::UiModelCatalog,
-) -> Vec<FlattenedModelChoice<'_>> {
+) -> Vec<FlattenedCatalogEntry<'_>> {
+    let mut entries: Vec<FlattenedCatalogEntry<'_>> = catalog
+        .pools
+        .iter()
+        .map(FlattenedCatalogEntry::Pool)
+        .collect();
     if !catalog.profiles.is_empty() {
         let is_multi_profile = catalog.profiles.len() > 1;
-        return catalog
-            .profiles
-            .iter()
-            .flat_map(|group| {
-                group.models.iter().map(move |choice| FlattenedModelChoice {
+        entries.extend(catalog.profiles.iter().flat_map(|group| {
+            group
+                .models
+                .iter()
+                .map(move |choice| FlattenedCatalogEntry::Model {
                     profile: group.profile.as_str(),
                     provider: (!group.provider.is_empty()).then_some(group.provider.as_str()),
                     choice,
                     is_multi_profile,
                 })
-            })
-            .collect();
+        }));
+        return entries;
     }
-    catalog
-        .models
-        .iter()
-        .map(|choice| FlattenedModelChoice {
-            profile: catalog.profile.as_str(),
-            provider: None,
-            choice,
-            is_multi_profile: false,
-        })
-        .collect()
+    entries.extend(
+        catalog
+            .models
+            .iter()
+            .map(|choice| FlattenedCatalogEntry::Model {
+                profile: catalog.profile.as_str(),
+                provider: None,
+                choice,
+                is_multi_profile: false,
+            }),
+    );
+    entries
 }
 
 fn featured_catalog_order(
@@ -556,7 +632,8 @@ fn featured_catalog_order(
     if catalog.profiles.len() <= 1 {
         return (0..len).collect();
     }
-    let mut offset = 0;
+    let pool_count = catalog.pools.len();
+    let mut offset = pool_count;
     let groups: Vec<Vec<usize>> = catalog
         .profiles
         .iter()
@@ -583,7 +660,7 @@ fn featured_catalog_order(
     let tail = groups
         .iter()
         .flat_map(|group| group.iter().skip(FEATURED_PER_PROFILE).copied());
-    featured.chain(tail).collect()
+    (0..pool_count).chain(featured).chain(tail).collect()
 }
 
 fn parse_reasoning_effort(raw: &str) -> Option<alan_agent_protocol::ReasoningEffort> {

@@ -159,10 +159,12 @@ mod tests {
                     profile: "openai-main".to_string(),
                     models: vec![UiModelChoice {
                         model: "gpt-5.4".to_string(),
+                        driver: None,
                         supported_reasoning_efforts: Vec::new(),
                         default_reasoning_effort: Some(ReasoningEffort::Medium),
                     }],
                     profiles: Vec::new(),
+                    pools: Vec::new(),
                 }),
                 admitted: Vec::new(),
                 ..UiModelSnapshot::default()

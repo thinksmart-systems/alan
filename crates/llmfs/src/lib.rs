@@ -590,16 +590,19 @@ impl LlmFs {
         state.listing_version += 1;
     }
 
-    /// Add a discovered model to an existing account while preserving live routing state.
+    /// Add or replace a discovered model on an existing account while preserving
+    /// live routing state when the registered driver already matches.
     pub fn add_account_model(&self, account: &str, model: &str, provider: Box<dyn LlmProvider>) {
         let mut state = self.state.lock().unwrap();
         let Some(account) = self.shared.account(account) else {
             return;
         };
-        if account.call(model).is_some() {
+        let provider_name = provider.provider_name().to_string();
+        if let Some(existing) = account.call(model)
+            && existing.provider_name == provider_name
+        {
             return;
         }
-        let provider_name = provider.provider_name().to_string();
         let capabilities = provider_catalog::provider_capabilities_for_name(&provider_name);
         account.insert_call(
             model,

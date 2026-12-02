@@ -263,6 +263,152 @@ async fn catalog_preserves_healthy_profiles_when_primary_profile_is_unpublished(
 }
 
 #[tokio::test]
+async fn root_can_switch_into_and_out_of_pools_and_child_processes_cannot() {
+    use crate::RoleTarget;
+    use crate::connection::roles::RoleMounts;
+    use alan_agent_engine::runtime::model_binding::ConnectionAuthority;
+    use alan_kernel::{Access, LiveNamespace, Namespace};
+
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let service = ConnectionService::open(&bindings).unwrap();
+    let mut connections = service.metadata();
+    connections.profiles.insert("legacy".into(), profile());
+    connections.profiles.insert("routed".into(), profile());
+    connections.credentials.insert(
+        "openai-main".into(),
+        crate::connection_profile::ConnectionCredential {
+            kind: crate::connection_profile::CredentialKind::SecretString,
+            provider_family: ProviderId::OpenAiResponses,
+            label: "test credential".into(),
+            backend: "host_credential_store".into(),
+        },
+    );
+    connections.default_profile = Some("legacy".into());
+    service
+        .apply(ConnectionCommand::ReplaceMetadata {
+            expected: service.metadata().fingerprint().unwrap(),
+            connections,
+        })
+        .await
+        .unwrap();
+    bindings
+        .upsert_pool(pool_for("routed", "quota_aware"))
+        .unwrap();
+    bindings
+        .set_role(
+            "default",
+            Some(RoleTarget::account_call("legacy", "gpt-5.4")),
+        )
+        .unwrap();
+
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(TestLlmClientFactory::default()),
+            Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let namespace = LiveNamespace::new(Namespace::new());
+    namespace.mount(
+        "/mnt/llm",
+        InProcessTransport::new(llmfs.clone()),
+        Access::ReadWrite,
+    );
+    let root_mounts = RoleMounts::root(llmfs.clone(), &service.role_bindings());
+    root_mounts.mount(&namespace);
+
+    let root = ProcessConnection {
+        service: service.clone(),
+        profile: "legacy".into(),
+        namespace: namespace.clone(),
+        role_mounts: Some(Arc::new(std::sync::Mutex::new(root_mounts))),
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: true,
+        selected_profile: std::sync::Mutex::new(None),
+    };
+    let child_mounts = RoleMounts::root(llmfs.clone(), &service.role_bindings());
+    let child_ns = LiveNamespace::new(Namespace::new());
+    child_ns.mount(
+        "/mnt/llm",
+        InProcessTransport::new(llmfs.clone()),
+        Access::ReadWrite,
+    );
+    child_mounts.mount(&child_ns);
+    let child = ProcessConnection {
+        service: service.clone(),
+        profile: "legacy".into(),
+        namespace: child_ns,
+        role_mounts: Some(Arc::new(std::sync::Mutex::new(child_mounts))),
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: false,
+        selected_profile: std::sync::Mutex::new(None),
+    };
+
+    // Catalog exposes pools only when allow_profile_switch is enabled.
+    let root_cat = root.catalog().await.unwrap();
+    assert_eq!(root_cat["pools"][0]["pool"], "coding");
+    assert_eq!(root_cat["pools"][0]["strategy"], "quota_aware");
+    assert_eq!(
+        child.catalog().await.unwrap()["pools"],
+        serde_json::Value::Null
+    );
+
+    // Child process cannot switch into a pool.
+    assert!(child.capture(Some("pools/coding")).await.is_err());
+
+    // Root switches into pools/coding and persists roles.toml.
+    let mut captured_pool = root.capture(Some("pools/coding")).await.unwrap();
+    assert_eq!(captured_pool.identity.profile, "coding");
+    assert_eq!(captured_pool.identity.provider, "pool");
+    root.persist_selection(&mut captured_pool).await;
+    assert_eq!(
+        bindings.read_roles().unwrap().default.unwrap().target,
+        "pools/coding"
+    );
+
+    // Child bound to a pool still cannot switch away from it.
+    let bound_child_mounts = RoleMounts::root(llmfs, &service.role_bindings());
+    let bound_child_ns = LiveNamespace::new(Namespace::new());
+    bound_child_ns.mount(
+        "/mnt/llm",
+        InProcessTransport::new(service.shared_llmfs().await.unwrap()),
+        Access::ReadWrite,
+    );
+    bound_child_mounts.mount(&bound_child_ns);
+    let bound_child = ProcessConnection {
+        service: service.clone(),
+        profile: "legacy".into(),
+        namespace: bound_child_ns,
+        role_mounts: Some(Arc::new(std::sync::Mutex::new(bound_child_mounts))),
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: false,
+        selected_profile: std::sync::Mutex::new(None),
+    };
+    assert!(bound_child.capture(Some("legacy::gpt-5.4")).await.is_err());
+
+    // Root switches back out of the pool to an account::model target and persists roles.toml.
+    let mut captured_account = root.capture(Some("legacy::gpt-5.4")).await.unwrap();
+    assert_eq!(captured_account.identity.profile, "legacy");
+    assert_ne!(captured_account.identity.provider, "pool");
+    root.persist_selection(&mut captured_account).await;
+    assert_eq!(
+        bindings.read_roles().unwrap().default.unwrap().target,
+        "accounts/legacy/call/gpt-5.4"
+    );
+}
+
+#[tokio::test]
 async fn default_role_effort_propagates_to_captured_callable_config() {
     use crate::RoleTarget;
     use crate::connection::roles::RoleMounts;

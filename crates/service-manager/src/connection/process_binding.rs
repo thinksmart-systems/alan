@@ -462,6 +462,7 @@ impl ConnectionAuthority for ProcessConnection {
             "profile": target_id,
             "models": entries,
             "profiles": profiles_json,
+            "pools": self.catalog_pools_json(),
         }))
     }
 }
@@ -684,17 +685,25 @@ impl ConnectionService {
             .published_catalogs
             .get(profile_id)
             .and_then(|publication| publication.published());
-        connections.apply_profile_metadata_to_config(Some(profile_id), &mut config)?;
+        let active_model = model
+            .or_else(|| {
+                connections.profiles[profile_id]
+                    .settings
+                    .get("model")
+                    .map(String::as_str)
+            })
+            .unwrap_or_default()
+            .to_string();
         if let Some(model) = model {
             ensure!(!model.trim().is_empty(), "model selection is empty");
-            connections
-                .profiles
-                .get_mut(profile_id)
-                .expect("profile exists")
-                .settings
-                .insert("model".into(), model.into());
-            connections.apply_profile_metadata_to_config(Some(profile_id), &mut config)?;
         }
+        connections = super::model_driver::connections_for_model_driver(
+            &connections,
+            profile_id,
+            &active_model,
+            published_catalog.as_ref(),
+        );
+        connections.apply_profile_metadata_to_config(Some(profile_id), &mut config)?;
         let published = if model.is_some() {
             catalog::with_catalog_fallback(config.llm_provider, published_catalog.as_ref())
         } else {
@@ -716,6 +725,7 @@ impl ConnectionService {
         {
             registry.llmfs.connection_snapshot(profile_id)
         } else {
+            let effective_provider = connections.profiles[profile_id].provider;
             let client =
                 registry
                     .factory
@@ -730,13 +740,13 @@ impl ConnectionService {
             );
             let llmfs = alan_llmfs::LlmFs::new();
             let settings = crate::connection_profile::normalize_profile_settings(
-                original.provider,
+                effective_provider,
                 &connections.profiles[profile_id].settings,
             );
             llmfs.register_connection_profile(
                 profile_id,
                 alan_llmfs::ConnectionProfile::new(
-                    original.provider.as_str(),
+                    effective_provider.as_str(),
                     settings.get("model").cloned().unwrap_or_default(),
                     original.credential_id.clone().unwrap_or_default(),
                 ),
@@ -766,134 +776,6 @@ impl ConnectionService {
             connection: profile_id.into(),
             config,
         })
-    }
-
-    /// Persist a validated Root interactive `/model` selection into the Connection Store
-    /// and update `published_profiles` / `llmfs` in-place without dropping live catalogs
-    /// or bumping `reload_epoch`.
-    pub(crate) async fn persist_root_model_selection(
-        &self,
-        profile_id: &str,
-        model: &str,
-        captured: &mut CapturedCallable,
-    ) {
-        let mut callables = self.callables.lock().await;
-        let Some(registry) = callables.as_mut() else {
-            return;
-        };
-        let (candidate_profile, model_changed, default_changed) = {
-            let mut committed = self.state.lock().unwrap();
-            let Some(existing) = committed.connections.profiles.get(profile_id) else {
-                return;
-            };
-            if !existing.provider.supports_generation() {
-                return;
-            }
-            let model_changed = existing.settings.get("model").map(String::as_str) != Some(model);
-            let default_changed =
-                committed.connections.default_profile.as_deref() != Some(profile_id);
-            if !model_changed && !default_changed {
-                return;
-            }
-            let mut next_connections = committed.connections.clone();
-            let updated_profile = next_connections
-                .profiles
-                .get_mut(profile_id)
-                .expect("profile exists");
-            updated_profile
-                .settings
-                .insert("model".into(), model.to_string());
-            next_connections.default_profile = Some(profile_id.to_string());
-            if validate_connections(&next_connections).is_err() {
-                return;
-            }
-            let save_result = match &self.metadata_path {
-                Some(metadata_path) => next_connections
-                    .save_directory_if_unchanged(metadata_path, &committed.connections, true)
-                    .context("persist Root model selection"),
-                None => Ok(()),
-            };
-            match save_result {
-                Ok(()) => {
-                    let updated = next_connections.profiles[profile_id].clone();
-                    committed.connections = next_connections;
-                    (updated, model_changed, default_changed)
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        profile_id,
-                        model,
-                        "failed to persist Root model selection"
-                    );
-                    return;
-                }
-            }
-        };
-
-        registry
-            .published_profiles
-            .insert(profile_id.to_string(), candidate_profile.clone());
-
-        if model_changed {
-            let connections = self.metadata();
-            let packages = self.package_service();
-            let hydrated = provider_packages::hydrate_connections_with_package_defaults(
-                packages.as_deref(),
-                &connections,
-                profile_id,
-            );
-            if let Ok(client) =
-                registry
-                    .factory
-                    .create(&registry.base_config, Some(profile_id), &hydrated)
-                && client.account_identity()
-                    == registry
-                        .published_accounts
-                        .get(profile_id)
-                        .map(String::as_str)
-            {
-                let live_models = registry.llmfs.connection_models(profile_id);
-                project::project_models(registry, &hydrated, profile_id, [model]);
-                let settings = crate::connection_profile::normalize_profile_settings(
-                    candidate_profile.provider,
-                    &candidate_profile.settings,
-                );
-                registry.llmfs.register_connection_profile(
-                    profile_id,
-                    alan_llmfs::ConnectionProfile::new(
-                        candidate_profile.provider.as_str(),
-                        settings.get("model").cloned().unwrap_or_default(),
-                        candidate_profile.credential_id.clone().unwrap_or_default(),
-                    ),
-                    Box::new(ConnectionLlmProvider { client }),
-                );
-                if let Some(models) = live_models {
-                    registry.llmfs.set_connection_models(profile_id, models);
-                }
-            }
-        }
-
-        if default_changed
-            || (model_changed && registry.published_default.as_deref() == Some(profile_id))
-        {
-            if registry.published_fallbacks.remove("default")
-                || registry.published_default.take().is_some()
-            {
-                registry.llmfs.unregister_connection("default").await;
-            }
-            let _ = registry
-                .llmfs
-                .register_connection_alias("default", profile_id);
-            registry.published_default = Some(profile_id.to_string());
-        }
-
-        if let Ok(revision) = profile_revision(
-            &candidate_profile,
-            registry.published_accounts.get(profile_id),
-        ) {
-            captured.identity.revision = revision;
-        }
     }
 }
 

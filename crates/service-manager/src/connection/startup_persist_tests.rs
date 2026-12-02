@@ -101,6 +101,7 @@ fn sample_model(slug: &str) -> ProviderModel {
         context_window_tokens: 128_000,
         supported_reasoning_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
         default_reasoning_effort: Some(ReasoningEffort::High),
+        driver: None,
     }
 }
 

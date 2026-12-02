@@ -164,10 +164,12 @@ async fn run_status_bar_child(dumb: bool, quota: serde_json::Value) -> Result<()
             profile: "openai-main".into(),
             models: vec![UiModelChoice {
                 model: "gpt-5.4".into(),
+                driver: None,
                 supported_reasoning_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
                 default_reasoning_effort: Some(ReasoningEffort::High),
             }],
             profiles: Vec::new(),
+            pools: Vec::new(),
         }),
         last_generation: Some(alan_agent_protocol::UiGenerationProvenance {
             actual_account: "generation-account".into(),
@@ -279,6 +281,8 @@ async fn run_status_bar_child(dumb: bool, quota: serde_json::Value) -> Result<()
                             id: "openai-main".into(),
                             provider: "openai".into(),
                             model: Some("gpt-5.4".into()),
+                            models: vec!["gpt-5.4".into()],
+                            calibrated: false,
                             quota: Some(account_quota),
                             cooldown: None,
                         }],

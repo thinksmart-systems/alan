@@ -25,6 +25,7 @@ static CHATGPT_BASELINE: LazyLock<PublishedCatalog> = LazyLock::new(|| {
                 ReasoningEffort::High,
             ],
             default_reasoning_effort: Some(ReasoningEffort::Medium),
+            driver: None,
         }],
     )
     .expect("baseline ChatGPT catalog is valid")
@@ -264,7 +265,7 @@ pub(super) async fn discover_catalog_with_timeout(
     timeout: std::time::Duration,
 ) {
     let discovery = async {
-        let (client, base_catalog, profile_snapshot, account_identity) = {
+        let (client, base_catalog, profile_snapshot, account_identity, hydrated) = {
             let callables = ctx.callables.lock().await;
             let registry = callables
                 .as_ref()
@@ -321,6 +322,7 @@ pub(super) async fn discover_catalog_with_timeout(
                 registry.base_config.resolved_model_catalog().clone(),
                 profile_snapshot,
                 account_identity,
+                hydrated,
             )
         };
         // Never hold the global callable lock across provider IO. The publication
@@ -329,6 +331,7 @@ pub(super) async fn discover_catalog_with_timeout(
             .await
             .context("model catalog discovery timed out")??
             .context("model catalog unavailable")?;
+        let models = super::model_driver::filter_supported_models(&hydrated, profile_id, models);
         let published = build_published_catalog(provider_kind, &base_catalog, models)
             .context("model catalog unavailable")?;
         Ok::<_, anyhow::Error>((published, profile_snapshot, account_identity))
@@ -354,6 +357,7 @@ pub(super) async fn discover_catalog_with_timeout(
                                 &connections,
                                 profile_id,
                                 published.models.iter().map(|model| model.slug.as_str()),
+                                Some(&published),
                             );
                         }
                         registry
@@ -401,24 +405,28 @@ pub(crate) fn anthropic_static_models() -> Vec<ProviderModel> {
             context_window_tokens: 200_000,
             supported_reasoning_efforts: standard_efforts.clone(),
             default_reasoning_effort: Some(ReasoningEffort::Medium),
+            driver: None,
         },
         ProviderModel {
             slug: "claude-sonnet-4-6".to_string(),
             context_window_tokens: 200_000,
             supported_reasoning_efforts: standard_efforts.clone(),
             default_reasoning_effort: Some(ReasoningEffort::Medium),
+            driver: None,
         },
         ProviderModel {
             slug: "claude-sonnet-4-5".to_string(),
             context_window_tokens: 200_000,
             supported_reasoning_efforts: standard_efforts.clone(),
             default_reasoning_effort: None,
+            driver: None,
         },
         ProviderModel {
             slug: "claude-haiku-4-5".to_string(),
             context_window_tokens: 200_000,
             supported_reasoning_efforts: standard_efforts,
             default_reasoning_effort: None,
+            driver: None,
         },
     ]
 }
@@ -465,11 +473,15 @@ pub(crate) fn catalog_entries_for_config(
             .models
             .iter()
             .map(|entry| {
-                serde_json::json!({
+                let mut obj = serde_json::json!({
                     "model": entry.slug,
                     "supported_reasoning_efforts": entry.supported_reasoning_efforts,
                     "default_reasoning_effort": entry.default_reasoning_effort,
-                })
+                });
+                if let Some(driver) = entry.driver {
+                    obj["driver"] = serde_json::Value::String(driver.as_str().to_string());
+                }
+                obj
             })
             .collect();
         ensure!(!entries.is_empty(), "model catalog unavailable");

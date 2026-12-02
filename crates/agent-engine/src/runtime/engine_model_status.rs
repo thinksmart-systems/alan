@@ -112,6 +112,7 @@ impl RuntimeSubmissionQueues {
                     profile: callable.identity.profile.clone(),
                     models: vec![alan_agent_protocol::UiModelChoice {
                         model: callable.identity.model.clone(),
+                        driver: None,
                         supported_reasoning_efforts: info
                             .as_ref()
                             .map(|info| info.supported_reasoning_efforts.clone())

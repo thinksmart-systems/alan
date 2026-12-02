@@ -15,6 +15,10 @@ pub struct RoutingAccount {
     pub provider: String,
     /// Configured model, if available.
     pub model: Option<String>,
+    /// Active + cached model slugs known for this account.
+    pub models: Vec<String>,
+    /// Whether this account provides calibrated native decisions (e.g. TypeSafe Jev).
+    pub calibrated: bool,
     /// Public JSON from the account's quota file.
     pub quota: Option<Value>,
     /// Public JSON from the account's cooldown file.
@@ -127,12 +131,29 @@ pub enum RoutingControl {
         /// Pool to change.
         pool: String,
     },
-    /// Create an ordered pool with cross-model fallback disabled.
+    /// Create a pool.
     CreatePool {
         /// New pool ID. The Host rejects an existing ID.
         id: String,
+        /// Pool strategy (`ordered`, `quota_aware`, or `calibrated_first`).
+        strategy: String,
         /// Candidates in priority order.
         candidates: Vec<RoutingCandidate>,
+        /// Whether the pool may fall back across models.
+        cross_model_fallback: bool,
+        /// Optional role to bind to `pools/<id>` on creation.
+        bind_role: Option<RoutingRole>,
+    },
+    /// Update an existing pool's strategy, candidates, and cross-model fallback policy.
+    UpdatePool {
+        /// Pool ID.
+        id: String,
+        /// Pool strategy (`ordered`, `quota_aware`, or `calibrated_first`).
+        strategy: String,
+        /// Candidates in priority order.
+        candidates: Vec<RoutingCandidate>,
+        /// Whether the pool may fall back across models.
+        cross_model_fallback: bool,
     },
     /// Remove an unused pool. The Host revalidates that it is unreferenced before removal.
     RemovePool {

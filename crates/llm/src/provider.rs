@@ -10,6 +10,7 @@ pub struct ProviderModel {
     pub context_window_tokens: u32,
     pub supported_reasoning_efforts: Vec<crate::ReasoningEffort>,
     pub default_reasoning_effort: Option<crate::ReasoningEffort>,
+    pub driver: Option<crate::routing::ProtocolDriver>,
 }
 
 /// Unified trait for LLM providers.

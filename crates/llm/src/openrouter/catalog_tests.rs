@@ -64,18 +64,21 @@ fn catalog_projects_context_and_reasoning_metadata() {
                     ReasoningEffort::High,
                 ],
                 default_reasoning_effort: Some(ReasoningEffort::Medium),
+                driver: None,
             },
             ProviderModel {
                 slug: "deepseek/deepseek-r1:free".into(),
                 context_window_tokens: 64_000,
                 supported_reasoning_efforts: DEFAULT_REASONING_EFFORTS.to_vec(),
                 default_reasoning_effort: None,
+                driver: None,
             },
             ProviderModel {
                 slug: "meta/llama-3".into(),
                 context_window_tokens: 128_000,
                 supported_reasoning_efforts: Vec::new(),
                 default_reasoning_effort: None,
+                driver: None,
             },
         ]
     );

@@ -63,11 +63,17 @@ async fn handle_routing_control(
             store.clear_pool_affinity(&pool)?;
             Some(format!("Cleared affinity for {pool}."))
         }
-        RoutingControl::CreatePool { id, candidates } => {
+        RoutingControl::CreatePool {
+            id,
+            strategy,
+            candidates,
+            cross_model_fallback,
+            bind_role,
+        } => {
             store.create_pool(PoolFile {
                 version: 1,
                 id: id.clone(),
-                strategy: "ordered".to_string(),
+                strategy,
                 candidates: candidates
                     .into_iter()
                     .map(|candidate| PoolCandidate {
@@ -76,9 +82,46 @@ async fn handle_routing_control(
                         reasoning_effort: None,
                     })
                     .collect(),
-                cross_model_fallback: false,
+                cross_model_fallback,
             })?;
+            if let Some(role) = bind_role {
+                set_routing_role(store, role.as_str(), Some(&format!("pools/{id}")))?;
+            }
             Some(format!("Created routing pool {id}."))
+        }
+        RoutingControl::UpdatePool {
+            id,
+            strategy,
+            candidates,
+            cross_model_fallback,
+        } => {
+            let existing = store.read_pool(&id).ok().flatten();
+            store.update_pool(PoolFile {
+                version: 1,
+                id: id.clone(),
+                strategy,
+                candidates: candidates
+                    .into_iter()
+                    .map(|candidate| {
+                        let reasoning_effort = existing.as_ref().and_then(|pool| {
+                            pool.candidates
+                                .iter()
+                                .find(|prev| {
+                                    prev.account == candidate.account
+                                        && prev.model == candidate.model
+                                })
+                                .and_then(|prev| prev.reasoning_effort)
+                        });
+                        PoolCandidate {
+                            account: candidate.account,
+                            model: candidate.model,
+                            reasoning_effort,
+                        }
+                    })
+                    .collect(),
+                cross_model_fallback,
+            })?;
+            Some(format!("Updated routing pool {id}."))
         }
         RoutingControl::RemovePool { pool } => {
             store.remove_pool(&pool)?;
@@ -104,27 +147,58 @@ fn routing_overview(store: &RoutingStore) -> Result<RoutingOverview> {
         .unwrap_or_default();
     let mut quotas = store.read_quotas();
     let mut cooldowns = store.read_cooldowns();
+    let cached_models = alan_service_manager::cached_models_for_connections(
+        &store.bindings.metadata_path,
+        &connections,
+    );
     let now = chrono::Utc::now().timestamp();
     let accounts = connections
         .profiles
         .into_iter()
-        .map(|(id, mut profile)| RoutingAccount {
-            provider: profile
-                .settings
+        .map(|(id, profile)| {
+            let calibrated = matches!(
+                profile.provider,
+                alan_agent_engine::LlmProvider::TypesafeEvaluation
+            );
+            let mut normalized = alan_service_manager::normalize_profile_settings(
+                profile.provider,
+                &profile.settings,
+            );
+            let provider = normalized
                 .remove("preset")
-                .unwrap_or_else(|| profile.provider.as_str().to_string()),
-            model: profile.settings.remove("model"),
-            quota: quotas.remove(&id),
-            cooldown: cooldowns.remove(&id).map(|cooldown| {
-                serde_json::json!({
-                    "active": cooldown.until_unix > now,
-                    "remaining_secs": cooldown.until_unix.saturating_sub(now).max(0),
-                    "kind": cooldown.kind,
-                    "reason": cooldown.reason,
-                    "until_unix": cooldown.until_unix,
-                })
-            }),
-            id,
+                .unwrap_or_else(|| profile.provider.as_str().to_string());
+            let model = normalized
+                .remove("model")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            let mut models = Vec::new();
+            if let Some(active) = &model {
+                models.push(active.clone());
+            }
+            if let Some(cached) = cached_models.get(&id) {
+                for slug in cached {
+                    if !models.iter().any(|existing| existing == slug) {
+                        models.push(slug.clone());
+                    }
+                }
+            }
+            RoutingAccount {
+                provider,
+                model,
+                models,
+                calibrated,
+                quota: quotas.remove(&id),
+                cooldown: cooldowns.remove(&id).map(|cooldown| {
+                    serde_json::json!({
+                        "active": cooldown.until_unix > now,
+                        "remaining_secs": cooldown.until_unix.saturating_sub(now).max(0),
+                        "kind": cooldown.kind,
+                        "reason": cooldown.reason,
+                        "until_unix": cooldown.until_unix,
+                    })
+                }),
+                id,
+            }
         })
         .collect();
     let mut affinity = store.read_affinity().pools;
@@ -232,16 +306,21 @@ mod tests {
         assert_eq!(account.id, "work");
         assert_eq!(account.provider, "openai");
         assert_eq!(account.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(account.models, vec!["gpt-5.4"]);
+        assert!(!account.calibrated);
         assert_eq!(account.quota.as_ref().unwrap()["balance"]["amount"], 12.34);
         assert_eq!(account.cooldown.as_ref().unwrap()["active"], true);
         assert_eq!(account.cooldown.as_ref().unwrap()["kind"], "rate_limited");
 
         let create = RoutingControl::CreatePool {
             id: "coding".into(),
+            strategy: "ordered".into(),
             candidates: vec![RoutingCandidate {
                 account: "work".into(),
                 model: "vendor/model".into(),
             }],
+            cross_model_fallback: false,
+            bind_role: None,
         };
         let created = request(create.clone()).await.unwrap();
         assert_eq!(
@@ -253,6 +332,28 @@ mod tests {
         assert_eq!(pool.candidates[0].model, "vendor/model");
         assert!(!pool.cross_model_fallback);
         assert!(request(create).await.is_err());
+
+        let updated_pool = request(RoutingControl::UpdatePool {
+            id: "coding".into(),
+            strategy: "calibrated_first".into(),
+            candidates: vec![RoutingCandidate {
+                account: "work".into(),
+                model: "gpt-5.4".into(),
+            }],
+            cross_model_fallback: true,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            updated_pool.notice.as_deref(),
+            Some("Updated routing pool coding.")
+        );
+        assert_eq!(updated_pool.overview.pools[0].strategy, "calibrated_first");
+        assert!(updated_pool.overview.pools[0].cross_model_fallback);
+        assert_eq!(
+            updated_pool.overview.pools[0].candidates[0].model,
+            "gpt-5.4"
+        );
 
         let set_role = |role, target: Option<&str>| RoutingControl::SetRole {
             role,
@@ -316,7 +417,7 @@ mod tests {
         let result = request(removed.clone()).await.unwrap();
         assert!(result.overview.pools.is_empty());
         assert!(request(removed).await.is_err());
-        assert_eq!(reloads.get(), 9);
+        assert_eq!(reloads.get(), 10);
 
         let refreshed = request(RoutingControl::RefreshQuotas {
             account: Some("work".into()),
@@ -332,6 +433,40 @@ mod tests {
             "unknown"
         );
         assert_eq!(store.read_quotas()["work"]["availability"], "unknown");
-        assert_eq!(reloads.get(), 10);
+        assert_eq!(reloads.get(), 11);
+    }
+
+    #[test]
+    fn routing_overview_includes_normalized_default_model_when_profile_omits_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let system = SystemStorePaths::from_root(&temp.path().join("system")).unwrap();
+        let bindings = system.connection_bindings().unwrap();
+        ConnectionService::open(&bindings).unwrap();
+        let now = chrono::Utc::now();
+        let mut connections = ConnectionsFile::default();
+        connections.profiles.insert(
+            "openai-default".into(),
+            ConnectionProfile {
+                provider: LlmProvider::OpenAiResponses,
+                label: None,
+                credential_id: None,
+                created_at: now,
+                updated_at: now,
+                source: "managed".into(),
+                settings: Default::default(),
+            },
+        );
+        connections.save_to_path(&bindings.metadata_path).unwrap();
+        let store = RoutingStore::from_bindings(bindings).unwrap();
+        let overview = routing_overview(&store).unwrap();
+        assert_eq!(overview.accounts.len(), 1);
+        let account = &overview.accounts[0];
+        assert!(
+            account
+                .model
+                .as_deref()
+                .is_some_and(|model| !model.is_empty())
+        );
+        assert_eq!(account.models, vec![account.model.clone().unwrap()]);
     }
 }

@@ -4,7 +4,7 @@
 //! as `catalog-cache.json`. Hydrates `PublishedCatalog` and `llmfs` on boot
 //! before background live discovery completes; never stores secrets.
 
-use crate::connection_profile::ConnectionProfile;
+use crate::connection_profile::{ConnectionProfile, ConnectionsFile};
 use alan_agent_engine::LlmProvider;
 use alan_llm::{ProviderModel, ReasoningEffort};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,8 @@ struct CachedModelEntry {
     supported_reasoning_efforts: Vec<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    driver: Option<String>,
 }
 
 impl From<&ProviderModel> for CachedModelEntry {
@@ -35,6 +37,7 @@ impl From<&ProviderModel> for CachedModelEntry {
             context_window_tokens: model.context_window_tokens,
             supported_reasoning_efforts: model.supported_reasoning_efforts.clone(),
             default_reasoning_effort: model.default_reasoning_effort,
+            driver: model.driver.map(|d| d.as_str().to_string()),
         }
     }
 }
@@ -46,6 +49,10 @@ impl From<CachedModelEntry> for ProviderModel {
             context_window_tokens: entry.context_window_tokens,
             supported_reasoning_efforts: entry.supported_reasoning_efforts,
             default_reasoning_effort: entry.default_reasoning_effort,
+            driver: entry
+                .driver
+                .as_deref()
+                .and_then(alan_llm::routing::ProtocolDriver::from_name),
         }
     }
 }
@@ -133,6 +140,50 @@ impl CatalogCacheFile {
                 .collect(),
         )
     }
+
+    pub(crate) fn lookup_models_for_profile(
+        &self,
+        profile_id: &str,
+        profile: &ConnectionProfile,
+    ) -> Option<Vec<ProviderModel>> {
+        let entry = self.profiles.get(profile_id)?;
+        if entry.provider != profile.provider
+            || entry.profile_fingerprint != profile_catalog_fingerprint(profile)
+            || entry.models.is_empty()
+        {
+            return None;
+        }
+        Some(
+            entry
+                .models
+                .iter()
+                .cloned()
+                .map(ProviderModel::from)
+                .collect(),
+        )
+    }
+}
+
+/// Read cached model slugs per profile for non-live UI surfaces such as `/routing`.
+pub fn cached_models_for_connections(
+    metadata_path: &Path,
+    connections: &ConnectionsFile,
+) -> BTreeMap<String, Vec<String>> {
+    let cache = load_cache_file(metadata_path);
+    connections
+        .profiles
+        .iter()
+        .filter_map(|(profile_id, profile)| {
+            let entry = cache.profiles.get(profile_id)?;
+            if entry.provider != profile.provider
+                || entry.profile_fingerprint != profile_catalog_fingerprint(profile)
+            {
+                return None;
+            }
+            let models: Vec<String> = entry.models.iter().map(|m| m.slug.clone()).collect();
+            (!models.is_empty()).then(|| (profile_id.clone(), models))
+        })
+        .collect()
 }
 
 pub(crate) fn save_cached_models(

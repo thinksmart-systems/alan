@@ -44,16 +44,19 @@ fn ready_app() -> FileBackedApp {
                 models: vec![
                     UiModelChoice {
                         model: "gpt-5.4".into(),
+                        driver: None,
                         supported_reasoning_efforts: vec![],
                         default_reasoning_effort: None,
                     },
                     UiModelChoice {
                         model: "gpt-5.4-mini".into(),
+                        driver: None,
                         supported_reasoning_efforts: vec![],
                         default_reasoning_effort: None,
                     },
                     UiModelChoice {
                         model: "claude-sonnet-4-5".into(),
+                        driver: None,
                         supported_reasoning_efforts: vec![
                             ReasoningEffort::Low,
                             ReasoningEffort::Medium,

@@ -32,12 +32,22 @@ impl Default for CatalogFactory {
 }
 
 impl LlmClientFactory for CatalogFactory {
-    fn create(&self, _: &Config, _: Option<&str>, _: &ConnectionsFile) -> Result<LlmClient> {
+    fn create(
+        &self,
+        _: &Config,
+        profile_id: Option<&str>,
+        connections: &ConnectionsFile,
+    ) -> Result<LlmClient> {
         self.creates.fetch_add(1, Ordering::SeqCst);
+        let provider_name = profile_id
+            .and_then(|id| connections.profiles.get(id))
+            .map(|p| p.provider.as_str())
+            .unwrap_or("chatgpt");
         Ok(LlmClient::new(CatalogClient {
             models: self.models.clone(),
             reads: self.reads.clone(),
             mock: MockLlmProvider::new(),
+            provider_name,
             account: self.account.lock().unwrap().clone(),
             blocked: self.blocked.lock().unwrap().clone(),
             started: self.started.clone(),
@@ -49,6 +59,7 @@ struct CatalogClient {
     models: Arc<Mutex<Option<Vec<ProviderModel>>>>,
     reads: Arc<AtomicUsize>,
     mock: MockLlmProvider,
+    provider_name: &'static str,
     account: Option<String>,
     blocked: Option<Arc<tokio::sync::Semaphore>>,
     started: Arc<tokio::sync::Notify>,
@@ -82,7 +93,7 @@ impl LlmProvider for CatalogClient {
         self.mock.generate_stream(request).await
     }
     fn provider_name(&self) -> &'static str {
-        "chatgpt"
+        self.provider_name
     }
 }
 
@@ -92,6 +103,7 @@ fn model(slug: &str) -> ProviderModel {
         context_window_tokens: 100000,
         supported_reasoning_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
         default_reasoning_effort: Some(ReasoningEffort::Medium),
+        driver: None,
     }
 }
 
@@ -693,6 +705,7 @@ impl LlmClientFactory for MultiProviderCatalogFactory {
                     context_window_tokens: 1_048_576,
                     supported_reasoning_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
                     default_reasoning_effort: Some(ReasoningEffort::High),
+                    driver: None,
                 }]),
                 None,
                 "openrouter",

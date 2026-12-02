@@ -45,11 +45,13 @@ pub(super) fn snapshot(pid: &str, version: u64) -> UiModelSnapshot {
             models: vec![
                 UiModelChoice {
                     model: "B".into(),
+                    driver: None,
                     supported_reasoning_efforts: vec![],
                     default_reasoning_effort: None,
                 },
                 UiModelChoice {
                     model: "C".into(),
+                    driver: None,
                     supported_reasoning_efforts: vec![],
                     default_reasoning_effort: None,
                 },
@@ -558,6 +560,7 @@ fn cross_profile_model_picker_filters_by_profile_and_emits_profile_qualified_sel
         profile: "chatgpt-main".into(),
         models: vec![alan_agent_protocol::UiModelChoice {
             model: "gpt-6.1-sol".into(),
+            driver: None,
             supported_reasoning_efforts: vec![alan_agent_protocol::ReasoningEffort::Medium],
             default_reasoning_effort: Some(alan_agent_protocol::ReasoningEffort::Medium),
         }],
@@ -567,6 +570,7 @@ fn cross_profile_model_picker_filters_by_profile_and_emits_profile_qualified_sel
                 provider: "chatgpt".into(),
                 models: vec![alan_agent_protocol::UiModelChoice {
                     model: "gpt-6.1-sol".into(),
+                    driver: None,
                     supported_reasoning_efforts: vec![alan_agent_protocol::ReasoningEffort::Medium],
                     default_reasoning_effort: Some(alan_agent_protocol::ReasoningEffort::Medium),
                 }],
@@ -576,6 +580,7 @@ fn cross_profile_model_picker_filters_by_profile_and_emits_profile_qualified_sel
                 provider: "openai_responses".into(),
                 models: vec![alan_agent_protocol::UiModelChoice {
                     model: "auto/deepseek-v4.1-flash".into(),
+                    driver: None,
                     supported_reasoning_efforts: vec![
                         alan_agent_protocol::ReasoningEffort::Low,
                         alan_agent_protocol::ReasoningEffort::High,
@@ -585,6 +590,7 @@ fn cross_profile_model_picker_filters_by_profile_and_emits_profile_qualified_sel
                 }],
             },
         ],
+        pools: Vec::new(),
     };
     let mut next_snapshot = app.model.snapshot.clone().unwrap();
     next_snapshot.publication_version += 1;
@@ -648,6 +654,7 @@ fn empty_model_query_features_all_profiles_and_fuzzy_search_reaches_catalog_tail
 
     let model = |model: String| UiModelChoice {
         model,
+        driver: None,
         supported_reasoning_efforts: vec![],
         default_reasoning_effort: None,
     };
@@ -680,6 +687,7 @@ fn empty_model_query_features_all_profiles_and_fuzzy_search_reaches_catalog_tail
                 models: vec![model("gemini-pro".into()), model("gemini-flash".into())],
             },
         ],
+        pools: Vec::new(),
     });
     app.model.apply("/agent/1", Some(snapshot));
     app.handle_command("/model");
@@ -722,4 +730,99 @@ fn empty_model_query_features_all_profiles_and_fuzzy_search_reaches_catalog_tail
         panic!("expected model selection op");
     };
     assert_eq!(model, "router::router-model-304");
+}
+
+#[test]
+fn model_picker_shows_pools_first_and_displays_secondary_driver() {
+    use alan_agent_protocol::{UiPoolChoice, UiProfileModelCatalog};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = ready();
+    let mut snapshot = snapshot("1", 4);
+    snapshot.catalog = Some(UiModelCatalog {
+        profile: "commandcode-main".into(),
+        models: vec![],
+        profiles: vec![UiProfileModelCatalog {
+            profile: "commandcode-main".into(),
+            provider: "openai_chat_completions_compatible".into(),
+            models: vec![
+                UiModelChoice {
+                    model: "deepseek/deepseek-v4-flash".into(),
+                    driver: Some("openai_chat".into()),
+                    supported_reasoning_efforts: vec![],
+                    default_reasoning_effort: None,
+                },
+                UiModelChoice {
+                    model: "claude-sonnet-5".into(),
+                    driver: Some("anthropic_messages".into()),
+                    supported_reasoning_efforts: vec![],
+                    default_reasoning_effort: None,
+                },
+            ],
+        }],
+        pools: vec![UiPoolChoice {
+            pool: "coding".into(),
+            strategy: "quota_aware".into(),
+            candidates: 2,
+            cross_model_fallback: true,
+        }],
+    });
+    app.model.apply("/agent/1", Some(snapshot));
+    app.handle_command("/model");
+
+    let matches = &app.completion.as_ref().unwrap().matches;
+    assert_eq!(matches.len(), 3);
+    assert_eq!(matches[0].label, "pools/coding");
+    let pool_detail = matches[0].detail.as_deref().unwrap_or("");
+    assert!(pool_detail.contains("pool · quota_aware"), "{pool_detail}");
+    assert!(pool_detail.contains("cross-model"), "{pool_detail}");
+    assert_eq!(matches[1].label, "deepseek/deepseek-v4-flash");
+    assert_eq!(matches[2].label, "claude-sonnet-5");
+    assert!(
+        matches[2]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("anthropic_messages")
+    );
+
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_command("/model anthropic");
+    let filtered = &app.completion.as_ref().unwrap().matches;
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].label, "claude-sonnet-5");
+    // Even with a single profile, presence of pools qualifies account selection so switching out of a pool works.
+    let Some(FileBackedAction::SelectModel {
+        id: account_receipt,
+        op: account_op,
+        ..
+    }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("expected SelectModel for account");
+    };
+    let alan_agent_protocol::Op::SelectModel {
+        model: selected_account_model,
+    } = account_op
+    else {
+        panic!("expected SelectModel op");
+    };
+    assert_eq!(selected_account_model, "commandcode-main::claude-sonnet-5");
+    assert!(app.observe_model_receipt(
+        "/agent/1",
+        &alan_agent_protocol::UiEvent::InputCompleted {
+            submission_ids: vec![account_receipt],
+            status: alan_agent_protocol::UiInputStatus::Completed,
+            error: None,
+        },
+    ));
+
+    app.handle_command("/model");
+    let Some(FileBackedAction::SelectModel { op, .. }) = app.handle_key(key(KeyCode::Enter)) else {
+        panic!("expected SelectModel for pool");
+    };
+    let alan_agent_protocol::Op::SelectModel { model } = op else {
+        panic!("expected SelectModel op");
+    };
+    assert_eq!(model, "pools/coding");
 }

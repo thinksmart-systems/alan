@@ -54,6 +54,7 @@ fn ready_app() -> FileBackedApp {
                 profile: "openai-main".into(),
                 models: vec![UiModelChoice {
                     model: "gpt-5.4".into(),
+                    driver: None,
                     supported_reasoning_efforts: vec![],
                     default_reasoning_effort: None,
                 }],

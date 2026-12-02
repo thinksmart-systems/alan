@@ -343,3 +343,274 @@ async fn compatible_configured_model_capture_skips_stalled_live_discovery_and_di
         .await
         .expect("settled slot wakes waiters promptly");
 }
+
+#[tokio::test]
+async fn commandcode_secret_account_routes_secondary_anthropic_driver_and_managed_oauth_filters_it()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    add_profile(
+        &mut connections,
+        "commandcode",
+        Some(ProviderPreset::CommandCode),
+        CredentialKind::SecretString,
+    );
+    connections
+        .profiles
+        .get_mut("commandcode")
+        .unwrap()
+        .settings
+        .insert("model".into(), "deepseek/deepseek-v4-flash".into());
+    add_profile(
+        &mut connections,
+        "opencode-go",
+        Some(ProviderPreset::OpenCodeGo),
+        CredentialKind::ManagedOauth,
+    );
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let factory = Arc::new(CatalogFactory::default());
+    *factory.account.lock().unwrap() = Some("acct_oc".into());
+    *factory.models.lock().unwrap() = Some(vec![
+        ProviderModel {
+            driver: Some(ProtocolDriver::OpenAiChat),
+            ..model("deepseek/deepseek-v4-flash")
+        },
+        ProviderModel {
+            driver: Some(ProtocolDriver::AnthropicMessages),
+            ..model("claude-sonnet-5")
+        },
+    ]);
+
+    let service = attach(&bindings, factory).await;
+    service.wait_for_catalog_discovery().await;
+
+    let cc_catalog = authority(&service, "commandcode").catalog().await.unwrap();
+    let cc_models = cc_catalog["models"].as_array().unwrap();
+    assert_eq!(cc_models.len(), 2);
+    assert_eq!(cc_models[0]["model"], "deepseek/deepseek-v4-flash");
+    assert_eq!(cc_models[1]["model"], "claude-sonnet-5");
+    assert_eq!(cc_models[1]["driver"], "anthropic_messages");
+
+    let claude = authority(&service, "commandcode")
+        .capture(Some("claude-sonnet-5"))
+        .await
+        .unwrap();
+    assert_eq!(claude.identity.model, "claude-sonnet-5");
+    assert_eq!(claude.config.llm_provider, ProviderId::AnthropicMessages);
+    assert_eq!(
+        claude.config.anthropic_messages_base_url,
+        "https://api.commandcode.ai/provider"
+    );
+
+    let chat = authority(&service, "commandcode")
+        .capture(Some("deepseek/deepseek-v4-flash"))
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.config.llm_provider,
+        ProviderId::OpenAiChatCompletionsCompatible
+    );
+
+    let oc_catalog = authority(&service, "opencode-go").catalog().await.unwrap();
+    let oc_models = oc_catalog["models"].as_array().unwrap();
+    assert!(
+        oc_models
+            .iter()
+            .any(|entry| entry["model"] == "deepseek/deepseek-v4-flash")
+    );
+    assert!(
+        !oc_models
+            .iter()
+            .any(|entry| entry["model"] == "claude-sonnet-5"),
+        "managed_oauth OpenCode must filter unsupported AnthropicMessages models"
+    );
+}
+
+#[tokio::test]
+async fn api_key_opencode_active_secondary_model_resolves_from_cache_and_repairs_on_discovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    add_profile(
+        &mut connections,
+        "opencode-go-key",
+        Some(ProviderPreset::OpenCodeGo),
+        CredentialKind::SecretString,
+    );
+    connections
+        .profiles
+        .get_mut("opencode-go-key")
+        .unwrap()
+        .settings
+        .insert("model".into(), "claude-sonnet-5".into());
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    // 1. Cold start without cache: initial registration uses primary driver, then discovery
+    // replaces the active model's callable in llmfs once the secondary driver is discovered.
+    let factory = Arc::new(CatalogFactory::default());
+    *factory.models.lock().unwrap() = Some(vec![
+        ProviderModel {
+            driver: Some(ProtocolDriver::OpenAiChat),
+            ..model("kimi-k3")
+        },
+        ProviderModel {
+            driver: Some(ProtocolDriver::AnthropicMessages),
+            ..model("claude-sonnet-5")
+        },
+    ]);
+    let service = attach(&bindings, factory).await;
+    service.wait_for_catalog_discovery().await;
+
+    let llmfs = service.shared_llmfs().await.unwrap();
+    let cold_caps: serde_json::Value = serde_json::from_slice(
+        &alan_shell::Shell::new(alan_ap::InProcessTransport::new(llmfs))
+            .cat("/accounts/opencode-go-key/call/claude-sonnet-5/capabilities")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cold_caps["provider"], "anthropic_messages",
+        "discovery must repair wrong initial active-model driver: {cold_caps}"
+    );
+    drop(service);
+
+    // 2. Warm restart with blocked discovery: cache immediately routes the initial active model
+    // through its cached secondary driver before live discovery settles.
+    let blocked = Arc::new(tokio::sync::Semaphore::new(0));
+    let blocked_factory = catalog_factory(blocked);
+    let restarted = attach(&bindings, blocked_factory.clone()).await;
+    tokio::time::timeout(Duration::from_secs(2), blocked_factory.started.notified())
+        .await
+        .expect("discovery started");
+    let restarted_llmfs = restarted.shared_llmfs().await.unwrap();
+    let warm_caps: serde_json::Value = serde_json::from_slice(
+        &alan_shell::Shell::new(alan_ap::InProcessTransport::new(restarted_llmfs))
+            .cat("/accounts/opencode-go-key/call/claude-sonnet-5/capabilities")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        warm_caps["provider"], "anthropic_messages",
+        "warm boot must resolve active model driver from disk cache: {warm_caps}"
+    );
+}
+
+#[tokio::test]
+async fn custom_gateway_urls_never_fall_back_to_public_vendor_endpoints_on_driver_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    add_profile(
+        &mut connections,
+        "gw-openai",
+        None,
+        CredentialKind::SecretString,
+    );
+    connections
+        .profiles
+        .get_mut("gw-openai")
+        .unwrap()
+        .settings
+        .insert("base_url".into(), "https://proxy.example/openai".into());
+
+    add_profile(
+        &mut connections,
+        "gw-commandcode",
+        Some(ProviderPreset::CommandCode),
+        CredentialKind::SecretString,
+    );
+    connections
+        .profiles
+        .get_mut("gw-commandcode")
+        .unwrap()
+        .settings
+        .insert("base_url".into(), "https://proxy.example/custom".into());
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let factory = Arc::new(CatalogFactory::default());
+    *factory.models.lock().unwrap() = Some(vec![
+        ProviderModel {
+            driver: Some(ProtocolDriver::OpenAiResponses),
+            ..model("gpt-responses")
+        },
+        ProviderModel {
+            driver: Some(ProtocolDriver::AnthropicMessages),
+            ..model("claude-sonnet-5")
+        },
+    ]);
+    let service = attach(&bindings, factory).await;
+    service.wait_for_catalog_discovery().await;
+
+    // 1. Custom OpenAI-compatible gateway without `/v1` suffix preserves its configured URL
+    // rather than falling back to https://api.openai.com/v1.
+    let responses = authority(&service, "gw-openai")
+        .capture(Some("gpt-responses"))
+        .await
+        .unwrap();
+    assert_eq!(responses.config.llm_provider, ProviderId::OpenAiResponses);
+    assert_eq!(
+        responses.config.openai_responses_base_url,
+        "https://proxy.example/openai"
+    );
+
+    // 2. Ambiguous custom path on CommandCode must reject/filter secondary Anthropic driver rather
+    // than falling back to https://api.commandcode.ai/provider.
+    let cc_catalog = authority(&service, "gw-commandcode")
+        .catalog()
+        .await
+        .unwrap();
+    let cc_models = cc_catalog["models"].as_array().unwrap();
+    assert!(
+        !cc_models
+            .iter()
+            .any(|entry| entry["model"] == "claude-sonnet-5"),
+        "ambiguous custom base URL must filter incompatible secondary driver: {cc_models:?}"
+    );
+    let claude = authority(&service, "gw-commandcode")
+        .capture(Some("claude-sonnet-5"))
+        .await;
+    assert!(
+        claude.is_err(),
+        "ambiguous custom base URL must not capture via public commandcode endpoint"
+    );
+}
+
+#[tokio::test]
+async fn omitted_model_setting_preserves_provider_default_during_publish_and_capture() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    connections.credentials.insert(
+        "openai-default".into(),
+        crate::ConnectionCredential {
+            kind: CredentialKind::SecretString,
+            provider_family: ProviderId::OpenAiResponses,
+            label: "openai-default".into(),
+            backend: crate::default_credential_backend(CredentialKind::SecretString).into(),
+        },
+    );
+    let mut prof = profile();
+    prof.provider = ProviderId::OpenAiResponses;
+    prof.credential_id = Some("openai-default".into());
+    prof.settings.clear();
+    connections.profiles.insert("openai-default".into(), prof);
+    connections.default_profile = Some("openai-default".into());
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let factory = Arc::new(CatalogFactory::default());
+    let service = attach(&bindings, factory).await;
+
+    let captured = authority(&service, "openai-default")
+        .capture(None)
+        .await
+        .unwrap();
+    assert_eq!(captured.config.llm_provider, ProviderId::OpenAiResponses);
+    assert!(
+        !captured.config.effective_model().is_empty(),
+        "omitted settings.model must preserve descriptor default model"
+    );
+}

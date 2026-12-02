@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod catalog;
 pub(crate) mod catalog_cache;
 pub(crate) mod flat;
+pub(crate) mod model_driver;
 pub(crate) mod process_binding;
 pub(crate) mod project;
 pub mod provider_packages;

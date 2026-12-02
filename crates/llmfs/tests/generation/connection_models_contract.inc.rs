@@ -100,6 +100,7 @@ async fn connection_models_file_falls_back_to_provider_baseline_and_updates_live
                 alan_llm::ReasoningEffort::High,
             ],
             default_reasoning_effort: Some(alan_llm::ReasoningEffort::High),
+            driver: None,
         },
         alan_llm::ProviderModel {
             slug: "gemini-2.5-flash".to_string(),
@@ -111,6 +112,7 @@ async fn connection_models_file_falls_back_to_provider_baseline_and_updates_live
                 alan_llm::ReasoningEffort::High,
             ],
             default_reasoning_effort: Some(alan_llm::ReasoningEffort::Medium),
+            driver: None,
         },
     ];
     assert!(fs.set_connection_models("vertex-main", live_models.clone()));
