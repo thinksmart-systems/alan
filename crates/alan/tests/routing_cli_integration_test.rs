@@ -780,4 +780,90 @@ fn role_effort_and_pool_candidate_effort_cli_round_trip() {
     assert!(listed.contains("system2: accounts/chatgpt-main/call/gpt-6.2-astra (effort=high)"));
     let shown_role = ok(&home, &xdg, &["role", "show", "system2"]);
     assert!(shown_role.contains("system2: accounts/chatgpt-main/call/gpt-6.2-astra (effort=high)"));
+
+    ok(
+        &home,
+        &xdg,
+        &[
+            "role",
+            "set",
+            "default",
+            "accounts/chatgpt-main/call/gpt-6.2-sol",
+            "--effort",
+            "medium",
+        ],
+    );
+    ok(
+        &home,
+        &xdg,
+        &[
+            "role",
+            "set",
+            "system1",
+            "pools/system1-fallback",
+            "--effort",
+            "low",
+        ],
+    );
+
+    let doctor_json: serde_json::Value =
+        serde_json::from_str(&ok(&home, &xdg, &["doctor", "--json"])).unwrap();
+    assert_eq!(
+        doctor_json["routing"]["roles"]["default"],
+        "accounts/chatgpt-main/call/gpt-6.2-sol"
+    );
+    assert_eq!(
+        doctor_json["routing"]["roles"]["default_reasoning_effort"],
+        "medium"
+    );
+    assert_eq!(
+        doctor_json["routing"]["roles"]["system1"],
+        "pools/system1-fallback"
+    );
+    assert_eq!(
+        doctor_json["routing"]["roles"]["system1_reasoning_effort"],
+        "low"
+    );
+    assert_eq!(
+        doctor_json["routing"]["roles"]["system2"],
+        "accounts/chatgpt-main/call/gpt-6.2-astra"
+    );
+    assert_eq!(
+        doctor_json["routing"]["roles"]["system2_reasoning_effort"],
+        "high"
+    );
+    let details = doctor_json["routing"]["pools"][0]["candidate_details"]
+        .as_array()
+        .unwrap();
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[0]["account"], "chatgpt-main");
+    assert_eq!(details[0]["model"], "gpt-6.2-sol");
+    assert_eq!(details[0]["reasoning_effort"], "low");
+    assert_eq!(details[1]["account"], "commandcode-main");
+    assert_eq!(details[1]["model"], "deepseek/deepseek-v4.1-flash");
+    assert_eq!(details[1]["reasoning_effort"], "low");
+
+    let doctor_human = ok(&home, &xdg, &["doctor"]);
+    assert!(
+        doctor_human.contains("candidate: chatgpt-main/gpt-6.2-sol@low"),
+        "{doctor_human}"
+    );
+    assert!(
+        doctor_human.contains("candidate: commandcode-main/deepseek/deepseek-v4.1-flash@low"),
+        "{doctor_human}"
+    );
+    assert!(
+        doctor_human
+            .contains("role default  accounts/chatgpt-main/call/gpt-6.2-sol (effort=medium)"),
+        "{doctor_human}"
+    );
+    assert!(
+        doctor_human.contains("role system1  pools/system1-fallback (effort=low)"),
+        "{doctor_human}"
+    );
+    assert!(
+        doctor_human
+            .contains("role system2  accounts/chatgpt-main/call/gpt-6.2-astra (effort=high)"),
+        "{doctor_human}"
+    );
 }
