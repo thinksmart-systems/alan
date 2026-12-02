@@ -107,7 +107,8 @@ impl RuntimeSubmissionQueues {
             bindings.confirmed.clone()
         };
         let callable = admitted.ok_or(NoConfirmedCallable)?;
-        let binding = bindings.resolve(&callable, input)?;
+        let submission_effort = environment.submission_reasoning_effort(&input.id);
+        let binding = bindings.resolve_with_effort(&callable, input, submission_effort)?;
         bindings.captured.insert(input.id.clone(), callable);
         self.outer_queue
             .lock()

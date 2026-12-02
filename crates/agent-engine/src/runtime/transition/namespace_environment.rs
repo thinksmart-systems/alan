@@ -553,6 +553,17 @@ impl NamespaceRuntimeEnvironment {
             .remove(submission_id)
     }
 
+    pub(crate) fn submission_reasoning_effort(
+        &self,
+        submission_id: &str,
+    ) -> Option<alan_agent_protocol::ReasoningEffort> {
+        self.submission_reasoning_efforts
+            .lock()
+            .expect("submission reasoning effort mutex poisoned")
+            .get(submission_id)
+            .copied()
+    }
+
     pub(crate) fn take_submission_reasoning_effort(
         &self,
         submission_id: &str,

@@ -89,6 +89,7 @@ impl ProcessConnection {
     pub(super) async fn capture_default_role(
         &self,
         target: &str,
+        role_effort: Option<alan_llm::ReasoningEffort>,
     ) -> Result<Option<CapturedCallable>> {
         self.service.refresh().await?;
         let pools = self
@@ -122,12 +123,6 @@ impl ProcessConnection {
                 }],
             )
         };
-        let role_effort = self
-            .service
-            .role_bindings()
-            .default
-            .as_ref()
-            .and_then(|role| role.reasoning_effort);
         let primary = candidates.first().map(|candidate| candidate.model.as_str());
         let Some(candidate) = candidates.iter().find(|candidate| {
             registry

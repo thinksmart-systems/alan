@@ -531,3 +531,113 @@ async fn recovered_input(mode: InputMode, available: bool) {
     assert!(recovered.input_queue().lock().unwrap().bindings.is_empty());
     assert!(env.model_bindings.lock().await.captured.is_empty());
 }
+
+#[tokio::test]
+async fn admitted_followup_input_persists_submission_reasoning_effort_across_recovery() {
+    use alan_agent_protocol::{InputIntent, ReasoningEffort, UserInputRecord};
+
+    let temp = TempDir::new().unwrap();
+    let stores = stores(&temp);
+    let mut core = crate::Config::default();
+    core.memory.enabled = false;
+    core.llm_provider = crate::LlmProvider::Chatgpt;
+    core.chatgpt_model = "gpt-5.4".to_string();
+
+    let mut ns = alan_kernel::Namespace::new();
+    ns.mount(
+        "/agent/1",
+        InProcessTransport::new(Arc::new(alan_agentfs::AgentFs::new())),
+        alan_kernel::Access::ReadWrite,
+    );
+    let root = InProcessTransport::new(Arc::new(alan_kernel::MountFs::new(ns)));
+    let env = NamespaceRuntimeEnvironment::new(root.clone(), "/agent/1", "chatgpt");
+    let callable = CapturedCallable {
+        identity: CallableIdentity {
+            profile: "chatgpt-main".into(),
+            provider: "chatgpt".into(),
+            model: "gpt-5.4".into(),
+            credential_ref: Some("cred".into()),
+            revision: "rev-1".into(),
+        },
+        root: root.clone(),
+        connection: "chatgpt".into(),
+        config: core.clone(),
+    };
+    let authority = Arc::new(RecoveryAuthority {
+        a: callable.clone(),
+        b: callable,
+        available: true,
+        restored: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let source = AgentMachine::new_with_recorder_in_dir("/agent/1", "gpt-5.4", &stores.rollouts)
+        .await
+        .unwrap();
+    let source_path = source.rollout_path().unwrap().clone();
+    let mut queues = super::RuntimeSubmissionQueues::new(source.input_queue());
+    queues.recorder = source.input_recorder();
+    queues.environment = Some(env.clone());
+    {
+        let mut bindings = env.model_bindings.lock().await;
+        bindings.authority = Some(authority);
+    }
+    queues
+        .initialize_bindings(&core, crate::RequestControlIntent::default())
+        .await
+        .unwrap();
+
+    let record = UserInputRecord::new(InputIntent::Agent, InputMode::FollowUp, "queued follow-up")
+        .with_reasoning_effort(Some(ReasoningEffort::High));
+    let payload = record.encode_payload().unwrap();
+    let shell = alan_shell::Shell::new(root);
+    shell.write("/agent/1/io/input", &payload).await.unwrap();
+
+    let input = env
+        .agent_files()
+        .read_next_input_submission(InputMode::FollowUp)
+        .await
+        .unwrap();
+    queues.admit_input(&input).await.unwrap();
+    assert!(
+        env.take_submission_reasoning_effort(&input.id).is_none(),
+        "admitted binding should consume transient effort cache"
+    );
+
+    source.input_recorder().unwrap().close().await.unwrap();
+    let history = crate::rollout::RolloutRecorder::load_history(&source_path)
+        .await
+        .unwrap();
+    let admitted = history
+        .iter()
+        .find_map(|item| match item {
+            crate::rollout::RolloutItem::Event(e)
+                if e.event_type == "machine_input_admitted_v1" && e.payload["id"] == input.id =>
+            {
+                Some(&e.payload)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(admitted["request_controls"]["reasoning"]["effort"], "high");
+    assert_eq!(admitted["request_controls"]["source"], "turn_override");
+
+    let recovered = AgentMachine::load_from_rollout_in_dir(
+        &source_path,
+        "/agent/recovered",
+        "gpt-5.4",
+        &stores.rollouts,
+    )
+    .await
+    .unwrap();
+    let queue_rc = recovered.input_queue();
+    let queue = queue_rc.lock().unwrap();
+    let recovered_binding = queue.bindings.get(&input.id).unwrap();
+    assert_eq!(
+        recovered_binding.request_controls.reasoning_effort(),
+        Some(ReasoningEffort::High)
+    );
+    assert_eq!(
+        recovered_binding.request_controls.source,
+        crate::RequestControlSource::TurnOverride
+    );
+}

@@ -60,11 +60,16 @@ impl RoleMounts {
         self.mount(namespace);
     }
 
+    #[cfg(test)]
     pub(crate) fn default_target(&self) -> Option<&str> {
+        self.default_role().map(|(target, _)| target)
+    }
+
+    pub(crate) fn default_role(&self) -> Option<(&str, Option<alan_llm::ReasoningEffort>)> {
         self.roles
             .iter()
             .find(|(role, _, _, access)| *role == "default" && *access == Access::ReadWrite)
-            .map(|(_, target, _, _)| target.as_str())
+            .map(|(_, target, effort, _)| (target.as_str(), *effort))
     }
 
     pub(crate) fn rebind_default(
