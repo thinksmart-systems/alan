@@ -578,3 +578,39 @@ async fn custom_gateway_urls_never_fall_back_to_public_vendor_endpoints_on_drive
         "ambiguous custom base URL must not capture via public commandcode endpoint"
     );
 }
+
+#[tokio::test]
+async fn omitted_model_setting_preserves_provider_default_during_publish_and_capture() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    connections.credentials.insert(
+        "openai-default".into(),
+        crate::ConnectionCredential {
+            kind: CredentialKind::SecretString,
+            provider_family: ProviderId::OpenAiResponses,
+            label: "openai-default".into(),
+            backend: crate::default_credential_backend(CredentialKind::SecretString).into(),
+        },
+    );
+    let mut prof = profile();
+    prof.provider = ProviderId::OpenAiResponses;
+    prof.credential_id = Some("openai-default".into());
+    prof.settings.clear();
+    connections.profiles.insert("openai-default".into(), prof);
+    connections.default_profile = Some("openai-default".into());
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let factory = Arc::new(CatalogFactory::default());
+    let service = attach(&bindings, factory).await;
+
+    let captured = authority(&service, "openai-default")
+        .capture(None)
+        .await
+        .unwrap();
+    assert_eq!(captured.config.llm_provider, ProviderId::OpenAiResponses);
+    assert!(
+        !captured.config.effective_model().is_empty(),
+        "omitted settings.model must preserve descriptor default model"
+    );
+}

@@ -90,7 +90,16 @@ pub(super) fn connections_for_model_driver(
     let Some(original) = connections.profiles.get(profile_id) else {
         return updated;
     };
-    if let Some(profile) = updated.profiles.get_mut(profile_id) {
+    let explicit_model = !model.trim().is_empty();
+    let effective_model = if explicit_model {
+        model.to_string()
+    } else {
+        crate::connection_profile::normalize_profile_settings(original.provider, &original.settings)
+            .get("model")
+            .cloned()
+            .unwrap_or_default()
+    };
+    if explicit_model && let Some(profile) = updated.profiles.get_mut(profile_id) {
         profile.settings.insert("model".into(), model.into());
     }
     let is_secret = connections
@@ -100,7 +109,7 @@ pub(super) fn connections_for_model_driver(
         return updated;
     }
     let Some((target_driver, target_base_url)) =
-        resolve_secondary_driver_endpoint(original, model, published)
+        resolve_secondary_driver_endpoint(original, &effective_model, published)
     else {
         return updated;
     };
