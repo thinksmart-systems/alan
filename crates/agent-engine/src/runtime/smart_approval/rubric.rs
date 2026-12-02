@@ -487,6 +487,18 @@ fn has_subcommand(tokens: &[String], cmd: &str, sub: &str) -> bool {
     false
 }
 
+/// Returns `true` when an `Uncalibrated` System 1 escalation carries high-risk
+/// signals that must fail closed directly to human review without consulting System 2.
+pub(crate) fn uncalibrated_requires_human_review(
+    assessment: &RubricAssessment,
+    risk: ActionRiskProfile,
+) -> bool {
+    assessment.calibration == CalibrationKind::Uncalibrated
+        && (risk.external_publication_or_network
+            || risk.statically_irreversible
+            || assessment.reversible.yes_probability < 0.50)
+}
+
 /// Aggregate a validated 5-question [`RubricAssessment`] with calibration-aware thresholds.
 pub(crate) fn aggregate_rubric(
     assessment: &RubricAssessment,

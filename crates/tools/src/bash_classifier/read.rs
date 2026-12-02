@@ -1,7 +1,10 @@
-use super::git::is_git_read_command;
-use super::wrappers::{command_basename, is_builtin_query, is_command_query};
+use super::git::{has_unsafe_git_global_option, is_git_read_command};
+use super::wrappers::{
+    command_basename, is_builtin_query, is_command_query, raw_effective_command_word,
+};
+use super::write::cargo_subcommand;
 
-pub(super) fn is_safe_read_command(tokens: &[&str]) -> bool {
+pub(super) fn is_safe_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
     let head = tokens[0];
 
     if matches!(
@@ -57,15 +60,15 @@ pub(super) fn is_safe_read_command(tokens: &[&str]) -> bool {
         return is_sed_safe_read_command(tokens);
     }
 
-    if is_python_query_command(tokens) {
+    if is_python_query_command(raw_tokens) {
         return true;
     }
 
     if command_basename(head) == "openspec" {
-        return is_openspec_read_command(tokens);
+        return is_openspec_read_command(tokens, raw_tokens);
     }
 
-    if matches!(head, "tox" | "nox") && is_tool_query_command(tokens) {
+    if matches!(head, "tox" | "nox") && is_tool_query_command(raw_tokens) {
         return true;
     }
 
@@ -78,19 +81,349 @@ pub(super) fn is_safe_read_command(tokens: &[&str]) -> bool {
     }
 
     if head == "git" {
-        return is_git_read_command(tokens);
+        return is_git_read_command(tokens) || has_help_flag_before_double_dash(tokens);
+    }
+
+    if matches!(head, "nsh" | "alan") {
+        return is_clap_introspection_command(tokens, raw_tokens);
+    }
+
+    if head == "cargo" {
+        return is_cargo_read_command(tokens, raw_tokens);
+    }
+
+    if head == "rustc" {
+        return is_rustc_read_command(tokens, raw_tokens);
+    }
+
+    if head == "rustup" {
+        return is_rustup_read_command(tokens, raw_tokens);
+    }
+
+    if head == "gh" {
+        return is_gh_read_query(tokens);
+    }
+
+    if is_flat_tool_read_query(head, tokens, raw_tokens) {
+        return true;
     }
 
     false
 }
 
-fn is_python_query_command(tokens: &[&str]) -> bool {
-    let head = command_basename(tokens.first().copied().unwrap_or_default());
+pub(super) fn has_unsafe_read_command_context(
+    tokens: &[&str],
+    raw_tokens: &[&str],
+    raw_effective_tokens: &[&str],
+) -> bool {
+    if has_unsafe_leading_env_assignment(tokens) {
+        return true;
+    }
+    if has_unsafe_git_global_option(raw_effective_tokens) {
+        return true;
+    }
+    raw_effective_command_word(raw_tokens).is_some_and(is_untrusted_command_path)
+}
+
+fn is_untrusted_command_path(raw_command: &str) -> bool {
+    if !raw_command.contains('/') {
+        return false;
+    }
+    if raw_command.contains("..") {
+        return true;
+    }
+    !matches!(
+        raw_command,
+        cmd if cmd.starts_with("/bin/")
+            || cmd.starts_with("/usr/bin/")
+            || cmd.starts_with("/usr/local/bin/")
+            || cmd.starts_with("/opt/homebrew/bin/")
+            || cmd.starts_with("/opt/local/bin/")
+    )
+}
+
+fn has_unsafe_leading_env_assignment(tokens: &[&str]) -> bool {
+    for token in tokens {
+        let Some((name, _)) = token.split_once('=') else {
+            break;
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+        {
+            break;
+        }
+        if is_dangerous_env_override(name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dangerous_env_override(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "path"
+            | "home"
+            | "user"
+            | "shell"
+            | "tmpdir"
+            | "ifs"
+            | "env"
+            | "bash_env"
+            | "zdotdir"
+            | "node_options"
+            | "perl5opt"
+            | "rubyopt"
+            | "pythonpath"
+            | "pythonstartup"
+            | "rustflags"
+            | "rustdocflags"
+            | "rustc"
+            | "rustc_wrapper"
+            | "rustc_workspace_wrapper"
+            | "rustdoc"
+            | "rustfmt"
+            | "rustup_home"
+            | "rustup_toolchain"
+            | "cargo_home"
+            | "cargo_target_dir"
+    ) {
+        return true;
+    }
+    lower.starts_with("ld_")
+        || lower.starts_with("dyld_")
+        || lower.starts_with("cargo_alias_")
+        || lower.starts_with("cargo_build_")
+        || lower.starts_with("git_")
+}
+
+pub(super) fn has_help_flag_before_double_dash(tokens: &[&str]) -> bool {
+    tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .take_while(|token| *token != "--")
+        .any(|token| matches!(token, "-h" | "--help"))
+}
+
+fn is_clap_introspection_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
+    if has_help_flag_before_double_dash(tokens) {
+        return true;
+    }
+    let first_non_empty = raw_tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .find(|token| !token.is_empty());
+    matches!(first_non_empty, Some("--version" | "-V" | "help"))
+}
+
+const CARGO_BUILTIN_SUBCOMMANDS: &[&str] = &[
+    "add",
+    "bench",
+    "build",
+    "check",
+    "clean",
+    "clippy",
+    "doc",
+    "fetch",
+    "fix",
+    "fmt",
+    "generate-lockfile",
+    "help",
+    "info",
+    "init",
+    "install",
+    "locate-project",
+    "login",
+    "logout",
+    "metadata",
+    "new",
+    "owner",
+    "package",
+    "pkgid",
+    "publish",
+    "read-manifest",
+    "remove",
+    "report",
+    "run",
+    "rustc",
+    "rustdoc",
+    "search",
+    "test",
+    "tree",
+    "uninstall",
+    "update",
+    "vendor",
+    "verify-project",
+    "version",
+    "yank",
+];
+
+fn is_cargo_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
+    let subcommand = cargo_subcommand(tokens);
+    match subcommand {
+        None => raw_tokens
+            .iter()
+            .skip(1)
+            .copied()
+            .take_while(|token| *token != "--")
+            .any(|token| matches!(token, "-h" | "--help" | "--version" | "-V" | "--list")),
+        Some("help" | "version" | "locate-project" | "read-manifest" | "verify-project") => true,
+        Some("metadata") => {
+            has_help_flag_before_double_dash(tokens)
+                || tokens
+                    .iter()
+                    .skip(1)
+                    .copied()
+                    .take_while(|token| *token != "--")
+                    .any(|token| token == "--no-deps")
+        }
+        Some(sub) if CARGO_BUILTIN_SUBCOMMANDS.contains(&sub) => {
+            has_help_flag_before_double_dash(tokens)
+        }
+        _ => false,
+    }
+}
+
+fn is_rustc_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
+    if has_help_flag_before_double_dash(tokens) {
+        return true;
+    }
+    let first_non_empty = raw_tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .find(|token| !token.is_empty());
+    if matches!(first_non_empty, Some("--version" | "-V" | "-vV")) {
+        return true;
+    }
+    // Pure read-only `rustc --print <query>` without source files or output flags.
+    let mut saw_print = false;
+    let mut idx = 1;
+    while let Some(token) = tokens.get(idx).copied() {
+        if token == "--print" {
+            let Some(kind) = tokens.get(idx + 1).copied() else {
+                return false;
+            };
+            if !is_safe_rustc_print_kind(kind) {
+                return false;
+            }
+            saw_print = true;
+            idx += 2;
+            continue;
+        }
+        if let Some(kind) = token.strip_prefix("--print=") {
+            if !is_safe_rustc_print_kind(kind) {
+                return false;
+            }
+            saw_print = true;
+            idx += 1;
+            continue;
+        }
+        if token == "--target" {
+            if tokens.get(idx + 1).is_none() {
+                return false;
+            }
+            idx += 2;
+            continue;
+        }
+        if token.starts_with("--target=") || matches!(token, "-v" | "--verbose") {
+            idx += 1;
+            continue;
+        }
+        return false;
+    }
+    saw_print
+}
+
+fn is_safe_rustc_print_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "sysroot"
+            | "target-list"
+            | "host-tuple"
+            | "cfg"
+            | "relocation-models"
+            | "code-models"
+            | "target-cpus"
+            | "target-features"
+            | "calling-conventions"
+            | "tls-models"
+            | "native-static-libs"
+            | "deployment-target"
+    )
+}
+
+fn is_rustup_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
+    if is_clap_introspection_command(tokens, raw_tokens) {
+        return true;
+    }
+    let args: Vec<&str> = tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|t| !t.is_empty())
+        .collect();
+    match args.as_slice() {
+        ["show", ..] | ["which", _] => true,
+        ["toolchain", "list", ..] => true,
+        ["target" | "component", "list", rest @ ..] => rest.contains(&"--installed"),
+        _ => false,
+    }
+}
+
+fn is_gh_read_query(tokens: &[&str]) -> bool {
+    let pair = tokens.get(1).copied().unwrap_or_default();
+    matches!(
+        pair,
+        "--version" | "-v" | "version" | "help" | "--help" | "-h"
+    )
+}
+
+fn is_flat_tool_read_query(head: &str, tokens: &[&str], raw_tokens: &[&str]) -> bool {
+    if is_tool_query_command(raw_tokens) {
+        return matches!(
+            head,
+            "just"
+                | "make"
+                | "go"
+                | "npm"
+                | "pnpm"
+                | "yarn"
+                | "bun"
+                | "node"
+                | "deno"
+                | "uv"
+                | "ruff"
+                | "pip"
+                | "pip3"
+                | "pytest"
+                | "py.test"
+                | "docker"
+                | "podman"
+                | "kubectl"
+        );
+    }
+    let pair = tokens.get(1).copied().unwrap_or_default();
+    match head {
+        "npm" | "pnpm" | "yarn" | "bun" | "node" => pair == "-v",
+        "go" => matches!(pair, "version" | "help"),
+        "uv" | "ruff" => has_help_flag_before_double_dash(tokens),
+        _ => false,
+    }
+}
+
+fn is_python_query_command(raw_tokens: &[&str]) -> bool {
+    let head = command_basename(raw_tokens.first().copied().unwrap_or_default());
     if !matches!(head, "python" | "python3") {
         return false;
     }
 
-    is_tool_query_command(tokens)
+    is_tool_query_command(raw_tokens)
 }
 
 pub(super) fn is_tool_query_command(tokens: &[&str]) -> bool {
@@ -119,14 +452,19 @@ const OPENSPEC_READ_SUBCOMMANDS: [&str; 11] = [
     "help",
 ];
 
-fn is_openspec_read_command(tokens: &[&str]) -> bool {
+fn is_openspec_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
+    if has_help_flag_before_double_dash(tokens) {
+        return true;
+    }
     let mut index = 1;
     while let Some(token) = tokens.get(index).copied() {
         if token.is_empty() {
             index += 1;
             continue;
         }
-        if matches!(token, "-h" | "--help" | "-v" | "--version") {
+        if matches!(token, "-h" | "--help" | "--version")
+            || raw_tokens.get(index).copied() == Some("-V")
+        {
             return true;
         }
         // An unknown leading flag could switch to a mutating mode; do not guess.

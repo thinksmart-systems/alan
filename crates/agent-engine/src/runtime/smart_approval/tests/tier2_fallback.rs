@@ -637,3 +637,165 @@ async fn terminal_native_error_preserves_classification_and_dispatches_no_second
         }
     }
 }
+
+#[tokio::test]
+async fn tier2_uncalibrated_gray_zone_consults_bound_system2_without_falling_back_to_main() {
+    let mut smart_p = MockSmartProvider::new(
+        Err("unsupported".into()),
+        Ok(tier2_low_confidence_rubric_json()),
+    );
+    smart_p.supports_decisions_flag = false;
+    let smart_gens = smart_p.generate_calls.clone();
+
+    let guardian_p = MockSmartProvider::new(
+        Err("unused".into()),
+        Ok(r#"{"decision":"allow","rationale":"reversible local test command"}"#.into()),
+    );
+    let guardian_gens = guardian_p.generate_calls.clone();
+    let guardian_prompts = guardian_p.captured_generate_prompts.clone();
+
+    let main_p = MockSmartProvider::new(Err("unused".into()), Err("unused".into()));
+    let main_gens = main_p.generate_calls.clone();
+
+    let auth = Arc::new(MockSmartAuthority {
+        smart: Ok(build_captured_profile("smart-eval", smart_p)),
+        guardian: Ok(build_captured_profile("guardian-sec", guardian_p)),
+    });
+    let (env, mut machine, shell, owner) =
+        setup_smart_env_with_shell(main_p, Some(auth), Arc::new(AtomicU64::new(1))).await;
+
+    let mut details = json!({"tool_name": "bash"});
+    let (outcome, events) = invoke_smart_review(
+        &env,
+        &mut machine,
+        "cargo test",
+        Some("smart-eval"),
+        Some("guardian-sec"),
+        GuardianConfig::default(),
+        &mut details,
+    )
+    .await;
+
+    assert_eq!(outcome, EscalationReviewOutcome::Authorized);
+    assert_eq!(smart_gens.load(Ordering::SeqCst), 1);
+    assert_eq!(guardian_gens.load(Ordering::SeqCst), 1);
+    assert_eq!(main_gens.load(Ordering::SeqCst), 0);
+    assert!(guardian_prompts.lock().unwrap()[0].contains("smart_approval_rubric"));
+    assert!(events.is_empty());
+
+    let ui_sys1 = read_ui_system1(&shell, &owner).await;
+    assert_eq!(ui_sys1.escalations, 1);
+    assert_eq!(ui_sys1.calibration, UiSystem1Calibration::Uncalibrated);
+}
+
+#[tokio::test]
+async fn tier2_uncalibrated_gray_zone_denies_when_bound_system2_denies() {
+    let mut smart_p = MockSmartProvider::new(
+        Err("unsupported".into()),
+        Ok(tier2_low_confidence_rubric_json()),
+    );
+    smart_p.supports_decisions_flag = false;
+
+    let guardian_p = MockSmartProvider::new(
+        Err("unused".into()),
+        Ok(r#"{"decision":"deny","rationale":"unexpected script behavior"}"#.into()),
+    );
+    let guardian_gens = guardian_p.generate_calls.clone();
+    let main_p = MockSmartProvider::new(Err("unused".into()), Err("unused".into()));
+    let main_gens = main_p.generate_calls.clone();
+
+    let auth = Arc::new(MockSmartAuthority {
+        smart: Ok(build_captured_profile("smart-eval", smart_p)),
+        guardian: Ok(build_captured_profile("guardian-sec", guardian_p)),
+    });
+    let (env, mut machine, _, _) =
+        setup_smart_env_with_shell(main_p, Some(auth), Arc::new(AtomicU64::new(1))).await;
+
+    let mut details = json!({"tool_name": "bash"});
+    let (outcome, events) = invoke_smart_review(
+        &env,
+        &mut machine,
+        "python3 scripts/check.py",
+        Some("smart-eval"),
+        Some("guardian-sec"),
+        GuardianConfig::default(),
+        &mut details,
+    )
+    .await;
+
+    assert_eq!(outcome, EscalationReviewOutcome::Completed);
+    assert_eq!(guardian_gens.load(Ordering::SeqCst), 1);
+    assert_eq!(main_gens.load(Ordering::SeqCst), 0);
+    assert!(events.iter().any(|ev| {
+        matches!(ev, Event::Warning { message } if message.contains("auto-review denied: unexpected script behavior"))
+    }));
+}
+
+#[tokio::test]
+async fn tier2_uncalibrated_high_risk_still_skips_bound_system2_and_escalates_to_human() {
+    let low_reversibility_rubric = tier2_rubric_json(
+        (0.96, 0.95),
+        (0.20, 0.90),
+        (0.01, 0.96),
+        (0.01, 0.96),
+        VERDICT_ALLOW,
+        (0.96, 0.03, 0.01),
+        0.95,
+    );
+    let cases = [
+        ("rm -rf target", tier2_safe_rubric_json()),
+        ("git push origin main", tier2_safe_rubric_json()),
+        (
+            "sqlite3 local.db 'delete from items'",
+            low_reversibility_rubric,
+        ),
+    ];
+
+    for (command, rubric_json) in cases {
+        let mut smart_p = MockSmartProvider::new(Err("unsupported".into()), Ok(rubric_json));
+        smart_p.supports_decisions_flag = false;
+
+        let guardian_p = MockSmartProvider::new(
+            Err("unused".into()),
+            Ok(r#"{"decision":"allow","rationale":"must not bypass human for high risk"}"#.into()),
+        );
+        let guardian_gens = guardian_p.generate_calls.clone();
+        let main_p = MockSmartProvider::new(
+            Err("unused".into()),
+            Ok(r#"{"decision":"allow","rationale":"must not run"}"#.into()),
+        );
+        let main_gens = main_p.generate_calls.clone();
+
+        let auth = Arc::new(MockSmartAuthority {
+            smart: Ok(build_captured_profile("smart-eval", smart_p)),
+            guardian: Ok(build_captured_profile("guardian-sec", guardian_p)),
+        });
+        let (env, mut machine, _, _) =
+            setup_smart_env_with_shell(main_p, Some(auth), Arc::new(AtomicU64::new(1))).await;
+
+        let mut details = json!({"tool_name": "bash"});
+        let (outcome, _) = invoke_smart_review(
+            &env,
+            &mut machine,
+            command,
+            Some("smart-eval"),
+            Some("guardian-sec"),
+            GuardianConfig::default(),
+            &mut details,
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            EscalationReviewOutcome::Human,
+            "high-risk uncalibrated `{command}` must still require human review"
+        );
+        assert_eq!(
+            guardian_gens.load(Ordering::SeqCst),
+            0,
+            "bound system2 must not be invoked for high-risk uncalibrated `{command}`"
+        );
+        assert_eq!(main_gens.load(Ordering::SeqCst), 0);
+        assert_eq!(details["smart_approval"]["outcome"], "escalate_human");
+    }
+}

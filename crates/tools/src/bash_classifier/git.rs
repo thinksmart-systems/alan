@@ -58,6 +58,10 @@ pub(super) fn is_git_read_command(tokens: &[&str]) -> bool {
         return true;
     };
 
+    if subcommand == "help" {
+        return true;
+    }
+
     if subcommand == "submodule" {
         return is_git_submodule_read(tokens);
     }
@@ -70,6 +74,38 @@ pub(super) fn is_git_read_command(tokens: &[&str]) -> bool {
         "tag" => is_git_tag_read(tokens),
         _ => false,
     }
+}
+
+pub(super) fn has_unsafe_git_global_option(raw_tokens: &[&str]) -> bool {
+    if !matches!(
+        raw_tokens.first().copied().map(command_basename),
+        Some("git")
+    ) {
+        return false;
+    }
+    let mut idx = 1;
+    while idx < raw_tokens.len() {
+        let token = raw_tokens[idx];
+        if token == "--" || !token.starts_with('-') {
+            break;
+        }
+        if matches!(token, "-c" | "--config-env" | "--exec-path")
+            || token.starts_with("-c=")
+            || token.starts_with("--config-env=")
+            || token.starts_with("--exec-path=")
+        {
+            return true;
+        }
+        let takes_value = matches!(
+            token,
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+        );
+        idx += 1;
+        if takes_value && !token.contains('=') && idx < raw_tokens.len() {
+            idx += 1;
+        }
+    }
+    false
 }
 
 fn is_git_branch_read(tokens: &[&str]) -> bool {

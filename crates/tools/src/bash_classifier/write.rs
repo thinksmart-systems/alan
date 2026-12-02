@@ -1,9 +1,9 @@
 use super::git::{is_git_network_command, is_git_read_command};
-use super::read::is_tool_query_command;
+use super::read::{has_help_flag_before_double_dash, is_tool_query_command};
 use super::wrappers::command_basename;
 use std::path::Path;
 
-pub(super) fn is_write_command(fragment: &str, tokens: &[&str]) -> bool {
+pub(super) fn is_write_command(fragment: &str, tokens: &[&str], raw_tokens: &[&str]) -> bool {
     // Match on the basename so path-qualified forms (`/bin/rm`) classify like the
     // bare head instead of falling through to Unknown.
     let head = command_basename(tokens[0]);
@@ -22,7 +22,7 @@ pub(super) fn is_write_command(fragment: &str, tokens: &[&str]) -> bool {
         return true;
     }
 
-    if is_local_verification_command(tokens) {
+    if is_local_verification_command(tokens, raw_tokens) {
         return true;
     }
 
@@ -30,7 +30,7 @@ pub(super) fn is_write_command(fragment: &str, tokens: &[&str]) -> bool {
         if is_git_network_command(tokens) {
             return false;
         }
-        if !is_git_read_command(tokens) {
+        if !is_git_read_command(tokens) && !has_help_flag_before_double_dash(tokens) {
             return true;
         }
     }
@@ -71,16 +71,16 @@ fn find_has_write_action(tokens: &[&str]) -> bool {
     })
 }
 
-fn is_local_verification_command(tokens: &[&str]) -> bool {
+fn is_local_verification_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
     let head = command_basename(tokens[0]);
     let pair = tokens.get(1).copied().unwrap_or_default();
 
     if matches!(head, "tox" | "nox") {
-        return !is_tool_query_command(tokens);
+        return !is_tool_query_command(raw_tokens);
     }
 
     if matches!(head, "pytest" | "py.test" | "nosetests" | "nosetests3") {
-        return true;
+        return !is_tool_query_command(raw_tokens);
     }
 
     if (cargo_subcommand(tokens).is_some_and(|subcommand| {
@@ -88,10 +88,11 @@ fn is_local_verification_command(tokens: &[&str]) -> bool {
             subcommand,
             "test" | "check" | "clippy" | "build" | "fmt" | "run" | "doc"
         )
-    })) || (head == "go" && pair == "test")
+    }) && !has_help_flag_before_double_dash(tokens))
+        || (head == "go" && pair == "test" && !has_help_flag_before_double_dash(tokens))
         || package_manager_local_script(tokens)
         || (head == "make" && matches!(pair, "test" | "check"))
-        || (head == "just" && !is_tool_query_command(tokens))
+        || (head == "just" && !is_tool_query_command(raw_tokens))
     {
         return true;
     }
@@ -104,7 +105,7 @@ fn is_local_verification_command(tokens: &[&str]) -> bool {
         .is_some_and(|(command, args)| is_local_verification_entrypoint(command, args))
 }
 
-fn cargo_subcommand<'a>(tokens: &'a [&'a str]) -> Option<&'a str> {
+pub(super) fn cargo_subcommand<'a>(tokens: &'a [&'a str]) -> Option<&'a str> {
     if command_basename(tokens.first().copied()?) != "cargo" {
         return None;
     }

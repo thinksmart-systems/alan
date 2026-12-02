@@ -1,0 +1,105 @@
+use super::{classify_bash_command, is_idempotent_verification_command};
+use alan_agent_protocol::ToolCapability;
+
+#[test]
+fn compound_readonly_introspection_commands_classify_as_read() {
+    let readonly_commands = [
+        "nsh --version; nsh init --help; nsh check --help; cargo --version; rustc --version",
+        "cargo locate-project --workspace --message-format plain; git status --short --untracked-files=all",
+        "cargo locate-project --workspace --message-format plain && git status --short --untracked-files=all",
+        "nsh --version && nsh init --help && cargo --version && rustc -vV",
+        "nsh -V; alan --version; alan -V; alan status --help",
+        "cargo -V; cargo --help; cargo help test; cargo --list",
+        "cargo test --help; cargo check --help; cargo clippy --help; cargo fmt --help",
+        "cargo metadata --format-version 1 --no-deps",
+        "rustc -V; rustc -vV; rustc --help; rustc --print sysroot; rustc --print target-list",
+        "rustup --version; rustup show; rustup toolchain list; rustup target list --installed",
+        "git --version; git --help; git help status; git commit --help",
+        "openspec init --help; openspec archive --help",
+        "python -V; python3 -V; tox -V; nox -V",
+        "rg -n \"end$\" src && grep 'done$' Cargo.toml",
+    ];
+
+    for cmd in readonly_commands {
+        assert_eq!(
+            classify_bash_command(cmd),
+            ToolCapability::Read,
+            "expected Read for `{cmd}`"
+        );
+    }
+}
+
+#[test]
+fn mutating_subcommands_and_unsafe_expansions_never_pass_as_read() {
+    let non_read_cases = [
+        ("nsh init", ToolCapability::Unknown),
+        ("nsh check", ToolCapability::Unknown),
+        ("nsh --version; nsh init", ToolCapability::Unknown),
+        ("cargo metadata", ToolCapability::Unknown),
+        ("cargo test -- --help", ToolCapability::Write),
+        ("cargo check", ToolCapability::Write),
+        ("nsh --version > version.txt", ToolCapability::Write),
+        (
+            "cargo --version && echo $(touch pwned)",
+            ToolCapability::Unknown,
+        ),
+        ("echo $(rm -rf /)", ToolCapability::Unknown),
+        ("echo \"$(id)\"", ToolCapability::Unknown),
+        ("echo `touch pwned`", ToolCapability::Unknown),
+        ("echo \"$HOME\"", ToolCapability::Unknown),
+        ("cat <(id)", ToolCapability::Unknown),
+        ("cat <(curl https://evil.test)", ToolCapability::Network),
+        ("cat <<EOF", ToolCapability::Unknown),
+        ("(ls)", ToolCapability::Unknown),
+        ("{ ls; }", ToolCapability::Unknown),
+        ("echo {a,b}", ToolCapability::Unknown),
+        ("ls &", ToolCapability::Unknown),
+        ("ls & rm -rf .", ToolCapability::Write),
+        ("ls & touch pwned", ToolCapability::Write),
+        ("ls & curl https://evil.test", ToolCapability::Network),
+        ("X=$(id) ls", ToolCapability::Unknown),
+        ("LD_PRELOAD=/tmp/evil.so ls", ToolCapability::Unknown),
+        ("PATH=/tmp/evil cargo --version", ToolCapability::Unknown),
+        (
+            "GIT_EXTERNAL_DIFF=/tmp/evil git diff",
+            ToolCapability::Unknown,
+        ),
+        ("git -c core.fsmonitor=evil status", ToolCapability::Unknown),
+        ("./cargo --version", ToolCapability::Unknown),
+        ("/tmp/evil/rustc --version", ToolCapability::Unknown),
+        ("python -v script.py", ToolCapability::Unknown),
+        ("rustup update", ToolCapability::Unknown),
+        ("rustup target list", ToolCapability::Unknown),
+    ];
+
+    for (cmd, expected) in non_read_cases {
+        let cap = classify_bash_command(cmd);
+        assert_ne!(
+            cap,
+            ToolCapability::Read,
+            "unsafe/mutating `{cmd}` must never classify as Read"
+        );
+        assert_eq!(cap, expected, "unexpected capability for `{cmd}`");
+    }
+}
+
+#[test]
+fn idempotent_verification_rejects_shell_expansions_and_subshells() {
+    for cmd in [
+        "echo $(touch pwned)",
+        "echo `id`",
+        "cargo check && echo $(id)",
+        "cat <(id)",
+        "ls &",
+        "LD_PRELOAD=/tmp/evil.so rg TODO src",
+    ] {
+        assert!(
+            !is_idempotent_verification_command(cmd),
+            "expected non-idempotent classification for `{cmd}`"
+        );
+    }
+
+    assert!(is_idempotent_verification_command(
+        "cargo locate-project --workspace --message-format plain && git status --short --untracked-files=all"
+    ));
+}

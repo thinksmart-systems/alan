@@ -218,6 +218,7 @@ pub(super) fn command_basename(command: &str) -> &str {
 }
 
 struct NestedEvalCommandView<'a> {
+    raw_command: &'a str,
     command: &'a str,
     args: &'a [&'a str],
     opaque_wrapper: bool,
@@ -227,11 +228,13 @@ fn nested_eval_command_view<'a>(tokens: &'a [&'a str]) -> Option<NestedEvalComma
     let mut command_index = next_command_offset(tokens)?;
 
     loop {
-        let command = command_basename(tokens[command_index]);
+        let raw_command = tokens[command_index];
+        let command = command_basename(raw_command);
         let args = &tokens[command_index + 1..];
         let next_offset = if command == "env" {
             if env_split_string_flag(args).is_some() {
                 return Some(NestedEvalCommandView {
+                    raw_command,
                     command,
                     args,
                     opaque_wrapper: true,
@@ -246,6 +249,7 @@ fn nested_eval_command_view<'a>(tokens: &'a [&'a str]) -> Option<NestedEvalComma
 
         let Some(next_relative_offset) = next_offset else {
             return Some(NestedEvalCommandView {
+                raw_command,
                 command,
                 args,
                 opaque_wrapper: false,
@@ -253,6 +257,10 @@ fn nested_eval_command_view<'a>(tokens: &'a [&'a str]) -> Option<NestedEvalComma
         };
         command_index += 1 + next_relative_offset;
     }
+}
+
+pub(super) fn raw_effective_command_word<'a>(tokens: &'a [&'a str]) -> Option<&'a str> {
+    nested_eval_command_view(tokens).map(|view| view.raw_command)
 }
 
 pub(super) fn effective_command_tokens<'a>(tokens: &'a [&'a str]) -> Vec<&'a str> {
