@@ -303,6 +303,47 @@ async fn typesafe_fills_empty_system1_and_replaces_an_existing_binding_only_on_r
             target: "accounts/typesafe-other/call/jev-1.13.0".into()
         })
     );
+
+    // Scheme A: create calibrated_first fallback pool targeting [typesafe, existing].
+    let first_msg = apply_typesafe_system1_action(
+        &store,
+        "typesafe-main",
+        TypeSafeSystem1Action::CreateFallbackPool {
+            fallback_account: "typesafe-other".into(),
+            fallback_model: "jev-1.13.0".into(),
+        },
+    )
+    .unwrap();
+    assert!(first_msg.contains("system1-fallback"));
+    assert_eq!(
+        store.read_roles().unwrap().system1,
+        Some(RoleTarget {
+            target: "pools/system1-fallback".into()
+        })
+    );
+    let pool = store.read_pool("system1-fallback").unwrap().unwrap();
+    assert_eq!(pool.strategy, "calibrated_first");
+    assert!(pool.cross_model_fallback);
+    assert_eq!(pool.candidates.len(), 2);
+    assert_eq!(pool.candidates[0].account, "typesafe-main");
+    assert_eq!(pool.candidates[1].account, "typesafe-other");
+
+    let second_msg = apply_typesafe_system1_action(
+        &store,
+        "typesafe-other",
+        TypeSafeSystem1Action::CreateFallbackPool {
+            fallback_account: "typesafe-main".into(),
+            fallback_model: "jev-1.13.0".into(),
+        },
+    )
+    .unwrap();
+    assert!(second_msg.contains("system1-fallback-2"));
+    assert_eq!(
+        store.read_roles().unwrap().system1,
+        Some(RoleTarget {
+            target: "pools/system1-fallback-2".into()
+        })
+    );
 }
 
 fn stored_grant() -> StoredOpencodeAuth {

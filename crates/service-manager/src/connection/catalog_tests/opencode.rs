@@ -343,3 +343,87 @@ async fn compatible_configured_model_capture_skips_stalled_live_discovery_and_di
         .await
         .expect("settled slot wakes waiters promptly");
 }
+
+#[tokio::test]
+async fn commandcode_secret_account_routes_secondary_anthropic_driver_and_managed_oauth_filters_it()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    add_profile(
+        &mut connections,
+        "commandcode",
+        Some(ProviderPreset::CommandCode),
+        CredentialKind::SecretString,
+    );
+    connections
+        .profiles
+        .get_mut("commandcode")
+        .unwrap()
+        .settings
+        .insert("model".into(), "deepseek/deepseek-v4-flash".into());
+    add_profile(
+        &mut connections,
+        "opencode-go",
+        Some(ProviderPreset::OpenCodeGo),
+        CredentialKind::ManagedOauth,
+    );
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let factory = Arc::new(CatalogFactory::default());
+    *factory.account.lock().unwrap() = Some("acct_oc".into());
+    *factory.models.lock().unwrap() = Some(vec![
+        ProviderModel {
+            driver: Some(ProtocolDriver::OpenAiChat),
+            ..model("deepseek/deepseek-v4-flash")
+        },
+        ProviderModel {
+            driver: Some(ProtocolDriver::AnthropicMessages),
+            ..model("claude-sonnet-5")
+        },
+    ]);
+
+    let service = attach(&bindings, factory).await;
+    service.wait_for_catalog_discovery().await;
+
+    let cc_catalog = authority(&service, "commandcode").catalog().await.unwrap();
+    let cc_models = cc_catalog["models"].as_array().unwrap();
+    assert_eq!(cc_models.len(), 2);
+    assert_eq!(cc_models[0]["model"], "deepseek/deepseek-v4-flash");
+    assert_eq!(cc_models[1]["model"], "claude-sonnet-5");
+    assert_eq!(cc_models[1]["driver"], "anthropic_messages");
+
+    let claude = authority(&service, "commandcode")
+        .capture(Some("claude-sonnet-5"))
+        .await
+        .unwrap();
+    assert_eq!(claude.identity.model, "claude-sonnet-5");
+    assert_eq!(claude.config.llm_provider, ProviderId::AnthropicMessages);
+    assert_eq!(
+        claude.config.anthropic_messages_base_url,
+        "https://api.commandcode.ai/provider"
+    );
+
+    let chat = authority(&service, "commandcode")
+        .capture(Some("deepseek/deepseek-v4-flash"))
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.config.llm_provider,
+        ProviderId::OpenAiChatCompletionsCompatible
+    );
+
+    let oc_catalog = authority(&service, "opencode-go").catalog().await.unwrap();
+    let oc_models = oc_catalog["models"].as_array().unwrap();
+    assert!(
+        oc_models
+            .iter()
+            .any(|entry| entry["model"] == "deepseek/deepseek-v4-flash")
+    );
+    assert!(
+        !oc_models
+            .iter()
+            .any(|entry| entry["model"] == "claude-sonnet-5"),
+        "managed_oauth OpenCode must filter unsupported AnthropicMessages models"
+    );
+}

@@ -57,7 +57,7 @@ pub use ui_skills::UiSkillSnapshot;
 mod ui_models;
 pub use ui_models::{
     UiAdmittedModel, UiGenerationProvenance, UiModelBinding, UiModelCatalog, UiModelChoice,
-    UiModelControlSource, UiModelSnapshot, UiProfileModelCatalog,
+    UiModelControlSource, UiModelSnapshot, UiPoolChoice, UiProfileModelCatalog,
 };
 pub use ui_surface::{
     UI_SURFACE_VERSION, UiActivitySnapshot, UiActivityState, UiBudgetSnapshot, UiEvent,

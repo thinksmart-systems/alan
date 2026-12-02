@@ -10,6 +10,16 @@ pub struct UiProfileModelCatalog {
     pub models: Vec<UiModelChoice>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UiPoolChoice {
+    pub pool: String,
+    pub strategy: String,
+    pub candidates: usize,
+    #[serde(default)]
+    pub cross_model_fallback: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UiModelCatalog {
@@ -17,6 +27,8 @@ pub struct UiModelCatalog {
     pub models: Vec<UiModelChoice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<UiProfileModelCatalog>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<UiPoolChoice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,6 +39,8 @@ pub struct UiModelChoice {
     pub supported_reasoning_efforts: Vec<ReasoningEffort>,
     #[serde(default)]
     pub default_reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

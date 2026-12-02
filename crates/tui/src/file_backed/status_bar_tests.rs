@@ -73,6 +73,7 @@ fn populated_app() -> FileBackedApp {
                 models: vec![
                     UiModelChoice {
                         model: "gpt-5.4".into(),
+                        driver: None,
                         supported_reasoning_efforts: vec![
                             ReasoningEffort::Medium,
                             ReasoningEffort::High,
@@ -81,6 +82,7 @@ fn populated_app() -> FileBackedApp {
                     },
                     UiModelChoice {
                         model: "gpt-5.4-mini".into(),
+                        driver: None,
                         supported_reasoning_efforts: vec![
                             ReasoningEffort::Low,
                             ReasoningEffort::Medium,
@@ -89,6 +91,7 @@ fn populated_app() -> FileBackedApp {
                     },
                 ],
                 profiles: Vec::new(),
+                pools: Vec::new(),
             }),
             last_generation: None,
             admitted: Vec::new(),

@@ -92,7 +92,7 @@ impl RoutingStore {
         Ok(pools)
     }
 
-    pub(super) fn read_pool(&self, id: &str) -> Result<Option<PoolFile>> {
+    pub(crate) fn read_pool(&self, id: &str) -> Result<Option<PoolFile>> {
         validate_key(id)?;
         read_toml_opt(&self.pools_dir().join(format!("{id}.toml")))
     }
@@ -148,6 +148,12 @@ impl RoutingStore {
     pub(crate) fn create_pool(&self, pool: PoolFile) -> Result<()> {
         self.validate_pool_candidates(&pool)?;
         self.bindings.create_pool(pool)
+    }
+
+    #[allow(dead_code, reason = "called from foreground binary module")]
+    pub(crate) fn update_pool(&self, pool: PoolFile) -> Result<()> {
+        self.require_pool(&pool.id)?;
+        self.save_pool(pool)
     }
 
     pub(super) fn save_pool(&self, pool: PoolFile) -> Result<()> {

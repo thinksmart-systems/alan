@@ -267,6 +267,7 @@ pub fn infer_gemini_provider_model(slug: &str) -> ProviderModel {
         context_window_tokens: GEMINI_DEFAULT_CONTEXT_WINDOW,
         supported_reasoning_efforts,
         default_reasoning_effort,
+        driver: None,
     }
 }
 

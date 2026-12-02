@@ -185,11 +185,13 @@ async fn run_child_file_backed(project_dir: PathBuf) -> Result<()> {
             models: vec![
                 UiModelChoice {
                     model: "gpt-5.4".into(),
+                    driver: None,
                     supported_reasoning_efforts: Vec::new(),
                     default_reasoning_effort: None,
                 },
                 UiModelChoice {
                     model: "o3".into(),
+                    driver: None,
                     supported_reasoning_efforts: Vec::new(),
                     default_reasoning_effort: None,
                 },
@@ -351,11 +353,13 @@ fn spawn_pty_control_task(
                             models: vec![
                                 UiModelChoice {
                                     model: "gpt-5.4".into(),
+                                    driver: None,
                                     supported_reasoning_efforts: Vec::new(),
                                     default_reasoning_effort: None,
                                 },
                                 UiModelChoice {
                                     model: "o3".into(),
+                                    driver: None,
                                     supported_reasoning_efforts: Vec::new(),
                                     default_reasoning_effort: None,
                                 },

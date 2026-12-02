@@ -81,17 +81,22 @@ pub(super) fn project_models<'a>(
     connections: &ConnectionsFile,
     profile_id: &str,
     models: impl IntoIterator<Item = &'a str>,
+    published: Option<&catalog::PublishedCatalog>,
 ) {
-    let mut connections = connections.clone();
     for model in models {
-        let Some(profile) = connections.profiles.get_mut(profile_id) else {
+        if !connections.profiles.contains_key(profile_id) {
             return;
-        };
-        profile.settings.insert("model".into(), model.into());
+        }
+        let routed = super::model_driver::connections_for_model_driver(
+            connections,
+            profile_id,
+            model,
+            published,
+        );
         if let Ok(client) =
             registry
                 .factory
-                .create(&registry.base_config, Some(profile_id), &connections)
+                .create(&registry.base_config, Some(profile_id), &routed)
         {
             registry.llmfs.add_account_model(
                 profile_id,
@@ -212,6 +217,17 @@ impl ConnectionService {
                     &connections,
                     &profile_id,
                 );
+                let active_model = hydrated.profiles[&profile_id]
+                    .settings
+                    .get("model")
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                let routed_initial = super::model_driver::connections_for_model_driver(
+                    &hydrated,
+                    &profile_id,
+                    active_model,
+                    None,
+                );
                 let client = match registry.bootstrap.take() {
                     Some((name, client)) if name == profile_id => client,
                     Some(bootstrap) => {
@@ -219,7 +235,7 @@ impl ConnectionService {
                         match registry.factory.create(
                             &registry.base_config,
                             Some(&profile_id),
-                            &hydrated,
+                            &routed_initial,
                         ) {
                             Ok(client) => client,
                             Err(_) => continue,
@@ -228,7 +244,7 @@ impl ConnectionService {
                     None => match registry.factory.create(
                         &registry.base_config,
                         Some(&profile_id),
-                        &hydrated,
+                        &routed_initial,
                     ) {
                         Ok(client) => client,
                         Err(_) => continue,
@@ -256,6 +272,7 @@ impl ConnectionService {
                         &hydrated,
                         &profile_id,
                         export.models.iter().map(String::as_str),
+                        None,
                     );
                 }
                 registry
@@ -269,6 +286,11 @@ impl ConnectionService {
                         .get(&profile_id)
                         .map(String::as_str);
                     let models = cache.lookup(&profile_id, &profile, account)?;
+                    let models = super::model_driver::filter_supported_models(
+                        &connections,
+                        &profile_id,
+                        models,
+                    );
                     build_published_catalog(
                         provider_kind,
                         registry.base_config.resolved_model_catalog(),
@@ -286,6 +308,7 @@ impl ConnectionService {
                         &hydrated,
                         &profile_id,
                         cached_pub.models.iter().map(|model| model.slug.as_str()),
+                        Some(cached_pub),
                     );
 
                     registry

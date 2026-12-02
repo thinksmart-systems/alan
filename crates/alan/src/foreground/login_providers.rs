@@ -3,8 +3,9 @@
 use crate::cli::account::store::RoutingStore;
 use crate::cli::connection_setup::{ApiKeyLoginPreset, fresh_login_profile_id, save_preset_login};
 use crate::cli::login_providers::{
-    OpenCodeLogin, TYPESAFE_KEY_PROMPT, TYPESAFE_MODEL, commandcode_browser_login,
-    open_opencode_browser, save_typesafe_login, typesafe_env_key, typesafe_system1_target,
+    OpenCodeLogin, TYPESAFE_KEY_PROMPT, TYPESAFE_MODEL, TypeSafeSystem1Action,
+    commandcode_browser_login, open_opencode_browser, save_typesafe_login_with_action,
+    typesafe_env_key, typesafe_system1_target,
 };
 use alan_auth::commandcode::CommandCodeLoginConfig;
 use alan_auth::opencode::OpenCodeAuthConfig;
@@ -237,25 +238,34 @@ pub(super) async fn submit_typesafe(
         .context("TypeSafe profile ID is missing")?;
     let profile = alan_service_manager::sanitize_identifier(profile)
         .context("Invalid TypeSafe profile ID")?;
-    let current = RoutingStore::open()?.read_roles()?.system1;
-    let bind_system1 = match selection {
-        Some("bind-system1") => Some(true),
-        Some("keep-system1") => Some(false),
-        _ => {
-            if let Some(current) = current {
-                return Ok(LoginResult::NeedsSelection {
-                    title: "System 1 Routing".into(),
-                    prompt: format!("Use {} for system1?", typesafe_system1_target(&profile)),
-                    options: vec![
-                        option("keep-system1", &format!("Keep {}", current.target)),
-                        option("bind-system1", "Bind system1 to this TypeSafe account"),
-                    ],
-                });
+    let current = RoutingStore::open()?
+        .read_roles()?
+        .system1
+        .map(|binding| binding.target);
+    let action = match selection {
+        Some("bind-system1") => TypeSafeSystem1Action::BindDirect,
+        Some("keep-system1") => TypeSafeSystem1Action::KeepExisting,
+        Some("pool-system1") => {
+            if let Some((fallback_account, fallback_model)) =
+                current.as_deref().and_then(parse_account_call_target)
+            {
+                TypeSafeSystem1Action::CreateFallbackPool {
+                    fallback_account,
+                    fallback_model,
+                }
+            } else {
+                TypeSafeSystem1Action::BindDirect
             }
-            None
+        }
+        _ => {
+            if let Some(prompt_result) = typesafe_system1_selection(&profile, current.as_deref()) {
+                return Ok(prompt_result);
+            }
+            TypeSafeSystem1Action::Auto
         }
     };
-    let (profile, message) = save_typesafe_login(Some(&profile), false, &key, bind_system1).await?;
+    let (profile, message) =
+        save_typesafe_login_with_action(Some(&profile), false, &key, action).await?;
     HostCommandPlane::new(paths.clone())
         .reload_connections()
         .await?;
@@ -265,6 +275,55 @@ pub(super) async fn submit_typesafe(
         model: Some(TYPESAFE_MODEL.into()),
         message: Some(message),
     })
+}
+
+fn typesafe_system1_selection(profile: &str, current: Option<&str>) -> Option<LoginResult> {
+    let current = current?;
+    let mut options = vec![
+        option("keep-system1", &format!("Keep {current}")),
+        option("bind-system1", "Bind system1 to this TypeSafe account"),
+    ];
+    if let Some((account, model)) = parse_account_call_target(current) {
+        options.push(option(
+            "pool-system1",
+            &format!("Create calibrated_first fallback pool (TypeSafe -> {account}/{model})"),
+        ));
+    }
+    Some(LoginResult::NeedsSelection {
+        title: "System 1 Routing".into(),
+        prompt: format!("Use {} for system1?", typesafe_system1_target(profile)),
+        options,
+    })
+}
+
+fn parse_account_call_target(target: &str) -> Option<(String, String)> {
+    let (account, encoded_model) = target.strip_prefix("accounts/")?.split_once("/call/")?;
+    if account.is_empty() || account.contains('/') || encoded_model.is_empty() {
+        return None;
+    }
+    let model = if encoded_model.contains('/') {
+        encoded_model.to_owned()
+    } else {
+        decode_callable_model(encoded_model)
+    };
+    (!model.is_empty()).then(|| (account.to_owned(), model))
+}
+
+fn decode_callable_model(mut component: &str) -> String {
+    let mut model = String::with_capacity(component.len());
+    while let Some(index) = component.find('%') {
+        let (literal, escape) = component.split_at(index);
+        model.push_str(literal);
+        let (ch, len) = match escape.as_bytes() {
+            [b'%', b'2', b'F' | b'f', ..] => ('/', 3),
+            [b'%', b'2', b'5', ..] => ('%', 3),
+            _ => ('%', 1),
+        };
+        model.push(ch);
+        component = &escape[len..];
+    }
+    model.push_str(component);
+    model
 }
 
 #[cfg(test)]
@@ -333,5 +392,40 @@ mod tests {
             ["browser", "public", "manual"]
         );
         assert_eq!(options[1].label, "Use free public key");
+    }
+
+    #[test]
+    fn typesafe_system1_selection_offers_fallback_pool_when_bound_to_account() {
+        let LoginResult::NeedsSelection { options, .. } = typesafe_system1_selection(
+            "typesafe-main",
+            Some("accounts/openrouter-main/call/openai%2Fgpt-4o-mini"),
+        )
+        .unwrap() else {
+            panic!("expected NeedsSelection");
+        };
+        assert_eq!(
+            options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["keep-system1", "bind-system1", "pool-system1"]
+        );
+        assert!(
+            options[2]
+                .label
+                .contains("openrouter-main/openai/gpt-4o-mini")
+        );
+
+        let LoginResult::NeedsSelection {
+            options: pool_options,
+            ..
+        } = typesafe_system1_selection("typesafe-main", Some("pools/coding")).unwrap()
+        else {
+            panic!("expected NeedsSelection");
+        };
+        assert_eq!(
+            pool_options
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect::<Vec<_>>(),
+            ["keep-system1", "bind-system1"]
+        );
     }
 }

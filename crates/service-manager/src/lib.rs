@@ -42,7 +42,7 @@ pub use connection::store::{
 };
 pub use connection::{
     ConnectionService, NativeConnectionAction, NativeConnectionRequest, NativeConnectionResponse,
-    provider_packages,
+    catalog_cache::cached_models_for_connections, provider_packages,
 };
 pub use connection_profile::{
     ConnectionCredential, ConnectionProfile, ConnectionStoreBindings, ConnectionsFile,

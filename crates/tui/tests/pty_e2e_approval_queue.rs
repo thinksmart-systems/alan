@@ -446,6 +446,7 @@ async fn run_child(log_dir: PathBuf) -> Result<()> {
             profile: "openai-main".into(),
             models: vec![UiModelChoice {
                 model: "gpt-5.4".into(),
+                driver: None,
                 supported_reasoning_efforts: vec![],
                 default_reasoning_effort: Some(ReasoningEffort::Medium),
             }],

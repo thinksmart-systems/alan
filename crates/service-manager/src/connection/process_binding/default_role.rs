@@ -20,6 +20,11 @@ impl store::RoleTarget {
         ))
     }
 
+    /// Construct a pool bind targeting `pools/<id>`.
+    pub(super) fn pool_target(id: &str) -> Self {
+        Self::new(format!("pools/{id}"))
+    }
+
     /// Normalize a role target supplied with a raw model slug or an encoded path component.
     pub fn account_call_from_path(account: &str, model: &str) -> Self {
         if model.contains('/') {
@@ -127,18 +132,17 @@ impl ProcessConnection {
         };
 
         let mut config = registry.base_config.clone();
-        let mut selected = self.service.metadata();
-        selected
-            .profiles
-            .get_mut(&candidate.account)
-            .context("role account unavailable")?
-            .settings
-            .insert("model".into(), candidate.model.clone());
-        selected.apply_profile_metadata_to_config(Some(&candidate.account), &mut config)?;
         let published_catalog = registry
             .published_catalogs
             .get(&candidate.account)
             .and_then(|slot| slot.published());
+        let selected = super::model_driver::connections_for_model_driver(
+            &self.service.metadata(),
+            &candidate.account,
+            &candidate.model,
+            published_catalog.as_ref(),
+        );
+        selected.apply_profile_metadata_to_config(Some(&candidate.account), &mut config)?;
         catalog::apply_published_catalog_to_config(&mut config, published_catalog.as_ref())?;
         if let Some(account) = registry.published_accounts.get(&candidate.account) {
             config.chatgpt_account_id = Some(account.clone());
@@ -260,17 +264,74 @@ impl ProcessConnection {
         ))))
     }
 
+    pub(super) fn catalog_pools_json(&self) -> Vec<serde_json::Value> {
+        if !self.allow_profile_switch {
+            return Vec::new();
+        }
+        let pools = self
+            .service
+            .store
+            .as_ref()
+            .and_then(|store| store.read_pools().ok())
+            .unwrap_or_default();
+        if pools.is_empty() {
+            return Vec::new();
+        }
+        let connections = self.service.metadata();
+        pools
+            .into_iter()
+            .filter(|(_, pool)| {
+                pool.candidates.iter().any(|candidate| {
+                    connections
+                        .profiles
+                        .get(&candidate.account)
+                        .is_some_and(|profile| profile.provider.supports_generation())
+                })
+            })
+            .map(|(id, pool)| {
+                serde_json::json!({
+                    "pool": id,
+                    "strategy": pool.strategy,
+                    "candidates": pool.candidates.len(),
+                    "cross_model_fallback": pool.cross_model_fallback,
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn capture_role_selection(&self, raw: &str) -> Result<CapturedCallable> {
+        if let Some(pool_id) = raw.strip_prefix("pools/") {
+            ensure!(
+                self.allow_profile_switch,
+                "profile switch is outside Process authority"
+            );
+            ensure!(
+                !pool_id.is_empty() && !pool_id.contains('/'),
+                "invalid pool target"
+            );
+            return self
+                .capture_default_role(raw)
+                .await?
+                .context("generation pool is unavailable");
+        }
         let (profile, model) = parse_profile_model_selection(raw);
         let current = self
             .capture_initial()
             .await?
             .context("default generation role is unavailable")?;
-        ensure!(
-            current.identity.provider != "pool",
-            "model selection is controlled by the bound generation pool"
-        );
-        let profile = profile.unwrap_or(&current.identity.profile);
+        if !self.allow_profile_switch {
+            ensure!(
+                current.identity.provider != "pool",
+                "model selection is controlled by the bound generation pool"
+            );
+        }
+        let profile = match profile {
+            Some(profile) => profile,
+            None if current.identity.provider == "pool" => {
+                anyhow::bail!("select an account::model to switch out of a pool");
+            }
+            None => &current.identity.profile,
+        };
         ensure!(
             self.allow_profile_switch || profile == current.identity.profile,
             "profile switch is outside Process authority"
@@ -295,11 +356,16 @@ impl ProcessConnection {
             .llmfs
             .supports_account_generation(profile, selected.config.effective_model())
         {
+            let published = registry
+                .published_catalogs
+                .get(profile)
+                .and_then(|slot| slot.published());
             project::project_models(
                 registry,
                 &hydrated,
                 profile,
                 [selected.config.effective_model()],
+                published.as_ref(),
             );
         }
         ensure!(
@@ -316,18 +382,28 @@ impl ProcessConnection {
     }
 
     pub(super) async fn persist_role_selection(&self, captured: &mut CapturedCallable) {
-        let profile = captured.identity.profile.clone();
-        let model = captured.identity.model.clone();
-        if self.allow_profile_switch {
-            let mut persisted = captured.clone();
-            self.service
-                .persist_root_model_selection(&profile, &model, &mut persisted)
-                .await;
-        }
+        let target = if captured.identity.provider == "pool" {
+            let target = store::RoleTarget::pool_target(&captured.identity.profile);
+            if self.allow_profile_switch {
+                self.service.persist_root_default_role(&target);
+            }
+            target
+        } else {
+            let profile = captured.identity.profile.clone();
+            let model = captured.identity.model.clone();
+            let target = store::RoleTarget::account_call(&profile, &model);
+            if self.allow_profile_switch {
+                let mut persisted = captured.clone();
+                self.service
+                    .persist_root_model_selection(&profile, &model, &mut persisted)
+                    .await;
+                self.service.persist_root_default_role(&target);
+            }
+            target
+        };
         let Some(llmfs) = self.service.shared_llmfs().await else {
             return;
         };
-        let target = store::RoleTarget::account_call(&profile, &model);
         let mut admitted_roles = self
             .role_mounts
             .as_ref()
@@ -335,6 +411,169 @@ impl ProcessConnection {
             .lock()
             .expect("Process role mounts");
         admitted_roles.rebind_default(&self.namespace, llmfs, &target);
+    }
+}
+
+impl ConnectionService {
+    pub(super) fn persist_root_default_role(&self, target: &store::RoleTarget) {
+        let Some(metadata_path) = &self.metadata_path else {
+            return;
+        };
+        if self.role_bindings().default.as_ref() == Some(target) {
+            return;
+        }
+        match ConnectionStoreBindings::new(metadata_path.to_path_buf())
+            .and_then(|bindings| bindings.set_role("default", Some(target.clone())))
+        {
+            Ok(()) => {}
+            Err(error) => {
+                tracing::warn!(%error, target = %target.target, "failed to persist Root default role");
+            }
+        }
+    }
+
+    /// Persist a validated Root interactive `/model` selection into the Connection Store
+    /// and update `published_profiles` / `llmfs` in-place without dropping live catalogs
+    /// or bumping `reload_epoch`.
+    pub(crate) async fn persist_root_model_selection(
+        &self,
+        profile_id: &str,
+        model: &str,
+        captured: &mut CapturedCallable,
+    ) {
+        let mut callables = self.callables.lock().await;
+        let Some(registry) = callables.as_mut() else {
+            return;
+        };
+        let (candidate_profile, model_changed, default_changed) = {
+            let mut committed = self.state.lock().unwrap();
+            let Some(existing) = committed.connections.profiles.get(profile_id) else {
+                return;
+            };
+            if !existing.provider.supports_generation() {
+                return;
+            }
+            let model_changed = existing.settings.get("model").map(String::as_str) != Some(model);
+            let default_changed =
+                committed.connections.default_profile.as_deref() != Some(profile_id);
+            if !model_changed && !default_changed {
+                return;
+            }
+            let mut next_connections = committed.connections.clone();
+            let updated_profile = next_connections
+                .profiles
+                .get_mut(profile_id)
+                .expect("profile exists");
+            updated_profile
+                .settings
+                .insert("model".into(), model.to_string());
+            next_connections.default_profile = Some(profile_id.to_string());
+            if validate_connections(&next_connections).is_err() {
+                return;
+            }
+            let save_result = match &self.metadata_path {
+                Some(metadata_path) => next_connections
+                    .save_directory_if_unchanged(metadata_path, &committed.connections, true)
+                    .context("persist Root model selection"),
+                None => Ok(()),
+            };
+            match save_result {
+                Ok(()) => {
+                    let updated = next_connections.profiles[profile_id].clone();
+                    committed.connections = next_connections;
+                    (updated, model_changed, default_changed)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        profile_id,
+                        model,
+                        "failed to persist Root model selection"
+                    );
+                    return;
+                }
+            }
+        };
+
+        registry
+            .published_profiles
+            .insert(profile_id.to_string(), candidate_profile.clone());
+
+        if model_changed {
+            let connections = self.metadata();
+            let packages = self.package_service();
+            let hydrated = provider_packages::hydrate_connections_with_package_defaults(
+                packages.as_deref(),
+                &connections,
+                profile_id,
+            );
+            let published = registry
+                .published_catalogs
+                .get(profile_id)
+                .and_then(|slot| slot.published());
+            let routed = model_driver::connections_for_model_driver(
+                &hydrated,
+                profile_id,
+                model,
+                published.as_ref(),
+            );
+            if let Ok(client) =
+                registry
+                    .factory
+                    .create(&registry.base_config, Some(profile_id), &routed)
+                && client.account_identity()
+                    == registry
+                        .published_accounts
+                        .get(profile_id)
+                        .map(String::as_str)
+            {
+                let live_models = registry.llmfs.connection_models(profile_id);
+                project::project_models(
+                    registry,
+                    &hydrated,
+                    profile_id,
+                    [model],
+                    published.as_ref(),
+                );
+                let settings = crate::connection_profile::normalize_profile_settings(
+                    candidate_profile.provider,
+                    &routed.profiles[profile_id].settings,
+                );
+                registry.llmfs.register_connection_profile(
+                    profile_id,
+                    alan_llmfs::ConnectionProfile::new(
+                        routed.profiles[profile_id].provider.as_str(),
+                        settings.get("model").cloned().unwrap_or_default(),
+                        candidate_profile.credential_id.clone().unwrap_or_default(),
+                    ),
+                    Box::new(ConnectionLlmProvider { client }),
+                );
+                if let Some(models) = live_models {
+                    registry.llmfs.set_connection_models(profile_id, models);
+                }
+            }
+        }
+
+        if default_changed
+            || (model_changed && registry.published_default.as_deref() == Some(profile_id))
+        {
+            if registry.published_fallbacks.remove("default")
+                || registry.published_default.take().is_some()
+            {
+                registry.llmfs.unregister_connection("default").await;
+            }
+            let _ = registry
+                .llmfs
+                .register_connection_alias("default", profile_id);
+            registry.published_default = Some(profile_id.to_string());
+        }
+
+        if let Ok(revision) = profile_revision(
+            &candidate_profile,
+            registry.published_accounts.get(profile_id),
+        ) {
+            captured.identity.revision = revision;
+        }
     }
 }
 

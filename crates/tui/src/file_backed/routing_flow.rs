@@ -23,6 +23,14 @@ use super::{
     },
 };
 
+#[path = "routing_flow_edit.rs"]
+mod edit;
+
+use edit::{
+    PoolDraft, pool_candidate_picker_items, pool_editor_key, pool_editor_labels,
+    role_target_entries,
+};
+
 pub(super) type RoutingTasks = tokio::task::JoinSet<(u64, Result<RoutingResult, String>)>;
 
 pub(super) fn dispatch(
@@ -67,7 +75,10 @@ enum Page {
     Section(Section),
     Account(String),
     Role(RoutingRole),
+    PickRoleTarget(RoutingRole),
     Pool(String),
+    PoolEditor(Box<PoolDraft>),
+    PickPoolCandidate,
     Edit(Box<Edit>),
     Confirm {
         prompt: String,
@@ -78,28 +89,14 @@ enum Page {
 #[derive(Clone)]
 enum Edit {
     Role(RoutingRole, Composer),
-    Pool {
-        name: Composer,
-        candidates: Composer,
-        in_candidates: bool,
-    },
+    PoolName(Composer),
+    ManualCandidate(Composer),
 }
 
 impl Edit {
     fn input(&mut self) -> &mut Composer {
         match self {
-            Self::Role(_, input) => input,
-            Self::Pool {
-                name,
-                candidates,
-                in_candidates,
-            } => {
-                if *in_candidates {
-                    candidates
-                } else {
-                    name
-                }
-            }
+            Self::Role(_, input) | Self::PoolName(input) | Self::ManualCandidate(input) => input,
         }
     }
 }
@@ -179,7 +176,18 @@ impl RoutingFlowState {
                         self.back();
                         self.back();
                     }
-                    RoutingControl::SetRole { .. } | RoutingControl::CreatePool { .. } => {
+                    RoutingControl::SetRole { .. } => {
+                        while matches!(
+                            self.pages.last(),
+                            Some((
+                                Page::Confirm { .. } | Page::Edit(_) | Page::PickRoleTarget(_),
+                                _
+                            ))
+                        ) {
+                            self.back();
+                        }
+                    }
+                    RoutingControl::CreatePool { .. } | RoutingControl::UpdatePool { .. } => {
                         self.back()
                     }
                     _ => {}
@@ -191,6 +199,7 @@ impl RoutingFlowState {
                     RoutingControl::SetPoolPin { .. }
                     | RoutingControl::ClearPoolAffinity { .. } => Some("Pool affinity updated."),
                     RoutingControl::CreatePool { .. } => Some("Pool created."),
+                    RoutingControl::UpdatePool { .. } => Some("Pool updated."),
                     RoutingControl::RemovePool { .. } => Some("Pool removed."),
                 };
                 self.feedback = result
@@ -261,11 +270,7 @@ impl RoutingFlowState {
                 })
                 .chain(std::iter::once(Entry::open(
                     "Create pool",
-                    Page::Edit(Box::new(Edit::Pool {
-                        name: Composer::default(),
-                        candidates: Composer::default(),
-                        in_candidates: false,
-                    })),
+                    Page::PoolEditor(Box::new(PoolDraft::new_blank())),
                 )))
                 .collect(),
             Page::Account(id) => vec![Entry::request(
@@ -275,10 +280,13 @@ impl RoutingFlowState {
                 },
             )],
             Page::Role(role) => {
-                let mut entries = vec![Entry::open(
-                    "Bind role",
-                    Page::Edit(Box::new(Edit::Role(*role, Composer::default()))),
-                )];
+                let mut entries = vec![Entry::open("Bind role", Page::PickRoleTarget(*role))];
+                if *role == RoutingRole::System1 && !overview.accounts.is_empty() {
+                    entries.push(Entry::open(
+                        "Create calibrated_first fallback pool",
+                        Page::PoolEditor(Box::new(PoolDraft::for_system1_fallback(overview))),
+                    ));
+                }
                 if overview.roles.contains_key(role) {
                     entries.push(Entry::confirm(
                         "Withhold role",
@@ -291,12 +299,27 @@ impl RoutingFlowState {
                 }
                 entries
             }
+            Page::PickRoleTarget(role) => role_target_entries(overview, *role),
             Page::Pool(id) => overview
                 .pools
                 .iter()
                 .find(|pool| pool.id == *id)
-                .map(|pool| pool_entries(pool, overview.pool_in_use(id)))
+                .map(|pool| pool_entries(pool, overview))
                 .unwrap_or_default(),
+            Page::PoolEditor(draft) => pool_editor_labels(draft)
+                .into_iter()
+                .map(|label| Entry {
+                    label,
+                    action: EntryAction::Back,
+                })
+                .collect(),
+            Page::PickPoolCandidate => pool_candidate_picker_items(overview)
+                .into_iter()
+                .map(|(label, _)| Entry {
+                    label,
+                    action: EntryAction::Back,
+                })
+                .collect(),
             Page::Confirm { command, .. } => vec![
                 Entry {
                     label: "Cancel".into(),
@@ -332,9 +355,20 @@ impl RoutingFlowState {
         let Some((page, selected)) = self.pages.last() else {
             return;
         };
-        if matches!(page, Page::Edit(_)) {
-            self.edit_key(key);
-            return;
+        match page {
+            Page::Edit(_) => {
+                edit::edit_key(self, key);
+                return;
+            }
+            Page::PoolEditor(_) => {
+                pool_editor_key(self, key);
+                return;
+            }
+            Page::PickPoolCandidate => {
+                edit::pick_pool_candidate_key(self, key);
+                return;
+            }
+            _ => {}
         }
         if let Page::Section(section) = page
             && matches!(
@@ -375,31 +409,6 @@ impl RoutingFlowState {
         }
     }
 
-    fn edit_key(&mut self, key: KeyEvent) {
-        let Some((Page::Edit(edit), _)) = self.pages.last_mut() else {
-            return;
-        };
-        match key.code {
-            KeyCode::Tab | KeyCode::BackTab => {
-                if let Edit::Pool { in_candidates, .. } = edit.as_mut() {
-                    *in_candidates = !*in_candidates;
-                }
-            }
-            KeyCode::Enter => match edit.as_mut() {
-                Edit::Pool { in_candidates, .. } if !*in_candidates => *in_candidates = true,
-                _ => match edit_control(edit, self.overview.as_ref().expect("routing overview")) {
-                    Ok(control) => self.begin(control),
-                    Err(error) => self.feedback = Some((error.into(), true)),
-                },
-            },
-            KeyCode::Char(ch) if ch.is_control() => {}
-            KeyCode::Char('j' | 'm') if key.modifiers.contains(KeyModifiers::CONTROL) => {}
-            _ => {
-                edit.input().handle_key(key);
-            }
-        }
-    }
-
     pub(super) fn paste(&mut self, text: &str) {
         if self.applying.is_none()
             && let Some((Page::Edit(edit), _)) = self.pages.last_mut()
@@ -410,9 +419,24 @@ impl RoutingFlowState {
     }
 }
 
-fn pool_entries(pool: &RoutingPool, in_use: bool) -> Vec<Entry> {
+fn pool_entries(pool: &RoutingPool, overview: &RoutingOverview) -> Vec<Entry> {
     let id = &pool.id;
-    let mut entries = Vec::new();
+    let pool_target = format!("pools/{id}");
+    let mut entries = vec![Entry::open(
+        "Edit pool",
+        Page::PoolEditor(Box::new(PoolDraft::from_pool(pool))),
+    )];
+    for role in RoutingRole::ALL {
+        if overview.roles.get(&role).map(String::as_str) != Some(pool_target.as_str()) {
+            entries.push(Entry::request(
+                format!("Bind to {} role", role.as_str()),
+                RoutingControl::SetRole {
+                    role,
+                    target: Some(pool_target.clone()),
+                },
+            ));
+        }
+    }
     if pool.pin.is_some() {
         entries.push(Entry::request(
             "Unpin",
@@ -438,7 +462,7 @@ fn pool_entries(pool: &RoutingPool, in_use: bool) -> Vec<Entry> {
             },
         ));
     }
-    if !in_use {
+    if !overview.pool_in_use(id) {
         entries.push(Entry::confirm(
             "Remove pool",
             format!("Remove {}?", safe(id)),
@@ -446,80 +470,6 @@ fn pool_entries(pool: &RoutingPool, in_use: bool) -> Vec<Entry> {
         ));
     }
     entries
-}
-
-fn edit_control(edit: &Edit, overview: &RoutingOverview) -> Result<RoutingControl, &'static str> {
-    match edit {
-        Edit::Role(role, input) => {
-            let target = input.text().trim();
-            let valid = if let Some(pool) = target.strip_prefix("pools/") {
-                overview.pools.iter().any(|entry| entry.id == pool)
-            } else {
-                account_target(target)
-                    .is_some_and(|(id, _)| overview.accounts.iter().any(|account| account.id == id))
-            };
-            if !valid {
-                return Err("Enter a configured pools/<id> or accounts/<id>/call/<model> target.");
-            }
-            Ok(RoutingControl::SetRole {
-                role: *role,
-                target: Some(target.into()),
-            })
-        }
-        Edit::Pool {
-            name, candidates, ..
-        } => {
-            let id = name.text().trim();
-            if id.is_empty()
-                || !id
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
-                || matches!(id, "." | "..")
-            {
-                return Err(
-                    "Enter a pool name using letters, digits, dots, hyphens, or underscores.",
-                );
-            }
-            if overview.pools.iter().any(|pool| pool.id == id) {
-                return Err("That pool name already exists.");
-            }
-            let candidates = candidates
-                .text()
-                .split_whitespace()
-                .map(|path| {
-                    let (account, model) = account_target(path).ok_or(
-                        "Enter candidates as accounts/<id>/call/<model>, separated by spaces.",
-                    )?;
-                    if !overview.accounts.iter().any(|entry| entry.id == account) {
-                        return Err("Each candidate must use a configured account.");
-                    }
-                    let model = if model.contains('/') {
-                        model.to_owned()
-                    } else {
-                        decode_callable_model(model)
-                    };
-                    if model.is_empty()
-                        || model
-                            .chars()
-                            .any(|ch| ch.is_whitespace() || ch.is_control())
-                    {
-                        return Err("Use a non-empty model ID without whitespace or controls.");
-                    }
-                    Ok(RoutingCandidate {
-                        account: account.into(),
-                        model,
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if candidates.is_empty() {
-                return Err("Enter at least one candidate.");
-            }
-            Ok(RoutingControl::CreatePool {
-                id: id.into(),
-                candidates,
-            })
-        }
-    }
 }
 
 /// Decode the slash and percent escapes used in callable path components.
@@ -661,6 +611,9 @@ fn page_details(page: &Page, overview: Option<&RoutingOverview>) -> Vec<String> 
                 details
             })
             .unwrap_or_default(),
+        Page::PoolEditor(draft) => draft.details(),
+        Page::PickRoleTarget(_) => vec!["Pick a pool or account/model target.".into()],
+        Page::PickPoolCandidate => vec!["Pick an account/model candidate to add.".into()],
         Page::Confirm { prompt, .. } => vec![prompt.clone()],
         _ => Vec::new(),
     }
@@ -718,13 +671,24 @@ fn draw(frame: &mut Frame<'_>, app: &FileBackedApp) {
             format!("Routing  /  Roles  /  {}", role.as_str()),
             detail_hint,
         ),
+        Page::PickRoleTarget(role) => (
+            format!("Bind {}  /  Select target", role.as_str()),
+            detail_hint,
+        ),
         Page::Pool(id) => (format!("Routing  /  Pools  /  {}", safe(id)), detail_hint),
+        Page::PoolEditor(draft) => (
+            if draft.editing_existing {
+                format!("Edit pool  /  {}", safe(&draft.id))
+            } else {
+                "Create pool".into()
+            },
+            "↑↓ move  ·  ←/→/Enter change  ·  x remove  ·  Esc back",
+        ),
+        Page::PickPoolCandidate => ("Add candidate  /  Select account".into(), detail_hint),
         Page::Edit(edit) => match edit.as_ref() {
             Edit::Role(role, _) => (format!("Bind {}", role.as_str()), "Enter save  ·  Esc back"),
-            Edit::Pool { .. } => (
-                "Create pool".into(),
-                "Tab field  ·  Enter next or create  ·  Esc back",
-            ),
+            Edit::PoolName(_) => ("Pool name".into(), "Enter confirm  ·  Esc back"),
+            Edit::ManualCandidate(_) => ("Add candidate manually".into(), "Enter add  ·  Esc back"),
         },
         Page::Confirm { .. } => ("Confirm routing change".into(), detail_hint),
     };
@@ -827,30 +791,21 @@ fn edit_lines(edit: &Edit, width: usize, room: usize) -> Vec<Line<'static>> {
             ));
             ("Target", input)
         }
-        Edit::Pool {
-            name,
-            candidates,
-            in_candidates: true,
-        } => {
+        Edit::PoolName(input) => {
+            lines.extend(wrapped(
+                "Letters, digits, dots, hyphens, or underscores.",
+                width,
+                Default::default(),
+            ));
+            ("Pool name", input)
+        }
+        Edit::ManualCandidate(input) => {
             lines.extend(wrapped(
                 "Enter accounts/<id>/call/<model> paths in priority order, separated by spaces.",
                 width,
                 Default::default(),
             ));
-            lines.extend(wrapped(
-                &format!("Pool  {}", safe(name.text())),
-                width,
-                Default::default(),
-            ));
-            ("Candidates", candidates)
-        }
-        Edit::Pool { name, .. } => {
-            lines.extend(wrapped(
-                "Ordered strategy  ·  Cross-model fallback off",
-                width,
-                Default::default(),
-            ));
-            ("Pool name", name)
+            ("Candidates", input)
         }
     };
     lines.truncate(room.saturating_sub(2));

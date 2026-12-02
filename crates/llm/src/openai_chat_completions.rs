@@ -876,16 +876,29 @@ impl OpenAiChatCompletionsClient {
                 .unwrap_or(0)
             }
 
-            fn supports_chat_completions(&self) -> bool {
+            fn resolved_driver(&self) -> Option<Option<crate::routing::ProtocolDriver>> {
+                use crate::routing::ProtocolDriver;
+
                 let Some(endpoints) = self.supported_endpoints.as_deref() else {
-                    return true;
+                    return Some(None);
                 };
                 if endpoints.is_empty() {
-                    return true;
+                    return Some(None);
                 }
-                endpoints.iter().any(|endpoint| {
-                    matches!(endpoint.trim(), "/chat/completions" | "chat/completions")
-                })
+                let has = |targets: &[&str]| {
+                    endpoints
+                        .iter()
+                        .any(|endpoint| targets.contains(&endpoint.trim()))
+                };
+                if has(&["/chat/completions", "chat/completions"]) {
+                    Some(Some(ProtocolDriver::OpenAiChat))
+                } else if has(&["/messages", "messages", "/v1/messages"]) {
+                    Some(Some(ProtocolDriver::AnthropicMessages))
+                } else if has(&["/responses", "responses", "/v1/responses"]) {
+                    Some(Some(ProtocolDriver::OpenAiResponses))
+                } else {
+                    None
+                }
             }
         }
 
@@ -912,15 +925,19 @@ impl OpenAiChatCompletionsClient {
         let models: Vec<_> = catalog
             .data
             .into_iter()
-            .filter(|model| !model.id.trim().is_empty() && model.supports_chat_completions())
-            .map(|model| {
+            .filter_map(|model| {
+                if model.id.trim().is_empty() {
+                    return None;
+                }
+                let driver = model.resolved_driver()?;
                 let context_window_tokens = model.resolved_context_window();
-                crate::ProviderModel {
+                Some(crate::ProviderModel {
                     slug: model.id,
                     context_window_tokens,
                     supported_reasoning_efforts: Vec::new(),
                     default_reasoning_effort: None,
-                }
+                    driver,
+                })
             })
             .collect();
         Ok((!models.is_empty()).then_some(models))

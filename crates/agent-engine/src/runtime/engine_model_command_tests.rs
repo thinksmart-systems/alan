@@ -216,6 +216,7 @@ async fn cold_confirmed_binding_reconciles_catalog_on_observation_and_capture() 
                     alan_llm::ReasoningEffort::High,
                 ],
                 default_reasoning_effort: Some(alan_llm::ReasoningEffort::High),
+                driver: None,
             }])
             .unwrap(),
     );

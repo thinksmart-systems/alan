@@ -29,6 +29,18 @@ pub(crate) const TYPESAFE_MODEL: &str = "jev-1.13.0";
 pub(crate) const TYPESAFE_KEY_PROMPT: &str =
     "Enter your TypeSafe API key from https://console.typesafe.ai/keys.";
 
+#[allow(dead_code, reason = "called from foreground binary module")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TypeSafeSystem1Action {
+    Auto,
+    KeepExisting,
+    BindDirect,
+    CreateFallbackPool {
+        fallback_account: String,
+        fallback_model: String,
+    },
+}
+
 const COMPATIBLE_PROVIDER: LlmProvider = LlmProvider::OpenAiChatCompletionsCompatible;
 
 pub(super) fn managed_opencode_preset(
@@ -406,15 +418,23 @@ pub(crate) async fn save_typesafe_login(
     api_key: &str,
     bind_system1: Option<bool>,
 ) -> Result<(String, String)> {
+    let action = match bind_system1 {
+        Some(true) => TypeSafeSystem1Action::BindDirect,
+        Some(false) => TypeSafeSystem1Action::KeepExisting,
+        None => TypeSafeSystem1Action::Auto,
+    };
+    save_typesafe_login_with_action(requested_profile, allow_overwrite, api_key, action).await
+}
+
+#[allow(dead_code, reason = "called from foreground binary module")]
+pub(crate) async fn save_typesafe_login_with_action(
+    requested_profile: Option<&str>,
+    allow_overwrite: bool,
+    api_key: &str,
+    action: TypeSafeSystem1Action,
+) -> Result<(String, String)> {
     let store = RoutingStore::open()?;
-    save_typesafe_at(
-        &store,
-        requested_profile,
-        allow_overwrite,
-        api_key,
-        bind_system1,
-    )
-    .await
+    save_typesafe_at(&store, requested_profile, allow_overwrite, api_key, action).await
 }
 
 async fn save_typesafe_at(
@@ -422,7 +442,7 @@ async fn save_typesafe_at(
     requested_profile: Option<&str>,
     allow_overwrite: bool,
     api_key: &str,
-    bind_system1: Option<bool>,
+    action: TypeSafeSystem1Action,
 ) -> Result<(String, String)> {
     let metadata = connection_metadata_at(&store.bindings).await?;
     let connections = &metadata.1;
@@ -450,28 +470,88 @@ async fn save_typesafe_at(
     )
     .await?;
 
-    let bound = bind_typesafe_system1(store, &profile, bind_system1)?;
-    let message = if bound {
-        "TypeSafe Jev connected and bound to system1."
-    } else {
-        "TypeSafe Jev connected."
-    };
-    Ok((profile, message.into()))
+    let message = apply_typesafe_system1_action(store, &profile, action)?;
+    Ok((profile, message))
 }
 
+fn apply_typesafe_system1_action(
+    store: &RoutingStore,
+    profile: &str,
+    action: TypeSafeSystem1Action,
+) -> Result<String> {
+    match action {
+        TypeSafeSystem1Action::Auto => {
+            if store.read_roles()?.system1.is_none() {
+                set_routing_role(store, "system1", Some(&typesafe_system1_target(profile)))?;
+                Ok("TypeSafe Jev connected and bound to system1.".into())
+            } else {
+                Ok("TypeSafe Jev connected.".into())
+            }
+        }
+        TypeSafeSystem1Action::KeepExisting => Ok("TypeSafe Jev connected.".into()),
+        TypeSafeSystem1Action::BindDirect => {
+            set_routing_role(store, "system1", Some(&typesafe_system1_target(profile)))?;
+            Ok("TypeSafe Jev connected and bound to system1.".into())
+        }
+        TypeSafeSystem1Action::CreateFallbackPool {
+            fallback_account,
+            fallback_model,
+        } => {
+            let pool_id = next_available_pool_id(store, "system1-fallback")?;
+            store.create_pool(alan_service_manager::PoolFile {
+                version: 1,
+                id: pool_id.clone(),
+                strategy: "calibrated_first".into(),
+                candidates: vec![
+                    alan_service_manager::PoolCandidate {
+                        account: profile.to_string(),
+                        model: TYPESAFE_MODEL.into(),
+                    },
+                    alan_service_manager::PoolCandidate {
+                        account: fallback_account,
+                        model: fallback_model,
+                    },
+                ],
+                cross_model_fallback: true,
+            })?;
+            set_routing_role(store, "system1", Some(&format!("pools/{pool_id}")))?;
+            Ok(format!(
+                "TypeSafe Jev connected and bound to system1 via fallback pool `{pool_id}`."
+            ))
+        }
+    }
+}
+
+fn next_available_pool_id(store: &RoutingStore, base: &str) -> Result<String> {
+    if store.read_pool(base)?.is_none() {
+        return Ok(base.to_string());
+    }
+    for suffix in 2..=1000 {
+        let candidate = format!("{base}-{suffix}");
+        if store.read_pool(&candidate)?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!("Could not allocate a unique routing pool ID derived from `{base}`")
+}
+
+#[cfg(test)]
 fn bind_typesafe_system1(
     store: &RoutingStore,
     profile: &str,
     bind_system1: Option<bool>,
 ) -> Result<bool> {
-    let bound = match bind_system1 {
-        Some(bind) => bind,
-        None => store.read_roles()?.system1.is_none(),
+    let was_unbound = store.read_roles()?.system1.is_none();
+    let action = match bind_system1 {
+        Some(true) => TypeSafeSystem1Action::BindDirect,
+        Some(false) => TypeSafeSystem1Action::KeepExisting,
+        None => TypeSafeSystem1Action::Auto,
     };
-    if bound {
-        set_routing_role(store, "system1", Some(&typesafe_system1_target(profile)))?;
-    }
-    Ok(bound)
+    apply_typesafe_system1_action(store, profile, action)?;
+    Ok(matches!(
+        bind_system1,
+        Some(true) | None if matches!(bind_system1, Some(true)) || was_unbound
+    ))
 }
 
 pub(super) async fn login_typesafe_command(profile: Option<&str>) -> Result<()> {

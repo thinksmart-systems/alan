@@ -189,16 +189,29 @@ async fn compatible_api_key_client_fetches_models_filters_endpoints_and_parses_c
     .with_base_url(base);
     let client = create_provider(config).unwrap();
     let models = client.model_catalog().await.unwrap().unwrap();
-    let summary: Vec<(&str, u32)> = models
+    let summary: Vec<(&str, u32, Option<crate::routing::ProtocolDriver>)> = models
         .iter()
-        .map(|m| (m.slug.as_str(), m.context_window_tokens))
+        .map(|m| (m.slug.as_str(), m.context_window_tokens, m.driver))
         .collect();
     assert_eq!(
         summary,
         vec![
-            ("deepseek/deepseek-v4-flash", 131_072),
-            ("gpt-6.2-sol", 1_050_000),
-            ("opencode-limit-model", 200_000),
+            (
+                "claude-sonnet-5",
+                1_000_000,
+                Some(crate::routing::ProtocolDriver::AnthropicMessages),
+            ),
+            (
+                "deepseek/deepseek-v4-flash",
+                131_072,
+                Some(crate::routing::ProtocolDriver::OpenAiChat),
+            ),
+            (
+                "gpt-6.2-sol",
+                1_050_000,
+                Some(crate::routing::ProtocolDriver::OpenAiChat),
+            ),
+            ("opencode-limit-model", 200_000, None),
         ]
     );
     server.abort();

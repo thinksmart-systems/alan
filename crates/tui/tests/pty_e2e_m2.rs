@@ -400,11 +400,13 @@ async fn run_child_m2_tui(project_dir: PathBuf) -> Result<()> {
             models: vec![
                 UiModelChoice {
                     model: "gpt-5.4".into(),
+                    driver: None,
                     supported_reasoning_efforts: vec![],
                     default_reasoning_effort: None,
                 },
                 UiModelChoice {
                     model: "claude-sonnet-4-5".into(),
+                    driver: None,
                     supported_reasoning_efforts: vec![
                         ReasoningEffort::Low,
                         ReasoningEffort::Medium,

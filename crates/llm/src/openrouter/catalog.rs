@@ -147,6 +147,7 @@ fn project_model(model: CatalogModel) -> Option<ProviderModel> {
         context_window_tokens,
         supported_reasoning_efforts,
         default_reasoning_effort,
+        driver: None,
     })
 }
 

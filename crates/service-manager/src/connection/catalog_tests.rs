@@ -92,6 +92,7 @@ fn model(slug: &str) -> ProviderModel {
         context_window_tokens: 100000,
         supported_reasoning_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
         default_reasoning_effort: Some(ReasoningEffort::Medium),
+        driver: None,
     }
 }
 
@@ -693,6 +694,7 @@ impl LlmClientFactory for MultiProviderCatalogFactory {
                     context_window_tokens: 1_048_576,
                     supported_reasoning_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
                     default_reasoning_effort: Some(ReasoningEffort::High),
+                    driver: None,
                 }]),
                 None,
                 "openrouter",

@@ -184,6 +184,7 @@ fn validate_and_push_model(
         context_window_tokens: resolved_context_window,
         supported_reasoning_efforts: efforts,
         default_reasoning_effort: resolved_default,
+        driver: None,
     });
     Ok(())
 }
