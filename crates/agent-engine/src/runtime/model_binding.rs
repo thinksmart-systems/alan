@@ -119,19 +119,29 @@ impl ProcessBindings {
         Ok(callable)
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve(
         &self,
         callable: &CapturedCallable,
         input: &Submission,
     ) -> Result<InputBinding> {
-        let turn = match &input.op {
+        self.resolve_with_effort(callable, input, None)
+    }
+
+    pub(crate) fn resolve_with_effort(
+        &self,
+        callable: &CapturedCallable,
+        input: &Submission,
+        input_effort_override: Option<alan_agent_protocol::ReasoningEffort>,
+    ) -> Result<InputBinding> {
+        let turn_effort = match &input.op {
             alan_agent_protocol::Op::Turn { context, .. } => {
-                crate::RequestControlIntent::reasoning_effort(
-                    context.as_ref().and_then(|c| c.reasoning_effort),
-                )
+                context.as_ref().and_then(|c| c.reasoning_effort)
             }
-            _ => Default::default(),
+            alan_agent_protocol::Op::Input { .. } => input_effort_override,
+            _ => None,
         };
+        let turn = crate::RequestControlIntent::reasoning_effort(turn_effort);
         Ok(InputBinding {
             callable_binding: callable.identity.clone(),
             request_controls: crate::resolve_turn_request_controls(

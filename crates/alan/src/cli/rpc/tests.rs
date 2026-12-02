@@ -806,8 +806,9 @@ async fn rpc_stalled_stdout_unblocks_promptly_on_signal() {
 
 #[tokio::test]
 async fn rpc_rejects_non_default_execution_targets_while_allowing_reads() {
+    let mock = MockLlmProvider::new();
     let app = EmbeddedAlan::boot(EmbeddedConfig::ephemeral(LlmSource::Client(
-        LlmClient::new(MockLlmProvider::new()),
+        LlmClient::new(mock.clone()),
     )))
     .await
     .unwrap();
@@ -854,6 +855,24 @@ async fn rpc_rejects_non_default_execution_targets_while_allowing_reads() {
         )
         .await;
     assert_eq!(ok_read["success"], true, "{ok_read}");
+
+    let ok_effort = h
+        .req(
+            "sub-with-effort",
+            "submit",
+            json!({ "message": "hi", "reasoning_effort": "low" }),
+        )
+        .await;
+    assert_eq!(ok_effort["success"], true, "{ok_effort}");
+    let _settled = h.wait_settled().await;
+    assert_eq!(
+        mock.recorded_requests()
+            .last()
+            .expect("recorded request")
+            .reasoning
+            .effort,
+        Some(alan_agent_protocol::ReasoningEffort::Low)
+    );
 
     h.finish().await;
     app.shutdown().await.unwrap();

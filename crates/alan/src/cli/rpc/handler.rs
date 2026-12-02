@@ -436,7 +436,14 @@ async fn handle_submit(ctx: &RpcContext, payload: Value) -> Result<Value> {
         .is_some_and(|q| q.active_submission_ids.is_empty() && q.pending_submission_ids.is_empty());
 
     let submission_id = client
-        .submit_input(intent, mode, message, parts, params.response_schema)
+        .submit_input_with_effort(
+            intent,
+            mode,
+            message,
+            parts,
+            params.response_schema,
+            params.reasoning_effort,
+        )
         .await?;
     let queue_snap = read_json_or_none(&client, "machine/ui/queue")
         .await

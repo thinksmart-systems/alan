@@ -329,9 +329,12 @@ async fn versioned_inputs_keep_client_identity_and_intent() {
         .unwrap();
     assert_eq!(admitted.intent, InputIntent::Command);
     assert_eq!(admitted.id, command.submission_id);
-    let record = UserInputRecord::new(InputIntent::Agent, InputMode::FollowUp, "typed body");
+    let legacy_record = UserInputRecord::new(InputIntent::Agent, InputMode::FollowUp, "typed body");
     first_client
-        .write("/agent/1/io/input", &record.encode_payload().unwrap())
+        .write(
+            "/agent/1/io/input",
+            &legacy_record.encode_payload().unwrap(),
+        )
         .await
         .unwrap();
     assert!(
@@ -341,6 +344,20 @@ async fn versioned_inputs_keep_client_identity_and_intent() {
             .unwrap_err()
             .to_string()
             .contains("submission-aware")
+    );
+    let record = UserInputRecord::new(InputIntent::Agent, InputMode::FollowUp, "typed body")
+        .with_reasoning_effort(Some(alan_agent_protocol::ReasoningEffort::High));
+    first_client
+        .write("/agent/1/io/input", &record.encode_payload().unwrap())
+        .await
+        .unwrap();
+    let admitted_typed = files
+        .read_next_input_submission(InputMode::FollowUp)
+        .await
+        .unwrap();
+    assert_eq!(
+        environment.take_submission_reasoning_effort(&admitted_typed.id),
+        Some(alan_agent_protocol::ReasoningEffort::High)
     );
     first_client
         .write("/agent/1/io/input", b"legacy body")

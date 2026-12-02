@@ -199,6 +199,14 @@ pub(crate) fn advance_accepted_submission<'a>(
                 .machine
                 .set_turn_activity(crate::agent_machine::TurnActivityState::Idle);
             state.machine.clear_active_turn_response_schema();
+            state
+                .machine
+                .set_active_turn_request_control_intent(Default::default());
+        }
+        if let Some(sub_id) = state.machine.current_submission_id().map(str::to_owned)
+            && !state.machine.has_pending_interaction()
+        {
+            let _ = state.environment.take_submission_reasoning_effort(&sub_id);
         }
         state
             .environment

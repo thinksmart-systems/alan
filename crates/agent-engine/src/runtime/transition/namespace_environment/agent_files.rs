@@ -63,6 +63,15 @@ impl PendingActionPublication {
 }
 
 impl NamespaceAgentFiles {
+    pub(crate) fn take_submission_reasoning_effort(
+        &self,
+        submission_id: &str,
+    ) -> Option<alan_agent_protocol::ReasoningEffort> {
+        self.submission_reasoning_efforts
+            .lock()
+            .expect("submission reasoning effort mutex poisoned")
+            .remove(submission_id)
+    }
     fn client(&self) -> NamespaceClient {
         NamespaceClient::new(self.root.clone())
     }
@@ -98,6 +107,12 @@ impl NamespaceAgentFiles {
                     .lock()
                     .expect("submission response schema mutex poisoned")
                     .insert(record.submission_id.clone(), schema);
+            }
+            if let Some(effort) = record.reasoning_effort {
+                self.submission_reasoning_efforts
+                    .lock()
+                    .expect("submission reasoning effort mutex poisoned")
+                    .insert(record.submission_id.clone(), effort);
             }
             let text_part = (!record.body.trim().is_empty() || record.parts.is_empty())
                 .then(|| ContentPart::text(record.body));

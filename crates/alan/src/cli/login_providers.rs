@@ -506,10 +506,12 @@ fn apply_typesafe_system1_action(
                     alan_service_manager::PoolCandidate {
                         account: profile.to_string(),
                         model: TYPESAFE_MODEL.into(),
+                        reasoning_effort: None,
                     },
                     alan_service_manager::PoolCandidate {
                         account: fallback_account,
                         model: fallback_model,
+                        reasoning_effort: None,
                     },
                 ],
                 cross_model_fallback: true,

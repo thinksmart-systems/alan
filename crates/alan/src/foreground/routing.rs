@@ -79,6 +79,7 @@ async fn handle_routing_control(
                     .map(|candidate| PoolCandidate {
                         account: candidate.account,
                         model: candidate.model,
+                        reasoning_effort: None,
                     })
                     .collect(),
                 cross_model_fallback,
@@ -94,15 +95,28 @@ async fn handle_routing_control(
             candidates,
             cross_model_fallback,
         } => {
+            let existing = store.read_pool(&id).ok().flatten();
             store.update_pool(PoolFile {
                 version: 1,
                 id: id.clone(),
                 strategy,
                 candidates: candidates
                     .into_iter()
-                    .map(|candidate| PoolCandidate {
-                        account: candidate.account,
-                        model: candidate.model,
+                    .map(|candidate| {
+                        let reasoning_effort = existing.as_ref().and_then(|pool| {
+                            pool.candidates
+                                .iter()
+                                .find(|prev| {
+                                    prev.account == candidate.account
+                                        && prev.model == candidate.model
+                                })
+                                .and_then(|prev| prev.reasoning_effort)
+                        });
+                        PoolCandidate {
+                            account: candidate.account,
+                            model: candidate.model,
+                            reasoning_effort,
+                        }
                     })
                     .collect(),
                 cross_model_fallback,

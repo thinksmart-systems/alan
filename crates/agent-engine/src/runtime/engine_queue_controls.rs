@@ -66,12 +66,17 @@ impl RuntimeSubmissionQueues {
         input: &Submission,
     ) -> Result<crate::agent_machine::input_queue::AdmissionDisposition> {
         self.capture_input(input).await?;
-        crate::agent_machine::input_queue::admit_input(
+        let disposition = crate::agent_machine::input_queue::admit_input(
             &self.outer_queue,
             self.recorder.as_ref(),
             input,
         )
-        .await
+        .await?;
+        // Per-submission effort is now durably captured in the admitted InputBinding.
+        if let Some(environment) = &self.environment {
+            let _ = environment.take_submission_reasoning_effort(&input.id);
+        }
+        Ok(disposition)
     }
 
     /// Fresh deferred-observer intake must be admitted before it becomes queued work.
@@ -114,6 +119,8 @@ impl RuntimeSubmissionQueues {
                 warn!(%publish_error, submission_id=%input.id, "Failed to publish admission uncertainty");
                 self.pause();
                 self.push_outer_submission(input.clone());
+            } else {
+                let _ = environment.take_submission_reasoning_effort(&input.id);
             }
         } else {
             // Without a visible surface, retain unaccepted work behind a pause.

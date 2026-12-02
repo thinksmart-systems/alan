@@ -1,86 +1,96 @@
 ---
 name: alan-external-control
-description: Delegate coding, file inspection, and governed autonomous work to an Alan (`alan9`) instance from Antigravity or external orchestrators via MCP, LF-only JSONL RPC, one-shot JSON, or `aP` namespace commands.
+description: Delegate coding, multi-repo inspection, and governed autonomous work to an Alan (`alan9`) instance from Antigravity or external orchestrators via MCP (`alan mcp-serve`), LF-only JSONL RPC (`alan rpc`), one-shot JSON (`alan -p --json`), or `aP` namespace commands. Use when running tasks inside Alan's OS sandbox with explicit Host Mount grants, `confined-smart` System 1/2 governance, schema-constrained outputs, or live `alan attach` handoff.
 ---
 
 # External Control of Alan (`alan9`)
 
-Use Alan as a confined, auditable execution environment when external orchestration needs OS-level sandboxing, explicit Host Mount grants, structured JSON outputs, durable continuity, or Human-in-the-End (`HITE`) supervision.
+Use Alan as a confined, auditable execution runtime when orchestration requires OS-level sandboxing, explicit Host Mount grants, multi-role `System 1` / `System 2` governance, schema-constrained outputs, or Human-in-the-End (`HITE`) supervision and terminal handoff (`alan attach`).
 
-## When to Delegate to Alan
+## Step 1: Preflight
 
-- **Confined native execution (`--grant` + `--smart`)**: Run repo edits, builds, or tests inside Alan's OS sandbox (`--smart` enables adaptive System 1 review while keeping confinement active; pass `--grant <id>` for pre-authorized System Store Host Mount grants).
-- **Tier-3 Copy-on-Write isolation**: Use Alan's native CoW (`clonefile`/`FICLONE`) or `branchfs` workstreams when speculative edits should remain reversible until human sync-back review.
-- **Schema-constrained outputs (`response_schema` / `--schema`)**: Enforce validated JSON output per turn with automatic bounded retry recovery.
-- **Cross-task `memfs` continuity**: Reuse Alan's `Memory Stores` and handoff artifacts across sessions without leaking state into Host directories.
-- **HITE live handoff (`alan attach`)**: Every hosted foreground Alan instance (`alan rpc`, `alan mcp-serve`, `alan host serve`) exposes `namespace.ap.sock` so a human can run `alan attach` in any standard terminal to inspect or steer the exact same live `/agent/root` without stopping the orchestrator.
+Before booting an Alan instance or adding Alan workers, verify binary freshness, credentials, routing roles, and explicit grants:
 
-## Choosing the Right Control Surface
+```bash
+alan --version
+alan account list
+alan pool list
+alan role list
+alan host grant list
+```
+
+If updating Alan, install from the official release channel (`alan update --channel beta` — never local compile installs). **Restart note**: if an external host (such as Antigravity) already spawned a long-lived `alan mcp-serve` process prior to `alan update`, either restart/reload that MCP server or point `AlanRpcClient(alan_bin="/Users/morris/.local/bin/alan")` at the updated binary so requests do not hit a stale child process.
+
+**Done when**: required accounts show `credential=configured`, `default` (plus `system1`/`system2` if using `confined-smart`) are bound as intended, and target directories are either clean git worktrees or read-only reference repos.
+
+## Step 2: Choose Surface, Posture, Grants & Effort
+
+Pick the lightest surface and narrowest sandbox boundary that fit the task:
 
 | Surface | Best For | Lifecycle Model |
 | --- | --- | --- |
-| `alan mcp-serve [--attach]` | Antigravity / MCP tool callers | Foreground stdio JSON-RPC 2.0 (`alan_start` .. `alan_stop`) |
-| `alan rpc [--attach]` + `AlanRpcClient` | Multi-turn Python / script orchestrators | Strict LF-only JSONL over stdin/stdout; closes on stdin EOF |
-| `alan -p --json [--schema ...]` | Single-turn CI / shell pipelines | Streams NDJSON; exits `42` (`YIELD_EXIT_CODE`) on Yield |
-| `alan host serve [--reify-ro <dir>]` + `alan ns` | File-native inspection (`ls`, `cat`, `tail`, `ctl`) & macOS NFS read-only tree | Headless foreground host until stdin EOF / signal |
+| `alan_alan-mcp` (`alan mcp-serve`) | Antigravity direct delegation, `alan://` resource inspection, single-instance HITE supervision | Foreground stdio JSON-RPC 2.0 (`alan_start` .. `alan_stop`) |
+| `AlanRpcClient` ([scripts/alan_rpc_client.py](./scripts/alan_rpc_client.py)) | Python orchestrators, thin Antigravity `/swarm` workers, batch or parallel multi-instance runs | Strict `0x0A` (`\n`) JSONL over stdin/stdout; shuts down on EOF |
+| `alan -p --json [--schema ...]` | One-shot CI or shell verification gates | Streams NDJSON; exits **`42`** (`YIELD_EXIT_CODE`) on Yield |
+| `alan host serve [--reify-ro <dir>]` + `alan ns` | File-native `aP` inspection (`ls`, `cat`, `tail`, `ctl`) & macOS NFS read-only tree | Headless foreground host until stdin EOF / signal |
 
-## 1. MCP Mode (`alan mcp-serve`)
+Grant and posture mapping:
+- **Read-only audit / multi-repo research**: create `ro` grants (`alan host grant save <id> <dir> --access ro`), pass `grants=[...]`, and boot with `posture: "governed"` (or `"confined-smart"`).
+- **Confined implementation / builds (single or `/swarm` parallel)**: create a dedicated git worktree, save an `rw` grant for the worktree (`alan host grant save <wt-id> <wt-dir> --access rw`) plus `ro` grants for any reference repos, and boot with `cwd: "/mnt/grants/<wt-id>"` and `posture: "confined-smart"`.
+- **Pre-authorized confined automation in an isolated worktree**: `posture: "confined-trusted"` (never `unsafe-host-account` — rejected fail-closed by MCP and RPC).
 
-Configure an MCP client to spawn `alan mcp-serve` (or `alan mcp-serve --attach` against an explicit `ALAN_INSTANCE_RUNTIME_DIR`). It exposes 7 coarse-grained tools and read-only `alan://` resources over stdio:
+Routing roles and `reasoning_effort`:
+- **Persistent role/candidate defaults**:
+  - `alan role set default accounts/<acc>/call/<model> --effort high`
+  - `alan pool create <pool> --strategy ordered --cross-model-fallback --candidate <acc>/<model>@low`
+  - `alan role set system1 pools/<pool> --effort low`
+  - `alan role set system2 accounts/<acc>/call/<model> --effort high`
+- **Per-turn override**: pass `reasoning_effort` (`none|minimal|low|medium|high|xhigh|max|ultra`) to `alan_submit` or `AlanRpcClient.submit(...)`.
 
-- **Tools**: `alan_start`, `alan_submit`, `alan_wait`, `alan_respond_yield`, `alan_control`, `alan_inspect`, `alan_stop`.
-- **Resources**: `alan://proc`, `alan://agent/root/machine/status`, `alan://agent/root/machine/tape`, `alan://agent/root/requests`.
+## Step 3: Spawn & Supervise Multi-Turn Work (MCP & RPC)
 
-Typical flow: `alan_start` -> `alan_submit` -> `alan_wait` (if Yield returned, resolve via `alan_respond_yield` -> `alan_wait`) -> `alan_inspect` -> `alan_stop`.
+### MCP Flow (`alan_alan-mcp`)
+1. `alan_start(cwd="/mnt/grants/<wt-id>", grants=[...], posture="confined-smart", ephemeral=true|false)` -> capture `instance_id`, `root_pid`, `socket`, and `attach_cmd`.
+2. `alan_submit(instance_id=..., prompt=..., response_schema=..., reasoning_effort=...)`
+3. `alan_wait(instance_id=..., until="settled", timeout_ms=120000)`:
+   - On `status == "yielded"`, inspect `pending_yields` (and `alan://<id>/agent/root/machine/tape` or `alan://<id>/proc`). Resolve clear in-scope approvals with `alan_respond_yield`, or pause and escalate ambiguous trust/mount yields to the human.
+   - Follow-up turns reuse the same `instance_id` via `alan_submit`.
+4. Read `alan://` resources (`ui/activity`, `ui/plan`, `tape`, `proc`) or call `alan_inspect` for progressive-disclosure reads without blowing context.
+5. Share `attach_cmd` (`ALAN_INSTANCE_RUNTIME_DIR=... alan attach`) whenever the user wants live non-owning TUI inspection or manual steering on the same `/agent/root`.
 
-## 2. RPC Mode (`alan rpc` & `AlanRpcClient`)
-
-Use `scripts/external-control/alan_rpc_client.py` from Python so stdout is read in binary mode and split strictly on `0x0A` (`\n`), preventing `U+2028`/`U+2029` line-splitting bugs:
+### Python RPC Flow (`AlanRpcClient`)
+Always invoke [scripts/alan_rpc_client.py](./scripts/alan_rpc_client.py) so stdout is read in binary mode and split strictly on `0x0A` (`\n`), avoiding `U+2028`/`U+2029` JSONL bugs:
 
 ```python
 from alan_rpc_client import AlanRpcClient
 
-with AlanRpcClient().start(cwd="/path/to/project", grants=["my-repo"], smart=True) as client:
-    client.submit("Run tests and summarize failures", response_schema={"type": "object"})
+with AlanRpcClient(alan_bin="/Users/morris/.local/bin/alan").start(
+    cwd="/mnt/grants/my-wt", grants=["my-wt"], smart=True
+) as client:
+    client.submit("Design and check module X", reasoning_effort="high")
     ev = client.wait_for_settled(stop_on_yield=True)
     if ev["type"] in ("pending_request", "yield_requested"):
         client.respond_yield(ev["request_id"], "approve")
         client.wait_for_settled()
-    tape = client.get_tape(since_offset=0)
 ```
 
 Supported `alan rpc` commands: `submit`, `prompt`, `interrupt`, `clear_queue`, `continue_queue`, `respond_yield`, `compact`, `rollback`, `reset_session`, `select_model`, `set_project_cwd`, `set_trust_posture`, `get_state`, `get_tape`, `get_action`, `list_processes`, `memory_recall`, `ns_read`, `ns_ls`.
 
-## 3. One-Shot JSON (`alan -p --json --schema`)
+## Step 4: Swarm & Subagent Delegation
 
-For single-turn automation:
+For multi-worker parallel tasks (`/swarm`) or isolated background subagents where Antigravity handles board coordination while Alan runs confined work inside worktrees, read [references/orchestration-templates.md](./references/orchestration-templates.md).
 
-```bash
-alan --grant my-repo --smart -p "Audit src/auth.rs" --json --schema @schema.json
-```
+## Step 5: Verify, Land Changes & Clean Up
 
-If Alan pauses for approval or input (`Yield`), stdout emits `yield_requested` followed by `turn_finished` (`status: "yielded"`) and exits with code **`42`**.
-
-## 4. Headless Host + Namespace CLI (`alan host serve` & `alan ns`)
-
-Run a headless foreground instance (optionally projecting a read-only macOS NFS tree for `grep`/`jq`/`tail -f`):
-
-```bash
-ALAN_INSTANCE_RUNTIME_DIR=/tmp/alan-run alan host serve --reify-ro /tmp/alan-mnt
-```
-
-From another terminal (with `ALAN_INSTANCE_RUNTIME_DIR=/tmp/alan-run`):
-
-```bash
-alan ns ls /agent/root
-alan ns submit --mode follow_up "Inspect failing unit test"
-alan ns tail /agent/root/machine/ui/events
-alan ns ctl compact
-alan attach --agent /agent/root   # Non-owning human TUI attach
-```
+1. Stop the Alan instance cleanly (`alan_stop` in MCP, or exiting the `AlanRpcClient` context manager) so checkpoints flush and no foreground host lingers.
+2. Independently inspect Alan's edits, diffs, and build/test verification inside the host worktree before merging.
+3. Revoke temporary per-task Host Mount grants when the task completes:
+   ```bash
+   alan host grant revoke <grant-id>
+   ```
 
 ## Security Invariants (Fail-Closed)
 
-- **No ambient daemon**: Hosted instances live only in the foreground of `alan host serve`, `alan rpc`, or `alan mcp-serve` and shut down cleanly on stdin EOF or `SIGINT`/`SIGTERM`.
-- **No runtime privilege escalation**: `machine/ctl`, `alan rpc`, and `alan mcp-serve` never accept `unsafe-host-account` / `unsafe_host_account` and never bypass Host Mount Service explicit `--grant` boundaries.
+- **No ambient daemon**: Hosted instances run only in the foreground of `alan host serve`, `alan rpc`, or `alan mcp-serve` and terminate cleanly on stdin EOF or `SIGINT`/`SIGTERM`.
+- **No runtime privilege escalation**: `machine/ctl`, `alan rpc`, and `alan mcp-serve` never accept `unsafe-host-account` and never bypass explicit `--grant` mount boundaries.
 - **Client write bounds**: External attachments operate under `AgentActorView::Client` (writes allowed only on `io/input`, `machine/ctl`, `requests/<id>/response`, and `/agent/history` continuity controls).

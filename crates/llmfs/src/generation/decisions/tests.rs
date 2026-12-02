@@ -96,3 +96,79 @@ async fn abort_before_publication_discards_returned_decision_and_usage() {
     let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(event, serde_json::json!({"version":1,"aborted":true}));
 }
+
+#[tokio::test]
+async fn commit_applies_candidate_and_role_reasoning_effort_precedence() {
+    let mock = alan_llm::mock::MockLlmProvider::new().with_decision_response(DecisionResponse {
+        model: "m".to_string(),
+        provider: "test".to_string(),
+        calibration: CalibrationKind::Calibrated,
+        answers: BTreeMap::from([(
+            "safe".to_string(),
+            DecisionAnswer::Predicate {
+                yes_probability: 0.9,
+                confidence: 0.9,
+            },
+        )]),
+        usage: None,
+    });
+    let shared = Arc::new(crate::state::Shared::new());
+    let fs = crate::LlmFs::new();
+    let pool = Arc::new(crate::pools::Pool::new(
+        "s1",
+        crate::routing::PoolRules::new(
+            crate::routing::PoolStrategy::Ordered,
+            vec![
+                crate::routing::Candidate::new("acc1", "m1")
+                    .with_reasoning_effort(Some(ReasoningEffort::Low)),
+            ],
+        ),
+    ));
+    let conn = Arc::new(Connection::new(
+        "test".into(),
+        Some("m1".into()),
+        None,
+        crate::provider_catalog::provider_capabilities_for_name("test"),
+        ConnectionLimits::default(),
+        Box::new(mock.clone()),
+    ));
+    let account = Arc::new(crate::accounts::Account::new("acc1"));
+    account.insert_call("m1", conn);
+    shared.insert_account(account);
+    shared.insert_pool(pool.clone());
+    drop(fs);
+
+    let mut operation = Generation::new(
+        Target::Pool(pool),
+        "pools/s1".into(),
+        "s1".into(),
+        shared,
+        0,
+        OperationKind::Decision,
+    );
+    operation.role_default_reasoning_effort = Some(ReasoningEffort::High);
+    let operation = Arc::new(operation);
+
+    let doc = serde_json::json!({
+        "version": 1,
+        "schema": "decision.v1",
+        "state": {"tool": "bash"},
+        "questions": {"safe": {"type": "predicate", "prompt": "Safe?"}},
+        "deadline_ms": 5000
+    });
+    commit(serde_json::to_vec(&doc).unwrap(), operation.clone())
+        .await
+        .unwrap();
+    let recorded = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let reqs = mock.recorded_decision_requests();
+            if !reqs.is_empty() {
+                return reqs;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(recorded[0].reasoning_effort, Some(ReasoningEffort::Low));
+}

@@ -9,7 +9,13 @@ impl store::RoleTarget {
     pub(crate) fn new(target: impl Into<String>) -> Self {
         Self {
             target: target.into(),
+            reasoning_effort: None,
         }
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: Option<alan_llm::ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
+        self
     }
 
     /// Construct an account bind from its raw provider model slug.
@@ -88,6 +94,7 @@ impl ProcessConnection {
     pub(super) async fn capture_default_role(
         &self,
         target: &str,
+        role_effort: Option<alan_llm::ReasoningEffort>,
     ) -> Result<Option<CapturedCallable>> {
         self.service.refresh().await?;
         let pools = self
@@ -117,6 +124,7 @@ impl ProcessConnection {
                 vec![store::PoolCandidate {
                     account: account.into(),
                     model: alan_llmfs::decode_model_id(model),
+                    reasoning_effort: None,
                 }],
             )
         };
@@ -147,7 +155,14 @@ impl ProcessConnection {
         if let Some(account) = registry.published_accounts.get(&candidate.account) {
             config.chatgpt_account_id = Some(account.clone());
         }
-        let root = self.snapshot_role(target, &registry.llmfs)?;
+        // Only apply role_effort directly to the captured single-account config; pool targets
+        // resolve candidate.reasoning_effort -> role_effort per attempt in llmfs.
+        if pool.is_none()
+            && let Some(effort) = role_effort
+        {
+            config.model_reasoning_effort = Some(effort);
+        }
+        let root = self.snapshot_role(target, &registry.llmfs, role_effort)?;
         let revisions = candidates
             .iter()
             .map(|candidate| {
@@ -163,7 +178,7 @@ impl ProcessConnection {
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
-        let revision = if pool.is_some() {
+        let base_revision = if pool.is_some() {
             let revision = serde_json::to_vec(&(target, pool, &revisions))?;
             format!("default-pool:{}", hex::encode(Sha256::digest(revision)))
         } else {
@@ -173,6 +188,10 @@ impl ProcessConnection {
                     .as_deref()
                     .context("role account revision unavailable")?
             )
+        };
+        let revision = match role_effort {
+            Some(effort) => format!("{base_revision}:effort={effort}"),
+            None => base_revision,
         };
         let identity = CallableIdentity {
             profile: pool.map_or_else(|| candidate.account.clone(), |pool| pool.id.clone()),
@@ -215,6 +234,7 @@ impl ProcessConnection {
         let expected = identity
             .revision
             .strip_prefix("default-account:")
+            .map(|rev| rev.split(":effort=").next().unwrap_or(rev))
             .or_else(|| {
                 (identity.profile == current.identity.profile
                     && identity.model == current.identity.model)
@@ -244,6 +264,7 @@ impl ProcessConnection {
         &self,
         target: &str,
         llmfs: &alan_llmfs::LlmFs,
+        reasoning_effort: Option<alan_llm::ReasoningEffort>,
     ) -> Result<alan_ap::InProcessTransport> {
         let mut namespace = self.namespace.snapshot();
         let mount = namespace
@@ -256,7 +277,12 @@ impl ProcessConnection {
         namespace.unmount(DEFAULT_GENERATION_ROLE);
         namespace.mount(
             DEFAULT_GENERATION_ROLE,
-            role_transport(llmfs.generation_role_snapshot(target), target),
+            role_transport(
+                llmfs
+                    .generation_role_snapshot(target)
+                    .with_default_reasoning_effort(reasoning_effort),
+                target,
+            ),
             mount.access,
         );
         Ok(alan_ap::InProcessTransport::new(Arc::new(MountFs::new(
@@ -310,7 +336,7 @@ impl ProcessConnection {
                 "invalid pool target"
             );
             return self
-                .capture_default_role(raw)
+                .capture_default_role(raw, None)
                 .await?
                 .context("generation pool is unavailable");
         }
@@ -375,7 +401,7 @@ impl ProcessConnection {
             "selected account model is unavailable"
         );
         let mut selected = selected;
-        selected.root = self.snapshot_role(&target.target, &registry.llmfs)?;
+        selected.root = self.snapshot_role(&target.target, &registry.llmfs, None)?;
         selected.connection = DEFAULT_GENERATION_ROLE.into();
         selected.identity.revision = format!("default-account:{}", selected.identity.revision);
         Ok(selected)

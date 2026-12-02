@@ -67,7 +67,7 @@ pub enum PoolAction {
         pool_id: String,
         #[arg(long, value_parser = ["ordered", "quota_aware", "calibrated_first"])]
         strategy: String,
-        /// Candidate in account/model form. Repeat for multiple candidates.
+        /// Candidate in `<account>/<model>[@<effort>]` form. Repeat for multiple candidates.
         #[arg(long = "candidate", required = true, value_parser = parse_candidate)]
         candidates: Vec<alan_service_manager::PoolCandidate>,
         #[arg(long)]
@@ -78,7 +78,7 @@ pub enum PoolAction {
         pool_id: String,
         #[arg(long, value_parser = ["ordered", "quota_aware", "calibrated_first"])]
         strategy: Option<String>,
-        /// Replace candidates with this ordered list
+        /// Replace candidates with this ordered list (`<account>/<model>[@<effort>]`)
         #[arg(long = "candidate", value_parser = parse_candidate)]
         candidates: Vec<alan_service_manager::PoolCandidate>,
         #[arg(long, conflicts_with = "no_cross_model_fallback")]
@@ -97,13 +97,23 @@ pub enum PoolAction {
 }
 
 fn parse_candidate(raw: &str) -> Result<alan_service_manager::PoolCandidate> {
-    let (account, model) = raw
+    let (account, model_raw) = raw
         .split_once('/')
-        .ok_or_else(|| anyhow::anyhow!("candidate must be `<account>/<model>`"))?;
+        .ok_or_else(|| anyhow::anyhow!("candidate must be `<account>/<model>[@<effort>]`"))?;
+    let (model, reasoning_effort) = match model_raw.rsplit_once('@') {
+        Some((prefix, suffix))
+            if !prefix.trim().is_empty()
+                && let Ok(effort) = suffix.parse::<alan_agent_protocol::ReasoningEffort>() =>
+        {
+            (prefix, Some(effort))
+        }
+        _ => (model_raw, None),
+    };
     anyhow::ensure!(!model.trim().is_empty(), "candidate requires a model");
     Ok(alan_service_manager::PoolCandidate {
         account: super::connection::validated_profile_id(account)?,
         model: model.to_string(),
+        reasoning_effort,
     })
 }
 
@@ -115,7 +125,13 @@ pub enum RoleAction {
     /// Show one runtime role binding
     Show { role: String },
     /// Bind a role to `accounts/<account>/call/<model>` or `pools/<pool>`
-    Set { role: String, target: String },
+    Set {
+        role: String,
+        target: String,
+        /// Optional default reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`)
+        #[arg(long)]
+        effort: Option<alan_agent_protocol::ReasoningEffort>,
+    },
     /// Withhold a role capability by clearing its bind
     Clear { role: String },
 }
@@ -189,7 +205,11 @@ pub fn dispatch_role(action: RoleAction) -> Result<()> {
     match action {
         RoleAction::List => account::run_role_list()?,
         RoleAction::Show { role } => account::run_role_show(&role)?,
-        RoleAction::Set { role, target } => account::run_role_set(&role, &target)?,
+        RoleAction::Set {
+            role,
+            target,
+            effort,
+        } => account::run_role_set(&role, &target, effort)?,
         RoleAction::Clear { role } => account::run_role_clear(&role)?,
     }
     Ok(())

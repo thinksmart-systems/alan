@@ -53,13 +53,16 @@ pub(super) async fn commit_generation(
 
     match generation.target().clone() {
         Target::Connection(connection) => {
-            let request = match parse_request(&buf, connection.capabilities) {
+            let mut request = match parse_request(&buf, connection.capabilities) {
                 Ok(request) => request,
                 Err(()) => {
                     generation.reject().await;
                     return Err(ErrorCode::BadRequest);
                 }
             };
+            if request.reasoning.effort.is_none() {
+                request.reasoning.effort = generation.role_default_reasoning_effort;
+            }
             let provenance = Provenance {
                 actual_account: generation
                     .account
