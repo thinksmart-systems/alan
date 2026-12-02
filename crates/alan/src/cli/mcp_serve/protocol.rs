@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use alan_agent_protocol::UiUsageSnapshot;
+use alan_agent_protocol::{UiInputStatus, UiUsageSnapshot};
 use alan_os_host::{EmbedEvent, EmbedEventStream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -337,6 +337,8 @@ pub(crate) struct WaitAccumulator {
     pub(crate) actions: BTreeMap<String, Value>,
     pub(crate) pending_yields: BTreeMap<String, Value>,
     pub(crate) usage: Option<UiUsageSnapshot>,
+    pub(crate) turn_status: Option<UiInputStatus>,
+    pub(crate) error: Option<String>,
     pub(crate) stop_reason: Option<&'static str>,
 }
 
@@ -393,15 +395,24 @@ pub(crate) fn scan_wait_events(
                 questions,
                 ..
             } => {
-                acc.pending_yields.insert(
-                    request_id.clone(),
-                    json!({
-                        "request_id": request_id, "kind": kind, "title": title,
-                        "prompt": prompt, "options": options, "default_option": default_option, "questions": questions,
-                    }),
-                );
-                acc.stop_reason = Some("yield");
-                return true;
+                let already_resolved_in_buffer =
+                    buffer.events[buffer.wait_cursor..].iter().any(|future_ev| {
+                        matches!(
+                            future_ev,
+                            EmbedEvent::YieldResolved { request_id: rid, .. } if rid == request_id
+                        )
+                    });
+                if !already_resolved_in_buffer {
+                    acc.pending_yields.insert(
+                        request_id.clone(),
+                        json!({
+                            "request_id": request_id, "kind": kind, "title": title,
+                            "prompt": prompt, "options": options, "default_option": default_option, "questions": questions,
+                        }),
+                    );
+                    acc.stop_reason = Some("yield");
+                    return true;
+                }
             }
             EmbedEvent::YieldResolved { request_id, .. } => {
                 acc.pending_yields.remove(request_id);
@@ -418,14 +429,34 @@ pub(crate) fn scan_wait_events(
                     acc.usage = Some(usage.clone());
                 }
             }
-            EmbedEvent::TurnFinished { submission_id, .. } => {
+            EmbedEvent::Error {
+                message,
+                recoverable,
+            } => {
+                if !recoverable || acc.error.is_none() {
+                    acc.error = Some(message.clone());
+                }
+            }
+            EmbedEvent::TurnFinished {
+                submission_id,
+                status,
+                error,
+            } => {
                 let had_pending = !buffer.pending_submissions.is_empty();
                 let before = buffer.pending_submissions.len();
                 buffer.pending_submissions.retain(|id| id != submission_id);
                 let matched = buffer.pending_submissions.len() != before;
-                if until == "turn_finished" && (!had_pending || matched) {
-                    acc.stop_reason = Some("turn_finished");
-                    return true;
+                if !had_pending || matched {
+                    acc.turn_status = Some(*status);
+                    if let Some(err) = error {
+                        acc.error = Some(err.clone());
+                    } else if *status == UiInputStatus::Completed {
+                        acc.error = None;
+                    }
+                    if until == "turn_finished" {
+                        acc.stop_reason = Some("turn_finished");
+                        return true;
+                    }
                 }
             }
             EmbedEvent::AgentSettled { quiesced: true, .. }

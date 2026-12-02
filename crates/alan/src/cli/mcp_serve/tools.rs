@@ -47,7 +47,14 @@ pub(crate) async fn dispatch_tool_call(
         other => Err(anyhow::anyhow!("unknown MCP tool `{other}`")),
     };
     match outcome {
-        Ok(payload) => tool_text_result(payload, false),
+        Ok(payload) => {
+            let is_error = name == "alan_wait"
+                && (payload.get("turn_status").and_then(Value::as_str) == Some("failed")
+                    || (payload.get("error").is_some()
+                        && payload.get("turn_status").and_then(Value::as_str)
+                            != Some("completed")));
+            tool_text_result(payload, is_error)
+        }
         Err(err) => tool_text_result(json!({ "error": format!("{err:#}") }), true),
     }
 }
@@ -317,11 +324,34 @@ async fn tool_wait(
             break;
         }
         let notified = collector.notify.notified();
-        {
+        let matched = {
             let mut guard = collector.buffer.lock().expect("event buffer poisoned");
-            if scan_wait_events(&mut guard, until, &mut acc) {
-                break;
+            scan_wait_events(&mut guard, until, &mut acc)
+        };
+        if matched {
+            if acc.stop_reason == Some("yield") {
+                let req_ids: Vec<String> = acc.pending_yields.keys().cloned().collect();
+                let mut still_pending = Vec::new();
+                for req_id in req_ids {
+                    let path = format!("{target}/requests/{req_id}/status");
+                    let is_pending = inst
+                        .shell
+                        .cat(&path)
+                        .await
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .is_some_and(|s| s.trim() == "pending");
+                    if is_pending {
+                        still_pending.push(req_id);
+                    }
+                }
+                acc.pending_yields.retain(|k, _| still_pending.contains(k));
+                if acc.pending_yields.is_empty() {
+                    acc.stop_reason = None;
+                    continue;
+                }
             }
+            break;
         }
         tokio::select! {
             biased;
@@ -339,14 +369,21 @@ async fn tool_wait(
             }
         }
     }
-    Ok(json!({
+    let mut out = json!({
         "status": acc.stop_reason.unwrap_or("timeout"),
         "answer": acc.answer,
         "actions": acc.actions.into_values().collect::<Vec<_>>(),
         "pending_yields": acc.pending_yields.into_values().collect::<Vec<_>>(),
         "usage": acc.usage,
         "attach_cmd": inst.attach_cmd(),
-    }))
+    });
+    if let Some(turn_status) = acc.turn_status {
+        out["turn_status"] = serde_json::to_value(turn_status)?;
+    }
+    if let Some(error) = acc.error {
+        out["error"] = Value::String(error);
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]

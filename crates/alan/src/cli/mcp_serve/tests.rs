@@ -698,3 +698,214 @@ async fn mcp_eof_and_signal_cancel_pending_wait_promptly() {
         app.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn mcp_attach_ignores_already_resolved_historical_yield() {
+    let provider = MockLlmProvider::new().with_responses(vec![
+        mock_tool("call-hist", "mcp_echo", json!({ "msg": "ask" })),
+        mock_text("hist-approved"),
+        mock_text("post-attach-answer"),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(McpEchoTool);
+    let hook = Arc::new(EscalateOnceHook {
+        escalated: AtomicBool::new(false),
+    });
+    let app = EmbeddedAlan::boot(
+        EmbeddedConfig::ephemeral(LlmSource::Client(LlmClient::new(provider)))
+            .with_process_config(AgentProcessConfig {
+                trust_posture: TrustPosture::Governed,
+                ..Default::default()
+            })
+            .with_tools(tools)
+            .with_tool_policy_hook(hook),
+    )
+    .await
+    .unwrap();
+
+    // Run and resolve a yield BEFORE MCP opens a fresh EventCollector from offset 0.
+    let mut pre_stream = alan_os_host::EmbedEventStream::open(app.shell(), "/agent/root".into())
+        .await
+        .unwrap();
+    let pre_client = app.root_agent();
+    pre_client
+        .submit_text("trigger historical yield")
+        .await
+        .unwrap();
+    loop {
+        match tokio::time::timeout(TEST_TIMEOUT, pre_stream.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            alan_os_host::EmbedEvent::PendingRequest { request_id, .. } => {
+                pre_client
+                    .respond_request(&request_id, "approve")
+                    .await
+                    .unwrap();
+            }
+            alan_os_host::EmbedEvent::AgentSettled { quiesced: true, .. } => break,
+            _ => {}
+        }
+    }
+    drop(pre_stream);
+
+    let registry = Arc::new(McpRegistry::new());
+    registry
+        .insert_test_instance(
+            "inst-hist",
+            std::path::PathBuf::from("/tmp/test-inst-hist"),
+            app.shell(),
+            Some(TrustPosture::Governed),
+        )
+        .await;
+
+    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let (_sig_tx, sig_rx) = oneshot::channel();
+    let server_task = tokio::spawn(run_mcp_with_io(
+        Arc::clone(&registry),
+        server_in,
+        server_out,
+        sig_rx,
+    ));
+
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out);
+
+    let (_, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        2,
+        "alan_submit",
+        json!({ "instance_id": "inst-hist", "prompt": "new turn after attach" }),
+    )
+    .await;
+    assert!(!is_err);
+
+    let (waited, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        3,
+        "alan_wait",
+        json!({ "instance_id": "inst-hist", "until": "settled", "timeout_ms": 15000 }),
+    )
+    .await;
+    assert!(!is_err, "{waited}");
+    assert_eq!(waited["status"], "settled", "{waited}");
+    assert!(
+        waited["answer"]
+            .as_str()
+            .unwrap()
+            .contains("post-attach-answer"),
+        "{waited}"
+    );
+    assert_eq!(waited["pending_yields"], json!([]));
+
+    drop(writer);
+    tokio::time::timeout(TEST_TIMEOUT, server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    app.shutdown().await.unwrap();
+}
+
+struct FailingLlmProvider;
+
+#[async_trait::async_trait]
+impl alan_llm::LlmProvider for FailingLlmProvider {
+    async fn generate(
+        &mut self,
+        _request: alan_llm::GenerationRequest,
+    ) -> anyhow::Result<GenerationResponse> {
+        anyhow::bail!("simulated provider 503")
+    }
+
+    async fn chat(&mut self, _system: Option<&str>, _user: &str) -> anyhow::Result<String> {
+        anyhow::bail!("simulated provider 503")
+    }
+
+    async fn generate_stream(
+        &mut self,
+        _request: alan_llm::GenerationRequest,
+    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<alan_llm::StreamChunk>> {
+        anyhow::bail!("simulated provider 503")
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "failing-stub"
+    }
+}
+
+#[tokio::test]
+async fn mcp_wait_surfaces_failed_turn_status_and_error() {
+    for until in ["turn_finished", "settled"] {
+        let app = EmbeddedAlan::boot(EmbeddedConfig::ephemeral(LlmSource::Client(
+            LlmClient::new(FailingLlmProvider),
+        )))
+        .await
+        .unwrap();
+
+        let registry = Arc::new(McpRegistry::new());
+        registry
+            .insert_test_instance(
+                "inst-fail",
+                std::path::PathBuf::from("/tmp/test-inst-fail"),
+                app.shell(),
+                Some(TrustPosture::Governed),
+            )
+            .await;
+
+        let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let (_sig_tx, sig_rx) = oneshot::channel();
+        let server_task = tokio::spawn(run_mcp_with_io(
+            Arc::clone(&registry),
+            server_in,
+            server_out,
+            sig_rx,
+        ));
+
+        let mut writer = client_in;
+        let mut reader = BufReader::new(client_out);
+
+        let (_, is_err) = call_tool(
+            &mut writer,
+            &mut reader,
+            1,
+            "alan_submit",
+            json!({ "instance_id": "inst-fail", "prompt": "fail please" }),
+        )
+        .await;
+        assert!(!is_err);
+
+        let (waited, is_err) = call_tool(
+            &mut writer,
+            &mut reader,
+            2,
+            "alan_wait",
+            json!({ "instance_id": "inst-fail", "until": until, "timeout_ms": 15000 }),
+        )
+        .await;
+        assert!(
+            is_err,
+            "expected MCP isError=true for failed turn: {waited}"
+        );
+        assert_eq!(waited["turn_status"], "failed", "{waited}");
+        assert!(
+            waited["error"]
+                .as_str()
+                .is_some_and(|e| !e.trim().is_empty() && e.contains("failed")),
+            "{waited}"
+        );
+
+        drop(writer);
+        tokio::time::timeout(TEST_TIMEOUT, server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        app.shutdown().await.unwrap();
+    }
+}
