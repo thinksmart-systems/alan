@@ -362,7 +362,13 @@ pub async fn run_mcp_serve(args: McpServeArgs) -> Result<()> {
     }
     let (signal_tx, signal_rx) = oneshot::channel();
     crate::cli::rpc::spawn_signal_listener(signal_tx)?;
-    run_mcp_with_io(registry, tokio::io::stdin(), tokio::io::stdout(), signal_rx).await
+    run_mcp_with_io(
+        registry,
+        crate::cli::rpc::spawn_stdin_reader(),
+        tokio::io::stdout(),
+        signal_rx,
+    )
+    .await
 }
 
 /// Core testable MCP JSON-RPC 2.0 loop over arbitrary async byte streams.

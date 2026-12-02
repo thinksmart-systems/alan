@@ -858,3 +858,38 @@ async fn rpc_rejects_non_default_execution_targets_while_allowing_reads() {
     h.finish().await;
     app.shutdown().await.unwrap();
 }
+
+#[test]
+fn channel_stdin_reader_does_not_block_tokio_runtime_shutdown() {
+    struct BlockingRead(std::sync::mpsc::Receiver<()>);
+    impl std::io::Read for BlockingRead {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(0)
+        }
+    }
+
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut reader = super::spawn_channel_reader(BlockingRead(release_rx));
+            let mut buf = [0u8; 16];
+            let _ = tokio::time::timeout(
+                Duration::from_millis(20),
+                tokio::io::AsyncReadExt::read(&mut reader, &mut buf),
+            )
+            .await;
+        });
+        drop(rt);
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Tokio runtime shutdown must not block on idle stdin thread");
+    let _ = release_tx.send(());
+}

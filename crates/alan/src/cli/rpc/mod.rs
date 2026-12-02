@@ -375,7 +375,7 @@ pub async fn run_rpc(args: RpcArgs) -> Result<()> {
             target,
             None,
             ready,
-            tokio::io::stdin(),
+            spawn_stdin_reader(),
             tokio::io::stdout(),
             signal_rx,
         )
@@ -419,7 +419,7 @@ pub async fn run_rpc(args: RpcArgs) -> Result<()> {
         target,
         boot_ceiling,
         ready,
-        tokio::io::stdin(),
+        spawn_stdin_reader(),
         tokio::io::stdout(),
         signal_rx,
     )
@@ -441,6 +441,85 @@ pub async fn run_rpc(args: RpcArgs) -> Result<()> {
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SIGNAL_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// `AsyncRead` adapter fed by a detached OS thread so idle stdin never blocks runtime shutdown.
+pub(crate) struct ChannelStdinReader {
+    rx: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+impl AsyncRead for ChannelStdinReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if self.offset < self.pending.len() {
+            let avail = &self.pending[self.offset..];
+            let n = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            self.offset += n;
+            if self.offset >= self.pending.len() {
+                self.pending.clear();
+                self.offset = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+        match self.rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(Ok(chunk))) => {
+                let n = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..n]);
+                if n < chunk.len() {
+                    self.pending = chunk;
+                    self.offset = n;
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Some(Err(err))) => std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+/// Bridge a blocking `std::io::Read` onto a detached OS thread outside Tokio's blocking pool.
+pub(crate) fn spawn_channel_reader<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+) -> ChannelStdinReader {
+    let (tx, rx) = mpsc::channel(32);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match std::io::Read::read(&mut reader, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err));
+                    break;
+                }
+            }
+        }
+    });
+    ChannelStdinReader {
+        rx,
+        pending: Vec::new(),
+        offset: 0,
+    }
+}
+
+/// Spawn a cancellable stdin reader for stdio servers (`alan rpc`, `alan mcp-serve`).
+pub(crate) fn spawn_stdin_reader() -> ChannelStdinReader {
+    spawn_channel_reader(std::io::stdin())
+}
 
 /// Spawn a background task draining LF-delimited frames to `writer`.
 pub(crate) fn spawn_line_writer<W>(
