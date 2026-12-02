@@ -212,25 +212,25 @@ pub(crate) fn tool_definitions() -> Value {
 }
 
 /// Build MCP `resources/list` entries for all active instances.
-pub(crate) fn list_resources_for_instances(instance_ids: &[String]) -> Vec<Value> {
+pub(crate) fn list_resources_for_instances(instances: &[(String, String)]) -> Vec<Value> {
     let mut resources = Vec::new();
-    for id in instance_ids {
+    for (id, default_target) in instances {
         resources.push(json!({
-            "uri": format!("alan://{id}/agent/root/machine/ui/activity"),
+            "uri": format!("alan://{id}{default_target}/machine/ui/activity"),
             "name": format!("{id}:activity"),
-            "description": "Live Root Agent UI activity snapshot",
+            "description": "Live target Agent UI activity snapshot",
             "mimeType": "application/json",
         }));
         resources.push(json!({
-            "uri": format!("alan://{id}/agent/root/machine/ui/plan"),
+            "uri": format!("alan://{id}{default_target}/machine/ui/plan"),
             "name": format!("{id}:plan"),
-            "description": "Live Root Agent UI plan snapshot",
+            "description": "Live target Agent UI plan snapshot",
             "mimeType": "application/json",
         }));
         resources.push(json!({
-            "uri": format!("alan://{id}/agent/root/machine/tape"),
+            "uri": format!("alan://{id}{default_target}/machine/tape"),
             "name": format!("{id}:tape"),
-            "description": "Root Agent append-only JSONL tape",
+            "description": "Target Agent append-only JSONL tape",
             "mimeType": "application/x-ndjson",
         }));
         resources.push(json!({

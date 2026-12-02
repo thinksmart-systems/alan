@@ -150,22 +150,30 @@ async fn call_tool<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + U
     parse_tool_payload(&recv_rpc(reader).await)
 }
 
-#[tokio::test]
-async fn mcp_initialize_tools_list_and_fail_closed_guardrails() {
-    let registry = Arc::new(McpRegistry::new());
+fn spawn_mcp_io(
+    registry: &Arc<McpRegistry>,
+) -> (
+    tokio::io::DuplexStream,
+    BufReader<tokio::io::DuplexStream>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
     let (client_in, server_in) = tokio::io::duplex(64 * 1024);
     let (server_out, client_out) = tokio::io::duplex(64 * 1024);
-    let (_sig_tx, sig_rx) = oneshot::channel();
-
-    let server_task = tokio::spawn(run_mcp_with_io(
-        Arc::clone(&registry),
+    let (sig_tx, sig_rx) = oneshot::channel();
+    let task = tokio::spawn(run_mcp_with_io(
+        Arc::clone(registry),
         server_in,
         server_out,
         sig_rx,
     ));
+    (client_in, BufReader::new(client_out), sig_tx, task)
+}
 
-    let mut writer = client_in;
-    let mut reader = BufReader::new(client_out);
+#[tokio::test]
+async fn mcp_initialize_tools_list_and_fail_closed_guardrails() {
+    let registry = Arc::new(McpRegistry::new());
+    let (mut writer, mut reader, _sig_tx, server_task) = spawn_mcp_io(&registry);
 
     // 1. initialize
     send_rpc(
@@ -297,18 +305,7 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
     });
 
     let registry = Arc::new(McpRegistry::new());
-    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
-    let (_sig_tx, sig_rx) = oneshot::channel();
-    let server_task = tokio::spawn(run_mcp_with_io(
-        Arc::clone(&registry),
-        server_in,
-        server_out,
-        sig_rx,
-    ));
-
-    let mut writer = client_in;
-    let mut reader = BufReader::new(client_out);
+    let (mut writer, mut reader, _sig_tx, server_task) = spawn_mcp_io(&registry);
 
     // 1. Attach via alan_start(attach_runtime_dir)
     let (started, is_err) = call_tool(
@@ -465,18 +462,7 @@ async fn mcp_yield_respond_yield_and_posture_ceiling_enforced() {
         )
         .await;
 
-    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
-    let (_sig_tx, sig_rx) = oneshot::channel();
-    let server_task = tokio::spawn(run_mcp_with_io(
-        Arc::clone(&registry),
-        server_in,
-        server_out,
-        sig_rx,
-    ));
-
-    let mut writer = client_in;
-    let mut reader = BufReader::new(client_out);
+    let (mut writer, mut reader, _sig_tx, server_task) = spawn_mcp_io(&registry);
 
     // Exceeding boot ceiling Governed -> confined-smart fails closed.
     let (_, is_err) = call_tool(
@@ -568,18 +554,7 @@ async fn mcp_turn_finished_followed_by_second_submit_ignores_stale_settled() {
         )
         .await;
 
-    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
-    let (_sig_tx, sig_rx) = oneshot::channel();
-    let server_task = tokio::spawn(run_mcp_with_io(
-        Arc::clone(&registry),
-        server_in,
-        server_out,
-        sig_rx,
-    ));
-
-    let mut writer = client_in;
-    let mut reader = BufReader::new(client_out);
+    let (mut writer, mut reader, _sig_tx, server_task) = spawn_mcp_io(&registry);
 
     let (_, is_err) = call_tool(
         &mut writer,
@@ -694,7 +669,7 @@ async fn mcp_eof_and_signal_cancel_pending_wait_promptly() {
             .expect("MCP server should shut down promptly without waiting 60s")
             .unwrap()
             .unwrap();
-        assert!(registry.instance_ids().is_empty());
+        assert!(registry.instance_targets().is_empty());
         app.shutdown().await.unwrap();
     }
 }
@@ -760,18 +735,7 @@ async fn mcp_attach_ignores_already_resolved_historical_yield() {
         )
         .await;
 
-    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
-    let (_sig_tx, sig_rx) = oneshot::channel();
-    let server_task = tokio::spawn(run_mcp_with_io(
-        Arc::clone(&registry),
-        server_in,
-        server_out,
-        sig_rx,
-    ));
-
-    let mut writer = client_in;
-    let mut reader = BufReader::new(client_out);
+    let (mut writer, mut reader, _sig_tx, server_task) = spawn_mcp_io(&registry);
 
     let (_, is_err) = call_tool(
         &mut writer,
@@ -908,4 +872,87 @@ async fn mcp_wait_surfaces_failed_turn_status_and_error() {
             .unwrap();
         app.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn mcp_attach_returns_agent_root_pid_and_honors_default_target() {
+    let provider = MockLlmProvider::new().with_responses(vec![mock_text("pid-target-reply")]);
+    let cfg = AgentProcessConfig {
+        trust_posture: TrustPosture::Governed,
+        ..Default::default()
+    };
+    let runtime = tempfile::tempdir().unwrap();
+    let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).unwrap();
+    let host = AlanOsHost::boot(
+        HostBootConfig::ephemeral(cfg, LlmClient::new(provider), ToolRegistry::new()),
+        paths,
+    )
+    .await
+    .unwrap();
+    let expected_root_pid = host.root_pid().0;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let host_task = tokio::spawn(async move {
+        host.serve_until(async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let target = format!("/agent/{expected_root_pid}");
+    let registry = Arc::new(McpRegistry::new());
+    let attached = registry
+        .attach_instance(
+            "default".into(),
+            runtime.path().to_path_buf(),
+            &target,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(attached["root_pid"], expected_root_pid);
+
+    let (mut writer, mut reader, _sig_tx, server_task) = spawn_mcp_io(&registry);
+
+    send_rpc(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/list" }),
+    )
+    .await;
+    let res_list = recv_rpc(&mut reader).await;
+    let uris: Vec<&str> = res_list["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert!(uris.contains(&format!("alan://default{target}/machine/ui/activity").as_str()));
+
+    let (sub, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        2,
+        "alan_submit",
+        json!({ "instance_id": "default", "prompt": "hi" }),
+    )
+    .await;
+    assert!(!is_err && sub["target"] == target);
+
+    let (waited, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        3,
+        "alan_wait",
+        json!({ "instance_id": "default", "until": "settled", "timeout_ms": 15000 }),
+    )
+    .await;
+    assert!(!is_err && waited["answer"] == "pid-target-reply");
+
+    drop(writer);
+    tokio::time::timeout(TEST_TIMEOUT, server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = shutdown_tx.send(());
+    host_task.await.unwrap().unwrap();
 }

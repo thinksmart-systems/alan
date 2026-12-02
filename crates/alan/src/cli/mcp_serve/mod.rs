@@ -50,6 +50,7 @@ pub struct McpServeArgs {
 pub(crate) struct McpInstance {
     pub(crate) runtime_dir: PathBuf,
     pub(crate) owned: bool,
+    pub(crate) default_target: String,
     pub(crate) boot_ceiling: Option<TrustPosture>,
     pub(crate) shell: Shell,
     pub(crate) reified_mount: StdMutex<Option<ReifiedMountHandle>>,
@@ -65,6 +66,10 @@ impl McpInstance {
             "ALAN_INSTANCE_RUNTIME_DIR={} alan attach",
             self.runtime_dir.display()
         )
+    }
+
+    pub(crate) fn resolve_target(&self, explicit: Option<&str>) -> Result<String> {
+        validate_agent_target(explicit.unwrap_or(&self.default_target))
     }
 
     pub(crate) async fn ensure_collector(&self, target: &str) -> Result<Arc<EventCollector>> {
@@ -97,16 +102,16 @@ impl McpRegistry {
         Self::default()
     }
 
-    pub(crate) fn instance_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
+    pub(crate) fn instance_targets(&self) -> Vec<(String, String)> {
+        let mut entries: Vec<(String, String)> = self
             .instances
             .lock()
             .expect("registry poisoned")
-            .keys()
-            .cloned()
+            .iter()
+            .map(|(id, inst)| (id.clone(), inst.default_target.clone()))
             .collect();
-        ids.sort();
-        ids
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
     }
 
     pub(crate) fn get(&self, instance_id: &str) -> Result<Arc<McpInstance>> {
@@ -172,6 +177,7 @@ impl McpRegistry {
         let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
         let attachment = LocalAttachment::new(paths.clone()).connect().await?;
         let shell = Shell::new(attachment.root.clone());
+        let root_pid = resolve_root_agent_pid(&shell).await?;
         let stream = EmbedEventStream::open(shell.clone(), target.clone()).await?;
         let collector = EventCollector::start(stream);
         let reified_mount = match reify_ro {
@@ -190,6 +196,7 @@ impl McpRegistry {
         let inst = Arc::new(McpInstance {
             runtime_dir: runtime_dir.clone(),
             owned: false,
+            default_target: target.clone(),
             boot_ceiling: None,
             shell,
             reified_mount: StdMutex::new(reified_mount),
@@ -205,7 +212,7 @@ impl McpRegistry {
             "boot_id": attachment.boot_id.to_string(),
             "runtime_dir": runtime_dir.display().to_string(),
             "socket": paths.socket.display().to_string(),
-            "root_pid": attachment.status.pid,
+            "root_pid": root_pid,
             "attach_cmd": attach_cmd,
         });
         if let Some(mount) = reified_str {
@@ -235,7 +242,27 @@ impl McpRegistry {
         shell: Shell,
         boot_ceiling: Option<TrustPosture>,
     ) {
-        let stream = EmbedEventStream::open(shell.clone(), "/agent/root".to_string())
+        self.insert_test_instance_with_target(
+            instance_id,
+            runtime_dir,
+            shell,
+            boot_ceiling,
+            "/agent/root",
+        )
+        .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_test_instance_with_target(
+        &self,
+        instance_id: &str,
+        runtime_dir: PathBuf,
+        shell: Shell,
+        boot_ceiling: Option<TrustPosture>,
+        default_target: &str,
+    ) {
+        let target = validate_agent_target(default_target).unwrap();
+        let stream = EmbedEventStream::open(shell.clone(), target.clone())
             .await
             .unwrap();
         let collector = EventCollector::start(stream);
@@ -244,16 +271,43 @@ impl McpRegistry {
             Arc::new(McpInstance {
                 runtime_dir,
                 owned: false,
+                default_target: target.clone(),
                 boot_ceiling,
                 shell,
                 reified_mount: StdMutex::new(None),
                 host_shutdown: StdMutex::new(None),
                 host_task: StdMutex::new(None),
                 temp_runtime_dir: StdMutex::new(None),
-                collectors: StdMutex::new(HashMap::from([("/agent/root".to_string(), collector)])),
+                collectors: StdMutex::new(HashMap::from([(target, collector)])),
             }),
         );
     }
+}
+
+/// Resolve the Root Agent Process `alan9` PID from the mounted `/agent` namespace.
+async fn resolve_root_agent_pid(shell: &Shell) -> Result<u64> {
+    let root_stat = shell
+        .stat("/agent/root")
+        .await
+        .map_err(|code| anyhow::anyhow!("stat `/agent/root` failed: {code:?}"))?;
+    let entries = shell
+        .ls("/agent")
+        .await
+        .map_err(|code| anyhow::anyhow!("list `/agent` failed: {code:?}"))?;
+    for entry in entries {
+        if entry == "root" {
+            continue;
+        }
+        let Ok(pid) = entry.parse::<u64>() else {
+            continue;
+        };
+        if let Ok(stat) = shell.stat(&format!("/agent/{entry}")).await
+            && stat.qid.path == root_stat.qid.path
+        {
+            return Ok(pid);
+        }
+    }
+    bail!("could not resolve Root Agent Process PID from `/agent`")
 }
 
 pub(crate) async fn stop_instance_arc(inst: Arc<McpInstance>) -> Result<()> {
@@ -445,7 +499,7 @@ async fn handle_jsonrpc_bytes(
         "tools/call" => handle_tools_call(registry, id, params, cancel_rx).await,
         "resources/list" => JsonRpcResponse::ok(
             id,
-            json!({ "resources": list_resources_for_instances(&registry.instance_ids()) }),
+            json!({ "resources": list_resources_for_instances(&registry.instance_targets()) }),
         ),
         "resources/read" => handle_resources_read(registry, id, params).await,
         other => JsonRpcResponse::err(id, METHOD_NOT_FOUND, format!("method not found: `{other}`")),

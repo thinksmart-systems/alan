@@ -16,8 +16,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::cli::rpc::handler::{
-    enforce_posture_ceiling, parse_confined_posture, read_bounded_ap_file, validate_agent_target,
-    validate_ns_path,
+    enforce_posture_ceiling, parse_confined_posture, read_bounded_ap_file, validate_ns_path,
 };
 use crate::cli::rpc::{OwnedHostHandle, boot_owned_host_instance, generated_runtime_dir};
 use crate::cli::trust::{ResolvedBareTrustOptions, parse_fileserver_cli_spec};
@@ -219,6 +218,7 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
     let inst = Arc::new(McpInstance {
         runtime_dir: runtime_dir.clone(),
         owned: true,
+        default_target: "/agent/root".to_string(),
         boot_ceiling: Some(posture),
         shell: owned.shell,
         reified_mount: StdMutex::new(owned.reified_mount),
@@ -261,7 +261,7 @@ struct AlanSubmitArgs {
 async fn tool_submit(registry: &McpRegistry, args: Value) -> Result<Value> {
     let args: AlanSubmitArgs = serde_json::from_value(args)?;
     let inst = registry.get(&args.instance_id)?;
-    let target = validate_agent_target(args.target.as_deref().unwrap_or("/agent/root"))?;
+    let target = inst.resolve_target(args.target.as_deref())?;
     let collector = inst.ensure_collector(&target).await?;
     let mode = match args.mode.as_deref().unwrap_or("follow_up") {
         "steer" => InputMode::Steer,
@@ -308,7 +308,7 @@ async fn tool_wait(
 ) -> Result<Value> {
     let args: AlanWaitArgs = serde_json::from_value(args)?;
     let inst = registry.get(&args.instance_id)?;
-    let target = validate_agent_target(args.target.as_deref().unwrap_or("/agent/root"))?;
+    let target = inst.resolve_target(args.target.as_deref())?;
     let until = args.until.as_deref().unwrap_or("settled");
     ensure!(
         matches!(until, "settled" | "yield" | "turn_finished"),
@@ -403,7 +403,7 @@ async fn tool_respond_yield(registry: &McpRegistry, args: Value) -> Result<Value
         "invalid `request_id`"
     );
     let inst = registry.get(&args.instance_id)?;
-    let target = validate_agent_target(args.target.as_deref().unwrap_or("/agent/root"))?;
+    let target = inst.resolve_target(args.target.as_deref())?;
     let encoded = match &args.response {
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other)?,
@@ -493,7 +493,7 @@ fn build_ctl_command(
 async fn tool_control(registry: &McpRegistry, raw_args: Value) -> Result<Value> {
     let args: AlanControlArgs = serde_json::from_value(raw_args)?;
     let inst = registry.get(&args.instance_id)?;
-    let target = validate_agent_target(args.target.as_deref().unwrap_or("/agent/root"))?;
+    let target = inst.resolve_target(args.target.as_deref())?;
     let ctl_id = Uuid::new_v4().to_string();
     let command = build_ctl_command(&args.verb, args.args.as_ref(), &ctl_id, inst.boot_ceiling)?;
     let collector = inst.ensure_collector(&target).await?;
