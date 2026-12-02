@@ -331,24 +331,29 @@ where
         Ok::<(), std::io::Error>(())
     });
 
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let mut in_flight = JoinSet::new();
     let mut stdin_buf = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut signaled = false;
     let loop_result: Result<()> = loop {
         while let Some(frame) = split_lf_frame(&mut stdin_buf) {
             if frame.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
-            spawn_jsonrpc_frame(&registry, &write_tx, &mut in_flight, &frame);
+            spawn_jsonrpc_frame(&registry, &write_tx, &mut in_flight, &frame, &cancel_rx);
         }
         tokio::select! {
-            _ = &mut shutdown_rx => break Ok(()),
+            _ = &mut shutdown_rx => {
+                signaled = true;
+                break Ok(());
+            }
             Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
             read_res = reader.read(&mut chunk) => match read_res {
                 Ok(0) => {
                     if !stdin_buf.is_empty() && !stdin_buf.iter().all(|b| b.is_ascii_whitespace()) {
                         if stdin_buf.last() == Some(&b'\r') { stdin_buf.pop(); }
-                        spawn_jsonrpc_frame(&registry, &write_tx, &mut in_flight, &stdin_buf);
+                        spawn_jsonrpc_frame(&registry, &write_tx, &mut in_flight, &stdin_buf, &cancel_rx);
                     }
                     break Ok(());
                 }
@@ -357,7 +362,20 @@ where
             }
         }
     };
-    while in_flight.join_next().await.is_some() {}
+    let _ = cancel_tx.send(true);
+    if signaled {
+        in_flight.abort_all();
+        while in_flight.join_next().await.is_some() {}
+    } else {
+        let drain = async { while in_flight.join_next().await.is_some() {} };
+        if tokio::time::timeout(std::time::Duration::from_secs(2), drain)
+            .await
+            .is_err()
+        {
+            in_flight.abort_all();
+            while in_flight.join_next().await.is_some() {}
+        }
+    }
     registry.shutdown_all().await;
     drop(write_tx);
     writer_task
@@ -372,10 +390,16 @@ fn spawn_jsonrpc_frame(
     write_tx: &mpsc::Sender<Vec<u8>>,
     in_flight: &mut JoinSet<()>,
     raw: &[u8],
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
 ) {
-    let (reg, tx, owned_raw) = (Arc::clone(registry), write_tx.clone(), raw.to_vec());
+    let (reg, tx, owned_raw, cancel) = (
+        Arc::clone(registry),
+        write_tx.clone(),
+        raw.to_vec(),
+        cancel_rx.clone(),
+    );
     in_flight.spawn(async move {
-        if let Some(resp) = handle_jsonrpc_bytes(&reg, &owned_raw).await
+        if let Some(resp) = handle_jsonrpc_bytes(&reg, &owned_raw, cancel).await
             && let Ok(line) = encode_lf_jsonl_line(&resp)
         {
             let _ = tx.send(line).await;
@@ -383,7 +407,11 @@ fn spawn_jsonrpc_frame(
     });
 }
 
-async fn handle_jsonrpc_bytes(registry: &McpRegistry, raw: &[u8]) -> Option<JsonRpcResponse> {
+async fn handle_jsonrpc_bytes(
+    registry: &McpRegistry,
+    raw: &[u8],
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> Option<JsonRpcResponse> {
     let text = match std::str::from_utf8(raw) {
         Ok(text) => text,
         Err(err) => {
@@ -425,7 +453,7 @@ async fn handle_jsonrpc_bytes(registry: &McpRegistry, raw: &[u8]) -> Option<Json
         "initialize" => JsonRpcResponse::ok(id, initialize_result()),
         "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => JsonRpcResponse::ok(id, tool_definitions()),
-        "tools/call" => handle_tools_call(registry, id, params).await,
+        "tools/call" => handle_tools_call(registry, id, params, cancel_rx).await,
         "resources/list" => JsonRpcResponse::ok(
             id,
             json!({ "resources": list_resources_for_instances(&registry.instance_ids()) }),
@@ -442,7 +470,12 @@ struct ToolsCallParams {
     arguments: Option<Value>,
 }
 
-async fn handle_tools_call(registry: &McpRegistry, id: Value, params: Value) -> JsonRpcResponse {
+async fn handle_tools_call(
+    registry: &McpRegistry,
+    id: Value,
+    params: Value,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> JsonRpcResponse {
     let parsed: ToolsCallParams = match serde_json::from_value(params) {
         Ok(p) => p,
         Err(err) => {
@@ -455,6 +488,7 @@ async fn handle_tools_call(registry: &McpRegistry, id: Value, params: Value) -> 
             registry,
             &parsed.name,
             parsed.arguments.unwrap_or_else(|| json!({})),
+            cancel_rx,
         )
         .await,
     )

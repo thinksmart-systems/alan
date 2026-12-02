@@ -248,6 +248,7 @@ pub(crate) struct EventBuffer {
     pub(crate) events: Vec<EmbedEvent>,
     pub(crate) wait_cursor: usize,
     pub(crate) closed: bool,
+    pub(crate) pending_submissions: Vec<String>,
 }
 
 /// Non-blocking shared buffer fed by a background `EmbedEventStream` task.
@@ -298,6 +299,14 @@ impl EventCollector {
         collector
     }
 
+    pub(crate) fn record_submission(&self, submission_id: String) {
+        self.buffer
+            .lock()
+            .expect("event buffer poisoned")
+            .pending_submissions
+            .push(submission_id);
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.buffer
             .lock()
@@ -340,7 +349,19 @@ pub(crate) fn scan_wait_events(
         let ev = &buffer.events[buffer.wait_cursor];
         buffer.wait_cursor += 1;
         match ev {
-            EmbedEvent::TextDelta { chunk, .. } => acc.answer.push_str(chunk),
+            EmbedEvent::TextDelta {
+                submission_id,
+                chunk,
+                ..
+            } => {
+                if buffer.pending_submissions.is_empty()
+                    || submission_id
+                        .as_ref()
+                        .is_none_or(|id| buffer.pending_submissions.iter().any(|p| p == id))
+                {
+                    acc.answer.push_str(chunk);
+                }
+            }
             EmbedEvent::ToolStarted {
                 call_id,
                 name,
@@ -385,12 +406,31 @@ pub(crate) fn scan_wait_events(
             EmbedEvent::YieldResolved { request_id, .. } => {
                 acc.pending_yields.remove(request_id);
             }
-            EmbedEvent::Usage { usage, .. } => acc.usage = Some(usage.clone()),
-            EmbedEvent::TurnFinished { .. } if until == "turn_finished" => {
-                acc.stop_reason = Some("turn_finished");
-                return true;
+            EmbedEvent::Usage {
+                submission_id,
+                usage,
+            } => {
+                if buffer.pending_submissions.is_empty()
+                    || submission_id
+                        .as_ref()
+                        .is_none_or(|id| buffer.pending_submissions.iter().any(|p| p == id))
+                {
+                    acc.usage = Some(usage.clone());
+                }
             }
-            EmbedEvent::AgentSettled { quiesced: true, .. } => {
+            EmbedEvent::TurnFinished { submission_id, .. } => {
+                let had_pending = !buffer.pending_submissions.is_empty();
+                let before = buffer.pending_submissions.len();
+                buffer.pending_submissions.retain(|id| id != submission_id);
+                let matched = buffer.pending_submissions.len() != before;
+                if until == "turn_finished" && (!had_pending || matched) {
+                    acc.stop_reason = Some("turn_finished");
+                    return true;
+                }
+            }
+            EmbedEvent::AgentSettled { quiesced: true, .. }
+                if buffer.pending_submissions.is_empty() =>
+            {
                 acc.stop_reason = Some("settled");
                 return true;
             }

@@ -584,3 +584,172 @@ async fn rpc_real_yield_and_respond_yield_flow() {
     h.finish().await;
     app.shutdown().await.unwrap();
 }
+
+struct LiteralMemRecallFs {
+    fids: std::sync::Mutex<std::collections::HashMap<alan_ap::Fid, Option<String>>>,
+}
+
+impl LiteralMemRecallFs {
+    fn new() -> Self {
+        Self {
+            fids: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl alan_ap::FileServer for LiteralMemRecallFs {
+    async fn walk(
+        &self,
+        fid: alan_ap::Fid,
+        newfid: alan_ap::Fid,
+        names: &[String],
+    ) -> Result<alan_ap::Qid, alan_ap::ErrorCode> {
+        let mut fids = self.fids.lock().unwrap();
+        let state = if fid == alan_ap::Fid::ROOT && names == ["recall"] {
+            None
+        } else if fid == alan_ap::Fid::ROOT && names.len() == 2 && names[0] == "recall" {
+            Some(names[1].clone())
+        } else if matches!(fids.get(&fid), Some(None)) && names.len() == 1 {
+            Some(names[0].clone())
+        } else {
+            return Err(alan_ap::ErrorCode::NotFound);
+        };
+        let kind = if state.is_some() {
+            alan_ap::FileKind::File
+        } else {
+            alan_ap::FileKind::Dir
+        };
+        fids.insert(newfid, state);
+        Ok(alan_ap::Qid {
+            kind,
+            path: newfid.0,
+            version: 1,
+        })
+    }
+
+    async fn open(
+        &self,
+        _fid: alan_ap::Fid,
+        _mode: alan_ap::OpenMode,
+    ) -> Result<alan_ap::Qid, alan_ap::ErrorCode> {
+        Ok(alan_ap::Qid {
+            kind: alan_ap::FileKind::File,
+            path: 1,
+            version: 1,
+        })
+    }
+
+    async fn read(
+        &self,
+        fid: alan_ap::Fid,
+        offset: alan_ap::Offset,
+        count: u32,
+    ) -> Result<Vec<u8>, alan_ap::ErrorCode> {
+        let fids = self.fids.lock().unwrap();
+        let Some(Some(query)) = fids.get(&fid) else {
+            return Err(alan_ap::ErrorCode::NotFound);
+        };
+        let bytes = serde_json::to_vec(&json!({ "query": query, "hits": [query] })).unwrap();
+        let start = usize::try_from(offset)
+            .unwrap_or(bytes.len())
+            .min(bytes.len());
+        let end = start.saturating_add(count as usize).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
+    async fn write(
+        &self,
+        _fid: alan_ap::Fid,
+        _offset: alan_ap::Offset,
+        _data: &[u8],
+    ) -> Result<u32, alan_ap::ErrorCode> {
+        Err(alan_ap::ErrorCode::NoAccess)
+    }
+
+    async fn stat(&self, fid: alan_ap::Fid) -> Result<alan_ap::Stat, alan_ap::ErrorCode> {
+        let fids = self.fids.lock().unwrap();
+        let Some(Some(query)) = fids.get(&fid) else {
+            return Err(alan_ap::ErrorCode::NotFound);
+        };
+        let len = serde_json::to_vec(&json!({ "query": query, "hits": [query] }))
+            .unwrap()
+            .len() as u64;
+        Ok(alan_ap::Stat {
+            name: query.clone(),
+            qid: alan_ap::Qid {
+                kind: alan_ap::FileKind::File,
+                path: fid.0,
+                version: 1,
+            },
+            length: len,
+            executable: false,
+            writable: false,
+        })
+    }
+
+    async fn create(
+        &self,
+        _fid: alan_ap::Fid,
+        _newfid: alan_ap::Fid,
+        _name: &str,
+        _kind: alan_ap::FileKind,
+    ) -> Result<alan_ap::Qid, alan_ap::ErrorCode> {
+        Err(alan_ap::ErrorCode::NoAccess)
+    }
+
+    async fn remove(&self, _fid: alan_ap::Fid) -> Result<(), alan_ap::ErrorCode> {
+        Err(alan_ap::ErrorCode::NoAccess)
+    }
+
+    async fn clunk(&self, fid: alan_ap::Fid) -> Result<(), alan_ap::ErrorCode> {
+        self.fids.lock().unwrap().remove(&fid);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn rpc_memory_recall_preserves_literal_non_ascii_and_spaces() {
+    let app = EmbeddedAlan::boot(EmbeddedConfig::ephemeral(LlmSource::Client(
+        LlmClient::new(MockLlmProvider::new()),
+    )))
+    .await
+    .unwrap();
+
+    let mut ns = alan_kernel::Namespace::new();
+    ns.mount("/", app.root_transport(), alan_kernel::Access::ReadWrite);
+    ns.mount(
+        "/mnt/mem",
+        alan_ap::InProcessTransport::new(Arc::new(LiteralMemRecallFs::new())),
+        alan_kernel::Access::ReadOnly,
+    );
+    let shell = Shell::new(alan_ap::InProcessTransport::new(Arc::new(
+        alan_kernel::MountFs::new(ns),
+    )));
+
+    let ready = test_ready_frame(
+        "owner",
+        "/tmp/rpc-mem".into(),
+        "/tmp/rpc-mem/Alan OS/namespace.ap.sock".into(),
+        Some(app.boot_id().to_string()),
+        None,
+    );
+    let mut h = RpcHarness::spawn(shell, Some(TrustPosture::Governed), ready);
+    assert_eq!(h.read().await["type"], "instance_ready");
+
+    let ok = h
+        .req("mem-1", "memory_recall", json!({ "query": "项目 架构" }))
+        .await;
+    assert_eq!(ok["success"], true, "{ok}");
+    assert_eq!(ok["data"]["query"], "项目 架构");
+    assert_eq!(ok["data"]["path"], "/mnt/mem/recall/项目 架构");
+    assert_eq!(ok["data"]["result"]["hits"], json!(["项目 架构"]));
+
+    let bad = h
+        .req("mem-2", "memory_recall", json!({ "query": "a/b" }))
+        .await;
+    assert_eq!(bad["success"], false);
+
+    h.finish().await;
+    app.shutdown().await.unwrap();
+}

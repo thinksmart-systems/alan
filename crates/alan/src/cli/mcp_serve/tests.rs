@@ -545,3 +545,156 @@ async fn mcp_yield_respond_yield_and_posture_ceiling_enforced() {
         .unwrap();
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn mcp_turn_finished_followed_by_second_submit_ignores_stale_settled() {
+    let provider = MockLlmProvider::new().with_responses(vec![
+        mock_text("first-turn-answer"),
+        mock_text("second-turn-answer"),
+    ]);
+    let app = EmbeddedAlan::boot(EmbeddedConfig::ephemeral(LlmSource::Client(
+        LlmClient::new(provider),
+    )))
+    .await
+    .unwrap();
+
+    let registry = Arc::new(McpRegistry::new());
+    registry
+        .insert_test_instance(
+            "inst-stale",
+            std::path::PathBuf::from("/tmp/test-inst-stale"),
+            app.shell(),
+            Some(TrustPosture::Governed),
+        )
+        .await;
+
+    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let (_sig_tx, sig_rx) = oneshot::channel();
+    let server_task = tokio::spawn(run_mcp_with_io(
+        Arc::clone(&registry),
+        server_in,
+        server_out,
+        sig_rx,
+    ));
+
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out);
+
+    let (_, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        1,
+        "alan_submit",
+        json!({ "instance_id": "inst-stale", "prompt": "turn one" }),
+    )
+    .await;
+    assert!(!is_err);
+
+    // Wait only until turn_finished so turn 1's AgentSettled arrives afterward into the shared buffer.
+    let (first, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        2,
+        "alan_wait",
+        json!({ "instance_id": "inst-stale", "until": "turn_finished", "timeout_ms": 15000 }),
+    )
+    .await;
+    assert!(!is_err, "{first}");
+    assert_eq!(first["status"], "turn_finished");
+    assert_eq!(first["answer"], "first-turn-answer");
+
+    // Let turn 1's AgentSettled get buffered before submitting turn 2.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (_, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        3,
+        "alan_submit",
+        json!({ "instance_id": "inst-stale", "prompt": "turn two" }),
+    )
+    .await;
+    assert!(!is_err);
+
+    let (second, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        4,
+        "alan_wait",
+        json!({ "instance_id": "inst-stale", "until": "settled", "timeout_ms": 15000 }),
+    )
+    .await;
+    assert!(!is_err, "{second}");
+    assert_eq!(second["status"], "settled");
+    assert_eq!(second["answer"], "second-turn-answer");
+
+    drop(writer);
+    tokio::time::timeout(TEST_TIMEOUT, server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_eof_and_signal_cancel_pending_wait_promptly() {
+    for use_signal in [false, true] {
+        let app = EmbeddedAlan::boot(EmbeddedConfig::ephemeral(LlmSource::Client(
+            LlmClient::new(MockLlmProvider::new()),
+        )))
+        .await
+        .unwrap();
+
+        let registry = Arc::new(McpRegistry::new());
+        registry
+            .insert_test_instance(
+                "inst-cancel",
+                std::path::PathBuf::from("/tmp/test-inst-cancel"),
+                app.shell(),
+                Some(TrustPosture::Governed),
+            )
+            .await;
+
+        let (mut writer, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, _client_out) = tokio::io::duplex(64 * 1024);
+        let (sig_tx, sig_rx) = oneshot::channel();
+        let server_task = tokio::spawn(run_mcp_with_io(
+            Arc::clone(&registry),
+            server_in,
+            server_out,
+            sig_rx,
+        ));
+
+        // Issue a 60s wait while the agent is idle so it blocks in tool_wait.
+        send_rpc(
+            &mut writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "alan_wait",
+                    "arguments": { "instance_id": "inst-cancel", "until": "settled", "timeout_ms": 60000 }
+                }
+            }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        if use_signal {
+            let _ = sig_tx.send(());
+        } else {
+            drop(writer);
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("MCP server should shut down promptly without waiting 60s")
+            .unwrap()
+            .unwrap();
+        assert!(registry.instance_ids().is_empty());
+        app.shutdown().await.unwrap();
+    }
+}

@@ -34,11 +34,12 @@ pub(crate) async fn dispatch_tool_call(
     registry: &McpRegistry,
     name: &str,
     arguments: Value,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Value {
     let outcome = match name {
         "alan_start" => tool_start(registry, arguments).await,
         "alan_submit" => tool_submit(registry, arguments).await,
-        "alan_wait" => tool_wait(registry, arguments).await,
+        "alan_wait" => tool_wait(registry, arguments, cancel_rx).await,
         "alan_respond_yield" => tool_respond_yield(registry, arguments).await,
         "alan_control" => tool_control(registry, arguments).await,
         "alan_inspect" => tool_inspect(registry, arguments).await,
@@ -254,7 +255,7 @@ async fn tool_submit(registry: &McpRegistry, args: Value) -> Result<Value> {
     let args: AlanSubmitArgs = serde_json::from_value(args)?;
     let inst = registry.get(&args.instance_id)?;
     let target = validate_agent_target(args.target.as_deref().unwrap_or("/agent/root"))?;
-    let _ = inst.ensure_collector(&target).await?;
+    let collector = inst.ensure_collector(&target).await?;
     let mode = match args.mode.as_deref().unwrap_or("follow_up") {
         "steer" => InputMode::Steer,
         "follow_up" => InputMode::FollowUp,
@@ -277,6 +278,7 @@ async fn tool_submit(registry: &McpRegistry, args: Value) -> Result<Value> {
             args.response_schema,
         )
         .await?;
+    collector.record_submission(submission_id.clone());
     Ok(json!({ "submission_id": submission_id, "target": target }))
 }
 
@@ -292,7 +294,11 @@ struct AlanWaitArgs {
     timeout_ms: Option<u64>,
 }
 
-async fn tool_wait(registry: &McpRegistry, args: Value) -> Result<Value> {
+async fn tool_wait(
+    registry: &McpRegistry,
+    args: Value,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<Value> {
     let args: AlanWaitArgs = serde_json::from_value(args)?;
     let inst = registry.get(&args.instance_id)?;
     let target = validate_agent_target(args.target.as_deref().unwrap_or("/agent/root"))?;
@@ -306,6 +312,10 @@ async fn tool_wait(registry: &McpRegistry, args: Value) -> Result<Value> {
         + Duration::from_millis(args.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS));
     let mut acc = WaitAccumulator::default();
     loop {
+        if *cancel_rx.borrow() {
+            acc.stop_reason = Some("cancelled");
+            break;
+        }
         let notified = collector.notify.notified();
         {
             let mut guard = collector.buffer.lock().expect("event buffer poisoned");
@@ -313,9 +323,20 @@ async fn tool_wait(registry: &McpRegistry, args: Value) -> Result<Value> {
                 break;
             }
         }
-        if tokio::time::timeout_at(deadline, notified).await.is_err() {
-            acc.stop_reason = Some("timeout");
-            break;
+        tokio::select! {
+            biased;
+            res = cancel_rx.changed() => {
+                if res.is_err() || *cancel_rx.borrow() {
+                    acc.stop_reason = Some("cancelled");
+                    break;
+                }
+            }
+            wait_res = tokio::time::timeout_at(deadline, notified) => {
+                if wait_res.is_err() {
+                    acc.stop_reason = Some("timeout");
+                    break;
+                }
+            }
         }
     }
     Ok(json!({
