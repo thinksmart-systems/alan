@@ -1,5 +1,5 @@
 use super::git::{is_git_network_command, is_git_read_command};
-use super::read::{has_help_flag_before_double_dash, is_tool_query_command};
+use super::read::{is_tool_query_command, is_unambiguous_help_invocation};
 use super::wrappers::command_basename;
 use std::path::Path;
 
@@ -30,7 +30,7 @@ pub(super) fn is_write_command(fragment: &str, tokens: &[&str], raw_tokens: &[&s
         if is_git_network_command(tokens) {
             return false;
         }
-        if !is_git_read_command(tokens) && !has_help_flag_before_double_dash(tokens) {
+        if !is_git_read_command(tokens) && !is_unambiguous_help_invocation(tokens, 1) {
             return true;
         }
     }
@@ -88,8 +88,8 @@ fn is_local_verification_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
             subcommand,
             "test" | "check" | "clippy" | "build" | "fmt" | "run" | "doc"
         )
-    }) && !has_help_flag_before_double_dash(tokens))
-        || (head == "go" && pair == "test" && !has_help_flag_before_double_dash(tokens))
+    }) && !is_unambiguous_help_invocation(tokens, 1))
+        || (head == "go" && pair == "test" && !is_unambiguous_help_invocation(tokens, 3))
         || package_manager_local_script(tokens)
         || (head == "make" && matches!(pair, "test" | "check"))
         || (head == "just" && !is_tool_query_command(raw_tokens))

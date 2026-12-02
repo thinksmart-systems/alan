@@ -81,7 +81,7 @@ pub(super) fn is_safe_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool
     }
 
     if head == "git" {
-        return is_git_read_command(tokens) || has_help_flag_before_double_dash(tokens);
+        return is_git_read_command(tokens) || is_unambiguous_help_invocation(tokens, 1);
     }
 
     if matches!(head, "nsh" | "alan") {
@@ -200,25 +200,46 @@ fn is_dangerous_env_override(name: &str) -> bool {
         || lower.starts_with("git_")
 }
 
-pub(super) fn has_help_flag_before_double_dash(tokens: &[&str]) -> bool {
-    tokens
+fn is_bare_subcommand_word(token: &str) -> bool {
+    !token.is_empty()
+        && !token.starts_with('-')
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+pub(super) fn is_unambiguous_help_invocation(tokens: &[&str], max_subcommands: usize) -> bool {
+    let args: Vec<&str> = tokens
         .iter()
         .skip(1)
         .copied()
-        .take_while(|token| *token != "--")
-        .any(|token| matches!(token, "-h" | "--help"))
+        .filter(|token| !token.is_empty())
+        .collect();
+    let Some((last, prefix)) = args.split_last() else {
+        return false;
+    };
+    matches!(*last, "-h" | "--help")
+        && prefix.len() <= max_subcommands
+        && prefix.iter().all(|token| is_bare_subcommand_word(token))
 }
 
 fn is_clap_introspection_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
-    if has_help_flag_before_double_dash(tokens) {
+    if is_unambiguous_help_invocation(tokens, 3) {
         return true;
     }
-    let first_non_empty = raw_tokens
+    let raw_args: Vec<&str> = raw_tokens
         .iter()
         .skip(1)
         .copied()
-        .find(|token| !token.is_empty());
-    matches!(first_non_empty, Some("--version" | "-V" | "help"))
+        .filter(|token| !token.is_empty())
+        .collect();
+    match raw_args.as_slice() {
+        ["--version" | "-V"] => true,
+        ["help", rest @ ..] => {
+            rest.len() <= 3 && rest.iter().all(|token| is_bare_subcommand_word(token))
+        }
+        _ => false,
+    }
 }
 
 const CARGO_BUILTIN_SUBCOMMANDS: &[&str] = &[
@@ -266,15 +287,21 @@ const CARGO_BUILTIN_SUBCOMMANDS: &[&str] = &[
 fn is_cargo_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
     let subcommand = cargo_subcommand(tokens);
     match subcommand {
-        None => raw_tokens
-            .iter()
-            .skip(1)
-            .copied()
-            .take_while(|token| *token != "--")
-            .any(|token| matches!(token, "-h" | "--help" | "--version" | "-V" | "--list")),
+        None => {
+            let raw_args: Vec<&str> = raw_tokens
+                .iter()
+                .skip(1)
+                .copied()
+                .filter(|token| !token.is_empty())
+                .collect();
+            matches!(
+                raw_args.as_slice(),
+                ["-h" | "--help" | "--version" | "-V" | "--list"]
+            )
+        }
         Some("help" | "version" | "locate-project" | "read-manifest" | "verify-project") => true,
         Some("metadata") => {
-            has_help_flag_before_double_dash(tokens)
+            is_unambiguous_help_invocation(tokens, 1)
                 || tokens
                     .iter()
                     .skip(1)
@@ -283,22 +310,23 @@ fn is_cargo_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
                     .any(|token| token == "--no-deps")
         }
         Some(sub) if CARGO_BUILTIN_SUBCOMMANDS.contains(&sub) => {
-            has_help_flag_before_double_dash(tokens)
+            is_unambiguous_help_invocation(tokens, 1)
         }
         _ => false,
     }
 }
 
 fn is_rustc_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
-    if has_help_flag_before_double_dash(tokens) {
+    if is_unambiguous_help_invocation(tokens, 0) {
         return true;
     }
-    let first_non_empty = raw_tokens
+    let raw_args: Vec<&str> = raw_tokens
         .iter()
         .skip(1)
         .copied()
-        .find(|token| !token.is_empty());
-    if matches!(first_non_empty, Some("--version" | "-V" | "-vV")) {
+        .filter(|token| !token.is_empty())
+        .collect();
+    if matches!(raw_args.as_slice(), ["--version" | "-V" | "-vV"]) {
         return true;
     }
     // Pure read-only `rustc --print <query>` without source files or output flags.
@@ -412,7 +440,7 @@ fn is_flat_tool_read_query(head: &str, tokens: &[&str], raw_tokens: &[&str]) -> 
     match head {
         "npm" | "pnpm" | "yarn" | "bun" | "node" => pair == "-v",
         "go" => matches!(pair, "version" | "help"),
-        "uv" | "ruff" => has_help_flag_before_double_dash(tokens),
+        "uv" | "ruff" => is_unambiguous_help_invocation(tokens, 3),
         _ => false,
     }
 }
@@ -427,12 +455,16 @@ fn is_python_query_command(raw_tokens: &[&str]) -> bool {
 }
 
 pub(super) fn is_tool_query_command(tokens: &[&str]) -> bool {
-    tokens
+    let args: Vec<&str> = tokens
         .iter()
         .skip(1)
         .copied()
-        .find(|token| !token.is_empty())
-        .is_some_and(|arg| matches!(arg, "-h" | "--help" | "--version") || arg.starts_with("-V"))
+        .filter(|token| !token.is_empty())
+        .collect();
+    matches!(
+        args.as_slice(),
+        [arg] if matches!(*arg, "-h" | "--help" | "--version") || arg.starts_with("-V")
+    )
 }
 
 /// Read-only `openspec` subcommands. Everything else (`archive`, `init`,
@@ -453,7 +485,16 @@ const OPENSPEC_READ_SUBCOMMANDS: [&str; 11] = [
 ];
 
 fn is_openspec_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
-    if has_help_flag_before_double_dash(tokens) {
+    if is_unambiguous_help_invocation(tokens, 3) {
+        return true;
+    }
+    let raw_args: Vec<&str> = raw_tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|token| !token.is_empty())
+        .collect();
+    if matches!(raw_args.as_slice(), ["--version" | "-V"]) {
         return true;
     }
     let mut index = 1;
@@ -461,11 +502,6 @@ fn is_openspec_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
         if token.is_empty() {
             index += 1;
             continue;
-        }
-        if matches!(token, "-h" | "--help" | "--version")
-            || raw_tokens.get(index).copied() == Some("-V")
-        {
-            return true;
         }
         // An unknown leading flag could switch to a mutating mode; do not guess.
         if token.starts_with('-') {

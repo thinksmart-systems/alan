@@ -70,6 +70,14 @@ fn mutating_subcommands_and_unsafe_expansions_never_pass_as_read() {
         ("python -v script.py", ToolCapability::Unknown),
         ("rustup update", ToolCapability::Unknown),
         ("rustup target list", ToolCapability::Unknown),
+        ("git commit --allow-empty -m --help", ToolCapability::Write),
+        ("git commit -m -h", ToolCapability::Write),
+        ("nsh init --name --help", ToolCapability::Unknown),
+        ("cargo run -p --help", ToolCapability::Write),
+        ("cargo --config foo --version", ToolCapability::Unknown),
+        ("python script --help", ToolCapability::Unknown),
+        ("python -c --help", ToolCapability::Unknown),
+        ("rustc foo --help", ToolCapability::Unknown),
     ];
 
     for (cmd, expected) in non_read_cases {
@@ -92,6 +100,7 @@ fn idempotent_verification_rejects_shell_expansions_and_subshells() {
         "cat <(id)",
         "ls &",
         "LD_PRELOAD=/tmp/evil.so rg TODO src",
+        "git commit --allow-empty -m --help",
     ] {
         assert!(
             !is_idempotent_verification_command(cmd),
