@@ -281,6 +281,7 @@ mod tests {
                         last_refresh_at: None,
                     },
                 )]),
+                ..AuthStore::default()
             })
             .unwrap();
 

@@ -284,7 +284,7 @@ impl FileBackedApp {
         }
     }
 
-    /// Apply a completed `LoginControl::Submit` step result; returns `(profile, model)` when `Connected`.
+    /// Apply a completed login step and return `(profile, model)` for chat model sync.
     pub(in crate::file_backed) fn apply_login_step_result(
         &mut self,
         generation: u64,
@@ -300,7 +300,7 @@ impl FileBackedApp {
             ref message,
         }) = result
         {
-            let connected_profile = profile.trim().to_owned();
+            let decision_only = provider.eq_ignore_ascii_case("typesafe");
             let connected_model = model
                 .as_deref()
                 .map(str::trim)
@@ -309,9 +309,11 @@ impl FileBackedApp {
             let was_setup = self.login.first_run_setup;
             self.login.close();
             self.completion = None;
-            self.connection_configured = Some(true);
-            if let Some(ref m) = connected_model {
-                self.set_effective_model(Some(m.clone()));
+            if !decision_only {
+                self.connection_configured = Some(true);
+                if let Some(ref m) = connected_model {
+                    self.set_effective_model(Some(m.clone()));
+                }
             }
             self.last_input_failed = false;
             self.expected_terminal_error = None;
@@ -322,13 +324,13 @@ impl FileBackedApp {
                     .map_or_else(String::new, |m| format!(" · model {m}"));
                 format!("Connected {provider} ({profile}){model_suffix}")
             });
-            let notice = if was_setup {
+            let notice = if was_setup && !decision_only {
                 format!("Setup complete · {summary}")
             } else {
                 summary
             };
             self.notice = Some(notice.into());
-            return Some((connected_profile, connected_model));
+            return (!decision_only).then(|| (profile.trim().to_owned(), connected_model));
         }
         self.apply_login_step_result_inner(generation, result);
         None

@@ -102,6 +102,10 @@ impl ProductLlmClientFactory {
 }
 
 impl LlmClientFactory for ProductLlmClientFactory {
+    fn managed_auth_path(&self) -> Option<std::path::PathBuf> {
+        self.managed_auth.clone()
+    }
+
     fn quota_credential(
         &self,
         profile: &str,

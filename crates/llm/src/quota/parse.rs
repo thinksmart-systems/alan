@@ -77,9 +77,14 @@ pub struct CommandCodeUsage {
 /// Unknown shapes degrade to empty windows and `BalanceInfo::Unknown` so
 /// routing falls back to passive HTTP status/cooldown tracking.
 pub fn parse_commandcode_usage(value: &Value) -> CommandCodeUsage {
-    let windows = parse_windows(value).unwrap_or_default();
     let data = value.get("data").unwrap_or(value);
     let usage = data.get("usage").unwrap_or(data);
+    let windows = usage
+        .get("windowLimits")
+        .map(parse_commandcode_windows)
+        .filter(|windows| !windows.is_empty())
+        .or_else(|| parse_windows(value))
+        .unwrap_or_default();
     let mut balance = BalanceInfo::Unknown;
 
     let amount_keys = [
@@ -95,16 +100,44 @@ pub fn parse_commandcode_usage(value: &Value) -> CommandCodeUsage {
             amount,
             currency: string_at(usage, &["currency"]),
         };
-    } else if let Some(credits) = usage.get("credits")
-        && let Some(amount) = number_at(credits, &["remaining", "left"])
-    {
-        balance = BalanceInfo::Reported {
-            amount,
-            currency: string_at(credits, &["currency"]),
-        };
+    } else if let Some(credits) = usage.get("credits") {
+        let amount = ["monthlyCredits", "purchasedCredits", "freeCredits"]
+            .into_iter()
+            .filter_map(|key| number_at(credits, &[key]))
+            .reduce(|total, amount| total + amount)
+            .filter(|amount| amount.is_finite());
+        if let Some(amount) = amount {
+            balance = BalanceInfo::reported(amount, "USD");
+        } else if let Some(amount) = number_at(credits, &["remaining", "left"]) {
+            balance = BalanceInfo::Reported {
+                amount,
+                currency: string_at(credits, &["currency"]),
+            };
+        }
     }
 
     CommandCodeUsage { windows, balance }
+}
+
+fn parse_commandcode_windows(limits: &Value) -> Vec<QuotaWindow> {
+    [("fiveHour", "5h"), ("weekly", "7d")]
+        .into_iter()
+        .filter_map(|(key, id)| {
+            let entry = limits.get(key)?;
+            let mut window = QuotaWindow::new(id);
+            window.used = number_at(entry, &["used"]);
+            window.limit = number_at(entry, &["cap"]);
+            window.resets_at_unix = number_at(entry, &["resetAt"]).and_then(|time| {
+                let seconds = if time >= 100_000_000_000.0 {
+                    (time / 1_000.0).floor()
+                } else {
+                    time
+                };
+                as_unix_seconds(seconds)
+            });
+            window.has_metric().then_some(window)
+        })
+        .collect()
 }
 
 fn parse_windows(value: &Value) -> Option<Vec<QuotaWindow>> {

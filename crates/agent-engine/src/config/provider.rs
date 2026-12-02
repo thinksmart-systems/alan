@@ -173,6 +173,7 @@ impl Config {
 
     pub fn has_openai_chat_completions_compatible_config(&self) -> bool {
         self.openai_chat_completions_compatible_api_key.is_some()
+            || self.openai_chat_completions_compatible_managed_oauth
     }
 
     pub fn has_openrouter_config(&self) -> bool {
@@ -392,6 +393,17 @@ impl Config {
                 .with_base_url(&self.openai_chat_completions_base_url))
             }
             LlmProvider::OpenAiChatCompletionsCompatible => {
+                if self.openai_chat_completions_compatible_managed_oauth
+                    && self.openai_chat_completions_compatible_api_key.is_none()
+                {
+                    // OpenCode model slugs come from the account's catalog.
+                    let model = &self.openai_chat_completions_compatible_model;
+                    anyhow::ensure!(!model.trim().is_empty(), "OpenCode OAuth requires a model");
+                    return Ok(
+                        ProviderConfig::openai_chat_completions_compatible_managed_oauth(model)
+                            .with_base_url(&self.openai_chat_completions_compatible_base_url),
+                    );
+                }
                 let api_key = self
                     .openai_chat_completions_compatible_api_key
                     .as_ref()

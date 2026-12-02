@@ -1,6 +1,32 @@
 use super::*;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+#[test]
+fn product_factory_binds_the_managed_opencode_credential() {
+    let temp = tempfile::tempdir().unwrap();
+    let auth_path = temp.path().join("auth.json");
+    let factory = ProductLlmClientFactory::new(temp.path().into(), Some(auth_path.clone()));
+    let connections: ConnectionsFile = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "profiles": {"go-main": {
+            "provider": "openai_chat_completions_compatible", "credential_id": "go-grant",
+            "settings": {"preset": "opencode_go", "model": "kimi-k3",
+                "base_url": "https://opencode.ai/zen/go/v1"}
+        }},
+        "credentials": {"go-grant": {"kind": "managed_oauth",
+            "provider_family": "openai_chat_completions_compatible", "label": "test",
+            "backend": "host_managed_auth"}}
+    }))
+    .unwrap();
+
+    assert_eq!(factory.managed_auth_path(), Some(auth_path));
+    let client = factory
+        .resolve(&Config::default(), Some("go-main"), &connections)
+        .unwrap();
+    assert_eq!(client.provider_name(), "openai_chat_completions_compatible");
+    assert!(client.supports_generation());
+}
+
 #[tokio::test]
 async fn live_secret_provider_reuses_http_client_pool_until_secret_changes() {
     let temp = tempfile::tempdir().unwrap();

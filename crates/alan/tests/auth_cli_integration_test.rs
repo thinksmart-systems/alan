@@ -44,7 +44,11 @@ fn isolated_alan(home: &Path, xdg_data: &Path, runtime: &Path) -> Command {
         .env("TMPDIR", runtime)
         .env_remove("ALAN_INSTALL_CHANNEL")
         .env_remove("ALAN_NATIVE_CONNECTION_REQUEST_ID")
-        .env_remove("ALAN_INSTANCE_RUNTIME_DIR");
+        .env_remove("ALAN_INSTANCE_RUNTIME_DIR")
+        .env_remove("COMMAND_CODE_API_KEY")
+        .env_remove("COMMANDCODE_API_KEY")
+        .env_remove("TYPESAFE_API_KEY")
+        .env_remove("TYPESAFE_AI_API_KEY");
     command
 }
 
@@ -95,6 +99,7 @@ fn seed_chatgpt_auth(data_dir: &Path, credential_id: &str) {
                 .unwrap(),
             )]),
             google_accounts: std::collections::BTreeMap::new(),
+            ..AuthStore::default()
         })
         .unwrap();
 }
@@ -687,6 +692,20 @@ fn login_api_key_presets_store_canonical_settings_and_keep_named_accounts_separa
         }
     }
 
+    let commandcode = isolated_alan(&home, &xdg, temp.path())
+        .env("COMMAND_CODE_API_KEY", "preferred-key")
+        .env("COMMANDCODE_API_KEY", "alternate-key")
+        .args([
+            "login",
+            "commandcode",
+            "--no-browser",
+            "--profile",
+            "commandcode-preferred",
+        ])
+        .output()
+        .unwrap();
+    assert!(commandcode.status.success(), "{commandcode:?}");
+
     let replacement = isolated_alan(&home, &xdg, temp.path())
         .env("DEEPSEEK_API_KEY", "replacement-key")
         .args(["login", "deepseek", "--profile", "deepseek-main"])
@@ -712,6 +731,7 @@ fn login_api_key_presets_store_canonical_settings_and_keep_named_accounts_separa
     for (id, key) in [
         ("deepseek-main", "replacement-key"),
         ("deepseek-2", "second-key"),
+        ("commandcode-preferred", "preferred-key"),
     ] {
         let profile = &metadata.profiles[id];
         assert_eq!(
@@ -722,4 +742,161 @@ fn login_api_key_presets_store_canonical_settings_and_keep_named_accounts_separa
             Some(key)
         );
     }
+}
+
+#[test]
+fn typesafe_login_imports_both_env_aliases_and_preserves_the_chat_default() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = temp.path().join("home");
+    let xdg = temp.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    alan_command(
+        &home,
+        &xdg,
+        temp.path(),
+        &[
+            "connection",
+            "add",
+            "openai_responses",
+            "--profile",
+            "chat-main",
+        ],
+    );
+    let data = detected_data_dir(&home, &xdg);
+    let bindings = SystemStorePaths::from_data_dir(&data)
+        .unwrap()
+        .connection_bindings()
+        .unwrap();
+    let host = HostStorePaths::from_data_dir(&data).unwrap();
+    let secrets = SecretStore::from_directory(&host.credentials).unwrap();
+
+    for (provider, var, profile, key) in [
+        ("jev", "TYPESAFE_AI_API_KEY", "jev-primary", "primary-key"),
+        ("typesafe", "TYPESAFE_API_KEY", "jev-other", "other-key"),
+    ] {
+        let output = isolated_alan(&home, &xdg, temp.path())
+            .env(var, key)
+            .args(["login", provider, "--profile", profile])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+
+        let metadata = bindings
+            .inspect()
+            .unwrap()
+            .read_metadata()
+            .unwrap()
+            .unwrap();
+        let resolved = metadata.resolve_profile(Some(profile)).unwrap();
+        assert_eq!(metadata.default_profile.as_deref(), Some("chat-main"));
+        assert_eq!(resolved.provider.as_str(), "typesafe");
+        assert_eq!(resolved.settings["preset"], "typesafe");
+        assert_eq!(resolved.settings["driver"], "decisions_native");
+        assert_eq!(resolved.settings["model"], "jev-1.13.0");
+        assert_eq!(
+            secrets
+                .load(&resolved.credential_id.unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(key)
+        );
+        assert_eq!(
+            bindings.read_roles().unwrap().system1.unwrap().target,
+            "accounts/jev-primary/call/jev-1.13.0",
+        );
+    }
+}
+
+#[test]
+fn connection_test_uses_opencode_bearer_and_org_from_managed_auth() {
+    use alan_auth::StoredOpencodeAuth;
+    use alan_os_host::SystemStorePaths;
+    use alan_service_manager::{ConnectionsFile, CredentialKind, default_credential_backend};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = temp.path().join("home");
+    let xdg = temp.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    let data = detected_data_dir(&home, &xdg);
+    let host = HostStorePaths::from_data_dir(&data).unwrap();
+    let bindings = SystemStorePaths::from_data_dir(&data)
+        .unwrap()
+        .connection_bindings()
+        .unwrap();
+    let auth = AuthStorage::new(host.managed_auth).unwrap();
+    auth.upsert_opencode_auth(
+        "go-grant",
+        StoredOpencodeAuth {
+            access_token: "test-bearer".into(),
+            refresh_token: "test-refresh".into(),
+            expires_at: Some(chrono::Utc::now() + chrono::TimeDelta::hours(1)),
+            client_id: "opencode-cli".into(),
+            console_url: "https://opencode.ai/console".into(),
+            org_id: Some("test-org".into()),
+            email: None,
+            last_refresh_at: None,
+        },
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut metadata: ConnectionsFile = toml::from_str(&format!(
+        r#"
+        version = 1
+        [profiles.go-work]
+        provider = "openai_chat_completions_compatible"
+        credential_id = "go-grant"
+        [profiles.go-work.settings]
+        preset = "opencode_go"
+        driver = "openai_chat"
+        base_url = "http://{addr}/zen/go/v1/"
+        model = "kimi-k3"
+        [credentials.go-grant]
+        provider_family = "openai_chat_completions_compatible"
+        kind = "managed_oauth"
+        label = "OpenCode OAuth"
+        backend = "{}"
+        "#,
+        default_credential_backend(CredentialKind::ManagedOauth)
+    ))
+    .unwrap();
+    metadata.default_profile = Some("go-work".into());
+    metadata.save_to_path(&bindings.metadata_path).unwrap();
+
+    let (headers_tx, headers_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            headers.push_str(&line.to_ascii_lowercase());
+        }
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        headers_tx.send(headers).unwrap();
+    });
+    let output = isolated_alan(&home, &xdg, temp.path())
+        .env("NO_PROXY", "127.0.0.1")
+        .args(["connection", "test", "go-work"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let headers = headers_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(headers.starts_with("get /zen/go/v1/models http/1.1\r\n"));
+    assert!(headers.contains("authorization: bearer test-bearer\r\n"));
+    assert!(headers.contains("x-opencode-org-id: test-org\r\n"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("test-bearer"));
 }

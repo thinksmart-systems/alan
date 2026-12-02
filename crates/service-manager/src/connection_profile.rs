@@ -440,7 +440,17 @@ impl ConnectionsFile {
             let vertex_express_secret = profile.provider
                 == LlmProvider::GoogleGeminiGenerateContent
                 && credential.kind == CredentialKind::SecretString;
-            if credential.kind != descriptor.credential_kind && !vertex_express_secret {
+            let opencode_managed_oauth = profile.provider
+                == LlmProvider::OpenAiChatCompletionsCompatible
+                && credential.kind == CredentialKind::ManagedOauth
+                && matches!(
+                    normalized.get("preset").map(String::as_str),
+                    Some("opencode_go" | "opencode_zen")
+                );
+            if credential.kind != descriptor.credential_kind
+                && !vertex_express_secret
+                && !opencode_managed_oauth
+            {
                 anyhow::bail!(
                     "Profile `{selected_profile_id}` uses credential kind `{}` but provider `{}` requires `{}`",
                     credential.kind.as_str(),
@@ -860,6 +870,8 @@ fn apply_resolved_profile_metadata_to_config(
         }
         LlmProvider::OpenAiChatCompletionsCompatible => {
             config.llm_provider = LlmProvider::OpenAiChatCompletionsCompatible;
+            config.openai_chat_completions_compatible_managed_oauth =
+                resolved.credential_kind == CredentialKind::ManagedOauth;
             config.openai_chat_completions_compatible_base_url =
                 resolved.settings["base_url"].clone();
             config.openai_chat_completions_compatible_model = resolved.settings["model"].clone();

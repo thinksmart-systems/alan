@@ -1,9 +1,9 @@
 //! Host-local interactive `/login` handler wired into the file-backed TUI.
 
+use super::login_providers::{preset_provider_choice, submit_preset, submit_typesafe};
 use crate::cli::connection_setup::{
     ApiKeyLoginPreset, atomic_upsert_profile_and_reload, fresh_login_profile_id,
     load_connections_readonly, prioritize_gcp_projects, resolve_valid_vertex_token,
-    save_preset_login,
 };
 use crate::cli::login::{login_oauth_credential_id, vertex_login_credential};
 use alan_agent_engine::LlmProvider;
@@ -16,7 +16,7 @@ use alan_auth::openrouter::{OpenRouterOAuthConfig, PendingOpenRouterBrowserLogin
 use alan_auth::{
     BrowserLoginOptions, ChatgptAuthConfig, ChatgptAuthManager, browser::open_browser,
 };
-use alan_os_host::{HostCommandPlane, HostEndpointPaths, HostStorePaths};
+use alan_os_host::{HostEndpointPaths, HostStorePaths};
 use alan_service_manager::{ConnectionsFile, sanitize_identifier};
 use alan_tui::{
     LoginControl, LoginControlHandler, LoginInputField, LoginMethod, LoginProviderChoice,
@@ -107,26 +107,16 @@ fn provider_choices(connections: &ConnectionsFile) -> Vec<LoginProviderChoice> {
             },
         },
     ];
-    choices.extend(ApiKeyLoginPreset::ALL.map(|login| {
-        let detail = if login.supports_public_key() {
-            format!("API key ({}) or free public key", login.env_var)
-        } else {
-            format!("API key ({})", login.env_var)
-        };
-        LoginProviderChoice {
-            id: login.preset.as_str().to_string(),
-            label: login.label.to_string(),
-            detail: if login.is_configured(connections) {
-                format!("{detail} [configured]")
-            } else {
-                detail
-            },
-            default_profile: fresh_login_profile_id(connections, login.preset.as_str()),
-            method: LoginMethod::ApiKey {
-                allow_base_url: false,
-            },
-        }
-    }));
+    choices.extend(ApiKeyLoginPreset::ALL.map(|login| preset_provider_choice(connections, login)));
+    choices.push(LoginProviderChoice {
+        id: "typesafe".into(),
+        label: "TypeSafe (Jev · System 1)".into(),
+        detail: "API key for calibrated decisions (console.typesafe.ai/keys)".into(),
+        default_profile: fresh_login_profile_id(connections, "typesafe"),
+        method: LoginMethod::ApiKey {
+            allow_base_url: false,
+        },
+    });
     choices
 }
 
@@ -134,6 +124,7 @@ async fn submit_login(paths: &HostEndpointPaths, sub: LoginSubmission) -> Result
     let provider = sub.provider_id.trim().to_ascii_lowercase();
     let profile_prefix = match provider.as_str() {
         "chatgpt" => Some("chatgpt"),
+        "typesafe" | "jev" => Some("typesafe"),
         "vertex" | "vertex_gemini" | "google_gemini_generate_content" | "gemini" => Some("vertex"),
         other => ApiKeyLoginPreset::from_name(other).map(|login| login.preset.as_str()),
     };
@@ -159,6 +150,7 @@ async fn submit_login(paths: &HostEndpointPaths, sub: LoginSubmission) -> Result
             submit_vertex(paths, sub).await
         }
         "openai" | "openai_responses" => submit_openai(paths, sub).await,
+        "typesafe" | "jev" => submit_typesafe(paths, sub).await,
         other => match ApiKeyLoginPreset::from_name(other) {
             Some(login) => submit_preset(paths, sub, login).await,
             None => Ok(LoginResult::Failed {
@@ -460,93 +452,6 @@ fn vertex_credential_binding(source: GoogleCredentialSource, id: &str) -> Option
     (source == GoogleCredentialSource::ManagedOAuth).then_some(id)
 }
 
-async fn submit_preset(
-    paths: &HostEndpointPaths,
-    sub: LoginSubmission,
-    login: ApiKeyLoginPreset,
-) -> Result<LoginResult> {
-    let env_key = login.env_key();
-    let Some(api_key) = preset_api_key(login, &sub, env_key.as_deref())? else {
-        return Ok(preset_key_prompt(
-            login,
-            env_key.is_some(),
-            sub.selection.is_none(),
-        ));
-    };
-
-    let (profile, model) =
-        save_preset_login(login, sub.profile_id.as_deref(), false, api_key).await?;
-    HostCommandPlane::new(paths.clone())
-        .reload_connections()
-        .await?;
-    Ok(LoginResult::Connected {
-        profile,
-        provider: login.preset.as_str().to_string(),
-        model,
-        message: None,
-    })
-}
-
-fn preset_api_key<'a>(
-    login: ApiKeyLoginPreset,
-    sub: &'a LoginSubmission,
-    env_key: Option<&'a str>,
-) -> Result<Option<&'a str>> {
-    if let Some(secret) = sub
-        .secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-    {
-        return Ok(Some(secret));
-    }
-    match sub.selection.as_deref() {
-        Some("env") => env_key
-            .map(Some)
-            .with_context(|| format!("{} is no longer set", login.env_var)),
-        Some("public") if login.supports_public_key() => Ok(Some("public")),
-        _ => Ok(None),
-    }
-}
-
-fn preset_key_prompt(login: ApiKeyLoginPreset, has_env: bool, first_prompt: bool) -> LoginResult {
-    if first_prompt && (has_env || login.supports_public_key()) {
-        let mut options = Vec::new();
-        if has_env {
-            options.push(LoginSelectOption {
-                id: "env".to_string(),
-                label: format!("Use {} from environment", login.env_var),
-                detail: None,
-            });
-        }
-        if login.supports_public_key() {
-            options.push(LoginSelectOption {
-                id: "public".to_string(),
-                label: "Use free public key".to_string(),
-                detail: None,
-            });
-        }
-        options.push(LoginSelectOption {
-            id: "manual".to_string(),
-            label: "Enter an API key manually".to_string(),
-            detail: None,
-        });
-        return LoginResult::NeedsSelection {
-            title: format!("{} Credentials", login.label),
-            prompt: "Choose how to provide an API key:".to_string(),
-            options,
-        };
-    }
-    LoginResult::NeedsInput {
-        field: LoginInputField::Secret,
-        title: format!("{} API Key", login.label),
-        prompt: "Enter your API key:".to_string(),
-        masked: true,
-        allow_empty: false,
-        default_value: None,
-    }
-}
-
 async fn submit_openai(paths: &HostEndpointPaths, sub: LoginSubmission) -> Result<LoginResult> {
     let env_key = std::env::var("OPENAI_API_KEY")
         .ok()
@@ -632,102 +537,6 @@ fn normalized_profile_id(requested: Option<&str>, default_id: &str) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alan_tui::LoginProgressSender;
-
-    fn preset_submission(login: ApiKeyLoginPreset) -> LoginSubmission {
-        let (progress, _) = LoginProgressSender::channel();
-        LoginSubmission {
-            provider_id: login.preset.as_str().into(),
-            profile_id: Some("work-profile".into()),
-            secret: None,
-            base_url: None,
-            selection: None,
-            selections: Vec::new(),
-            auth_code: None,
-            project_id: None,
-            progress,
-        }
-    }
-
-    #[tokio::test]
-    async fn preset_login_choices_suggest_free_names_and_offer_env_and_manual_keys() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let paths = HostEndpointPaths::from_runtime_dir(temp.path()).unwrap();
-        let mut connections = ConnectionsFile::default();
-        for login in ApiKeyLoginPreset::ALL {
-            let id = login.preset.as_str();
-            for suffix in ["main", "2"] {
-                connections.profiles.insert(
-                    format!("{id}-{suffix}"),
-                    alan_service_manager::ConnectionProfile {
-                        provider: LlmProvider::OpenAiChatCompletionsCompatible,
-                        label: None,
-                        credential_id: None,
-                        created_at: chrono::Utc::now(),
-                        updated_at: chrono::Utc::now(),
-                        source: "managed".into(),
-                        settings: BTreeMap::from([("preset".into(), id.into())]),
-                    },
-                );
-            }
-        }
-
-        let choices = provider_choices(&connections);
-        for login in ApiKeyLoginPreset::ALL {
-            let id = login.preset.as_str();
-            let choice = choices.iter().find(|choice| choice.id == id).unwrap();
-            assert_eq!(choice.default_profile, format!("{id}-3"));
-            assert!(choice.detail.contains(login.env_var));
-            assert!(choice.detail.contains("[configured]"));
-
-            let LoginResult::NeedsSelection { options, .. } = preset_key_prompt(login, true, true)
-            else {
-                panic!("expected a credential picker for {id}");
-            };
-            assert!(options.iter().any(|option| option.id == "env"));
-            assert!(options.iter().any(|option| option.id == "manual"));
-            assert_eq!(
-                options.iter().any(|option| option.id == "public"),
-                id == "opencode_zen"
-            );
-
-            let mut sub = preset_submission(login);
-            sub.selection = Some("env".into());
-            assert_eq!(
-                preset_api_key(login, &sub, Some("env-key")).unwrap(),
-                Some("env-key")
-            );
-            assert!(preset_api_key(login, &sub, None).is_err());
-            sub.selection = Some("manual".into());
-            assert!(matches!(
-                submit_login(&paths, sub.clone()).await.unwrap(),
-                LoginResult::NeedsInput {
-                    field: LoginInputField::Secret,
-                    masked: true,
-                    ..
-                }
-            ));
-            sub.secret = Some("  manual-key  ".into());
-            assert_eq!(
-                preset_api_key(login, &sub, None).unwrap(),
-                Some("manual-key")
-            );
-        }
-    }
-
-    #[test]
-    fn opencode_zen_public_key_is_available_without_an_environment_key() {
-        let login = ApiKeyLoginPreset::from_name("opencode_zen").unwrap();
-        let LoginResult::NeedsSelection { options, .. } = preset_key_prompt(login, false, true)
-        else {
-            panic!("expected OpenCode Zen credential options");
-        };
-        assert_eq!(options[0].id, "public");
-        let mut sub = preset_submission(login);
-        sub.selection = Some(options[0].id.clone());
-        assert_eq!(preset_api_key(login, &sub, None).unwrap(), Some("public"));
-    }
-
     #[test]
     fn oauth_login_uses_the_scoped_manager_and_only_binds_managed_vertex_tokens() {
         let temp = tempfile::tempdir().unwrap();

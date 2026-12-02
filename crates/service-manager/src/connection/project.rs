@@ -200,8 +200,12 @@ impl ConnectionService {
         for (profile_id, profile) in ready_profiles {
             let provider_kind = profile.provider;
             let already_published = registry.published_profiles.get(&profile_id) == Some(&profile);
-            let needs_catalog = needs_live_catalog_discovery(provider_kind)
-                && !registry.published_catalogs.contains_key(&profile_id);
+            let needs_catalog = !registry.published_catalogs.contains_key(&profile_id)
+                && catalog::supports_live_catalog_for_profile(
+                    &connections,
+                    &profile_id,
+                    provider_kind,
+                );
             if !already_published {
                 let hydrated = provider_packages::hydrate_connections_with_package_defaults(
                     packages.as_deref(),

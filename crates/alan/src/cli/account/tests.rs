@@ -1,6 +1,7 @@
 use super::store::{CooldownRecord, RoutingStore};
 use super::*;
 use alan_service_manager::{AffinityDoc, ConnectionProfile, PoolAffinityDoc, PoolCandidate};
+use std::collections::BTreeMap;
 
 fn profile(provider: alan_agent_engine::LlmProvider) -> ConnectionProfile {
     let now = chrono::Utc::now();
@@ -184,4 +185,62 @@ fn quota_fields_keep_unknown_values_and_format_small_reported_balances() {
         quota_list_fields(Some(&reported)),
         "quota=reported | balance=$0.004 USD | windows=weekly 80 percent, monthly unknown tokens"
     );
+}
+
+#[test]
+fn removing_opencode_account_removes_only_its_unshared_managed_grant() {
+    use alan_auth::{AuthStorage, StoredOpencodeAuth};
+    use alan_service_manager::{ConnectionCredential, ConnectionsFile, default_credential_backend};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = RoutingStore::at(dir.path().join("connections"));
+    let provider = LlmProvider::OpenAiChatCompletionsCompatible;
+    let kind = CredentialKind::ManagedOauth;
+    let grant = StoredOpencodeAuth {
+        access_token: "access-test".into(),
+        refresh_token: "refresh-test".into(),
+        expires_at: None,
+        client_id: "opencode-cli".into(),
+        console_url: "https://opencode.ai/console".into(),
+        org_id: None,
+        email: None,
+        last_refresh_at: None,
+    };
+    let host = alan_os_host::HostStorePaths::from_root(dir.path().join("host").as_path()).unwrap();
+    let auth = AuthStorage::new(host.managed_auth.clone()).unwrap();
+    let mut metadata = ConnectionsFile::default();
+    for (id, slot) in [
+        ("go-main", "go-grant"),
+        ("go-shared", "go-grant"),
+        ("go-other", "other-grant"),
+    ] {
+        let mut account = profile(provider);
+        account.credential_id = Some(slot.into());
+        account.settings = BTreeMap::from([
+            ("preset".into(), "opencode_go".into()),
+            ("base_url".into(), "https://opencode.ai/zen/go/v1".into()),
+            ("model".into(), "kimi-k3".into()),
+        ]);
+        metadata.profiles.insert(id.into(), account);
+        metadata.credentials.insert(
+            slot.into(),
+            ConnectionCredential {
+                kind,
+                provider_family: provider,
+                label: "OpenCode OAuth".into(),
+                backend: default_credential_backend(kind).into(),
+            },
+        );
+        auth.upsert_opencode_auth(slot, grant.clone()).unwrap();
+    }
+    alan_service_manager::ConnectionService::open(&store.bindings).unwrap();
+    metadata
+        .save_to_path(&store.bindings.metadata_path)
+        .unwrap();
+
+    assert!(!remove_account(&store, &host, "go-main").unwrap());
+    assert_eq!(auth.opencode_auth("go-grant").unwrap(), Some(grant.clone()));
+    assert!(remove_account(&store, &host, "go-shared").unwrap());
+    assert_eq!(auth.opencode_auth("go-grant").unwrap(), None);
+    assert_eq!(auth.opencode_auth("other-grant").unwrap(), Some(grant));
 }

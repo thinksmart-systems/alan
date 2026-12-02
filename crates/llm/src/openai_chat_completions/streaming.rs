@@ -55,6 +55,7 @@ impl OpenAiChatCompletionsClient {
 
         let response = self
             .authorize(self.client.post(&url))
+            .await?
             .json(&request)
             .send()
             .await
@@ -108,6 +109,7 @@ impl OpenAiChatCompletionsClient {
 
         let response = self
             .authorize(self.client.post(&url))
+            .await?
             .json(&request)
             .send()
             .await
@@ -144,6 +146,7 @@ impl OpenAiChatCompletionsClient {
 
         let response = self
             .authorize(self.client.get(&url))
+            .await?
             .send()
             .await
             .context("Failed to retrieve OpenAI Responses API stream")?;

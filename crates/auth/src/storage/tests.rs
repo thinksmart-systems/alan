@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 mod credential_accounts;
+mod opencode;
 
 fn build_jwt(payload: serde_json::Value) -> String {
     let header =

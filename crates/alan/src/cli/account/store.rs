@@ -37,7 +37,7 @@ pub(crate) struct RoutingStore {
 
 impl RoutingStore {
     /// Resolve the explicit product Connection Store directory.
-    pub(super) fn open() -> Result<Self> {
+    pub(crate) fn open() -> Result<Self> {
         let bindings = alan_os_host::SystemStorePaths::detect()?.connection_bindings()?;
         alan_service_manager::ConnectionService::open(&bindings)?;
         Self::from_bindings(bindings)
@@ -136,9 +136,12 @@ impl RoutingStore {
         host: &alan_os_host::HostStorePaths,
     ) -> Result<()> {
         let secrets = alan_os_host::SecretStore::from_directory(&host.credentials)?;
-        alan_service_manager::probe_and_persist_account_quotas(&self.bindings, account, |id| {
-            secrets.load(id)
-        })
+        alan_service_manager::probe_and_persist_account_quotas_with_managed_auth(
+            &self.bindings,
+            account,
+            Some(&host.managed_auth),
+            |id| secrets.load(id),
+        )
         .await
     }
 

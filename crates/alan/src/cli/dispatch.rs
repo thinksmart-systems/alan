@@ -88,9 +88,11 @@ pub enum Commands {
     },
     /// Authenticate and configure a first-party LLM provider profile
     Login {
-        /// Provider id: chatgpt, openrouter, vertex, openai, commandcode, opencode_go, opencode_zen, or deepseek
+        /// Provider id: chatgpt, openrouter, vertex, openai, commandcode, opencode_go, opencode_zen, deepseek, or typesafe (jev)
+        ///
+        /// Command Code imports COMMAND_CODE_API_KEY or COMMANDCODE_API_KEY.
         provider: Option<String>,
-        /// Print authorization URL instead of launching a web browser
+        /// Skip Command Code browser sign-in or print the OAuth URL without opening it
         #[arg(long = "no-browser")]
         no_browser: bool,
         /// Explicit connection profile id to create or update

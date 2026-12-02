@@ -1,5 +1,6 @@
 //! Runtime quota/cooldown projection tests (Slice 4.2).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use alan_ap::InProcessTransport;
@@ -325,12 +326,12 @@ fn openrouter_connections() -> ConnectionsFile {
     .unwrap()
 }
 
-struct OpenRouterBalanceProbe;
+struct TestBalanceProbe(ProviderPreset);
 
 #[async_trait::async_trait]
-impl QuotaProbe for OpenRouterBalanceProbe {
+impl QuotaProbe for TestBalanceProbe {
     fn preset(&self) -> ProviderPreset {
-        ProviderPreset::OpenRouter
+        self.0
     }
 
     async fn probe(&self, credential: Option<&str>) -> AccountQuotaSnapshot {
@@ -347,13 +348,13 @@ async fn default_openrouter_origin_sends_credential_and_records_balance() {
         &connections,
         ACCOUNT,
         true,
-        || Ok(Some("test-quota-key".into())),
+        async |_| Ok(Some("test-quota-key".into())),
         |preset| {
             assert_eq!(
                 preset.quota_strategy().usage_url(),
                 Some("https://openrouter.ai/api/v1/credits")
             );
-            OpenRouterBalanceProbe
+            TestBalanceProbe(preset)
         },
     )
     .await
@@ -370,6 +371,246 @@ async fn default_openrouter_origin_sends_credential_and_records_balance() {
         store_for(&temp).read_quotas()[ACCOUNT]["balance"]["amount"],
         74.75
     );
+}
+
+fn opencode_connections() -> ConnectionsFile {
+    toml::from_str(
+        r#"
+        version = 1
+        [profiles.go-main]
+        provider = "openai_chat_completions_compatible"
+        credential_id = "go-grant"
+        [profiles.go-main.settings]
+        preset = "opencode_go"
+        model = "kimi-k3"
+        base_url = "https://opencode.ai/zen/go/v1"
+        [credentials.go-grant]
+        kind = "managed_oauth"
+        provider_family = "openai_chat_completions_compatible"
+        label = "OpenCode"
+        backend = "host_managed_auth"
+        "#,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn opencode_quota_probe_resolves_the_referenced_managed_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("auth.json");
+    std::fs::write(
+        &path,
+        r#"{"version":2,"opencode_accounts":{"go-grant":{
+            "access_token":"test-quota-key","refresh_token":"unused",
+            "expires_at":"2099-01-01T00:00:00Z","client_id":"opencode-cli",
+            "console_url":"https://opencode.ai/console"
+        }}}"#,
+    )
+    .unwrap();
+    let connections = opencode_connections();
+    let resolved = connections.resolve_profile(Some("go-main")).unwrap();
+    let snapshot = probe_account_quota(
+        &connections,
+        "go-main",
+        false,
+        async |preset| {
+            resolve_account_quota_credential(&resolved, preset, Some(&path), |_| {
+                panic!("managed OAuth must not use the secret resolver")
+            })
+            .await
+        },
+        TestBalanceProbe,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(snapshot.preset, ProviderPreset::OpenCodeGo);
+    assert_eq!(snapshot.balance, BalanceInfo::reported(74.75, "USD"));
+}
+
+#[tokio::test]
+async fn standalone_managed_quota_refresh_degrades_an_unreadable_auth_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let auth = temp.path().join("auth.json");
+    std::fs::write(&auth, "invalid auth store").unwrap();
+    opencode_connections()
+        .save_to_path(&bindings.metadata_path)
+        .unwrap();
+    let no_secret = |_: &str| panic!("managed OAuth must not use the secret resolver");
+
+    probe_and_persist_account_quotas(&bindings, Some("go-main"), no_secret)
+        .await
+        .unwrap();
+    assert_eq!(
+        store_for(&temp).read_quotas()["go-main"]["availability"],
+        "unavailable"
+    );
+    probe_and_persist_account_quotas_with_managed_auth(
+        &bindings,
+        Some("go-main"),
+        Some(&auth),
+        no_secret,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store_for(&temp).read_quotas()["go-main"]["availability"],
+        "unavailable"
+    );
+}
+
+fn quota_sweep_with_expired_opencode_grant(
+    temp: &tempfile::TempDir,
+) -> (ConnectionStoreBindings, PathBuf) {
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = opencode_connections();
+    let healthy = openrouter_connections();
+    connections.profiles.insert(
+        "before-router".into(),
+        healthy.profiles["openrouter-main"].clone(),
+    );
+    connections.profiles.extend(healthy.profiles);
+    connections.credentials.extend(healthy.credentials);
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let auth = temp.path().join("auth.json");
+    // The expired grant reaches refresh and fails URL validation before any network IO.
+    std::fs::write(
+        &auth,
+        r#"{"version":2,"opencode_accounts":{"go-grant":{
+            "access_token":"expired-fixture","refresh_token":"refresh-fixture",
+            "expires_at":"2000-01-01T00:00:00Z","client_id":"opencode-cli",
+            "console_url":"https://opencode.ai/console?invalid=1"
+        }}}"#,
+    )
+    .unwrap();
+    (bindings, auth)
+}
+
+#[tokio::test]
+async fn standalone_quota_sweep_persists_healthy_accounts_around_failed_opencode_refresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let (bindings, auth) = quota_sweep_with_expired_opencode_grant(&temp);
+    let error = alan_llm::resolve_opencode_oauth_access_token(Some(auth.clone()), "go-grant")
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Invalid OpenCode Console base URL");
+
+    probe_and_persist_quotas(
+        &bindings,
+        None,
+        Some(&auth),
+        |id| {
+            assert_eq!(id, "router-key");
+            Ok(Some("test-quota-key".into()))
+        },
+        TestBalanceProbe,
+    )
+    .await
+    .unwrap();
+    let snapshots = store_for(&temp).read_quotas();
+    assert_eq!(snapshots["go-main"]["availability"], "unavailable");
+    assert_eq!(snapshots["before-router"]["balance"]["amount"], 74.75);
+    assert_eq!(snapshots["openrouter-main"]["balance"]["amount"], 74.75);
+}
+
+#[derive(Debug)]
+struct ExpiredOpenCodeQuotaFactory(PathBuf);
+
+impl crate::LlmClientFactory for ExpiredOpenCodeQuotaFactory {
+    fn managed_auth_path(&self) -> Option<PathBuf> {
+        Some(self.0.clone())
+    }
+
+    fn quota_credential(&self, profile: &str, _: &ConnectionsFile) -> Result<Option<String>> {
+        assert!(matches!(profile, "before-router" | "openrouter-main"));
+        Ok(Some("test-quota-key".into()))
+    }
+
+    fn create(
+        &self,
+        _: &alan_agent_engine::Config,
+        _: Option<&str>,
+        _: &ConnectionsFile,
+    ) -> Result<alan_agent_engine::LlmClient> {
+        Ok(alan_agent_engine::LlmClient::new(
+            alan_llm::MockLlmProvider::new(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn live_quota_sweep_persists_and_projects_healthy_accounts_after_failed_opencode_refresh() {
+    let temp = tempfile::tempdir().unwrap();
+    let (bindings, auth) = quota_sweep_with_expired_opencode_grant(&temp);
+    let service = crate::ConnectionService::open(&bindings).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(ExpiredOpenCodeQuotaFactory(auth)),
+            alan_agent_engine::Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    service.shutdown_quota_worker().await.unwrap();
+
+    service
+        .refresh_quotas(None, true, TestBalanceProbe)
+        .await
+        .unwrap();
+    let snapshots = store_for(&temp).read_quotas();
+    assert!(!snapshots.contains_key("go-main"));
+    assert_eq!(snapshots["openrouter-main"]["balance"]["amount"], 74.75);
+
+    service
+        .refresh_quotas(None, false, TestBalanceProbe)
+        .await
+        .unwrap();
+    let snapshots = store_for(&temp).read_quotas();
+    assert_eq!(snapshots["go-main"]["availability"], "unavailable");
+    for account in ["before-router", "openrouter-main"] {
+        assert_eq!(snapshots[account]["balance"]["amount"], 74.75);
+    }
+    for account in ["go-main", "openrouter-main"] {
+        let live = read_llmfs_json(&llmfs, &format!("/mnt/llm/accounts/{account}/quota")).await;
+        assert_eq!(live["quota"], snapshots[account]);
+    }
+}
+
+#[tokio::test]
+async fn quota_resolver_errors_degrade_manual_probes_and_skip_automatic_probes() {
+    let connections = openrouter_connections();
+    for automatic in [false, true] {
+        let snapshot = probe_account_quota(
+            &connections,
+            "openrouter-main",
+            automatic,
+            async |_| anyhow::bail!("test Host resolver failure"),
+            |_| -> TestBalanceProbe { panic!("resolver failure must not create a probe") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            snapshot.map(|quota| quota.availability),
+            (!automatic).then_some(QuotaAvailability::Unavailable)
+        );
+    }
+}
+
+#[test]
+fn commandcode_default_endpoint_matches_the_quota_origin() {
+    let preset = ProviderPreset::CommandCode;
+    let base_url = preset.base_url(preset.preferred_driver()).unwrap();
+    let usage_url = preset.quota_strategy().usage_url().unwrap();
+    assert_eq!(base_url, "https://api.commandcode.ai/provider/v1");
+    assert_eq!(
+        usage_url,
+        "https://api.commandcode.ai/alpha/billing/credits"
+    );
+    assert!(same_quota_origin(base_url, usage_url));
 }
 
 #[tokio::test]
@@ -405,7 +646,9 @@ async fn a_preset_label_cannot_override_the_adapters_implicit_origin() {
         &connections,
         "openrouter-main",
         true,
-        || panic!("the DeepSeek preset cannot send a credential for the OpenAI adapter default"),
+        async |_| {
+            panic!("the DeepSeek preset cannot send a credential for the OpenAI adapter default")
+        },
         HttpQuotaProbe::for_preset,
     )
     .await

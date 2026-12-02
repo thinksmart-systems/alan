@@ -54,6 +54,11 @@ pub struct ServiceManagerConfig {
 }
 
 pub trait LlmClientFactory: std::fmt::Debug + Send + Sync {
+    /// Explicit Host-managed OAuth store for quota probes.
+    fn managed_auth_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Resolve a quota probe's credential at the Host secret-store boundary.
     fn quota_credential(
         &self,

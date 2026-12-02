@@ -12,6 +12,7 @@ use super::connection::{
     add_connection_profile, connection_profile, display_identifier, load_connections,
     run_connection_add, run_connection_login, run_connection_logout, validated_profile_id,
 };
+use super::login_providers::managed_opencode_preset;
 use alan_agent_engine::LlmProvider;
 use alan_service_manager::{
     CredentialKind, PoolCandidate, PoolFile, ProtocolDriver, ProviderPreset, RoleTarget,
@@ -158,35 +159,7 @@ pub fn run_account_remove(account_id: &str) -> Result<()> {
     let account_id = validated_profile_id(account_id)?;
     let store = RoutingStore::open()?;
     let host = alan_os_host::HostStorePaths::detect()?;
-    let removed_credential =
-        store
-            .bindings
-            .remove_account(&account_id, |credential_id, credential| {
-                let remove = || -> Result<()> {
-                    match credential.kind {
-                        CredentialKind::SecretString => {
-                            alan_os_host::SecretStore::from_directory(&host.credentials)?
-                                .delete(credential_id)?;
-                        }
-                        CredentialKind::ManagedOauth => {
-                            alan_auth::AuthStorage::new(host.managed_auth.clone())?
-                                .remove_chatgpt_auth(credential_id)?;
-                        }
-                        CredentialKind::AmbientCloudAuth => {
-                            alan_auth::AuthStorage::new(host.managed_auth.clone())?
-                                .remove_google_auth(credential_id)?;
-                        }
-                    }
-                    Ok(())
-                };
-                remove().map_err(|_| {
-                    // Store parse errors may quote credential material.
-                    anyhow::anyhow!(
-                        "remove Host credential for account {account_id}: {} store deletion failed",
-                        credential.kind.as_str(),
-                    )
-                })
-            })?;
+    let removed_credential = remove_account(&store, &host, &account_id)?;
     println!(
         "Removed account {} (credential {}).",
         display_identifier(&account_id),
@@ -199,12 +172,59 @@ pub fn run_account_remove(account_id: &str) -> Result<()> {
     Ok(())
 }
 
+fn remove_account(
+    store: &RoutingStore,
+    host: &alan_os_host::HostStorePaths,
+    account_id: &str,
+) -> Result<bool> {
+    store
+        .bindings
+        .remove_account(account_id, |credential_id, credential| {
+            let remove = || -> Result<()> {
+                match credential.kind {
+                    CredentialKind::SecretString => {
+                        alan_os_host::SecretStore::from_directory(&host.credentials)?
+                            .delete(credential_id)?;
+                    }
+                    CredentialKind::ManagedOauth => {
+                        let storage = alan_auth::AuthStorage::new(host.managed_auth.clone())?;
+                        match credential.provider_family {
+                            LlmProvider::Chatgpt => storage.remove_chatgpt_auth(credential_id)?,
+                            LlmProvider::GoogleGeminiGenerateContent => {
+                                storage.remove_google_auth(credential_id)?
+                            }
+                            LlmProvider::OpenAiChatCompletionsCompatible => {
+                                storage.remove_opencode_auth(credential_id)?
+                            }
+                            _ => anyhow::bail!("Unsupported managed OAuth provider"),
+                        };
+                    }
+                    CredentialKind::AmbientCloudAuth => {
+                        alan_auth::AuthStorage::new(host.managed_auth.clone())?
+                            .remove_google_auth(credential_id)?;
+                    }
+                }
+                Ok(())
+            };
+            remove().map_err(|_| {
+                // Store parse errors may quote credential material.
+                anyhow::anyhow!(
+                    "remove Host credential for account {account_id}: {} store deletion failed",
+                    credential.kind.as_str(),
+                )
+            })
+        })
+}
+
 /// Execute `alan account login <account>` for OAuth or API-key credentials.
 pub async fn run_account_login(account_id: &str, open_browser: bool) -> Result<()> {
     let (_, connections) = load_connections().await?;
     let profile = connection_profile(&connections, account_id)?;
     let descriptor = alan_service_manager::ConnectionsFile::profile_descriptor(profile.provider);
-    if descriptor.supports_browser_login || descriptor.supports_device_login {
+    if descriptor.supports_browser_login
+        || descriptor.supports_device_login
+        || managed_opencode_preset(&connections, account_id, profile)?.is_some()
+    {
         run_connection_login(account_id, open_browser).await?;
         println!(
             "Logged in account {} ({}).",

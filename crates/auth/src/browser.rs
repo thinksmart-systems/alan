@@ -284,6 +284,15 @@ pub async fn read_http_request_headers<R>(reader: &mut R) -> io::Result<String>
 where
     R: AsyncRead + Unpin,
 {
+    let request = read_http_request_prefix(reader).await?;
+    Ok(String::from_utf8_lossy(&request).into_owned())
+}
+
+// A socket read can contain the start of the body. Keep those bytes intact for POST callbacks.
+pub(crate) async fn read_http_request_prefix<R>(reader: &mut R) -> io::Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+{
     let mut request = Vec::with_capacity(1024);
     let mut buffer = [0u8; 1024];
 
@@ -292,7 +301,7 @@ where
             .windows(b"\r\n\r\n".len())
             .any(|window| window == b"\r\n\r\n")
         {
-            return Ok(String::from_utf8_lossy(&request).into_owned());
+            return Ok(request);
         }
 
         if request.len() >= MAX_HTTP_REQUEST_HEADER_BYTES {

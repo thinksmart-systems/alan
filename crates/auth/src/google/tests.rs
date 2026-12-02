@@ -115,7 +115,7 @@ async fn browser_pkce_flow_persists_google_auth_and_preserves_chatgpt() {
                     last_refresh_at: None,
                 },
             )]),
-            google_accounts: BTreeMap::new(),
+            ..AuthStore::default()
         })
         .unwrap();
 
@@ -264,7 +264,6 @@ async fn single_flight_refresh_coalesces_concurrent_requests() {
         .save(&AuthStore {
             version: 2,
             ext_agent_host_id: None,
-            chatgpt_accounts: BTreeMap::new(),
             google_accounts: BTreeMap::from([(
                 crate::storage::DEFAULT_GOOGLE_CREDENTIAL_ID.to_string(),
                 StoredGoogleAuth {
@@ -278,6 +277,7 @@ async fn single_flight_refresh_coalesces_concurrent_requests() {
                     last_refresh_at: None,
                 },
             )]),
+            ..AuthStore::default()
         })
         .unwrap();
 
@@ -371,7 +371,6 @@ async fn adc_authorized_user_file_exchanges_token_and_respects_priority_chain() 
         .save(&AuthStore {
             version: 2,
             ext_agent_host_id: None,
-            chatgpt_accounts: BTreeMap::new(),
             google_accounts: BTreeMap::from([(
                 crate::storage::DEFAULT_GOOGLE_CREDENTIAL_ID.to_string(),
                 StoredGoogleAuth {
@@ -385,6 +384,7 @@ async fn adc_authorized_user_file_exchanges_token_and_respects_priority_chain() 
                     last_refresh_at: Some(Utc::now()),
                 },
             )]),
+            ..AuthStore::default()
         })
         .unwrap();
 
@@ -512,7 +512,6 @@ async fn drive_file_scope_single_flight_refresh_preserves_scope_and_isolation() 
         .save(&AuthStore {
             version: 2,
             ext_agent_host_id: None,
-            chatgpt_accounts: BTreeMap::new(),
             google_accounts: BTreeMap::from([(
                 crate::storage::DEFAULT_GOOGLE_CREDENTIAL_ID.to_string(),
                 StoredGoogleAuth {
@@ -526,6 +525,7 @@ async fn drive_file_scope_single_flight_refresh_preserves_scope_and_isolation() 
                     last_refresh_at: Some(Utc::now()),
                 },
             )]),
+            ..AuthStore::default()
         })
         .unwrap();
 
@@ -557,7 +557,6 @@ async fn drive_file_scope_single_flight_refresh_preserves_scope_and_isolation() 
         .save(&AuthStore {
             version: 2,
             ext_agent_host_id: None,
-            chatgpt_accounts: BTreeMap::new(),
             google_accounts: BTreeMap::from([(
                 crate::storage::DEFAULT_GOOGLE_CREDENTIAL_ID.to_string(),
                 StoredGoogleAuth {
@@ -571,6 +570,7 @@ async fn drive_file_scope_single_flight_refresh_preserves_scope_and_isolation() 
                     last_refresh_at: None,
                 },
             )]),
+            ..AuthStore::default()
         })
         .unwrap();
     drive::persist_scope_metadata(

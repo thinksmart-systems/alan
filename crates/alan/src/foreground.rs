@@ -2,6 +2,7 @@ use super::*;
 
 mod issue_submit;
 mod login;
+mod login_providers;
 mod oneshot_cwd;
 mod routing;
 mod workstreams;

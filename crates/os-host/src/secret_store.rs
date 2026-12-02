@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use alan_agent_engine::runtime::tool_packages::{EphemeralSecretFile, validate_adc_json_payload};
 use alan_agent_engine::tools::ToolSecretResolver;
 use alan_agent_engine::{Config, LlmProvider};
-use alan_service_manager::{ConnectionsFile, ResolvedConnectionProfile};
+use alan_service_manager::{ConnectionsFile, CredentialKind, ResolvedConnectionProfile};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
@@ -248,12 +248,15 @@ pub fn apply_profile_to_config(
     config: &mut Config,
 ) -> anyhow::Result<ResolvedConnectionProfile> {
     let resolved = connections.apply_profile_metadata_to_config(profile_id, config)?;
-    if matches!(resolved.provider, LlmProvider::Chatgpt) {
+    if resolved.provider == LlmProvider::Chatgpt
+        || (resolved.provider == LlmProvider::OpenAiChatCompletionsCompatible
+            && resolved.credential_kind == CredentialKind::ManagedOauth)
+    {
         return Ok(resolved);
     }
     if resolved.provider == LlmProvider::GoogleGeminiGenerateContent {
         config.google_gemini_generate_content_api_key = None;
-        if resolved.credential_kind == alan_service_manager::CredentialKind::SecretString
+        if resolved.credential_kind == CredentialKind::SecretString
             && let Some(credential_id) = resolved.credential_id.as_deref()
         {
             let api_key = secret_store.load(credential_id)?.ok_or_else(|| {
@@ -331,7 +334,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use alan_service_manager::{
-        ConnectionCredential, ConnectionProfile, CredentialKind, default_credential_backend,
+        ConnectionCredential, ConnectionProfile, default_credential_backend,
     };
 
     use super::*;
@@ -479,6 +482,49 @@ mod tests {
                 .join("host-store/stable/credentials/secrets.toml")
                 .exists()
         );
+    }
+
+    #[test]
+    fn host_projection_skips_secret_loading_for_opencode_managed_oauth() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SecretStore::from_directory(temp.path()).unwrap();
+        let id = "opencode-go";
+        let provider = LlmProvider::OpenAiChatCompletionsCompatible;
+        let kind = CredentialKind::ManagedOauth;
+        let connections = ConnectionsFile {
+            credentials: BTreeMap::from([(
+                id.into(),
+                ConnectionCredential {
+                    kind,
+                    provider_family: provider,
+                    label: id.into(),
+                    backend: default_credential_backend(kind).into(),
+                },
+            )]),
+            profiles: BTreeMap::from([(
+                id.into(),
+                ConnectionProfile {
+                    provider,
+                    label: None,
+                    credential_id: Some(id.into()),
+                    created_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                    updated_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+                    source: "managed".into(),
+                    settings: BTreeMap::from([("preset".into(), "opencode_go".into())]),
+                },
+            )]),
+            ..ConnectionsFile::default()
+        };
+        std::fs::write(temp.path().join(SECRET_STORE_FILE_NAME), "invalid TOML").unwrap();
+        assert!(store.load(id).is_err());
+
+        let mut config = Config::default();
+        let resolved =
+            apply_profile_to_config(&connections, Some(id), &store, &mut config).unwrap();
+
+        assert_eq!(resolved.credential_kind, kind);
+        assert!(config.openai_chat_completions_compatible_managed_oauth);
+        assert!(config.openai_chat_completions_compatible_api_key.is_none());
     }
 
     #[test]

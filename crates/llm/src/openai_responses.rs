@@ -274,12 +274,10 @@ impl OpenAiResponsesClient {
         tx: tokio::sync::mpsc::Sender<StreamChunk>,
         ready: &mut Option<tokio::sync::oneshot::Sender<Result<()>>>,
     ) -> Result<()> {
-        if self.should_try_websocket(&request) {
-            match self
-                .websocket
-                .stream(self.inner.api_key(), &request, &tx, ready)
-                .await?
-            {
+        if self.should_try_websocket(&request)
+            && let Some(api_key) = self.inner.static_api_key()
+        {
+            match self.websocket.stream(api_key, &request, &tx, ready).await? {
                 WebSocketOutcome::Done => return Ok(()),
                 WebSocketOutcome::Fallback => {}
             }

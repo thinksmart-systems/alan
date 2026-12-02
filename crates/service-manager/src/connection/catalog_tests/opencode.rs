@@ -1,0 +1,240 @@
+use super::*;
+use crate::{CredentialKind, ProtocolDriver, ProviderPreset};
+use std::time::Duration;
+
+fn add_profile(
+    connections: &mut ConnectionsFile,
+    id: &str,
+    preset: Option<ProviderPreset>,
+    kind: CredentialKind,
+) {
+    let provider = ProviderId::OpenAiChatCompletionsCompatible;
+    connections.credentials.insert(
+        id.into(),
+        crate::ConnectionCredential {
+            kind,
+            provider_family: provider,
+            label: id.into(),
+            backend: crate::default_credential_backend(kind).into(),
+        },
+    );
+    let mut profile = profile();
+    profile.provider = provider;
+    profile.credential_id = Some(id.into());
+    let model = if kind == CredentialKind::ManagedOauth {
+        "opencode-default-fixture"
+    } else {
+        "qwen3.5-plus"
+    };
+    profile.settings.insert("model".into(), model.into());
+    if let Some(preset) = preset {
+        profile
+            .settings
+            .insert("preset".into(), preset.as_str().into());
+        profile.settings.insert(
+            "base_url".into(),
+            preset.base_url(ProtocolDriver::OpenAiChat).unwrap().into(),
+        );
+    } else {
+        profile
+            .settings
+            .insert("base_url".into(), "https://compatible.example/v1".into());
+    }
+    connections.profiles.insert(id.into(), profile);
+}
+
+async fn attach(
+    bindings: &ConnectionStoreBindings,
+    factory: Arc<CatalogFactory>,
+) -> Arc<ConnectionService> {
+    let service = ConnectionService::open(bindings).unwrap();
+    service
+        .attach_callable_registry(
+            Arc::new(alan_llmfs::LlmFs::new()),
+            factory,
+            Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    service
+}
+
+fn authority(service: &Arc<ConnectionService>, profile: &str) -> ProcessConnection {
+    ProcessConnection {
+        service: service.clone(),
+        profile: profile.into(),
+        namespace: alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new()),
+        role_mounts: None,
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: false,
+        selected_profile: Mutex::new(None),
+    }
+}
+
+fn catalog_factory(blocked: Arc<tokio::sync::Semaphore>) -> Arc<CatalogFactory> {
+    let factory = Arc::new(CatalogFactory::default());
+    *factory.account.lock().unwrap() = None;
+    *factory.blocked.lock().unwrap() = Some(blocked);
+    *factory.models.lock().unwrap() = Some(vec![
+        model("opencode-fixture"),
+        ProviderModel {
+            context_window_tokens: 0,
+            ..model("vendor/unknown-context")
+        },
+    ]);
+    factory
+}
+
+#[tokio::test]
+async fn managed_opencode_catalog_discovers_projects_and_hydrates_models() {
+    for preset in [ProviderPreset::OpenCodeGo, ProviderPreset::OpenCodeZen] {
+        let temp = tempfile::tempdir().unwrap();
+        let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+        let id = preset.as_str();
+        let mut connections = ConnectionsFile::default();
+        add_profile(
+            &mut connections,
+            id,
+            Some(preset),
+            CredentialKind::ManagedOauth,
+        );
+        connections.save_to_path(&bindings.metadata_path).unwrap();
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let factory = catalog_factory(gate.clone());
+        let service = attach(&bindings, factory.clone()).await;
+        let root = authority(&service, id);
+        tokio::time::timeout(Duration::from_secs(2), factory.started.notified())
+            .await
+            .expect("managed OpenCode must start discovery");
+        let config = root.capture_initial().await.unwrap().unwrap().config;
+        let fallback = catalog::catalog_entries_for_config(&config, None).unwrap();
+        assert!(
+            fallback
+                .iter()
+                .any(|entry| entry["model"] == "qwen3.5-plus")
+        );
+        assert_eq!(
+            root.catalog().await.unwrap()["models"],
+            serde_json::json!(fallback)
+        );
+
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), service.wait_for_catalog_discovery())
+            .await
+            .unwrap();
+        assert_eq!(factory.reads.load(Ordering::SeqCst), 1);
+        let published = service
+            .callables
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .published_catalogs[id]
+            .published()
+            .unwrap();
+        assert!(published.engine_catalog.is_none());
+        let entries = catalog::catalog_entries_for_config(&config, Some(&published)).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["model"], "opencode-fixture");
+        assert_eq!(entries[1]["model"], "vendor/unknown-context");
+        assert_eq!(
+            root.catalog().await.unwrap()["models"],
+            serde_json::json!(entries)
+        );
+
+        let llmfs = service.shared_llmfs().await.unwrap();
+        assert_eq!(
+            llmfs.connection_models(id).unwrap()[0].slug,
+            "opencode-fixture"
+        );
+        let shell = Shell::new(InProcessTransport::new(llmfs));
+        let account_models: serde_json::Value =
+            serde_json::from_slice(&shell.cat(&format!("/accounts/{id}/models")).await.unwrap())
+                .unwrap();
+        assert!(
+            account_models["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry["slug"] == "vendor/unknown-context" && entry["generation"] == true
+                })
+        );
+        let call_capabilities = format!(
+            "/accounts/{id}/call/{}/capabilities",
+            alan_llmfs::encode_model_id("vendor/unknown-context")
+        );
+        shell.cat(&call_capabilities).await.unwrap();
+        let captured = root.capture(Some("opencode-fixture")).await.unwrap();
+        assert_eq!(
+            captured.config.to_provider_config().unwrap().model,
+            "opencode-fixture"
+        );
+        assert_eq!(captured.config.effective_context_window_tokens(), 100_000);
+        let captured = root.capture(Some("vendor/unknown-context")).await.unwrap();
+        assert_eq!(captured.config.context_window_tokens, None);
+        assert!(captured.config.effective_context_window_tokens() > 0);
+        assert!(root.capture(Some("absent-fixture")).await.is_err());
+
+        let warm_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let warm_factory = catalog_factory(warm_gate.clone());
+        let warm = attach(&bindings, warm_factory.clone()).await;
+        tokio::time::timeout(Duration::from_secs(2), warm_factory.started.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            authority(&warm, id).catalog().await.unwrap()["models"],
+            serde_json::json!(entries)
+        );
+        let shell = Shell::new(InProcessTransport::new(warm.shared_llmfs().await.unwrap()));
+        shell.cat(&call_capabilities).await.unwrap();
+        warm_gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), warm.wait_for_catalog_discovery())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn compatible_key_profiles_keep_the_static_catalog() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    for (id, preset) in [
+        ("proxy", None),
+        ("deepseek", Some(ProviderPreset::DeepSeek)),
+        ("commandcode", Some(ProviderPreset::CommandCode)),
+        ("opencode-go-key", Some(ProviderPreset::OpenCodeGo)),
+        ("opencode-zen-key", Some(ProviderPreset::OpenCodeZen)),
+    ] {
+        add_profile(&mut connections, id, preset, CredentialKind::SecretString);
+    }
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+    let factory = Arc::new(CatalogFactory::default());
+    *factory.models.lock().unwrap() = Some(vec![model("unexpected-live-model")]);
+    let service = attach(&bindings, factory.clone()).await;
+    service.wait_for_catalog_discovery().await;
+    let config = Config::for_openai_chat_completions_compatible("key", None, None);
+    let entries = catalog::catalog_entries_for_config(&config, None).unwrap();
+    for id in connections.profiles.keys() {
+        assert_eq!(
+            authority(&service, id).catalog().await.unwrap()["models"],
+            serde_json::json!(entries)
+        );
+    }
+    assert!(
+        service
+            .callables
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .published_catalogs
+            .is_empty()
+    );
+    assert_eq!(factory.reads.load(Ordering::SeqCst), 0);
+}

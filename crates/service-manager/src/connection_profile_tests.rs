@@ -288,6 +288,71 @@ fn resolve_profile_uses_default_profile() {
 }
 
 #[test]
+fn compatible_profiles_allow_managed_oauth_only_for_opencode_presets() {
+    let provider = LlmProvider::OpenAiChatCompletionsCompatible;
+    let id = "compatible";
+    let mut file = ConnectionsFile {
+        credentials: BTreeMap::from([(
+            id.into(),
+            ConnectionCredential {
+                kind: CredentialKind::SecretString,
+                provider_family: provider,
+                label: id.into(),
+                backend: SECRET_STORE_BACKEND.into(),
+            },
+        )]),
+        profiles: BTreeMap::from([(
+            id.into(),
+            ConnectionProfile {
+                provider,
+                label: None,
+                credential_id: Some(id.into()),
+                created_at: default_profile_timestamp(),
+                updated_at: default_profile_timestamp(),
+                source: default_profile_source(),
+                settings: BTreeMap::new(),
+            },
+        )]),
+        ..ConnectionsFile::default()
+    };
+    let presets = alan_llm::routing::ProviderPreset::ALL
+        .into_iter()
+        .map(|preset| Some(preset.as_str()))
+        .chain(std::iter::once(None));
+    let mut config = Config::default();
+    for preset in presets {
+        let settings = &mut file.profiles.get_mut(id).unwrap().settings;
+        if let Some(preset) = preset {
+            settings.insert("preset".into(), preset.into());
+        } else {
+            settings.remove("preset");
+        }
+        for kind in [CredentialKind::ManagedOauth, CredentialKind::SecretString] {
+            let credential = file.credentials.get_mut(id).unwrap();
+            credential.kind = kind;
+            credential.backend = default_credential_backend(kind).into();
+
+            let result = file.apply_profile_metadata_to_config(Some(id), &mut config);
+            let managed_oauth = kind == CredentialKind::ManagedOauth;
+            if managed_oauth && !matches!(preset, Some("opencode_go" | "opencode_zen")) {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("uses credential kind `managed_oauth`"),
+                    "{preset:?}: {error}"
+                );
+                continue;
+            }
+            assert_eq!(result.unwrap().credential_kind, kind, "{preset:?}");
+            assert_eq!(
+                config.openai_chat_completions_compatible_managed_oauth,
+                managed_oauth
+            );
+            assert!(config.openai_chat_completions_compatible_api_key.is_none());
+        }
+    }
+}
+
+#[test]
 fn service_owned_profile_metadata_does_not_load_secret_material() {
     let file = ConnectionsFile {
         credentials: BTreeMap::from([(

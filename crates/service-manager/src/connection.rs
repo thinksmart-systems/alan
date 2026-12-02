@@ -25,9 +25,7 @@ pub(crate) mod quota;
 pub(crate) mod roles;
 pub(crate) mod store;
 
-use catalog::{
-    CatalogSlot, ModelCatalogPublication, build_published_catalog, needs_live_catalog_discovery,
-};
+use catalog::{CatalogSlot, ModelCatalogPublication, build_published_catalog};
 
 const FILES: &[(&str, bool)] = &[
     ("metadata", false),

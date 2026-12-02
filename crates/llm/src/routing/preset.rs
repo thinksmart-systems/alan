@@ -296,7 +296,7 @@ impl ProviderPreset {
                 usage_url: "https://api.deepseek.com/user/balance",
             },
             Self::CommandCode => PresetQuotaStrategy::BestEffort {
-                usage_url: "https://api.commandcode.ai/provider/v1/usage",
+                usage_url: "https://api.commandcode.ai/alpha/billing/credits",
             },
             Self::OpenAi
             | Self::Chatgpt

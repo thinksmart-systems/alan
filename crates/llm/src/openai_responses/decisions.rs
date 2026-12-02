@@ -38,7 +38,7 @@ impl OpenAiResponsesClient {
 
         let body = build_openai_decision_payload(effective_model, &request)?;
         let url = self.decisions_endpoint_url();
-        let req_builder = self.inner.authorize(self.inner.http().post(&url));
+        let req_builder = self.inner.authorize(self.inner.http().post(&url)).await?;
 
         let mut response = req_builder
             .json(&body)

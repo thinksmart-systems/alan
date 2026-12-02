@@ -33,7 +33,9 @@ pub use boot_unit::{
     BootDescriptor, BootManifest, BootMount, BootUnit, MountAccess, RestartPolicy,
     SupervisionStrategy,
 };
-pub use connection::quota::probe_and_persist_account_quotas;
+pub use connection::quota::{
+    probe_and_persist_account_quotas, probe_and_persist_account_quotas_with_managed_auth,
+};
 pub use connection::store::{
     AffinityDoc, ConnectionStoreInspection, CooldownRecord, PoolAffinityDoc, PoolCandidate,
     PoolFile, RoleTarget, RolesFile,

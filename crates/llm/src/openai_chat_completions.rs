@@ -3,9 +3,12 @@
 //! Supports the official OpenAI Chat Completions API and generic OpenAI Chat
 //! Completions API-compatible endpoints.
 
+use alan_auth::opencode::OpenCodeAuthManager;
 use anyhow::{Context, Result};
 #[cfg(test)]
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
 use tracing::{debug, instrument, warn};
 
 use crate::{
@@ -60,7 +63,7 @@ use streaming::{
 /// Client for the OpenAI Chat Completions API and compatible endpoints.
 pub struct OpenAiChatCompletionsClient {
     client: reqwest::Client,
-    api_key: String,
+    auth: OpenAiChatAuth,
     base_url: String,
     model: String,
     api_flavor: OpenAiChatCompletionsApiFlavor,
@@ -70,6 +73,12 @@ pub struct OpenAiChatCompletionsClient {
     reasoning_effort_map: Option<std::sync::Arc<ReasoningEffortMap>>,
     /// Opt-in uncalibrated structured-generation decision fallback.
     decision_fallback: bool,
+}
+
+#[derive(Clone)]
+enum OpenAiChatAuth {
+    StaticKey(String),
+    OpenCodeManaged(Arc<OpenCodeAuthManager>),
 }
 
 /// Canonical reasoning-effort name to provider wire value; `None` omits the field.
@@ -101,7 +110,7 @@ impl OpenAiChatCompletionsClient {
     ) -> Self {
         Self {
             client: reqwest::Client::new(),
-            api_key: api_key.to_string(),
+            auth: OpenAiChatAuth::StaticKey(api_key.to_string()),
             base_url: base_url.trim_end_matches('/').to_string(),
             model: model.to_string(),
             api_flavor,
@@ -122,19 +131,29 @@ impl OpenAiChatCompletionsClient {
         self
     }
 
-    /// Attach stable headers sent on every Chat Completions request.
-    /// Bearer auth (omitted for an empty key, e.g. local routers) plus stable extra headers.
-    pub(crate) fn authorize(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let builder = if self.api_key.trim().is_empty() {
-            builder
-        } else {
-            builder.header("Authorization", format!("Bearer {}", self.api_key))
+    /// Attach request-time credentials and stable per-client headers.
+    pub(crate) async fn authorize(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder> {
+        let builder = match &self.auth {
+            OpenAiChatAuth::StaticKey(key) if key.trim().is_empty() => builder,
+            OpenAiChatAuth::StaticKey(key) => builder.bearer_auth(key),
+            OpenAiChatAuth::OpenCodeManaged(manager) => {
+                let (token, org_id) = manager.auth_header_parts().await?;
+                let builder = builder.bearer_auth(token);
+                match org_id {
+                    Some(org_id) => builder.header("x-opencode-org-id", org_id),
+                    None => builder,
+                }
+            }
         };
-        self.extra_headers
+        Ok(self
+            .extra_headers
             .iter()
             .fold(builder, |builder, (name, value)| {
                 builder.header(name, value)
-            })
+            }))
     }
 
     /// Apply the configured effort map to a built Chat Completions request.
@@ -163,9 +182,12 @@ impl OpenAiChatCompletionsClient {
         &self.model
     }
 
-    /// Bearer secret for transports that cannot use `authorize` (Responses WebSocket).
-    pub(crate) fn api_key(&self) -> &str {
-        &self.api_key
+    /// Static bearer secret for the OpenAI Responses WebSocket.
+    pub(crate) fn static_api_key(&self) -> Option<&str> {
+        match &self.auth {
+            OpenAiChatAuth::StaticKey(key) => Some(key),
+            OpenAiChatAuth::OpenCodeManaged(_) => None,
+        }
     }
 
     /// Create a client for official OpenAI endpoints.
@@ -188,10 +210,41 @@ impl OpenAiChatCompletionsClient {
         )
     }
 
+    /// Create a compatible client authorized by a managed OpenCode Console grant.
+    pub fn compatible_with_opencode_oauth(
+        manager: Arc<OpenCodeAuthManager>,
+        base_url: &str,
+        model: &str,
+    ) -> Result<Self> {
+        let url = reqwest::Url::parse(base_url)?;
+        let host = url.host_str().unwrap_or_default();
+        let is_loopback = host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        let is_opencode = host == "opencode.ai" && url.scheme() == "https" && url.port().is_none();
+        anyhow::ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && (is_opencode || is_loopback)
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "Managed OpenCode OAuth requires the https://opencode.ai origin or loopback"
+        );
+        let mut client = Self::compatible_with_params("", url.as_str(), model);
+        client.auth = OpenAiChatAuth::OpenCodeManaged(manager);
+        client.client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(client)
+    }
+
     pub(crate) fn clone_with_same_config(&self) -> Self {
         Self {
             client: self.client.clone(),
-            api_key: self.api_key.clone(),
+            auth: self.auth.clone(),
             base_url: self.base_url.clone(),
             model: self.model.clone(),
             api_flavor: self.api_flavor,
@@ -218,6 +271,7 @@ impl OpenAiChatCompletionsClient {
 
         let response = self
             .authorize(self.client.post(&url))
+            .await?
             .json(&request)
             .send()
             .await
@@ -249,6 +303,7 @@ impl OpenAiChatCompletionsClient {
 
         let response = self
             .authorize(self.client.post(&url))
+            .await?
             .json(&request)
             .send()
             .await
@@ -277,6 +332,7 @@ impl OpenAiChatCompletionsClient {
 
         let response = self
             .authorize(self.client.get(&url))
+            .await?
             .send()
             .await
             .context("Failed to retrieve OpenAI Responses API response")?;
@@ -304,6 +360,7 @@ impl OpenAiChatCompletionsClient {
 
         let response = self
             .authorize(self.client.post(&url))
+            .await?
             .json(&request)
             .send()
             .await
@@ -339,6 +396,7 @@ impl OpenAiChatCompletionsClient {
 
         let response = self
             .authorize(self.client.post(&url))
+            .await?
             .json(&request)
             .send()
             .await
@@ -366,6 +424,7 @@ impl OpenAiChatCompletionsClient {
 
         let response = self
             .authorize(self.client.post(&url))
+            .await?
             .send()
             .await
             .context("Failed to cancel OpenAI Responses API response")?;
@@ -735,6 +794,47 @@ impl LlmProvider for OpenAiChatCompletionsClient {
             .await
     }
 
+    async fn model_catalog(&self) -> Result<Option<Vec<crate::ProviderModel>>> {
+        if !matches!(self.auth, OpenAiChatAuth::OpenCodeManaged(_)) {
+            return Ok(None);
+        }
+        #[derive(serde::Deserialize)]
+        struct Catalog {
+            data: Vec<Model>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Model {
+            id: String,
+            #[serde(default)]
+            context_window: u32,
+        }
+
+        let response = self
+            .authorize(self.client.get(format!("{}/models", self.base_url)))
+            .await?
+            .send()
+            .await
+            .context("Failed to send OpenCode model catalog request")?;
+        crate::ProviderFailure::check_response(&response)?;
+        let catalog = response
+            .json::<Catalog>()
+            .await
+            .context("Invalid OpenCode model catalog")?;
+        Ok(Some(
+            catalog
+                .data
+                .into_iter()
+                .map(|model| crate::ProviderModel {
+                    slug: model.id,
+                    context_window_tokens: model.context_window,
+                    supported_reasoning_efforts: Vec::new(),
+                    default_reasoning_effort: None,
+                })
+                .collect(),
+        ))
+    }
+
     fn supports_decisions(&self) -> bool {
         self.decision_fallback
     }
@@ -782,5 +882,7 @@ impl OpenAiChatCompletionsClient {
 
 #[cfg(test)]
 mod decisions_tests;
+#[cfg(test)]
+mod opencode_tests;
 #[cfg(test)]
 mod tests;
