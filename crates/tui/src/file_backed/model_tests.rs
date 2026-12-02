@@ -792,8 +792,31 @@ fn model_picker_shows_pools_first_and_displays_secondary_driver() {
     let filtered = &app.completion.as_ref().unwrap().matches;
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].label, "claude-sonnet-5");
+    // Even with a single profile, presence of pools qualifies account selection so switching out of a pool works.
+    let Some(FileBackedAction::SelectModel {
+        id: account_receipt,
+        op: account_op,
+        ..
+    }) = app.handle_key(key(KeyCode::Enter))
+    else {
+        panic!("expected SelectModel for account");
+    };
+    let alan_agent_protocol::Op::SelectModel {
+        model: selected_account_model,
+    } = account_op
+    else {
+        panic!("expected SelectModel op");
+    };
+    assert_eq!(selected_account_model, "commandcode-main::claude-sonnet-5");
+    assert!(app.observe_model_receipt(
+        "/agent/1",
+        &alan_agent_protocol::UiEvent::InputCompleted {
+            submission_ids: vec![account_receipt],
+            status: alan_agent_protocol::UiInputStatus::Completed,
+            error: None,
+        },
+    ));
 
-    app.handle_key(key(KeyCode::Esc));
     app.handle_command("/model");
     let Some(FileBackedAction::SelectModel { op, .. }) = app.handle_key(key(KeyCode::Enter)) else {
         panic!("expected SelectModel for pool");

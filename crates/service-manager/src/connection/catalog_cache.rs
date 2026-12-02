@@ -140,6 +140,28 @@ impl CatalogCacheFile {
                 .collect(),
         )
     }
+
+    pub(crate) fn lookup_models_for_profile(
+        &self,
+        profile_id: &str,
+        profile: &ConnectionProfile,
+    ) -> Option<Vec<ProviderModel>> {
+        let entry = self.profiles.get(profile_id)?;
+        if entry.provider != profile.provider
+            || entry.profile_fingerprint != profile_catalog_fingerprint(profile)
+            || entry.models.is_empty()
+        {
+            return None;
+        }
+        Some(
+            entry
+                .models
+                .iter()
+                .cloned()
+                .map(ProviderModel::from)
+                .collect(),
+        )
+    }
 }
 
 /// Read cached model slugs per profile for non-live UI surfaces such as `/routing`.

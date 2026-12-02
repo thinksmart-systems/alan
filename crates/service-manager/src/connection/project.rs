@@ -222,11 +222,24 @@ impl ConnectionService {
                     .get("model")
                     .map(String::as_str)
                     .unwrap_or_default();
+                let cached_for_driver = disk_cache.as_ref().and_then(|cache| {
+                    let models = cache.lookup_models_for_profile(&profile_id, &profile)?;
+                    let models = super::model_driver::filter_supported_models(
+                        &connections,
+                        &profile_id,
+                        models,
+                    );
+                    build_published_catalog(
+                        provider_kind,
+                        registry.base_config.resolved_model_catalog(),
+                        models,
+                    )
+                });
                 let routed_initial = super::model_driver::connections_for_model_driver(
                     &hydrated,
                     &profile_id,
                     active_model,
-                    None,
+                    cached_for_driver.as_ref(),
                 );
                 let client = match registry.bootstrap.take() {
                     Some((name, client)) if name == profile_id => client,

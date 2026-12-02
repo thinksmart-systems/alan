@@ -424,7 +424,7 @@ impl FileBackedApp {
                             self.notice = Some("invalid catalog choice".into());
                             return None;
                         }
-                        let selection = if *is_multi_profile {
+                        let selection = if *is_multi_profile || !catalog.pools.is_empty() {
                             format!("{profile}::{model}")
                         } else {
                             model.clone()

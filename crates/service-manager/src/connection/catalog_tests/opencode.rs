@@ -427,3 +427,74 @@ async fn commandcode_secret_account_routes_secondary_anthropic_driver_and_manage
         "managed_oauth OpenCode must filter unsupported AnthropicMessages models"
     );
 }
+
+#[tokio::test]
+async fn api_key_opencode_active_secondary_model_resolves_from_cache_and_repairs_on_discovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    add_profile(
+        &mut connections,
+        "opencode-go-key",
+        Some(ProviderPreset::OpenCodeGo),
+        CredentialKind::SecretString,
+    );
+    connections
+        .profiles
+        .get_mut("opencode-go-key")
+        .unwrap()
+        .settings
+        .insert("model".into(), "claude-sonnet-5".into());
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    // 1. Cold start without cache: initial registration uses primary driver, then discovery
+    // replaces the active model's callable in llmfs once the secondary driver is discovered.
+    let factory = Arc::new(CatalogFactory::default());
+    *factory.models.lock().unwrap() = Some(vec![
+        ProviderModel {
+            driver: Some(ProtocolDriver::OpenAiChat),
+            ..model("kimi-k3")
+        },
+        ProviderModel {
+            driver: Some(ProtocolDriver::AnthropicMessages),
+            ..model("claude-sonnet-5")
+        },
+    ]);
+    let service = attach(&bindings, factory).await;
+    service.wait_for_catalog_discovery().await;
+
+    let llmfs = service.shared_llmfs().await.unwrap();
+    let cold_caps: serde_json::Value = serde_json::from_slice(
+        &alan_shell::Shell::new(alan_ap::InProcessTransport::new(llmfs))
+            .cat("/accounts/opencode-go-key/call/claude-sonnet-5/capabilities")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cold_caps["provider"], "anthropic_messages",
+        "discovery must repair wrong initial active-model driver: {cold_caps}"
+    );
+    drop(service);
+
+    // 2. Warm restart with blocked discovery: cache immediately routes the initial active model
+    // through its cached secondary driver before live discovery settles.
+    let blocked = Arc::new(tokio::sync::Semaphore::new(0));
+    let blocked_factory = catalog_factory(blocked);
+    let restarted = attach(&bindings, blocked_factory.clone()).await;
+    tokio::time::timeout(Duration::from_secs(2), blocked_factory.started.notified())
+        .await
+        .expect("discovery started");
+    let restarted_llmfs = restarted.shared_llmfs().await.unwrap();
+    let warm_caps: serde_json::Value = serde_json::from_slice(
+        &alan_shell::Shell::new(alan_ap::InProcessTransport::new(restarted_llmfs))
+            .cat("/accounts/opencode-go-key/call/claude-sonnet-5/capabilities")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        warm_caps["provider"], "anthropic_messages",
+        "warm boot must resolve active model driver from disk cache: {warm_caps}"
+    );
+}
