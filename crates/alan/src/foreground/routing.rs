@@ -141,16 +141,22 @@ fn routing_overview(store: &RoutingStore) -> Result<RoutingOverview> {
     let accounts = connections
         .profiles
         .into_iter()
-        .map(|(id, mut profile)| {
+        .map(|(id, profile)| {
             let calibrated = matches!(
                 profile.provider,
                 alan_agent_engine::LlmProvider::TypesafeEvaluation
             );
-            let provider = profile
-                .settings
+            let mut normalized = alan_service_manager::normalize_profile_settings(
+                profile.provider,
+                &profile.settings,
+            );
+            let provider = normalized
                 .remove("preset")
                 .unwrap_or_else(|| profile.provider.as_str().to_string());
-            let model = profile.settings.remove("model");
+            let model = normalized
+                .remove("model")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
             let mut models = Vec::new();
             if let Some(active) = &model {
                 models.push(active.clone());
@@ -414,5 +420,39 @@ mod tests {
         );
         assert_eq!(store.read_quotas()["work"]["availability"], "unknown");
         assert_eq!(reloads.get(), 11);
+    }
+
+    #[test]
+    fn routing_overview_includes_normalized_default_model_when_profile_omits_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let system = SystemStorePaths::from_root(&temp.path().join("system")).unwrap();
+        let bindings = system.connection_bindings().unwrap();
+        ConnectionService::open(&bindings).unwrap();
+        let now = chrono::Utc::now();
+        let mut connections = ConnectionsFile::default();
+        connections.profiles.insert(
+            "openai-default".into(),
+            ConnectionProfile {
+                provider: LlmProvider::OpenAiResponses,
+                label: None,
+                credential_id: None,
+                created_at: now,
+                updated_at: now,
+                source: "managed".into(),
+                settings: Default::default(),
+            },
+        );
+        connections.save_to_path(&bindings.metadata_path).unwrap();
+        let store = RoutingStore::from_bindings(bindings).unwrap();
+        let overview = routing_overview(&store).unwrap();
+        assert_eq!(overview.accounts.len(), 1);
+        let account = &overview.accounts[0];
+        assert!(
+            account
+                .model
+                .as_deref()
+                .is_some_and(|model| !model.is_empty())
+        );
+        assert_eq!(account.models, vec![account.model.clone().unwrap()]);
     }
 }
