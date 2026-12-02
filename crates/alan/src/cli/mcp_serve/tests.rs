@@ -956,3 +956,44 @@ async fn mcp_attach_returns_agent_root_pid_and_honors_default_target() {
     let _ = shutdown_tx.send(());
     host_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn mcp_stop_wakes_outstanding_wait_promptly() {
+    let app = EmbeddedAlan::boot(EmbeddedConfig::ephemeral(LlmSource::Client(
+        LlmClient::new(MockLlmProvider::new()),
+    )))
+    .await
+    .unwrap();
+    let registry = Arc::new(McpRegistry::new());
+    registry
+        .insert_test_instance(
+            "inst-stop",
+            "/tmp/test-inst-stop".into(),
+            app.shell(),
+            Some(TrustPosture::Governed),
+        )
+        .await;
+    let (mut writer, mut reader, _sig_tx, server_task) = spawn_mcp_io(&registry);
+    let wait_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "alan_wait", "arguments": { "instance_id": "inst-stop", "until": "settled", "timeout_ms": 60000 } } });
+    let stop_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "alan_stop", "arguments": { "instance_id": "inst-stop" } } });
+    send_rpc(&mut writer, &wait_req).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    send_rpc(&mut writer, &stop_req).await;
+    let mut responses = Vec::new();
+    for _ in 0..2 {
+        responses.push(
+            tokio::time::timeout(Duration::from_secs(2), recv_rpc(&mut reader))
+                .await
+                .unwrap(),
+        );
+    }
+    let wait_resp = responses.iter().find(|r| r["id"] == 1).unwrap();
+    assert_eq!(parse_tool_payload(wait_resp).0["status"], "closed");
+    drop(writer);
+    tokio::time::timeout(TEST_TIMEOUT, server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    app.shutdown().await.unwrap();
+}

@@ -329,8 +329,7 @@ impl EventCollector {
                                 target.notify.notify_waiters();
                             }
                             Err(_) => {
-                                target.buffer.lock().expect("event buffer poisoned").closed = true;
-                                target.notify.notify_waiters();
+                                target.mark_closed();
                                 break;
                             }
                         }
@@ -369,6 +368,11 @@ impl EventCollector {
         }
     }
 
+    pub(crate) fn mark_closed(&self) {
+        self.buffer.lock().expect("event buffer poisoned").closed = true;
+        self.notify.notify_waiters();
+    }
+
     pub(crate) async fn stop(&self) {
         let tx = self.stop_tx.lock().expect("stop_tx poisoned").take();
         if let Some(tx) = tx {
@@ -382,6 +386,7 @@ impl EventCollector {
         if let Some(handle) = handle {
             let _ = handle.await;
         }
+        self.mark_closed();
     }
 }
 
