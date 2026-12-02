@@ -302,6 +302,20 @@ pub(super) type LoginSyncReceipt = (String, UiInputStatus);
 pub(super) type LoginSyncTasks = tokio::task::JoinSet<(u64, Result<(), &'static str>)>;
 pub(super) const MODEL_SYNC_ATTEMPTS: usize = 3;
 
+async fn model_is_bound(
+    shell: &alan_shell::Shell,
+    owner: &str,
+    profile: &str,
+    model: &str,
+) -> bool {
+    super::model::read_model(shell, owner)
+        .await
+        .and_then(|snapshot| snapshot.selected_next)
+        .is_some_and(|binding| {
+            (profile.is_empty() || binding.profile == profile) && binding.model == model
+        })
+}
+
 pub(super) async fn sync_login_model(
     shell: alan_shell::Shell,
     mut owner: String,
@@ -311,7 +325,7 @@ pub(super) async fn sync_login_model(
     attempts: Vec<(String, mpsc::UnboundedReceiver<LoginSyncReceipt>)>,
     model_reads: super::observation_io::Request,
 ) -> Result<(), &'static str> {
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
         let selection = if profile.is_empty() {
             model.clone()
         } else {
@@ -333,13 +347,7 @@ pub(super) async fn sync_login_model(
                     return Err("the Root Agent changed");
                 }
             }
-            if super::model::read_model(&shell, &owner)
-                .await
-                .and_then(|snapshot| snapshot.selected_next)
-                .is_some_and(|binding| {
-                    (profile.is_empty() || binding.profile == profile) && binding.model == model
-                })
-            {
+            if model_is_bound(&shell, &owner, &profile, &model).await {
                 return Ok(());
             }
             let command = format!("select-model {id} {selection}");
@@ -350,15 +358,23 @@ pub(super) async fn sync_login_model(
                 reason = "the model control file is unavailable";
                 continue;
             }
-            match tokio::time::timeout(Duration::from_millis(800), receipts.recv()).await {
+            match tokio::time::timeout(Duration::from_millis(1200), receipts.recv()).await {
                 Ok(Some((received_owner, UiInputStatus::Completed))) if received_owner == owner => {
                     return Ok(());
                 }
                 Ok(Some((received_owner, UiInputStatus::Failed))) if received_owner == owner => {
                     reason = "the Connection could not bind the model";
                 }
-                _ => return Err("the Agent Process did not confirm the binding"),
+                _ => {
+                    if model_is_bound(&shell, &owner, &profile, &model).await {
+                        return Ok(());
+                    }
+                    reason = "the Agent Process did not confirm the binding";
+                }
             }
+        }
+        if model_is_bound(&shell, &owner, &profile, &model).await {
+            return Ok(());
         }
         Err(reason)
     })

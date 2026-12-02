@@ -200,41 +200,146 @@ async fn managed_opencode_catalog_discovers_projects_and_hydrates_models() {
 }
 
 #[tokio::test]
-async fn compatible_key_profiles_keep_the_static_catalog() {
+async fn compatible_key_profiles_discover_live_models_and_fall_back_with_configured_model() {
     let temp = tempfile::tempdir().unwrap();
     let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
     let mut connections = ConnectionsFile::default();
-    for (id, preset) in [
-        ("proxy", None),
-        ("deepseek", Some(ProviderPreset::DeepSeek)),
-        ("commandcode", Some(ProviderPreset::CommandCode)),
-        ("opencode-go-key", Some(ProviderPreset::OpenCodeGo)),
-        ("opencode-zen-key", Some(ProviderPreset::OpenCodeZen)),
+    for (id, preset, model_slug) in [
+        ("proxy", None, "qwen3.5-plus"),
+        ("deepseek", Some(ProviderPreset::DeepSeek), "deepseek-flash"),
+        (
+            "commandcode",
+            Some(ProviderPreset::CommandCode),
+            "deepseek/deepseek-v4-flash",
+        ),
+        (
+            "opencode-go-key",
+            Some(ProviderPreset::OpenCodeGo),
+            "kimi-k3",
+        ),
+        (
+            "opencode-zen-key",
+            Some(ProviderPreset::OpenCodeZen),
+            "deepseek-v4.1-flash-free",
+        ),
     ] {
         add_profile(&mut connections, id, preset, CredentialKind::SecretString);
+        connections
+            .profiles
+            .get_mut(id)
+            .unwrap()
+            .settings
+            .insert("model".into(), model_slug.into());
     }
     connections.save_to_path(&bindings.metadata_path).unwrap();
-    let factory = Arc::new(CatalogFactory::default());
-    *factory.models.lock().unwrap() = Some(vec![model("unexpected-live-model")]);
-    let service = attach(&bindings, factory.clone()).await;
+
+    // When live discovery is unavailable, compatible profiles keep their configured model + static fallback.
+    let unavailable = Arc::new(CatalogFactory::default());
+    let service = attach(&bindings, unavailable.clone()).await;
     service.wait_for_catalog_discovery().await;
-    let config = Config::for_openai_chat_completions_compatible("key", None, None);
-    let entries = catalog::catalog_entries_for_config(&config, None).unwrap();
-    for id in connections.profiles.keys() {
+    for (id, profile) in &connections.profiles {
+        let mut config = Config::default();
+        connections
+            .apply_profile_metadata_to_config(Some(id), &mut config)
+            .unwrap();
+        let expected = catalog::catalog_entries_for_config(&config, None).unwrap();
+        assert!(
+            expected
+                .iter()
+                .any(|entry| entry["model"] == profile.settings["model"])
+        );
+        if id != "proxy" {
+            assert_eq!(expected[0]["model"], profile.settings["model"]);
+        }
         assert_eq!(
             authority(&service, id).catalog().await.unwrap()["models"],
-            serde_json::json!(entries)
+            serde_json::json!(expected)
         );
     }
-    assert!(
-        service
-            .callables
-            .lock()
+    assert_eq!(unavailable.reads.load(Ordering::SeqCst), 5);
+
+    // When live discovery returns models, API-key compatible profiles publish and authorize them.
+    let live = Arc::new(CatalogFactory::default());
+    *live.models.lock().unwrap() = Some(vec![
+        model("gpt-6.2-sol"),
+        model("deepseek/deepseek-v4-flash"),
+    ]);
+    let live_service = attach(&bindings, live.clone()).await;
+    live_service.wait_for_catalog_discovery().await;
+    assert_eq!(live.reads.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        authority(&live_service, "commandcode")
+            .catalog()
             .await
-            .as_ref()
-            .unwrap()
-            .published_catalogs
-            .is_empty()
+            .unwrap()["models"][0]["model"],
+        "gpt-6.2-sol"
     );
-    assert_eq!(factory.reads.load(Ordering::SeqCst), 0);
+    let captured = authority(&live_service, "commandcode")
+        .capture(Some("gpt-6.2-sol"))
+        .await
+        .unwrap();
+    assert_eq!(captured.identity.model, "gpt-6.2-sol");
+    assert_eq!(captured.config.effective_model(), "gpt-6.2-sol");
+    assert!(
+        authority(&live_service, "commandcode")
+            .capture(Some("absent-fixture"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn compatible_configured_model_capture_skips_stalled_live_discovery_and_discovery_timeout_settles_slot()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    add_profile(
+        &mut connections,
+        "commandcode",
+        Some(ProviderPreset::CommandCode),
+        CredentialKind::SecretString,
+    );
+    connections
+        .profiles
+        .get_mut("commandcode")
+        .unwrap()
+        .settings
+        .insert("model".into(), "deepseek/deepseek-v4-flash".into());
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let blocked = Arc::new(tokio::sync::Semaphore::new(0));
+    let factory = catalog_factory(blocked);
+    let service = attach(&bindings, factory.clone()).await;
+    tokio::time::timeout(Duration::from_secs(2), factory.started.notified())
+        .await
+        .expect("discovery started");
+
+    // Selecting the already-configured model must not block on stalled live discovery.
+    let captured = tokio::time::timeout(
+        Duration::from_millis(200),
+        authority(&service, "commandcode").capture(Some("deepseek/deepseek-v4-flash")),
+    )
+    .await
+    .expect("configured model selection must not block on stalled catalog")
+    .unwrap();
+    assert_eq!(captured.identity.model, "deepseek/deepseek-v4-flash");
+
+    // Bounded discovery settles a stalled slot as failed instead of hanging forever.
+    let slot = {
+        let callables = service.callables.lock().await;
+        callables.as_ref().unwrap().published_catalogs["commandcode"].clone()
+    };
+    catalog::discover_catalog_with_timeout(
+        service.discovery_context(),
+        "commandcode",
+        ProviderId::OpenAiChatCompletionsCompatible,
+        &slot,
+        Duration::from_millis(50),
+    )
+    .await;
+    assert!(slot.is_live_failed());
+    tokio::time::timeout(Duration::from_millis(50), slot.wait_settled())
+        .await
+        .expect("settled slot wakes waiters promptly");
 }

@@ -72,7 +72,7 @@ fn provider_choices(connections: &ConnectionsFile) -> Vec<LoginProviderChoice> {
             label: "ChatGPT (Sign in with ChatGPT)".to_string(),
             detail: suffix(
                 LlmProvider::Chatgpt,
-                "Browser OAuth (use your ChatGPT plan & credits)".to_string(),
+                "Browser OAuth · ChatGPT plan".to_string(),
             ),
             default_profile: fresh_login_profile_id(connections, "chatgpt"),
             method: LoginMethod::BrowserOrAuto,
@@ -89,7 +89,7 @@ fn provider_choices(connections: &ConnectionsFile) -> Vec<LoginProviderChoice> {
             label: "Google Cloud Vertex AI".to_string(),
             detail: suffix(
                 LlmProvider::GoogleGeminiGenerateContent,
-                "Google OAuth / ADC + project picker".to_string(),
+                "Google OAuth / ADC · project".to_string(),
             ),
             default_profile: fresh_login_profile_id(connections, "vertex"),
             method: LoginMethod::CloudProject,
@@ -111,7 +111,10 @@ fn provider_choices(connections: &ConnectionsFile) -> Vec<LoginProviderChoice> {
     choices.push(LoginProviderChoice {
         id: "typesafe".into(),
         label: "TypeSafe (Jev · System 1)".into(),
-        detail: "API key for calibrated decisions (console.typesafe.ai/keys)".into(),
+        detail: suffix(
+            LlmProvider::TypesafeEvaluation,
+            "API key · System 1 (console.typesafe.ai)".to_string(),
+        ),
         default_profile: fresh_login_profile_id(connections, "typesafe"),
         method: LoginMethod::ApiKey {
             allow_base_url: false,
@@ -120,7 +123,26 @@ fn provider_choices(connections: &ConnectionsFile) -> Vec<LoginProviderChoice> {
     choices
 }
 
-async fn submit_login(paths: &HostEndpointPaths, sub: LoginSubmission) -> Result<LoginResult> {
+fn resolve_missing_profile_id(
+    connections: &ConnectionsFile,
+    prefix: &str,
+) -> std::result::Result<String, LoginResult> {
+    let fresh = fresh_login_profile_id(connections, prefix);
+    if fresh == format!("{prefix}-main") {
+        Ok(fresh)
+    } else {
+        Err(LoginResult::NeedsInput {
+            field: LoginInputField::ProfileId,
+            title: "Connection Profile".to_string(),
+            prompt: "Choose a profile ID:".to_string(),
+            masked: false,
+            allow_empty: false,
+            default_value: Some(fresh),
+        })
+    }
+}
+
+async fn submit_login(paths: &HostEndpointPaths, mut sub: LoginSubmission) -> Result<LoginResult> {
     let provider = sub.provider_id.trim().to_ascii_lowercase();
     let profile_prefix = match provider.as_str() {
         "chatgpt" => Some("chatgpt"),
@@ -131,17 +153,11 @@ async fn submit_login(paths: &HostEndpointPaths, sub: LoginSubmission) -> Result
     if let Some(prefix) = profile_prefix
         && sub.profile_id.is_none()
     {
-        return Ok(LoginResult::NeedsInput {
-            field: LoginInputField::ProfileId,
-            title: "Connection Profile".to_string(),
-            prompt: "Choose a profile ID:".to_string(),
-            masked: false,
-            allow_empty: false,
-            default_value: Some(fresh_login_profile_id(
-                &load_connections_readonly().await?,
-                prefix,
-            )),
-        });
+        let connections = load_connections_readonly().await?;
+        match resolve_missing_profile_id(&connections, prefix) {
+            Ok(default_id) => sub.profile_id = Some(default_id),
+            Err(prompt) => return Ok(prompt),
+        }
     }
     match provider.as_str() {
         "chatgpt" => submit_chatgpt(paths, sub).await,
@@ -565,5 +581,37 @@ mod tests {
             vertex_credential_binding(GoogleCredentialSource::GcloudCli, &id),
             None
         );
+    }
+
+    #[test]
+    fn first_time_login_skips_profile_prompt_while_additional_login_prompts() {
+        let mut connections = ConnectionsFile::default();
+        assert_eq!(
+            resolve_missing_profile_id(&connections, "opencode_go").unwrap(),
+            "opencode_go-main"
+        );
+
+        let now = chrono::Utc::now();
+        connections.profiles.insert(
+            "opencode_go-main".into(),
+            alan_service_manager::ConnectionProfile {
+                provider: LlmProvider::OpenAiChatCompletionsCompatible,
+                label: None,
+                credential_id: Some("opencode_go-main".into()),
+                created_at: now,
+                updated_at: now,
+                source: "managed".into(),
+                settings: BTreeMap::new(),
+            },
+        );
+        let err = resolve_missing_profile_id(&connections, "opencode_go").unwrap_err();
+        match err {
+            LoginResult::NeedsInput {
+                field: LoginInputField::ProfileId,
+                default_value,
+                ..
+            } => assert_eq!(default_value.as_deref(), Some("opencode_go-2")),
+            _ => panic!("expected ProfileId prompt when main profile already exists"),
+        }
     }
 }

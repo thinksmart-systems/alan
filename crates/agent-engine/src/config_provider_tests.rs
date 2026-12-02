@@ -141,20 +141,24 @@ fn compatible_managed_oauth_accepts_opencode_models() {
 }
 
 #[test]
-fn compatible_managed_oauth_flag_preserves_static_key_and_catalog_validation() {
-    let mut config =
-        Config::for_openai_chat_completions_compatible("sk-test", None, Some("qwen3.5-plus"));
+fn compatible_managed_oauth_flag_preserves_static_key_and_requires_non_empty_model() {
+    let mut config = Config::for_openai_chat_completions_compatible(
+        "sk-test",
+        None,
+        Some("deepseek/deepseek-v4-flash"),
+    );
     config.openai_chat_completions_compatible_managed_oauth = true;
     let provider_config = config.to_provider_config().unwrap();
     assert_eq!(provider_config.api_key.as_deref(), Some("sk-test"));
+    assert_eq!(provider_config.model, "deepseek/deepseek-v4-flash");
 
-    config.openai_chat_completions_compatible_model = "fixture-model-not-in-static-catalog".into();
+    config.openai_chat_completions_compatible_model = "   ".into();
     assert!(
         config
             .to_provider_config()
             .unwrap_err()
             .to_string()
-            .contains("curated catalog")
+            .contains("openai_chat_completions_compatible_model")
     );
 }
 
@@ -219,13 +223,18 @@ fn test_to_provider_config_openai_chat_completions_compatible_accepts_snapshot_a
 }
 
 #[test]
-fn test_to_provider_config_openai_chat_completions_compatible_rejects_non_snapshot_variant_suffix()
-{
-    let config =
-        Config::for_openai_chat_completions_compatible("sk-test", None, Some("kimi-k2.5-thinking"));
-    let result = config.to_provider_config();
-    assert!(result.is_err());
-    assert!(result.unwrap_err().to_string().contains("curated catalog"));
+fn test_to_provider_config_openai_chat_completions_compatible_accepts_dynamic_gateway_slugs() {
+    for model in [
+        "deepseek/deepseek-v4-flash",
+        "kimi-k3",
+        "deepseek-v4.1-flash-free",
+        "deepseek-flash",
+        "kimi-k2.5-thinking",
+    ] {
+        let config = Config::for_openai_chat_completions_compatible("sk-test", None, Some(model));
+        let provider_config = config.to_provider_config().unwrap();
+        assert_eq!(provider_config.model, model);
+    }
 }
 
 #[test]
@@ -258,11 +267,16 @@ fn test_to_provider_config_openai_rejects_unsupported_model() {
 }
 
 #[test]
-fn test_to_provider_config_openai_chat_completions_compatible_rejects_outdated_model_family() {
-    let config = Config::for_openai_chat_completions_compatible("sk-test", None, Some("kimi-k2"));
+fn test_to_provider_config_openai_chat_completions_compatible_rejects_empty_model() {
+    let config = Config::for_openai_chat_completions_compatible("sk-test", None, Some(""));
     let result = config.to_provider_config();
     assert!(result.is_err());
-    assert!(result.unwrap_err().to_string().contains("curated catalog"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("openai_chat_completions_compatible_model")
+    );
 }
 
 #[test]

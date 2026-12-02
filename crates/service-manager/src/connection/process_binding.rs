@@ -361,40 +361,45 @@ impl ConnectionAuthority for ProcessConnection {
             config.set_model_catalog(catalog.clone());
         }
         let packages = self.service.package_service();
-        if !injected {
-            let profile = connections
-                .profiles
-                .get(&target_id)
-                .context("Process profile unavailable")?;
-            ensure!(
-                registry.published_profiles.get(&target_id) == Some(profile),
-                "Process profile is not callable"
-            );
-            let hydrated = provider_packages::hydrate_connections_with_package_defaults(
-                packages.as_deref(),
-                &connections,
-                &target_id,
-            );
-            hydrated.apply_profile_metadata_to_config(Some(&target_id), &mut config)?;
-        }
-        if injected {
+        let (target_profile_ok, primary_entries) = if injected {
             let info = config.effective_model_info();
             return Ok(serde_json::json!({"profile":target_id,"models":[{
                 "model":config.effective_model(),
                 "supported_reasoning_efforts":info.as_ref().map(|info| &info.supported_reasoning_efforts).cloned().unwrap_or_default(),
                 "default_reasoning_effort":info.as_ref().and_then(|info| info.default_reasoning_effort)
             }]}));
-        }
-        let primary_entries = crate::connection::catalog::catalog_entries_for_config(
-            &config,
-            published_catalog.as_ref(),
-        );
+        } else {
+            let resolve_primary = (|| -> Result<Vec<serde_json::Value>> {
+                let profile = connections
+                    .profiles
+                    .get(&target_id)
+                    .context("Process profile unavailable")?;
+                ensure!(
+                    registry.published_profiles.get(&target_id) == Some(profile),
+                    "Process profile is not callable"
+                );
+                let hydrated = provider_packages::hydrate_connections_with_package_defaults(
+                    packages.as_deref(),
+                    &connections,
+                    &target_id,
+                );
+                hydrated.apply_profile_metadata_to_config(Some(&target_id), &mut config)?;
+                crate::connection::catalog::catalog_entries_for_config(
+                    &config,
+                    published_catalog.as_ref(),
+                )
+            })();
+            (resolve_primary.is_ok(), resolve_primary)
+        };
         if !self.allow_profile_switch {
             let entries = primary_entries?;
             return Ok(serde_json::json!({"profile":target_id,"models":entries}));
         }
 
-        let mut profile_ids = vec![target_id.clone()];
+        let mut profile_ids = Vec::new();
+        if target_profile_ok {
+            profile_ids.push(target_id.clone());
+        }
         for (id, prof) in &connections.profiles {
             if id != &target_id
                 && registry.published_profiles.get(id) == Some(prof)
@@ -563,9 +568,20 @@ impl ConnectionService {
         process_namespace: &alan_kernel::LiveNamespace,
     ) -> Result<CapturedCallable> {
         let mut retried_failed = false;
-        if model.is_some() {
+        let is_compatible_configured_model =
+            |profile: &crate::ConnectionProfile, requested: &str| {
+                profile.provider == alan_agent_engine::LlmProvider::OpenAiChatCompletionsCompatible
+                    && profile.settings.get("model").map(String::as_str) == Some(requested)
+            };
+        if let Some(requested_model) = model {
             let mut callables = self.callables.lock().await;
-            if let Some(registry) = callables.as_mut()
+            let skip_retry = self
+                .metadata()
+                .profiles
+                .get(profile_id)
+                .is_some_and(|profile| is_compatible_configured_model(profile, requested_model));
+            if !skip_retry
+                && let Some(registry) = callables.as_mut()
                 && registry
                     .published_catalogs
                     .get(profile_id)
@@ -589,18 +605,21 @@ impl ConnectionService {
                         && published.as_ref().is_some_and(|cat| {
                             cat.models.iter().any(|m| m.slug == requested_model)
                         });
-                    let chatgpt_ready =
+                    let profile_ready =
                         registry
                             .published_profiles
                             .get(profile_id)
                             .is_some_and(|profile| {
-                                profile.provider == alan_agent_engine::LlmProvider::Chatgpt
+                                (profile.provider == alan_agent_engine::LlmProvider::Chatgpt
                                     && (profile.settings.get("model").map(String::as_str)
                                         == Some(requested_model)
                                         || (published.is_none()
-                                            && catalog::chatgpt_baseline_contains(requested_model)))
+                                            && catalog::chatgpt_baseline_contains(
+                                                requested_model,
+                                            ))))
+                                    || is_compatible_configured_model(profile, requested_model)
                             });
-                    (!already_cached && !chatgpt_ready).then(|| slot.clone())
+                    (!already_cached && !profile_ready).then(|| slot.clone())
                 })
             };
             if let Some(slot) = pending_slot {

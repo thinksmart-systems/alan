@@ -210,7 +210,13 @@ async fn unavailable_managed_default_dispatches_direct_command_without_generatio
     let models: alan_agent_protocol::UiModelSnapshot =
         serde_json::from_slice(&shell.cat("/agent/root/machine/ui/models").await.unwrap()).unwrap();
     assert!(models.is_valid());
-    assert!(models.catalog.is_none());
+    let catalog = models
+        .catalog
+        .as_ref()
+        .expect("healthy switchable profiles remain discoverable");
+    assert!(catalog.models.is_empty());
+    assert_eq!(catalog.profiles.len(), 1);
+    assert_eq!(catalog.profiles[0].profile, "other-profile");
     assert!(models.selected_next.is_none());
     assert!(models.active.is_none());
     assert!(models.admitted.is_empty());

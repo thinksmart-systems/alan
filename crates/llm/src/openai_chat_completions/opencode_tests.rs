@@ -140,3 +140,91 @@ async fn opencode_token_resolver_distinguishes_missing_and_present_grants() {
         Some("present")
     );
 }
+
+#[tokio::test]
+async fn compatible_api_key_client_fetches_models_filters_endpoints_and_parses_context_lengths() {
+    let app = Router::new().route(
+        "/v1/models",
+        get(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer sk-compat-test");
+            Json(json!({
+                "data": [
+                    {
+                        "id": "claude-sonnet-5",
+                        "context_length": 1_000_000,
+                        "supported_endpoints": ["/messages"]
+                    },
+                    {
+                        "id": "deepseek/deepseek-v4-flash",
+                        "context_length": 131_072,
+                        "supported_endpoints": ["/chat/completions"]
+                    },
+                    {
+                        "id": "gpt-6.2-sol",
+                        "contextLength": 1_050_000,
+                        "supported_endpoints": ["/chat/completions", "/responses"]
+                    },
+                    {
+                        "id": "opencode-limit-model",
+                        "limit": { "context": 200_000 }
+                    },
+                    {
+                        "id": "   ",
+                        "context_window": 1000
+                    }
+                ]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let config = ProviderConfig::openai_chat_completions_compatible(
+        "sk-compat-test",
+        "deepseek/deepseek-v4-flash",
+    )
+    .with_base_url(base);
+    let client = create_provider(config).unwrap();
+    let models = client.model_catalog().await.unwrap().unwrap();
+    let summary: Vec<(&str, u32)> = models
+        .iter()
+        .map(|m| (m.slug.as_str(), m.context_window_tokens))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("deepseek/deepseek-v4-flash", 131_072),
+            ("gpt-6.2-sol", 1_050_000),
+            ("opencode-limit-model", 200_000),
+        ]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn compatible_model_catalog_times_out_when_endpoint_stalls() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+
+    let client = super::OpenAiChatCompletionsClient::new(
+        "sk-compat-test",
+        &base,
+        "deepseek/deepseek-v4-flash",
+        super::OpenAiChatCompletionsApiFlavor::Compatible,
+    );
+    let err = client
+        .fetch_compatible_model_catalog(std::time::Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    server.abort();
+}
