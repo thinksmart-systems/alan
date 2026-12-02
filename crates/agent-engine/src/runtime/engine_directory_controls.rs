@@ -31,8 +31,16 @@ impl RuntimeSubmissionQueues {
             return false;
         }
         if self.completed_directory_ids.contains(&submission.id) {
+            self.emit_ctl_result(
+                &state.agent_files(),
+                &submission.id,
+                true,
+                Some("directory selection already applied".to_owned()),
+            )
+            .await;
             return true;
         }
+        let mut ctl_outcome: Option<(bool, Option<String>)> = None;
         if !self
             .pending_directory_actions
             .iter()
@@ -51,11 +59,22 @@ impl RuntimeSubmissionQueues {
                 )
             };
             match result {
-                Ok(record) => self.retain_directory_action(&submission.id, record),
-                Err(error) => tracing::error!(%error, "Invalid directory control owner"),
+                Ok(record) => {
+                    ctl_outcome = Some(directory_record_outcome(&record));
+                    self.retain_directory_action(&submission.id, record);
+                }
+                Err(error) => {
+                    ctl_outcome = Some((false, Some(error.to_string())));
+                    tracing::error!(%error, "Invalid directory control owner");
+                }
             }
         }
-        self.publish_directory_actions(&state.agent_files()).await;
+        let files = state.agent_files();
+        self.publish_directory_actions(&files).await;
+        if let Some((ok, detail)) = ctl_outcome {
+            self.emit_ctl_result(&files, &submission.id, ok, detail)
+                .await;
+        }
         true
     }
 
@@ -94,4 +113,22 @@ impl RuntimeSubmissionQueues {
             self.pending_directory_actions.pop_front();
         }
     }
+}
+
+fn directory_record_outcome(record: &NamespaceActionRecord) -> (bool, Option<String>) {
+    if record.status == "completed" {
+        return (true, None);
+    }
+    let detail = record
+        .result
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .pointer("/outcome/error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| record.output.clone());
+    (false, detail)
 }

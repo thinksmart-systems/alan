@@ -125,8 +125,17 @@ async fn test_run_turn_llm_error() {
             if events
                 .iter()
                 .any(|event| matches!(event, alan_agent_protocol::UiEvent::Error { .. }))
-                && matches!(events.last(), Some(alan_agent_protocol::UiEvent::Activity { snapshot })
-                    if snapshot.state == alan_agent_protocol::UiActivityState::Idle)
+                && events.iter().any(|event| {
+                    matches!(
+                        event,
+                        alan_agent_protocol::UiEvent::Activity { snapshot }
+                            if snapshot.state == alan_agent_protocol::UiActivityState::Idle
+                    )
+                })
+                && matches!(
+                    events.last(),
+                    Some(alan_agent_protocol::UiEvent::AgentSettled { quiesced: true, .. })
+                )
             {
                 break events;
             }

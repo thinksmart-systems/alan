@@ -1,0 +1,591 @@
+//! JSON-RPC 2.0, MCP (`2024-11-05`) protocol definitions, and non-blocking event collector.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use alan_agent_protocol::{UiInputStatus, UiUsageSnapshot};
+use alan_os_host::{EmbedEvent, EmbedEventStream};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
+
+pub(crate) const JSONRPC_VERSION: &str = "2.0";
+pub(crate) const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+pub(crate) const PARSE_ERROR: i64 = -32700;
+pub(crate) const INVALID_REQUEST: i64 = -32600;
+pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
+pub(crate) const INVALID_PARAMS: i64 = -32602;
+pub(crate) const INTERNAL_ERROR: i64 = -32603;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct JsonRpcRequest {
+    pub(crate) jsonrpc: String,
+    #[serde(default)]
+    pub(crate) id: Option<Value>,
+    pub(crate) method: String,
+    #[serde(default)]
+    pub(crate) params: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct JsonRpcError {
+    pub(crate) code: i64,
+    pub(crate) message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) data: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct JsonRpcResponse {
+    pub(crate) jsonrpc: &'static str,
+    pub(crate) id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<JsonRpcError>,
+}
+
+impl JsonRpcResponse {
+    pub(crate) fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub(crate) fn err(id: Value, code: i64, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code,
+                message: message.into(),
+                data: None,
+            }),
+        }
+    }
+}
+
+/// Format an MCP `tools/call` text result payload.
+pub(crate) fn tool_text_result(payload: Value, is_error: bool) -> Value {
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+    })
+}
+
+/// Return MCP `initialize` result for protocol version `2024-11-05`.
+pub(crate) fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {
+            "tools": {},
+            "resources": {},
+        },
+        "serverInfo": {
+            "name": "alan-mcp",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+    })
+}
+
+/// Return the 7 coarse-grained MCP tool definitions for `tools/list`.
+pub(crate) fn tool_definitions() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "alan_start",
+                "description": "Boot a confined foreground Alan instance or attach to an existing live instance runtime directory.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cwd": { "type": "string", "description": "Optional project directory (must fall within explicit grants)." },
+                        "grants": { "type": "array", "items": { "type": "string" }, "description": "Saved System Store Host Mount grant IDs." },
+                        "posture": { "type": "string", "enum": ["governed", "confined-smart", "confined-trusted"], "description": "Confined invocation trust posture (unsafe-host-account is forbidden)." },
+                        "packages": { "type": "array", "items": { "type": "string" }, "description": "Quartermaster package IDs to activate." },
+                        "fileservers": { "type": "array", "items": { "type": "string" }, "description": "Fileserver specs (<id>[:ro|rw][:net])." },
+                        "resume_rollout_id": { "type": "string", "description": "Optional rollout ID to resume." },
+                        "ephemeral": { "type": "boolean", "description": "Disable rollout persistence and project startup ledger." },
+                        "reify_ro": { "type": "string", "description": "Optional read-only macOS NFSv3 mount directory." },
+                        "attach_runtime_dir": { "type": "string", "description": "Attach to an existing live Alan instance runtime directory instead of booting." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "alan_submit",
+                "description": "Submit a prompt or command into an active Alan instance's io/input.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "instance_id": { "type": "string" },
+                        "prompt": { "type": "string" },
+                        "target": { "type": "string", "description": "Target agent path (default /agent/root)." },
+                        "mode": { "type": "string", "enum": ["steer", "follow_up", "next_turn"] },
+                        "intent": { "type": "string", "enum": ["agent", "force_agent", "command"] },
+                        "response_schema": { "type": "object", "description": "Optional per-turn JSON Schema." }
+                    },
+                    "required": ["instance_id", "prompt"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "alan_wait",
+                "description": "Wait for an Alan instance to settle, finish a turn, or pause on a yield request.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "instance_id": { "type": "string" },
+                        "target": { "type": "string" },
+                        "until": { "type": "string", "enum": ["settled", "yield", "turn_finished"] },
+                        "timeout_ms": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["instance_id"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "alan_respond_yield",
+                "description": "Respond to a pending yield request under requests/<request_id>/response.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "instance_id": { "type": "string" },
+                        "request_id": { "type": "string" },
+                        "response": {},
+                        "target": { "type": "string" }
+                    },
+                    "required": ["instance_id", "request_id", "response"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "alan_control",
+                "description": "Execute a correlated ctl-v1 machine/ctl command with fail-closed trust ceiling enforcement.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "instance_id": { "type": "string" },
+                        "verb": { "type": "string" },
+                        "args": {},
+                        "target": { "type": "string" }
+                    },
+                    "required": ["instance_id", "verb"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "alan_inspect",
+                "description": "Progressive-disclosure read of any aP file or directory listing.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "instance_id": { "type": "string" },
+                        "path": { "type": "string" },
+                        "offset": { "type": "integer", "minimum": 0 },
+                        "max_bytes": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["instance_id", "path"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "alan_stop",
+                "description": "Flush checkpoints and stop an owned Alan instance (or detach from an attached instance).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "instance_id": { "type": "string" }
+                    },
+                    "required": ["instance_id"],
+                    "additionalProperties": false
+                }
+            }
+        ]
+    })
+}
+
+/// Build MCP `resources/list` entries for all active instances.
+pub(crate) fn list_resources_for_instances(instances: &[(String, String)]) -> Vec<Value> {
+    let mut resources = Vec::new();
+    for (id, default_target) in instances {
+        resources.push(json!({
+            "uri": format!("alan://{id}{default_target}/machine/ui/activity"),
+            "name": format!("{id}:activity"),
+            "description": "Live target Agent UI activity snapshot",
+            "mimeType": "application/json",
+        }));
+        resources.push(json!({
+            "uri": format!("alan://{id}{default_target}/machine/ui/plan"),
+            "name": format!("{id}:plan"),
+            "description": "Live target Agent UI plan snapshot",
+            "mimeType": "application/json",
+        }));
+        resources.push(json!({
+            "uri": format!("alan://{id}{default_target}/machine/tape"),
+            "name": format!("{id}:tape"),
+            "description": "Target Agent append-only JSONL tape",
+            "mimeType": "application/x-ndjson",
+        }));
+        resources.push(json!({
+            "uri": format!("alan://{id}/proc"),
+            "name": format!("{id}:proc"),
+            "description": "Alan OS process directory listing",
+            "mimeType": "text/plain",
+        }));
+    }
+    resources
+}
+
+#[derive(Default)]
+pub(crate) struct EventBuffer {
+    pub(crate) events: VecDeque<EmbedEvent>,
+    pub(crate) base_seq: usize,
+    pub(crate) wait_cursor: usize,
+    pub(crate) closed: bool,
+    pub(crate) pending_submissions: Vec<String>,
+    next_control_wait_id: u64,
+    control_wait_floors: Vec<(u64, usize)>,
+}
+
+impl EventBuffer {
+    pub(crate) fn end_seq(&self) -> usize {
+        self.base_seq + self.events.len()
+    }
+
+    pub(crate) fn reclaim_consumed(&mut self) {
+        let min_floor = self
+            .control_wait_floors
+            .iter()
+            .map(|(_, seq)| *seq)
+            .min()
+            .unwrap_or(self.wait_cursor);
+        let safe_seq = self.wait_cursor.min(min_floor);
+        let reclaim = safe_seq
+            .saturating_sub(self.base_seq)
+            .min(self.events.len());
+        for _ in 0..reclaim {
+            self.events.pop_front();
+        }
+        self.base_seq += reclaim;
+    }
+}
+
+/// RAII guard pinning `EventBuffer` retention from `start_seq` until control acknowledgment ends.
+pub(crate) struct ControlWaitGuard {
+    collector: Arc<EventCollector>,
+    id: u64,
+    pub(crate) start_seq: usize,
+}
+
+impl Drop for ControlWaitGuard {
+    fn drop(&mut self) {
+        let mut guard = self.collector.buffer.lock().expect("event buffer poisoned");
+        guard.control_wait_floors.retain(|(id, _)| *id != self.id);
+        guard.reclaim_consumed();
+    }
+}
+
+/// Non-blocking shared buffer fed by a background `EmbedEventStream` task.
+pub(crate) struct EventCollector {
+    pub(crate) buffer: StdMutex<EventBuffer>,
+    pub(crate) notify: Arc<Notify>,
+    stop_tx: StdMutex<Option<oneshot::Sender<()>>>,
+    task: StdMutex<Option<JoinHandle<()>>>,
+}
+
+impl EventCollector {
+    pub(crate) fn start(mut stream: EmbedEventStream) -> Arc<Self> {
+        let notify = Arc::new(Notify::new());
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let collector = Arc::new(Self {
+            buffer: StdMutex::new(EventBuffer::default()),
+            notify: Arc::clone(&notify),
+            stop_tx: StdMutex::new(Some(stop_tx)),
+            task: StdMutex::new(None),
+        });
+        let weak = Arc::downgrade(&collector);
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    ev = stream.next_event() => {
+                        let Some(target) = weak.upgrade() else { break };
+                        match ev {
+                            Ok(event) => {
+                                target
+                                    .buffer
+                                    .lock()
+                                    .expect("event buffer poisoned")
+                                    .events
+                                    .push_back(event);
+                                target.notify.notify_waiters();
+                            }
+                            Err(_) => {
+                                target.mark_closed();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        *collector
+            .task
+            .lock()
+            .expect("collector task mutex poisoned") = Some(handle);
+        collector
+    }
+
+    pub(crate) fn record_submission(&self, submission_id: String) {
+        self.buffer
+            .lock()
+            .expect("event buffer poisoned")
+            .pending_submissions
+            .push(submission_id);
+    }
+
+    pub(crate) fn register_control_wait(self: &Arc<Self>) -> ControlWaitGuard {
+        let (id, start_seq) = {
+            let mut guard = self.buffer.lock().expect("event buffer poisoned");
+            guard.next_control_wait_id += 1;
+            let id = guard.next_control_wait_id;
+            let start_seq = guard.end_seq();
+            guard.control_wait_floors.push((id, start_seq));
+            (id, start_seq)
+        };
+        ControlWaitGuard {
+            collector: Arc::clone(self),
+            id,
+            start_seq,
+        }
+    }
+
+    pub(crate) fn mark_closed(&self) {
+        self.buffer.lock().expect("event buffer poisoned").closed = true;
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) async fn stop(&self) {
+        let tx = self.stop_tx.lock().expect("stop_tx poisoned").take();
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+        let handle = self
+            .task
+            .lock()
+            .expect("collector task mutex poisoned")
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+        self.mark_closed();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WaitAccumulator {
+    pub(crate) answer: String,
+    pub(crate) actions: BTreeMap<String, Value>,
+    pub(crate) pending_yields: BTreeMap<String, Value>,
+    pub(crate) usage: Option<UiUsageSnapshot>,
+    pub(crate) turn_status: Option<UiInputStatus>,
+    pub(crate) error: Option<String>,
+    pub(crate) stop_reason: Option<&'static str>,
+}
+
+pub(crate) fn scan_wait_events(
+    buffer: &mut EventBuffer,
+    until: &str,
+    acc: &mut WaitAccumulator,
+) -> bool {
+    let matched = scan_wait_events_inner(buffer, until, acc);
+    buffer.reclaim_consumed();
+    matched
+}
+
+fn scan_wait_events_inner(
+    buffer: &mut EventBuffer,
+    until: &str,
+    acc: &mut WaitAccumulator,
+) -> bool {
+    while buffer.wait_cursor < buffer.end_seq() {
+        let rel = buffer.wait_cursor - buffer.base_seq;
+        buffer.wait_cursor += 1;
+        match &buffer.events[rel] {
+            EmbedEvent::TextDelta {
+                submission_id,
+                chunk,
+                ..
+            } => {
+                if buffer.pending_submissions.is_empty()
+                    || submission_id
+                        .as_ref()
+                        .is_none_or(|id| buffer.pending_submissions.iter().any(|p| p == id))
+                {
+                    acc.answer.push_str(chunk);
+                }
+            }
+            EmbedEvent::ToolStarted {
+                call_id,
+                name,
+                title,
+            } => {
+                acc.actions.insert(
+                    call_id.clone(),
+                    json!({ "call_id": call_id, "name": name, "title": title, "status": "running" }),
+                );
+            }
+            EmbedEvent::ToolFinished {
+                call_id,
+                name,
+                status,
+                preview,
+            } => {
+                acc.actions.insert(
+                    call_id.clone(),
+                    json!({ "call_id": call_id, "name": name, "status": status, "preview": preview }),
+                );
+            }
+            EmbedEvent::PendingRequest {
+                request_id,
+                kind,
+                title,
+                prompt,
+                options,
+                default_option,
+                questions,
+                ..
+            } => {
+                let already_resolved_in_buffer =
+                    buffer.events.range((rel + 1)..).any(|future_ev| {
+                        matches!(
+                            future_ev,
+                            EmbedEvent::YieldResolved { request_id: rid, .. } if rid == request_id
+                        )
+                    });
+                if !already_resolved_in_buffer {
+                    acc.pending_yields.insert(
+                        request_id.clone(),
+                        json!({
+                            "request_id": request_id, "kind": kind, "title": title,
+                            "prompt": prompt, "options": options, "default_option": default_option, "questions": questions,
+                        }),
+                    );
+                    acc.stop_reason = Some("yield");
+                    return true;
+                }
+            }
+            EmbedEvent::YieldResolved { request_id, .. } => {
+                acc.pending_yields.remove(request_id);
+            }
+            EmbedEvent::Usage {
+                submission_id,
+                usage,
+            } => {
+                if buffer.pending_submissions.is_empty()
+                    || submission_id
+                        .as_ref()
+                        .is_none_or(|id| buffer.pending_submissions.iter().any(|p| p == id))
+                {
+                    acc.usage = Some(usage.clone());
+                }
+            }
+            EmbedEvent::Error {
+                message,
+                recoverable,
+            } => {
+                if !recoverable || acc.error.is_none() {
+                    acc.error = Some(message.clone());
+                }
+            }
+            EmbedEvent::TurnFinished {
+                submission_id,
+                status,
+                error,
+            } => {
+                let had_pending = !buffer.pending_submissions.is_empty();
+                let before = buffer.pending_submissions.len();
+                buffer.pending_submissions.retain(|id| id != submission_id);
+                let matched = buffer.pending_submissions.len() != before;
+                if !had_pending || matched {
+                    acc.turn_status = Some(*status);
+                    if let Some(err) = error {
+                        acc.error = Some(err.clone());
+                    } else if *status == UiInputStatus::Completed {
+                        acc.error = None;
+                    }
+                    if until == "turn_finished" {
+                        acc.stop_reason = Some("turn_finished");
+                        return true;
+                    }
+                }
+            }
+            EmbedEvent::AgentSettled { quiesced: true, .. }
+                if buffer.pending_submissions.is_empty() =>
+            {
+                acc.stop_reason = Some("settled");
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if buffer.closed {
+        acc.stop_reason = Some("closed");
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_buffer_reclaims_consumed_prefix_while_respecting_control_floors() {
+        let mut buf = EventBuffer::default();
+        buf.events.push_back(EmbedEvent::TextDelta {
+            submission_id: Some("s1".into()),
+            chunk: "a".into(),
+            is_final: true,
+        });
+        buf.events.push_back(EmbedEvent::AgentSettled {
+            quiesced: true,
+            active_children: 0,
+            pending_requests: 0,
+        });
+        // Pin an active control wait at seq 2 before scanning earlier events.
+        buf.control_wait_floors.push((1, buf.end_seq()));
+        buf.events.push_back(EmbedEvent::ControlResult {
+            id: "c1".into(),
+            command: "compact".into(),
+            ok: true,
+            detail: None,
+        });
+
+        let mut acc = WaitAccumulator::default();
+        assert!(scan_wait_events(&mut buf, "settled", &mut acc));
+        // Scan consumed [0..2), so all 2 pre-control events are reclaimed despite active floor at 2.
+        assert_eq!(buf.base_seq, 2);
+        assert_eq!(buf.events.len(), 1);
+
+        // Pin at seq 2; if wait_cursor advances past 2 while guard is still active, seq 2 stays.
+        assert!(!scan_wait_events(&mut buf, "settled", &mut acc));
+        assert_eq!(buf.wait_cursor, 3);
+        assert_eq!(buf.base_seq, 2);
+        assert_eq!(buf.events.len(), 1);
+
+        // Once the control wait floor releases, remaining consumed events are reclaimed.
+        buf.control_wait_floors.clear();
+        buf.reclaim_consumed();
+        assert_eq!(buf.base_seq, 3);
+        assert!(buf.events.is_empty());
+    }
+}

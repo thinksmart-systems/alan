@@ -6,7 +6,7 @@ pub mod policy_hook;
 #[cfg(test)]
 mod tests;
 
-#[path = "../embed_events.rs"]
+#[path = "../embed_events/mod.rs"]
 mod embed_events;
 
 use std::path::Path;
@@ -15,7 +15,9 @@ pub use alan_agent_engine::{
     AgentProcessConfig, HookDecision, LlmClient, SharedLlmProvider, SystemPromptMode,
     ToolPolicyHook,
 };
-pub use alan_agent_protocol::{UiInputStatus, UiUsageSnapshot};
+pub use alan_agent_protocol::{
+    ContentPart, InputIntent, InputMode, UiInputStatus, UiUsageSnapshot,
+};
 pub use alan_ap::{FileServer, InProcessTransport};
 pub use alan_kernel::{Access, Pid};
 pub use alan_service_manager::{

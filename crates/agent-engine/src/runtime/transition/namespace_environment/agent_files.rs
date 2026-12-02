@@ -3,12 +3,15 @@
 use std::sync::atomic::Ordering;
 
 use alan_agent_protocol::{
-    ConfinedTrustPosture, ContentPart, InputMode, Op, Submission, UiActivitySnapshot, UiEvent,
-    UiNoticeSnapshot, UiPlanSnapshot, UiThinkingSnapshot, UserInputRecord,
+    ContentPart, InputMode, Op, Submission, UiActivitySnapshot, UiEvent, UiNoticeSnapshot,
+    UiPlanSnapshot, UiThinkingSnapshot, UserInputRecord,
 };
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+#[cfg(test)]
+use super::ctl_commands::machine_control_submission;
+use super::ctl_commands::{RuntimeControlEvent, parse_machine_control_event};
 #[cfg(test)]
 pub(super) use super::tape_files::tape_record_bytes;
 #[cfg(test)]
@@ -114,15 +117,42 @@ impl NamespaceAgentFiles {
         }))
     }
 
+    pub(crate) async fn read_next_runtime_event(&self) -> Result<Option<RuntimeControlEvent>> {
+        self.read_runtime_events(1).await?.pop().transpose()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn read_next_runtime_submission(&self) -> Result<Option<Submission>> {
         self.read_runtime_submissions(1).await?.pop().transpose()
     }
 
+    #[cfg(test)]
     pub(crate) async fn read_ready_runtime_submissions(&self) -> Result<Vec<Result<Submission>>> {
         self.read_runtime_submissions(usize::MAX).await
     }
 
+    pub(crate) async fn read_ready_runtime_events(
+        &self,
+    ) -> Result<Vec<Result<RuntimeControlEvent>>> {
+        self.read_runtime_events(usize::MAX).await
+    }
+
+    #[cfg(test)]
     async fn read_runtime_submissions(&self, limit: usize) -> Result<Vec<Result<Submission>>> {
+        let mut out = Vec::new();
+        for item in self.read_runtime_events(limit).await? {
+            match item {
+                Ok(RuntimeControlEvent::Submission(sub, _)) => out.push(Ok(sub)),
+                Ok(RuntimeControlEvent::ImmediateControlFailure(event)) => {
+                    let _ = self.append_ui_event(&event).await;
+                }
+                Err(err) => out.push(Err(err)),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn read_runtime_events(&self, limit: usize) -> Result<Vec<Result<RuntimeControlEvent>>> {
         let events_path = format!("{}/events", self.agent_path);
         let client = self.client();
         let offset = self.control_offset.load(Ordering::Relaxed);
@@ -139,7 +169,7 @@ impl NamespaceAgentFiles {
             .await
             .with_context(|| format!("read agent events from {events_path}"))?;
         let mut consumed = 0_u64;
-        let mut submissions = Vec::new();
+        let mut events = Vec::new();
 
         for line in raw.split_inclusive(|byte| *byte == b'\n') {
             if !line.ends_with(b"\n") {
@@ -150,29 +180,31 @@ impl NamespaceAgentFiles {
                 .store(offset + consumed, Ordering::Relaxed);
             match std::str::from_utf8(&line[..line.len() - 1]) {
                 Ok(record) if record.starts_with("input:") => {
-                    submissions.push(self.read_next_input_submission(InputMode::FollowUp).await);
+                    events.push(
+                        self.read_next_input_submission(InputMode::FollowUp)
+                            .await
+                            .map(|sub| RuntimeControlEvent::Submission(sub, None)),
+                    );
                 }
                 Ok(record) => {
                     if let Some(command) = record.strip_prefix("ctl:") {
-                        let parsed = machine_control_submission(command);
-                        if command.starts_with("project-cwd-v1") && parsed.is_none() {
-                            submissions
-                                .push(Err(anyhow::anyhow!("invalid project-cwd-v1 selector")));
-                        } else if let Some(submission) = parsed {
-                            submissions.push(Ok(submission));
+                        match parse_machine_control_event(command) {
+                            Ok(Some(event)) => events.push(Ok(event)),
+                            Ok(None) => {}
+                            Err(err) => events.push(Err(err)),
                         }
                     }
                 }
-                Err(error) => submissions.push(Err(error.into())),
+                Err(error) => events.push(Err(error.into())),
             }
-            if submissions.len() >= limit {
+            if events.len() >= limit {
                 break;
             }
         }
 
         self.control_offset
             .store(offset + consumed, Ordering::Relaxed);
-        Ok(submissions)
+        Ok(events)
     }
 
     pub async fn resume_submission_from_answered_request(
@@ -769,88 +801,6 @@ pub(crate) fn valid_project_directory(path: &str) -> bool {
 #[cfg(test)]
 #[path = "agent_files_selector_tests.rs"]
 mod selector_tests;
-
-fn machine_control_submission(command: &str) -> Option<Submission> {
-    if let Some(json) = command.strip_prefix("owner-work-v1 ") {
-        if command.len() > 64 * 1024 {
-            return None;
-        }
-        let control: alan_agent_protocol::OwnerWorkControl = serde_json::from_str(json).ok()?;
-        return control.into_submission().ok();
-    }
-    if let Some(model) = command.strip_prefix("select-model ") {
-        let (id, model) = model.split_once(' ')?;
-        return Some(Submission {
-            id: id.into(),
-            intent: alan_agent_protocol::InputIntent::Agent,
-            op: Op::SelectModel {
-                model: model.into(),
-            },
-        });
-    }
-    let command = command.trim();
-    if let Some(json) = command.strip_prefix("project-cwd-v1 ") {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Selector {
-            id: uuid::Uuid,
-            path: String,
-        }
-        let selector: Selector = serde_json::from_str(json).ok()?;
-        if command.len() > 8192 || selector.path.len() > 4096 {
-            return None;
-        }
-        // A valid envelope retains its identity through semantic rejection.
-        // The directory-control owner validates namespace paths and authority.
-        return Some(Submission {
-            id: selector.id.to_string(),
-            intent: alan_agent_protocol::InputIntent::Agent,
-            op: Op::SelectProjectDirectory {
-                path: selector.path,
-            },
-        });
-    }
-    if let Some(id) = command.strip_prefix("queue-v1 interrupt ") {
-        return uuid::Uuid::parse_str(id).ok().map(|_| {
-            Submission::new(Op::InterruptSubmission {
-                submission_id: id.to_owned(),
-            })
-        });
-    }
-    if let Some(turns_raw) = command.strip_prefix("rollback") {
-        let trimmed = turns_raw.trim();
-        if trimmed.is_empty() {
-            return Some(Submission::new(Op::Rollback { turns: 1 }));
-        }
-        return trimmed
-            .parse::<u32>()
-            .ok()
-            .filter(|turns| *turns >= 1)
-            .map(|turns| Submission::new(Op::Rollback { turns }));
-    }
-    match command {
-        "queue-v1 continue" => Some(Submission::new(Op::ContinueQueue)),
-        "queue-v1 discard" => Some(Submission::new(Op::DiscardQueue)),
-        "compact" => Some(Submission::new(Op::CompactWithOptions { focus: None })),
-        "reset-session" => Some(Submission::new(Op::ResetSession)),
-        "trust-posture governed" => Some(Submission::new(Op::set_trust_posture(
-            ConfinedTrustPosture::Governed,
-        ))),
-        "trust-posture confined-smart" => Some(Submission::new(Op::set_trust_posture(
-            ConfinedTrustPosture::ConfinedSmart,
-        ))),
-        "trust-posture confined-trusted" => Some(Submission::new(Op::set_trust_posture(
-            ConfinedTrustPosture::ConfinedTrusted,
-        ))),
-        // Turn interrupt is agent-runtime control (stop the current turn,
-        // keep the agent alive), not kernel process lifecycle:
-        // `/proc/<pid>/ctl` interrupt terminates the process, which is the
-        // wrong semantics for a renderer host's Esc. File clients interrupt
-        // through machine/ctl.
-        "interrupt" => Some(Submission::new(Op::Interrupt)),
-        _ => None,
-    }
-}
 
 async fn write_request_record(
     client: &NamespaceClient,

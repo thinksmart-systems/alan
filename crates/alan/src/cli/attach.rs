@@ -1,0 +1,210 @@
+//! Symmetric non-owning client TUI attach (`alan attach [--agent <PATH>]`).
+//!
+//! Connects via `LocalAttachment::connect()` (`AttachClient` / `AgentActorView::Client`)
+//! to a live instance selected by `--runtime-dir` or `ALAN_INSTANCE_RUNTIME_DIR`.
+//! Exiting the attached TUI only disconnects the client without stopping the remote
+//! `AlanOsHost` (ADR-0047).
+
+use std::path::{Path, PathBuf};
+
+use alan_os_host::{AttachedNamespace, HostEndpointPaths, LocalAttachment};
+use alan_shell::Shell;
+use anyhow::{Context, Result};
+use clap::Args;
+
+/// Arguments for `alan attach`.
+#[derive(Args, Debug, Clone)]
+pub struct AttachArgs {
+    /// Target Agent Process path inside the mounted namespace (e.g. `/agent/root` or `/agent/8`).
+    #[arg(long, value_name = "PATH", default_value = "/agent/root")]
+    pub agent: String,
+    /// Runtime directory of the live Alan instance (overrides `ALAN_INSTANCE_RUNTIME_DIR`).
+    #[arg(long = "runtime-dir", value_name = "PATH")]
+    pub runtime_dir: Option<PathBuf>,
+}
+
+/// Validate and normalize an in-namespace `--agent` target path.
+pub fn validate_agent_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "`--agent` path must not be empty");
+    anyhow::ensure!(
+        trimmed.starts_with("/agent/"),
+        "`--agent` path must start with `/agent/` (got `{trimmed}`)"
+    );
+    let normalized = trimmed.trim_end_matches('/');
+    let rest = normalized
+        .strip_prefix("/agent/")
+        .context("`--agent` path must target a process under `/agent/`")?;
+    anyhow::ensure!(
+        !rest.is_empty(),
+        "`--agent` path must include a target process (e.g. `/agent/root`)"
+    );
+    for segment in rest.split('/') {
+        anyhow::ensure!(
+            !segment.is_empty() && segment != "." && segment != "..",
+            "invalid `--agent` path `{trimmed}`"
+        );
+        anyhow::ensure!(
+            !segment.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "`--agent` path contains invalid whitespace or control characters"
+        );
+    }
+    Ok(normalized.to_string())
+}
+
+/// Resolve `HostEndpointPaths` from `--runtime-dir` or `ALAN_INSTANCE_RUNTIME_DIR`.
+pub(crate) fn resolve_runtime_paths(runtime_dir: Option<&Path>) -> Result<HostEndpointPaths> {
+    resolve_runtime_paths_with_env(
+        runtime_dir,
+        std::env::var_os(super::host::INSTANCE_RUNTIME_DIR_ENV).as_deref(),
+    )
+}
+
+fn resolve_runtime_paths_with_env(
+    runtime_dir: Option<&Path>,
+    env_runtime_dir: Option<&std::ffi::OsStr>,
+) -> Result<HostEndpointPaths> {
+    if let Some(dir) = runtime_dir {
+        return HostEndpointPaths::from_runtime_dir(dir);
+    }
+    let env_dir = env_runtime_dir
+        .filter(|value| !value.is_empty())
+        .with_context(|| {
+            format!(
+                "select a live Alan instance with `--runtime-dir` or `{}`",
+                super::host::INSTANCE_RUNTIME_DIR_ENV
+            )
+        })?;
+    HostEndpointPaths::from_runtime_dir(&PathBuf::from(env_dir))
+}
+
+/// Connect via `AttachClient` (`AgentActorView::Client`) and verify the target agent path exists.
+pub(crate) async fn connect_for_attach(
+    paths: HostEndpointPaths,
+    agent_path: &str,
+) -> Result<(AttachedNamespace, String)> {
+    let normalized = validate_agent_path(agent_path)?;
+    let attached = LocalAttachment::new(paths).connect().await?;
+    let shell = Shell::new(attached.root.clone());
+    shell
+        .ls(&normalized)
+        .await
+        .map_err(|code| anyhow::anyhow!("target agent `{normalized}` is unavailable: {code:?}"))?;
+    Ok((attached, normalized))
+}
+
+/// Execute `alan attach`.
+pub async fn run(args: AttachArgs) -> Result<()> {
+    let agent_path = validate_agent_path(&args.agent)?;
+    let paths = resolve_runtime_paths(args.runtime_dir.as_deref())?;
+    let (attached, normalized_agent) = connect_for_attach(paths, &agent_path).await?;
+    let config = alan_tui::FileBackedRunConfig::new(attached.root, normalized_agent);
+    alan_tui::run_file_backed(config).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alan_agent_engine::{AgentProcessConfig, LlmClient, MockLlmProvider, ToolRegistry};
+    use alan_ap::ErrorCode;
+    use alan_os_host::{AlanOsHost, HostBootConfig};
+
+    #[test]
+    fn validate_agent_path_accepts_process_paths_and_rejects_invalid_ones() {
+        assert_eq!(validate_agent_path("/agent/root").unwrap(), "/agent/root");
+        assert_eq!(validate_agent_path("/agent/root/").unwrap(), "/agent/root");
+        assert_eq!(validate_agent_path("/agent/8").unwrap(), "/agent/8");
+        assert_eq!(
+            validate_agent_path("/agent/1/children/2").unwrap(),
+            "/agent/1/children/2"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "agent/root",
+            "/agent",
+            "/agent/",
+            "/proc/1",
+            "/agent/../proc",
+            "/agent/./root",
+            "/agent//root",
+            "/agent/root extra",
+        ] {
+            assert!(
+                validate_agent_path(invalid).is_err(),
+                "expected `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_runtime_paths_requires_explicit_or_env_dir_and_prefers_flag() {
+        let missing = resolve_runtime_paths_with_env(None, None).unwrap_err();
+        assert!(missing.to_string().contains("ALAN_INSTANCE_RUNTIME_DIR"));
+
+        let empty_env =
+            resolve_runtime_paths_with_env(None, Some(std::ffi::OsStr::new(""))).unwrap_err();
+        assert!(empty_env.to_string().contains("ALAN_INSTANCE_RUNTIME_DIR"));
+
+        let explicit = Path::new("/tmp/alan-explicit");
+        let env_dir = std::ffi::OsStr::new("/tmp/alan-env");
+        let resolved = resolve_runtime_paths_with_env(Some(explicit), Some(env_dir)).unwrap();
+        assert_eq!(
+            resolved,
+            HostEndpointPaths::from_runtime_dir(explicit).unwrap()
+        );
+
+        let from_env = resolve_runtime_paths_with_env(None, Some(env_dir)).unwrap();
+        assert_eq!(
+            from_env,
+            HostEndpointPaths::from_runtime_dir(Path::new("/tmp/alan-env")).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_connects_under_client_view_and_detaching_keeps_host_alive() {
+        let runtime = tempfile::tempdir().unwrap();
+        let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).unwrap();
+        let config = HostBootConfig::ephemeral(
+            AgentProcessConfig::default(),
+            LlmClient::new(MockLlmProvider::new()),
+            ToolRegistry::new(),
+        );
+        let host = AlanOsHost::boot(config, paths.clone()).await.unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            host.serve_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        });
+
+        let (attached, agent_path) = connect_for_attach(paths.clone(), "/agent/root")
+            .await
+            .unwrap();
+        assert_eq!(agent_path, "/agent/root");
+        let client_shell = Shell::new(attached.root.clone());
+        // AgentActorView::Client denies engine-owned writes such as io/output.
+        assert_eq!(
+            client_shell
+                .write("/agent/root/io/output", b"spoof")
+                .await
+                .unwrap_err(),
+            ErrorCode::NoAccess
+        );
+
+        // Dropping the attachment detaches without stopping AlanOsHost (ADR-0047).
+        drop(client_shell);
+        drop(attached);
+
+        let second = LocalAttachment::new(paths.clone()).connect().await.unwrap();
+        assert!(Shell::new(second.root).ls("/agent/root").await.is_ok());
+
+        // Invalid agent target fails cleanly.
+        assert!(connect_for_attach(paths, "/agent/999999").await.is_err());
+
+        let _ = shutdown_tx.send(());
+        server.await.unwrap().unwrap();
+    }
+}

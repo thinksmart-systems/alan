@@ -8,6 +8,8 @@
 mod agent_files;
 pub(crate) use agent_files::PendingActionPublication;
 pub(crate) use agent_files::valid_project_directory;
+mod ctl_commands;
+pub(crate) use ctl_commands::{CtlCorrelation, RuntimeControlEvent};
 mod tape_files;
 pub(crate) use tape_files::NamespaceTapeWriter;
 mod child_launch;

@@ -19,28 +19,40 @@ fn hidden_tui_backend_flag_is_unavailable() {
 #[test]
 fn bare_mode_uses_redirected_stdin_as_the_one_shot_boundary() {
     assert_eq!(
-        bare_run_mode(true, true, None, false, vec![]).unwrap(),
+        bare_run_mode(true, true, None, false, vec![], None).unwrap(),
         BareRunMode::Interactive { images: vec![] }
     );
     assert_eq!(
-        bare_run_mode(false, true, None, false, vec![]).unwrap(),
+        bare_run_mode(false, true, None, false, vec![], None).unwrap(),
         BareRunMode::OneShot {
             prompt: None,
             json: false,
-            images: vec![]
+            images: vec![],
+            response_schema: None,
         }
     );
+    let schema = serde_json::json!({"type": "object"});
     assert_eq!(
-        bare_run_mode(true, true, Some("hi".into()), true, vec![]).unwrap(),
+        bare_run_mode(
+            true,
+            true,
+            Some("hi".into()),
+            true,
+            vec![],
+            Some(schema.clone())
+        )
+        .unwrap(),
         BareRunMode::OneShot {
             prompt: Some("hi".into()),
             json: true,
-            images: vec![]
+            images: vec![],
+            response_schema: Some(schema.clone()),
         }
     );
-    let err = bare_run_mode(true, false, None, false, vec![]).unwrap_err();
+    let err = bare_run_mode(true, false, None, false, vec![], None).unwrap_err();
     assert!(err.to_string().contains("needs terminal stdout"));
-    assert!(bare_run_mode(true, true, None, true, vec![]).is_err());
+    assert!(bare_run_mode(true, true, None, true, vec![], None).is_err());
+    assert!(bare_run_mode(true, true, None, false, vec![], Some(schema)).is_err());
 }
 
 #[test]
@@ -255,4 +267,55 @@ fn no_resume_update_flag_and_env_parity_are_validated() {
     assert!(resolve_no_resume_update(false, Some("true")));
     assert!(resolve_no_resume_update(true, None));
     assert!(resolve_no_resume_update(true, Some("0")));
+}
+
+#[test]
+fn external_control_subcommands_and_schema_flag_parse_cleanly() {
+    use super::cli::dispatch::{HostAction, uses_product_stores};
+
+    let bare_schema = Cli::try_parse_from([
+        "alan",
+        "-p",
+        "hi",
+        "--json",
+        "--schema",
+        r#"{"type":"object"}"#,
+    ])
+    .unwrap();
+    assert_eq!(bare_schema.schema.as_deref(), Some(r#"{"type":"object"}"#));
+
+    let host_serve = Cli::try_parse_from(["alan", "host", "serve", "--ephemeral"]).unwrap();
+    assert!(uses_product_stores(host_serve.command.as_ref()));
+    assert!(matches!(
+        host_serve.command,
+        Some(Commands::Host {
+            action: HostAction::Serve(_)
+        })
+    ));
+
+    let attach = Cli::try_parse_from([
+        "alan",
+        "attach",
+        "--agent",
+        "/agent/8",
+        "--runtime-dir",
+        "/tmp/r",
+    ])
+    .unwrap();
+    assert!(!uses_product_stores(attach.command.as_ref()));
+    assert!(matches!(attach.command, Some(Commands::Attach(_))));
+
+    let ns_ls = Cli::try_parse_from(["alan", "ns", "ls", "/agent/root"]).unwrap();
+    assert!(!uses_product_stores(ns_ls.command.as_ref()));
+    assert!(matches!(ns_ls.command, Some(Commands::Ns(_))));
+
+    let rpc_owner = Cli::try_parse_from(["alan", "rpc"]).unwrap();
+    assert!(uses_product_stores(rpc_owner.command.as_ref()));
+    let rpc_attach = Cli::try_parse_from(["alan", "rpc", "--attach"]).unwrap();
+    assert!(!uses_product_stores(rpc_attach.command.as_ref()));
+
+    let mcp_owner = Cli::try_parse_from(["alan", "mcp-serve"]).unwrap();
+    assert!(uses_product_stores(mcp_owner.command.as_ref()));
+    let mcp_attach = Cli::try_parse_from(["alan", "mcp-serve", "--attach"]).unwrap();
+    assert!(!uses_product_stores(mcp_attach.command.as_ref()));
 }

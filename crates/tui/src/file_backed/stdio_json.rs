@@ -8,9 +8,10 @@ use serde::Serialize;
 
 use super::app::humanize_protocol_message;
 use super::file_surface::{
-    TapeRecordV1, action_ids_from_events, action_title, read_action_snapshot, write_agent_input,
-    write_machine_ctl,
+    TapeRecordV1, action_ids_from_events, action_title, read_action_snapshot,
+    read_latest_pending_request, write_agent_input, write_machine_ctl,
 };
+use super::resume_picker::{HISTORY_CATALOG_PATH, RolloutHistoryCatalogView};
 use super::stdio_completion;
 use super::stdio_runner::{
     StdioTaskSnapshot, StdioTaskWaitContext, finish_stdio_task_if_ready,
@@ -22,6 +23,9 @@ use super::tail::{
 use super::usage::read_usage;
 use super::{drain_lines, run_stdio_task};
 
+/// Exit code returned by one-shot `alan -p --json` when the agent pauses on a blocking yield.
+pub const YIELD_EXIT_CODE: i32 = 42;
+
 /// Options controlling one-shot CLI stdio task execution.
 #[derive(Debug, Clone, Default)]
 pub struct StdioTaskOptions {
@@ -29,6 +33,8 @@ pub struct StdioTaskOptions {
     pub parts: Vec<ContentPart>,
     /// Emit structured NDJSON events to stdout instead of buffered plain text.
     pub json: bool,
+    /// Optional per-turn JSON Schema constraining the assistant output.
+    pub response_schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -51,6 +57,17 @@ enum JsonStreamEvent {
         title: String,
         status: String,
         output: String,
+    },
+    YieldRequested {
+        request_id: String,
+        kind: String,
+        prompt: String,
+        options: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rollout_id: Option<String>,
+    },
+    AgentSettled {
+        quiesced: bool,
     },
     Usage {
         input_tokens: u64,
@@ -80,10 +97,11 @@ pub async fn run_stdio_task_with_options(
     options: StdioTaskOptions,
     interrupt: impl Future<Output = Result<()>>,
 ) -> Result<i32> {
-    if !options.json && options.parts.is_empty() {
+    if !options.json && options.parts.is_empty() && options.response_schema.is_none() {
         return run_stdio_task(root_transport, agent_path, input, interrupt).await;
     }
-    let task = StdioTaskWaitContext::new_with_parts(input, options.parts)?;
+    let task =
+        StdioTaskWaitContext::new_with_options(input, options.parts, options.response_schema)?;
     let agent_path = agent_path.into();
     let shell = alan_shell::Shell::new(root_transport);
     let mut attachment = match open_stdio_tail_attachment(&shell, &agent_path).await {
@@ -127,19 +145,48 @@ pub async fn run_stdio_task_with_options(
     .ok()
     .map(|(tail, _)| tail);
 
-    let result = wait_for_stdio_json_answer(
+    let mut emitter = JsonEventEmitter::Stdout;
+    let result = wait_for_stdio_json_answer_with_emitter(
         &shell,
         task,
         &mut attachment,
         output_tail,
         actions_tail,
         interrupt,
+        &mut emitter,
     )
     .await;
     let close_result = close_stdio_tails(attachment.tape_tail, attachment.ui_tail).await;
     let exit_code = result?;
     close_result?;
     Ok(exit_code)
+}
+
+enum JsonEventEmitter<'a> {
+    Stdout,
+    #[cfg(test)]
+    Buffer(&'a mut Vec<serde_json::Value>),
+    #[cfg(not(test))]
+    #[allow(
+        dead_code,
+        reason = "PhantomData keeps lifetime 'a used when test Buffer variant is compiled out"
+    )]
+    Phantom(std::marker::PhantomData<&'a ()>),
+}
+
+impl JsonEventEmitter<'_> {
+    async fn emit(&mut self, event: &JsonStreamEvent) -> Result<()> {
+        match self {
+            Self::Stdout => emit_json_event(event).await,
+            #[cfg(test)]
+            Self::Buffer(events) => {
+                events.push(serde_json::to_value(event)?);
+                Ok(())
+            }
+            #[cfg(not(test))]
+            Self::Phantom(_) => unreachable!(),
+        }
+    }
 }
 
 async fn emit_json_event(event: &JsonStreamEvent) -> Result<()> {
@@ -152,13 +199,29 @@ async fn emit_json_event(event: &JsonStreamEvent) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_stdio_json_answer(
+enum JsonTurnOutcome {
+    Completed {
+        status: String,
+        answer: String,
+        code: i32,
+    },
+    Yielded {
+        request_id: String,
+        kind: String,
+        prompt: String,
+        options: Vec<String>,
+        rollout_id: Option<String>,
+    },
+}
+
+async fn wait_for_stdio_json_answer_with_emitter(
     shell: &alan_shell::Shell,
     task: StdioTaskWaitContext,
     attachment: &mut StdioTailAttachment,
     mut output_tail: Option<alan_shell::Tail>,
     mut actions_tail: Option<alan_shell::Tail>,
     interrupt: impl Future<Output = Result<()>>,
+    emitter: &mut JsonEventEmitter<'_>,
 ) -> Result<i32> {
     write_agent_input(
         shell,
@@ -188,7 +251,7 @@ async fn wait_for_stdio_json_answer(
     let mut root_agent_pid_tick = tokio::time::interval(std::time::Duration::from_millis(250));
     root_agent_pid_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let outcome: Result<(String, String, i32)> = loop {
+    let outcome: Result<JsonTurnOutcome> = loop {
         tokio::select! {
             bytes = async {
                 match output_tail.as_mut() {
@@ -199,7 +262,7 @@ async fn wait_for_stdio_json_answer(
                 match bytes {
                     Ok(chunk) if !chunk.is_empty() => {
                         output_pending.extend_from_slice(&chunk);
-                        emit_utf8_text_delta(&mut output_pending).await?;
+                        emit_utf8_text_delta(&mut output_pending, emitter).await?;
                     }
                     _ => {
                         output_tail = None;
@@ -216,7 +279,7 @@ async fn wait_for_stdio_json_answer(
                     Ok(chunk) if !chunk.is_empty() => {
                         actions_pending.extend_from_slice(&chunk);
                         for id in action_ids_from_events(&mut actions_pending) {
-                            process_json_action(shell, &attachment.agent_process_path, &id, &mut action_states).await?;
+                            process_json_action(shell, &attachment.agent_process_path, &id, &mut action_states, emitter).await?;
                         }
                     }
                     _ => {
@@ -249,7 +312,7 @@ async fn wait_for_stdio_json_answer(
                 }
                 match finish_stdio_task_if_ready(&mut snapshot) {
                     Ok(Some(answer)) => {
-                        let (status, text, code) = match answer {
+                        let (status, answer, code) = match answer {
                             super::stdio_runner::StdioTaskOutput::Agent(a) => {
                                 ("completed".to_string(), a, 0)
                             }
@@ -262,7 +325,7 @@ async fn wait_for_stdio_json_answer(
                                 (status.to_string(), c.stdout, c.exit_code)
                             }
                         };
-                        break Ok((status, text, code));
+                        break Ok(JsonTurnOutcome::Completed { status, answer, code });
                     }
                     Ok(None) => {}
                     Err(error) => break Err(error),
@@ -286,19 +349,22 @@ async fn wait_for_stdio_json_answer(
                     match event {
                         UiEvent::Thinking { snapshot: ref thinking } => {
                             if let Some(delta) = thinking_delta(&mut emitted_thinking, &thinking.text) {
-                                emit_json_event(&JsonStreamEvent::ThinkingDelta { text: delta }).await?;
+                                emitter.emit(&JsonStreamEvent::ThinkingDelta { text: delta }).await?;
                             }
                         }
                         UiEvent::Error { ref message, .. } => {
-                            emit_json_event(&JsonStreamEvent::Error {
+                            emitter.emit(&JsonStreamEvent::Error {
                                 message: humanize_protocol_message(message),
                             })
                             .await?;
                         }
+                        UiEvent::AgentSettled { quiesced, .. } => {
+                            emitter.emit(&JsonStreamEvent::AgentSettled { quiesced }).await?;
+                        }
                         event @ (UiEvent::Activity { .. } | UiEvent::InputCompleted { .. }) => {
                             stdio_completion::observe_event(&task.record.submission_id, &mut snapshot, event);
                         }
-                        UiEvent::Plan { .. } | UiEvent::Notice { .. } => {}
+                        UiEvent::Plan { .. } | UiEvent::Notice { .. } | UiEvent::ControlResult { .. } => {}
                     }
                 }
                 if interrupt_requested && snapshot.completion.is_none() {
@@ -311,9 +377,12 @@ async fn wait_for_stdio_json_answer(
                     break Err(anyhow::anyhow!("Agent input cancellation requested"));
                 }
                 if snapshot.completion.is_none() && snapshot.waiting_for_response {
-                    break Err(anyhow::anyhow!(
-                        "Agent task needs interactive input; attach with the TTY renderer (or for workspace access in one-shot mode, save a grant with `alan host grant save <id> <path>` and pass `--grant <id>`)"
-                    ));
+                    let yield_event = inspect_pending_yield_request(
+                        shell,
+                        &attachment.agent_process_path,
+                    )
+                    .await;
+                    break Ok(yield_event);
                 }
                 stdio_completion::refresh_answer_after_completion(
                     shell,
@@ -332,12 +401,16 @@ async fn wait_for_stdio_json_answer(
                         "failed"
                     };
                     let msg = humanize_protocol_message(&err);
-                    emit_json_event(&JsonStreamEvent::Error { message: msg.clone() }).await?;
-                    break Ok((status.to_string(), msg, 1));
+                    emitter.emit(&JsonStreamEvent::Error { message: msg.clone() }).await?;
+                    break Ok(JsonTurnOutcome::Completed {
+                        status: status.to_string(),
+                        answer: msg,
+                        code: 1,
+                    });
                 }
                 match finish_stdio_task_if_ready(&mut snapshot) {
                     Ok(Some(answer)) => {
-                        let (status, text, code) = match answer {
+                        let (status, answer, code) = match answer {
                             super::stdio_runner::StdioTaskOutput::Agent(a) => {
                                 ("completed".to_string(), a, 0)
                             }
@@ -350,7 +423,7 @@ async fn wait_for_stdio_json_answer(
                                 (status.to_string(), c.stdout, c.exit_code)
                             }
                         };
-                        break Ok((status, text, code));
+                        break Ok(JsonTurnOutcome::Completed { status, answer, code });
                     }
                     Ok(None) => {}
                     Err(error) => break Err(error),
@@ -385,43 +458,123 @@ async fn wait_for_stdio_json_answer(
     if !output_pending.is_empty() {
         let text = String::from_utf8_lossy(&output_pending).into_owned();
         if !text.is_empty() {
-            emit_json_event(&JsonStreamEvent::TextDelta { text }).await?;
+            emitter.emit(&JsonStreamEvent::TextDelta { text }).await?;
         }
     }
 
     match outcome {
-        Ok((status, answer, code)) => {
+        Ok(JsonTurnOutcome::Completed {
+            status,
+            answer,
+            code,
+        }) => {
             if let Some(u) = read_usage(shell, &attachment.agent_process_path).await {
-                emit_json_event(&JsonStreamEvent::Usage {
-                    input_tokens: u.input_tokens,
-                    output_tokens: u.output_tokens,
-                    cached_input_tokens: u.cached_input_tokens,
-                    reasoning_tokens: u.reasoning_tokens,
-                    context_window: u.context_window,
-                    cost_usd: u.session_cost_usd.or(u.cost_usd),
+                emitter
+                    .emit(&JsonStreamEvent::Usage {
+                        input_tokens: u.input_tokens,
+                        output_tokens: u.output_tokens,
+                        cached_input_tokens: u.cached_input_tokens,
+                        reasoning_tokens: u.reasoning_tokens,
+                        context_window: u.context_window,
+                        cost_usd: u.session_cost_usd.or(u.cost_usd),
+                    })
+                    .await?;
+            }
+            emitter
+                .emit(&JsonStreamEvent::TurnFinished { status, answer })
+                .await?;
+            Ok(code)
+        }
+        Ok(JsonTurnOutcome::Yielded {
+            request_id,
+            kind,
+            prompt,
+            options,
+            rollout_id,
+        }) => {
+            emitter
+                .emit(&JsonStreamEvent::YieldRequested {
+                    request_id,
+                    kind,
+                    prompt,
+                    options,
+                    rollout_id,
                 })
                 .await?;
-            }
-            emit_json_event(&JsonStreamEvent::TurnFinished { status, answer }).await?;
-            Ok(code)
+            emitter
+                .emit(&JsonStreamEvent::TurnFinished {
+                    status: "yielded".to_string(),
+                    answer: String::new(),
+                })
+                .await?;
+            Ok(YIELD_EXIT_CODE)
         }
         Err(error) => {
             let msg = humanize_protocol_message(&format!("{error:#}"));
-            emit_json_event(&JsonStreamEvent::Error {
-                message: msg.clone(),
-            })
-            .await?;
-            emit_json_event(&JsonStreamEvent::TurnFinished {
-                status: "failed".to_string(),
-                answer: String::new(),
-            })
-            .await?;
+            emitter
+                .emit(&JsonStreamEvent::Error {
+                    message: msg.clone(),
+                })
+                .await?;
+            emitter
+                .emit(&JsonStreamEvent::TurnFinished {
+                    status: "failed".to_string(),
+                    answer: String::new(),
+                })
+                .await?;
             bail!("{msg}")
         }
     }
 }
 
-async fn emit_utf8_text_delta(pending: &mut Vec<u8>) -> Result<()> {
+async fn inspect_pending_yield_request(
+    shell: &alan_shell::Shell,
+    agent_path: &str,
+) -> JsonTurnOutcome {
+    let rollout_id = read_current_rollout_id(shell).await;
+    if let Ok(Some(req)) = read_latest_pending_request(shell, agent_path).await {
+        let parsed = serde_json::from_str::<serde_json::Value>(&req.options).ok();
+        let options = parsed
+            .as_ref()
+            .and_then(|v| v.get("options"))
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        return JsonTurnOutcome::Yielded {
+            request_id: req.id,
+            kind: req.kind.trim().to_string(),
+            prompt: req.prompt,
+            options,
+            rollout_id,
+        };
+    }
+    JsonTurnOutcome::Yielded {
+        request_id: String::new(),
+        kind: "unknown".to_string(),
+        prompt: String::new(),
+        options: Vec::new(),
+        rollout_id,
+    }
+}
+
+async fn read_current_rollout_id(shell: &alan_shell::Shell) -> Option<String> {
+    let bytes = shell.cat(HISTORY_CATALOG_PATH).await.ok()?;
+    let catalog: RolloutHistoryCatalogView = serde_json::from_slice(&bytes).ok()?;
+    catalog
+        .current_rollout_id
+        .filter(|id| !id.trim().is_empty())
+}
+
+async fn emit_utf8_text_delta(
+    pending: &mut Vec<u8>,
+    emitter: &mut JsonEventEmitter<'_>,
+) -> Result<()> {
     let valid_up_to = match std::str::from_utf8(pending) {
         Ok(_) => pending.len(),
         Err(err) => err.valid_up_to(),
@@ -433,7 +586,7 @@ async fn emit_utf8_text_delta(pending: &mut Vec<u8>) -> Result<()> {
     if let Ok(text) = String::from_utf8(valid_bytes)
         && !text.is_empty()
     {
-        emit_json_event(&JsonStreamEvent::TextDelta { text }).await?;
+        emitter.emit(&JsonStreamEvent::TextDelta { text }).await?;
     }
     Ok(())
 }
@@ -443,6 +596,7 @@ async fn process_json_action(
     agent_path: &str,
     action_id: &str,
     states: &mut HashMap<String, String>,
+    emitter: &mut JsonEventEmitter<'_>,
 ) -> Result<()> {
     let Ok(snapshot) = read_action_snapshot(shell, agent_path, action_id).await else {
         return Ok(());
@@ -455,23 +609,25 @@ async fn process_json_action(
     let was_started = states.contains_key(action_id);
     if matches!(status.as_str(), "running" | "pending") && !was_started {
         states.insert(action_id.to_string(), status);
-        emit_json_event(&JsonStreamEvent::ToolStart {
-            id: action_id.to_string(),
-            name: snapshot.name,
-            title,
-        })
-        .await?;
+        emitter
+            .emit(&JsonStreamEvent::ToolStart {
+                id: action_id.to_string(),
+                name: snapshot.name,
+                title,
+            })
+            .await?;
     } else if matches!(
         status.as_str(),
         "completed" | "failed" | "rejected" | "cancelled"
     ) {
         if !was_started {
-            emit_json_event(&JsonStreamEvent::ToolStart {
-                id: action_id.to_string(),
-                name: snapshot.name.clone(),
-                title: title.clone(),
-            })
-            .await?;
+            emitter
+                .emit(&JsonStreamEvent::ToolStart {
+                    id: action_id.to_string(),
+                    name: snapshot.name.clone(),
+                    title: title.clone(),
+                })
+                .await?;
         }
         states.insert(action_id.to_string(), status.clone());
         let output = if !snapshot.output.trim().is_empty() {
@@ -479,14 +635,15 @@ async fn process_json_action(
         } else {
             snapshot.result
         };
-        emit_json_event(&JsonStreamEvent::ToolEnd {
-            id: action_id.to_string(),
-            name: snapshot.name,
-            title,
-            status,
-            output,
-        })
-        .await?;
+        emitter
+            .emit(&JsonStreamEvent::ToolEnd {
+                id: action_id.to_string(),
+                name: snapshot.name,
+                title,
+                status,
+                output,
+            })
+            .await?;
     }
     Ok(())
 }
@@ -527,6 +684,14 @@ mod tests {
                 status: "completed".into(),
                 output: "ok".into(),
             },
+            JsonStreamEvent::YieldRequested {
+                request_id: "r0".into(),
+                kind: "confirmation".into(),
+                prompt: "Approve?".into(),
+                options: vec!["approve".into(), "deny".into()],
+                rollout_id: Some("rollout-1".into()),
+            },
+            JsonStreamEvent::AgentSettled { quiesced: true },
             JsonStreamEvent::Usage {
                 input_tokens: 100,
                 output_tokens: 25,
@@ -557,10 +722,129 @@ mod tests {
                 "thinking_delta",
                 "tool_start",
                 "tool_end",
+                "yield_requested",
+                "agent_settled",
                 "usage",
                 "turn_finished",
                 "error",
             ]
         );
+    }
+
+    #[test]
+    fn stdio_task_options_wires_response_schema_into_user_input_record() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"]
+        });
+        let options = StdioTaskOptions {
+            parts: Vec::new(),
+            json: true,
+            response_schema: Some(schema.clone()),
+        };
+        let task = StdioTaskWaitContext::new_with_options(
+            "return ok",
+            options.parts,
+            options.response_schema,
+        )
+        .unwrap();
+        assert_eq!(task.record.response_schema, Some(schema));
+    }
+
+    #[tokio::test]
+    async fn json_mode_yield_emits_yield_requested_and_returns_exit_code_42() {
+        use super::super::stdio_tests;
+        use alan_agent_protocol::UiActivitySnapshot;
+        use alan_ap::FileServer;
+
+        assert_eq!(YIELD_EXIT_CODE, 42);
+        let (shell, agent_root, _, pid) = stdio_tests::live_root_agent().await;
+        let path = format!("/agent/{pid}");
+        let mut attachment = super::super::tail::open_stdio_tail_attachment(&shell, "/agent/root")
+            .await
+            .unwrap();
+
+        let fid = alan_ap::Fid(910_001);
+        agent_root
+            .walk(
+                alan_ap::Fid(0),
+                fid,
+                &[pid.clone(), "requests".into(), "clone".into()],
+            )
+            .await
+            .unwrap();
+        agent_root
+            .open(fid, alan_ap::OpenMode::ReadWrite)
+            .await
+            .unwrap();
+        let req_id = String::from_utf8(agent_root.read(fid, 0, 4096).await.unwrap()).unwrap();
+        agent_root.clunk(fid).await.unwrap();
+        let req_path = format!("{path}/requests/{}", req_id.trim());
+        shell
+            .write(&format!("{req_path}/kind"), b"confirmation")
+            .await
+            .unwrap();
+        shell
+            .write(&format!("{req_path}/prompt"), b"Approve deployment?")
+            .await
+            .unwrap();
+        shell
+            .write(
+                &format!("{req_path}/options"),
+                br#"{"options":["approve","deny"]}"#,
+            )
+            .await
+            .unwrap();
+
+        let task = StdioTaskWaitContext::new("deploy").unwrap();
+        let mut activity = UiActivitySnapshot::paused(None);
+        activity.waiting_submission_ids = vec![task.record.submission_id.clone()];
+        shell
+            .write_exclusive(
+                &format!("{path}/machine/ui/events"),
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&UiEvent::Activity { snapshot: activity }).unwrap()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let mut recorded_events = Vec::new();
+        let mut emitter = JsonEventEmitter::Buffer(&mut recorded_events);
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wait_for_stdio_json_answer_with_emitter(
+                &shell,
+                task,
+                &mut attachment,
+                None,
+                None,
+                std::future::pending(),
+                &mut emitter,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(code, YIELD_EXIT_CODE);
+        assert_eq!(recorded_events.len(), 2, "{:?}", recorded_events);
+        assert_eq!(recorded_events[0]["type"], "yield_requested");
+        assert_eq!(recorded_events[0]["request_id"], req_id.trim());
+        assert_eq!(recorded_events[0]["kind"], "confirmation");
+        assert_eq!(recorded_events[0]["prompt"], "Approve deployment?");
+        assert_eq!(
+            recorded_events[0]["options"],
+            serde_json::json!(["approve", "deny"])
+        );
+        assert_eq!(recorded_events[1]["type"], "turn_finished");
+        assert_eq!(recorded_events[1]["status"], "yielded");
+        assert_eq!(recorded_events[1]["answer"], "");
+
+        super::super::tail::close_stdio_tails(attachment.tape_tail, attachment.ui_tail)
+            .await
+            .unwrap();
     }
 }

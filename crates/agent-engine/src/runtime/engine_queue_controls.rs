@@ -287,20 +287,25 @@ impl RuntimeSubmissionQueues {
             match &submission.op {
                 Op::SelectProjectDirectory { .. } => {
                     self.reject_active_directory(files, submission).await;
+                    self.emit_ctl_result(
+                        files,
+                        &submission.id,
+                        false,
+                        Some("directory selection requires settled work".to_owned()),
+                    )
+                    .await;
                 }
                 Op::ResetSession => {
-                    let _ = crate::runtime::ui_surfaces::warning(
-                        files,
-                        "Session reset requires settled work; interrupt first.",
-                    )
-                    .await;
+                    let msg = "Session reset requires settled work; interrupt first.";
+                    let _ = crate::runtime::ui_surfaces::warning(files, msg).await;
+                    self.emit_ctl_result(files, &submission.id, false, Some(msg.to_owned()))
+                        .await;
                 }
                 Op::SetTrustPosture { .. } => {
-                    let _ = crate::runtime::ui_surfaces::warning(
-                        files,
-                        "Trust posture change requires settled work; wait for completion or interrupt.",
-                    )
-                    .await;
+                    let msg = "Trust posture change requires settled work; wait for completion or interrupt.";
+                    let _ = crate::runtime::ui_surfaces::warning(files, msg).await;
+                    self.emit_ctl_result(files, &submission.id, false, Some(msg.to_owned()))
+                        .await;
                 }
                 _ => {}
             }
@@ -309,20 +314,17 @@ impl RuntimeSubmissionQueues {
         if submission.intent == alan_agent_protocol::InputIntent::Command
             && !matches!(submission.op, Op::Input { .. })
         {
-            if let Err(error) = files
-                .write_rejected_command(
-                    &submission.id,
-                    "command intent requires an input operation",
-                )
-                .await
-            {
+            let msg = "command intent requires an input operation";
+            if let Err(error) = files.write_rejected_command(&submission.id, msg).await {
                 warn!(%error, submission_id=%submission.id, "Failed to publish rejected command evidence");
             }
+            self.emit_ctl_result(files, &submission.id, false, Some(msg.to_owned()))
+                .await;
             return true;
         }
         if let Op::InterruptSubmission { submission_id } = &submission.op {
             return self
-                .interrupt_submission(submission_id, files, cancel)
+                .interrupt_submission(&submission.id, submission_id, files, cancel)
                 .await;
         }
         if matches!(submission.op, Op::Interrupt) {
@@ -337,11 +339,10 @@ impl RuntimeSubmissionQueues {
                 }
                 return false; // The idle transition still clears any pending request.
             }
-            let _ = crate::runtime::ui_surfaces::warning(
-                files,
-                "Input queue paused; use /continue or /discard for queued work".to_owned(),
-            )
-            .await;
+            let msg = "Input queue paused; use /continue or /discard for queued work";
+            let _ = crate::runtime::ui_surfaces::warning(files, msg.to_owned()).await;
+            self.emit_ctl_result(files, &submission.id, true, Some(msg.to_owned()))
+                .await;
             return true;
         }
         if !matches!(submission.op, Op::ContinueQueue | Op::DiscardQueue) {
@@ -441,7 +442,7 @@ impl RuntimeSubmissionQueues {
                 Ok((discarded, anonymous_count))
             })()
         });
-        let notice = match result {
+        let (ctl_ok, discarded_for_ctl, notice) = match result {
             Ok((discarded, anonymous_count)) => {
                 let discarded_count = discarded.len() + anonymous_count;
                 let mut unpublished = 0;
@@ -457,7 +458,7 @@ impl RuntimeSubmissionQueues {
                         warn!(%error, submission_id=%id, "Failed to publish discarded input evidence");
                     }
                 }
-                if unpublished > 0 {
+                let notice = if unpublished > 0 {
                     format!(
                         "Discarded {} queued inputs; could not publish {unpublished} result records",
                         discarded_count
@@ -469,18 +470,34 @@ impl RuntimeSubmissionQueues {
                     )
                 } else {
                     "Input queue resumed".to_owned()
-                }
+                };
+                (
+                    true,
+                    matches!(submission.op, Op::DiscardQueue).then_some(discarded),
+                    notice,
+                )
             }
-            Err(error) => format!("Queue control rejected: {error}"),
+            Err(error) => (false, None, format!("Queue control rejected: {error}")),
         };
-        if let Err(error) = crate::runtime::ui_surfaces::warning(files, notice).await {
+        if let Err(error) = crate::runtime::ui_surfaces::warning(files, notice.clone()).await {
             warn!(%error, "Failed to publish queue control notice");
         }
+        if let Some(discarded) = discarded_for_ctl {
+            self.emit_discarded_ctl_results(
+                files,
+                &discarded,
+                "Queued input discarded without execution",
+            )
+            .await;
+        }
+        self.emit_ctl_result(files, &submission.id, ctl_ok, Some(notice))
+            .await;
         true
     }
     /// Return false only when a suspended Machine must run its idle interrupt transition.
     async fn interrupt_submission(
         &mut self,
+        ctl_submission_id: &str,
         submission_id: &str,
         files: &NamespaceAgentFiles,
         cancel: Option<&CancellationToken>,
@@ -509,11 +526,10 @@ impl RuntimeSubmissionQueues {
             )
             .await
         {
-            let _ = crate::runtime::ui_surfaces::warning(
-                files,
-                format!("Queue cancellation rejected: {error}"),
-            )
-            .await;
+            let msg = format!("Queue cancellation rejected: {error}");
+            let _ = crate::runtime::ui_surfaces::warning(files, msg.clone()).await;
+            self.emit_ctl_result(files, ctl_submission_id, false, Some(msg))
+                .await;
             return true;
         }
         if queued && let Some(environment) = &self.environment {
@@ -572,18 +588,38 @@ impl RuntimeSubmissionQueues {
             {
                 warn!(%error, submission_id, "Failed to publish queued input cancellation");
             }
+            self.emit_ctl_result(
+                files,
+                submission_id,
+                false,
+                Some("Queued input cancelled without execution".to_owned()),
+            )
+            .await;
+            self.emit_ctl_result(
+                files,
+                ctl_submission_id,
+                true,
+                Some(format!("cancelled {submission_id}")),
+            )
+            .await;
         } else if active {
             if let Some(cancel) = cancel {
                 cancel.cancel();
+                self.emit_ctl_result(
+                    files,
+                    ctl_submission_id,
+                    true,
+                    Some(format!("interrupt requested for {submission_id}")),
+                )
+                .await;
             } else {
                 return false;
             }
         } else {
-            let _ = crate::runtime::ui_surfaces::warning(
-                files,
-                format!("Unknown or settled input: {submission_id}"),
-            )
-            .await;
+            let msg = format!("Unknown or settled input: {submission_id}");
+            let _ = crate::runtime::ui_surfaces::warning(files, msg.clone()).await;
+            self.emit_ctl_result(files, ctl_submission_id, false, Some(msg))
+                .await;
             return true;
         }
         let _ = crate::runtime::ui_surfaces::warning(

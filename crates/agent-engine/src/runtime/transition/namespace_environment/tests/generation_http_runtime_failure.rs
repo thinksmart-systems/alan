@@ -207,7 +207,8 @@ async fn local_http_runtime_exact_input(outcome: HttpOutcome) {
             let events: Vec<UiEvent> = ui.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
             if events.iter().any(|event| matches!(event, UiEvent::InputCompleted { submission_ids, .. } if submission_ids == std::slice::from_ref(&id)))
                 && (retries || events.iter().any(|event| matches!(event, UiEvent::Error { .. })))
-                && matches!(events.last(), Some(UiEvent::Activity { snapshot }) if snapshot.state == alan_agent_protocol::UiActivityState::Idle)
+                && events.iter().any(|event| matches!(event, UiEvent::Activity { snapshot } if snapshot.state == alan_agent_protocol::UiActivityState::Idle))
+                && matches!(events.last(), Some(UiEvent::AgentSettled { quiesced: true, .. }))
             { break (ui, events); }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

@@ -46,12 +46,21 @@ async fn main() -> Result<()> {
         !cli.no_auto_mount || cli.command.is_none(),
         "`--no-auto-mount` only applies to bare `alan`"
     );
+    anyhow::ensure!(
+        cli.schema.is_none() || cli.command.is_none(),
+        "`--schema` only applies to bare `alan`"
+    );
     cli::attachments::validate_cli_scripting_flags(
         cli.print.as_deref(),
         cli.json,
         &cli.images,
         cli.command.is_some(),
     )?;
+    let response_schema = cli
+        .schema
+        .as_deref()
+        .map(cli::ns::parse_response_schema_arg)
+        .transpose()?;
 
     let uses_stores = uses_product_stores(cli.command.as_ref());
     let _installation_access = uses_stores
@@ -71,6 +80,7 @@ async fn main() -> Result<()> {
                 cli.print,
                 cli.json,
                 cli.images,
+                response_schema,
             )?;
 
             let (runtime_dir, remove_runtime_dir) = foreground::foreground_runtime_dir()?;

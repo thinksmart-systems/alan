@@ -444,6 +444,20 @@ pub enum UiEvent {
         message: String,
         recoverable: bool,
     },
+    AgentSettled {
+        quiesced: bool,
+        #[serde(default)]
+        active_children: usize,
+        #[serde(default)]
+        pending_requests: usize,
+    },
+    ControlResult {
+        id: String,
+        command: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -495,6 +509,55 @@ mod tests {
         let json = serde_json::to_string(&event).unwrap();
         let parsed: UiEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, event);
+    }
+
+    #[test]
+    fn agent_settled_and_control_result_round_trip() {
+        let settled = UiEvent::AgentSettled {
+            quiesced: true,
+            active_children: 2,
+            pending_requests: 0,
+        };
+        let settled_json = serde_json::to_string(&settled).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UiEvent>(&settled_json).unwrap(),
+            settled
+        );
+        let minimal_settled: UiEvent =
+            serde_json::from_str(r#"{"type":"agent_settled","quiesced":true}"#).unwrap();
+        assert_eq!(
+            minimal_settled,
+            UiEvent::AgentSettled {
+                quiesced: true,
+                active_children: 0,
+                pending_requests: 0,
+            }
+        );
+
+        let control_ok = UiEvent::ControlResult {
+            id: "ctl-1".to_string(),
+            command: "compact".to_string(),
+            ok: true,
+            detail: None,
+        };
+        let control_ok_json = serde_json::to_string(&control_ok).unwrap();
+        assert!(!control_ok_json.contains("detail"));
+        assert_eq!(
+            serde_json::from_str::<UiEvent>(&control_ok_json).unwrap(),
+            control_ok
+        );
+
+        let control_err = UiEvent::ControlResult {
+            id: "ctl-2".to_string(),
+            command: "rollback 0".to_string(),
+            ok: false,
+            detail: Some("invalid rollback turn count".to_string()),
+        };
+        let control_err_json = serde_json::to_string(&control_err).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UiEvent>(&control_err_json).unwrap(),
+            control_err
+        );
     }
 
     #[test]
