@@ -8,6 +8,7 @@ import queue
 import subprocess
 import threading
 import uuid
+from collections import deque
 from typing import Any, Callable
 
 
@@ -23,6 +24,9 @@ class AlanRpcClient:
         self._command_override = command_override
         self._proc: subprocess.Popen[bytes] | None = None
         self._reader: threading.Thread | None = None
+        self._stderr_reader: threading.Thread | None = None
+        self._stderr_lock = threading.Lock()
+        self._stderr_chunks: deque[bytes] = deque(maxlen=64)
         self._write_lock = threading.Lock()
         self._pending_lock = threading.Lock()
         self._pending: dict[str, queue.Queue[dict[str, Any]]] = {}
@@ -78,7 +82,26 @@ class AlanRpcClient:
         )
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
+        self._stderr_reader = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_reader.start()
         return self
+
+    def stderr_text(self) -> str:
+        """Return the bounded tail of diagnostics captured from subprocess stderr."""
+        with self._stderr_lock:
+            return b"".join(self._stderr_chunks).decode("utf-8", errors="replace")
+
+    def _drain_stderr(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return
+        stderr = proc.stderr
+        while True:
+            chunk = stderr.read(4096)
+            if not isinstance(chunk, (bytes, bytearray)) or not chunk:
+                break
+            with self._stderr_lock:
+                self._stderr_chunks.append(bytes(chunk))
 
     def _read_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -198,6 +221,8 @@ class AlanRpcClient:
             code = proc.wait(timeout=timeout)
         if self._reader is not None:
             self._reader.join(timeout=2.0)
+        if self._stderr_reader is not None:
+            self._stderr_reader.join(timeout=2.0)
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None and not pipe.closed:
                 pipe.close()

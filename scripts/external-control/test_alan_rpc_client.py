@@ -62,6 +62,10 @@ while True:
             send({"type": "response", "id": rid, "command": "compact", "success": True, "data": {"ok": True}})
         elif cmd == "bad_cmd":
             send({"type": "response", "id": rid, "command": "bad_cmd", "success": False, "error": "unsupported command"})
+        elif cmd == "noisy_stderr":
+            sys.stderr.buffer.write(b"x" * (1024 * 1024) + b"\n")
+            sys.stderr.buffer.flush()
+            send({"type": "response", "id": rid, "command": "noisy_stderr", "success": True, "data": {"ok": True}})
 """
 
 
@@ -118,6 +122,7 @@ class AlanRpcClientTest(unittest.TestCase):
         with unittest.mock.patch("subprocess.Popen") as popen_mock:
             proc = unittest.mock.MagicMock()
             proc.stdout.read.return_value = b""
+            proc.stderr.read.return_value = b""
             proc.stdin.closed = False
             proc.wait.return_value = 0
             popen_mock.return_value = proc
@@ -129,6 +134,12 @@ class AlanRpcClientTest(unittest.TestCase):
             code = client.close()
             self.assertEqual(code, 0)
             proc.stdin.close.assert_called_once()
+
+    def test_large_stderr_output_does_not_deadlock(self) -> None:
+        with self._mock_client().start() as client:
+            resp = client.request("noisy_stderr", timeout=5.0)
+            self.assertTrue(resp["success"])
+            self.assertTrue(client.stderr_text())
 
 
 if __name__ == "__main__":
