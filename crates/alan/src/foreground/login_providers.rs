@@ -21,9 +21,9 @@ pub(super) fn preset_provider_choice(
     login: ApiKeyLoginPreset,
 ) -> LoginProviderChoice {
     let detail = match login.preset {
-        ProviderPreset::CommandCode => "Browser login or API key (COMMAND_CODE_API_KEY)",
-        ProviderPreset::OpenCodeGo => "Browser OAuth device login or API key",
-        ProviderPreset::OpenCodeZen => "Browser OAuth, API key, or free public key",
+        ProviderPreset::CommandCode => "Browser login or API key",
+        ProviderPreset::OpenCodeGo => "Browser OAuth or API key",
+        ProviderPreset::OpenCodeZen => "Browser OAuth, API key, or free key",
         _ => "API key (DEEPSEEK_API_KEY)",
     };
     LoginProviderChoice {
@@ -73,8 +73,10 @@ pub(super) async fn submit_preset(
                 return Ok(preset_selection(
                     login,
                     env_var,
-                    None,
-                    &format!("OpenCode sign-in failed ({error:#}). Choose an API key option."),
+                    Some("Retry OpenCode Console sign-in in browser"),
+                    &format!(
+                        "OpenCode sign-in failed ({error:#}). Retry or choose an API key option."
+                    ),
                 ));
             }
             let (profile, model) = flow.save().await?;
@@ -96,10 +98,14 @@ pub(super) async fn submit_preset(
             .await;
             match result {
                 Ok(success) => success.api_key,
-                Err(_) => {
-                    return Ok(secret_prompt(
-                        login.label,
-                        "Command Code browser sign-in failed. Paste your Command Code API key.",
+                Err(error) => {
+                    return Ok(preset_selection(
+                        login,
+                        env_var,
+                        Some("Retry Command Code sign-in in browser"),
+                        &format!(
+                            "Command Code sign-in failed ({error:#}). Retry or choose an API key option."
+                        ),
                     ));
                 }
             }
@@ -272,25 +278,25 @@ mod tests {
             (
                 "commandcode",
                 "COMMAND_CODE_API_KEY",
-                "Browser login or API key (COMMAND_CODE_API_KEY)",
+                "Browser login or API key",
                 &["browser", "env", "manual"][..],
             ),
             (
                 "commandcode",
                 "COMMANDCODE_API_KEY",
-                "Browser login or API key (COMMAND_CODE_API_KEY)",
+                "Browser login or API key",
                 &["browser", "env", "manual"][..],
             ),
             (
                 "opencode_go",
                 "OPENCODE_API_KEY",
-                "Browser OAuth device login or API key",
+                "Browser OAuth or API key",
                 &["browser", "env", "manual"][..],
             ),
             (
                 "opencode_zen",
                 "OPENCODE_API_KEY",
-                "Browser OAuth, API key, or free public key",
+                "Browser OAuth, API key, or free key",
                 &["browser", "env", "public", "manual"][..],
             ),
         ] {

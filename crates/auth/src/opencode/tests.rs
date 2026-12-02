@@ -167,7 +167,22 @@ fn verification_url_canonicalizes_legacy_console_and_checks_full_origin() {
             "https://opencode.ai/console/device?user_code=AB%2BC"
         );
     }
+    assert_eq!(
+        parse_verification_url(
+            "/console/device?user_code=ABCD-EFGH&client_id=opencode-cli",
+            &console
+        )
+        .unwrap(),
+        "https://opencode.ai/console/device?user_code=ABCD-EFGH&client_id=opencode-cli"
+    );
+    assert_eq!(
+        parse_verification_url("/console/device", &console).unwrap(),
+        "https://opencode.ai/console/device"
+    );
     for invalid in [
+        "",
+        "   ",
+        "//evil.example/console/device",
         "https://opencode.ai.attacker.test/console/device",
         "http://opencode.ai/console/device",
         "https://opencode.ai:444/console/device",

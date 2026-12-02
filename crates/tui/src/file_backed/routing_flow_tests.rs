@@ -337,3 +337,34 @@ async fn routing_dispatch_ignores_stale_results_and_can_retry_host_errors() {
     finish(&mut app, RoutingControl::Overview, overview());
     assert!(labels(&app)[0].starts_with("default"));
 }
+
+#[test]
+fn role_view_decodes_callable_model_slashes_and_explains_withheld_roles() {
+    let mut app = FileBackedApp::new("/agent/1".into());
+    app.routing_flow.available = true;
+    assert!(app.handle_command("/roles").is_none());
+    let mut custom = overview();
+    custom.roles.insert(
+        RoutingRole::Default,
+        "accounts/commandcode-main/call/deepseek%2Fdeepseek-v4-flash".into(),
+    );
+    finish(&mut app, RoutingControl::Overview, custom);
+    assert_eq!(
+        labels(&app)[0],
+        "default  ·  accounts/commandcode-main/call/deepseek/deepseek-v4-flash"
+    );
+
+    key(&mut app, KeyCode::Enter);
+    let flow = &app.routing_flow;
+    let default_details =
+        page_details(&flow.pages.last().unwrap().0, flow.overview.as_ref()).join("\n");
+    assert!(default_details.contains("accounts/commandcode-main/call/deepseek/deepseek-v4-flash"));
+
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::End);
+    key(&mut app, KeyCode::Enter);
+    let flow = &app.routing_flow;
+    let system2_details =
+        page_details(&flow.pages.last().unwrap().0, flow.overview.as_ref()).join("\n");
+    assert!(system2_details.contains("withheld (unbound"));
+}

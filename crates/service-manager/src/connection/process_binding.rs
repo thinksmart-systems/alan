@@ -361,40 +361,45 @@ impl ConnectionAuthority for ProcessConnection {
             config.set_model_catalog(catalog.clone());
         }
         let packages = self.service.package_service();
-        if !injected {
-            let profile = connections
-                .profiles
-                .get(&target_id)
-                .context("Process profile unavailable")?;
-            ensure!(
-                registry.published_profiles.get(&target_id) == Some(profile),
-                "Process profile is not callable"
-            );
-            let hydrated = provider_packages::hydrate_connections_with_package_defaults(
-                packages.as_deref(),
-                &connections,
-                &target_id,
-            );
-            hydrated.apply_profile_metadata_to_config(Some(&target_id), &mut config)?;
-        }
-        if injected {
+        let (target_profile_ok, primary_entries) = if injected {
             let info = config.effective_model_info();
             return Ok(serde_json::json!({"profile":target_id,"models":[{
                 "model":config.effective_model(),
                 "supported_reasoning_efforts":info.as_ref().map(|info| &info.supported_reasoning_efforts).cloned().unwrap_or_default(),
                 "default_reasoning_effort":info.as_ref().and_then(|info| info.default_reasoning_effort)
             }]}));
-        }
-        let primary_entries = crate::connection::catalog::catalog_entries_for_config(
-            &config,
-            published_catalog.as_ref(),
-        );
+        } else {
+            let resolve_primary = (|| -> Result<Vec<serde_json::Value>> {
+                let profile = connections
+                    .profiles
+                    .get(&target_id)
+                    .context("Process profile unavailable")?;
+                ensure!(
+                    registry.published_profiles.get(&target_id) == Some(profile),
+                    "Process profile is not callable"
+                );
+                let hydrated = provider_packages::hydrate_connections_with_package_defaults(
+                    packages.as_deref(),
+                    &connections,
+                    &target_id,
+                );
+                hydrated.apply_profile_metadata_to_config(Some(&target_id), &mut config)?;
+                crate::connection::catalog::catalog_entries_for_config(
+                    &config,
+                    published_catalog.as_ref(),
+                )
+            })();
+            (resolve_primary.is_ok(), resolve_primary)
+        };
         if !self.allow_profile_switch {
             let entries = primary_entries?;
             return Ok(serde_json::json!({"profile":target_id,"models":entries}));
         }
 
-        let mut profile_ids = vec![target_id.clone()];
+        let mut profile_ids = Vec::new();
+        if target_profile_ok {
+            profile_ids.push(target_id.clone());
+        }
         for (id, prof) in &connections.profiles {
             if id != &target_id
                 && registry.published_profiles.get(id) == Some(prof)

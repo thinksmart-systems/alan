@@ -393,15 +393,19 @@ impl Config {
                 .with_base_url(&self.openai_chat_completions_base_url))
             }
             LlmProvider::OpenAiChatCompletionsCompatible => {
+                let model = self.openai_chat_completions_compatible_model.trim();
+                anyhow::ensure!(
+                    !model.is_empty(),
+                    "OpenAI Chat Completions API-compatible provider requires openai_chat_completions_compatible_model"
+                );
                 if self.openai_chat_completions_compatible_managed_oauth
                     && self.openai_chat_completions_compatible_api_key.is_none()
                 {
-                    // OpenCode model slugs come from the account's catalog.
-                    let model = &self.openai_chat_completions_compatible_model;
-                    anyhow::ensure!(!model.trim().is_empty(), "OpenCode OAuth requires a model");
                     return Ok(
-                        ProviderConfig::openai_chat_completions_compatible_managed_oauth(model)
-                            .with_base_url(&self.openai_chat_completions_compatible_base_url),
+                        ProviderConfig::openai_chat_completions_compatible_managed_oauth(
+                            &self.openai_chat_completions_compatible_model,
+                        )
+                        .with_base_url(&self.openai_chat_completions_compatible_base_url),
                     );
                 }
                 let api_key = self
@@ -412,12 +416,6 @@ impl Config {
                             "OpenAI Chat Completions API-compatible provider requires openai_chat_completions_compatible_api_key"
                         )
                     })?;
-                validate_supported_model(
-                    self.resolved_model_catalog(),
-                    "OpenAI Chat Completions API-compatible",
-                    ModelCatalogProvider::OpenAiChatCompletionsCompatible,
-                    &self.openai_chat_completions_compatible_model,
-                )?;
                 Ok(ProviderConfig::openai_chat_completions_compatible(
                     api_key,
                     &self.openai_chat_completions_compatible_model,

@@ -234,9 +234,13 @@ impl RoutingFlowState {
             Page::Section(Section::Roles) => RoutingRole::ALL
                 .into_iter()
                 .map(|role| {
-                    let target = overview.roles.get(&role).map(String::as_str);
+                    let target = overview.roles.get(&role).map(|t| display_role_target(t));
                     Entry::open(
-                        format!("{}  ·  {}", role.as_str(), summary(target, "withheld")),
+                        format!(
+                            "{}  ·  {}",
+                            role.as_str(),
+                            summary(target.as_deref(), "withheld")
+                        ),
                         Page::Role(role),
                     )
                 })
@@ -581,6 +585,15 @@ impl FileBackedApp {
     }
 }
 
+fn display_role_target(target: &str) -> String {
+    match account_target(target) {
+        Some((account, model)) if !model.contains('/') => {
+            format!("accounts/{account}/call/{}", decode_callable_model(model))
+        }
+        _ => target.to_string(),
+    }
+}
+
 fn summary(value: Option<&str>, fallback: &str) -> String {
     safe(value.unwrap_or(fallback))
 }
@@ -614,7 +627,10 @@ fn page_details(page: &Page, overview: Option<&RoutingOverview>) -> Vec<String> 
             .unwrap_or_default(),
         Page::Role(role) => vec![format!(
             "Target  {}",
-            summary(overview.roles.get(role).map(String::as_str), "withheld")
+            overview.roles.get(role).map_or_else(
+                || "withheld (unbound — bind to an account or pool)".into(),
+                |target| safe(&display_role_target(target)),
+            )
         )],
         Page::Pool(id) => overview
             .pools

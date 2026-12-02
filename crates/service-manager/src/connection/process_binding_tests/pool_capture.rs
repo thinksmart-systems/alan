@@ -199,3 +199,69 @@ async fn default_pool_capture_is_exact_and_withholding_does_not_use_the_launch_p
     assert!(authority.restore(&new.identity).await.is_err());
     assert!(authority.capture(Some("gpt-5.4")).await.is_err());
 }
+
+#[tokio::test]
+async fn catalog_preserves_healthy_profiles_when_primary_profile_is_unpublished() {
+    use alan_agent_engine::runtime::model_binding::ConnectionAuthority;
+    use alan_kernel::{LiveNamespace, Namespace};
+
+    let service = ConnectionService::ephemeral().unwrap();
+    let mut connections = service.metadata();
+    connections.profiles.insert("healthy".into(), profile());
+    connections.credentials.insert(
+        "openai-main".into(),
+        crate::connection_profile::ConnectionCredential {
+            kind: crate::connection_profile::CredentialKind::SecretString,
+            provider_family: ProviderId::OpenAiResponses,
+            label: "test credential".into(),
+            backend: "host_credential_store".into(),
+        },
+    );
+    service
+        .apply(ConnectionCommand::ReplaceMetadata {
+            expected: service.metadata().fingerprint().unwrap(),
+            connections,
+        })
+        .await
+        .unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs,
+            Arc::new(TestLlmClientFactory::default()),
+            Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let locked = ProcessConnection {
+        service: service.clone(),
+        profile: "missing-primary".into(),
+        namespace: LiveNamespace::new(Namespace::new()),
+        role_mounts: None,
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: false,
+        selected_profile: std::sync::Mutex::new(None),
+    };
+    assert!(locked.catalog().await.is_err());
+
+    let switchable = ProcessConnection {
+        service,
+        profile: "missing-primary".into(),
+        namespace: LiveNamespace::new(Namespace::new()),
+        role_mounts: None,
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: true,
+        selected_profile: std::sync::Mutex::new(None),
+    };
+    let catalog = switchable.catalog().await.unwrap();
+    assert_eq!(catalog["models"], serde_json::json!([]));
+    let profiles = catalog["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0]["profile"], "healthy");
+}

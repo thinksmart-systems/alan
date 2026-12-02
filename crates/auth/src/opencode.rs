@@ -313,8 +313,17 @@ fn parse_console_url(url: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn parse_verification_url(url: &str, console: &Url) -> Result<String> {
-    let url = parse_http_url(url)?;
+fn parse_verification_url(raw: &str, console: &Url) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "Invalid OpenCode Console URL");
+    let parsed = match Url::parse(trimmed) {
+        Ok(url) => url,
+        Err(url::ParseError::RelativeUrlWithoutBase) => console
+            .join(trimmed)
+            .context("Invalid OpenCode Console URL")?,
+        Err(error) => return Err(error).context("Invalid OpenCode Console URL"),
+    };
+    let url = normalize_http_url(parsed)?;
     ensure!(
         url.origin() == console.origin(),
         "OpenCode verification URL is outside the Console origin"
@@ -323,7 +332,11 @@ fn parse_verification_url(url: &str, console: &Url) -> Result<String> {
 }
 
 fn parse_http_url(raw: &str) -> Result<Url> {
-    let mut url = Url::parse(raw).context("Invalid OpenCode Console URL")?;
+    let url = Url::parse(raw).context("Invalid OpenCode Console URL")?;
+    normalize_http_url(url)
+}
+
+fn normalize_http_url(mut url: Url) -> Result<Url> {
     ensure!(
         matches!(url.scheme(), "http" | "https")
             && url.host().is_some()

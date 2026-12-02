@@ -4,7 +4,6 @@ use super::{
     CallableRegistry, ConnectionService, ConnectionsFile, State, catalog_cache, project,
     provider_packages,
 };
-use crate::CredentialKind;
 use alan_agent_engine::{Config, LlmProvider, ModelCatalog, ModelCatalogProvider};
 use alan_llm::{ProviderModel, ReasoningEffort};
 use anyhow::{Context, Result, ensure};
@@ -148,20 +147,17 @@ pub(super) struct CatalogDiscoveryContext {
 
 /// Profiles that publish live `/models` catalogs from an active client connection.
 pub(super) fn supports_live_catalog_for_profile(
-    connections: &ConnectionsFile,
-    profile_id: &str,
+    _connections: &ConnectionsFile,
+    _profile_id: &str,
     provider: LlmProvider,
 ) -> bool {
-    match provider {
+    matches!(
+        provider,
         LlmProvider::Chatgpt
-        | LlmProvider::OpenRouter
-        | LlmProvider::GoogleGeminiGenerateContent => true,
-        // Resolution only permits managed OAuth for this driver on OpenCode Go and Zen.
-        LlmProvider::OpenAiChatCompletionsCompatible => connections
-            .resolve_profile(Some(profile_id))
-            .is_ok_and(|profile| profile.credential_kind == CredentialKind::ManagedOauth),
-        _ => false,
-    }
+            | LlmProvider::OpenRouter
+            | LlmProvider::GoogleGeminiGenerateContent
+            | LlmProvider::OpenAiChatCompletionsCompatible
+    )
 }
 
 /// Convert live discovered models into a Connection `PublishedCatalog`.
@@ -481,7 +477,19 @@ pub(crate) fn catalog_entries_for_config(
         .or_else(|| static_model_catalog_provider(config.llm_provider))
         .context("model catalog unavailable")?;
     let catalog = config.resolved_model_catalog();
-    let entries = serialize_engine_catalog_entries(catalog, provider);
+    let mut entries = Vec::new();
+    let active_model = config.effective_model().trim();
+    if config.llm_provider == LlmProvider::OpenAiChatCompletionsCompatible
+        && !active_model.is_empty()
+        && catalog.find_model_info(provider, active_model).is_none()
+    {
+        entries.push(serde_json::json!({
+            "model": active_model,
+            "supported_reasoning_efforts": [],
+            "default_reasoning_effort": null,
+        }));
+    }
+    entries.extend(serialize_engine_catalog_entries(catalog, provider));
     ensure!(!entries.is_empty(), "model catalog unavailable");
     Ok(entries)
 }

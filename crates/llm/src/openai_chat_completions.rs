@@ -795,7 +795,7 @@ impl LlmProvider for OpenAiChatCompletionsClient {
     }
 
     async fn model_catalog(&self) -> Result<Option<Vec<crate::ProviderModel>>> {
-        if !matches!(self.auth, OpenAiChatAuth::OpenCodeManaged(_)) {
+        if self.api_flavor != OpenAiChatCompletionsApiFlavor::Compatible {
             return Ok(None);
         }
         #[derive(serde::Deserialize)]
@@ -804,10 +804,51 @@ impl LlmProvider for OpenAiChatCompletionsClient {
         }
 
         #[derive(serde::Deserialize)]
+        struct ModelLimit {
+            #[serde(default)]
+            context: Option<u32>,
+        }
+
+        #[derive(serde::Deserialize)]
         struct Model {
             id: String,
             #[serde(default)]
-            context_window: u32,
+            context_window: Option<u32>,
+            #[serde(default)]
+            context_length: Option<u32>,
+            #[serde(default, rename = "contextLength")]
+            context_length_camel: Option<u32>,
+            #[serde(default)]
+            limit: Option<ModelLimit>,
+            #[serde(default)]
+            supported_endpoints: Option<Vec<String>>,
+        }
+
+        impl Model {
+            fn resolved_context_window(&self) -> u32 {
+                [
+                    self.context_window,
+                    self.context_length,
+                    self.context_length_camel,
+                    self.limit.as_ref().and_then(|limit| limit.context),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|&tokens| tokens > 0)
+                .unwrap_or(0)
+            }
+
+            fn supports_chat_completions(&self) -> bool {
+                let Some(endpoints) = self.supported_endpoints.as_deref() else {
+                    return true;
+                };
+                if endpoints.is_empty() {
+                    return true;
+                }
+                endpoints.iter().any(|endpoint| {
+                    matches!(endpoint.trim(), "/chat/completions" | "chat/completions")
+                })
+            }
         }
 
         let response = self
@@ -815,24 +856,27 @@ impl LlmProvider for OpenAiChatCompletionsClient {
             .await?
             .send()
             .await
-            .context("Failed to send OpenCode model catalog request")?;
+            .context("Failed to send OpenAI-compatible model catalog request")?;
         crate::ProviderFailure::check_response(&response)?;
         let catalog = response
             .json::<Catalog>()
             .await
-            .context("Invalid OpenCode model catalog")?;
-        Ok(Some(
-            catalog
-                .data
-                .into_iter()
-                .map(|model| crate::ProviderModel {
+            .context("Invalid OpenAI-compatible model catalog")?;
+        let models: Vec<_> = catalog
+            .data
+            .into_iter()
+            .filter(|model| !model.id.trim().is_empty() && model.supports_chat_completions())
+            .map(|model| {
+                let context_window_tokens = model.resolved_context_window();
+                crate::ProviderModel {
                     slug: model.id,
-                    context_window_tokens: model.context_window,
+                    context_window_tokens,
                     supported_reasoning_efforts: Vec::new(),
                     default_reasoning_effort: None,
-                })
-                .collect(),
-        ))
+                }
+            })
+            .collect();
+        Ok((!models.is_empty()).then_some(models))
     }
 
     fn supports_decisions(&self) -> bool {
