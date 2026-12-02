@@ -254,6 +254,7 @@ async fn rollback_n_via_machine_ctl_removes_requested_turns() {
         AgentProcessConfig {
             agent_config: crate::AgentConfig::from(core),
             store_bindings: Some(stores),
+            trust_posture: TrustPosture::Governed,
             ..Default::default()
         },
         environment,
@@ -584,6 +585,153 @@ async fn ctl_v1_emits_correlated_control_result_and_agent_settled() {
             ..
         } if id == "ctl-malformed"
     )));
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn batched_namespace_inputs_and_controls_are_preserved_across_iterations() {
+    let temp = TempDir::new().unwrap();
+    let stores = build_stores(temp.path());
+    std::fs::create_dir_all(&stores.rollouts).unwrap();
+
+    let text_resp = |text: &str| alan_llm::GenerationResponse {
+        content: text.to_string(),
+        thinking: None,
+        thinking_signature: None,
+        redacted_thinking: Vec::new(),
+        tool_calls: Vec::new(),
+        usage: None,
+        finish_reason: Some("stop".to_string()),
+        provider_response_id: None,
+        provider_response_status: None,
+        warnings: Vec::new(),
+    };
+    let mock = MockLlmProvider::new()
+        .with_response(text_resp("first-batch-reply"))
+        .with_response(text_resp("second-batch-reply"));
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    llmfs.register_connection("default", Box::new(mock.clone()));
+    let agentfs = Arc::new(alan_agentfs::AgentFs::new());
+    let agent_path = "/agent/2";
+    let mut ns = alan_kernel::Namespace::new();
+    ns.mount(
+        agent_path,
+        InProcessTransport::new(agentfs),
+        alan_kernel::Access::ReadWrite,
+    );
+    ns.mount(
+        "/mnt/llm",
+        InProcessTransport::new(llmfs),
+        alan_kernel::Access::ReadWrite,
+    );
+    let root = InProcessTransport::new(Arc::new(alan_kernel::MountFs::new(ns)));
+    let shell = alan_shell::Shell::new(root.clone());
+
+    let mut core =
+        crate::Config::for_openai_chat_completions_compatible("sk-test", None, Some("test-model"));
+    core.memory.enabled = false;
+    core.streaming_mode = crate::config::StreamingMode::Off;
+    let capabilities = crate::provider_capabilities_for_config(&core);
+    let runner = ToolProcessRunner::from_registry(&ToolRegistry::new());
+    let environment = NamespaceRuntimeEnvironment::new(root, agent_path, "default")
+        .with_tool_process_context(2, runner);
+    let mut runtime = spawn_with_namespace_environment(
+        AgentProcessConfig {
+            agent_config: crate::AgentConfig::from(core),
+            store_bindings: Some(stores),
+            trust_posture: TrustPosture::Governed,
+            ..Default::default()
+        },
+        environment,
+        crate::skills::SkillHostCapabilities::default(),
+        capabilities,
+    )
+    .unwrap();
+    runtime.wait_until_ready().await.unwrap();
+
+    // Enqueue two valid ctl-v1 controls and two valid io/input turns back-to-back
+    // so read_ready_runtime_events() returns all four in one batch.
+    let ctl_path = format!("{agent_path}/machine/ctl");
+    let input_path = format!("{agent_path}/io/input");
+    shell
+        .write(
+            &ctl_path,
+            br#"ctl-v1 {"id":"batch-ctl-1","command":"trust-posture confined-smart"}"#,
+        )
+        .await
+        .unwrap();
+    shell
+        .write(
+            &ctl_path,
+            br#"ctl-v1 {"id":"batch-ctl-2","command":"trust-posture governed"}"#,
+        )
+        .await
+        .unwrap();
+
+    let rec1 = alan_agent_protocol::UserInputRecord::new(
+        alan_agent_protocol::InputIntent::Agent,
+        alan_agent_protocol::InputMode::FollowUp,
+        "batch turn one",
+    );
+    let rec2 = alan_agent_protocol::UserInputRecord::new(
+        alan_agent_protocol::InputIntent::Agent,
+        alan_agent_protocol::InputMode::FollowUp,
+        "batch turn two",
+    );
+    shell
+        .write(&input_path, &rec1.encode_payload().unwrap())
+        .await
+        .unwrap();
+    shell
+        .write(&input_path, &rec2.encode_payload().unwrap())
+        .await
+        .unwrap();
+
+    let events_path = format!("{agent_path}/machine/ui/events");
+    let events = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(bytes) = shell.cat(&events_path).await {
+                let parsed: Vec<alan_agent_protocol::UiEvent> = String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect();
+                let ctl_count = parsed
+                    .iter()
+                    .filter(|e| matches!(e, alan_agent_protocol::UiEvent::ControlResult { .. }))
+                    .count();
+                let completed_count = parsed
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e,
+                            alan_agent_protocol::UiEvent::InputCompleted {
+                                status: alan_agent_protocol::UiInputStatus::Completed,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                if ctl_count >= 2 && completed_count >= 2 {
+                    return parsed;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for all batched controls and inputs to execute");
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        alan_agent_protocol::UiEvent::ControlResult { id, ok: true, .. } if id == "batch-ctl-1"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        alan_agent_protocol::UiEvent::ControlResult { id, ok: true, .. } if id == "batch-ctl-2"
+    )));
+    assert_eq!(mock.recorded_requests().len(), 2);
 
     runtime.shutdown().await.unwrap();
 }

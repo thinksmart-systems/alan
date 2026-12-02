@@ -409,10 +409,10 @@ fn spawn_with_prepared_runtime_environment(
             queues.observe_models().await;
             super::queue_publication::observe(&queues.outer_queue).await;
             if !shutdown_requested && !namespace_batch_admitted {
-                namespace_ready = match state.agent_files().read_ready_runtime_events().await {
-                    Ok(ready) => ready.into(),
-                    Err(error) => VecDeque::from([Err(error)]),
-                };
+                match state.agent_files().read_ready_runtime_events().await {
+                    Ok(ready) => namespace_ready.extend(ready),
+                    Err(error) => namespace_ready.push_back(Err(error)),
+                }
                 namespace_batch_admitted = true;
             }
             let mut from_queue = false;
