@@ -1,6 +1,6 @@
 //! JSON-RPC 2.0, MCP (`2024-11-05`) protocol definitions, and non-blocking event collector.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use alan_agent_protocol::{UiInputStatus, UiUsageSnapshot};
@@ -245,10 +245,51 @@ pub(crate) fn list_resources_for_instances(instances: &[(String, String)]) -> Ve
 
 #[derive(Default)]
 pub(crate) struct EventBuffer {
-    pub(crate) events: Vec<EmbedEvent>,
+    pub(crate) events: VecDeque<EmbedEvent>,
+    pub(crate) base_seq: usize,
     pub(crate) wait_cursor: usize,
     pub(crate) closed: bool,
     pub(crate) pending_submissions: Vec<String>,
+    next_control_wait_id: u64,
+    control_wait_floors: Vec<(u64, usize)>,
+}
+
+impl EventBuffer {
+    pub(crate) fn end_seq(&self) -> usize {
+        self.base_seq + self.events.len()
+    }
+
+    pub(crate) fn reclaim_consumed(&mut self) {
+        let min_floor = self
+            .control_wait_floors
+            .iter()
+            .map(|(_, seq)| *seq)
+            .min()
+            .unwrap_or(self.wait_cursor);
+        let safe_seq = self.wait_cursor.min(min_floor);
+        let reclaim = safe_seq
+            .saturating_sub(self.base_seq)
+            .min(self.events.len());
+        for _ in 0..reclaim {
+            self.events.pop_front();
+        }
+        self.base_seq += reclaim;
+    }
+}
+
+/// RAII guard pinning `EventBuffer` retention from `start_seq` until control acknowledgment ends.
+pub(crate) struct ControlWaitGuard {
+    collector: Arc<EventCollector>,
+    id: u64,
+    pub(crate) start_seq: usize,
+}
+
+impl Drop for ControlWaitGuard {
+    fn drop(&mut self) {
+        let mut guard = self.collector.buffer.lock().expect("event buffer poisoned");
+        guard.control_wait_floors.retain(|(id, _)| *id != self.id);
+        guard.reclaim_consumed();
+    }
 }
 
 /// Non-blocking shared buffer fed by a background `EmbedEventStream` task.
@@ -279,7 +320,12 @@ impl EventCollector {
                         let Some(target) = weak.upgrade() else { break };
                         match ev {
                             Ok(event) => {
-                                target.buffer.lock().expect("event buffer poisoned").events.push(event);
+                                target
+                                    .buffer
+                                    .lock()
+                                    .expect("event buffer poisoned")
+                                    .events
+                                    .push_back(event);
                                 target.notify.notify_waiters();
                             }
                             Err(_) => {
@@ -307,12 +353,20 @@ impl EventCollector {
             .push(submission_id);
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.buffer
-            .lock()
-            .expect("event buffer poisoned")
-            .events
-            .len()
+    pub(crate) fn register_control_wait(self: &Arc<Self>) -> ControlWaitGuard {
+        let (id, start_seq) = {
+            let mut guard = self.buffer.lock().expect("event buffer poisoned");
+            guard.next_control_wait_id += 1;
+            let id = guard.next_control_wait_id;
+            let start_seq = guard.end_seq();
+            guard.control_wait_floors.push((id, start_seq));
+            (id, start_seq)
+        };
+        ControlWaitGuard {
+            collector: Arc::clone(self),
+            id,
+            start_seq,
+        }
     }
 
     pub(crate) async fn stop(&self) {
@@ -347,10 +401,20 @@ pub(crate) fn scan_wait_events(
     until: &str,
     acc: &mut WaitAccumulator,
 ) -> bool {
-    while buffer.wait_cursor < buffer.events.len() {
-        let ev = &buffer.events[buffer.wait_cursor];
+    let matched = scan_wait_events_inner(buffer, until, acc);
+    buffer.reclaim_consumed();
+    matched
+}
+
+fn scan_wait_events_inner(
+    buffer: &mut EventBuffer,
+    until: &str,
+    acc: &mut WaitAccumulator,
+) -> bool {
+    while buffer.wait_cursor < buffer.end_seq() {
+        let rel = buffer.wait_cursor - buffer.base_seq;
         buffer.wait_cursor += 1;
-        match ev {
+        match &buffer.events[rel] {
             EmbedEvent::TextDelta {
                 submission_id,
                 chunk,
@@ -396,7 +460,7 @@ pub(crate) fn scan_wait_events(
                 ..
             } => {
                 let already_resolved_in_buffer =
-                    buffer.events[buffer.wait_cursor..].iter().any(|future_ev| {
+                    buffer.events.range((rel + 1)..).any(|future_ev| {
                         matches!(
                             future_ev,
                             EmbedEvent::YieldResolved { request_id: rid, .. } if rid == request_id
@@ -473,4 +537,50 @@ pub(crate) fn scan_wait_events(
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_buffer_reclaims_consumed_prefix_while_respecting_control_floors() {
+        let mut buf = EventBuffer::default();
+        buf.events.push_back(EmbedEvent::TextDelta {
+            submission_id: Some("s1".into()),
+            chunk: "a".into(),
+            is_final: true,
+        });
+        buf.events.push_back(EmbedEvent::AgentSettled {
+            quiesced: true,
+            active_children: 0,
+            pending_requests: 0,
+        });
+        // Pin an active control wait at seq 2 before scanning earlier events.
+        buf.control_wait_floors.push((1, buf.end_seq()));
+        buf.events.push_back(EmbedEvent::ControlResult {
+            id: "c1".into(),
+            command: "compact".into(),
+            ok: true,
+            detail: None,
+        });
+
+        let mut acc = WaitAccumulator::default();
+        assert!(scan_wait_events(&mut buf, "settled", &mut acc));
+        // Scan consumed [0..2), so all 2 pre-control events are reclaimed despite active floor at 2.
+        assert_eq!(buf.base_seq, 2);
+        assert_eq!(buf.events.len(), 1);
+
+        // Pin at seq 2; if wait_cursor advances past 2 while guard is still active, seq 2 stays.
+        assert!(!scan_wait_events(&mut buf, "settled", &mut acc));
+        assert_eq!(buf.wait_cursor, 3);
+        assert_eq!(buf.base_seq, 2);
+        assert_eq!(buf.events.len(), 1);
+
+        // Once the control wait floor releases, remaining consumed events are reclaimed.
+        buf.control_wait_floors.clear();
+        buf.reclaim_consumed();
+        assert_eq!(buf.base_seq, 3);
+        assert!(buf.events.is_empty());
+    }
 }

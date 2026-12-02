@@ -254,11 +254,27 @@ pub(crate) struct RpcContext {
 }
 
 impl RpcContext {
+    fn resolve_target(&self, target: Option<&str>) -> Result<String> {
+        match target {
+            Some(t) => validate_agent_target(t),
+            None => Ok(self.default_target.clone()),
+        }
+    }
+
     fn client(&self, target: Option<&str>) -> Result<RootAgentClient> {
-        let resolved = match target {
-            Some(t) => validate_agent_target(t)?,
-            None => self.default_target.clone(),
-        };
+        Ok(RootAgentClient::new(
+            self.shell.clone(),
+            self.resolve_target(target)?,
+        ))
+    }
+
+    fn execution_client(&self, target: Option<&str>) -> Result<RootAgentClient> {
+        let resolved = self.resolve_target(target)?;
+        ensure!(
+            resolved == self.default_target,
+            "execution target `{resolved}` does not match RPC session target `{}`; attach a separate `alan rpc --attach --target {resolved}` session or use `alan mcp-serve`",
+            self.default_target
+        );
         Ok(RootAgentClient::new(self.shell.clone(), resolved))
     }
 }
@@ -277,7 +293,7 @@ pub(crate) async fn execute_rpc_command(
 }
 
 async fn write_ctl_ack(ctx: &RpcContext, target: Option<&str>, cmd: &str) -> Result<Value> {
-    let client = ctx.client(target)?;
+    let client = ctx.execution_client(target)?;
     let ctl_id = Uuid::new_v4().to_string();
     client.write_ctl_correlated(&ctl_id, cmd).await?;
     Ok(json!({ "ok": true, "ctl_id": ctl_id }))
@@ -288,7 +304,7 @@ async fn dispatch_rpc_command(ctx: &RpcContext, command: &str, payload: Value) -
         "submit" | "prompt" => handle_submit(ctx, payload).await,
         "interrupt" => {
             let p: InterruptParams = serde_json::from_value(payload)?;
-            ctx.client(p.target.as_deref())?
+            ctx.execution_client(p.target.as_deref())?
                 .interrupt(p.submission_id.as_deref())
                 .await?;
             Ok(json!({ "ok": true, "submission_id": p.submission_id }))
@@ -315,7 +331,7 @@ async fn dispatch_rpc_command(ctx: &RpcContext, command: &str, payload: Value) -
                 Value::String(s) => s.clone(),
                 other => serde_json::to_string(other)?,
             };
-            ctx.client(p.target.as_deref())?
+            ctx.execution_client(p.target.as_deref())?
                 .respond_request(&p.request_id, &encoded)
                 .await?;
             Ok(json!({ "ok": true, "request_id": p.request_id }))
@@ -344,7 +360,7 @@ async fn dispatch_rpc_command(ctx: &RpcContext, command: &str, payload: Value) -
                 !model.is_empty() && !model.contains(['\r', '\n', '\0']),
                 "invalid model identifier"
             );
-            let client = ctx.client(p.target.as_deref())?;
+            let client = ctx.execution_client(p.target.as_deref())?;
             let ctl_id = Uuid::new_v4().to_string();
             client
                 .write_ctl_correlated(&ctl_id, &format!("select-model {ctl_id} {model}"))
@@ -354,7 +370,7 @@ async fn dispatch_rpc_command(ctx: &RpcContext, command: &str, payload: Value) -
         "set_project_cwd" => {
             let p: SetProjectCwdParams = serde_json::from_value(payload)?;
             let path = validate_ns_path(&p.path)?;
-            let client = ctx.client(p.target.as_deref())?;
+            let client = ctx.execution_client(p.target.as_deref())?;
             let ctl_id = Uuid::new_v4().to_string();
             let inner = format!("project-cwd-v1 {}", json!({ "id": ctl_id, "path": path }));
             client.write_ctl_correlated(&ctl_id, &inner).await?;
@@ -409,7 +425,7 @@ async fn handle_submit(ctx: &RpcContext, payload: Value) -> Result<Value> {
         "`submit` requires non-empty `message` or `images`"
     );
 
-    let client = ctx.client(params.target.as_deref())?;
+    let client = ctx.execution_client(params.target.as_deref())?;
     let was_idle = read_json_or_none(&client, "machine/ui/activity")
         .await
         .and_then(|v| serde_json::from_value::<UiActivitySnapshot>(v).ok())

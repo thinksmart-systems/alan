@@ -497,7 +497,7 @@ async fn tool_control(registry: &McpRegistry, raw_args: Value) -> Result<Value> 
     let ctl_id = Uuid::new_v4().to_string();
     let command = build_ctl_command(&args.verb, args.args.as_ref(), &ctl_id, inst.boot_ceiling)?;
     let collector = inst.ensure_collector(&target).await?;
-    let start_idx = collector.len();
+    let wait_guard = collector.register_control_wait();
     RootAgentClient::new(inst.shell.clone(), target)
         .write_ctl_correlated(&ctl_id, &command)
         .await?;
@@ -507,7 +507,8 @@ async fn tool_control(registry: &McpRegistry, raw_args: Value) -> Result<Value> 
         let notified = collector.notify.notified();
         {
             let guard = collector.buffer.lock().expect("event buffer poisoned");
-            if let Some((ok, detail)) = guard.events[start_idx..].iter().find_map(|ev| match ev {
+            let skip = wait_guard.start_seq.saturating_sub(guard.base_seq);
+            if let Some((ok, detail)) = guard.events.iter().skip(skip).find_map(|ev| match ev {
                 EmbedEvent::ControlResult { id, ok, detail, .. } if id == &ctl_id => {
                     Some((*ok, detail.clone()))
                 }

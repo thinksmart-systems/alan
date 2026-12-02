@@ -803,3 +803,58 @@ async fn rpc_stalled_stdout_unblocks_promptly_on_signal() {
         .unwrap();
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn rpc_rejects_non_default_execution_targets_while_allowing_reads() {
+    let app = EmbeddedAlan::boot(EmbeddedConfig::ephemeral(LlmSource::Client(
+        LlmClient::new(MockLlmProvider::new()),
+    )))
+    .await
+    .unwrap();
+    let shell = Shell::new(app.root_transport());
+    let ready = test_ready_frame(
+        "owner",
+        "/tmp/rpc-target".into(),
+        "/tmp/rpc-target/Alan OS/namespace.ap.sock".into(),
+        Some(app.boot_id().to_string()),
+        None,
+    );
+    let mut h = RpcHarness::spawn(shell, Some(TrustPosture::Governed), ready);
+    assert_eq!(h.read().await["type"], "instance_ready");
+
+    let bad_submit = h
+        .req(
+            "sub-bad-target",
+            "submit",
+            json!({ "message": "hi", "target": "/agent/99" }),
+        )
+        .await;
+    assert_eq!(bad_submit["success"], false);
+    assert!(
+        bad_submit["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("does not match RPC session target")),
+        "{bad_submit}"
+    );
+
+    let bad_ctl = h
+        .req(
+            "ctl-bad-target",
+            "compact",
+            json!({ "target": "/agent/99" }),
+        )
+        .await;
+    assert_eq!(bad_ctl["success"], false);
+
+    let ok_read = h
+        .req(
+            "read-default-target",
+            "get_state",
+            json!({ "target": "/agent/root" }),
+        )
+        .await;
+    assert_eq!(ok_read["success"], true, "{ok_read}");
+
+    h.finish().await;
+    app.shutdown().await.unwrap();
+}
