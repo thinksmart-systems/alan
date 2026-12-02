@@ -502,6 +502,33 @@ fn test_with_definition_overlays_merges_model_reasoning_effort() {
 }
 
 #[test]
+fn compatible_managed_oauth_stays_in_resolved_provider_state() {
+    let config = Config {
+        connection_profile: Some("opencode-go".into()),
+        llm_provider: LlmProvider::OpenAiChatCompletionsCompatible,
+        openai_chat_completions_compatible_managed_oauth: true,
+        ..Config::default()
+    };
+    let serialized = toml::Value::try_from(&config).unwrap();
+    assert!(
+        serialized
+            .get("openai_chat_completions_compatible_managed_oauth")
+            .is_none()
+    );
+
+    let source = Path::new("agent.toml");
+    let mut same_profile = config.with_definition_overlay_content("", source).unwrap();
+    assert!(same_profile.openai_chat_completions_compatible_managed_oauth);
+    same_profile.reset_internal_provider_config();
+    assert!(!same_profile.openai_chat_completions_compatible_managed_oauth);
+
+    let another_profile = config
+        .with_definition_overlay_content("connection_profile = 'another'", source)
+        .unwrap();
+    assert!(!another_profile.openai_chat_completions_compatible_managed_oauth);
+}
+
+#[test]
 fn test_with_definition_overlays_preserves_internal_provider_state_for_same_connection_profile() {
     let temp = TempDir::new().unwrap();
     let overlay_path = temp.path().join("agent.toml");

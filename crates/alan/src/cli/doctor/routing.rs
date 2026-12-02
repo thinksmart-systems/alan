@@ -17,6 +17,7 @@ pub struct AuthStoreDiagnostics {
     pub version: u32,
     pub chatgpt_accounts: usize,
     pub google_accounts: usize,
+    pub opencode_accounts: usize,
     pub error: Option<String>,
 }
 
@@ -95,10 +96,16 @@ pub(super) fn inspect_auth_store(host_store: &HostStorePaths) -> AuthStoreDiagno
         .as_ref()
         .err()
         .map(|_| "failed to read Host AuthStore".to_string());
-    let (chatgpt_accounts, google_accounts) = loaded
+    let (chatgpt_accounts, google_accounts, opencode_accounts) = loaded
         .as_ref()
-        .map(|store| (store.chatgpt_accounts.len(), store.google_accounts.len()))
-        .unwrap_or((0, 0));
+        .map(|store| {
+            (
+                store.chatgpt_accounts.len(),
+                store.google_accounts.len(),
+                store.opencode_accounts.len(),
+            )
+        })
+        .unwrap_or_default();
     AuthStoreDiagnostics {
         schema: match raw_version {
             _ if error.is_some() => "unreadable",
@@ -110,6 +117,7 @@ pub(super) fn inspect_auth_store(host_store: &HostStorePaths) -> AuthStoreDiagno
         version: raw_version,
         chatgpt_accounts,
         google_accounts,
+        opencode_accounts,
         error,
     }
 }

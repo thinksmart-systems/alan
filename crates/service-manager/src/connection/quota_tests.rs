@@ -325,12 +325,12 @@ fn openrouter_connections() -> ConnectionsFile {
     .unwrap()
 }
 
-struct OpenRouterBalanceProbe;
+struct TestBalanceProbe(ProviderPreset);
 
 #[async_trait::async_trait]
-impl QuotaProbe for OpenRouterBalanceProbe {
+impl QuotaProbe for TestBalanceProbe {
     fn preset(&self) -> ProviderPreset {
-        ProviderPreset::OpenRouter
+        self.0
     }
 
     async fn probe(&self, credential: Option<&str>) -> AccountQuotaSnapshot {
@@ -347,13 +347,13 @@ async fn default_openrouter_origin_sends_credential_and_records_balance() {
         &connections,
         ACCOUNT,
         true,
-        || Ok(Some("test-quota-key".into())),
+        async |_| Ok(Some("test-quota-key".into())),
         |preset| {
             assert_eq!(
                 preset.quota_strategy().usage_url(),
                 Some("https://openrouter.ai/api/v1/credits")
             );
-            OpenRouterBalanceProbe
+            TestBalanceProbe(preset)
         },
     )
     .await
@@ -370,6 +370,122 @@ async fn default_openrouter_origin_sends_credential_and_records_balance() {
         store_for(&temp).read_quotas()[ACCOUNT]["balance"]["amount"],
         74.75
     );
+}
+
+fn opencode_connections() -> ConnectionsFile {
+    toml::from_str(
+        r#"
+        version = 1
+        [profiles.go-main]
+        provider = "openai_chat_completions_compatible"
+        credential_id = "go-grant"
+        [profiles.go-main.settings]
+        preset = "opencode_go"
+        model = "kimi-k3"
+        base_url = "https://opencode.ai/zen/go/v1"
+        [credentials.go-grant]
+        kind = "managed_oauth"
+        provider_family = "openai_chat_completions_compatible"
+        label = "OpenCode"
+        backend = "host_managed_auth"
+        "#,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn opencode_quota_probe_resolves_the_referenced_managed_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("auth.json");
+    std::fs::write(
+        &path,
+        r#"{"version":2,"opencode_accounts":{"go-grant":{
+            "access_token":"test-quota-key","refresh_token":"unused",
+            "expires_at":"2099-01-01T00:00:00Z","client_id":"opencode-cli",
+            "console_url":"https://opencode.ai/console"
+        }}}"#,
+    )
+    .unwrap();
+    let connections = opencode_connections();
+    let resolved = connections.resolve_profile(Some("go-main")).unwrap();
+    let snapshot = probe_account_quota(
+        &connections,
+        "go-main",
+        false,
+        async |preset| {
+            resolve_account_quota_credential(&resolved, preset, Some(&path), |_| {
+                panic!("managed OAuth must not use the secret resolver")
+            })
+            .await
+        },
+        TestBalanceProbe,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(snapshot.preset, ProviderPreset::OpenCodeGo);
+    assert_eq!(snapshot.balance, BalanceInfo::reported(74.75, "USD"));
+}
+
+#[tokio::test]
+async fn standalone_managed_quota_refresh_reads_auth_only_for_the_preset_origin() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let auth = temp.path().join("auth.json");
+    std::fs::write(&auth, "invalid auth store").unwrap();
+    let mut connections = opencode_connections();
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+    let no_secret = |_: &str| panic!("managed OAuth must not use the secret resolver");
+
+    probe_and_persist_account_quotas(&bindings, Some("go-main"), no_secret)
+        .await
+        .unwrap();
+    assert_eq!(
+        store_for(&temp).read_quotas()["go-main"]["availability"],
+        "unavailable"
+    );
+    let error = probe_and_persist_account_quotas_with_managed_auth(
+        &bindings,
+        Some("go-main"),
+        Some(&auth),
+        no_secret,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("invalid managed auth credential or schema"));
+
+    connections
+        .profiles
+        .get_mut("go-main")
+        .unwrap()
+        .settings
+        .insert("base_url".into(), "https://example.test/v1".into());
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+    probe_and_persist_account_quotas_with_managed_auth(
+        &bindings,
+        Some("go-main"),
+        Some(&auth),
+        no_secret,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store_for(&temp).read_quotas()["go-main"]["availability"],
+        "unavailable"
+    );
+}
+
+#[test]
+fn commandcode_default_endpoint_matches_the_quota_origin() {
+    let preset = ProviderPreset::CommandCode;
+    let base_url = preset.base_url(preset.preferred_driver()).unwrap();
+    let usage_url = preset.quota_strategy().usage_url().unwrap();
+    assert_eq!(base_url, "https://api.commandcode.ai/provider/v1");
+    assert_eq!(
+        usage_url,
+        "https://api.commandcode.ai/alpha/billing/credits"
+    );
+    assert!(same_quota_origin(base_url, usage_url));
 }
 
 #[tokio::test]
@@ -405,7 +521,9 @@ async fn a_preset_label_cannot_override_the_adapters_implicit_origin() {
         &connections,
         "openrouter-main",
         true,
-        || panic!("the DeepSeek preset cannot send a credential for the OpenAI adapter default"),
+        async |_| {
+            panic!("the DeepSeek preset cannot send a credential for the OpenAI adapter default")
+        },
         HttpQuotaProbe::for_preset,
     )
     .await

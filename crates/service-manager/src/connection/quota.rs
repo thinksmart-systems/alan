@@ -9,6 +9,7 @@
 //! Startup and reload restore persisted quotas and active cooldowns into `LlmFs`.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -25,7 +26,7 @@ use tokio::sync::{Notify, oneshot};
 use crate::connection::store::{
     ConnectionStore, CooldownClears, CooldownRecord, CooldownRecords, StoredCooldown,
 };
-use crate::{ConnectionStoreBindings, ConnectionsFile, CredentialKind};
+use crate::{ConnectionStoreBindings, ConnectionsFile, CredentialKind, ResolvedConnectionProfile};
 
 /// Persists runtime quota/cooldown state and projects it into `LlmFs`.
 pub(crate) struct QuotaRefresher {
@@ -353,6 +354,7 @@ impl crate::connection::ConnectionService {
                 registry.published_profiles.clone(),
             )
         };
+        let managed_auth = factory.managed_auth_path();
         for (account, profile) in &live {
             if requested.is_some_and(|id| id != account)
                 || connections.profiles.get(account) != Some(profile)
@@ -368,7 +370,16 @@ impl crate::connection::ConnectionService {
                 &hydrated,
                 account,
                 automatic,
-                || factory.quota_credential(account, &hydrated),
+                async |preset| {
+                    let resolved = hydrated.resolve_profile(Some(account))?;
+                    resolve_account_quota_credential(
+                        &resolved,
+                        preset,
+                        managed_auth.as_deref(),
+                        |_| factory.quota_credential(account, &hydrated),
+                    )
+                    .await
+                },
                 HttpQuotaProbe::for_preset,
             )
             .await?
@@ -391,6 +402,18 @@ pub async fn probe_and_persist_account_quotas(
     account: Option<&str>,
     resolve_secret: impl Fn(&str) -> Result<Option<String>> + Send + Sync,
 ) -> Result<()> {
+    probe_and_persist_account_quotas_with_managed_auth(bindings, account, None, resolve_secret)
+        .await
+}
+
+/// Refresh durable quota snapshots with an optional Host-managed OpenCode OAuth store.
+/// Credentials are resolved only for accounts whose endpoint matches the usage origin.
+pub async fn probe_and_persist_account_quotas_with_managed_auth(
+    bindings: &ConnectionStoreBindings,
+    account: Option<&str>,
+    managed_auth: Option<&Path>,
+    resolve_secret: impl Fn(&str) -> Result<Option<String>> + Send + Sync,
+) -> Result<()> {
     let connections = bindings.inspect()?.read_metadata()?.unwrap_or_default();
     if let Some(account) = account {
         ensure!(
@@ -403,20 +426,15 @@ pub async fn probe_and_persist_account_quotas(
         if account.is_some_and(|account| account != id) {
             continue;
         }
-        let credential = || {
-            let resolved = connections.resolve_profile(Some(id))?;
-            match resolved.credential_id.as_deref() {
-                Some(id) if resolved.credential_kind == CredentialKind::SecretString => {
-                    resolve_secret(id)
-                }
-                _ => Ok(None),
-            }
-        };
         if let Some(snapshot) = probe_account_quota(
             &connections,
             id,
             false,
-            credential,
+            async |preset| {
+                let resolved = connections.resolve_profile(Some(id))?;
+                resolve_account_quota_credential(&resolved, preset, managed_auth, &resolve_secret)
+                    .await
+            },
             HttpQuotaProbe::for_preset,
         )
         .await?
@@ -427,11 +445,34 @@ pub async fn probe_and_persist_account_quotas(
     bindings.reconcile_quotas(records)
 }
 
+async fn resolve_account_quota_credential(
+    resolved: &ResolvedConnectionProfile,
+    preset: ProviderPreset,
+    managed_auth: Option<&Path>,
+    resolve_secret: impl FnOnce(&str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    let Some(id) = resolved.credential_id.as_deref() else {
+        return Ok(None);
+    };
+    match resolved.credential_kind {
+        CredentialKind::SecretString => resolve_secret(id),
+        CredentialKind::ManagedOauth
+            if matches!(
+                preset,
+                ProviderPreset::OpenCodeGo | ProviderPreset::OpenCodeZen
+            ) && let Some(path) = managed_auth =>
+        {
+            alan_llm::resolve_opencode_oauth_access_token(Some(path.to_path_buf()), id).await
+        }
+        _ => Ok(None),
+    }
+}
+
 async fn probe_account_quota<P: QuotaProbe>(
     connections: &ConnectionsFile,
     account: &str,
     automatic: bool,
-    resolve_credential: impl FnOnce() -> Result<Option<String>>,
+    resolve_credential: impl AsyncFnOnce(ProviderPreset) -> Result<Option<String>>,
     make_probe: impl FnOnce(ProviderPreset) -> P,
 ) -> Result<Option<AccountQuotaSnapshot>> {
     let profile = connections
@@ -462,7 +503,7 @@ async fn probe_account_quota<P: QuotaProbe>(
         });
     if let (Some(endpoint), Some(usage)) = (endpoint, strategy.usage_url())
         && same_quota_origin(endpoint, usage)
-        && let Some(credential) = resolve_credential()?
+        && let Some(credential) = resolve_credential(preset).await?
         && !credential.trim().is_empty()
     {
         return Ok(Some(make_probe(preset).probe(Some(&credential)).await));

@@ -16,6 +16,7 @@ const AUTH_V2_FIELDS: &[&str] = &[
     "ext_agent_host_id",
     "chatgpt_accounts",
     "google_accounts",
+    "opencode_accounts",
 ];
 const CHATGPT_FIELDS: &[&str] = &[
     "tokens",
@@ -36,6 +37,16 @@ const GOOGLE_FIELDS: &[&str] = &[
     "client_id",
     "client_secret",
     "token_uri",
+    "email",
+    "last_refresh_at",
+];
+const OPENCODE_FIELDS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "expires_at",
+    "client_id",
+    "console_url",
+    "org_id",
     "email",
     "last_refresh_at",
 ];
@@ -85,7 +96,11 @@ fn validate_v1_schema(value: &Value) -> io::Result<()> {
 
 pub(super) fn validate_v2_schema(value: &Value) -> io::Result<()> {
     validate_fields(value, AUTH_V2_FIELDS)?;
-    for key in ["chatgpt_accounts", "google_accounts"] {
+    for (key, fields) in [
+        ("chatgpt_accounts", CHATGPT_FIELDS),
+        ("google_accounts", GOOGLE_FIELDS),
+        ("opencode_accounts", OPENCODE_FIELDS),
+    ] {
         let Some(map) = value.get(key).filter(|value| !value.is_null()) else {
             continue;
         };
@@ -97,7 +112,7 @@ pub(super) fn validate_v2_schema(value: &Value) -> io::Result<()> {
             if key == "chatgpt_accounts" {
                 validate_chatgpt_entry(auth)?;
             } else {
-                validate_fields(auth, GOOGLE_FIELDS)?;
+                validate_fields(auth, fields)?;
             }
         }
     }
@@ -121,6 +136,7 @@ pub(super) fn validate_store_invariants(store: &AuthStore) -> io::Result<()> {
         .chatgpt_accounts
         .keys()
         .chain(store.google_accounts.keys())
+        .chain(store.opencode_accounts.keys())
         .any(|id| id.trim().is_empty() || id.contains('\0'))
     {
         return Err(invalid());
@@ -140,6 +156,19 @@ pub(super) fn validate_store_invariants(store: &AuthStore) -> io::Result<()> {
     }
     for auth in store.google_accounts.values() {
         if auth.access_token.is_empty() || auth.refresh_token.is_empty() {
+            return Err(invalid());
+        }
+    }
+    for auth in store.opencode_accounts.values() {
+        if [
+            &auth.access_token,
+            &auth.refresh_token,
+            &auth.client_id,
+            &auth.console_url,
+        ]
+        .iter()
+        .any(|value| value.trim().is_empty())
+        {
             return Err(invalid());
         }
     }

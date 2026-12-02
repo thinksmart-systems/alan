@@ -1,6 +1,46 @@
 use super::*;
 use alan_agent_protocol::{UiEvent, UiNoticeKind};
 
+#[test]
+fn typesafe_login_preserves_chat_model_and_skips_model_sync() {
+    for (configured, model) in [
+        (Some(true), Some("gpt-5.4")),
+        (Some(false), None),
+        (None, None),
+    ] {
+        let mut app = FileBackedApp::new("/agent/root".into());
+        app.login_available = true;
+        app.connection_configured = configured;
+        app.set_effective_model(model.map(str::to_owned));
+        if configured == Some(false) {
+            assert!(app.start_first_run_setup().is_some());
+        } else {
+            assert!(app.login_command("typesafe").is_some());
+        }
+        app.last_input_failed = true;
+
+        let selection = app.apply_login_step_result(
+            app.login.generation,
+            Ok(LoginResult::Connected {
+                profile: "typesafe-main".into(),
+                provider: "TypeSafe".into(),
+                model: Some("jev-1.13.0".into()),
+                message: None,
+            }),
+        );
+
+        assert_eq!(selection, None);
+        assert_eq!(app.effective_model.as_deref(), model);
+        assert_eq!(app.connection_configured, configured);
+        assert!(!app.login.is_active());
+        assert!(!app.last_input_failed);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("Connected TypeSafe (typesafe-main) · model jev-1.13.0")
+        );
+    }
+}
+
 #[tokio::test]
 async fn post_login_selection_retries_and_never_marks_the_prompt_failed() {
     for succeeds in [true, false] {

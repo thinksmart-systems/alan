@@ -116,6 +116,49 @@ fn test_to_provider_config_openai_chat_completions_compatible() {
 }
 
 #[test]
+fn compatible_managed_oauth_accepts_opencode_models() {
+    for (base_url, model) in [
+        ("https://opencode.ai/zen/go/v1", "kimi-k3"),
+        ("https://opencode.ai/zen/v1", "deepseek-v4.1-flash-free"),
+    ] {
+        let config = Config {
+            llm_provider: LlmProvider::OpenAiChatCompletionsCompatible,
+            openai_chat_completions_compatible_managed_oauth: true,
+            openai_chat_completions_compatible_model: model.into(),
+            openai_chat_completions_compatible_base_url: base_url.into(),
+            ..Config::default()
+        };
+        assert!(config.has_llm_config());
+        let provider_config = config.to_provider_config().unwrap();
+        assert_eq!(
+            provider_config.provider_type,
+            alan_llm::factory::ProviderType::OpenAiChatCompletionsCompatible
+        );
+        assert_eq!(provider_config.api_key, None);
+        assert_eq!(provider_config.model, model);
+        assert_eq!(provider_config.base_url.as_deref(), Some(base_url));
+    }
+}
+
+#[test]
+fn compatible_managed_oauth_flag_preserves_static_key_and_catalog_validation() {
+    let mut config =
+        Config::for_openai_chat_completions_compatible("sk-test", None, Some("qwen3.5-plus"));
+    config.openai_chat_completions_compatible_managed_oauth = true;
+    let provider_config = config.to_provider_config().unwrap();
+    assert_eq!(provider_config.api_key.as_deref(), Some("sk-test"));
+
+    config.openai_chat_completions_compatible_model = "fixture-model-not-in-static-catalog".into();
+    assert!(
+        config
+            .to_provider_config()
+            .unwrap_err()
+            .to_string()
+            .contains("curated catalog")
+    );
+}
+
+#[test]
 fn test_to_provider_config_openrouter() {
     let config = Config::for_openrouter(
         "sk-or",

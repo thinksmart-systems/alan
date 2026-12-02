@@ -262,6 +262,10 @@ pub struct Config {
     #[serde(skip, default)]
     pub openai_chat_completions_compatible_api_key: Option<String>,
 
+    /// Whether the selected compatible Connection uses Host-managed OAuth.
+    #[serde(skip)]
+    pub openai_chat_completions_compatible_managed_oauth: bool,
+
     /// OPENAI_CHAT_COMPLETIONS_COMPATIBLE_BASE_URL (default: <https://api.openai.com/v1>)
     #[serde(skip, default = "default_openai_chat_completions_compatible_base_url")]
     pub openai_chat_completions_compatible_base_url: String,
@@ -527,6 +531,7 @@ impl Default for Config {
             openai_chat_completions_base_url: default_openai_chat_completions_base_url(),
             openai_chat_completions_model: default_openai_chat_completions_model(),
             openai_chat_completions_compatible_api_key: None,
+            openai_chat_completions_compatible_managed_oauth: false,
             openai_chat_completions_compatible_base_url:
                 default_openai_chat_completions_compatible_base_url(),
             openai_chat_completions_compatible_model:
@@ -584,6 +589,7 @@ impl Config {
         self.openai_chat_completions_base_url = default_openai_chat_completions_base_url();
         self.openai_chat_completions_model = default_openai_chat_completions_model();
         self.openai_chat_completions_compatible_api_key = None;
+        self.openai_chat_completions_compatible_managed_oauth = false;
         self.openai_chat_completions_compatible_base_url =
             default_openai_chat_completions_compatible_base_url();
         self.openai_chat_completions_compatible_model =
@@ -624,6 +630,8 @@ impl Config {
         self.openai_chat_completions_model = other.openai_chat_completions_model.clone();
         self.openai_chat_completions_compatible_api_key =
             other.openai_chat_completions_compatible_api_key.clone();
+        self.openai_chat_completions_compatible_managed_oauth =
+            other.openai_chat_completions_compatible_managed_oauth;
         self.openai_chat_completions_compatible_base_url =
             other.openai_chat_completions_compatible_base_url.clone();
         self.openai_chat_completions_compatible_model =

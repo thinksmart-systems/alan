@@ -117,7 +117,7 @@ fn seed_auth_file(path: PathBuf) -> PathBuf {
                 )
                 .expect("stored auth"),
             )]),
-            google_accounts: std::collections::BTreeMap::new(),
+            ..AuthStore::default()
         })
         .expect("save auth");
     path

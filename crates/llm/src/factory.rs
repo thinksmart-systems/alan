@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
+#[cfg(feature = "provider-openai")]
+use alan_auth::opencode::{OpenCodeAuthConfig, OpenCodeAuthManager};
+
 #[cfg(feature = "provider-anthropic-adapter")]
 use crate::AnthropicMessagesClient;
 #[cfg(feature = "provider-vertex")]
@@ -27,7 +30,7 @@ pub struct ProviderConfig {
     pub base_url: Option<String>,
     pub model: String,
     pub expected_account_id: Option<String>, // For ChatGPT managed auth
-    /// Host-supplied backing path; required when selecting ChatGPT managed auth.
+    /// Host-supplied managed-auth backing path, required for ChatGPT.
     pub chatgpt_auth_storage_path: Option<PathBuf>,
     pub project_id: Option<String>, // For Google Gemini GenerateContent
     pub location: Option<String>,   // For Google Gemini GenerateContent
@@ -219,6 +222,17 @@ impl ProviderConfig {
             x_title: None,
             app_categories: None,
             decision_fallback: false,
+        }
+    }
+
+    /// Create a compatible provider config for a managed OpenCode Console grant.
+    pub fn openai_chat_completions_compatible_managed_oauth(model: impl Into<String>) -> Self {
+        Self {
+            api_key: None,
+            base_url: ProviderPreset::OpenCodeZen
+                .base_url(ProtocolDriver::OpenAiChat)
+                .map(str::to_owned),
+            ..Self::openai_chat_completions_compatible("", model)
         }
     }
 
@@ -675,22 +689,40 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
         ProviderType::OpenAiChatCompletionsCompatible => {
             #[cfg(feature = "provider-openai")]
             {
-                let api_key = config.api_key.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "OpenAI Chat Completions API-compatible provider requires api_key"
-                    )
-                })?;
-                let base_url = config
-                    .base_url
-                    .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+                let client = match (config.api_key, config.credential_id) {
+                    (Some(key), _) => OpenAiChatCompletionsClient::compatible_with_params(
+                        &key,
+                        config
+                            .base_url
+                            .as_deref()
+                            .unwrap_or("https://api.openai.com/v1"),
+                        &config.model,
+                    ),
+                    (None, Some(id)) => {
+                        let base_url = config
+                            .base_url
+                            .as_deref()
+                            .or_else(|| {
+                                ProviderPreset::OpenCodeZen.base_url(ProtocolDriver::OpenAiChat)
+                            })
+                            .ok_or_else(|| anyhow::anyhow!("OpenCode OAuth requires a base URL"))?;
+                        let manager = OpenCodeAuthManager::with_credential_id(
+                            OpenCodeAuthConfig::with_storage_path(config.chatgpt_auth_storage_path),
+                            id,
+                        )?;
+                        OpenAiChatCompletionsClient::compatible_with_opencode_oauth(
+                            std::sync::Arc::new(manager),
+                            base_url,
+                            &config.model,
+                        )?
+                    }
+                    (None, None) => anyhow::bail!(
+                        "OpenAI Chat Completions API-compatible provider requires api_key or managed OpenCode credential_id"
+                    ),
+                };
 
                 Ok(Box::new(
-                    OpenAiChatCompletionsClient::compatible_with_params(
-                        &api_key,
-                        &base_url,
-                        &config.model,
-                    )
-                    .with_decision_fallback(config.decision_fallback),
+                    client.with_decision_fallback(config.decision_fallback),
                 ))
             }
             #[cfg(not(feature = "provider-openai"))]

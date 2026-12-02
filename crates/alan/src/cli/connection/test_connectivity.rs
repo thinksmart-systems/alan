@@ -1,6 +1,8 @@
 use super::{ConnectionStores, chatgpt_auth_manager, require_non_empty};
 use alan_agent_engine::{Config, LlmProvider};
+use alan_auth::opencode::{OpenCodeAuthConfig, OpenCodeAuthManager};
 use anyhow::{Context, Result};
+use std::net::IpAddr;
 
 /// Verify connectivity and real credential validity for a configured connection profile.
 pub(super) async fn verify_connection_connectivity(
@@ -13,10 +15,15 @@ pub(super) async fn verify_connection_connectivity(
     if provider == LlmProvider::TypesafeEvaluation {
         return Ok(());
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
+    let managed_opencode = provider == LlmProvider::OpenAiChatCompletionsCompatible
+        && config.openai_chat_completions_compatible_managed_oauth;
+    let mut client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10));
+    if managed_opencode {
+        client = client.redirect(reqwest::redirect::Policy::none());
+    }
+    let client = client
         .build()
-        .map_err(|err| anyhow::anyhow!("build HTTP client for connection test: {err}"))?;
+        .context("build HTTP client for connection test")?;
 
     fn require_base<'a>(profile_id: &str, raw: &'a str) -> Result<&'a str> {
         let trimmed = raw.trim();
@@ -42,6 +49,20 @@ pub(super) async fn verify_connection_connectivity(
             let url = reqwest::Url::parse(&format!("{}/models", base.trim_end_matches('/')))
                 .with_context(|| format!("invalid ChatGPT base URL for `{profile_id}`"))?;
             client.get(url).bearer_auth(&auth.access_token)
+        }
+        LlmProvider::OpenAiChatCompletionsCompatible if managed_opencode => {
+            let url = opencode_models_url(&config.openai_chat_completions_compatible_base_url)?;
+            let credential_id = credential_id.context("OpenCode OAuth credential ID is missing")?;
+            let manager = OpenCodeAuthManager::with_credential_id(
+                OpenCodeAuthConfig::with_storage_path(stores.managed_auth.clone()),
+                credential_id,
+            )?;
+            let (token, org_id) = manager.auth_header_parts().await?;
+            let request = client.get(url).bearer_auth(token);
+            match org_id {
+                Some(org_id) => request.header("x-opencode-org-id", org_id),
+                None => request,
+            }
         }
         LlmProvider::OpenAiResponses
         | LlmProvider::OpenAiChatCompletions
@@ -162,4 +183,59 @@ pub(super) async fn verify_connection_connectivity(
         anyhow::bail!("connection test failed for profile `{profile_id}` (HTTP {status})");
     }
     Ok(())
+}
+
+fn opencode_models_url(base: &str) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base.trim())?;
+    let host = url.host_str().unwrap_or_default();
+    let loopback = host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let opencode = host == "opencode.ai" && url.scheme() == "https" && url.port().is_none();
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && (opencode || loopback)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Managed OpenCode OAuth requires the https://opencode.ai origin or loopback"
+    );
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("Invalid OpenCode base URL"))?
+        .pop_if_empty()
+        .push("models");
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_opencode_probe_only_uses_open_code_or_loopback_endpoints() {
+        for (base, expected) in [
+            (
+                "https://opencode.ai/zen/go/v1/",
+                "https://opencode.ai/zen/go/v1/models",
+            ),
+            (
+                "http://127.0.0.1:9010/v1",
+                "http://127.0.0.1:9010/v1/models",
+            ),
+        ] {
+            assert_eq!(opencode_models_url(base).unwrap().as_str(), expected);
+        }
+        for base in [
+            "https://example.test/v1",
+            "http://opencode.ai/v1",
+            "https://opencode.ai:8443/v1",
+            "https://user@opencode.ai/v1",
+            "https://opencode.ai/v1?target=example.test",
+        ] {
+            assert!(opencode_models_url(base).is_err(), "{base}");
+        }
+    }
 }

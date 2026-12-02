@@ -104,6 +104,33 @@ fn commandcode_best_effort_parses_credits_and_degrades_to_unknown() {
 }
 
 #[test]
+fn commandcode_billing_credits_and_window_limits_use_vendor_fields() {
+    assert_eq!(
+        HttpQuotaProbe::for_preset(ProviderPreset::CommandCode).usage_url(),
+        Some("https://api.commandcode.ai/alpha/billing/credits"),
+    );
+    let usage = parse_commandcode_usage(&json!({
+        "credits": {"monthlyCredits": 10, "purchasedCredits": 0.5, "freeCredits": "2.25"},
+        "windowLimits": {
+            "fiveHour": {"used": 4, "cap": 5, "resetAt": 1_800_000_000},
+            "weekly": {"used": 8, "cap": 20, "resetAt": 1_800_123_456_789_i64}
+        }
+    }));
+    assert_eq!(usage.balance, BalanceInfo::reported(12.75, "USD"));
+    let [five_hour, weekly] = usage.windows.as_slice() else {
+        panic!("expected both billing windows");
+    };
+    assert_eq!(five_hour.id, "5h");
+    assert_eq!(five_hour.used, Some(4.0));
+    assert_eq!(five_hour.limit, Some(5.0));
+    assert_eq!(five_hour.resets_at_unix, Some(1_800_000_000));
+    assert_eq!(weekly.id, "7d");
+    assert_eq!(weekly.used, Some(8.0));
+    assert_eq!(weekly.limit, Some(20.0));
+    assert_eq!(weekly.resets_at_unix, Some(1_800_123_456));
+}
+
+#[test]
 fn balance_absence_never_becomes_zero() {
     assert_eq!(BalanceInfo::Unknown.amount(), None);
     assert_eq!(BalanceInfo::None.amount(), None);

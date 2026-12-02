@@ -18,6 +18,7 @@ use super::parse::{
 use crate::routing::{PresetQuotaStrategy, ProviderPreset};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const COMMANDCODE_CREDITS_PATH: &str = "/alpha/billing/credits";
 
 /// Account-scoped quota probe.
 #[async_trait]
@@ -104,6 +105,34 @@ impl HttpQuotaProbe {
             | ProviderPreset::OpenCodeZen => AccountQuotaSnapshot::unknown(self.preset),
         }
     }
+
+    async fn commandcode_org_id(&self, usage_url: &str, key: &str) -> Option<String> {
+        let mut identity_url = reqwest::Url::parse(usage_url).ok()?;
+        if !identity_url.path().ends_with(COMMANDCODE_CREDITS_PATH) {
+            return None;
+        }
+        identity_url.set_path("/alpha/whoami");
+        identity_url.set_query(None);
+        identity_url.set_fragment(None);
+        let identity = self
+            .client
+            .get(identity_url)
+            .timeout(PROBE_TIMEOUT)
+            .bearer_auth(key)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json::<Value>()
+            .await
+            .ok()?;
+        identity
+            .pointer("/org/id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+    }
 }
 
 #[async_trait]
@@ -119,6 +148,11 @@ impl QuotaProbe for HttpQuotaProbe {
         let mut request = self.client.get(url).timeout(PROBE_TIMEOUT);
         if let Some(credential) = credential.map(str::trim).filter(|value| !value.is_empty()) {
             request = request.bearer_auth(credential);
+            if self.preset == ProviderPreset::CommandCode
+                && let Some(org_id) = self.commandcode_org_id(url, credential).await
+            {
+                request = request.query(&[("orgId", org_id)]);
+            }
         }
         let response = match request.send().await {
             Ok(response) => response,

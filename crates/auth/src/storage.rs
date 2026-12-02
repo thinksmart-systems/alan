@@ -30,6 +30,9 @@ pub const ACCESS_TOKEN_REFRESH_WINDOW_SECS: i64 = 5 * 60;
 const OPAQUE_ACCESS_TOKEN_MAX_AGE_SECS: i64 = 8 * 24 * 60 * 60;
 
 mod migration;
+mod opencode;
+
+pub use opencode::StoredOpencodeAuth;
 
 #[cfg(test)]
 mod tests;
@@ -182,7 +185,7 @@ impl StoredGoogleAuth {
 /// Host-owned managed auth state.
 ///
 /// Version 2 indexes OAuth grants by opaque `credential_id` so one Host can hold
-/// several ChatGPT or Google accounts without overwriting the active login.
+/// several provider accounts without overwriting the active login.
 /// Deserializing a legacy v1 `auth.json` (singleton `chatgpt`/`google` slots)
 /// migrates its entries into the maps under the canonical
 /// [`DEFAULT_CHATGPT_CREDENTIAL_ID`] / [`DEFAULT_GOOGLE_CREDENTIAL_ID`] keys; the
@@ -198,6 +201,8 @@ pub struct AuthStore {
     pub chatgpt_accounts: BTreeMap<String, StoredChatgptAuth>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub google_accounts: BTreeMap<String, StoredGoogleAuth>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub opencode_accounts: BTreeMap<String, StoredOpencodeAuth>,
 }
 
 impl Default for AuthStore {
@@ -207,6 +212,7 @@ impl Default for AuthStore {
             ext_agent_host_id: None,
             chatgpt_accounts: BTreeMap::new(),
             google_accounts: BTreeMap::new(),
+            opencode_accounts: BTreeMap::new(),
         }
     }
 }
@@ -313,6 +319,8 @@ struct AuthStoreWire {
     chatgpt_accounts: BTreeMap<String, StoredChatgptAuth>,
     #[serde(default)]
     google_accounts: BTreeMap<String, StoredGoogleAuth>,
+    #[serde(default)]
+    opencode_accounts: BTreeMap<String, StoredOpencodeAuth>,
 }
 
 fn legacy_version() -> u32 {
@@ -327,6 +335,7 @@ impl TryFrom<AuthStoreWire> for AuthStore {
             ext_agent_host_id: wire.ext_agent_host_id,
             chatgpt_accounts: wire.chatgpt_accounts,
             google_accounts: wire.google_accounts,
+            opencode_accounts: wire.opencode_accounts,
             ..Self::default()
         };
         match wire.version {

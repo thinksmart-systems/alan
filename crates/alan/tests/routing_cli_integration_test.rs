@@ -524,3 +524,68 @@ fn account_remove_preserves_oauth_metadata_if_host_auth_store_is_unreadable() {
     ok(&home, &xdg, &["account", "remove", "retry-oauth"]);
     assert!(!connections.join("accounts/retry-oauth.toml").exists());
 }
+
+#[test]
+fn account_remove_deletes_the_managed_opencode_grant() {
+    use alan_auth::{AuthStorage, StoredOpencodeAuth};
+    use alan_os_host::{HostStorePaths, SystemStorePaths};
+    use alan_service_manager::ConnectionsFile;
+
+    let (_temp, home, xdg, _) = fixture();
+    let data = detected_data_dir(&home, &xdg);
+    let bindings = SystemStorePaths::from_data_dir(&data)
+        .unwrap()
+        .connection_bindings()
+        .unwrap();
+    let metadata: ConnectionsFile = toml::from_str(
+        r#"
+        version = 1
+        [profiles.zen-work]
+        provider = "openai_chat_completions_compatible"
+        credential_id = "zen-grant"
+        [profiles.zen-work.settings]
+        preset = "opencode_zen"
+        driver = "openai_chat"
+        base_url = "https://opencode.ai/zen/v1"
+        model = "deepseek-v4.1-flash-free"
+        [credentials.zen-grant]
+        provider_family = "openai_chat_completions_compatible"
+        kind = "managed_oauth"
+        label = "OpenCode OAuth"
+        backend = "host_managed_auth"
+    "#,
+    )
+    .unwrap();
+    metadata.save_to_path(&bindings.metadata_path).unwrap();
+
+    let host = HostStorePaths::from_data_dir(&data).unwrap();
+    let auth = AuthStorage::new(host.managed_auth).unwrap();
+    auth.upsert_opencode_auth(
+        "zen-grant",
+        StoredOpencodeAuth {
+            access_token: "test-access".into(),
+            refresh_token: "test-refresh".into(),
+            expires_at: None,
+            client_id: "opencode-cli".into(),
+            console_url: "https://opencode.ai/console".into(),
+            org_id: None,
+            email: None,
+            last_refresh_at: None,
+        },
+    )
+    .unwrap();
+
+    let removed = ok(&home, &xdg, &["account", "remove", "zen-work"]);
+    assert!(removed.contains("credential removed"));
+    assert_eq!(auth.opencode_auth("zen-grant").unwrap(), None);
+    assert!(
+        bindings
+            .inspect()
+            .unwrap()
+            .read_metadata()
+            .unwrap()
+            .unwrap()
+            .profiles
+            .is_empty()
+    );
+}

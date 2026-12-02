@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     Router,
-    extract::State,
+    extract::{RawQuery, State},
     http::{HeaderMap, StatusCode},
     routing::get,
 };
@@ -144,18 +144,33 @@ async fn commandcode_best_effort_degrades_silently_on_404() {
 
 #[tokio::test]
 async fn commandcode_best_effort_parses_credit_balance_when_available() {
-    let app = Router::new().route(
-        "/provider/v1/usage",
-        get(|| async {
-            axum::Json(json!({
-                "usage": {
-                    "credits": 12.5,
-                    "currency": "USD",
-                    "windows": [{"id": "monthly", "unit": "credits", "remaining": 12.5}]
-                }
-            }))
-        }),
-    );
+    let captured = Captured::default();
+    let app = Router::new()
+        .route(
+            "/provider/v1/usage",
+            get(
+                |State(state): State<Captured>, headers: HeaderMap| async move {
+                    capture_authorization(&headers, &state);
+                    axum::Json(json!({
+                        "usage": {
+                            "credits": 12.5,
+                            "currency": "USD",
+                            "windows": [{"id": "monthly", "unit": "credits", "remaining": 12.5}]
+                        }
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/alpha/whoami",
+            get(
+                |State(state): State<Captured>, headers: HeaderMap| async move {
+                    capture_authorization(&headers, &state);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+            ),
+        )
+        .with_state(captured.clone());
     let (base, handle) = spawn(app).await;
     let probe = HttpQuotaProbe::with_usage_url(
         ProviderPreset::CommandCode,
@@ -166,6 +181,76 @@ async fn commandcode_best_effort_parses_credit_balance_when_available() {
     assert_eq!(snapshot.availability, QuotaAvailability::Reported);
     assert_eq!(snapshot.balance.amount(), Some(12.5));
     assert_eq!(snapshot.windows.len(), 1);
+    assert_eq!(
+        captured.authorization.lock().unwrap().as_slice(),
+        [Some("Bearer cc-secret".to_string())],
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn commandcode_credits_probe_discovers_and_encodes_org_scope() {
+    let captured = Captured::default();
+    let app = Router::new()
+        .route(
+            "/alpha/whoami",
+            get(|State(state): State<Captured>, headers: HeaderMap| async move {
+                capture_authorization(&headers, &state);
+                axum::Json(json!({"org":{"id":"org/1 +&"}}))
+            }),
+        )
+        .route(
+            "/proxy/alpha/billing/credits",
+            get(|State(state): State<Captured>, headers: HeaderMap, RawQuery(query): RawQuery| async move {
+                capture_authorization(&headers, &state);
+                assert_eq!(query.as_deref(), Some("orgId=org%2F1+%2B%26"));
+                axum::Json(json!({
+                    "credits":{"monthlyCredits":20,"purchasedCredits":5,"freeCredits":2.5},
+                    "windowLimits":{"weekly":{"used":7,"cap":20,"resetAt":1800000000000_i64}}
+                }))
+            }),
+        )
+        .with_state(captured.clone());
+    let (base, handle) = spawn(app).await;
+    let probe = HttpQuotaProbe::with_usage_url(
+        ProviderPreset::CommandCode,
+        format!("{base}/proxy/alpha/billing/credits"),
+    );
+    let snapshot = probe.probe(Some("cc-secret")).await;
+    assert_eq!(snapshot.availability, QuotaAvailability::Reported);
+    assert_eq!(snapshot.balance.amount(), Some(27.5));
+    assert_eq!(snapshot.windows[0].id, "7d");
+    assert_eq!(snapshot.windows[0].resets_at_unix, Some(1_800_000_000));
+    assert_eq!(
+        captured.authorization.lock().unwrap().as_slice(),
+        [
+            Some("Bearer cc-secret".to_string()),
+            Some("Bearer cc-secret".to_string())
+        ],
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn commandcode_credits_probe_continues_without_org_after_identity_failure() {
+    let app = Router::new()
+        .route("/alpha/whoami", get(|| async { StatusCode::UNAUTHORIZED }))
+        .route(
+            "/alpha/billing/credits",
+            get(|RawQuery(query): RawQuery| async move {
+                assert_eq!(query, None);
+                axum::Json(json!({"credits":{"freeCredits":3}}))
+            }),
+        );
+    let (base, handle) = spawn(app).await;
+    let probe = HttpQuotaProbe::with_usage_url(
+        ProviderPreset::CommandCode,
+        format!("{base}/alpha/billing/credits"),
+    );
+    assert_eq!(
+        probe.probe(Some("cc-secret")).await.balance.amount(),
+        Some(3.0)
+    );
     handle.abort();
 }
 

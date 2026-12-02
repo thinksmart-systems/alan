@@ -7,9 +7,10 @@ use super::connection::{
     validated_profile_id,
 };
 use super::connection_setup::{
-    ApiKeyLoginPreset, load_connections_readonly, prioritize_gcp_projects, save_preset_login,
+    ApiKeyLoginPreset, load_connections_readonly, prioritize_gcp_projects,
     vertex_auth_error_guidance,
 };
+use super::login_providers::{login_preset_command, login_typesafe_command};
 use alan_agent_engine::LlmProvider;
 use alan_auth::google::{
     GcpProject, GoogleAuthConfig, GoogleAuthError, GoogleAuthManager, GoogleCredentialSource,
@@ -38,7 +39,8 @@ enum LoginProviderTarget {
     OpenRouter,
     Vertex,
     OpenAi,
-    ApiKey(ApiKeyLoginPreset),
+    Preset(ApiKeyLoginPreset),
+    Typesafe,
 }
 
 impl LoginProviderTarget {
@@ -50,8 +52,9 @@ impl LoginProviderTarget {
                 Ok(Self::Vertex)
             }
             "openai" | "openai_responses" => Ok(Self::OpenAi),
+            "typesafe" | "jev" => Ok(Self::Typesafe),
             other => ApiKeyLoginPreset::from_name(other)
-                .map(Self::ApiKey)
+                .map(Self::Preset)
                 .with_context(|| {
                     format!(
                         "Unknown login provider `{other}`. Supported providers: {}",
@@ -63,11 +66,17 @@ impl LoginProviderTarget {
 }
 
 fn login_provider_names() -> String {
-    ["chatgpt", "openrouter", "vertex", "openai"]
-        .into_iter()
-        .chain(ApiKeyLoginPreset::ALL.map(|login| login.preset.as_str()))
-        .collect::<Vec<_>>()
-        .join(", ")
+    [
+        "chatgpt",
+        "openrouter",
+        "vertex",
+        "openai",
+        "typesafe (jev)",
+    ]
+    .into_iter()
+    .chain(ApiKeyLoginPreset::ALL.map(|login| login.preset.as_str()))
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 /// Execute top-level `alan login [provider]`.
@@ -101,9 +110,10 @@ pub async fn run_login(
         LoginProviderTarget::OpenAi => {
             login_openai_command(&profile(LlmProvider::OpenAiResponses)?).await
         }
-        LoginProviderTarget::ApiKey(login) => {
-            login_preset_command(login, profile_override.as_deref()).await
+        LoginProviderTarget::Preset(login) => {
+            login_preset_command(login, profile_override.as_deref(), open_browser).await
         }
+        LoginProviderTarget::Typesafe => login_typesafe_command(profile_override.as_deref()).await,
     }
 }
 
@@ -150,14 +160,24 @@ async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
         } else {
             ""
         };
+        let method = if login.browser_label().is_some() {
+            "browser sign-in or API key"
+        } else {
+            "API key"
+        };
         println!(
-            "  {}) {} - {} API key{configured}",
+            "  {}) {} - {} {method}{configured}",
             index + 5,
             login.preset.as_str(),
             login.label
         );
     }
-    print!("Choice [1-{}]: ", 4 + ApiKeyLoginPreset::ALL.len());
+    let typesafe_choice = 5 + ApiKeyLoginPreset::ALL.len();
+    println!(
+        "  {typesafe_choice}) typesafe (jev) - TypeSafe Jev API key{}",
+        status(LlmProvider::TypesafeEvaluation)
+    );
+    print!("Choice [1-{typesafe_choice}]: ");
     io::stdout().flush()?;
     let mut choice = String::new();
     io::stdin().read_line(&mut choice)?;
@@ -167,6 +187,9 @@ async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
         "2" => Ok(LoginProviderTarget::OpenRouter),
         "3" => Ok(LoginProviderTarget::Vertex),
         "4" => Ok(LoginProviderTarget::OpenAi),
+        other if other.parse::<usize>().ok() == Some(typesafe_choice) => {
+            Ok(LoginProviderTarget::Typesafe)
+        }
         other => {
             let preset = other
                 .parse::<usize>()
@@ -174,7 +197,7 @@ async fn prompt_provider_menu() -> Result<LoginProviderTarget> {
                 .and_then(|n| n.checked_sub(5))
                 .and_then(|index| ApiKeyLoginPreset::ALL.get(index));
             match preset {
-                Some(&login) => Ok(LoginProviderTarget::ApiKey(login)),
+                Some(&login) => Ok(LoginProviderTarget::Preset(login)),
                 None => LoginProviderTarget::from_str(other),
             }
         }
@@ -267,40 +290,6 @@ async fn login_vertex_command(profile_id: &str, open_browser: bool) -> Result<()
         "Connected {} (provider=google_gemini_generate_content, model={}) and set as default profile.",
         display_identifier(profile_id),
         model
-    );
-    Ok(())
-}
-
-async fn login_preset_command(login: ApiKeyLoginPreset, profile: Option<&str>) -> Result<()> {
-    let profile_id = profile.map(validated_profile_id).transpose()?;
-    let profile = profile_id.as_deref();
-    let api_key = match login.env_key() {
-        Some(key)
-            if !io::stdin().is_terminal()
-                || prompt_yes_no(
-                    &format!(
-                        "Detected {} in environment. Import it? [Y/n]: ",
-                        login.env_var
-                    ),
-                    true,
-                )? =>
-        {
-            key
-        }
-        _ => {
-            if login.supports_public_key() {
-                println!("Enter `public` to use OpenCode Zen's free models.");
-            }
-            prompt_secret_line(profile.unwrap_or(login.preset.as_str()))?
-        }
-    };
-    let (profile_id, model) =
-        save_preset_login(login, profile, profile.is_some(), &api_key).await?;
-    println!(
-        "Connected {} (provider={}, model={}) and set as default profile.",
-        display_identifier(&profile_id),
-        login.preset.as_str(),
-        model.as_deref().unwrap_or("<default>")
     );
     Ok(())
 }
@@ -483,6 +472,12 @@ pub(crate) fn login_oauth_credential_id(
             "Profile `{profile_id}` already exists for `{}`",
             existing.provider.as_str()
         );
+    }
+    if provider == LlmProvider::OpenAiChatCompletionsCompatible {
+        // Stage each OpenCode grant separately so a failed publish cannot overwrite a live grant.
+        return Ok(format!("opencode-{}", uuid::Uuid::new_v4().simple()));
+    }
+    if let Some(existing) = existing {
         return oauth_credential_id(existing, profile_id);
     }
     if profile_id == suggested_profile_id(provider, None)? {
@@ -794,7 +789,7 @@ fn choose_gcp_project(
     }
 }
 
-fn prompt_line(prompt: &str) -> Result<Option<String>> {
+pub(super) fn prompt_line(prompt: &str) -> Result<Option<String>> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut line = String::new();
@@ -805,7 +800,7 @@ fn prompt_line(prompt: &str) -> Result<Option<String>> {
     Ok(Some(line.trim().to_string()))
 }
 
-fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+pub(super) fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
     let Some(answer) = prompt_line(prompt)? else {
         return Ok(default_yes);
     };

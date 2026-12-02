@@ -154,7 +154,7 @@ async fn status_reports_saved_login() {
                 )
                 .expect("stored auth"),
             )]),
-            google_accounts: BTreeMap::new(),
+            ..AuthStore::default()
         })
         .expect("save");
 
@@ -546,7 +546,7 @@ async fn request_auth_rejects_mismatched_account_constraint() {
                 )
                 .expect("stored auth"),
             )]),
-            google_accounts: BTreeMap::new(),
+            ..AuthStore::default()
         })
         .expect("save");
 

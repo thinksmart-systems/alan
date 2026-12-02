@@ -51,7 +51,7 @@ impl ApiKeyLoginPreset {
         Self {
             preset: ProviderPreset::CommandCode,
             label: "Command Code",
-            env_var: "COMMANDCODE_API_KEY",
+            env_var: "COMMAND_CODE_API_KEY",
             model: "deepseek/deepseek-v4-flash",
         },
         Self {
@@ -79,11 +79,49 @@ impl ApiKeyLoginPreset {
         Self::ALL.into_iter().find(|login| login.preset == preset)
     }
 
-    pub(crate) fn env_key(self) -> Option<String> {
-        std::env::var(self.env_var)
-            .ok()
-            .map(|key| key.trim().to_owned())
-            .filter(|key| !key.is_empty())
+    pub(crate) fn env_key(self) -> Option<(&'static str, String)> {
+        self.read_env_key(|var| std::env::var(var).ok())
+    }
+
+    fn read_env_key(self, read: impl Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
+        if self.preset == ProviderPreset::CommandCode {
+            first_env_key(&[self.env_var, "COMMANDCODE_API_KEY"], read)
+        } else {
+            first_env_key(&[self.env_var], read)
+        }
+    }
+
+    pub(crate) fn browser_label(self) -> Option<&'static str> {
+        match self.preset {
+            ProviderPreset::CommandCode => Some("Sign in in browser (Recommended)"),
+            ProviderPreset::OpenCodeGo | ProviderPreset::OpenCodeZen => {
+                Some("Sign in with OpenCode Console in browser (Recommended)")
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_opencode(self) -> bool {
+        matches!(
+            self.preset,
+            ProviderPreset::OpenCodeGo | ProviderPreset::OpenCodeZen
+        )
+    }
+
+    pub(super) fn settings(self) -> Result<BTreeMap<String, String>> {
+        let driver = self.preset.preferred_driver();
+        Ok(BTreeMap::from([
+            ("preset".into(), self.preset.as_str().into()),
+            ("driver".into(), driver.as_str().into()),
+            (
+                "base_url".into(),
+                self.preset
+                    .base_url(driver)
+                    .context("preset endpoint missing")?
+                    .into(),
+            ),
+            ("model".into(), self.model.into()),
+        ]))
     }
 
     pub(crate) fn supports_public_key(self) -> bool {
@@ -95,6 +133,22 @@ impl ApiKeyLoginPreset {
             profile.settings.get("preset").map(String::as_str) == Some(self.preset.as_str())
         })
     }
+}
+
+pub(super) fn env_key(vars: &[&'static str]) -> Option<(&'static str, String)> {
+    first_env_key(vars, |var| std::env::var(var).ok())
+}
+
+fn first_env_key(
+    vars: &[&'static str],
+    read: impl Fn(&str) -> Option<String>,
+) -> Option<(&'static str, String)> {
+    vars.iter().find_map(|&var| {
+        read(var)
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty())
+            .map(|key| (var, key))
+    })
 }
 
 /// Suggest an unoccupied name for a new login profile.
@@ -121,19 +175,7 @@ pub(crate) async fn save_preset_login(
         None => fresh_login_profile_id(&connections, preset.as_str()),
     };
     let provider = LlmProvider::OpenAiChatCompletionsCompatible;
-    let driver = preset.preferred_driver();
-    let mut settings = BTreeMap::from([
-        ("preset".into(), preset.as_str().into()),
-        ("driver".into(), driver.as_str().into()),
-        (
-            "base_url".into(),
-            preset
-                .base_url(driver)
-                .context("preset endpoint missing")?
-                .into(),
-        ),
-        ("model".into(), login.model.into()),
-    ]);
+    let mut settings = login.settings()?;
     let existing = connections.profiles.get(&profile_id);
     if let Some(existing) = existing {
         anyhow::ensure!(
@@ -149,16 +191,7 @@ pub(crate) async fn save_preset_login(
         settings.retain(|key, _| !existing.settings.contains_key(key));
     }
 
-    // A new account stages its own key before metadata CAS, even if another login picks the same name.
-    let credential_id = existing
-        .and_then(|profile| profile.credential_id.as_deref())
-        .filter(|id| {
-            !connections.profiles.iter().any(|(name, profile)| {
-                name != &profile_id && profile.credential_id.as_deref() == Some(*id)
-            })
-        })
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("login-{}", uuid::Uuid::new_v4().simple()));
+    let credential_id = secret_login_credential_id(&connections, &profile_id);
     let model = persist_profile(
         (shell, connections),
         &profile_id,
@@ -170,6 +203,28 @@ pub(crate) async fn save_preset_login(
     )
     .await?;
     Ok((profile_id, model))
+}
+
+// A new account stages its own key before metadata CAS, even if logins race on the name.
+pub(super) fn secret_login_credential_id(
+    connections: &ConnectionsFile,
+    profile_id: &str,
+) -> String {
+    connections
+        .profiles
+        .get(profile_id)
+        .and_then(|profile| profile.credential_id.as_deref())
+        .filter(|id| {
+            connections
+                .credentials
+                .get(*id)
+                .is_some_and(|credential| credential.kind == CredentialKind::SecretString)
+                && !connections.profiles.iter().any(|(name, profile)| {
+                    name != profile_id && profile.credential_id.as_deref() == Some(*id)
+                })
+        })
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("login-{}", uuid::Uuid::new_v4().simple()))
 }
 
 /// Atomically validate profile metadata, persist any Host secret, and commit
@@ -198,7 +253,13 @@ pub(crate) async fn atomic_upsert_profile(
 
 async fn connection_metadata() -> Result<(Shell, ConnectionsFile)> {
     let system = SystemStorePaths::detect()?;
-    let shell = open_connection_shell(&system.connection_bindings()?)?;
+    connection_metadata_at(&system.connection_bindings()?).await
+}
+
+pub(super) async fn connection_metadata_at(
+    bindings: &ConnectionStoreBindings,
+) -> Result<(Shell, ConnectionsFile)> {
+    let shell = open_connection_shell(bindings)?;
     let bytes = shell
         .cat("/mnt/connections/metadata")
         .await
@@ -208,7 +269,7 @@ async fn connection_metadata() -> Result<(Shell, ConnectionsFile)> {
     Ok((shell, connections))
 }
 
-async fn persist_profile(
+pub(super) async fn persist_profile(
     (shell, mut connections): (Shell, ConnectionsFile),
     profile_id: &str,
     provider: LlmProvider,
@@ -263,12 +324,19 @@ fn prepare_profile(
 ) -> Result<Option<String>> {
     let descriptor = ConnectionsFile::profile_descriptor(provider);
     if let Some(cred_id) = credential_id {
-        let expected_kind =
-            if descriptor.credential_kind == CredentialKind::AmbientCloudAuth && secret.is_some() {
-                CredentialKind::SecretString
-            } else {
-                descriptor.credential_kind
-            };
+        let expected_kind = match (
+            provider,
+            overrides.get("preset").map(String::as_str),
+            secret.is_some(),
+        ) {
+            (LlmProvider::GoogleGeminiGenerateContent, _, true) => CredentialKind::SecretString,
+            (
+                LlmProvider::OpenAiChatCompletionsCompatible,
+                Some("opencode_go" | "opencode_zen"),
+                false,
+            ) => CredentialKind::ManagedOauth,
+            _ => descriptor.credential_kind,
+        };
         if let Some(existing) = connections.credentials.get(cred_id) {
             anyhow::ensure!(
                 existing.provider_family == provider,
@@ -403,6 +471,58 @@ pub(crate) fn vertex_auth_error_guidance() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commandcode_prefers_the_canonical_environment_key_and_ignores_blank_values() {
+        let login = ApiKeyLoginPreset::from_name("commandcode").unwrap();
+        let read = |name: &str| match name {
+            "COMMAND_CODE_API_KEY" => Some(" primary ".into()),
+            "COMMANDCODE_API_KEY" => Some("alternate".into()),
+            _ => None,
+        };
+        assert_eq!(
+            login.read_env_key(read),
+            Some(("COMMAND_CODE_API_KEY", "primary".into()))
+        );
+        assert_eq!(
+            login.read_env_key(|var| {
+                if var == "COMMAND_CODE_API_KEY" {
+                    Some("  ".into())
+                } else {
+                    read(var)
+                }
+            }),
+            Some(("COMMANDCODE_API_KEY", "alternate".into()))
+        );
+    }
+
+    #[test]
+    fn typesafe_profile_writes_keep_existing_chat_default_and_do_not_create_one() {
+        let provider = LlmProvider::TypesafeEvaluation;
+        let mut connections = ConnectionsFile::default();
+        for default in [None, Some("chat-main".to_owned())] {
+            connections.default_profile = default.clone();
+            let model = prepare_profile(
+                &mut connections,
+                "typesafe-main",
+                provider,
+                Some("typesafe-key"),
+                Some("test-key"),
+                BTreeMap::from([
+                    ("preset".into(), "typesafe".into()),
+                    ("driver".into(), "decisions_native".into()),
+                    (
+                        "model".into(),
+                        super::super::login_providers::TYPESAFE_MODEL.into(),
+                    ),
+                ]),
+                false,
+            )
+            .unwrap();
+            assert_eq!(model.as_deref(), Some("jev-1.13.0"));
+            assert_eq!(connections.default_profile, default);
+        }
+    }
 
     #[test]
     fn managed_oauth_upsert_binds_the_scoped_credential_with_the_provider_kind() {

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use alan_agent_engine::LlmProvider;
-use alan_auth::AuthStorage;
+use alan_auth::{AuthStorage, AuthStore};
 use alan_os_host::{HostStorePaths, SecretStore, SystemStorePaths};
 use alan_service_manager::{
     ConnectionProfile, ConnectionsFile, CredentialKind, sanitize_identifier,
@@ -327,31 +327,19 @@ fn inspect_connections(
     for (profile_id, profile) in &connections.profiles {
         let safe_id = display_identifier(profile_id);
         let is_default = connections.default_profile.as_deref() == Some(profile_id.as_str());
-        let credential_id = profile.credential_id.as_deref();
-        let chatgpt_auth_present = managed_auth.as_ref().is_some_and(|store| {
-            store
-                .chatgpt_for(credential_id.unwrap_or(alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID))
-                .is_some()
-        });
-        let google_auth_present = managed_auth.as_ref().is_some_and(|store| {
-            store
-                .google_for(credential_id.unwrap_or(alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID))
-                .is_some()
-        });
-        let explicitly_managed_google = profile.provider
-            == LlmProvider::GoogleGeminiGenerateContent
-            && credential_id
-                .and_then(|id| connections.credentials.get(id))
-                .is_some_and(|cred| cred.kind == CredentialKind::AmbientCloudAuth);
+        let credential_kind = profile
+            .credential_id
+            .as_deref()
+            .and_then(|id| connections.credentials.get(id))
+            .map(|credential| credential.kind);
         let diag = inspect_profile_auth(
             &safe_id,
             profile,
             is_default,
             secret_store.as_ref(),
-            chatgpt_auth_present,
-            google_auth_present,
+            managed_auth.as_ref(),
+            credential_kind,
             adc_present,
-            explicitly_managed_google,
         );
         if !diag.auth_present {
             missing_auth_profiles.push(safe_id);
@@ -547,8 +535,10 @@ pub fn format_human_report(report: &DoctorReport) -> String {
         report.auth_store.schema, report.auth_store.version
     ));
     out.push_str(&format!(
-        "  accounts:     {} chatgpt, {} google\n",
-        report.auth_store.chatgpt_accounts, report.auth_store.google_accounts
+        "  accounts:     {} chatgpt, {} google, {} opencode\n",
+        report.auth_store.chatgpt_accounts,
+        report.auth_store.google_accounts,
+        report.auth_store.opencode_accounts,
     ));
 
     if let Some(error) = &report.auth_store.error {

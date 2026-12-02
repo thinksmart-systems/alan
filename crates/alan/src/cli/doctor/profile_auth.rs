@@ -2,19 +2,14 @@
 
 use super::*;
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "profile diagnostic consumes independent offline authentication evidence"
-)]
 pub(super) fn inspect_profile_auth(
     safe_id: &str,
     profile: &ConnectionProfile,
     is_default: bool,
     secret_store: Option<&SecretStore>,
-    chatgpt_auth_present: bool,
-    google_auth_present: bool,
+    managed_auth: Option<&AuthStore>,
+    credential_kind: Option<CredentialKind>,
     adc_present: bool,
-    explicitly_managed_google: bool,
 ) -> ProfileAuthDiagnostics {
     let descriptor = ConnectionsFile::profile_descriptor(profile.provider);
     let model = profile
@@ -40,6 +35,17 @@ pub(super) fn inspect_profile_auth(
             .is_some_and(|secret| !secret.trim().is_empty())
     };
 
+    let credential_id = profile.credential_id.as_deref();
+    let chatgpt_auth_present = managed_auth.is_some_and(|store| {
+        store
+            .chatgpt_for(credential_id.unwrap_or(alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID))
+            .is_some()
+    });
+    let google_auth_present = managed_auth.is_some_and(|store| {
+        store
+            .google_for(credential_id.unwrap_or(alan_auth::DEFAULT_GOOGLE_CREDENTIAL_ID))
+            .is_some()
+    });
     let (auth_kind, auth_present, auth_status) = match profile.provider {
         LlmProvider::Chatgpt => (
             CredentialKind::ManagedOauth.as_str().to_string(),
@@ -50,8 +56,29 @@ pub(super) fn inspect_profile_auth(
                 format!("missing (run `alan connection login {safe_id}`)")
             },
         ),
+        LlmProvider::OpenAiChatCompletionsCompatible
+            if credential_kind == Some(CredentialKind::ManagedOauth) =>
+        {
+            let present = managed_auth
+                .zip(credential_id)
+                .is_some_and(|(store, id)| store.opencode_for(id).is_some());
+            let status = if present {
+                "present (managed OpenCode OAuth)".into()
+            } else {
+                let preset = match profile.settings.get("preset").map(String::as_str) {
+                    Some("opencode_go") => "opencode_go",
+                    _ => "opencode_zen",
+                };
+                format!("missing (run `alan login {preset} --profile {safe_id}`)")
+            };
+            (
+                CredentialKind::ManagedOauth.as_str().into(),
+                present,
+                status,
+            )
+        }
         LlmProvider::GoogleGeminiGenerateContent => {
-            if explicitly_managed_google {
+            if credential_kind == Some(CredentialKind::AmbientCloudAuth) {
                 (
                     CredentialKind::ManagedOauth.as_str().to_string(),
                     google_auth_present,
@@ -113,5 +140,65 @@ pub(super) fn inspect_profile_auth(
         auth_kind,
         auth_present,
         auth_status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alan_auth::StoredOpencodeAuth;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn managed_opencode_diagnostics_use_the_referenced_grant() {
+        let provider = LlmProvider::OpenAiChatCompletionsCompatible;
+        let mut profile = ConnectionProfile {
+            provider,
+            label: None,
+            credential_id: Some("go-grant".into()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            source: "managed".into(),
+            settings: BTreeMap::from([("preset".into(), "opencode_go".into())]),
+        };
+        let mut auth = AuthStore::default();
+        auth.upsert_opencode(
+            "go-grant",
+            StoredOpencodeAuth {
+                access_token: "access-sentinel".into(),
+                refresh_token: "refresh-sentinel".into(),
+                expires_at: None,
+                client_id: "opencode-cli".into(),
+                console_url: "https://opencode.ai/console".into(),
+                org_id: None,
+                email: None,
+                last_refresh_at: None,
+            },
+        );
+        let inspect = |profile: &ConnectionProfile| {
+            inspect_profile_auth(
+                "go-work",
+                profile,
+                false,
+                None,
+                Some(&auth),
+                Some(CredentialKind::ManagedOauth),
+                false,
+            )
+        };
+
+        let present = inspect(&profile);
+        assert!(present.auth_present);
+        assert_eq!(present.auth_kind, "managed_oauth");
+        assert!(!format!("{present:?}").contains("sentinel"));
+
+        profile.credential_id = Some("other-grant".into());
+        let missing = inspect(&profile);
+        assert!(!missing.auth_present);
+        assert!(
+            missing
+                .auth_status
+                .contains("alan login opencode_go --profile go-work")
+        );
     }
 }

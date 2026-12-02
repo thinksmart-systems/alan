@@ -164,6 +164,7 @@ fn doctor_cli_reports_profiles_rollouts_and_never_leaks_secrets() {
                 .unwrap(),
             )]),
             google_accounts: std::collections::BTreeMap::new(),
+            ..AuthStore::default()
         })
         .unwrap();
 
@@ -337,4 +338,89 @@ fn doctor_marks_corrupt_routing_and_auth_unhealthy() {
             .contains("invalid pool document")
     );
     assert_eq!(report["auth_store"]["schema"], "unreadable");
+}
+
+#[test]
+fn doctor_checks_each_managed_opencode_profile_without_exposing_tokens() {
+    use alan_auth::StoredOpencodeAuth;
+    use alan_service_manager::ConnectionsFile;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let xdg = temp.path().join("xdg");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    let data = detected_data_dir(&home, &xdg);
+    let bindings = SystemStorePaths::from_data_dir(&data)
+        .unwrap()
+        .connection_bindings()
+        .unwrap();
+    let metadata: ConnectionsFile = toml::from_str(
+        r#"
+        version = 1
+        [profiles.go-work]
+        provider = "openai_chat_completions_compatible"
+        credential_id = "go-grant"
+        [profiles.go-work.settings]
+        preset = "opencode_go"
+        base_url = "https://opencode.ai/zen/go/v1"
+        model = "kimi-k3"
+        [profiles.zen-work]
+        provider = "openai_chat_completions_compatible"
+        credential_id = "missing-grant"
+        [profiles.zen-work.settings]
+        preset = "opencode_zen"
+        base_url = "https://opencode.ai/zen/v1"
+        model = "deepseek-v4.1-flash-free"
+        [credentials.go-grant]
+        provider_family = "openai_chat_completions_compatible"
+        kind = "managed_oauth"
+        label = "OpenCode Go OAuth"
+        backend = "host_managed_auth"
+        [credentials.missing-grant]
+        provider_family = "openai_chat_completions_compatible"
+        kind = "managed_oauth"
+        label = "OpenCode Zen OAuth"
+        backend = "host_managed_auth"
+    "#,
+    )
+    .unwrap();
+    metadata.save_to_path(&bindings.metadata_path).unwrap();
+    let host = HostStorePaths::from_data_dir(&data).unwrap();
+    AuthStorage::new(host.managed_auth)
+        .unwrap()
+        .upsert_opencode_auth(
+            "go-grant",
+            StoredOpencodeAuth {
+                access_token: "access-sentinel".into(),
+                refresh_token: "refresh-sentinel".into(),
+                expires_at: None,
+                client_id: "opencode-cli".into(),
+                console_url: "https://opencode.ai/console".into(),
+                org_id: None,
+                email: None,
+                last_refresh_at: None,
+            },
+        )
+        .unwrap();
+
+    let output = alan_doctor(&home, &xdg, &["doctor", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["auth_store"]["opencode_accounts"], 1);
+    assert_eq!(
+        report["connections"]["missing_auth_profiles"],
+        json!(["zen-work"])
+    );
+    let profiles = report["connections"]["profiles"].as_array().unwrap();
+    assert_eq!(profiles[0]["auth_kind"], "managed_oauth");
+    assert_eq!(profiles[0]["auth_present"], true);
+    assert_eq!(profiles[1]["auth_kind"], "managed_oauth");
+    assert_eq!(profiles[1]["auth_present"], false);
+    assert!(
+        profiles[1]["auth_status"]
+            .as_str()
+            .unwrap()
+            .contains("alan login opencode_zen --profile zen-work")
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("-sentinel"));
 }

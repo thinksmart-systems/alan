@@ -80,7 +80,7 @@ fn seed_chatgpt_auth(storage_path: PathBuf, access_token: String, refresh_token:
                 )
                 .expect("stored auth"),
             )]),
-            google_accounts: std::collections::BTreeMap::new(),
+            ..AuthStore::default()
         })
         .expect("save auth");
     storage_path
