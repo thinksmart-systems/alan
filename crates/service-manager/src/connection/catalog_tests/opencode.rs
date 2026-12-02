@@ -287,3 +287,59 @@ async fn compatible_key_profiles_discover_live_models_and_fall_back_with_configu
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn compatible_configured_model_capture_skips_stalled_live_discovery_and_discovery_timeout_settles_slot()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    add_profile(
+        &mut connections,
+        "commandcode",
+        Some(ProviderPreset::CommandCode),
+        CredentialKind::SecretString,
+    );
+    connections
+        .profiles
+        .get_mut("commandcode")
+        .unwrap()
+        .settings
+        .insert("model".into(), "deepseek/deepseek-v4-flash".into());
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let blocked = Arc::new(tokio::sync::Semaphore::new(0));
+    let factory = catalog_factory(blocked);
+    let service = attach(&bindings, factory.clone()).await;
+    tokio::time::timeout(Duration::from_secs(2), factory.started.notified())
+        .await
+        .expect("discovery started");
+
+    // Selecting the already-configured model must not block on stalled live discovery.
+    let captured = tokio::time::timeout(
+        Duration::from_millis(200),
+        authority(&service, "commandcode").capture(Some("deepseek/deepseek-v4-flash")),
+    )
+    .await
+    .expect("configured model selection must not block on stalled catalog")
+    .unwrap();
+    assert_eq!(captured.identity.model, "deepseek/deepseek-v4-flash");
+
+    // Bounded discovery settles a stalled slot as failed instead of hanging forever.
+    let slot = {
+        let callables = service.callables.lock().await;
+        callables.as_ref().unwrap().published_catalogs["commandcode"].clone()
+    };
+    catalog::discover_catalog_with_timeout(
+        service.discovery_context(),
+        "commandcode",
+        ProviderId::OpenAiChatCompletionsCompatible,
+        &slot,
+        Duration::from_millis(50),
+    )
+    .await;
+    assert!(slot.is_live_failed());
+    tokio::time::timeout(Duration::from_millis(50), slot.wait_settled())
+        .await
+        .expect("settled slot wakes waiters promptly");
+}

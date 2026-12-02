@@ -795,6 +795,44 @@ impl LlmProvider for OpenAiChatCompletionsClient {
     }
 
     async fn model_catalog(&self) -> Result<Option<Vec<crate::ProviderModel>>> {
+        const COMPATIBLE_MODEL_CATALOG_TIMEOUT: std::time::Duration =
+            std::time::Duration::from_secs(10);
+        self.fetch_compatible_model_catalog(COMPATIBLE_MODEL_CATALOG_TIMEOUT)
+            .await
+    }
+
+    fn supports_decisions(&self) -> bool {
+        self.decision_fallback
+    }
+
+    fn decision_calibration(&self) -> Option<CalibrationKind> {
+        self.decision_fallback
+            .then_some(CalibrationKind::Uncalibrated)
+    }
+
+    async fn decide(&mut self, request: DecisionRequest) -> anyhow::Result<DecisionResponse> {
+        anyhow::ensure!(
+            self.decision_fallback,
+            "Provider '{}' does not support typed decisions unless decision fallback is enabled",
+            self.provider_name()
+        );
+        let model = self.model.clone();
+        crate::decide_via_generation(self, &model, request).await
+    }
+
+    fn provider_name(&self) -> &'static str {
+        match self.api_flavor {
+            OpenAiChatCompletionsApiFlavor::Official => "openai_chat_completions",
+            OpenAiChatCompletionsApiFlavor::Compatible => "openai_chat_completions_compatible",
+        }
+    }
+}
+
+impl OpenAiChatCompletionsClient {
+    pub(crate) async fn fetch_compatible_model_catalog(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Vec<crate::ProviderModel>>> {
         if self.api_flavor != OpenAiChatCompletionsApiFlavor::Compatible {
             return Ok(None);
         }
@@ -851,17 +889,26 @@ impl LlmProvider for OpenAiChatCompletionsClient {
             }
         }
 
-        let response = self
-            .authorize(self.client.get(format!("{}/models", self.base_url)))
-            .await?
-            .send()
-            .await
-            .context("Failed to send OpenAI-compatible model catalog request")?;
-        crate::ProviderFailure::check_response(&response)?;
-        let catalog = response
-            .json::<Catalog>()
-            .await
-            .context("Invalid OpenAI-compatible model catalog")?;
+        let catalog = tokio::time::timeout(timeout, async {
+            let request = self
+                .authorize(
+                    self.client
+                        .get(format!("{}/models", self.base_url))
+                        .timeout(timeout),
+                )
+                .await?;
+            let response = request
+                .send()
+                .await
+                .context("Failed to send OpenAI-compatible model catalog request")?;
+            crate::ProviderFailure::check_response(&response)?;
+            response
+                .json::<Catalog>()
+                .await
+                .context("Invalid OpenAI-compatible model catalog")
+        })
+        .await
+        .context("OpenAI-compatible model catalog request timed out")??;
         let models: Vec<_> = catalog
             .data
             .into_iter()
@@ -879,34 +926,6 @@ impl LlmProvider for OpenAiChatCompletionsClient {
         Ok((!models.is_empty()).then_some(models))
     }
 
-    fn supports_decisions(&self) -> bool {
-        self.decision_fallback
-    }
-
-    fn decision_calibration(&self) -> Option<CalibrationKind> {
-        self.decision_fallback
-            .then_some(CalibrationKind::Uncalibrated)
-    }
-
-    async fn decide(&mut self, request: DecisionRequest) -> anyhow::Result<DecisionResponse> {
-        anyhow::ensure!(
-            self.decision_fallback,
-            "Provider '{}' does not support typed decisions unless decision fallback is enabled",
-            self.provider_name()
-        );
-        let model = self.model.clone();
-        crate::decide_via_generation(self, &model, request).await
-    }
-
-    fn provider_name(&self) -> &'static str {
-        match self.api_flavor {
-            OpenAiChatCompletionsApiFlavor::Official => "openai_chat_completions",
-            OpenAiChatCompletionsApiFlavor::Compatible => "openai_chat_completions_compatible",
-        }
-    }
-}
-
-impl OpenAiChatCompletionsClient {
     async fn generate_via_openai_chat_completions(
         &mut self,
         request: GenerationRequest,

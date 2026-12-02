@@ -203,3 +203,28 @@ async fn compatible_api_key_client_fetches_models_filters_endpoints_and_parses_c
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn compatible_model_catalog_times_out_when_endpoint_stalls() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+
+    let client = super::OpenAiChatCompletionsClient::new(
+        "sk-compat-test",
+        &base,
+        "deepseek/deepseek-v4-flash",
+        super::OpenAiChatCompletionsApiFlavor::Compatible,
+    );
+    let err = client
+        .fetch_compatible_model_catalog(std::time::Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err:#}");
+    server.abort();
+}

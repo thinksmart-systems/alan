@@ -236,6 +236,8 @@ impl ConnectionService {
     }
 }
 
+const CATALOG_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Discover a live provider model catalog off-lock and publish it atomically to
 /// `published_catalogs`, `llmfs` (`/mnt/llm/connections/<profile>/models`), and disk cache.
 pub(super) async fn discover_catalog_with_context(
@@ -243,6 +245,23 @@ pub(super) async fn discover_catalog_with_context(
     profile_id: &str,
     provider_kind: LlmProvider,
     publication: &ModelCatalogPublication,
+) {
+    discover_catalog_with_timeout(
+        ctx,
+        profile_id,
+        provider_kind,
+        publication,
+        CATALOG_DISCOVERY_TIMEOUT,
+    )
+    .await;
+}
+
+pub(super) async fn discover_catalog_with_timeout(
+    ctx: CatalogDiscoveryContext,
+    profile_id: &str,
+    provider_kind: LlmProvider,
+    publication: &ModelCatalogPublication,
+    timeout: std::time::Duration,
 ) {
     let discovery = async {
         let (client, base_catalog, profile_snapshot, account_identity) = {
@@ -306,9 +325,9 @@ pub(super) async fn discover_catalog_with_context(
         };
         // Never hold the global callable lock across provider IO. The publication
         // slot is detached on replacement, so late results cannot authorize it.
-        let models = client
-            .model_catalog()
-            .await?
+        let models = tokio::time::timeout(timeout, client.model_catalog())
+            .await
+            .context("model catalog discovery timed out")??
             .context("model catalog unavailable")?;
         let published = build_published_catalog(provider_kind, &base_catalog, models)
             .context("model catalog unavailable")?;

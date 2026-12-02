@@ -568,9 +568,20 @@ impl ConnectionService {
         process_namespace: &alan_kernel::LiveNamespace,
     ) -> Result<CapturedCallable> {
         let mut retried_failed = false;
-        if model.is_some() {
+        let is_compatible_configured_model =
+            |profile: &crate::ConnectionProfile, requested: &str| {
+                profile.provider == alan_agent_engine::LlmProvider::OpenAiChatCompletionsCompatible
+                    && profile.settings.get("model").map(String::as_str) == Some(requested)
+            };
+        if let Some(requested_model) = model {
             let mut callables = self.callables.lock().await;
-            if let Some(registry) = callables.as_mut()
+            let skip_retry = self
+                .metadata()
+                .profiles
+                .get(profile_id)
+                .is_some_and(|profile| is_compatible_configured_model(profile, requested_model));
+            if !skip_retry
+                && let Some(registry) = callables.as_mut()
                 && registry
                     .published_catalogs
                     .get(profile_id)
@@ -594,18 +605,21 @@ impl ConnectionService {
                         && published.as_ref().is_some_and(|cat| {
                             cat.models.iter().any(|m| m.slug == requested_model)
                         });
-                    let chatgpt_ready =
+                    let profile_ready =
                         registry
                             .published_profiles
                             .get(profile_id)
                             .is_some_and(|profile| {
-                                profile.provider == alan_agent_engine::LlmProvider::Chatgpt
+                                (profile.provider == alan_agent_engine::LlmProvider::Chatgpt
                                     && (profile.settings.get("model").map(String::as_str)
                                         == Some(requested_model)
                                         || (published.is_none()
-                                            && catalog::chatgpt_baseline_contains(requested_model)))
+                                            && catalog::chatgpt_baseline_contains(
+                                                requested_model,
+                                            ))))
+                                    || is_compatible_configured_model(profile, requested_model)
                             });
-                    (!already_cached && !chatgpt_ready).then(|| slot.clone())
+                    (!already_cached && !profile_ready).then(|| slot.clone())
                 })
             };
             if let Some(slot) = pending_slot {
