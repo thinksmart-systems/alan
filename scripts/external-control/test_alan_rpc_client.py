@@ -141,6 +141,74 @@ class AlanRpcClientTest(unittest.TestCase):
             self.assertTrue(resp["success"])
             self.assertTrue(client.stderr_text())
 
+    def test_wait_for_settled_skips_historical_attach_replay(self) -> None:
+        attach_mock = r"""
+import json, sys, time
+
+def send(obj):
+    sys.stdout.buffer.write(json.dumps(obj).encode("utf-8") + b"\n")
+    sys.stdout.buffer.flush()
+
+# Replay historical resolved yield + completed turn before any new submit.
+send({"type": "yield_requested", "request_id": "req-old", "kind": "confirmation", "prompt": "Old?"})
+send({"type": "yield_resolved", "request_id": "req-old", "status": "approved"})
+send({"type": "turn_finished", "submission_id": "sub-old", "status": "completed"})
+send({"type": "agent_settled", "quiesced": True, "active_children": 0, "pending_requests": 0})
+
+buf = bytearray()
+while chunk := (sys.stdin.buffer.read1(64) if hasattr(sys.stdin.buffer, "read1") else sys.stdin.buffer.read(1)):
+    buf.extend(chunk)
+    while b"\n" in buf:
+        idx = buf.index(b"\n")
+        line = bytes(buf[:idx]).rstrip(b"\r")
+        del buf[: idx + 1]
+        if not line:
+            continue
+        req = json.loads(line.decode("utf-8"))
+        send({"type": "response", "id": req["id"], "command": req["command"], "success": True, "data": {"submission_id": "sub-new"}})
+        # Simulate delayed historical agent_settled interleaved after submit response.
+        send({"type": "agent_settled", "quiesced": True, "active_children": 1, "pending_requests": 0})
+        send({"type": "text_delta", "submission_id": "sub-new", "chunk": "fresh answer", "is_final": True})
+        send({"type": "turn_finished", "submission_id": "sub-new", "status": "completed"})
+        send({"type": "agent_settled", "quiesced": True, "active_children": 0, "pending_requests": 0})
+"""
+        client = AlanRpcClient(command_override=[sys.executable, "-u", "-c", attach_mock])
+        with client.attach("/tmp/mock-rt"):
+            client.submit("do new task")
+            seen: list[dict] = []
+            settled = client.wait_for_settled(timeout=5.0, on_event=seen.append, stop_on_yield=True)
+            self.assertEqual(settled["type"], "agent_settled")
+            self.assertEqual(settled["active_children"], 0)
+            self.assertTrue(any(e.get("submission_id") == "sub-new" and e.get("type") == "turn_finished" for e in seen))
+
+    def test_wait_for_settled_ignores_pre_ack_settlement_without_turn_finished(self) -> None:
+        minimal_mock = r"""
+import json, sys
+
+def send(obj):
+    sys.stdout.buffer.write(json.dumps(obj).encode("utf-8") + b"\n")
+    sys.stdout.buffer.flush()
+
+send({"type": "agent_settled", "quiesced": True, "seq": "old"})
+buf = bytearray()
+while chunk := (sys.stdin.buffer.read1(64) if hasattr(sys.stdin.buffer, "read1") else sys.stdin.buffer.read(1)):
+    buf.extend(chunk)
+    while b"\n" in buf:
+        idx = buf.index(b"\n")
+        line = bytes(buf[:idx]).rstrip(b"\r")
+        del buf[: idx + 1]
+        if not line:
+            continue
+        req = json.loads(line.decode("utf-8"))
+        send({"type": "response", "id": req["id"], "command": req["command"], "success": True, "data": {"submission_id": "sub-1"}})
+        send({"type": "agent_settled", "quiesced": True, "seq": "new"})
+"""
+        client = AlanRpcClient(command_override=[sys.executable, "-u", "-c", minimal_mock])
+        with client.attach("/tmp/mock-rt"):
+            client.submit("hello")
+            settled = client.wait_for_settled(timeout=5.0)
+            self.assertEqual(settled["seq"], "new")
+
 
 if __name__ == "__main__":
     unittest.main()

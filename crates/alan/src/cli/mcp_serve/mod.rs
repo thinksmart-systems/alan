@@ -17,14 +17,14 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::cli::host::INSTANCE_RUNTIME_DIR_ENV;
-use crate::cli::rpc::TransportFileServer;
 use crate::cli::rpc::handler::validate_agent_target;
 use crate::cli::rpc::protocol::{encode_lf_jsonl_line, split_lf_frame};
+use crate::cli::rpc::{TransportFileServer, finish_line_writer, spawn_line_writer};
 
 use protocol::{
     EventCollector, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION,
@@ -315,21 +315,14 @@ pub async fn run_mcp_serve(args: McpServeArgs) -> Result<()> {
 pub(crate) async fn run_mcp_with_io<R, W>(
     registry: Arc<McpRegistry>,
     mut reader: R,
-    mut writer: W,
+    writer: W,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(256);
-    let writer_task = tokio::spawn(async move {
-        while let Some(line) = write_rx.recv().await {
-            writer.write_all(&line).await?;
-            writer.flush().await?;
-        }
-        Ok::<(), std::io::Error>(())
-    });
+    let (write_tx, writer_task) = spawn_line_writer(writer);
 
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let mut in_flight = JoinSet::new();
@@ -377,11 +370,7 @@ where
         }
     }
     registry.shutdown_all().await;
-    drop(write_tx);
-    writer_task
-        .await
-        .context("mcp-serve stdout writer task failed")?
-        .context("write mcp-serve stdout failed")?;
+    finish_line_writer(write_tx, writer_task, signaled, "mcp-serve").await?;
     loop_result
 }
 

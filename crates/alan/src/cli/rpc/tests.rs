@@ -753,3 +753,53 @@ async fn rpc_memory_recall_preserves_literal_non_ascii_and_spaces() {
     h.finish().await;
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn rpc_stalled_stdout_unblocks_promptly_on_signal() {
+    let app = EmbeddedAlan::boot(EmbeddedConfig::ephemeral(LlmSource::Client(
+        LlmClient::new(MockLlmProvider::new()),
+    )))
+    .await
+    .unwrap();
+    let shell = Shell::new(app.root_transport());
+    let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+    // Tiny stdout buffer held open without reading so writer_task blocks and write_tx fills.
+    let (server_out, _stalled_reader) = tokio::io::duplex(256);
+    let (sig_tx, sig_rx) = oneshot::channel();
+    let ready = test_ready_frame(
+        "owner",
+        "/tmp/rpc-stall".into(),
+        "/tmp/rpc-stall/Alan OS/namespace.ap.sock".into(),
+        Some(app.boot_id().to_string()),
+        None,
+    );
+    let task = tokio::spawn(run_rpc_with_io(
+        shell,
+        "/agent/root".to_string(),
+        Some(TrustPosture::Governed),
+        ready,
+        server_in,
+        server_out,
+        sig_rx,
+    ));
+
+    // Enqueue enough invalid/large commands to fill both the 256-byte pipe and 256-slot channel.
+    let big_unknown = json!({
+        "id": "fill",
+        "command": "get_tape",
+        "since_offset": 0,
+        "padding": "x".repeat(512)
+    });
+    for _ in 0..300 {
+        write_rpc_line(&mut client_in, &big_unknown).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let _ = sig_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("rpc shutdown must not deadlock on stalled stdout")
+        .unwrap()
+        .unwrap();
+    app.shutdown().await.unwrap();
+}

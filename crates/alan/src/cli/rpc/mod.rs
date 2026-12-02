@@ -10,6 +10,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use alan_agent_engine::TrustPosture;
 use alan_agent_engine::runtime::EvaluationSurface;
@@ -438,6 +439,55 @@ pub async fn run_rpc(args: RpcArgs) -> Result<()> {
     Ok(())
 }
 
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const SIGNAL_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Spawn a background task draining LF-delimited frames to `writer`.
+pub(crate) fn spawn_line_writer<W>(
+    mut writer: W,
+) -> (
+    mpsc::Sender<Vec<u8>>,
+    JoinHandle<std::result::Result<(), std::io::Error>>,
+)
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(256);
+    let writer_task = tokio::spawn(async move {
+        while let Some(line) = write_rx.recv().await {
+            writer.write_all(&line).await?;
+            writer.flush().await?;
+        }
+        Ok(())
+    });
+    (write_tx, writer_task)
+}
+
+/// Drain and join the stdout writer within a bounded window, aborting it if the consumer stalls.
+pub(crate) async fn finish_line_writer(
+    write_tx: mpsc::Sender<Vec<u8>>,
+    mut writer_task: JoinHandle<std::result::Result<(), std::io::Error>>,
+    signaled: bool,
+    context_label: &str,
+) -> Result<()> {
+    drop(write_tx);
+    let timeout = if signaled {
+        SIGNAL_DRAIN_TIMEOUT
+    } else {
+        SHUTDOWN_DRAIN_TIMEOUT
+    };
+    match tokio::time::timeout(timeout, &mut writer_task).await {
+        Ok(join_res) => join_res
+            .with_context(|| format!("{context_label} stdout writer task failed"))?
+            .with_context(|| format!("write {context_label} stdout failed")),
+        Err(_) => {
+            writer_task.abort();
+            let _ = writer_task.await;
+            Ok(())
+        }
+    }
+}
+
 /// Core testable `alan rpc` loop running over arbitrary async byte streams.
 pub(crate) async fn run_rpc_with_io<R, W>(
     shell: Shell,
@@ -445,7 +495,7 @@ pub(crate) async fn run_rpc_with_io<R, W>(
     boot_ceiling: Option<TrustPosture>,
     ready: InstanceReadyFrame,
     mut reader: R,
-    mut writer: W,
+    writer: W,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<()>
 where
@@ -453,14 +503,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut stream = EmbedEventStream::open(shell.clone(), target.clone()).await?;
-    let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(256);
-    let writer_task = tokio::spawn(async move {
-        while let Some(line) = write_rx.recv().await {
-            writer.write_all(&line).await?;
-            writer.flush().await?;
-        }
-        Ok::<(), std::io::Error>(())
-    });
+    let (write_tx, writer_task) = spawn_line_writer(writer);
     write_tx
         .send(encode_lf_jsonl_line(&ready)?)
         .await
@@ -468,7 +511,7 @@ where
 
     let (ev_stop_tx, mut ev_stop_rx) = oneshot::channel::<()>();
     let ev_write_tx = write_tx.clone();
-    let events_task = tokio::spawn(async move {
+    let mut events_task = tokio::spawn(async move {
         let mut active_turn_id: Option<String> = None;
         loop {
             tokio::select! {
@@ -477,8 +520,16 @@ where
                 event = stream.next_event() => match event {
                     Ok(embed_ev) => {
                         for rpc_ev in embed_event_to_rpc_events(embed_ev, &mut active_turn_id) {
-                            if let Ok(line) = encode_lf_jsonl_line(&rpc_ev) && ev_write_tx.send(line).await.is_err() {
-                                return;
+                            if let Ok(line) = encode_lf_jsonl_line(&rpc_ev) {
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut ev_stop_rx => return,
+                                    sent = ev_write_tx.send(line) => {
+                                        if sent.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -495,7 +546,8 @@ where
     };
     let mut stdin_buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let loop_result: Result<()> = loop {
+    let mut signaled = false;
+    let loop_result: Result<()> = 'rpc_loop: loop {
         while let Some(frame) = split_lf_frame(&mut stdin_buf) {
             if frame.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
@@ -504,12 +556,25 @@ where
                 Ok(req) => execute_rpc_command(&ctx, req.id, &req.command, req.payload).await,
                 Err(msg) => RpcResponse::err(None, "parse", msg),
             };
-            if write_tx.send(encode_lf_jsonl_line(&resp)?).await.is_err() {
-                break;
+            let line = encode_lf_jsonl_line(&resp)?;
+            tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => {
+                    signaled = true;
+                    break 'rpc_loop Ok(());
+                }
+                sent = write_tx.send(line) => {
+                    if sent.is_err() {
+                        break 'rpc_loop Ok(());
+                    }
+                }
             }
         }
         tokio::select! {
-            _ = &mut shutdown_rx => break Ok(()),
+            _ = &mut shutdown_rx => {
+                signaled = true;
+                break Ok(());
+            }
             read_res = reader.read(&mut chunk) => match read_res {
                 Ok(0) => {
                     if !stdin_buf.is_empty() && !stdin_buf.iter().all(|b| b.is_ascii_whitespace()) {
@@ -518,7 +583,14 @@ where
                             Ok(req) => execute_rpc_command(&ctx, req.id, &req.command, req.payload).await,
                             Err(msg) => RpcResponse::err(None, "parse", msg),
                         };
-                        let _ = write_tx.send(encode_lf_jsonl_line(&resp)?).await;
+                        let line = encode_lf_jsonl_line(&resp)?;
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown_rx => {
+                                signaled = true;
+                            }
+                            _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, write_tx.send(line)) => {}
+                        }
                     }
                     break Ok(());
                 }
@@ -528,12 +600,19 @@ where
         }
     };
     let _ = ev_stop_tx.send(());
-    let _ = events_task.await;
-    drop(write_tx);
-    writer_task
+    let drain_timeout = if signaled {
+        SIGNAL_DRAIN_TIMEOUT
+    } else {
+        SHUTDOWN_DRAIN_TIMEOUT
+    };
+    if tokio::time::timeout(drain_timeout, &mut events_task)
         .await
-        .context("rpc stdout writer task failed")?
-        .context("write rpc stdout failed")?;
+        .is_err()
+    {
+        events_task.abort();
+        let _ = events_task.await;
+    }
+    finish_line_writer(write_tx, writer_task, signaled, "rpc").await?;
     loop_result
 }
 

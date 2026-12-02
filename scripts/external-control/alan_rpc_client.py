@@ -29,7 +29,16 @@ class AlanRpcClient:
         self._stderr_chunks: deque[bytes] = deque(maxlen=64)
         self._write_lock = threading.Lock()
         self._pending_lock = threading.Lock()
-        self._pending: dict[str, queue.Queue[dict[str, Any]]] = {}
+        self._pending: dict[str, queue.Queue[tuple[int, dict[str, Any]]]] = {}
+        self._state_lock = threading.Lock()
+        self._stream_seq = 0
+        self._event_seqs: deque[int] = deque()
+        self._min_settled_seq = 0
+        self._pending_submissions: set[str] = set()
+        self._consumed_submissions: set[str] = set()
+        self._finished_seqs: dict[str, int] = {}
+        self._resolved_yields: set[str] = set()
+        self._saw_turn_finished = False
         self.events: queue.Queue[dict[str, Any]] = queue.Queue()
 
     def start(
@@ -117,10 +126,26 @@ class AlanRpcClient:
             if buf:
                 self._dispatch_line(bytes(buf))
         finally:
-            self.events.put({"type": "_eof"})
+            with self._state_lock:
+                self._stream_seq += 1
+                self._event_seqs.append(self._stream_seq)
+                self.events.put({"type": "_eof"})
             with self._pending_lock:
                 for q in self._pending.values():
-                    q.put({"type": "response", "success": False, "error": "EOF before response"})
+                    q.put((0, {"type": "response", "success": False, "error": "EOF before response"}))
+
+    def _enqueue_event(self, seq: int, msg: dict[str, Any]) -> None:
+        with self._state_lock:
+            ev_type = msg.get("type")
+            if ev_type == "turn_finished":
+                self._saw_turn_finished = True
+                sid = msg.get("submission_id")
+                if isinstance(sid, str):
+                    self._finished_seqs[sid] = seq
+            elif ev_type == "yield_resolved" and isinstance(msg.get("request_id"), str):
+                self._resolved_yields.add(msg["request_id"])
+            self._event_seqs.append(seq)
+            self.events.put(msg)
 
     def _dispatch_line(self, raw_line: bytes) -> None:
         if raw_line.endswith(b"\r"):
@@ -128,19 +153,24 @@ class AlanRpcClient:
         if not raw_line:
             return
         msg = json.loads(raw_line.decode("utf-8"))
+        with self._state_lock:
+            self._stream_seq += 1
+            seq = self._stream_seq
         if msg.get("type") == "response" and msg.get("id") is not None:
             with self._pending_lock:
                 waiter = self._pending.pop(str(msg["id"]), None)
             if waiter is not None:
-                waiter.put(msg)
+                waiter.put((seq, msg))
                 return
-        self.events.put(msg)
+        self._enqueue_event(seq, msg)
 
-    def request(self, command: str, *, timeout: float = 30.0, **params: Any) -> dict[str, Any]:
+    def _request_with_seq(
+        self, command: str, *, timeout: float = 30.0, **params: Any
+    ) -> tuple[int, dict[str, Any]]:
         if self._proc is None or self._proc.stdin is None:
             raise AlanRpcError("AlanRpcClient is not running")
         req_id = uuid.uuid4().hex
-        waiter: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+        waiter: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=1)
         payload = {"id": req_id, "command": command, **{k: v for k, v in params.items() if v is not None}}
         encoded = (
             json.dumps(payload, ensure_ascii=False).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
@@ -151,13 +181,17 @@ class AlanRpcClient:
             with self._write_lock:
                 self._proc.stdin.write(encoded)
                 self._proc.stdin.flush()
-            resp = waiter.get(timeout=timeout)
+            seq, resp = waiter.get(timeout=timeout)
         except queue.Empty as exc:
             with self._pending_lock:
                 self._pending.pop(req_id, None)
             raise AlanRpcError(f"Timed out waiting for response to {command}") from exc
         if not resp.get("success", False):
             raise AlanRpcError(resp.get("error") or f"{command} failed")
+        return seq, resp
+
+    def request(self, command: str, *, timeout: float = 30.0, **params: Any) -> dict[str, Any]:
+        _, resp = self._request_with_seq(command, timeout=timeout, **params)
         return resp
 
     def submit(
@@ -170,9 +204,19 @@ class AlanRpcClient:
         *,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
-        return self.request(
+        resp_seq, resp = self._request_with_seq(
             "submit", timeout=timeout, message=message, mode=mode, intent=intent, target=target, response_schema=response_schema
         )
+        sub_id = (resp.get("data") or {}).get("submission_id")
+        with self._state_lock:
+            finished_seq = self._finished_seqs.get(sub_id) if isinstance(sub_id, str) else None
+            if finished_seq is not None:
+                self._min_settled_seq = max(self._min_settled_seq, finished_seq)
+            else:
+                self._min_settled_seq = max(self._min_settled_seq, resp_seq)
+                if isinstance(sub_id, str) and sub_id not in self._consumed_submissions:
+                    self._pending_submissions.add(sub_id)
+        return resp
 
     def wait_for_settled(
         self,
@@ -186,15 +230,32 @@ class AlanRpcClient:
                 ev = self.events.get(timeout=timeout)
             except queue.Empty as exc:
                 raise AlanRpcError("Timed out waiting for agent_settled") from exc
+            with self._state_lock:
+                ev_seq = self._event_seqs.popleft() if self._event_seqs else 0
             if ev.get("type") == "_eof":
                 raise AlanRpcError("RPC stream ended before agent_settled")
             if on_event is not None:
                 on_event(ev)
             ev_type = ev.get("type")
-            if stop_on_yield and ev_type in ("pending_request", "yield_requested"):
-                return ev
-            if ev_type == "agent_settled" and ev.get("quiesced", True):
-                return ev
+            if ev_type == "turn_finished":
+                sid = ev.get("submission_id")
+                if isinstance(sid, str):
+                    with self._state_lock:
+                        self._consumed_submissions.add(sid)
+                        self._pending_submissions.discard(sid)
+            elif stop_on_yield and ev_type in ("pending_request", "yield_requested"):
+                req_id = ev.get("request_id")
+                with self._state_lock:
+                    stale = isinstance(req_id, str) and req_id in self._resolved_yields
+                if not stale:
+                    return ev
+            elif ev_type == "agent_settled" and ev.get("quiesced", True):
+                with self._state_lock:
+                    ready = ev_seq > self._min_settled_seq and (
+                        not self._pending_submissions or not self._saw_turn_finished
+                    )
+                if ready:
+                    return ev
 
     def respond_yield(
         self, request_id: str, response: Any, *, target: str | None = None, timeout: float = 30.0
