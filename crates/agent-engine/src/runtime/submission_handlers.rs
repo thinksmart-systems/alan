@@ -201,6 +201,15 @@ where
 
                     *tape_writer = Some(runtime.agent_files.begin_tape_generation().await?);
                     runtime.reset_turn_after_cancelling_host_mounts().await?;
+                    if let Some(sub_id) = runtime.machine.current_submission_id().map(str::to_owned)
+                        && let Some(effort) = runtime
+                            .agent_files
+                            .take_submission_reasoning_effort(&sub_id)
+                    {
+                        runtime.machine.set_active_turn_request_control_intent(
+                            crate::RequestControlIntent::reasoning_effort(Some(effort)),
+                        );
+                    }
                     return Ok(RuntimeOpAction::RunTurn {
                         turn_kind: TurnRunKind::NewTurn,
                         user_input: Some(parts),

@@ -134,7 +134,7 @@ pub(super) async fn stream_pool(
         if !resolved.is_live(&generation) {
             continue;
         }
-        let Ok(request) = parse_request(&buf, resolved.connection.capabilities) else {
+        let Ok(mut request) = parse_request(&buf, resolved.connection.capabilities) else {
             if claimed {
                 fail_generation(&generation, GenStatus::Rejected, "rejected").await;
             } else {
@@ -142,6 +142,12 @@ pub(super) async fn stream_pool(
             }
             return Err(ErrorCode::BadRequest);
         };
+        if request.reasoning.effort.is_none() {
+            request.reasoning.effort = resolved
+                .candidate
+                .reasoning_effort
+                .or(generation.role_default_reasoning_effort);
+        }
 
         if !claimed && !generation.claim(GenStatus::Running) {
             return Err(ErrorCode::BadRequest);
@@ -268,5 +274,82 @@ mod tests {
         let (_, ordered) = order_pool(&pool, &fs.shared, false);
         assert!(ordered.is_empty());
         assert_eq!(ordered.excluded[1].1, "cross_model_disabled");
+    }
+
+    #[tokio::test]
+    async fn stream_pool_applies_selected_candidate_reasoning_effort() {
+        let mock_primary = MockLlmProvider::new();
+        let mock_fallback = MockLlmProvider::new();
+        let fs = crate::LlmFs::new();
+        fs.register_account(
+            "primary",
+            None,
+            None,
+            None,
+            None,
+            vec![("m1".into(), Box::new(mock_primary.clone()))],
+        );
+        fs.register_account(
+            "fallback",
+            None,
+            None,
+            None,
+            None,
+            vec![("m2".into(), Box::new(mock_fallback.clone()))],
+        );
+        fs.register_pool(
+            "s1",
+            PoolRules::new(
+                PoolStrategy::Ordered,
+                vec![
+                    Candidate::new("primary", "m1")
+                        .with_reasoning_effort(Some(alan_llm::ReasoningEffort::High)),
+                    Candidate::new("fallback", "m2")
+                        .with_reasoning_effort(Some(alan_llm::ReasoningEffort::Low)),
+                ],
+            )
+            .with_cross_model_fallback(true),
+        );
+        // Simulate failover to the secondary candidate with a different effort.
+        fs.record_cooldown(
+            "primary",
+            ProviderFailureKind::RateLimited,
+            std::time::Duration::from_secs(60),
+            "429",
+        );
+        let pool = fs.shared.pool("s1").unwrap();
+        let mut generation = Generation::new(
+            Target::Pool(pool.clone()),
+            "pools/s1".into(),
+            "s1".into(),
+            fs.shared.clone(),
+            0,
+            crate::connection::OperationKind::Generation,
+        );
+        generation.role_default_reasoning_effort = Some(alan_llm::ReasoningEffort::Medium);
+        let generation = Arc::new(generation);
+        let req = serde_json::json!({
+            "version": 2,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        stream_pool(pool, serde_json::to_vec(&req).unwrap(), generation)
+            .await
+            .unwrap();
+        let recorded = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let reqs = mock_fallback.recorded_requests();
+                if !reqs.is_empty() {
+                    return reqs;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            recorded[0].reasoning.effort,
+            Some(alan_llm::ReasoningEffort::Low)
+        );
+        assert!(mock_primary.recorded_requests().is_empty());
     }
 }

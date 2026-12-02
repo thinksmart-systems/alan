@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::TokenUsage;
+use crate::{ReasoningEffort, TokenUsage};
 
 /// Maximum number of questions in a single [`DecisionRequest`].
 pub const MAX_DECISION_QUESTIONS: usize = 64;
@@ -91,6 +91,8 @@ pub struct DecisionRequest {
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Typed answer corresponding 1:1 to a submitted [`DecisionQuestion`].
@@ -132,6 +134,7 @@ impl DecisionRequest {
             questions,
             instructions: None,
             model_override: None,
+            reasoning_effort: None,
         }
     }
 
@@ -144,6 +147,12 @@ impl DecisionRequest {
     /// Request a specific decision model override when supported by the provider.
     pub fn with_model_override(mut self, model: impl Into<String>) -> Self {
         self.model_override = Some(model.into());
+        self
+    }
+
+    /// Request a specific reasoning effort for fallback generation evaluation.
+    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
         self
     }
 

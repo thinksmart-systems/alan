@@ -223,6 +223,7 @@ fn pool_and_role_layout_round_trips_without_secrets() {
             candidates: vec![store::PoolCandidate {
                 account: "openai-main".to_string(),
                 model: "gpt-5.4".to_string(),
+                reasoning_effort: Some(alan_llm::ReasoningEffort::Low),
             }],
             cross_model_fallback: false,
         },
@@ -232,13 +233,20 @@ fn pool_and_role_layout_round_trips_without_secrets() {
     let read = store.read_pools().unwrap();
     assert_eq!(read["coding"].strategy, "quota_aware");
     assert_eq!(read["coding"].candidates[0].account, "openai-main");
+    assert_eq!(
+        read["coding"].candidates[0].reasoning_effort,
+        Some(alan_llm::ReasoningEffort::Low)
+    );
 
     // roles.toml accepts account and pool targets via the typed setters.
     let mut roles = store::RolesFile::default();
     roles
         .set(
             "default",
-            Some(store::RoleTarget::new("accounts/openai-main/call/gpt-5.4")),
+            Some(
+                store::RoleTarget::new("accounts/openai-main/call/gpt-5.4")
+                    .with_reasoning_effort(Some(alan_llm::ReasoningEffort::High)),
+            ),
         )
         .unwrap();
     roles
@@ -251,6 +259,12 @@ fn pool_and_role_layout_round_trips_without_secrets() {
             .get("default")
             .and_then(|target| target.account()),
         Some("openai-main")
+    );
+    assert_eq!(
+        read_roles
+            .get("default")
+            .and_then(|target| target.reasoning_effort),
+        Some(alan_llm::ReasoningEffort::High)
     );
     assert_eq!(
         read_roles.get("system1").and_then(|target| target.pool()),

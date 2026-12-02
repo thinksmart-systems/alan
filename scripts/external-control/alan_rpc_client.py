@@ -202,11 +202,19 @@ class AlanRpcClient:
         intent: str = "agent",
         target: str | None = None,
         response_schema: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
         *,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
         resp_seq, resp = self._request_with_seq(
-            "submit", timeout=timeout, message=message, mode=mode, intent=intent, target=target, response_schema=response_schema
+            "submit",
+            timeout=timeout,
+            message=message,
+            mode=mode,
+            intent=intent,
+            target=target,
+            response_schema=response_schema,
+            reasoning_effort=reasoning_effort,
         )
         sub_id = (resp.get("data") or {}).get("submission_id")
         with self._state_lock:

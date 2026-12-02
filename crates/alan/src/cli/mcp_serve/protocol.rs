@@ -129,7 +129,8 @@ pub(crate) fn tool_definitions() -> Value {
                         "target": { "type": "string", "description": "Target agent path (default /agent/root)." },
                         "mode": { "type": "string", "enum": ["steer", "follow_up", "next_turn"] },
                         "intent": { "type": "string", "enum": ["agent", "force_agent", "command"] },
-                        "response_schema": { "type": "object", "description": "Optional per-turn JSON Schema." }
+                        "response_schema": { "type": "object", "description": "Optional per-turn JSON Schema." },
+                        "reasoning_effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], "description": "Optional per-turn reasoning/thinking effort override." }
                     },
                     "required": ["instance_id", "prompt"],
                     "additionalProperties": false
@@ -587,5 +588,25 @@ mod tests {
         buf.reclaim_consumed();
         assert_eq!(buf.base_seq, 3);
         assert!(buf.events.is_empty());
+    }
+
+    #[test]
+    fn alan_submit_schema_exposes_reasoning_effort() {
+        let tools = tool_definitions();
+        let submit = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "alan_submit")
+            .expect("alan_submit tool");
+        let effort = &submit["inputSchema"]["properties"]["reasoning_effort"];
+        assert_eq!(effort["type"], "string");
+        assert!(
+            effort["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "high")
+        );
     }
 }

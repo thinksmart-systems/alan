@@ -37,10 +37,14 @@ impl Pool {
             .candidates
             .iter()
             .map(|candidate| {
-                serde_json::json!({
+                let mut obj = serde_json::json!({
                     "account": candidate.account,
                     "model": candidate.model,
-                })
+                });
+                if let Some(effort) = candidate.reasoning_effort {
+                    obj["reasoning_effort"] = serde_json::json!(effort);
+                }
+                obj
             })
             .collect();
         render_json_doc(serde_json::json!({
@@ -75,7 +79,7 @@ impl Pool {
                         "reason": entry.reason,
                     })
                 });
-                serde_json::json!({
+                let mut obj = serde_json::json!({
                     "account": state.candidate.account,
                     "model": state.candidate.model,
                     "enabled": state.enabled,
@@ -85,7 +89,11 @@ impl Pool {
                     "calibrated": state.calibrated,
                     "eligible": exclusion.is_none(),
                     "exclusion": exclusion,
-                })
+                });
+                if let Some(effort) = state.candidate.reasoning_effort {
+                    obj["reasoning_effort"] = serde_json::json!(effort);
+                }
+                obj
             })
             .collect();
         let order: Vec<serde_json::Value> = ordered
@@ -131,7 +139,10 @@ mod tests {
             "coding",
             PoolRules::new(
                 PoolStrategy::QuotaAware,
-                vec![Candidate::new("acc1", "gpt-5.4")],
+                vec![
+                    Candidate::new("acc1", "gpt-5.4")
+                        .with_reasoning_effort(Some(alan_llm::ReasoningEffort::High)),
+                ],
             )
             .with_cross_model_fallback(true),
         );
@@ -139,6 +150,7 @@ mod tests {
         assert_eq!(doc["strategy"], "quota_aware");
         assert_eq!(doc["cross_model_fallback"], true);
         assert_eq!(doc["candidates"][0]["account"], "acc1");
+        assert_eq!(doc["candidates"][0]["reasoning_effort"], "high");
     }
 
     #[test]

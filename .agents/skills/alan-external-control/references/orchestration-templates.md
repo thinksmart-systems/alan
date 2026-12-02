@@ -1,0 +1,39 @@
+# Alan Orchestration Templates (Subagent & `/swarm`)
+
+Use these templates when pairing a lightweight Antigravity coordinator/worker with confined Alan execution via `AlanRpcClient` or `alan_alan-mcp`.
+
+## Grant & Posture Quick Reference
+
+| Task Profile | Worktree / Path | Grants | Posture | Effort Guidance |
+| --- | --- | --- | --- | --- |
+| Read-only codebase/architecture audit | Target repo | `<repo-ro>` (`--access ro`) | `governed` or `confined-smart` | `medium` or `high` |
+| Feature design + scaffold (multi-repo ref) | Dedicated git worktree + reference repos | `<wt-rw>` (`--access rw`), `<ref-ro>` (`--access ro`) | `confined-smart` | `default`: `high`, `system1`: `low`, `system2`: `high` |
+| Focused unit fix or test authoring | Dedicated git worktree | `<wt-rw>` (`--access rw`) | `confined-smart` or `confined-trusted` | `medium` or turn `low` |
+| Independent verification / PR pre-check | Target branch/worktree | `<wt-ro>` (`--access ro`) | `confined-smart` | `high` |
+
+## Pattern A: Thin Antigravity Subagent + `AlanRpcClient`
+
+Register a lightweight subagent (`Model="flash"`) that boots an Alan instance, drives multi-turn execution with `AlanRpcClient`, handles safe Yields (escalating uncertain ones back to the parent), and cleans up:
+
+```markdown
+You are a thin orchestrator wrapping a confined Alan (`alan9`) runtime for: <TASK>.
+
+1. Confirm grants exist (`alan host grant list`): `<wt-grant>` (rw) and `<ref-grants>` (ro).
+2. Write and run a small Python driver importing `AlanRpcClient` from:
+   `/Users/morris/.gemini/config/plugins/alan/skills/alan-external-control/scripts/alan_rpc_client.py`
+   - Boot with `alan_bin="/Users/morris/.local/bin/alan"`, `cwd="/mnt/grants/<wt-grant>"`, `grants=[...]`, `smart=True`.
+   - Submit the clear task spec; wait with `stop_on_yield=True`.
+   - For Yield requests strictly within `<wt-grant>` build/check scope, inspect `request` details and respond `"approve"` (or escalate to parent if outside scope).
+   - Call `get_state()` / `get_tape()` for final evidence and close cleanly on completion.
+3. Return the changed files, exact verification command output, and any runtime frictions observed.
+```
+
+## Pattern B: `/swarm` Worker Wrapping Alan
+
+When coordinating multiple parallel workstreams on the shared Swarm board (`workspace: "share"` for concurrent editors, or pre-created worktree grants):
+
+- **Model choice**: Run the Antigravity wrapper shell on a lightweight model while Alan uses its configured `default` / `system1` / `system2` routing roles.
+- **Brief template**:
+  - **Owns**: Worktree grant `<wt-grant>` (`rw`), reference grants `<ref-grants>` (`ro`), deliverables `<files>`.
+  - **Runtime control**: Use `AlanRpcClient(alan_bin="/Users/morris/.local/bin/alan")` so this worker's Alan instance stays independent from any other worker's instance.
+  - **Handoff & cleanup**: Post changed paths + verification results on the board (`@coordinator`), wait for review or close `AlanRpcClient` cleanly before `swarm(action="kill")`.

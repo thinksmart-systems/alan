@@ -59,13 +59,15 @@ impl ConnectionAuthority for ProcessConnection {
     async fn capture_initial(&self) -> Result<Option<CapturedCallable>> {
         if let Some(roles) = &self.role_mounts {
             self.sync_root_roles_if_reloaded().await?;
-            let target = roles
+            let default_role = roles
                 .lock()
                 .expect("Process role mounts")
-                .default_target()
-                .map(str::to_owned);
-            return match target {
-                Some(target) => self.capture_default_role(&target).await,
+                .default_role()
+                .map(|(target, effort)| (target.to_owned(), effort));
+            return match default_role {
+                Some((target, role_effort)) => {
+                    self.capture_default_role(&target, role_effort).await
+                }
                 None => Ok(None),
             };
         }
@@ -201,6 +203,7 @@ impl ConnectionAuthority for ProcessConnection {
             .identity
             .revision
             .strip_prefix("default-account:")
+            .map(|rev| rev.split(":effort=").next().unwrap_or(rev))
             .unwrap_or(&callable.identity.revision);
         if current_rev != admitted_rev
             && !revisions_match_ignoring_default_model(&current_rev, admitted_rev)

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use alan_agent_engine::TrustPosture;
-use alan_agent_protocol::{ContentPart, InputIntent, InputMode};
+use alan_agent_protocol::{ContentPart, InputIntent, InputMode, ReasoningEffort};
 use alan_ap::FileKind;
 use alan_os_host::{EmbedEvent, EmbedEventStream, HostEndpointPaths, RootAgentClient};
 use alan_service_manager::{RootBindingMode, RootPackageBinding, validate_package_id};
@@ -256,6 +256,8 @@ struct AlanSubmitArgs {
     intent: Option<String>,
     #[serde(default)]
     response_schema: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 async fn tool_submit(registry: &McpRegistry, args: Value) -> Result<Value> {
@@ -277,12 +279,13 @@ async fn tool_submit(registry: &McpRegistry, args: Value) -> Result<Value> {
     };
     let client = RootAgentClient::new(inst.shell.clone(), target.clone());
     let submission_id = client
-        .submit_input(
+        .submit_input_with_effort(
             intent,
             mode,
             args.prompt,
             Vec::<ContentPart>::new(),
             args.response_schema,
+            args.reasoning_effort,
         )
         .await?;
     collector.record_submission(submission_id.clone());

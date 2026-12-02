@@ -1,7 +1,7 @@
 //! LF-only JSONL wire types and framing helpers for `alan rpc`.
 
 use alan_agent_engine::TrustPosture;
-use alan_agent_protocol::{UiInputStatus, UiUsageSnapshot};
+use alan_agent_protocol::{ReasoningEffort, UiInputStatus, UiUsageSnapshot};
 use alan_os_host::EmbedEvent;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -438,6 +438,8 @@ pub(crate) struct SubmitParams {
     pub(crate) target: Option<String>,
     #[serde(default)]
     pub(crate) response_schema: Option<Value>,
+    #[serde(default)]
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub(crate) images: Vec<RpcImageInput>,
 }

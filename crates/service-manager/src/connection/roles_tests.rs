@@ -251,3 +251,117 @@ async fn role_mounts_narrow_child_access_and_isolate_operations() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn role_mount_injects_role_default_reasoning_effort_into_generation() {
+    let mock = MockLlmProvider::new();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    llmfs.register_account(
+        "acc1",
+        Some(ProviderPreset::OpenAi),
+        None,
+        Some("https://api.openai.com/v1".to_string()),
+        Some("openai-main".to_string()),
+        vec![(
+            "gpt-5.4".to_string(),
+            Box::new(mock.clone()) as Box<dyn alan_llm::LlmProvider>,
+        )],
+    );
+    let mut base = Namespace::new();
+    base.mount(
+        "/mnt/llm",
+        InProcessTransport::new(llmfs.clone()),
+        Access::ReadOnly,
+    );
+    let namespace = LiveNamespace::new(base);
+    let mut roles = RolesFile::default();
+    roles
+        .set(
+            "system2",
+            Some(
+                RoleTarget::new("accounts/acc1/call/gpt-5.4")
+                    .with_reasoning_effort(Some(alan_llm::ReasoningEffort::High)),
+            ),
+        )
+        .unwrap();
+    apply_role_binds(&namespace, llmfs, &roles);
+
+    let resolved = namespace.snapshot().resolve("/mnt/llm/system2").unwrap();
+    resolved
+        .call(alan_ap::Request::Walk {
+            fid: Fid::ROOT,
+            newfid: Fid(51),
+            names: vec!["clone".into()],
+        })
+        .await
+        .unwrap();
+    resolved
+        .call(alan_ap::Request::Open {
+            fid: Fid(51),
+            mode: OpenMode::ReadWrite,
+        })
+        .await
+        .unwrap();
+    let alan_ap::Response::Read { data } = resolved
+        .call(alan_ap::Request::Read {
+            fid: Fid(51),
+            offset: 0,
+            count: 64,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected clone id");
+    };
+    let gen_id = String::from_utf8(data).unwrap();
+    resolved
+        .call(alan_ap::Request::Clunk { fid: Fid(51) })
+        .await
+        .unwrap();
+    resolved
+        .call(alan_ap::Request::Walk {
+            fid: Fid::ROOT,
+            newfid: Fid(52),
+            names: vec![gen_id, "data".into()],
+        })
+        .await
+        .unwrap();
+    resolved
+        .call(alan_ap::Request::Open {
+            fid: Fid(52),
+            mode: OpenMode::Write,
+        })
+        .await
+        .unwrap();
+    let req = serde_json::json!({
+        "version": 2,
+        "messages": [{"role": "user", "content": "review this"}],
+    });
+    resolved
+        .call(alan_ap::Request::Write {
+            fid: Fid(52),
+            offset: 0,
+            data: serde_json::to_vec(&req).unwrap(),
+        })
+        .await
+        .unwrap();
+    resolved
+        .call(alan_ap::Request::Clunk { fid: Fid(52) })
+        .await
+        .unwrap();
+    let recorded = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let reqs = mock.recorded_requests();
+            if !reqs.is_empty() {
+                return reqs;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded[0].reasoning.effort,
+        Some(alan_llm::ReasoningEffort::High)
+    );
+}

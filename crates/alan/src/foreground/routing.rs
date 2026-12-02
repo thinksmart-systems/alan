@@ -73,6 +73,7 @@ async fn handle_routing_control(
                     .map(|candidate| PoolCandidate {
                         account: candidate.account,
                         model: candidate.model,
+                        reasoning_effort: None,
                     })
                     .collect(),
                 cross_model_fallback: false,

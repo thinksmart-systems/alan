@@ -719,3 +719,65 @@ fn seed_managed_opencode_accounts(
     auth.upsert_opencode_auth("go-grant", grant).unwrap();
     (bindings, auth)
 }
+
+#[test]
+fn role_effort_and_pool_candidate_effort_cli_round_trip() {
+    let (_temp, home, xdg, _connections) = fixture();
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "chatgpt", "--account", "chatgpt-main"],
+    );
+    ok(
+        &home,
+        &xdg,
+        &[
+            "account",
+            "add",
+            "openrouter",
+            "--account",
+            "commandcode-main",
+        ],
+    );
+
+    let created = ok(
+        &home,
+        &xdg,
+        &[
+            "pool",
+            "create",
+            "system1-fallback",
+            "--strategy",
+            "ordered",
+            "--cross-model-fallback",
+            "--candidate",
+            "chatgpt-main/gpt-6.2-sol@low",
+            "--candidate",
+            "commandcode-main/deepseek/deepseek-v4.1-flash@low",
+        ],
+    );
+    assert!(created.contains("Created routing pool system1-fallback"));
+
+    let shown_pool = ok(&home, &xdg, &["pool", "show", "system1-fallback"]);
+    assert!(shown_pool.contains("candidate: chatgpt-main/gpt-6.2-sol@low"));
+    assert!(shown_pool.contains("candidate: commandcode-main/deepseek/deepseek-v4.1-flash@low"));
+
+    let bound = ok(
+        &home,
+        &xdg,
+        &[
+            "role",
+            "set",
+            "system2",
+            "accounts/chatgpt-main/call/gpt-6.2-astra",
+            "--effort",
+            "high",
+        ],
+    );
+    assert!(bound.contains("(effort=high)"));
+
+    let listed = ok(&home, &xdg, &["role", "list"]);
+    assert!(listed.contains("system2: accounts/chatgpt-main/call/gpt-6.2-astra (effort=high)"));
+    let shown_role = ok(&home, &xdg, &["role", "show", "system2"]);
+    assert!(shown_role.contains("system2: accounts/chatgpt-main/call/gpt-6.2-astra (effort=high)"));
+}
