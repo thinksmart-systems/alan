@@ -1,4 +1,5 @@
 use alan_agent_engine::{Config, LlmProvider};
+use alan_auth::opencode::{OpenCodeAuthConfig, OpenCodeAuthManager};
 use alan_auth::{BrowserLoginOptions, ChatgptAuthConfig, ChatgptAuthManager};
 
 mod test_connectivity;
@@ -689,23 +690,33 @@ pub async fn run_connection_logout(profile_id: &str) -> Result<()> {
     let (stores, connections) = load_connections().await?;
     let profile = connection_profile(&connections, profile_id)?;
     let request_id = request_native(&stores, profile_id, "logout").await?;
-    let removed = match profile.provider {
-        LlmProvider::Chatgpt => {
+    let credential_kind = profile
+        .credential_id
+        .as_deref()
+        .and_then(|id| connections.credentials.get(id))
+        .map(|credential| credential.kind);
+    let removed = match (profile.provider, credential_kind) {
+        (LlmProvider::Chatgpt, _) => {
             let credential_id = oauth_credential_id(profile, profile_id)?;
             chatgpt_auth_manager(&stores, &credential_id)?
                 .logout()
                 .await?
         }
-        LlmProvider::GoogleGeminiGenerateContent
-            if !profile
-                .credential_id
-                .as_ref()
-                .and_then(|id| connections.credentials.get(id))
-                .is_some_and(|credential| credential.kind == CredentialKind::SecretString) =>
+        (LlmProvider::GoogleGeminiGenerateContent, kind)
+            if kind != Some(CredentialKind::SecretString) =>
         {
             let credential_id = oauth_credential_id(profile, profile_id)?;
             alan_auth::AuthStorage::new(stores.managed_auth.clone())?
                 .remove_google_auth(&credential_id)?
+        }
+        (LlmProvider::OpenAiChatCompletionsCompatible, Some(CredentialKind::ManagedOauth)) => {
+            let credential_id = oauth_credential_id(profile, profile_id)?;
+            OpenCodeAuthManager::with_credential_id(
+                OpenCodeAuthConfig::with_storage_path(stores.managed_auth.clone()),
+                credential_id,
+            )?
+            .logout()
+            .await?
         }
         _ => {
             let credential_id = profile

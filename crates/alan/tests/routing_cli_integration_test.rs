@@ -527,12 +527,73 @@ fn account_remove_preserves_oauth_metadata_if_host_auth_store_is_unreadable() {
 
 #[test]
 fn account_remove_deletes_the_managed_opencode_grant() {
+    let (_temp, home, xdg, _) = fixture();
+    let (bindings, auth) = seed_managed_opencode_accounts(&home, &xdg);
+
+    let removed = ok(&home, &xdg, &["account", "remove", "zen-work"]);
+    assert!(removed.contains("credential removed"));
+    assert_eq!(auth.opencode_auth("zen-grant").unwrap(), None);
+    assert!(auth.opencode_auth("go-grant").unwrap().is_some());
+    let metadata = bindings
+        .inspect()
+        .unwrap()
+        .read_metadata()
+        .unwrap()
+        .unwrap();
+    assert!(!metadata.profiles.contains_key("zen-work"));
+    assert!(metadata.profiles.contains_key("go-work"));
+}
+
+#[tokio::test]
+async fn account_and_connection_logout_remove_only_the_referenced_managed_opencode_grant() {
+    use alan_auth::opencode::{OpenCodeAuthConfig, OpenCodeAuthError, OpenCodeAuthManager};
+
+    let (_temp, home, xdg, _) = fixture();
+    let (bindings, auth) = seed_managed_opencode_accounts(&home, &xdg);
+    let config = OpenCodeAuthConfig::with_storage_path(auth.path().unwrap());
+    let zen = OpenCodeAuthManager::with_credential_id(config, "zen-grant").unwrap();
+    assert_eq!(zen.access_token().await.unwrap(), "test-access");
+    let go_grant = auth.opencode_auth("go-grant").unwrap().unwrap();
+
+    let removed = ok(&home, &xdg, &["account", "logout", "zen-work"]);
+    assert_eq!(removed.trim(), "Removed credentials for zen-work.");
+    assert_eq!(auth.opencode_auth("zen-grant").unwrap(), None);
+    assert_eq!(auth.opencode_auth("go-grant").unwrap(), Some(go_grant));
+    let error = zen.access_token().await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<OpenCodeAuthError>(),
+        Some(OpenCodeAuthError::NotLoggedIn)
+    ));
+    let absent = ok(&home, &xdg, &["account", "logout", "zen-work"]);
+    assert_eq!(absent.trim(), "No credentials were present for zen-work.");
+
+    let removed = ok(&home, &xdg, &["connection", "logout", "go-work"]);
+    assert_eq!(removed.trim(), "Removed credentials for go-work.");
+    assert!(auth.load().unwrap().opencode_accounts.is_empty());
+    let absent = ok(&home, &xdg, &["connection", "logout", "go-work"]);
+    assert_eq!(absent.trim(), "No credentials were present for go-work.");
+
+    let metadata = bindings
+        .inspect()
+        .unwrap()
+        .read_metadata()
+        .unwrap()
+        .unwrap();
+    assert_eq!(metadata.profiles.len(), 2);
+}
+
+fn seed_managed_opencode_accounts(
+    home: &Path,
+    xdg: &Path,
+) -> (
+    alan_service_manager::ConnectionStoreBindings,
+    alan_auth::AuthStorage,
+) {
     use alan_auth::{AuthStorage, StoredOpencodeAuth};
     use alan_os_host::{HostStorePaths, SystemStorePaths};
     use alan_service_manager::ConnectionsFile;
 
-    let (_temp, home, xdg, _) = fixture();
-    let data = detected_data_dir(&home, &xdg);
+    let data = detected_data_dir(home, xdg);
     let bindings = SystemStorePaths::from_data_dir(&data)
         .unwrap()
         .connection_bindings()
@@ -553,6 +614,19 @@ fn account_remove_deletes_the_managed_opencode_grant() {
         kind = "managed_oauth"
         label = "OpenCode OAuth"
         backend = "host_managed_auth"
+        [profiles.go-work]
+        provider = "openai_chat_completions_compatible"
+        credential_id = "go-grant"
+        [profiles.go-work.settings]
+        preset = "opencode_go"
+        driver = "openai_chat"
+        base_url = "https://opencode.ai/zen/go/v1"
+        model = "kimi-k3"
+        [credentials.go-grant]
+        provider_family = "openai_chat_completions_compatible"
+        kind = "managed_oauth"
+        label = "OpenCode OAuth"
+        backend = "host_managed_auth"
     "#,
     )
     .unwrap();
@@ -560,32 +634,18 @@ fn account_remove_deletes_the_managed_opencode_grant() {
 
     let host = HostStorePaths::from_data_dir(&data).unwrap();
     let auth = AuthStorage::new(host.managed_auth).unwrap();
-    auth.upsert_opencode_auth(
-        "zen-grant",
-        StoredOpencodeAuth {
-            access_token: "test-access".into(),
-            refresh_token: "test-refresh".into(),
-            expires_at: None,
-            client_id: "opencode-cli".into(),
-            console_url: "https://opencode.ai/console".into(),
-            org_id: None,
-            email: None,
-            last_refresh_at: None,
-        },
-    )
-    .unwrap();
-
-    let removed = ok(&home, &xdg, &["account", "remove", "zen-work"]);
-    assert!(removed.contains("credential removed"));
-    assert_eq!(auth.opencode_auth("zen-grant").unwrap(), None);
-    assert!(
-        bindings
-            .inspect()
-            .unwrap()
-            .read_metadata()
-            .unwrap()
-            .unwrap()
-            .profiles
-            .is_empty()
-    );
+    let grant = StoredOpencodeAuth {
+        access_token: "test-access".into(),
+        refresh_token: "test-refresh".into(),
+        expires_at: Some(chrono::Utc::now() + chrono::TimeDelta::hours(1)),
+        client_id: "opencode-cli".into(),
+        console_url: "https://opencode.ai/console".into(),
+        org_id: None,
+        email: None,
+        last_refresh_at: None,
+    };
+    auth.upsert_opencode_auth("zen-grant", grant.clone())
+        .unwrap();
+    auth.upsert_opencode_auth("go-grant", grant).unwrap();
+    (bindings, auth)
 }

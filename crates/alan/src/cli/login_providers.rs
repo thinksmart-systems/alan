@@ -104,7 +104,10 @@ impl OpenCodeLogin {
 
     /// Publish the completed grant through a single optimistic metadata commit.
     pub(crate) async fn save(self) -> Result<(String, Option<String>)> {
-        let settings = self.login.settings()?;
+        let mut settings = self.login.settings()?;
+        if let Some(existing) = self.metadata.1.profiles.get(&self.profile) {
+            settings.retain(|key, _| !existing.settings.contains_key(key));
+        }
         let result = persist_profile(
             self.metadata,
             &self.profile,

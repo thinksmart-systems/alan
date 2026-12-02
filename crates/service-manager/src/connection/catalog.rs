@@ -1,8 +1,10 @@
 //! Connection-owned model catalog discovery, static provider catalogs, and model authorization.
 
 use super::{
-    CallableRegistry, ConnectionService, State, catalog_cache, project, provider_packages,
+    CallableRegistry, ConnectionService, ConnectionsFile, State, catalog_cache, project,
+    provider_packages,
 };
+use crate::CredentialKind;
 use alan_agent_engine::{Config, LlmProvider, ModelCatalog, ModelCatalogProvider};
 use alan_llm::{ProviderModel, ReasoningEffort};
 use anyhow::{Context, Result, ensure};
@@ -144,12 +146,22 @@ pub(super) struct CatalogDiscoveryContext {
     pub closed: Arc<AtomicBool>,
 }
 
-/// Providers that publish live `/models` catalogs from an active client connection.
-pub(crate) fn needs_live_catalog_discovery(provider: LlmProvider) -> bool {
-    matches!(
-        provider,
-        LlmProvider::Chatgpt | LlmProvider::OpenRouter | LlmProvider::GoogleGeminiGenerateContent
-    )
+/// Profiles that publish live `/models` catalogs from an active client connection.
+pub(super) fn supports_live_catalog_for_profile(
+    connections: &ConnectionsFile,
+    profile_id: &str,
+    provider: LlmProvider,
+) -> bool {
+    match provider {
+        LlmProvider::Chatgpt
+        | LlmProvider::OpenRouter
+        | LlmProvider::GoogleGeminiGenerateContent => true,
+        // Resolution only permits managed OAuth for this driver on OpenCode Go and Zen.
+        LlmProvider::OpenAiChatCompletionsCompatible => connections
+            .resolve_profile(Some(profile_id))
+            .is_ok_and(|profile| profile.credential_kind == CredentialKind::ManagedOauth),
+        _ => false,
+    }
 }
 
 /// Convert live discovered models into a Connection `PublishedCatalog`.
@@ -175,10 +187,14 @@ pub(crate) fn build_published_catalog(
                 engine_catalog: Some(Arc::new(engine_catalog)),
             })
         }
-        LlmProvider::OpenRouter if !models.is_empty() => Some(PublishedCatalog {
-            models,
-            engine_catalog: None,
-        }),
+        LlmProvider::OpenRouter | LlmProvider::OpenAiChatCompletionsCompatible
+            if !models.is_empty() =>
+        {
+            Some(PublishedCatalog {
+                models,
+                engine_catalog: None,
+            })
+        }
         _ => None,
     }
 }
@@ -422,34 +438,27 @@ pub(crate) fn catalog_entries_for_config(
     config: &Config,
     published: Option<&PublishedCatalog>,
 ) -> Result<Vec<serde_json::Value>> {
-    if needs_live_catalog_discovery(config.llm_provider) {
-        if let Some(published) = with_catalog_fallback(config.llm_provider, published) {
-            if let Some(engine_catalog) = &published.engine_catalog
-                && let Some(provider) = published_engine_catalog_provider(config.llm_provider)
-            {
-                let entries = serialize_engine_catalog_entries(engine_catalog, provider);
-                ensure!(!entries.is_empty(), "model catalog unavailable");
-                return Ok(entries);
-            }
-            let entries: Vec<_> = published
-                .models
-                .iter()
-                .map(|entry| {
-                    serde_json::json!({
-                        "model": entry.slug,
-                        "supported_reasoning_efforts": entry.supported_reasoning_efforts,
-                        "default_reasoning_effort": entry.default_reasoning_effort,
-                    })
-                })
-                .collect();
+    if let Some(published) = with_catalog_fallback(config.llm_provider, published) {
+        if let Some(engine_catalog) = &published.engine_catalog
+            && let Some(provider) = published_engine_catalog_provider(config.llm_provider)
+        {
+            let entries = serialize_engine_catalog_entries(engine_catalog, provider);
             ensure!(!entries.is_empty(), "model catalog unavailable");
             return Ok(entries);
         }
-        // Vertex AI falls back gracefully to the curated baseline Gemini catalog when
-        // live discovery is unavailable (Express Mode, IAM 403, or offline startup).
-        if config.llm_provider != LlmProvider::GoogleGeminiGenerateContent {
-            anyhow::bail!("model catalog unavailable");
-        }
+        let entries: Vec<_> = published
+            .models
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "model": entry.slug,
+                    "supported_reasoning_efforts": entry.supported_reasoning_efforts,
+                    "default_reasoning_effort": entry.default_reasoning_effort,
+                })
+            })
+            .collect();
+        ensure!(!entries.is_empty(), "model catalog unavailable");
+        return Ok(entries);
     }
 
     if config.llm_provider == LlmProvider::AnthropicMessages {
@@ -522,6 +531,7 @@ pub(super) fn apply_published_catalog_to_config(
             .models
             .iter()
             .find(|entry| entry.slug == config.effective_model())
+        && model.context_window_tokens > 0
     {
         config.context_window_tokens = Some(model.context_window_tokens);
     }

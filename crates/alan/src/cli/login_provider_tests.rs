@@ -113,6 +113,67 @@ async fn opencode_profiles_publish_independent_managed_grants_and_clean_up_a_los
 }
 
 #[tokio::test]
+async fn opencode_device_reauthentication_preserves_existing_profile_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = bindings(temp.path());
+    let auth_path = temp.path().join("auth.json");
+    let storage = AuthStorage::new(auth_path.clone()).unwrap();
+    let config = OpenCodeAuthConfig::with_storage_path(auth_path);
+
+    for preset in ["opencode_go", "opencode_zen"] {
+        let login = ApiKeyLoginPreset::from_name(preset).unwrap();
+        let profile = format!("{preset}-work");
+        let old_id = format!("{preset}-old");
+        let mut settings = login.settings().unwrap();
+        settings.insert("model".into(), "custom-model".into());
+        settings.insert("base_url".into(), "https://opencode.ai/custom/v1".into());
+        storage
+            .upsert_opencode_auth(&old_id, stored_grant())
+            .unwrap();
+        persist_profile(
+            connection_metadata_at(&bindings).await.unwrap(),
+            &profile,
+            COMPATIBLE_PROVIDER,
+            Some(&old_id),
+            None,
+            settings.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let flow = OpenCodeLogin::prepare_at(
+            bindings.clone(),
+            login,
+            Some(&profile),
+            true,
+            config.clone(),
+        )
+        .await
+        .unwrap();
+        let new_id = flow.credential_id.clone();
+        let grant = StoredOpencodeAuth {
+            access_token: "replacement-access".into(),
+            ..stored_grant()
+        };
+        storage
+            .upsert_opencode_auth(&new_id, grant.clone())
+            .unwrap();
+        let (saved_profile, saved_model) = flow.save().await.unwrap();
+        assert_eq!(saved_profile, profile);
+        assert_eq!(saved_model.as_deref(), Some("custom-model"));
+
+        let (_, metadata) = connection_metadata_at(&bindings).await.unwrap();
+        let resolved = metadata.resolve_profile(Some(&profile)).unwrap();
+        assert_eq!(resolved.settings, settings);
+        assert_eq!(resolved.credential_kind, CredentialKind::ManagedOauth);
+        assert_eq!(resolved.credential_id.as_deref(), Some(new_id.as_str()));
+        assert_ne!(new_id, old_id);
+        assert_eq!(storage.opencode_auth(&new_id).unwrap(), Some(grant));
+    }
+}
+
+#[tokio::test]
 async fn opencode_device_code_can_publish_the_polled_grant() {
     let temp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

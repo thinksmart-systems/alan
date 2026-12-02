@@ -324,11 +324,11 @@ fn prepare_profile(
 ) -> Result<Option<String>> {
     let descriptor = ConnectionsFile::profile_descriptor(provider);
     if let Some(cred_id) = credential_id {
-        let expected_kind = match (
-            provider,
-            overrides.get("preset").map(String::as_str),
-            secret.is_some(),
-        ) {
+        let preset = overrides
+            .get("preset")
+            .or_else(|| connections.profiles.get(profile_id)?.settings.get("preset"))
+            .map(String::as_str);
+        let expected_kind = match (provider, preset, secret.is_some()) {
             (LlmProvider::GoogleGeminiGenerateContent, _, true) => CredentialKind::SecretString,
             (
                 LlmProvider::OpenAiChatCompletionsCompatible,

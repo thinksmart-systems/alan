@@ -5,6 +5,9 @@ use alan_agent_engine::runtime::model_binding::ConnectionAuthority;
 use alan_llm::{ProviderModel, ReasoningEffort};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "catalog_tests/opencode.rs"]
+mod opencode;
+
 #[derive(Debug)]
 struct CatalogFactory {
     models: Arc<Mutex<Option<Vec<ProviderModel>>>>,

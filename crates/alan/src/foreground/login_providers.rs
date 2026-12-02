@@ -65,7 +65,7 @@ pub(super) async fn submit_preset(
             let flow = OpenCodeLogin::prepare(
                 login,
                 requested_profile,
-                false,
+                requested_profile.is_some(),
                 OpenCodeAuthConfig::with_storage_path(host.managed_auth),
             )
             .await?;
