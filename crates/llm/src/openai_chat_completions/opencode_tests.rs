@@ -225,6 +225,6 @@ async fn compatible_model_catalog_times_out_when_endpoint_stalls() {
         .fetch_compatible_model_catalog(std::time::Duration::from_millis(100))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("timed out"), "{err:#}");
+    assert!(format!("{err:#}").contains("timed out"), "{err:#}");
     server.abort();
 }
