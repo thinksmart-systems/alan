@@ -389,6 +389,7 @@ where
     W: AsyncWrite + Unpin,
     S: Future<Output = ()>,
 {
+    tokio::pin!(shutdown);
     match action {
         NsAction::Ls { path } => {
             let path = validate_namespace_path(&path)?;
@@ -438,7 +439,6 @@ where
                 .tail_from(&path, offset)
                 .await
                 .map_err(|code| anyhow::anyhow!("tail `{path}` failed: {code:?}"))?;
-            tokio::pin!(shutdown);
             let result = loop {
                 tokio::select! {
                     _ = &mut shutdown => break Ok(()),
@@ -513,8 +513,13 @@ where
                 .await?;
 
             if let Some(mut stream) = stream.take() {
-                wait_for_submit_events(shell, &target, &mut stream, &submission_id, json, out)
-                    .await?;
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => return Ok(()),
+                    res = wait_for_submit_events(shell, &target, &mut stream, &submission_id, json, out) => {
+                        res?;
+                    }
+                }
             } else if json {
                 let mut line = serde_json::to_string(&serde_json::json!({
                     "submission_id": submission_id,
@@ -575,7 +580,11 @@ where
             let mut stream = client.event_stream().await?;
             client.write_ctl_correlated(&corr_id, &raw_cmd).await?;
             loop {
-                let event = stream.next_event().await?;
+                let event = tokio::select! {
+                    biased;
+                    _ = &mut shutdown => return Ok(()),
+                    ev = stream.next_event() => ev?,
+                };
                 if let EmbedEvent::ControlResult {
                     id,
                     command,

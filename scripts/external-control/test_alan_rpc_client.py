@@ -209,6 +209,37 @@ while chunk := (sys.stdin.buffer.read1(64) if hasattr(sys.stdin.buffer, "read1")
             settled = client.wait_for_settled(timeout=5.0)
             self.assertEqual(settled["seq"], "new")
 
+    def test_wait_for_settled_enforces_cumulative_timeout_across_event_stream(self) -> None:
+        stream_mock = r"""
+import json, sys, time
+
+def send(obj):
+    sys.stdout.buffer.write(json.dumps(obj).encode("utf-8") + b"\n")
+    sys.stdout.buffer.flush()
+
+buf = bytearray()
+while chunk := (sys.stdin.buffer.read1(64) if hasattr(sys.stdin.buffer, "read1") else sys.stdin.buffer.read(1)):
+    buf.extend(chunk)
+    while b"\n" in buf:
+        idx = buf.index(b"\n")
+        line = bytes(buf[:idx]).rstrip(b"\r")
+        del buf[: idx + 1]
+        if not line:
+            continue
+        req = json.loads(line.decode("utf-8"))
+        send({"type": "response", "id": req["id"], "command": req["command"], "success": True, "data": {"submission_id": "sub-1"}})
+        for i in range(25):
+            send({"type": "text_delta", "submission_id": "sub-1", "chunk": f"{i}", "is_final": False})
+            time.sleep(0.01)
+        send({"type": "turn_finished", "submission_id": "sub-1", "status": "completed"})
+        send({"type": "agent_settled", "quiesced": True, "active_children": 0, "pending_requests": 0})
+"""
+        client = AlanRpcClient(command_override=[sys.executable, "-u", "-c", stream_mock])
+        with client.start():
+            client.submit("stream forever")
+            with self.assertRaises(AlanRpcError):
+                client.wait_for_settled(timeout=0.06)
+
 
 if __name__ == "__main__":
     unittest.main()

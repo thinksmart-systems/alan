@@ -7,6 +7,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 import uuid
 from collections import deque
 from typing import Any, Callable
@@ -225,9 +226,13 @@ class AlanRpcClient:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         stop_on_yield: bool = False,
     ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AlanRpcError("Timed out waiting for agent_settled")
             try:
-                ev = self.events.get(timeout=timeout)
+                ev = self.events.get(timeout=remaining)
             except queue.Empty as exc:
                 raise AlanRpcError("Timed out waiting for agent_settled") from exc
             with self._state_lock:

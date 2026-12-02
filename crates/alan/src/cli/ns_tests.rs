@@ -349,3 +349,68 @@ async fn ns_commands_work_over_live_host_and_enforce_client_write_bounds() {
     let _ = shutdown_tx.send(());
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn ns_submit_wait_exits_promptly_on_shutdown_signal() {
+    // Pause root queue so the queued next_turn submission waits until shutdown fires.
+    let provider = MockLlmProvider::new().with_responses(vec![mock_text_response("ok")]);
+    let cfg = AgentProcessConfig {
+        trust_posture: TrustPosture::Governed,
+        ..Default::default()
+    };
+    let runtime = tempfile::tempdir().unwrap();
+    let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).unwrap();
+    let host = AlanOsHost::boot(
+        HostBootConfig::ephemeral(cfg, LlmClient::new(provider), ToolRegistry::new()),
+        paths.clone(),
+    )
+    .await
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        host.serve_until(async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+    let attachment = LocalAttachment::new(paths).connect().await.unwrap();
+    let shell = Shell::new(attachment.root);
+
+    RootAgentClient::new(shell.clone(), "/agent/root".to_string())
+        .write_ctl("queue-v1 pause")
+        .await
+        .unwrap();
+
+    let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut submit_out = Vec::new();
+    let submit_fut = run_with_shell(
+        &shell,
+        NsAction::Submit {
+            target: "/agent/root".to_string(),
+            mode: NsInputMode::NextTurn,
+            intent: NsInputIntent::Agent,
+            schema: None,
+            images: vec![],
+            wait: true,
+            json: true,
+            prompt: Some("held in paused queue".to_string()),
+        },
+        None,
+        &mut submit_out,
+        async {
+            let _ = sig_rx.await;
+        },
+    );
+    let trigger = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = sig_tx.send(());
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), submit_fut)
+        .await
+        .expect("ns submit --wait must unblock on shutdown signal")
+        .unwrap();
+    trigger.await.unwrap();
+
+    let _ = shutdown_tx.send(());
+    server.await.unwrap().unwrap();
+}
