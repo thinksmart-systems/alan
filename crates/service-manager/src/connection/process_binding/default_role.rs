@@ -138,7 +138,6 @@ impl ProcessConnection {
         }) else {
             return Ok(None);
         };
-        let effective_effort = candidate.reasoning_effort.or(role_effort);
 
         let mut config = registry.base_config.clone();
         let mut selected = self.service.metadata();
@@ -157,7 +156,11 @@ impl ProcessConnection {
         if let Some(account) = registry.published_accounts.get(&candidate.account) {
             config.chatgpt_account_id = Some(account.clone());
         }
-        if let Some(effort) = effective_effort {
+        // Only apply role_effort directly to the captured single-account config; pool targets
+        // resolve candidate.reasoning_effort -> role_effort per attempt in llmfs.
+        if pool.is_none()
+            && let Some(effort) = role_effort
+        {
             config.model_reasoning_effort = Some(effort);
         }
         let root = self.snapshot_role(target, &registry.llmfs, role_effort)?;

@@ -332,4 +332,23 @@ async fn default_role_effort_propagates_to_captured_callable_config() {
         captured.config.model_reasoning_effort,
         Some(alan_llm::ReasoningEffort::High)
     );
+
+    // Pool targets must NOT promote candidate[0].reasoning_effort into pool-wide config.
+    let mixed_pool = PoolFile {
+        version: 1,
+        id: "mixed".into(),
+        strategy: "ordered".into(),
+        candidates: vec![PoolCandidate {
+            account: "routed".into(),
+            model: "gpt-5.4".into(),
+            reasoning_effort: Some(alan_llm::ReasoningEffort::High),
+        }],
+        cross_model_fallback: true,
+    };
+    bindings.upsert_pool(mixed_pool).unwrap();
+    bindings
+        .set_role("default", Some(RoleTarget::new("pools/mixed")))
+        .unwrap();
+    let captured_pool = authority.capture_initial().await.unwrap().unwrap();
+    assert_eq!(captured_pool.config.model_reasoning_effort, None);
 }
