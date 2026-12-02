@@ -910,3 +910,61 @@ async fn test_dispatch_virtual_tool_call_rejects_target_mismatch() {
         Event::ToolCallCompleted { id, .. } if id == "call_1"
     )));
 }
+
+#[tokio::test]
+async fn test_delegated_launch_failure_preserves_inner_cause_chain() {
+    let mut state = create_test_transition_state();
+    activate_test_delegated_skill(&mut state, "repo-coding", "repo-worker");
+
+    let tool_call = NormalizedToolCall {
+        id: "call_launch_err".to_string(),
+        name: "invoke_delegated_skill".to_string(),
+        arguments: json!({
+            "skill_id": "repo-coding",
+            "target": "repo-worker",
+            "task": "Inspect repository."
+        }),
+    };
+
+    let cancel = CancellationToken::new();
+    let mut emit = |_event: Event| async {};
+    handle_invoke_delegated_skill_with_spawn(
+        &mut state,
+        &tool_call,
+        &tool_call.arguments,
+        &cancel,
+        &mut emit,
+        |_state, _spec, _cancel, _resume| {
+            Box::pin(async {
+                Err(anyhow::anyhow!("BadRequest from /proc/clone")
+                    .context("spawn /bin/alan-agent through /proc/clone")
+                    .context("Failed to spawn child Agent Process through /proc/clone"))
+            })
+        },
+    )
+    .await
+    .unwrap();
+
+    let tool_result = tool_result_text_for_call(&state, "call_launch_err");
+    let record: DelegatedSkillInvocationRecord = serde_json::from_str(&tool_result).unwrap();
+    assert_eq!(
+        record.result.error_kind.as_deref(),
+        Some("child_launch_failed")
+    );
+    assert!(
+        record
+            .result
+            .summary
+            .contains("Failed to spawn child Agent Process through /proc/clone"),
+        "missing outer context: {}",
+        record.result.summary
+    );
+    assert!(
+        record
+            .result
+            .summary
+            .contains("BadRequest from /proc/clone"),
+        "missing inner cause chain: {}",
+        record.result.summary
+    );
+}
