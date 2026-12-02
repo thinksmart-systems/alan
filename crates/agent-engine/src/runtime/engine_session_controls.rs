@@ -29,14 +29,13 @@ impl RuntimeSubmissionQueues {
                 let files = state.agent_files();
                 let current = state.runtime_config.trust_posture;
                 if current == TrustPosture::HostAccountTrusted {
-                    if let Err(err) = ui_surfaces::warning(
-                        &files,
-                        "Trust posture HostAccountTrusted cannot be modified via runtime control.",
-                    )
-                    .await
-                    {
+                    let msg =
+                        "Trust posture HostAccountTrusted cannot be modified via runtime control.";
+                    if let Err(err) = ui_surfaces::warning(&files, msg).await {
                         warn!(error = %err, "Failed to emit trust posture refusal notice");
                     }
+                    self.emit_ctl_result(&files, &submission.id, false, Some(msg.to_owned()))
+                        .await;
                     return true;
                 }
                 let next = match ConfinedTrustPosture::resolve(*posture, *confined_trusted) {
@@ -77,17 +76,22 @@ impl RuntimeSubmissionQueues {
                 super::super::smart_approval::publish_system1_snapshot(&files, &system1_snapshot)
                     .await;
                 task_budget::publish_state(state).await;
+                self.emit_ctl_result(&files, &submission.id, true, Some(message.to_owned()))
+                    .await;
                 true
             }
             Op::ResetSession => {
-                self.execute_reset_session(
-                    state,
-                    rollouts_dir,
-                    rollout_cwd,
-                    model_name,
-                    reasoning_effort,
-                )
-                .await;
+                let (ok, detail) = self
+                    .execute_reset_session(
+                        state,
+                        rollouts_dir,
+                        rollout_cwd,
+                        model_name,
+                        reasoning_effort,
+                    )
+                    .await;
+                self.emit_ctl_result(&state.agent_files(), &submission.id, ok, Some(detail))
+                    .await;
                 true
             }
             _ => false,
@@ -101,7 +105,7 @@ impl RuntimeSubmissionQueues {
         rollout_cwd: Option<&std::path::Path>,
         model_name: &str,
         reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
-    ) {
+    ) -> (bool, String) {
         if let Err(err) = state
             .environment
             .async_workstreams()
@@ -160,7 +164,7 @@ impl RuntimeSubmissionQueues {
         state.runtime_config.project_startup_context = None;
         state.prompt_cache.set_project_ledger_section(None);
 
-        match state
+        let reset_outcome = match state
             .machine
             .reset_session(
                 &state.process_path(),
@@ -173,6 +177,7 @@ impl RuntimeSubmissionQueues {
         {
             Ok(next_recorder) => {
                 self.recorder = next_recorder;
+                (true, "Started a fresh session.".to_owned())
             }
             Err(err) => {
                 self.recorder = None;
@@ -181,11 +186,12 @@ impl RuntimeSubmissionQueues {
                 } else {
                     best_effort_durability_warning(&err)
                 };
-                if let Err(publish_err) = ui_surfaces::warning(&files, message).await {
+                if let Err(publish_err) = ui_surfaces::warning(&files, message.clone()).await {
                     warn!(error = %publish_err, "Failed to emit session reset durability warning");
                 }
+                (!state.runtime_config.durability_required, message)
             }
-        }
+        };
 
         if let Err(err) = task_budget::publish_wait(state).await {
             warn!(error = %format!("{err:#}"), "Failed to publish task budget wait after session reset");
@@ -206,6 +212,7 @@ impl RuntimeSubmissionQueues {
         super::super::smart_approval::publish_system1_snapshot(&files, &system1_snapshot).await;
         task_budget::publish_state(state).await;
         self.observe_models().await;
+        reset_outcome
     }
 
     async fn reset_queue_after_session_reset(
@@ -264,6 +271,8 @@ impl RuntimeSubmissionQueues {
                 )
                 .await;
             }
+            self.emit_discarded_ctl_results(files, &discarded_ids, "Discarded by session reset.")
+                .await;
         }
 
         queue_publication::observe(&self.outer_queue).await;

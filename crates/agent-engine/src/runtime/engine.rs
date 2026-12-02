@@ -1,6 +1,6 @@
 //! Agent Runtime - Core execution engine.
 
-use super::controller::{AgentMachineDurabilityState, RuntimeController, RuntimeStartupMetadata};
+use super::controller::RuntimeController;
 use super::launch_config::AgentProcessConfig;
 use super::transition::{
     DeferredRuntimeActionExit, NamespaceAgentFiles, TransitionCompletion,
@@ -8,8 +8,7 @@ use super::transition::{
     run_deferred_runtime_action_with_cancel,
 };
 use super::turn_input::{
-    NAMESPACE_PENDING_RESPONSE_POLL_INTERVAL, TurnInputBroker, is_turn_inband_submission,
-    namespace_pending_resume_submission,
+    NAMESPACE_PENDING_RESPONSE_POLL_INTERVAL, TurnInputBroker, namespace_pending_resume_submission,
 };
 use super::{NamespaceRuntimeEnvironment, transition::RuntimeLoopState};
 use crate::agent_machine::{
@@ -18,7 +17,7 @@ use crate::agent_machine::{
 };
 use alan_agent_protocol::Submission;
 use anyhow::{Context, Result};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -26,6 +25,8 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+#[path = "engine_control_plane.rs"]
+mod control_plane;
 #[path = "engine_directory_controls.rs"]
 mod directory_controls;
 #[path = "engine_model_controls.rs"]
@@ -36,10 +37,9 @@ mod model_status;
 mod queue_controls;
 #[path = "engine_session_controls.rs"]
 mod session_controls;
-use queue_controls::{
-    push_submission_ahead_of_deferred, requeue_leftover_inband_submissions,
-    should_requeue_deferred_action,
-};
+use super::controller::RuntimeStartupMetadata;
+use control_plane::{AgentMachineLaunchContext, initialize_agent_machine};
+use queue_controls::{push_submission_ahead_of_deferred, should_requeue_deferred_action};
 
 #[path = "engine_monitor.rs"]
 mod monitor;
@@ -62,11 +62,11 @@ async fn read_pending_namespace_resume_submission(
     }
 }
 
-async fn read_pending_namespace_submission(
+async fn read_pending_namespace_event(
     namespace: &NamespaceAgentFiles,
-) -> Option<Result<Submission>> {
-    match namespace.read_next_runtime_submission().await {
-        Ok(Some(submission)) => Some(Ok(submission)),
+) -> Option<Result<super::transition::RuntimeControlEvent>> {
+    match namespace.read_next_runtime_event().await {
+        Ok(Some(event)) => Some(Ok(event)),
         Ok(None) => None,
         Err(err) => Some(Err(err)),
     }
@@ -89,6 +89,7 @@ struct RuntimeSubmissionQueues {
     directory_publication_retry: std::time::Instant,
     model_process_path: String,
     model_status: tokio::sync::Mutex<alan_agent_protocol::UiModelSnapshot>,
+    ctl_correlations: HashMap<String, VecDeque<super::transition::CtlCorrelation>>,
 }
 
 impl Default for RuntimeSubmissionQueues {
@@ -111,6 +112,7 @@ impl RuntimeSubmissionQueues {
             directory_publication_retry: std::time::Instant::now(),
             model_process_path: String::new(),
             model_status: Default::default(),
+            ctl_correlations: HashMap::new(),
         }
     }
 
@@ -142,150 +144,10 @@ impl RuntimeSubmissionQueues {
             submission,
         );
     }
-
-    async fn admit_during_submission(
-        &mut self,
-        mut incoming: Submission,
-        active_intent: alan_agent_protocol::InputIntent,
-        accepts_inband: bool,
-    ) {
-        if self
-            .outer_queue
-            .lock()
-            .expect("input queue poisoned")
-            .settled_ids
-            .contains(&incoming.id)
-        {
-            return;
-        }
-        // Commands have no Agent generation to steer. Preserve the input as
-        // ordinary follow-up work, including while command approval is pending.
-        if active_intent == alan_agent_protocol::InputIntent::Command
-            && incoming.intent != alan_agent_protocol::InputIntent::Command
-            && let alan_agent_protocol::Op::Input { mode, .. } = &mut incoming.op
-            && *mode == alan_agent_protocol::InputMode::Steer
-        {
-            *mode = alan_agent_protocol::InputMode::FollowUp;
-        }
-        // Journal the payload actually accepted by the scheduler, not the raw request.
-        match self.admit_input(&incoming).await {
-            Ok(crate::agent_machine::input_queue::AdmissionDisposition::AlreadyAdmitted) => return,
-            Ok(_) => {}
-            Err(error) => {
-                self.reject_admission(&incoming, &error).await;
-                return;
-            }
-        }
-        match self.reject_incompatible_steer(&incoming).await {
-            Ok(true) => return,
-            Err(error) => {
-                self.retain_durable_failure(&incoming, &error).await;
-                return;
-            }
-            Ok(false) => {}
-        }
-        if accepts_inband
-            && is_turn_inband_submission(&incoming)
-            && self.active_turn_broker.push(incoming.clone()).await
-        {
-            return;
-        }
-        self.push_outer_submission(incoming);
-    }
-
-    async fn requeue_active_turn_leftovers(&mut self, machine: &mut AgentMachine) -> usize {
-        requeue_leftover_inband_submissions(&self.active_turn_broker, machine, &self.outer_queue)
-            .await
-    }
-}
-
-struct AgentMachineStartupOutcome {
-    machine: AgentMachine,
-    metadata: RuntimeStartupMetadata,
 }
 
 fn best_effort_durability_warning(err: &anyhow::Error) -> String {
     format!("AgentMachine is running without persistent recorder; using in-memory mode: {err}")
-}
-
-struct AgentMachineLaunchContext<'a> {
-    process_path: &'a str,
-    agent_path: &'a str,
-    model: &'a str,
-}
-
-async fn initialize_agent_machine(
-    launch: AgentMachineLaunchContext<'_>,
-    recovery_rollout_path: Option<&std::path::PathBuf>,
-    rollouts_dir: Option<&std::path::PathBuf>,
-    durability_required: bool,
-    rollout_cwd: Option<&std::path::Path>,
-    request_controls: crate::ResolvedRequestControls,
-) -> anyhow::Result<AgentMachineStartupOutcome> {
-    let mut warnings = Vec::new();
-    let reasoning_effort = request_controls.reasoning_effort();
-
-    let machine = if let Some(path) = recovery_rollout_path {
-        let (machine, durability_error) = AgentMachine::load_from_rollout_with_recorder_cwd(
-            path,
-            launch.process_path,
-            launch.model,
-            rollouts_dir.map(|dir| dir.as_path()),
-            rollout_cwd,
-            reasoning_effort,
-            durability_required,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to recover selected Agent Machine rollout {}",
-                path.display()
-            )
-        })?;
-        if let Some(error) = durability_error {
-            warnings.push(best_effort_durability_warning(&error));
-        }
-        machine
-    } else {
-        match AgentMachine::new_with_recorder_options(
-            launch.process_path,
-            launch.model,
-            rollouts_dir.map(|dir| dir.as_path()),
-            rollout_cwd,
-            reasoning_effort,
-        )
-        .await
-        {
-            Ok(machine) => machine,
-            Err(err) => {
-                if durability_required {
-                    return Err(anyhow::anyhow!(
-                        "Strict durability required: failed to create persistent machine: {}",
-                        err
-                    ));
-                }
-
-                warn!(error = %err, "Failed to create persistent machine; using in-memory machine");
-                warnings.push(best_effort_durability_warning(&err));
-                AgentMachine::new()
-            }
-        }
-    };
-
-    let mut metadata = RuntimeStartupMetadata::ready(
-        launch.process_path.to_string(),
-        launch.agent_path.to_string(),
-        machine.rollout_id().map(str::to_string),
-        machine.rollout_path().cloned(),
-        AgentMachineDurabilityState {
-            durable: machine.is_durable(),
-            required: durability_required,
-        },
-        request_controls,
-        warnings,
-    );
-    metadata.evaluation_observation = machine.evaluation_observation.clone();
-    Ok(AgentMachineStartupOutcome { metadata, machine })
 }
 
 /// Start Agent Execution Engine over an already-assembled Process namespace.
@@ -537,18 +399,20 @@ fn spawn_with_prepared_runtime_environment(
         }
         let _ = ready_tx.send(Ok(startup.metadata));
 
-        let mut namespace_ready = VecDeque::new();
+        let mut namespace_ready: VecDeque<Result<super::transition::RuntimeControlEvent>> =
+            VecDeque::new();
         let mut namespace_batch_admitted = false;
+        let mut unsettled_work = false;
         loop {
             queues.publish_directory_actions(&state.agent_files()).await;
             queues.observe_budget_wait_model(&state);
             queues.observe_models().await;
             super::queue_publication::observe(&queues.outer_queue).await;
             if !shutdown_requested && !namespace_batch_admitted {
-                namespace_ready = match state.agent_files().read_ready_runtime_submissions().await {
-                    Ok(ready) => ready.into(),
-                    Err(error) => VecDeque::from([Err(error)]),
-                };
+                match state.agent_files().read_ready_runtime_events().await {
+                    Ok(ready) => namespace_ready.extend(ready),
+                    Err(error) => namespace_ready.push_back(Err(error)),
+                }
                 namespace_batch_admitted = true;
             }
             let mut from_queue = false;
@@ -556,7 +420,22 @@ fn spawn_with_prepared_runtime_environment(
                 queues.pop_outer_deferred()
             } else if let Some(namespace_control) = namespace_ready.pop_front() {
                 match namespace_control {
-                    Ok(submission) => Some(QueuedRuntimeItem::Submission(submission)),
+                    Ok(super::transition::RuntimeControlEvent::Submission(submission, corr)) => {
+                        if let Some(corr) = corr {
+                            queues.register_ctl_correlation(&submission.id, corr);
+                        }
+                        Some(QueuedRuntimeItem::Submission(submission))
+                    }
+                    Ok(super::transition::RuntimeControlEvent::ImmediateControlFailure(
+                        ui_event,
+                    )) => {
+                        control_plane::emit_immediate_control_failure(
+                            &state.agent_files(),
+                            ui_event,
+                        )
+                        .await;
+                        continue;
+                    }
                     Err(err) => {
                         error!(
                             error = %format!("{err:#}"),
@@ -591,14 +470,30 @@ fn spawn_with_prepared_runtime_environment(
             } else if submissions_closed {
                 None
             } else {
+                control_plane::maybe_emit_agent_settled(
+                    &state,
+                    &queues,
+                    namespace_ready.is_empty(),
+                    &mut unsettled_work,
+                )
+                .await;
                 namespace_batch_admitted = false;
                 let namespace_control = state.agent_files();
                 let poll_pending_namespace_response = state.machine.has_pending_interaction();
                 tokio::select! {
                     submission = sub_rx.recv() => submission.map(QueuedRuntimeItem::Submission),
                     _ = tokio::time::sleep(NAMESPACE_PENDING_RESPONSE_POLL_INTERVAL) => {
-                        match read_pending_namespace_submission(&namespace_control).await {
-                            Some(Ok(submission)) => Some(QueuedRuntimeItem::Submission(submission)),
+                        match read_pending_namespace_event(&namespace_control).await {
+                            Some(Ok(super::transition::RuntimeControlEvent::Submission(submission, corr))) => {
+                                if let Some(corr) = corr {
+                                    queues.register_ctl_correlation(&submission.id, corr);
+                                }
+                                Some(QueuedRuntimeItem::Submission(submission))
+                            }
+                            Some(Ok(super::transition::RuntimeControlEvent::ImmediateControlFailure(ui_event))) => {
+                                control_plane::emit_immediate_control_failure(&namespace_control, ui_event).await;
+                                None
+                            }
                             Some(Err(err)) => {
                                 error!(
                                     error = %format!("{err:#}"),
@@ -661,6 +556,10 @@ fn spawn_with_prepared_runtime_environment(
                     ))
                     .await
                     {
+                        if matches!(submission.op, alan_agent_protocol::Op::ResetSession) {
+                            unsettled_work = true;
+                            namespace_batch_admitted = false;
+                        }
                         continue;
                     }
                     if queues
@@ -670,6 +569,14 @@ fn spawn_with_prepared_runtime_environment(
                         .settled_ids
                         .contains(&submission.id)
                     {
+                        queues
+                            .emit_ctl_result(
+                                &state.agent_files(),
+                                &submission.id,
+                                false,
+                                Some("submission already settled".to_owned()),
+                            )
+                            .await;
                         continue;
                     }
                     match queues.admit_input(&submission).await {
@@ -678,6 +585,16 @@ fn spawn_with_prepared_runtime_environment(
                         Ok(_) => {}
                         Err(error) => {
                             queues.reject_admission(&submission, &error).await;
+                            queues
+                                .emit_ctl_result(
+                                    &state.agent_files(),
+                                    &submission.id,
+                                    false,
+                                    Some(error.to_string()),
+                                )
+                                .await;
+                            unsettled_work = true;
+                            namespace_batch_admitted = false;
                             continue;
                         }
                     }
@@ -702,6 +619,8 @@ fn spawn_with_prepared_runtime_environment(
                                 warn!(%error, "Failed to publish queue activity");
                             }
                         }
+                        unsettled_work = true;
+                        namespace_batch_admitted = false;
                         continue;
                     }
                     if matches!(
@@ -737,6 +656,16 @@ fn spawn_with_prepared_runtime_environment(
                                 "Captured callable unavailable; input excluded without execution.",
                             )
                             .await;
+                        queues
+                            .emit_ctl_result(
+                                &state.agent_files(),
+                                &submission.id,
+                                false,
+                                Some(error.to_string()),
+                            )
+                            .await;
+                        unsettled_work = true;
+                        namespace_batch_admitted = false;
                         continue;
                     }
                     if matches!(
@@ -747,14 +676,28 @@ fn spawn_with_prepared_runtime_environment(
                         }
                     ) && !state.machine.is_turn_active()
                     {
-                        queues.fail_accepted_input(
-                            &submission,
-                            &anyhow::anyhow!("orphan steering input"),
-                            "Steer requires active generation-capable work; input excluded without execution.",
-                        ).await;
+                        let reason = "Steer requires active generation-capable work; input excluded without execution.";
+                        queues
+                            .fail_accepted_input(
+                                &submission,
+                                &anyhow::anyhow!("orphan steering input"),
+                                reason,
+                            )
+                            .await;
+                        queues
+                            .emit_ctl_result(
+                                &state.agent_files(),
+                                &submission.id,
+                                false,
+                                Some(reason.to_owned()),
+                            )
+                            .await;
+                        unsettled_work = true;
+                        namespace_batch_admitted = false;
                         continue;
                     }
                     debug!(?submission.id, "Received submission");
+                    let active_submission_id = submission.id.clone();
                     let accepts_inband = accepts_inband_submissions(&submission.op);
                     let active_intent = submission.intent;
 
@@ -797,11 +740,7 @@ fn spawn_with_prepared_runtime_environment(
                                     }
                                 }
                                 _ = tokio::time::sleep(NAMESPACE_PENDING_RESPONSE_POLL_INTERVAL) => {
-                                    let ready = match namespace_control.read_ready_runtime_submissions().await {
-                                        Ok(ready) => ready,
-                                        Err(error) => vec![Err(error)],
-                                    };
-                                    for event in ready {
+                                    for event in queues.read_ready_namespace_submissions(&namespace_control).await {
                                         match event {
                                             Ok(incoming) => {
                                                 // A machine/ctl interrupt must cancel the
@@ -878,6 +817,15 @@ fn spawn_with_prepared_runtime_environment(
                         .await;
                     }
                     queues
+                        .emit_ctl_result_for_outcome(
+                            &namespace_heartbeat,
+                            &active_submission_id,
+                            &outcome.result,
+                        )
+                        .await;
+                    unsettled_work = true;
+                    namespace_batch_admitted = false;
+                    queues
                         .outer_queue
                         .lock()
                         .expect("input queue poisoned")
@@ -921,11 +869,7 @@ fn spawn_with_prepared_runtime_environment(
                                     }
                                 }
                                 _ = tokio::time::sleep(NAMESPACE_PENDING_RESPONSE_POLL_INTERVAL) => {
-                                    let ready = match namespace_control.read_ready_runtime_submissions().await {
-                                        Ok(ready) => ready,
-                                        Err(error) => vec![Err(error)],
-                                    };
-                                    for event in ready {
+                                    for event in queues.read_ready_namespace_submissions(&namespace_control).await {
                                         match event {
                                             Ok(incoming) => {
                                                 // Mirror the sub_rx arm: a machine/ctl
@@ -961,6 +905,8 @@ fn spawn_with_prepared_runtime_environment(
                     if should_requeue_deferred_action(requeue_if_cancelled, exit) {
                         queues.push_outer_deferred(action_for_requeue);
                     }
+                    unsettled_work = true;
+                    namespace_batch_admitted = false;
                 }
             }
         }

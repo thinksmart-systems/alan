@@ -159,15 +159,30 @@ impl RuntimeSubmissionQueues {
             status
         };
         self.observe_models().await;
-        if let Some(environment) = &self.environment {
+        if let Some(files) = self
+            .environment
+            .as_ref()
+            .map(|environment| environment.agent_files())
+        {
+            let detail = (status == UiInputStatus::Failed).then(|| {
+                "Model selection not installed; Connection validation or persistence failed."
+                    .to_owned()
+            });
             let event = alan_agent_protocol::UiEvent::InputCompleted {
                 submission_ids: vec![input.id.clone()],
                 status,
-                error: (status == UiInputStatus::Failed).then(|| "Model selection not installed; Connection validation or persistence failed.".to_owned()),
+                error: detail.clone(),
             };
-            if let Err(error) = environment.agent_files().append_ui_event(&event).await {
+            if let Err(error) = files.append_ui_event(&event).await {
                 warn!(%error, "selection settlement publication failed");
             }
+            self.emit_ctl_result(
+                &files,
+                &input.id,
+                status == UiInputStatus::Completed,
+                detail.or_else(|| Some(format!("selected model {model}"))),
+            )
+            .await;
         }
         true
     }

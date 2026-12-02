@@ -111,7 +111,7 @@ mod man_view;
 mod stdio_completion;
 mod stdio_json;
 mod stdio_runner;
-pub use stdio_json::{StdioTaskOptions, run_stdio_task_with_options};
+pub use stdio_json::{StdioTaskOptions, YIELD_EXIT_CODE, run_stdio_task_with_options};
 pub use stdio_runner::run_stdio_task;
 use stdio_runner::{CommandOutput, StdioTaskSnapshot, StdioTaskWaitContext};
 #[cfg(test)]

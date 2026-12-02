@@ -27,9 +27,10 @@ pub use cow_workspaces::{
     WorkspaceRef,
 };
 pub use embed::{
-    AgentSessionHandle, EmbedEvent, EmbedEventStream, EmbeddedAlan, EmbeddedConfig, HookDecision,
-    HostMountAccess, HostMountGrantRecord, LlmSource, RootAgentClient, SessionOptions,
-    SharedLlmProvider, StorageMode, SystemPromptMode, ToolPolicyHook,
+    AgentSessionHandle, ContentPart, EmbedEvent, EmbedEventStream, EmbeddedAlan, EmbeddedConfig,
+    HookDecision, HostMountAccess, HostMountGrantRecord, InputIntent, InputMode, LlmSource,
+    RootAgentClient, SessionOptions, SharedLlmProvider, StorageMode, SystemPromptMode,
+    ToolPolicyHook,
 };
 pub use host_mounts::saved_grants::{
     SavedGitPushRule, SavedProjectGrantRecord, SavedProjectGrantStore,

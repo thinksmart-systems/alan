@@ -75,6 +75,7 @@ rollback  roll back to the previous checkpoint
 interrupt stop the current turn; the agent process stays alive
 owner-work-v1 {\"id\":\"UUID\",\"request\":{...}} explicitly submit bounded read-only source-owner work through the ordinary queue
 project-cwd-v1 {\"id\":\"UUID\",\"path\":\"/absolute/namespace/path\"} select Process cwd only while settled; queued work stays paused. Engine validates the selector and current authority.
+ctl-v1 {\"id\":\"...\",\"command\":\"...\"} run any machine/ctl command with a correlation id and emit ControlResult on machine/ui/events
 ";
 const ACTIONS_HELP: &str = "\
 # actions — Tool effect records and durable evidence.
