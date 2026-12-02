@@ -498,3 +498,83 @@ async fn api_key_opencode_active_secondary_model_resolves_from_cache_and_repairs
         "warm boot must resolve active model driver from disk cache: {warm_caps}"
     );
 }
+
+#[tokio::test]
+async fn custom_gateway_urls_never_fall_back_to_public_vendor_endpoints_on_driver_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    add_profile(
+        &mut connections,
+        "gw-openai",
+        None,
+        CredentialKind::SecretString,
+    );
+    connections
+        .profiles
+        .get_mut("gw-openai")
+        .unwrap()
+        .settings
+        .insert("base_url".into(), "https://proxy.example/openai".into());
+
+    add_profile(
+        &mut connections,
+        "gw-commandcode",
+        Some(ProviderPreset::CommandCode),
+        CredentialKind::SecretString,
+    );
+    connections
+        .profiles
+        .get_mut("gw-commandcode")
+        .unwrap()
+        .settings
+        .insert("base_url".into(), "https://proxy.example/custom".into());
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let factory = Arc::new(CatalogFactory::default());
+    *factory.models.lock().unwrap() = Some(vec![
+        ProviderModel {
+            driver: Some(ProtocolDriver::OpenAiResponses),
+            ..model("gpt-responses")
+        },
+        ProviderModel {
+            driver: Some(ProtocolDriver::AnthropicMessages),
+            ..model("claude-sonnet-5")
+        },
+    ]);
+    let service = attach(&bindings, factory).await;
+    service.wait_for_catalog_discovery().await;
+
+    // 1. Custom OpenAI-compatible gateway without `/v1` suffix preserves its configured URL
+    // rather than falling back to https://api.openai.com/v1.
+    let responses = authority(&service, "gw-openai")
+        .capture(Some("gpt-responses"))
+        .await
+        .unwrap();
+    assert_eq!(responses.config.llm_provider, ProviderId::OpenAiResponses);
+    assert_eq!(
+        responses.config.openai_responses_base_url,
+        "https://proxy.example/openai"
+    );
+
+    // 2. Ambiguous custom path on CommandCode must reject/filter secondary Anthropic driver rather
+    // than falling back to https://api.commandcode.ai/provider.
+    let cc_catalog = authority(&service, "gw-commandcode")
+        .catalog()
+        .await
+        .unwrap();
+    let cc_models = cc_catalog["models"].as_array().unwrap();
+    assert!(
+        !cc_models
+            .iter()
+            .any(|entry| entry["model"] == "claude-sonnet-5"),
+        "ambiguous custom base URL must filter incompatible secondary driver: {cc_models:?}"
+    );
+    let claude = authority(&service, "gw-commandcode")
+        .capture(Some("claude-sonnet-5"))
+        .await;
+    assert!(
+        claude.is_err(),
+        "ambiguous custom base URL must not capture via public commandcode endpoint"
+    );
+}
