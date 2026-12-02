@@ -1,6 +1,6 @@
 use super::*;
 use alan_auth::{AuthStorage, StoredOpencodeAuth};
-use alan_service_manager::{CredentialKind, RoleTarget};
+use alan_service_manager::RoleTarget;
 use chrono::DateTime;
 use reqwest::Url;
 use serde_json::json;
@@ -141,6 +141,9 @@ async fn opencode_device_reauthentication_preserves_existing_profile_settings() 
         )
         .await
         .unwrap();
+        let (_, mut metadata) = connection_metadata_at(&bindings).await.unwrap();
+        metadata.default_profile = None;
+        metadata.save_to_path(&bindings.metadata_path).unwrap();
 
         let flow = OpenCodeLogin::prepare_at(
             bindings.clone(),
@@ -159,11 +162,12 @@ async fn opencode_device_reauthentication_preserves_existing_profile_settings() 
         storage
             .upsert_opencode_auth(&new_id, grant.clone())
             .unwrap();
-        let (saved_profile, saved_model) = flow.save().await.unwrap();
+        let (saved_profile, saved_model) = flow.save_with_default(false).await.unwrap();
         assert_eq!(saved_profile, profile);
         assert_eq!(saved_model.as_deref(), Some("custom-model"));
 
         let (_, metadata) = connection_metadata_at(&bindings).await.unwrap();
+        assert_eq!(metadata.default_profile, None);
         let resolved = metadata.resolve_profile(Some(&profile)).unwrap();
         assert_eq!(resolved.settings, settings);
         assert_eq!(resolved.credential_kind, CredentialKind::ManagedOauth);
@@ -174,12 +178,11 @@ async fn opencode_device_reauthentication_preserves_existing_profile_settings() 
 }
 
 #[tokio::test]
-async fn opencode_device_code_can_publish_the_polled_grant() {
+async fn opencode_device_login_publishes_a_replacement_grant_after_logout() {
     let temp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let console = format!("http://{}/console", listener.local_addr().unwrap());
     let verification_url = format!("{console}/device");
-    let expected_url = verification_url.clone();
     let server = tokio::spawn(async move {
         for (path, response) in [
             (
@@ -222,29 +225,46 @@ async fn opencode_device_code_can_publish_the_polled_grant() {
         }
     });
     let auth_path = temp.path().join("auth.json");
+    let storage = AuthStorage::new(auth_path.clone()).unwrap();
+    let bindings = bindings(temp.path());
     let login = ApiKeyLoginPreset::from_name("opencode_go").unwrap();
-    let flow = OpenCodeLogin::prepare_at(
-        bindings(temp.path()),
-        login,
-        Some("device-work"),
+    let profile = "device-work";
+    let old_id = "old-grant";
+    let mut settings = login.settings().unwrap();
+    settings.insert("model".into(), "custom-model".into());
+    settings.insert("base_url".into(), "https://opencode.ai/custom/v1".into());
+    persist_profile(
+        connection_metadata_at(&bindings).await.unwrap(),
+        profile,
+        COMPATIBLE_PROVIDER,
+        Some(old_id),
+        None,
+        settings.clone(),
         false,
-        OpenCodeAuthConfig::with_storage_path(auth_path.clone()).with_console_url(console),
     )
     .await
     .unwrap();
-    let pending = flow.manager.start_device_login().await.unwrap();
-    assert_eq!(pending.verification_url, expected_url);
-    assert_eq!(pending.user_code, "TEST-CODE");
-    flow.manager.poll_device_login(&pending).await.unwrap();
-    let id = flow.credential_id.clone();
-    flow.save().await.unwrap();
-    let auth = AuthStorage::new(auth_path)
-        .unwrap()
-        .opencode_auth(&id)
-        .unwrap()
+    storage
+        .upsert_opencode_auth(old_id, stored_grant())
         .unwrap();
+    let config = OpenCodeAuthConfig::with_storage_path(auth_path).with_console_url(console);
+    let old_manager = OpenCodeAuthManager::with_credential_id(config.clone(), old_id).unwrap();
+    assert!(old_manager.logout().await.unwrap());
+    assert!(storage.opencode_auth(old_id).unwrap().is_none());
+
+    let flow = OpenCodeLogin::prepare_at(bindings.clone(), login, Some(profile), true, config)
+        .await
+        .unwrap();
+    let id = flow.reauthenticate(false).await.unwrap();
+    let auth = storage.opencode_auth(&id).unwrap().unwrap();
     assert_eq!(auth.access_token, "access-test");
     assert_eq!(auth.org_id.as_deref(), Some("test-org"));
+    assert!(storage.opencode_auth(old_id).unwrap().is_none());
+    let (_, metadata) = connection_metadata_at(&bindings).await.unwrap();
+    let resolved = metadata.resolve_profile(Some(profile)).unwrap();
+    assert_eq!(resolved.credential_id.as_deref(), Some(id.as_str()));
+    assert_eq!(resolved.credential_kind, CredentialKind::ManagedOauth);
+    assert_eq!(resolved.settings, settings);
     server.await.unwrap();
 }
 

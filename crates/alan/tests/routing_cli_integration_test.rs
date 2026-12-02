@@ -9,17 +9,20 @@ fn detected_data_dir(home: &Path, xdg_data: &Path) -> PathBuf {
     }
 }
 
-fn alan(home: &Path, xdg_data: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_alan"))
+fn alan_command(home: &Path, xdg_data: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_alan"));
+    command
         .env("HOME", home)
         .env("XDG_DATA_HOME", xdg_data)
         .env_remove("ALAN_CONFIG_PATH")
         .env_remove("ALAN_INSTALL_CHANNEL")
         .env_remove("ALAN_NATIVE_CONNECTION_REQUEST_ID")
-        .env_remove("ALAN_INSTANCE_RUNTIME_DIR")
-        .args(args)
-        .output()
-        .unwrap()
+        .env_remove("ALAN_INSTANCE_RUNTIME_DIR");
+    command
+}
+
+fn alan(home: &Path, xdg_data: &Path, args: &[&str]) -> Output {
+    alan_command(home, xdg_data).args(args).output().unwrap()
 }
 
 fn ok(home: &Path, xdg_data: &Path, args: &[&str]) -> String {
@@ -580,6 +583,73 @@ async fn account_and_connection_logout_remove_only_the_referenced_managed_openco
         .unwrap()
         .unwrap();
     assert_eq!(metadata.profiles.len(), 2);
+}
+
+#[test]
+fn opencode_login_dispatches_to_device_oauth_or_secret_entry_by_credential_kind() {
+    use std::fs::File;
+
+    let (temp, home, xdg, _) = fixture();
+    let (bindings, auth) = seed_managed_opencode_accounts(&home, &xdg);
+    let data = detected_data_dir(&home, &xdg);
+    let host = alan_os_host::HostStorePaths::from_data_dir(&data).unwrap();
+    let secrets = alan_os_host::SecretStore::from_directory(&host.credentials).unwrap();
+    let stdin_file = temp.path().join("login-input");
+    std::fs::write(&stdin_file, "test-api-key\n").unwrap();
+
+    ok(&home, &xdg, &["account", "logout", "zen-work"]);
+    let metadata = || {
+        bindings
+            .inspect()
+            .unwrap()
+            .read_metadata()
+            .unwrap()
+            .unwrap()
+    };
+    let before = metadata();
+    for (command, profile, grant) in [
+        ("account", "zen-work", "zen-grant"),
+        ("connection", "go-work", "go-grant"),
+    ] {
+        // Stop the real Console request at a loopback proxy without a listening port.
+        let output = alan_command(&home, &xdg)
+            .args([command, "login", profile, "--no-browser"])
+            .env("HTTPS_PROXY", "http://127.0.0.1:0")
+            .env("https_proxy", "http://127.0.0.1:0")
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .stdin(File::open(&stdin_file).unwrap())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("OpenCode Console request failed"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("/auth/device/code"), "{stderr}");
+        assert_eq!(secrets.load(grant).unwrap(), None);
+    }
+    assert_eq!(metadata(), before);
+    assert_eq!(auth.opencode_auth("zen-grant").unwrap(), None);
+    assert!(auth.opencode_auth("go-grant").unwrap().is_some());
+
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "opencode_go", "--account", "key-work"],
+    );
+    let output = alan_command(&home, &xdg)
+        .args(["account", "login", "key-work", "--no-browser"])
+        .stdin(File::open(&stdin_file).unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        secrets.load("key-work").unwrap().as_deref(),
+        Some("test-api-key")
+    );
+    assert_eq!(auth.opencode_auth("key-work").unwrap(), None);
 }
 
 fn seed_managed_opencode_accounts(

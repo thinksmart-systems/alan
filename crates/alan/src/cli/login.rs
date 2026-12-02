@@ -330,7 +330,7 @@ async fn login_openai_command(profile_id: &str) -> Result<()> {
     let request_id = request_native(&stores, profile_id, "secret_entry").await?;
     secret_store(&stores)?.save(&cred_id, &api_key)?;
     respond_native(
-        &stores,
+        &stores.shell,
         &request_id,
         Some(format!("host-credential-store:{cred_id}")),
         "ready",
@@ -402,7 +402,7 @@ pub(super) async fn login_openrouter_into_profile(
 
     secret_store(stores)?.save(&credential_id, &success.api_key)?;
     respond_native(
-        stores,
+        &stores.shell,
         &request_id,
         Some(format!("host-credential-store:{credential_id}")),
         "ready",
@@ -451,7 +451,7 @@ pub(super) async fn login_vertex_into_profile(
         save_connections(stores, connections).await?;
     }
     respond_native(
-        stores,
+        &stores.shell,
         &request_id,
         managed.then(|| format!("host-managed-auth:{credential_id}")),
         "ready",

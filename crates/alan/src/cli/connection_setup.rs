@@ -363,6 +363,7 @@ fn prepare_profile(
         }
     }
 
+    let new_profile = !connections.profiles.contains_key(profile_id);
     let now = Utc::now();
     if let Some(existing) = connections.profiles.get_mut(profile_id) {
         anyhow::ensure!(
@@ -396,7 +397,9 @@ fn prepare_profile(
         );
     }
 
-    if set_default || (connections.default_profile.is_none() && provider.supports_generation()) {
+    if set_default
+        || (new_profile && connections.default_profile.is_none() && provider.supports_generation())
+    {
         connections.default_profile = Some(profile_id.to_string());
     }
 

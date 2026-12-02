@@ -290,12 +290,20 @@ impl crate::connection::ConnectionService {
                     let result = match command {
                         Some(RuntimeCommand::Reload) => service.reload_connections().await,
                         Some(RuntimeCommand::RefreshQuota(account)) => {
-                            service.refresh_quotas(Some(&account), false).await
+                            service
+                                .refresh_quotas(Some(&account), false, HttpQuotaProbe::for_preset)
+                                .await
                         }
                         Some(RuntimeCommand::RefreshAllQuotas) => {
-                            service.refresh_quotas(None, false).await
+                            service
+                                .refresh_quotas(None, false, HttpQuotaProbe::for_preset)
+                                .await
                         }
-                        None => service.refresh_quotas(None, true).await,
+                        None => {
+                            service
+                                .refresh_quotas(None, true, HttpQuotaProbe::for_preset)
+                                .await
+                        }
                     };
                     if let Err(error) = result {
                         tracing::warn!(%error, "Connection control command failed");
@@ -341,7 +349,12 @@ impl crate::connection::ConnectionService {
         Ok(())
     }
 
-    async fn refresh_quotas(&self, requested: Option<&str>, automatic: bool) -> Result<()> {
+    async fn refresh_quotas<P: QuotaProbe>(
+        &self,
+        requested: Option<&str>,
+        automatic: bool,
+        make_probe: impl Fn(ProviderPreset) -> P,
+    ) -> Result<()> {
         let connections = self.metadata();
         let packages = self.package_service();
         let (factory, live) = {
@@ -380,7 +393,7 @@ impl crate::connection::ConnectionService {
                     )
                     .await
                 },
-                HttpQuotaProbe::for_preset,
+                &make_probe,
             )
             .await?
                 && self.metadata().profiles.get(account) == Some(profile)
@@ -414,6 +427,23 @@ pub async fn probe_and_persist_account_quotas_with_managed_auth(
     managed_auth: Option<&Path>,
     resolve_secret: impl Fn(&str) -> Result<Option<String>> + Send + Sync,
 ) -> Result<()> {
+    probe_and_persist_quotas(
+        bindings,
+        account,
+        managed_auth,
+        resolve_secret,
+        HttpQuotaProbe::for_preset,
+    )
+    .await
+}
+
+async fn probe_and_persist_quotas<P: QuotaProbe>(
+    bindings: &ConnectionStoreBindings,
+    account: Option<&str>,
+    managed_auth: Option<&Path>,
+    resolve_secret: impl Fn(&str) -> Result<Option<String>> + Send + Sync,
+    make_probe: impl Fn(ProviderPreset) -> P,
+) -> Result<()> {
     let connections = bindings.inspect()?.read_metadata()?.unwrap_or_default();
     if let Some(account) = account {
         ensure!(
@@ -435,7 +465,7 @@ pub async fn probe_and_persist_account_quotas_with_managed_auth(
                 resolve_account_quota_credential(&resolved, preset, managed_auth, &resolve_secret)
                     .await
             },
-            HttpQuotaProbe::for_preset,
+            &make_probe,
         )
         .await?
         {
@@ -462,7 +492,14 @@ async fn resolve_account_quota_credential(
                 ProviderPreset::OpenCodeGo | ProviderPreset::OpenCodeZen
             ) && let Some(path) = managed_auth =>
         {
-            alan_llm::resolve_opencode_oauth_access_token(Some(path.to_path_buf()), id).await
+            match alan_llm::resolve_opencode_oauth_access_token(Some(path.to_path_buf()), id).await
+            {
+                Ok(credential) => Ok(credential),
+                Err(error) => {
+                    tracing::debug!(preset = preset.as_str(), %error, "OpenCode quota credential unavailable");
+                    Ok(None)
+                }
+            }
         }
         _ => Ok(None),
     }
@@ -503,10 +540,21 @@ async fn probe_account_quota<P: QuotaProbe>(
         });
     if let (Some(endpoint), Some(usage)) = (endpoint, strategy.usage_url())
         && same_quota_origin(endpoint, usage)
-        && let Some(credential) = resolve_credential(preset).await?
-        && !credential.trim().is_empty()
     {
-        return Ok(Some(make_probe(preset).probe(Some(&credential)).await));
+        match resolve_credential(preset).await {
+            Ok(Some(credential)) if !credential.trim().is_empty() => {
+                return Ok(Some(make_probe(preset).probe(Some(&credential)).await));
+            }
+            Err(_) => {
+                // Host secret resolvers can return arbitrary error text.
+                tracing::debug!(
+                    account,
+                    preset = preset.as_str(),
+                    "Quota credential resolution failed"
+                );
+            }
+            Ok(_) => {}
+        }
     }
     Ok((!automatic).then(|| match strategy {
         PresetQuotaStrategy::Active { .. } => AccountQuotaSnapshot::unavailable(preset),

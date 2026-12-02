@@ -3,6 +3,7 @@ use alan_auth::opencode::{OpenCodeAuthConfig, OpenCodeAuthManager};
 use alan_auth::{BrowserLoginOptions, ChatgptAuthConfig, ChatgptAuthManager};
 
 mod test_connectivity;
+use super::login_providers::{login_managed_opencode, managed_opencode_preset};
 use alan_os_host::{HostStorePaths, SecretStore, SystemStorePaths, apply_profile_to_config};
 use alan_service_manager::{
     ConnectionCredential, ConnectionProfile, ConnectionService, ConnectionsFile, CredentialKind,
@@ -25,11 +26,23 @@ use test_connectivity::verify_connection_connectivity;
 pub const NATIVE_CONNECTION_REQUEST_ENV: &str = "ALAN_NATIVE_CONNECTION_REQUEST_ID";
 
 pub(super) struct ConnectionStores {
-    _installation_access: alan_os_host::installation::InstallationAccess,
+    installation_access: alan_os_host::installation::InstallationAccess,
     pub(super) credentials_dir: PathBuf,
     pub(super) managed_auth: PathBuf,
-    shell: Shell,
+    pub(super) shell: Shell,
     pub(super) expected_metadata: String,
+}
+
+impl ConnectionStores {
+    pub(super) fn into_native_login(
+        self,
+    ) -> (
+        alan_os_host::installation::InstallationAccess,
+        Shell,
+        PathBuf,
+    ) {
+        (self.installation_access, self.shell, self.managed_auth)
+    }
 }
 
 pub(super) async fn load_connections() -> Result<(ConnectionStores, ConnectionsFile)> {
@@ -65,7 +78,7 @@ pub(super) async fn load_connections() -> Result<(ConnectionStores, ConnectionsF
     let connections: ConnectionsFile =
         serde_json::from_slice(&bytes).context("decode Connection Service metadata")?;
     let stores = ConnectionStores {
-        _installation_access: installation_access,
+        installation_access,
         credentials_dir: host.credentials,
         managed_auth: host.managed_auth,
         shell,
@@ -145,13 +158,12 @@ pub(super) async fn request_native(
 }
 
 pub(super) async fn respond_native(
-    stores: &ConnectionStores,
+    shell: &Shell,
     request_id: &str,
     opaque_credential_ref: Option<String>,
     status: &str,
 ) -> Result<()> {
-    stores
-        .shell
+    shell
         .write(
             "/mnt/connections/native-responses",
             &serde_json::to_vec(&serde_json::json!({
@@ -609,7 +621,7 @@ pub async fn run_connection_set_secret(profile_id: &str, value: Option<String>) 
     let request_id = request_native(&stores, profile_id, "secret_entry").await?;
     secret_store(&stores)?.save(&credential_id, &secret)?;
     respond_native(
-        &stores,
+        &stores.shell,
         &request_id,
         Some(format!("host-credential-store:{credential_id}")),
         "ready",
@@ -621,9 +633,12 @@ pub async fn run_connection_set_secret(profile_id: &str, value: Option<String>) 
 
 pub async fn run_connection_login(profile_id: &str, open_browser: bool) -> Result<()> {
     let (mut stores, mut connections) = load_connections().await?;
-    let provider = connection_profile(&connections, profile_id)?.provider;
-    match provider {
-        LlmProvider::Chatgpt => {
+    let profile = connection_profile(&connections, profile_id)?;
+    let provider = profile.provider;
+    let opencode = managed_opencode_preset(&connections, profile_id, profile)?;
+    match (provider, opencode) {
+        (_, Some(login)) => login_managed_opencode(stores, profile_id, login, open_browser).await?,
+        (LlmProvider::Chatgpt, _) => {
             let request_id = request_native(&stores, profile_id, "browser_login").await?;
             let credential_id =
                 oauth_credential_id(connection_profile(&connections, profile_id)?, profile_id)?;
@@ -652,14 +667,14 @@ pub async fn run_connection_login(profile_id: &str, open_browser: bool) -> Resul
                 save_connections(&mut stores, &connections).await?;
             }
             respond_native(
-                &stores,
+                &stores.shell,
                 &request_id,
                 Some(format!("host-managed-auth:{credential_id}")),
                 "ready",
             )
             .await?;
         }
-        LlmProvider::OpenRouter => {
+        (LlmProvider::OpenRouter, _) => {
             super::login::login_openrouter_into_profile(
                 &mut stores,
                 &mut connections,
@@ -668,7 +683,7 @@ pub async fn run_connection_login(profile_id: &str, open_browser: bool) -> Resul
             )
             .await?;
         }
-        LlmProvider::GoogleGeminiGenerateContent => {
+        (LlmProvider::GoogleGeminiGenerateContent, _) => {
             super::login::login_vertex_into_profile(
                 &mut stores,
                 &mut connections,
@@ -677,8 +692,8 @@ pub async fn run_connection_login(profile_id: &str, open_browser: bool) -> Resul
             )
             .await?;
         }
-        other => anyhow::bail!(
-            "login is supported for chatgpt, openrouter, and vertex profiles (found `{}`)",
+        (other, _) => anyhow::bail!(
+            "login is supported for chatgpt, openrouter, vertex, and managed OpenCode profiles (found `{}`)",
             other.as_str()
         ),
     }
@@ -726,7 +741,7 @@ pub async fn run_connection_logout(profile_id: &str) -> Result<()> {
             secret_store(&stores)?.delete(credential_id)?
         }
     };
-    respond_native(&stores, &request_id, None, "logged_out").await?;
+    respond_native(&stores.shell, &request_id, None, "logged_out").await?;
     println!(
         "{}",
         if removed {

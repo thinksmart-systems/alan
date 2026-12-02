@@ -12,6 +12,7 @@ use super::connection::{
     add_connection_profile, connection_profile, display_identifier, load_connections,
     run_connection_add, run_connection_login, run_connection_logout, validated_profile_id,
 };
+use super::login_providers::managed_opencode_preset;
 use alan_agent_engine::LlmProvider;
 use alan_service_manager::{
     CredentialKind, PoolCandidate, PoolFile, ProtocolDriver, ProviderPreset, RoleTarget,
@@ -220,7 +221,10 @@ pub async fn run_account_login(account_id: &str, open_browser: bool) -> Result<(
     let (_, connections) = load_connections().await?;
     let profile = connection_profile(&connections, account_id)?;
     let descriptor = alan_service_manager::ConnectionsFile::profile_descriptor(profile.provider);
-    if descriptor.supports_browser_login || descriptor.supports_device_login {
+    if descriptor.supports_browser_login
+        || descriptor.supports_device_login
+        || managed_opencode_preset(&connections, account_id, profile)?.is_some()
+    {
         run_connection_login(account_id, open_browser).await?;
         println!(
             "Logged in account {} ({}).",

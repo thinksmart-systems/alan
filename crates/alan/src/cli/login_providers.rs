@@ -1,7 +1,10 @@
 //! Guided login for provider presets and the TypeSafe evaluation account.
 
 use super::account::{set_routing_role, store::RoutingStore};
-use super::connection::{display_identifier, prompt_secret_line, validated_profile_id};
+use super::connection::{
+    ConnectionStores, display_identifier, prompt_secret_line, request_native, respond_native,
+    validated_profile_id,
+};
 use super::connection_setup::{
     ApiKeyLoginPreset, connection_metadata_at, env_key, fresh_login_profile_id, persist_profile,
     save_preset_login, secret_login_credential_id,
@@ -13,7 +16,9 @@ use alan_auth::commandcode::{
 };
 use alan_auth::opencode::{OpenCodeAuthConfig, OpenCodeAuthManager, PendingOpenCodeDeviceLogin};
 use alan_os_host::{HostCommandPlane, HostStorePaths, SystemStorePaths};
-use alan_service_manager::{ConnectionStoreBindings, ConnectionsFile};
+use alan_service_manager::{
+    ConnectionProfile, ConnectionStoreBindings, ConnectionsFile, CredentialKind,
+};
 use alan_shell::Shell;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -25,6 +30,66 @@ pub(crate) const TYPESAFE_KEY_PROMPT: &str =
     "Enter your TypeSafe API key from https://console.typesafe.ai/keys.";
 
 const COMPATIBLE_PROVIDER: LlmProvider = LlmProvider::OpenAiChatCompletionsCompatible;
+
+pub(super) fn managed_opencode_preset(
+    connections: &ConnectionsFile,
+    profile_id: &str,
+    profile: &ConnectionProfile,
+) -> Result<Option<ApiKeyLoginPreset>> {
+    if profile.provider != COMPATIBLE_PROVIDER || profile.credential_id.is_none() {
+        return Ok(None);
+    }
+    let resolved = connections.resolve_profile(Some(profile_id))?;
+    if resolved.credential_kind != CredentialKind::ManagedOauth {
+        return Ok(None);
+    }
+    Ok(resolved
+        .settings
+        .get("preset")
+        .and_then(|preset| ApiKeyLoginPreset::from_name(preset))
+        .filter(|preset| preset.is_opencode()))
+}
+
+pub(super) async fn login_managed_opencode(
+    stores: ConnectionStores,
+    profile_id: &str,
+    login: ApiKeyLoginPreset,
+    open_browser: bool,
+) -> Result<()> {
+    let request_id = request_native(&stores, profile_id, "device_login").await?;
+    // Keep the original audit namespace and installation guard across the browser round trip.
+    let (_installation_access, shell, managed_auth) = stores.into_native_login();
+    let result = async {
+        let flow = OpenCodeLogin::prepare(
+            login,
+            Some(profile_id),
+            true,
+            OpenCodeAuthConfig::with_storage_path(managed_auth),
+        )
+        .await?;
+        flow.reauthenticate(open_browser).await
+    }
+    .await;
+    match result {
+        Ok(credential_id) => {
+            // Reloading a changed profile discards its pending native requests.
+            respond_native(
+                &shell,
+                &request_id,
+                Some(format!("host-managed-auth:{credential_id}")),
+                "ready",
+            )
+            .await?;
+            reload_selected_instance().await
+        }
+        Err(error) => {
+            if let Err(response_error) = respond_native(&shell, &request_id, None, "failed").await {
+                tracing::warn!(%response_error, "could not record failed OpenCode login");
+            }
+            Err(error)
+        }
+    }
+}
 
 pub(crate) async fn commandcode_browser_login(
     config: CommandCodeLoginConfig,
@@ -104,6 +169,17 @@ impl OpenCodeLogin {
 
     /// Publish the completed grant through a single optimistic metadata commit.
     pub(crate) async fn save(self) -> Result<(String, Option<String>)> {
+        self.save_with_default(true).await
+    }
+
+    async fn reauthenticate(self, open_browser: bool) -> Result<String> {
+        authenticate_opencode_cli(&self.manager, open_browser).await?;
+        let credential_id = self.credential_id.clone();
+        self.save_with_default(false).await?;
+        Ok(credential_id)
+    }
+
+    async fn save_with_default(self, set_default: bool) -> Result<(String, Option<String>)> {
         let mut settings = self.login.settings()?;
         if let Some(existing) = self.metadata.1.profiles.get(&self.profile) {
             settings.retain(|key, _| !existing.settings.contains_key(key));
@@ -115,7 +191,7 @@ impl OpenCodeLogin {
             Some(&self.credential_id),
             None,
             settings,
-            true,
+            set_default,
         )
         .await;
         match result {
