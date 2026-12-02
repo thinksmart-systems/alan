@@ -1,0 +1,586 @@
+use super::handler::{
+    enforce_posture_ceiling, parse_confined_posture, resolve_granted_cwd, validate_agent_target,
+};
+use super::protocol::{
+    InstanceReadyFrame, encode_lf_jsonl_line, parse_rpc_request, split_lf_frame,
+};
+use super::run_rpc_with_io;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use alan_agent_engine::tools::{Tool, ToolContext, ToolRegistry, ToolResult};
+use alan_agent_engine::{
+    AgentProcessConfig, HookDecision, LlmClient, ToolPolicyHook, TrustPosture,
+};
+use alan_agent_protocol::ToolCapability;
+use alan_llm::{GenerationResponse, MockLlmProvider, TokenUsage, ToolCall};
+use alan_os_host::{
+    AlanOsHost, EmbeddedAlan, EmbeddedConfig, HostBootConfig, HostEndpointPaths, LlmSource,
+    LocalAttachment, SavedProjectGrantStore,
+};
+use alan_service_manager::HostMountAccess;
+use alan_shell::Shell;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::oneshot;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct EchoTool;
+
+impl Tool for EchoTool {
+    fn name(&self) -> &str {
+        "rpc_echo"
+    }
+
+    fn description(&self) -> &str {
+        "Echo payload for RPC action inspection tests"
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "msg": { "type": "string" } },
+            "required": ["msg"],
+            "additionalProperties": false
+        })
+    }
+
+    fn execute(&self, arguments: Value, _context: &ToolContext) -> ToolResult {
+        Box::pin(async move { Ok(json!({ "echoed": arguments })) })
+    }
+}
+
+struct EscalateOnceHook {
+    escalated: AtomicBool,
+}
+
+impl ToolPolicyHook for EscalateOnceHook {
+    fn evaluate(
+        &self,
+        _tool_name: &str,
+        _arguments: &Value,
+        _capability: ToolCapability,
+    ) -> HookDecision {
+        if !self.escalated.swap(true, Ordering::SeqCst) {
+            HookDecision::Escalate("confirm rpc_echo".to_string())
+        } else {
+            HookDecision::Allow
+        }
+    }
+}
+
+struct TestHost {
+    paths: HostEndpointPaths,
+    shell: Shell,
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    _runtime: tempfile::TempDir,
+}
+
+impl TestHost {
+    async fn boot(config: AgentProcessConfig, llm: LlmClient, tools: ToolRegistry) -> Self {
+        let runtime = tempfile::tempdir().unwrap();
+        let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).unwrap();
+        let host = AlanOsHost::boot(HostBootConfig::ephemeral(config, llm, tools), paths.clone())
+            .await
+            .unwrap();
+        let (shutdown, stopped) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            host.serve_until(async move {
+                let _ = stopped.await;
+            })
+            .await
+        });
+        let attachment = LocalAttachment::new(paths.clone()).connect().await.unwrap();
+        Self {
+            paths,
+            shell: Shell::new(attachment.root),
+            shutdown,
+            task,
+            _runtime: runtime,
+        }
+    }
+
+    async fn shutdown(self) {
+        let _ = self.shutdown.send(());
+        tokio::time::timeout(TEST_TIMEOUT, self.task)
+            .await
+            .expect("host shutdown timed out")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+fn mock_text_response(text: &str) -> GenerationResponse {
+    GenerationResponse {
+        content: text.to_string(),
+        thinking: None,
+        thinking_signature: None,
+        redacted_thinking: Vec::new(),
+        tool_calls: Vec::new(),
+        usage: Some(TokenUsage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+            ..Default::default()
+        }),
+        finish_reason: None,
+        warnings: Vec::new(),
+        provider_response_id: None,
+        provider_response_status: None,
+    }
+}
+
+fn mock_tool_response(call_id: &str, name: &str, args: Value) -> GenerationResponse {
+    GenerationResponse {
+        content: String::new(),
+        thinking: None,
+        thinking_signature: None,
+        redacted_thinking: Vec::new(),
+        tool_calls: vec![ToolCall {
+            id: Some(call_id.to_string()),
+            name: name.to_string(),
+            arguments: args,
+        }],
+        usage: None,
+        finish_reason: None,
+        warnings: Vec::new(),
+        provider_response_id: None,
+        provider_response_status: None,
+    }
+}
+
+async fn read_json_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Value {
+    let mut raw = Vec::new();
+    let n = tokio::time::timeout(TEST_TIMEOUT, reader.read_until(b'\n', &mut raw))
+        .await
+        .expect("timed out reading RPC frame")
+        .unwrap();
+    assert!(n > 0, "unexpected EOF on RPC stdout");
+    if raw.last() == Some(&b'\n') {
+        raw.pop();
+    }
+    if raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+    serde_json::from_slice(&raw).unwrap()
+}
+
+fn test_ready_frame(
+    mode: &'static str,
+    runtime_dir: String,
+    socket: String,
+    boot_id: Option<String>,
+    pid: Option<u32>,
+) -> InstanceReadyFrame {
+    InstanceReadyFrame {
+        frame_type: "instance_ready",
+        mode,
+        runtime_dir,
+        socket,
+        target: "/agent/root".to_string(),
+        boot_id,
+        pid,
+        reified_mount: None,
+    }
+}
+
+async fn write_rpc_line<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, value: &Value) {
+    let bytes = encode_lf_jsonl_line(value).unwrap();
+    writer.write_all(&bytes).await.unwrap();
+    writer.flush().await.unwrap();
+}
+
+struct RpcHarness {
+    writer: tokio::io::DuplexStream,
+    reader: BufReader<tokio::io::DuplexStream>,
+    sig_tx: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl RpcHarness {
+    fn spawn(shell: Shell, boot_ceiling: Option<TrustPosture>, ready: InstanceReadyFrame) -> Self {
+        let (writer, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let (sig_tx, sig_rx) = oneshot::channel();
+        let task = tokio::spawn(run_rpc_with_io(
+            shell,
+            "/agent/root".to_string(),
+            boot_ceiling,
+            ready,
+            server_in,
+            server_out,
+            sig_rx,
+        ));
+        Self {
+            writer,
+            reader: BufReader::new(client_out),
+            sig_tx,
+            task,
+        }
+    }
+
+    async fn read(&mut self) -> Value {
+        read_json_frame(&mut self.reader).await
+    }
+    async fn send(&mut self, value: Value) {
+        write_rpc_line(&mut self.writer, &value).await;
+    }
+
+    async fn req(&mut self, id: &str, cmd: &str, mut body: Value) -> Value {
+        body["id"] = json!(id);
+        body["command"] = json!(cmd);
+        self.send(body).await;
+        self.read().await
+    }
+
+    async fn wait_settled(&mut self) -> Vec<Value> {
+        let mut frames = Vec::new();
+        loop {
+            let frame = self.read().await;
+            let done = frame["type"] == "agent_settled";
+            frames.push(frame);
+            if done {
+                return frames;
+            }
+        }
+    }
+
+    async fn finish(self) {
+        let Self {
+            writer,
+            sig_tx,
+            task,
+            ..
+        } = self;
+        drop(writer);
+        drop(sig_tx);
+        tokio::time::timeout(TEST_TIMEOUT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[test]
+fn lf_only_framing_preserves_unicode_separators_and_handles_crlf() {
+    let line_sep = "alpha\u{2028}beta\u{2029}gamma";
+    let payload = json!({ "id": "u-1", "command": "submit", "message": line_sep });
+    let encoded = encode_lf_jsonl_line(&payload).unwrap();
+    let encoded_str = std::str::from_utf8(&encoded).unwrap();
+    assert!(!encoded_str.contains('\u{2028}'));
+    assert!(!encoded_str.contains('\u{2029}'));
+    assert!(encoded_str.contains("\\u2028"));
+    assert!(encoded_str.contains("\\u2029"));
+
+    // Raw U+2028/U+2029 inside an incoming byte buffer must NOT split a frame.
+    let mut buf = format!(
+        "{{\"id\":\"raw-1\",\"command\":\"submit\",\"message\":\"{line_sep}\"}}\r\nsecond\n"
+    )
+    .into_bytes();
+    let first = split_lf_frame(&mut buf).unwrap();
+    let parsed = parse_rpc_request(&first).unwrap();
+    assert_eq!(parsed.id, Some(json!("raw-1")));
+    assert_eq!(parsed.command, "submit");
+    assert_eq!(parsed.payload["message"], line_sep);
+
+    let second = split_lf_frame(&mut buf).unwrap();
+    assert_eq!(second, b"second");
+    assert!(split_lf_frame(&mut buf).is_none());
+}
+
+#[test]
+fn fail_closed_trust_ceiling_and_ungranted_cwd_checks() {
+    assert!(parse_confined_posture("unsafe-host-account").is_err());
+    assert!(parse_confined_posture("unsafe_host_account").is_err());
+    assert!(parse_confined_posture("host_account_trusted").is_err());
+
+    let (smart, _) = parse_confined_posture("confined-smart").unwrap();
+    let (trusted, _) = parse_confined_posture("confined-trusted").unwrap();
+    let (governed, _) = parse_confined_posture("governed").unwrap();
+
+    assert!(enforce_posture_ceiling(governed, Some(TrustPosture::Governed)).is_ok());
+    assert!(enforce_posture_ceiling(smart, Some(TrustPosture::Governed)).is_err());
+    assert!(enforce_posture_ceiling(trusted, Some(TrustPosture::ConfinedSmart)).is_err());
+    assert!(enforce_posture_ceiling(governed, Some(TrustPosture::ConfinedSmart)).is_ok());
+    assert!(enforce_posture_ceiling(governed, Some(TrustPosture::HostAccountTrusted)).is_err());
+
+    // Ungranted cwd must fail closed.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SavedProjectGrantStore::from_path(tmp.path().join("grants.json"));
+    let project = tmp.path().join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    assert!(resolve_granted_cwd(Some(&store), &[], Some(&project), None).is_err());
+
+    store
+        .save_grant(
+            "repo",
+            &project,
+            HostMountAccess::ReadWrite,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+    let resolved = resolve_granted_cwd(Some(&store), &["repo".into()], Some(&project), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.namespace_path, PathBuf::from("/mnt/grants/repo"));
+
+    assert!(validate_agent_target("/agent/root").is_ok());
+    assert!(validate_agent_target("/etc/passwd").is_err());
+}
+
+#[tokio::test]
+async fn rpc_handles_parse_error_submit_schema_state_tape_action_and_ceiling() {
+    let provider = MockLlmProvider::new().with_responses(vec![
+        mock_tool_response("call-1", "rpc_echo", json!({ "msg": "hi" })),
+        mock_text_response(r#"{"ok":true}"#),
+        mock_text_response("follow-up-ok"),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(EchoTool);
+
+    let host = TestHost::boot(
+        AgentProcessConfig {
+            trust_posture: TrustPosture::ConfinedSmart,
+            ..Default::default()
+        },
+        LlmClient::new(provider),
+        tools,
+    )
+    .await;
+
+    let ready = test_ready_frame(
+        "owner",
+        host.paths.root.display().to_string(),
+        host.paths.socket.display().to_string(),
+        None,
+        None,
+    );
+    let mut h = RpcHarness::spawn(host.shell.clone(), Some(TrustPosture::ConfinedSmart), ready);
+
+    let first = h.read().await;
+    assert!(first["type"] == "instance_ready" && first["target"] == "/agent/root");
+
+    h.writer.write_all(b"{not-json\n").await.unwrap();
+    h.writer.flush().await.unwrap();
+    let parse_err = h.read().await;
+    assert!(
+        parse_err["type"] == "response"
+            && parse_err["command"] == "parse"
+            && parse_err["success"] == false
+    );
+
+    let resp = h
+        .req(
+            "p-escalate",
+            "set_trust_posture",
+            json!({ "posture": "confined-trusted" }),
+        )
+        .await;
+    assert!(resp["id"] == "p-escalate" && resp["success"] == false);
+
+    h.send(json!({ "id": "p-down", "command": "set_trust_posture", "posture": "governed" }))
+        .await;
+    let (mut saw_down, mut saw_ctl) = (false, false);
+    while !(saw_down && saw_ctl) {
+        let frame = h.read().await;
+        if frame["type"] == "response" && frame["id"] == "p-down" {
+            assert_eq!(frame["success"], true);
+            saw_down = true;
+        } else if frame["type"] == "control_result" {
+            assert_eq!(frame["ok"], true);
+            saw_ctl = true;
+        }
+    }
+
+    h.send(json!({
+        "id": "sub-req-1", "command": "submit", "message": "run tool\u{2028}please", "mode": "follow_up",
+        "response_schema": { "type": "object", "properties": { "ok": { "type": "boolean" } }, "required": ["ok"] }
+    })).await;
+    let frames = h.wait_settled().await;
+    assert!(frames.iter().any(|f| f["type"] == "response"
+        && f["id"] == "sub-req-1"
+        && f["success"] == true
+        && f["data"]["submission_id"].is_string()));
+    assert!(
+        frames.iter().any(|f| f["type"] == "tool_start")
+            && frames.iter().any(|f| f["type"] == "tool_end")
+    );
+
+    h.send(
+        json!({ "id": "sub-steer", "command": "submit", "message": "steer note", "mode": "steer" }),
+    )
+    .await;
+    let _ = h.wait_settled().await;
+
+    let state_resp = h.req("st-1", "get_state", json!({})).await;
+    assert!(
+        state_resp["id"] == "st-1"
+            && state_resp["success"] == true
+            && state_resp["data"]["activity"].is_object()
+    );
+
+    let tape0 = h
+        .req("tp-0", "get_tape", json!({ "since_offset": 0 }))
+        .await;
+    let next_off = tape0["data"]["next_offset"].as_u64().unwrap();
+    assert!(tape0["success"] == true && next_off > 0);
+    let tape1 = h
+        .req("tp-1", "get_tape", json!({ "since_offset": next_off }))
+        .await;
+    assert_eq!(tape1["data"]["entries"].as_array().unwrap().len(), 0);
+
+    let ps = h.req("ps-1", "list_processes", json!({})).await;
+    assert!(
+        ps["data"]["agent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "root")
+    );
+
+    let ls = h
+        .req("ls-1", "ns_ls", json!({ "path": "/agent/root/actions" }))
+        .await;
+    let action_id = ls["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|e| !matches!(*e, "clone" | "events" | "help"))
+        .unwrap()
+        .to_string();
+
+    let act = h
+        .req("act-1", "get_action", json!({ "action_id": action_id }))
+        .await;
+    assert_eq!(act["data"]["name"], "rpc_echo");
+
+    let rd = h
+        .req(
+            "rd-1",
+            "ns_read",
+            json!({ "path": "/agent/root/machine/status" }),
+        )
+        .await;
+    assert_eq!(rd["success"], true);
+
+    h.finish().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_yield_respond_yield_and_attach_eof_preserves_host() {
+    let provider = MockLlmProvider::new().with_responses(vec![
+        mock_tool_response("call-y", "rpc_echo", json!({ "msg": "ask" })),
+        mock_text_response("after-yield"),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(EchoTool);
+    let host = TestHost::boot(
+        AgentProcessConfig {
+            trust_posture: TrustPosture::Governed,
+            ..Default::default()
+        },
+        LlmClient::new(provider),
+        tools,
+    )
+    .await;
+    let attached = LocalAttachment::new(host.paths.clone())
+        .connect()
+        .await
+        .unwrap();
+    let ready = test_ready_frame(
+        "attach",
+        host.paths.root.display().to_string(),
+        host.paths.socket.display().to_string(),
+        Some(attached.boot_id.to_string()),
+        Some(attached.status.pid),
+    );
+    let mut h = RpcHarness::spawn(Shell::new(attached.root), None, ready);
+    assert_eq!(h.read().await["mode"], "attach");
+
+    let missing_resp = h
+        .req(
+            "y-missing",
+            "respond_yield",
+            json!({ "request_id": "req-missing", "response": "approve" }),
+        )
+        .await;
+    assert!(missing_resp["id"] == "y-missing" && missing_resp["success"] == false);
+
+    h.send(json!({ "id": "att-sub", "command": "prompt", "message": "hello attach" }))
+        .await;
+    let _ = h.wait_settled().await;
+    h.finish().await;
+
+    let entries = host.shell.ls("/agent/root").await.unwrap();
+    assert!(entries.iter().any(|e| e == "machine"));
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_real_yield_and_respond_yield_flow() {
+    let provider = MockLlmProvider::new().with_responses(vec![
+        mock_tool_response("call-real-y", "rpc_echo", json!({ "msg": "ask" })),
+        mock_text_response("yield-resolved-ok"),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(EchoTool);
+    let hook = Arc::new(EscalateOnceHook {
+        escalated: AtomicBool::new(false),
+    });
+
+    let app = EmbeddedAlan::boot(
+        EmbeddedConfig::ephemeral(LlmSource::Client(LlmClient::new(provider)))
+            .with_process_config(AgentProcessConfig {
+                trust_posture: TrustPosture::Governed,
+                ..Default::default()
+            })
+            .with_tools(tools)
+            .with_tool_policy_hook(hook),
+    )
+    .await
+    .unwrap();
+
+    let ready = test_ready_frame(
+        "owner",
+        "/tmp/rpc-yield".into(),
+        "/tmp/rpc-yield/Alan OS/namespace.ap.sock".into(),
+        Some(app.boot_id().to_string()),
+        None,
+    );
+    let mut h = RpcHarness::spawn(app.shell(), Some(TrustPosture::Governed), ready);
+    assert_eq!(h.read().await["type"], "instance_ready");
+
+    h.send(json!({ "id": "y-sub", "command": "submit", "message": "trigger yield" }))
+        .await;
+    let req_id = loop {
+        let frame = h.read().await;
+        if frame["type"] == "yield_requested" {
+            break frame["request_id"].as_str().unwrap().to_string();
+        }
+    };
+
+    h.send(json!({ "id": "y-ans", "command": "respond_yield", "request_id": req_id, "response": "approve" })).await;
+    let frames = h.wait_settled().await;
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["type"] == "response" && f["id"] == "y-ans" && f["success"] == true)
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["type"] == "yield_resolved" && f["status"] == "answered")
+    );
+
+    h.finish().await;
+    app.shutdown().await.unwrap();
+}

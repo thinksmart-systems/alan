@@ -1,3 +1,5 @@
+mod helpers;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use alan_agent_protocol::{
@@ -5,17 +7,25 @@ use alan_agent_protocol::{
 };
 use alan_shell::{Shell, Tail};
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+
+use helpers::{
+    ActionTrack, TapeAssistantTurn, TapeMessage, is_terminal_request_status, next_line,
+    parse_request_options, take_valid_utf8_prefix, thinking_delta, ui_buf_has_input_completed,
+    ui_buf_next_is_non_terminal,
+};
 
 /// Structured runtime events streamed from an Agent Process namespace tree.
 ///
-/// Streams opened via [`crate::embed::RootAgentClient::event_stream`] tail:
+/// Streams opened via [`crate::embed::RootAgentClient::event_stream`] or [`EmbedEventStream::open`]
+/// tail:
 /// - `io/output` for live incremental [`Self::TextDelta`] chunks (`is_final: false`),
 /// - `actions/events` & `actions/<id>/*` for [`Self::ToolStarted`], [`Self::ToolProgress`],
 ///   and [`Self::ToolFinished`],
-/// - `requests/events` & `requests/<id>/*` for rich [`Self::PendingRequest`] metadata, and
+/// - `requests/events` & `requests/<id>/*` for rich [`Self::PendingRequest`] and
+///   [`Self::YieldResolved`] metadata, and
 /// - `machine/ui/events`, `machine/ui/queue`, `machine/ui/usage`, and `machine/tape` for
-///   [`Self::ThinkingDelta`], [`Self::Usage`], [`Self::Error`], and [`Self::TurnFinished`].
+///   [`Self::ThinkingDelta`], [`Self::Usage`], [`Self::Error`], [`Self::TurnFinished`],
+///   [`Self::AgentSettled`], and [`Self::ControlResult`].
 ///
 /// Completion order per submission: once generation completes and any trailing bytes/events
 /// have flushed, the stream emits a final [`Self::TextDelta`] with `is_final: true` (and empty
@@ -64,6 +74,8 @@ pub enum EmbedEvent {
         reason: Option<String>,
         presentation: Option<serde_json::Value>,
     },
+    /// A previously tracked request under `requests/<request_id>` reached a terminal status.
+    YieldResolved { request_id: String, status: String },
     /// Usage snapshot captured at turn completion from `machine/ui/usage`.
     Usage {
         submission_id: Option<String>,
@@ -78,22 +90,19 @@ pub enum EmbedEvent {
         /// Error string from that `InputCompleted`, when the engine set one.
         error: Option<String>,
     },
-}
-
-#[derive(Debug, Default)]
-struct ActionTrack {
-    call_id: String,
-    name: String,
-    title: String,
-    started_emitted: bool,
-    last_preview: Option<String>,
-    finished_emitted: bool,
-}
-
-#[derive(Debug)]
-struct TapeAssistantTurn {
-    submission_id: Option<String>,
-    bytes_len: usize,
+    /// Engine settled into quiescent `Idle` state with no queued or blocking work.
+    AgentSettled {
+        quiesced: bool,
+        active_children: usize,
+        pending_requests: usize,
+    },
+    /// Correlated result for a `ctl-v1` command written to `machine/ctl`.
+    ControlResult {
+        id: String,
+        command: String,
+        ok: bool,
+        detail: Option<String>,
+    },
 }
 
 /// Live decoder over `io/output`, `actions/events`, `requests/events`, `machine/ui/events`, and `machine/tape`.
@@ -124,10 +133,12 @@ pub struct EmbedEventStream {
     actions_state: HashMap<String, ActionTrack>,
     open_requests: VecDeque<String>,
     emitted_requests: HashSet<String>,
+    resolved_requests: HashSet<String>,
 }
 
 impl EmbedEventStream {
-    pub(super) async fn open(shell: Shell, agent_path: String) -> Result<Self> {
+    /// Open a structured event stream over `shell` targeting `agent_path` (e.g. `/agent/root`).
+    pub async fn open(shell: Shell, agent_path: String) -> Result<Self> {
         let output = shell
             .tail(&format!("{agent_path}/io/output"))
             .await
@@ -171,6 +182,7 @@ impl EmbedEventStream {
             actions_state: HashMap::new(),
             open_requests: VecDeque::new(),
             emitted_requests: HashSet::new(),
+            resolved_requests: HashSet::new(),
         })
     }
 
@@ -357,13 +369,16 @@ impl EmbedEventStream {
         match event {
             UiEvent::Activity { snapshot } => match snapshot.state {
                 UiActivityState::Running => {
+                    self.reconcile_open_request_resolutions().await;
                     self.refresh_current_submission_id().await;
                 }
                 UiActivityState::Paused => {
                     self.drain_non_ui_sources().await?;
                     self.flush_open_requests().await;
                 }
-                UiActivityState::Idle => {}
+                UiActivityState::Idle => {
+                    self.reconcile_open_request_resolutions().await;
+                }
             },
             UiEvent::Thinking { snapshot } => {
                 if self.current_submission_id.is_none() {
@@ -386,12 +401,38 @@ impl EmbedEventStream {
                 error,
             } => {
                 self.drain_non_ui_sources().await?;
+                self.reconcile_open_request_resolutions().await;
                 let more_finishes = ui_buf_has_input_completed(&self.ui_buf);
                 for submission_id in submission_ids {
                     self.finish_submission(submission_id, status, error.clone(), more_finishes)
                         .await;
                 }
                 return Ok(true);
+            }
+            UiEvent::AgentSettled {
+                quiesced,
+                active_children,
+                pending_requests,
+            } => {
+                self.reconcile_open_request_resolutions().await;
+                self.queued.push_back(EmbedEvent::AgentSettled {
+                    quiesced,
+                    active_children,
+                    pending_requests,
+                });
+            }
+            UiEvent::ControlResult {
+                id,
+                command,
+                ok,
+                detail,
+            } => {
+                self.queued.push_back(EmbedEvent::ControlResult {
+                    id,
+                    command,
+                    ok,
+                    detail,
+                });
             }
             UiEvent::Plan { .. } | UiEvent::Notice { .. } => {}
         }
@@ -722,6 +763,7 @@ impl EmbedEventStream {
                 std::str::from_utf8(&line).context("embedded request event is not valid UTF-8")?;
             if let Some(request_id) = line.strip_prefix("created:") {
                 if !self.emitted_requests.contains(request_id)
+                    && !self.resolved_requests.contains(request_id)
                     && !self.open_requests.iter().any(|id| id == request_id)
                 {
                     self.open_requests.push_back(request_id.to_string());
@@ -734,6 +776,9 @@ impl EmbedEventStream {
             if field == "options" && !self.emitted_requests.contains(request_id) {
                 self.emit_request(request_id).await;
             }
+            if matches!(field, "response" | "status") {
+                self.resolve_request_if_terminal(request_id).await;
+            }
         }
         Ok(())
     }
@@ -744,6 +789,47 @@ impl EmbedEventStream {
             if !self.emitted_requests.contains(&request_id) {
                 self.emit_request(&request_id).await;
             }
+        }
+    }
+
+    async fn reconcile_open_request_resolutions(&mut self) {
+        let unresolved: Vec<String> = self
+            .emitted_requests
+            .iter()
+            .filter(|id| !self.resolved_requests.contains(*id))
+            .cloned()
+            .collect();
+        for request_id in unresolved {
+            self.resolve_request_if_terminal(&request_id).await;
+        }
+    }
+
+    async fn resolve_request_if_terminal(&mut self, request_id: &str) {
+        if self.resolved_requests.contains(request_id) {
+            return;
+        }
+        let tracked = self.emitted_requests.contains(request_id)
+            || self.open_requests.iter().any(|id| id == request_id);
+        if !tracked {
+            return;
+        }
+        let status_path = format!("{}/requests/{request_id}/status", self.agent_path);
+        let Ok(bytes) = self.shell.cat(&status_path).await else {
+            return;
+        };
+        let Ok(status_text) = String::from_utf8(bytes) else {
+            return;
+        };
+        let status = status_text.trim();
+        if !is_terminal_request_status(status) {
+            return;
+        }
+        self.open_requests.retain(|id| id != request_id);
+        if self.resolved_requests.insert(request_id.to_string()) {
+            self.queued.push_back(EmbedEvent::YieldResolved {
+                request_id: request_id.to_string(),
+                status: status.to_string(),
+            });
         }
     }
 
@@ -791,163 +877,4 @@ impl EmbedEventStream {
             presentation: parsed.presentation,
         });
     }
-}
-
-#[derive(Default)]
-struct ParsedRequestOptions {
-    title: Option<String>,
-    options: Vec<String>,
-    default_option: Option<String>,
-    questions: Option<Vec<serde_json::Value>>,
-    capability: Option<String>,
-    reason: Option<String>,
-    presentation: Option<serde_json::Value>,
-}
-
-#[derive(Deserialize)]
-struct TapeMessage {
-    role: String,
-    #[serde(default)]
-    content: String,
-    #[serde(default)]
-    submission_id: Option<String>,
-}
-
-fn parse_request_options(doc: Option<&serde_json::Value>) -> ParsedRequestOptions {
-    let Some(doc) = doc else {
-        return ParsedRequestOptions::default();
-    };
-    let details = doc.get("details");
-    let title = doc
-        .get("title")
-        .or_else(|| details.and_then(|d| d.get("title")))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    let options = doc
-        .get("options")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let default_option = doc
-        .get("default_option")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    let questions = doc
-        .get("questions")
-        .and_then(serde_json::Value::as_array)
-        .cloned();
-    let capability = doc
-        .get("capability")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            details
-                .and_then(|d| d.get("capability"))
-                .and_then(serde_json::Value::as_str)
-        })
-        .map(str::to_string);
-    let reason = doc
-        .get("reason")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            details
-                .and_then(|d| d.get("reason"))
-                .and_then(serde_json::Value::as_str)
-        })
-        .map(str::to_string);
-    let presentation = doc
-        .get("presentation")
-        .cloned()
-        .or_else(|| details.and_then(|d| d.get("presentation")).cloned());
-
-    ParsedRequestOptions {
-        title,
-        options,
-        default_option,
-        questions,
-        capability,
-        reason,
-        presentation,
-    }
-}
-
-fn thinking_delta(previous: &str, current: &str) -> String {
-    if let Some(suffix) = current.strip_prefix(previous) {
-        return suffix.to_string();
-    }
-    if previous.is_empty() {
-        return current.to_string();
-    }
-    // Streaming snapshots keep a trailing 2 KiB window; align overlap when the head shifts.
-    for (idx, _) in current.char_indices() {
-        let prefix = &current[..idx];
-        if !prefix.is_empty() && previous.ends_with(prefix) {
-            return current[idx..].to_string();
-        }
-    }
-    if previous.ends_with(current) {
-        return String::new();
-    }
-    current.to_string()
-}
-
-fn take_valid_utf8_prefix(buf: &mut Vec<u8>, max_bytes: usize) -> String {
-    let cap = buf.len().min(max_bytes);
-    if cap == 0 {
-        return String::new();
-    }
-    let slice = &buf[..cap];
-    let take_len = match std::str::from_utf8(slice) {
-        Ok(_) => cap,
-        Err(err) => err.valid_up_to(),
-    };
-    if take_len == 0 {
-        return String::new();
-    }
-    let out = String::from_utf8(buf[..take_len].to_vec()).expect("validated utf8 prefix");
-    buf.drain(..take_len);
-    out
-}
-
-fn ui_buf_has_input_completed(buf: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(buf);
-    text.lines().any(|line| {
-        !line.is_empty()
-            && matches!(
-                serde_json::from_str::<UiEvent>(line),
-                Ok(UiEvent::InputCompleted { .. })
-            )
-    })
-}
-
-fn ui_buf_next_is_non_terminal(buf: &[u8]) -> bool {
-    let Some(pos) = buf.iter().position(|byte| *byte == b'\n') else {
-        return false;
-    };
-    let line = std::str::from_utf8(&buf[..pos]).unwrap_or("");
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    !matches!(
-        serde_json::from_str::<UiEvent>(trimmed),
-        Ok(UiEvent::InputCompleted { .. })
-    )
-}
-
-fn next_line(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let pos = buf.iter().position(|byte| *byte == b'\n')?;
-    let mut line: Vec<u8> = buf.drain(..=pos).collect();
-    if line.last() == Some(&b'\n') {
-        line.pop();
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    Some(line)
 }

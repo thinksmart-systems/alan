@@ -1,6 +1,7 @@
 use std::ops::Deref;
 
 use alan_agent_engine::{InputIntent, InputMode, UserInputRecord, validate_response_schema};
+use alan_agent_protocol::ContentPart;
 use alan_kernel::Pid;
 use alan_service_manager::SessionHandle;
 use alan_shell::{Shell, Tail};
@@ -48,9 +49,30 @@ impl RootAgentClient {
         text: impl Into<String>,
         response_schema: serde_json::Value,
     ) -> Result<String> {
-        validate_response_schema(&response_schema).context("invalid per-turn response_schema")?;
-        let record = UserInputRecord::new(InputIntent::Agent, InputMode::FollowUp, text)
-            .with_response_schema(response_schema);
+        self.submit_input(
+            InputIntent::Agent,
+            InputMode::FollowUp,
+            text,
+            Vec::new(),
+            Some(response_schema),
+        )
+        .await
+    }
+
+    /// Submit a turn with explicit intent, scheduling mode, attachments, and optional schema.
+    pub async fn submit_input(
+        &self,
+        intent: InputIntent,
+        mode: InputMode,
+        text: impl Into<String>,
+        parts: Vec<ContentPart>,
+        response_schema: Option<serde_json::Value>,
+    ) -> Result<String> {
+        let mut record = UserInputRecord::new(intent, mode, text).with_parts(parts);
+        if let Some(schema) = response_schema {
+            validate_response_schema(&schema).context("invalid per-turn response_schema")?;
+            record = record.with_response_schema(schema);
+        }
         let submission_id = record.submission_id.clone();
         self.submit_record(&record).await?;
         Ok(submission_id)
@@ -110,15 +132,61 @@ impl RootAgentClient {
 
     /// Issue an interrupt command to `machine/ctl`.
     pub async fn interrupt(&self, submission_id: Option<&str>) -> Result<()> {
-        let path = format!("{}/machine/ctl", self.agent_path);
         let cmd = match submission_id {
             Some(id) => format!("queue-v1 interrupt {id}"),
             None => "interrupt".to_string(),
         };
+        self.write_ctl(&cmd).await
+    }
+
+    /// Write a raw control command to `machine/ctl`.
+    pub async fn write_ctl(&self, command: &str) -> Result<()> {
+        let path = format!("{}/machine/ctl", self.agent_path);
         self.shell
-            .write(&path, cmd.as_bytes())
+            .write(&path, command.as_bytes())
             .await
-            .map_err(|err| anyhow::anyhow!("write embedded interrupt failed: {err:?}"))
+            .map_err(|err| anyhow::anyhow!("write embedded machine/ctl failed: {err:?}"))
+    }
+
+    /// Write a `ctl-v1` correlated control envelope to `machine/ctl`.
+    pub async fn write_ctl_correlated(&self, id: &str, command: &str) -> Result<()> {
+        let envelope = serde_json::to_string(&serde_json::json!({
+            "id": id,
+            "command": command,
+        }))
+        .context("serialize ctl-v1 envelope")?;
+        self.write_ctl(&format!("ctl-v1 {envelope}")).await
+    }
+
+    /// Read a file from the namespace (absolute path or relative to [`Self::agent_path`]).
+    pub async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        let resolved = self.resolve_path(path);
+        self.shell
+            .cat(&resolved)
+            .await
+            .map_err(|err| anyhow::anyhow!("read namespace file {resolved} failed: {err:?}"))
+    }
+
+    /// List entries in a namespace directory (absolute path or relative to [`Self::agent_path`]).
+    pub async fn list_dir(&self, path: &str) -> Result<Vec<String>> {
+        let resolved = self.resolve_path(path);
+        self.shell
+            .ls(&resolved)
+            .await
+            .map_err(|err| anyhow::anyhow!("list namespace directory {resolved} failed: {err:?}"))
+    }
+
+    fn resolve_path(&self, path: &str) -> String {
+        if path.starts_with('/') {
+            path.to_string()
+        } else {
+            let trimmed = path.trim_start_matches("./");
+            if trimmed.is_empty() {
+                self.agent_path.clone()
+            } else {
+                format!("{}/{trimmed}", self.agent_path)
+            }
+        }
     }
 }
 

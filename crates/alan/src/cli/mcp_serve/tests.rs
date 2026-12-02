@@ -1,0 +1,547 @@
+use super::McpRegistry;
+use super::protocol::MCP_PROTOCOL_VERSION;
+use super::run_mcp_with_io;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use alan_agent_engine::tools::{Tool, ToolContext, ToolRegistry, ToolResult};
+use alan_agent_engine::{
+    AgentProcessConfig, HookDecision, LlmClient, ToolPolicyHook, TrustPosture,
+};
+use alan_agent_protocol::ToolCapability;
+use alan_llm::{GenerationResponse, MockLlmProvider, TokenUsage, ToolCall};
+use alan_os_host::{
+    AlanOsHost, EmbeddedAlan, EmbeddedConfig, HostBootConfig, HostEndpointPaths, LlmSource,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::oneshot;
+
+use crate::cli::rpc::protocol::encode_lf_jsonl_line;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct McpEchoTool;
+
+impl Tool for McpEchoTool {
+    fn name(&self) -> &str {
+        "mcp_echo"
+    }
+
+    fn description(&self) -> &str {
+        "Echo payload for MCP tests"
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": { "msg": { "type": "string" } },
+            "required": ["msg"],
+            "additionalProperties": false
+        })
+    }
+
+    fn execute(&self, arguments: Value, _context: &ToolContext) -> ToolResult {
+        Box::pin(async move { Ok(json!({ "echoed": arguments })) })
+    }
+}
+
+struct EscalateOnceHook {
+    escalated: AtomicBool,
+}
+
+impl ToolPolicyHook for EscalateOnceHook {
+    fn evaluate(
+        &self,
+        _tool_name: &str,
+        _arguments: &Value,
+        _capability: ToolCapability,
+    ) -> HookDecision {
+        if !self.escalated.swap(true, Ordering::SeqCst) {
+            HookDecision::Escalate("confirm mcp_echo".to_string())
+        } else {
+            HookDecision::Allow
+        }
+    }
+}
+
+fn mock_text(text: &str) -> GenerationResponse {
+    GenerationResponse {
+        content: text.to_string(),
+        thinking: None,
+        thinking_signature: None,
+        redacted_thinking: Vec::new(),
+        tool_calls: Vec::new(),
+        usage: Some(TokenUsage {
+            prompt_tokens: 12,
+            completion_tokens: 6,
+            total_tokens: 18,
+            ..Default::default()
+        }),
+        finish_reason: None,
+        warnings: Vec::new(),
+        provider_response_id: None,
+        provider_response_status: None,
+    }
+}
+
+fn mock_tool(call_id: &str, name: &str, args: Value) -> GenerationResponse {
+    GenerationResponse {
+        content: String::new(),
+        thinking: None,
+        thinking_signature: None,
+        redacted_thinking: Vec::new(),
+        tool_calls: vec![ToolCall {
+            id: Some(call_id.to_string()),
+            name: name.to_string(),
+            arguments: args,
+        }],
+        usage: None,
+        finish_reason: None,
+        warnings: Vec::new(),
+        provider_response_id: None,
+        provider_response_status: None,
+    }
+}
+
+async fn send_rpc<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, msg: &Value) {
+    let bytes = encode_lf_jsonl_line(msg).unwrap();
+    writer.write_all(&bytes).await.unwrap();
+    writer.flush().await.unwrap();
+}
+
+async fn recv_rpc<R: tokio::io::AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Value {
+    let mut raw = Vec::new();
+    let n = tokio::time::timeout(TEST_TIMEOUT, reader.read_until(b'\n', &mut raw))
+        .await
+        .expect("timed out reading MCP response")
+        .unwrap();
+    assert!(n > 0, "unexpected EOF on MCP stdout");
+    if raw.last() == Some(&b'\n') {
+        raw.pop();
+    }
+    if raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+    serde_json::from_slice(&raw).unwrap()
+}
+
+fn parse_tool_payload(resp: &Value) -> (Value, bool) {
+    let result = &resp["result"];
+    let is_error = result["isError"].as_bool().unwrap_or(false);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    (serde_json::from_str(text).unwrap(), is_error)
+}
+
+async fn call_tool<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
+    writer: &mut W,
+    reader: &mut BufReader<R>,
+    id: i64,
+    name: &str,
+    arguments: Value,
+) -> (Value, bool) {
+    send_rpc(
+        writer,
+        &json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": arguments } }),
+    )
+    .await;
+    parse_tool_payload(&recv_rpc(reader).await)
+}
+
+#[tokio::test]
+async fn mcp_initialize_tools_list_and_fail_closed_guardrails() {
+    let registry = Arc::new(McpRegistry::new());
+    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let (_sig_tx, sig_rx) = oneshot::channel();
+
+    let server_task = tokio::spawn(run_mcp_with_io(
+        Arc::clone(&registry),
+        server_in,
+        server_out,
+        sig_rx,
+    ));
+
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out);
+
+    // 1. initialize
+    send_rpc(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let init = recv_rpc(&mut reader).await;
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+
+    // 2. notifications/initialized (must not emit a response) + ping
+    send_rpc(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+    send_rpc(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    )
+    .await;
+    let ping = recv_rpc(&mut reader).await;
+    assert_eq!(ping["id"], 2);
+    assert_eq!(ping["result"], json!({}));
+
+    // 3. tools/list has all 7 coarse-grained tools
+    send_rpc(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+    )
+    .await;
+    let tools_resp = recv_rpc(&mut reader).await;
+    let names: Vec<&str> = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "alan_start",
+            "alan_submit",
+            "alan_wait",
+            "alan_respond_yield",
+            "alan_control",
+            "alan_inspect",
+            "alan_stop"
+        ]
+    );
+
+    // 4. unknown method -> -32601
+    send_rpc(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "nonexistent" }),
+    )
+    .await;
+    let err_resp = recv_rpc(&mut reader).await;
+    assert_eq!(err_resp["error"]["code"], -32601);
+
+    // 5. alan_start rejects unsafe-host-account fail-closed
+    let (payload, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        5,
+        "alan_start",
+        json!({ "posture": "unsafe-host-account" }),
+    )
+    .await;
+    assert!(is_err);
+    assert!(
+        payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsafe-host-account")
+    );
+
+    // 6. alan_start rejects ungranted cwd fail-closed
+    let tmp_proj = tempfile::tempdir().unwrap();
+    let (cwd_payload, cwd_is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        6,
+        "alan_start",
+        json!({ "cwd": tmp_proj.path().display().to_string() }),
+    )
+    .await;
+    assert!(cwd_is_err);
+    assert!(cwd_payload["error"].as_str().unwrap().contains("grant"));
+
+    drop(writer);
+    tokio::time::timeout(TEST_TIMEOUT, server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_full_lifecycle_resources_and_control_ceiling() {
+    let runtime = tempfile::tempdir().unwrap();
+    let paths = HostEndpointPaths::from_runtime_dir(runtime.path()).unwrap();
+    let provider = MockLlmProvider::new().with_responses(vec![
+        mock_tool("call-mcp", "mcp_echo", json!({ "msg": "hi" })),
+        mock_text(r#"{"done":true}"#),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(McpEchoTool);
+    let host = AlanOsHost::boot(
+        HostBootConfig::ephemeral(
+            AgentProcessConfig {
+                trust_posture: TrustPosture::Governed,
+                ..Default::default()
+            },
+            LlmClient::new(provider),
+            tools,
+        ),
+        paths.clone(),
+    )
+    .await
+    .unwrap();
+    let (host_stop_tx, host_stop_rx) = oneshot::channel();
+    let host_task = tokio::spawn(async move {
+        host.serve_until(async move {
+            let _ = host_stop_rx.await;
+        })
+        .await
+    });
+
+    let registry = Arc::new(McpRegistry::new());
+    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let (_sig_tx, sig_rx) = oneshot::channel();
+    let server_task = tokio::spawn(run_mcp_with_io(
+        Arc::clone(&registry),
+        server_in,
+        server_out,
+        sig_rx,
+    ));
+
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out);
+
+    // 1. Attach via alan_start(attach_runtime_dir)
+    let (started, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        10,
+        "alan_start",
+        json!({ "attach_runtime_dir": runtime.path().display().to_string() }),
+    )
+    .await;
+    assert!(!is_err, "{started}");
+    let instance_id = started["instance_id"].as_str().unwrap().to_string();
+
+    // 2. Submit with response_schema and wait until settled.
+    let (sub, is_err) = call_tool(&mut writer, &mut reader, 11, "alan_submit", json!({
+        "instance_id": instance_id, "prompt": "run mcp_echo",
+        "response_schema": { "type": "object", "properties": { "done": { "type": "boolean" } }, "required": ["done"] }
+    })).await;
+    assert!(!is_err, "{sub}");
+
+    let (waited, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        12,
+        "alan_wait",
+        json!({ "instance_id": instance_id, "until": "settled", "timeout_ms": 15000 }),
+    )
+    .await;
+    assert!(!is_err, "{waited}");
+    assert_eq!(waited["status"], "settled");
+    assert_eq!(waited["answer"], r#"{"done":true}"#);
+    assert_eq!(waited["actions"].as_array().unwrap().len(), 1);
+
+    // 3. alan_control(compact) succeeds; unsafe-host-account is rejected.
+    let (ctl_ok, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        13,
+        "alan_control",
+        json!({ "instance_id": instance_id, "verb": "compact" }),
+    )
+    .await;
+    assert!(!is_err, "{ctl_ok}");
+    assert_eq!(ctl_ok["ok"], true);
+
+    let (_ctl_bad, is_err) = call_tool(&mut writer, &mut reader, 14, "alan_control", json!({ "instance_id": instance_id, "verb": "set_trust_posture", "args": { "posture": "unsafe-host-account" } })).await;
+    assert!(is_err);
+
+    // 4. alan_inspect file & dir
+    let (inspected, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        15,
+        "alan_inspect",
+        json!({ "instance_id": instance_id, "path": "/agent/root/machine/status" }),
+    )
+    .await;
+    assert!(!is_err, "{inspected}");
+    assert_eq!(inspected["kind"], "file");
+
+    // 5. resources/list & resources/read
+    send_rpc(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "id": 16, "method": "resources/list" }),
+    )
+    .await;
+    let res_list = recv_rpc(&mut reader).await;
+    let uris: Vec<&str> = res_list["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert!(
+        uris.contains(&format!("alan://{instance_id}/agent/root/machine/ui/activity").as_str())
+    );
+    assert!(uris.contains(&format!("alan://{instance_id}/agent/root/machine/tape").as_str()));
+
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "resources/read",
+            "params": { "uri": format!("alan://{instance_id}/agent/root/machine/ui/activity") }
+        }),
+    )
+    .await;
+    let res_read = recv_rpc(&mut reader).await;
+    assert_eq!(
+        res_read["result"]["contents"][0]["mimeType"],
+        "application/json"
+    );
+
+    // 6. alan_stop detaches cleanly
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "tools/call",
+            "params": {
+                "name": "alan_stop",
+                "arguments": { "instance_id": instance_id }
+            }
+        }),
+    )
+    .await;
+    let (stopped, is_err) = parse_tool_payload(&recv_rpc(&mut reader).await);
+    assert!(!is_err);
+    assert_eq!(stopped["stopped"], true);
+
+    drop(writer);
+    tokio::time::timeout(TEST_TIMEOUT, server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = host_stop_tx.send(());
+    host_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn mcp_yield_respond_yield_and_posture_ceiling_enforced() {
+    let provider = MockLlmProvider::new().with_responses(vec![
+        mock_tool("call-y", "mcp_echo", json!({ "msg": "confirm" })),
+        mock_text("yield-approved"),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(McpEchoTool);
+    let hook = Arc::new(EscalateOnceHook {
+        escalated: AtomicBool::new(false),
+    });
+
+    let app = EmbeddedAlan::boot(
+        EmbeddedConfig::ephemeral(LlmSource::Client(LlmClient::new(provider)))
+            .with_process_config(AgentProcessConfig {
+                trust_posture: TrustPosture::Governed,
+                ..Default::default()
+            })
+            .with_tools(tools)
+            .with_tool_policy_hook(hook),
+    )
+    .await
+    .unwrap();
+
+    let registry = Arc::new(McpRegistry::new());
+    registry
+        .insert_test_instance(
+            "inst-1",
+            std::path::PathBuf::from("/tmp/test-inst"),
+            app.shell(),
+            Some(TrustPosture::Governed),
+        )
+        .await;
+
+    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let (_sig_tx, sig_rx) = oneshot::channel();
+    let server_task = tokio::spawn(run_mcp_with_io(
+        Arc::clone(&registry),
+        server_in,
+        server_out,
+        sig_rx,
+    ));
+
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out);
+
+    // Exceeding boot ceiling Governed -> confined-smart fails closed.
+    let (_, is_err) = call_tool(
+        &mut writer, &mut reader, 20, "alan_control",
+        json!({ "instance_id": "inst-1", "verb": "set_trust_posture", "args": { "posture": "confined-smart" } }),
+    ).await;
+    assert!(is_err);
+
+    // Submit -> wait hits yield -> respond_yield -> wait settles.
+    assert!(
+        !call_tool(
+            &mut writer,
+            &mut reader,
+            21,
+            "alan_submit",
+            json!({ "instance_id": "inst-1", "prompt": "run escalated tool" })
+        )
+        .await
+        .1
+    );
+
+    let (yielded, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        22,
+        "alan_wait",
+        json!({ "instance_id": "inst-1", "until": "settled", "timeout_ms": 15000 }),
+    )
+    .await;
+    assert!(!is_err);
+    assert_eq!(yielded["status"], "yield");
+    let req_id = yielded["pending_yields"][0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        !call_tool(
+            &mut writer,
+            &mut reader,
+            23,
+            "alan_respond_yield",
+            json!({ "instance_id": "inst-1", "request_id": req_id, "response": "approve" })
+        )
+        .await
+        .1
+    );
+
+    let (settled, is_err) = call_tool(
+        &mut writer,
+        &mut reader,
+        24,
+        "alan_wait",
+        json!({ "instance_id": "inst-1", "until": "settled", "timeout_ms": 15000 }),
+    )
+    .await;
+    assert!(!is_err);
+    assert_eq!(settled["status"], "settled");
+    assert_eq!(settled["answer"], "yield-approved");
+
+    drop(writer);
+    tokio::time::timeout(TEST_TIMEOUT, server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    app.shutdown().await.unwrap();
+}

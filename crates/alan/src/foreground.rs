@@ -358,7 +358,12 @@ pub(super) async fn run_bare_in_foreground_instance(
                         _ = interrupt.recv() => Ok(130),
                     }
                 }
-                BareRunMode::OneShot { prompt, json, images } => {
+                BareRunMode::OneShot {
+                    prompt,
+                    json,
+                    images,
+                    response_schema,
+                } => {
                     if let Some(resolved) = &oneshot_grant_cwd {
                         let command = format!(
                             "project-cwd-v1 {}",
@@ -402,7 +407,11 @@ pub(super) async fn run_bare_in_foreground_instance(
                         attachment.root,
                         "/agent/root",
                         &input,
-                        alan_tui::StdioTaskOptions { parts, json },
+                        alan_tui::StdioTaskOptions {
+                            parts,
+                            json,
+                            response_schema,
+                        },
                         async {
                             interrupt.recv().await;
                             Ok::<(), anyhow::Error>(())

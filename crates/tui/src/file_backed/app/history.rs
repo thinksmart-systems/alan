@@ -477,6 +477,7 @@ impl FileBackedApp {
             UiEvent::Thinking { snapshot } => self.apply_ui_thinking_snapshot(snapshot),
             UiEvent::Notice { .. } if paired_notice => {}
             UiEvent::Notice { snapshot } => self.apply_ui_notice_snapshot(snapshot),
+            UiEvent::AgentSettled { .. } | UiEvent::ControlResult { .. } => {}
             UiEvent::Error { message, .. } => {
                 let humanized = super::notice::humanize_protocol_message(&message);
                 if self.notice.as_ref().is_some_and(|notice| {

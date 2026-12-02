@@ -7,8 +7,9 @@ use std::path::PathBuf;
 
 pub use super::routing::{AccountAction, PoolAction, RoleAction};
 use super::{
-    about, connection, doctor, fileserver_gdrive, fileserver_github, host, login, man, memory,
-    project, q, reset, routing, skill_authoring, skills, skills_list, trust, update, workflow,
+    about, attach, connection, doctor, fileserver_gdrive, fileserver_github, host, host_serve,
+    login, man, mcp_serve, memory, ns, project, q, reset, routing, rpc, skill_authoring, skills,
+    skills_list, trust, update, workflow,
 };
 
 /// Top-level `alan` command-line interface.
@@ -49,6 +50,9 @@ pub struct Cli {
     /// Attach one or more local image files (png, jpg/jpeg, gif, webp) to the prompt.
     #[arg(long = "image", value_name = "PATH")]
     pub images: Vec<PathBuf>,
+    /// Constrain one-shot assistant output to a JSON Schema (inline JSON, `@path`, or file path).
+    #[arg(long, value_name = "PATH_OR_JSON")]
+    pub schema: Option<String>,
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -126,6 +130,15 @@ pub enum Commands {
     Update(update::UpdateArgs),
     /// Reset Alan connections, settings, or factory state
     Reset(reset::ResetArgs),
+    /// Attach a non-owning client TUI to a live Alan instance
+    Attach(attach::AttachArgs),
+    /// Execute file-native `aP` namespace operations on a live Alan instance
+    Ns(ns::NsArgs),
+    /// Run the strict LF-only JSONL external control protocol over stdio
+    Rpc(rpc::RpcArgs),
+    /// Run the pure-Rust JSON-RPC 2.0 MCP server over stdio
+    #[command(name = "mcp-serve")]
+    McpServe(mcp_serve::McpServeArgs),
     /// Serve the reference GitHub aP file server over stdio
     #[command(name = "__fileserver-github", hide = true)]
     FileserverGithub(fileserver_github::FileserverGithubArgs),
@@ -144,12 +157,15 @@ pub enum BareRunMode {
         prompt: Option<String>,
         json: bool,
         images: Vec<PathBuf>,
+        response_schema: Option<serde_json::Value>,
     },
 }
 
 /// Host lifecycle subcommands (`alan host ...`).
 #[derive(Subcommand)]
 pub enum HostAction {
+    /// Run a headless foreground Alan OS Host until stdin EOF or termination signal
+    Serve(host_serve::HostServeArgs),
     /// Report the instance selected by ALAN_INSTANCE_RUNTIME_DIR
     Status {
         /// Emit structured JSON
@@ -491,16 +507,21 @@ pub fn bare_run_mode(
     print: Option<String>,
     json: bool,
     images: Vec<PathBuf>,
+    response_schema: Option<serde_json::Value>,
 ) -> Result<BareRunMode> {
     if print.is_some() || !stdin_is_terminal {
         return Ok(BareRunMode::OneShot {
             prompt: print,
             json,
             images,
+            response_schema,
         });
     }
     if json {
         anyhow::bail!("`--json` requires `--print <PROMPT>` or piped stdin input");
+    }
+    if response_schema.is_some() {
+        anyhow::bail!("`--schema` requires `--print <PROMPT>` or piped stdin input");
     }
     match (stdin_is_terminal, stdout_is_terminal) {
         (true, true) => Ok(BareRunMode::Interactive { images }),
@@ -569,29 +590,34 @@ pub fn validate_bare_flags(
 
 /// Whether the parsed command accesses product stores and should retain `InstallationAccess`.
 pub fn uses_product_stores(command: Option<&Commands>) -> bool {
-    matches!(
-        command,
-        None | Some(Commands::Connection { .. })
-            | Some(Commands::Account { .. })
-            | Some(Commands::Pool { .. })
-            | Some(Commands::Role { .. })
-            | Some(Commands::Login { .. })
-            | Some(Commands::Reset(_))
-            | Some(Commands::Q(_))
-            | Some(Commands::Memory(_))
-            | Some(Commands::Project(_))
-            | Some(Commands::Workflow(_))
-            | Some(Commands::LegacyState {
-                action: LegacyStateAction::Cleanup { .. } | LegacyStateAction::Import { .. }
-            })
-            | Some(Commands::Host {
-                action: HostAction::Grant { .. }
-                    | HostAction::LegacyState {
-                        action: LegacyStateAction::Cleanup { .. }
-                            | LegacyStateAction::Import { .. },
-                    },
-            })
-    )
+    match command {
+        Some(Commands::Rpc(args)) => !args.attach,
+        Some(Commands::McpServe(args)) => !args.attach,
+        _ => matches!(
+            command,
+            None | Some(Commands::Connection { .. })
+                | Some(Commands::Account { .. })
+                | Some(Commands::Pool { .. })
+                | Some(Commands::Role { .. })
+                | Some(Commands::Login { .. })
+                | Some(Commands::Reset(_))
+                | Some(Commands::Q(_))
+                | Some(Commands::Memory(_))
+                | Some(Commands::Project(_))
+                | Some(Commands::Workflow(_))
+                | Some(Commands::LegacyState {
+                    action: LegacyStateAction::Cleanup { .. } | LegacyStateAction::Import { .. }
+                })
+                | Some(Commands::Host {
+                    action: HostAction::Serve(_)
+                        | HostAction::Grant { .. }
+                        | HostAction::LegacyState {
+                            action: LegacyStateAction::Cleanup { .. }
+                                | LegacyStateAction::Import { .. },
+                        },
+                })
+        ),
+    }
 }
 
 /// Dispatch a parsed subcommand, returning `Some(LegacyStateAction)` when the caller
@@ -624,6 +650,10 @@ pub async fn dispatch_subcommand(command: Commands) -> Result<Option<LegacyState
         Commands::Workflow(args) => workflow::run(args).await?,
         Commands::Update(args) => update::run(args).await?,
         Commands::Reset(args) => reset::run(args)?,
+        Commands::Attach(args) => attach::run(args).await?,
+        Commands::Ns(args) => ns::run(args).await?,
+        Commands::Rpc(args) => rpc::run_rpc(args).await?,
+        Commands::McpServe(args) => mcp_serve::run_mcp_serve(args).await?,
         Commands::FileserverGithub(args) => fileserver_github::run(args).await?,
         Commands::FileserverGdrive(args) => fileserver_gdrive::run(args).await?,
     }
@@ -632,6 +662,7 @@ pub async fn dispatch_subcommand(command: Commands) -> Result<Option<LegacyState
 
 async fn dispatch_host(action: HostAction) -> Result<Option<LegacyStateAction>> {
     match action {
+        HostAction::Serve(args) => host_serve::run(args).await?,
         HostAction::Status { json } => {
             let paths = host::explicit_instance_paths()?;
             let status = paths
@@ -911,7 +942,10 @@ fn is_retired_workspace_invocation(args: &[std::ffi::OsString]) -> bool {
         .collect::<Vec<_>>();
     matches!(args.first().copied(), Some("init" | "workspace"))
         || matches!(args.as_slice(), ["connection", "pin" | "unpin", ..])
-        || args.iter().any(|argument| {
-            *argument == "--agent" || argument.starts_with("--agent=") || *argument == "--workspace"
-        })
+        || (!matches!(args.first().copied(), Some("attach" | "rpc" | "mcp-serve"))
+            && args.iter().any(|argument| {
+                *argument == "--agent"
+                    || argument.starts_with("--agent=")
+                    || *argument == "--workspace"
+            }))
 }

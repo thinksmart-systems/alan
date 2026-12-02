@@ -169,7 +169,12 @@ pub(super) async fn wait_for_stdio_answer_after_submit(
                         event @ UiEvent::InputCompleted { .. } => {
                             stdio_completion::observe_event(&task.record.submission_id, &mut snapshot, event);
                         }
-                        UiEvent::Error { .. } | UiEvent::Plan { .. } | UiEvent::Thinking { .. } | UiEvent::Notice { .. } => {}
+                        UiEvent::Error { .. }
+                        | UiEvent::Plan { .. }
+                        | UiEvent::Thinking { .. }
+                        | UiEvent::Notice { .. }
+                        | UiEvent::AgentSettled { .. }
+                        | UiEvent::ControlResult { .. } => {}
                     }
                 }
                 if interrupt_requested
@@ -340,18 +345,30 @@ impl StdioTaskWaitContext {
         input: &str,
         parts: Vec<alan_agent_protocol::ContentPart>,
     ) -> Result<Self> {
+        Self::new_with_options(input, parts, None)
+    }
+
+    pub(super) fn new_with_options(
+        input: &str,
+        parts: Vec<alan_agent_protocol::ContentPart>,
+        response_schema: Option<serde_json::Value>,
+    ) -> Result<Self> {
         let (intent, body) = alan_agent_protocol::parse_input_prefix(input);
         anyhow::ensure!(
             !body.trim().is_empty() || !parts.is_empty(),
             "stdin input body is empty"
         );
+        let mut record = alan_agent_protocol::UserInputRecord::new(
+            intent,
+            alan_agent_protocol::InputMode::FollowUp,
+            body,
+        )
+        .with_parts(parts);
+        if let Some(schema) = response_schema {
+            record = record.with_response_schema(schema);
+        }
         Ok(Self {
-            record: alan_agent_protocol::UserInputRecord::new(
-                intent,
-                alan_agent_protocol::InputMode::FollowUp,
-                body,
-            )
-            .with_parts(parts),
+            record,
             #[cfg(test)]
             submitted_at_ms: unix_time_ms(),
         })

@@ -1,0 +1,559 @@
+//! LF-only JSONL wire types and framing helpers for `alan rpc`.
+
+use alan_agent_engine::TrustPosture;
+use alan_agent_protocol::{UiInputStatus, UiUsageSnapshot};
+use alan_os_host::EmbedEvent;
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Validate an agent namespace path (must start with `/agent/` with clean segments).
+pub(crate) fn validate_agent_target(target: &str) -> Result<String> {
+    let trimmed = target.trim();
+    let normalized = if trimmed.len() > 1 {
+        trimmed.trim_end_matches('/')
+    } else {
+        trimmed
+    };
+    ensure!(
+        normalized.starts_with("/agent/") && normalized.len() > "/agent/".len(),
+        "invalid agent target `{target}`; expected `/agent/root` or `/agent/<pid>`"
+    );
+    validate_ns_path(normalized)
+}
+
+/// Validate an absolute `aP` namespace path.
+pub(crate) fn validate_ns_path(path: &str) -> Result<String> {
+    let trimmed = path.trim();
+    ensure!(
+        trimmed.starts_with('/'),
+        "namespace path must be absolute: `{path}`"
+    );
+    ensure!(
+        !trimmed.contains(['\0', '\r', '\n']),
+        "namespace path contains control characters"
+    );
+    for seg in trimmed.split('/').skip(1) {
+        ensure!(
+            !matches!(seg, "." | ".."),
+            "namespace path must not contain relative traversal: `{path}`"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parse a confined trust posture string, rejecting `unsafe-host-account` fail-closed.
+pub(crate) fn parse_confined_posture(raw: &str) -> Result<(TrustPosture, &'static str)> {
+    match raw.trim() {
+        "governed" => Ok((TrustPosture::Governed, "governed")),
+        "confined-smart" | "confined_smart" => Ok((TrustPosture::ConfinedSmart, "confined-smart")),
+        "confined-trusted" | "confined_trusted" => {
+            Ok((TrustPosture::ConfinedTrusted, "confined-trusted"))
+        }
+        "unsafe-host-account"
+        | "unsafe_host_account"
+        | "host-account-trusted"
+        | "host_account_trusted" => {
+            bail!("`unsafe-host-account` is forbidden via runtime RPC/MCP control")
+        }
+        other => bail!(
+            "unsupported trust posture `{other}`; expected governed, confined-smart, or confined-trusted"
+        ),
+    }
+}
+
+/// Enforce that `requested` never exceeds the instance's boot `TrustPosture` ceiling.
+pub(crate) fn enforce_posture_ceiling(
+    requested: TrustPosture,
+    ceiling: Option<TrustPosture>,
+) -> Result<()> {
+    let Some(boot_ceiling) = ceiling else {
+        return Ok(());
+    };
+    ensure!(
+        boot_ceiling != TrustPosture::HostAccountTrusted,
+        "HostAccountTrusted cannot be modified via runtime control"
+    );
+    ensure!(
+        requested.is_equal_or_narrower_than(boot_ceiling),
+        "requested trust posture `{}` exceeds boot trust posture ceiling `{}`",
+        requested.as_str(),
+        boot_ceiling.as_str()
+    );
+    Ok(())
+}
+
+/// Serialize `value` as a single LF-terminated JSON line with `U+2028`/`U+2029` escaped.
+pub(crate) fn encode_lf_jsonl_line<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let raw = serde_json::to_string(value).context("serialize JSONL frame")?;
+    let escaped = raw
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let mut bytes = escaped.into_bytes();
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Extract one LF-delimited frame (`0x0A`) from `buf`, stripping an optional trailing `0x0D`.
+///
+/// Never splits on Unicode `U+2028` or `U+2029`.
+pub(crate) fn split_lf_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let pos = buf.iter().position(|&byte| byte == b'\n')?;
+    let mut line: Vec<u8> = buf.drain(..=pos).collect();
+    line.pop(); // remove b'\n'
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Some(line)
+}
+
+/// Parsed inbound RPC request header + payload.
+#[derive(Debug)]
+pub(crate) struct ParsedRpcRequest {
+    pub(crate) id: Option<Value>,
+    pub(crate) command: String,
+    pub(crate) payload: Value,
+}
+
+/// Parse one raw UTF-8 JSONL request frame into `ParsedRpcRequest`.
+pub(crate) fn parse_rpc_request(raw: &[u8]) -> std::result::Result<ParsedRpcRequest, String> {
+    let text = std::str::from_utf8(raw).map_err(|err| format!("invalid UTF-8 input: {err}"))?;
+    let mut value: Value =
+        serde_json::from_str(text).map_err(|err| format!("malformed JSON: {err}"))?;
+    let Some(obj) = value.as_object_mut() else {
+        return Err("RPC request must be a JSON object".to_string());
+    };
+    let id = obj.remove("id");
+    let command = obj
+        .remove("command")
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|cmd| !cmd.is_empty())
+        .ok_or_else(|| "missing non-empty string field `command`".to_string())?;
+    Ok(ParsedRpcRequest {
+        id,
+        command,
+        payload: value,
+    })
+}
+
+/// Outbound correlated command response frame.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct RpcResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<Value>,
+    #[serde(rename = "type")]
+    pub(crate) frame_type: &'static str,
+    pub(crate) command: String,
+    pub(crate) success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) data: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
+}
+
+impl RpcResponse {
+    pub(crate) fn ok(id: Option<Value>, command: impl Into<String>, data: Value) -> Self {
+        Self {
+            id,
+            frame_type: "response",
+            command: command.into(),
+            success: true,
+            data: Some(data),
+            error: None,
+        }
+    }
+
+    pub(crate) fn err(
+        id: Option<Value>,
+        command: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            frame_type: "response",
+            command: command.into(),
+            success: false,
+            data: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+/// Outbound startup frame emitted once the RPC session is ready.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct InstanceReadyFrame {
+    #[serde(rename = "type")]
+    pub(crate) frame_type: &'static str,
+    pub(crate) mode: &'static str,
+    pub(crate) runtime_dir: String,
+    pub(crate) socket: String,
+    pub(crate) target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) boot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reified_mount: Option<String>,
+}
+
+/// Asynchronous event frames emitted from `EmbedEventStream`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum RpcEvent {
+    TurnStart {
+        submission_id: String,
+    },
+    TextDelta {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        submission_id: Option<String>,
+        chunk: String,
+        is_final: bool,
+    },
+    ThinkingDelta {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        submission_id: Option<String>,
+        chunk: String,
+        is_final: bool,
+    },
+    ToolStart {
+        call_id: String,
+        name: String,
+        title: String,
+    },
+    ToolProgress {
+        call_id: String,
+        preview: String,
+    },
+    ToolEnd {
+        call_id: String,
+        name: String,
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
+    },
+    YieldRequested {
+        request_id: String,
+        kind: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        prompt: String,
+        options: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        default_option: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        questions: Option<Vec<Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        capability: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        presentation: Option<Value>,
+    },
+    YieldResolved {
+        request_id: String,
+        status: String,
+    },
+    ControlResult {
+        id: String,
+        command: String,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    Usage {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        submission_id: Option<String>,
+        usage: UiUsageSnapshot,
+    },
+    Error {
+        message: String,
+        recoverable: bool,
+    },
+    TurnFinished {
+        submission_id: String,
+        status: UiInputStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    AgentSettled {
+        quiesced: bool,
+        active_children: usize,
+        pending_requests: usize,
+    },
+}
+
+/// Convert an `EmbedEvent` into one or more ordered `RpcEvent`s, synthesizing `turn_start`.
+pub(crate) fn embed_event_to_rpc_events(
+    event: EmbedEvent,
+    active_turn_id: &mut Option<String>,
+) -> Vec<RpcEvent> {
+    let mut out = Vec::new();
+    let maybe_sub_id = match &event {
+        EmbedEvent::TextDelta { submission_id, .. }
+        | EmbedEvent::ThinkingDelta { submission_id, .. } => submission_id.as_deref(),
+        EmbedEvent::TurnFinished { submission_id, .. } => Some(submission_id.as_str()),
+        _ => None,
+    };
+    if let Some(sub_id) = maybe_sub_id
+        && active_turn_id.as_deref() != Some(sub_id)
+    {
+        *active_turn_id = Some(sub_id.to_string());
+        out.push(RpcEvent::TurnStart {
+            submission_id: sub_id.to_string(),
+        });
+    }
+
+    let mapped = match event {
+        EmbedEvent::TextDelta {
+            submission_id,
+            chunk,
+            is_final,
+        } => RpcEvent::TextDelta {
+            submission_id,
+            chunk,
+            is_final,
+        },
+        EmbedEvent::ThinkingDelta {
+            submission_id,
+            chunk,
+            is_final,
+        } => RpcEvent::ThinkingDelta {
+            submission_id,
+            chunk,
+            is_final,
+        },
+        EmbedEvent::ToolStarted {
+            call_id,
+            name,
+            title,
+        } => RpcEvent::ToolStart {
+            call_id,
+            name,
+            title,
+        },
+        EmbedEvent::ToolProgress { call_id, preview } => {
+            RpcEvent::ToolProgress { call_id, preview }
+        }
+        EmbedEvent::ToolFinished {
+            call_id,
+            name,
+            status,
+            preview,
+        } => RpcEvent::ToolEnd {
+            call_id,
+            name,
+            status,
+            preview,
+        },
+        EmbedEvent::PendingRequest {
+            request_id,
+            kind,
+            title,
+            prompt,
+            options,
+            default_option,
+            questions,
+            capability,
+            reason,
+            presentation,
+        } => RpcEvent::YieldRequested {
+            request_id,
+            kind,
+            title,
+            prompt,
+            options,
+            default_option,
+            questions,
+            capability,
+            reason,
+            presentation,
+        },
+        EmbedEvent::YieldResolved { request_id, status } => {
+            RpcEvent::YieldResolved { request_id, status }
+        }
+        EmbedEvent::ControlResult {
+            id,
+            command,
+            ok,
+            detail,
+        } => RpcEvent::ControlResult {
+            id,
+            command,
+            ok,
+            detail,
+        },
+        EmbedEvent::Usage {
+            submission_id,
+            usage,
+        } => RpcEvent::Usage {
+            submission_id,
+            usage,
+        },
+        EmbedEvent::Error {
+            message,
+            recoverable,
+        } => RpcEvent::Error {
+            message,
+            recoverable,
+        },
+        EmbedEvent::TurnFinished {
+            submission_id,
+            status,
+            error,
+        } => {
+            if active_turn_id.as_deref() == Some(submission_id.as_str()) {
+                *active_turn_id = None;
+            }
+            RpcEvent::TurnFinished {
+                submission_id,
+                status,
+                error,
+            }
+        }
+        EmbedEvent::AgentSettled {
+            quiesced,
+            active_children,
+            pending_requests,
+        } => RpcEvent::AgentSettled {
+            quiesced,
+            active_children,
+            pending_requests,
+        },
+    };
+    out.push(mapped);
+    out
+}
+
+/// Request parameters for `submit` / `prompt`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SubmitParams {
+    #[serde(default, alias = "prompt")]
+    pub(crate) message: Option<String>,
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
+    #[serde(default)]
+    pub(crate) intent: Option<String>,
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+    #[serde(default)]
+    pub(crate) response_schema: Option<Value>,
+    #[serde(default)]
+    pub(crate) images: Vec<RpcImageInput>,
+}
+
+/// Image input accepted by `submit` (either a local path or a structured `ContentPart`).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum RpcImageInput {
+    Path(String),
+    Part(alan_agent_protocol::ContentPart),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TargetOnlyParams {
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InterruptParams {
+    #[serde(default)]
+    pub(crate) submission_id: Option<String>,
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RespondYieldParams {
+    pub(crate) request_id: String,
+    pub(crate) response: Value,
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompactParams {
+    #[serde(default)]
+    pub(crate) focus: Option<String>,
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RollbackParams {
+    #[serde(default)]
+    pub(crate) turns: Option<u32>,
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SelectModelParams {
+    pub(crate) model: String,
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetProjectCwdParams {
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetTrustPostureParams {
+    pub(crate) posture: String,
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GetTapeParams {
+    #[serde(default)]
+    pub(crate) since_offset: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_bytes: Option<usize>,
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GetActionParams {
+    pub(crate) action_id: String,
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MemoryRecallParams {
+    pub(crate) query: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NsReadParams {
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) offset: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NsLsParams {
+    pub(crate) path: String,
+}

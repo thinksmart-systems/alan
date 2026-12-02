@@ -1,0 +1,497 @@
+//! Pure-Rust JSON-RPC 2.0 stdio MCP server (`alan mcp-serve`).
+
+pub(crate) mod protocol;
+pub(crate) mod tools;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use alan_agent_engine::TrustPosture;
+use alan_os_host::{EmbedEventStream, HostEndpointPaths, LocalAttachment, ReifiedMountHandle};
+use alan_shell::Shell;
+use anyhow::{Context, Result, bail};
+use clap::Args;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::cli::host::INSTANCE_RUNTIME_DIR_ENV;
+use crate::cli::rpc::TransportFileServer;
+use crate::cli::rpc::handler::validate_agent_target;
+use crate::cli::rpc::protocol::{encode_lf_jsonl_line, split_lf_frame};
+
+use protocol::{
+    EventCollector, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION,
+    JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND, PARSE_ERROR, initialize_result,
+    list_resources_for_instances, tool_definitions,
+};
+use tools::{dispatch_tool_call, read_mcp_resource};
+
+/// Arguments for `alan mcp-serve [--attach]`.
+#[derive(Args, Debug, Clone)]
+pub struct McpServeArgs {
+    /// Pre-attach to an existing live Alan instance at startup.
+    #[arg(long)]
+    pub attach: bool,
+    /// Explicit Alan instance runtime directory (falls back to `ALAN_INSTANCE_RUNTIME_DIR`).
+    #[arg(long, value_name = "PATH")]
+    pub runtime_dir: Option<PathBuf>,
+    /// Default target Agent Process path when pre-attaching with `--attach`.
+    #[arg(long, value_name = "AGENT_PATH", default_value = "/agent/root")]
+    pub target: String,
+}
+
+pub(crate) struct McpInstance {
+    pub(crate) runtime_dir: PathBuf,
+    pub(crate) owned: bool,
+    pub(crate) boot_ceiling: Option<TrustPosture>,
+    pub(crate) shell: Shell,
+    pub(crate) reified_mount: StdMutex<Option<ReifiedMountHandle>>,
+    pub(crate) host_shutdown: StdMutex<Option<oneshot::Sender<()>>>,
+    pub(crate) host_task: StdMutex<Option<JoinHandle<Result<()>>>>,
+    pub(crate) temp_runtime_dir: StdMutex<Option<PathBuf>>,
+    pub(crate) collectors: StdMutex<HashMap<String, Arc<EventCollector>>>,
+}
+
+impl McpInstance {
+    pub(crate) fn attach_cmd(&self) -> String {
+        format!(
+            "ALAN_INSTANCE_RUNTIME_DIR={} alan attach",
+            self.runtime_dir.display()
+        )
+    }
+
+    pub(crate) async fn ensure_collector(&self, target: &str) -> Result<Arc<EventCollector>> {
+        if let Some(existing) = self
+            .collectors
+            .lock()
+            .expect("collectors poisoned")
+            .get(target)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let stream = EmbedEventStream::open(self.shell.clone(), target.to_string()).await?;
+        let created = EventCollector::start(stream);
+        let mut guard = self.collectors.lock().expect("collectors poisoned");
+        Ok(Arc::clone(
+            guard.entry(target.to_string()).or_insert(created),
+        ))
+    }
+}
+
+/// Registry of live owned or attached Alan instances for `alan mcp-serve`.
+#[derive(Default)]
+pub(crate) struct McpRegistry {
+    instances: StdMutex<HashMap<String, Arc<McpInstance>>>,
+}
+
+impl McpRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn instance_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .instances
+            .lock()
+            .expect("registry poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub(crate) fn get(&self, instance_id: &str) -> Result<Arc<McpInstance>> {
+        self.instances
+            .lock()
+            .expect("registry poisoned")
+            .get(instance_id)
+            .cloned()
+            .with_context(|| format!("unknown `instance_id`: `{instance_id}`"))
+    }
+
+    pub(crate) fn resolve_for_resource(
+        &self,
+        host: &str,
+        rest: &str,
+    ) -> Result<(Arc<McpInstance>, String)> {
+        let guard = self.instances.lock().expect("registry poisoned");
+        if let Some(inst) = guard.get(host) {
+            let path = if rest.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{rest}")
+            };
+            return Ok((Arc::clone(inst), path));
+        }
+        if matches!(host, "agent" | "proc" | "mnt" | "srv") {
+            let inst = if let Some(def) = guard.get("default") {
+                Arc::clone(def)
+            } else if guard.len() == 1 {
+                Arc::clone(guard.values().next().expect("len == 1"))
+            } else {
+                bail!("ambiguous or missing instance for `alan://{host}/{rest}`");
+            };
+            let path = if rest.is_empty() {
+                format!("/{host}")
+            } else {
+                format!("/{host}/{rest}")
+            };
+            return Ok((inst, path));
+        }
+        bail!("unknown instance in resource URI: `{host}`")
+    }
+
+    pub(crate) fn insert(&self, id: String, inst: Arc<McpInstance>) {
+        self.instances
+            .lock()
+            .expect("registry poisoned")
+            .insert(id, inst);
+    }
+
+    pub(crate) fn remove(&self, id: &str) -> Option<Arc<McpInstance>> {
+        self.instances.lock().expect("registry poisoned").remove(id)
+    }
+
+    pub(crate) async fn attach_instance(
+        &self,
+        instance_id: String,
+        runtime_dir: PathBuf,
+        default_target: &str,
+        reify_ro: Option<PathBuf>,
+    ) -> Result<Value> {
+        let target = validate_agent_target(default_target)?;
+        let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
+        let attachment = LocalAttachment::new(paths.clone()).connect().await?;
+        let shell = Shell::new(attachment.root.clone());
+        let stream = EmbedEventStream::open(shell.clone(), target.clone()).await?;
+        let collector = EventCollector::start(stream);
+        let reified_mount = match reify_ro {
+            Some(dir) => Some(
+                ReifiedMountHandle::mount_at(
+                    dir,
+                    Arc::new(TransportFileServer(attachment.root.clone())),
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let reified_str = reified_mount
+            .as_ref()
+            .map(|m| m.mount_point().display().to_string());
+        let inst = Arc::new(McpInstance {
+            runtime_dir: runtime_dir.clone(),
+            owned: false,
+            boot_ceiling: None,
+            shell,
+            reified_mount: StdMutex::new(reified_mount),
+            host_shutdown: StdMutex::new(None),
+            host_task: StdMutex::new(None),
+            temp_runtime_dir: StdMutex::new(None),
+            collectors: StdMutex::new(HashMap::from([(target, collector)])),
+        });
+        let attach_cmd = inst.attach_cmd();
+        self.insert(instance_id.clone(), inst);
+        let mut resp = json!({
+            "instance_id": instance_id,
+            "boot_id": attachment.boot_id.to_string(),
+            "runtime_dir": runtime_dir.display().to_string(),
+            "socket": paths.socket.display().to_string(),
+            "root_pid": attachment.status.pid,
+            "attach_cmd": attach_cmd,
+        });
+        if let Some(mount) = reified_str {
+            resp["reified_mount"] = Value::String(mount);
+        }
+        Ok(resp)
+    }
+
+    pub(crate) async fn shutdown_all(&self) {
+        let drained: Vec<Arc<McpInstance>> = self
+            .instances
+            .lock()
+            .expect("registry poisoned")
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for inst in drained {
+            let _ = stop_instance_arc(inst).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_test_instance(
+        &self,
+        instance_id: &str,
+        runtime_dir: PathBuf,
+        shell: Shell,
+        boot_ceiling: Option<TrustPosture>,
+    ) {
+        let stream = EmbedEventStream::open(shell.clone(), "/agent/root".to_string())
+            .await
+            .unwrap();
+        let collector = EventCollector::start(stream);
+        self.insert(
+            instance_id.to_string(),
+            Arc::new(McpInstance {
+                runtime_dir,
+                owned: false,
+                boot_ceiling,
+                shell,
+                reified_mount: StdMutex::new(None),
+                host_shutdown: StdMutex::new(None),
+                host_task: StdMutex::new(None),
+                temp_runtime_dir: StdMutex::new(None),
+                collectors: StdMutex::new(HashMap::from([("/agent/root".to_string(), collector)])),
+            }),
+        );
+    }
+}
+
+pub(crate) async fn stop_instance_arc(inst: Arc<McpInstance>) -> Result<()> {
+    let collectors: Vec<Arc<EventCollector>> = {
+        let mut guard = inst.collectors.lock().expect("collectors poisoned");
+        guard.drain().map(|(_, c)| c).collect()
+    };
+    for c in collectors {
+        c.stop().await;
+    }
+    let reified = inst
+        .reified_mount
+        .lock()
+        .expect("reified_mount poisoned")
+        .take();
+    if let Some(handle) = reified {
+        handle.unmount().await?;
+    }
+    if inst.owned {
+        let tx = inst
+            .host_shutdown
+            .lock()
+            .expect("host_shutdown poisoned")
+            .take();
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+        let task = inst.host_task.lock().expect("host_task poisoned").take();
+        if let Some(task) = task {
+            task.await.context("Alan OS host task failed")??;
+        }
+        let dir = inst
+            .temp_runtime_dir
+            .lock()
+            .expect("temp_runtime_dir poisoned")
+            .take();
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    Ok(())
+}
+
+/// Run the stdio JSON-RPC 2.0 MCP server (`alan mcp-serve`).
+pub async fn run_mcp_serve(args: McpServeArgs) -> Result<()> {
+    let registry = Arc::new(McpRegistry::new());
+    if args.attach {
+        let runtime_dir = resolve_attach_runtime_dir(args.runtime_dir.as_ref())?;
+        registry
+            .attach_instance("default".to_string(), runtime_dir, &args.target, None)
+            .await?;
+    }
+    let (signal_tx, signal_rx) = oneshot::channel();
+    crate::cli::rpc::spawn_signal_listener(signal_tx)?;
+    run_mcp_with_io(registry, tokio::io::stdin(), tokio::io::stdout(), signal_rx).await
+}
+
+/// Core testable MCP JSON-RPC 2.0 loop over arbitrary async byte streams.
+pub(crate) async fn run_mcp_with_io<R, W>(
+    registry: Arc<McpRegistry>,
+    mut reader: R,
+    mut writer: W,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(256);
+    let writer_task = tokio::spawn(async move {
+        while let Some(line) = write_rx.recv().await {
+            writer.write_all(&line).await?;
+            writer.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+
+    let mut in_flight = JoinSet::new();
+    let mut stdin_buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let loop_result: Result<()> = loop {
+        while let Some(frame) = split_lf_frame(&mut stdin_buf) {
+            if frame.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            spawn_jsonrpc_frame(&registry, &write_tx, &mut in_flight, &frame);
+        }
+        tokio::select! {
+            _ = &mut shutdown_rx => break Ok(()),
+            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+            read_res = reader.read(&mut chunk) => match read_res {
+                Ok(0) => {
+                    if !stdin_buf.is_empty() && !stdin_buf.iter().all(|b| b.is_ascii_whitespace()) {
+                        if stdin_buf.last() == Some(&b'\r') { stdin_buf.pop(); }
+                        spawn_jsonrpc_frame(&registry, &write_tx, &mut in_flight, &stdin_buf);
+                    }
+                    break Ok(());
+                }
+                Ok(n) => stdin_buf.extend_from_slice(&chunk[..n]),
+                Err(err) => break Err(err).context("read mcp-serve stdin"),
+            }
+        }
+    };
+    while in_flight.join_next().await.is_some() {}
+    registry.shutdown_all().await;
+    drop(write_tx);
+    writer_task
+        .await
+        .context("mcp-serve stdout writer task failed")?
+        .context("write mcp-serve stdout failed")?;
+    loop_result
+}
+
+fn spawn_jsonrpc_frame(
+    registry: &Arc<McpRegistry>,
+    write_tx: &mpsc::Sender<Vec<u8>>,
+    in_flight: &mut JoinSet<()>,
+    raw: &[u8],
+) {
+    let (reg, tx, owned_raw) = (Arc::clone(registry), write_tx.clone(), raw.to_vec());
+    in_flight.spawn(async move {
+        if let Some(resp) = handle_jsonrpc_bytes(&reg, &owned_raw).await
+            && let Ok(line) = encode_lf_jsonl_line(&resp)
+        {
+            let _ = tx.send(line).await;
+        }
+    });
+}
+
+async fn handle_jsonrpc_bytes(registry: &McpRegistry, raw: &[u8]) -> Option<JsonRpcResponse> {
+    let text = match std::str::from_utf8(raw) {
+        Ok(text) => text,
+        Err(err) => {
+            return Some(JsonRpcResponse::err(
+                Value::Null,
+                PARSE_ERROR,
+                format!("invalid UTF-8: {err}"),
+            ));
+        }
+    };
+    let req: JsonRpcRequest = match serde_json::from_str(text) {
+        Ok(req) => req,
+        Err(err) => {
+            return Some(JsonRpcResponse::err(
+                Value::Null,
+                PARSE_ERROR,
+                format!("parse error: {err}"),
+            ));
+        }
+    };
+    let Some(id) = req.id else {
+        if req.method != "notifications/initialized" && !req.method.starts_with("notifications/") {
+            eprintln!(
+                "alan mcp-serve: ignoring unknown notification `{}`",
+                req.method
+            );
+        }
+        return None;
+    };
+    if req.jsonrpc != JSONRPC_VERSION {
+        return Some(JsonRpcResponse::err(
+            id,
+            INVALID_REQUEST,
+            format!("unsupported jsonrpc version `{}`", req.jsonrpc),
+        ));
+    }
+    let params = req.params.unwrap_or_else(|| json!({}));
+    Some(match req.method.as_str() {
+        "initialize" => JsonRpcResponse::ok(id, initialize_result()),
+        "ping" => JsonRpcResponse::ok(id, json!({})),
+        "tools/list" => JsonRpcResponse::ok(id, tool_definitions()),
+        "tools/call" => handle_tools_call(registry, id, params).await,
+        "resources/list" => JsonRpcResponse::ok(
+            id,
+            json!({ "resources": list_resources_for_instances(&registry.instance_ids()) }),
+        ),
+        "resources/read" => handle_resources_read(registry, id, params).await,
+        other => JsonRpcResponse::err(id, METHOD_NOT_FOUND, format!("method not found: `{other}`")),
+    })
+}
+
+#[derive(Deserialize)]
+struct ToolsCallParams {
+    name: String,
+    #[serde(default)]
+    arguments: Option<Value>,
+}
+
+async fn handle_tools_call(registry: &McpRegistry, id: Value, params: Value) -> JsonRpcResponse {
+    let parsed: ToolsCallParams = match serde_json::from_value(params) {
+        Ok(p) => p,
+        Err(err) => {
+            return JsonRpcResponse::err(id, INVALID_PARAMS, format!("invalid params: {err}"));
+        }
+    };
+    JsonRpcResponse::ok(
+        id,
+        dispatch_tool_call(
+            registry,
+            &parsed.name,
+            parsed.arguments.unwrap_or_else(|| json!({})),
+        )
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct ResourcesReadParams {
+    uri: String,
+}
+
+async fn handle_resources_read(
+    registry: &McpRegistry,
+    id: Value,
+    params: Value,
+) -> JsonRpcResponse {
+    let parsed: ResourcesReadParams = match serde_json::from_value(params) {
+        Ok(p) => p,
+        Err(err) => {
+            return JsonRpcResponse::err(id, INVALID_PARAMS, format!("invalid params: {err}"));
+        }
+    };
+    match read_mcp_resource(registry, &parsed.uri).await {
+        Ok((mime, text)) => JsonRpcResponse::ok(
+            id,
+            json!({ "contents": [{ "uri": parsed.uri, "mimeType": mime, "text": text }] }),
+        ),
+        Err(err) => JsonRpcResponse::err(id, INTERNAL_ERROR, format!("{err:#}")),
+    }
+}
+
+fn resolve_attach_runtime_dir(explicit: Option<&PathBuf>) -> Result<PathBuf> {
+    if let Some(dir) = explicit {
+        return Ok(dir.clone());
+    }
+    std::env::var_os(INSTANCE_RUNTIME_DIR_ENV)
+        .map(PathBuf::from)
+        .context(
+            "`alan mcp-serve --attach` requires `--runtime-dir` or `ALAN_INSTANCE_RUNTIME_DIR`",
+        )
+}

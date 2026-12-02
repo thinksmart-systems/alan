@@ -114,7 +114,9 @@ pub(super) fn correlated_ui_task(
             UiEvent::InputCompleted { .. }
             | UiEvent::Plan { .. }
             | UiEvent::Thinking { .. }
-            | UiEvent::Notice { .. } => {}
+            | UiEvent::Notice { .. }
+            | UiEvent::AgentSettled { .. }
+            | UiEvent::ControlResult { .. } => {}
         }
     }
     Ok(task)
@@ -575,7 +577,7 @@ pub(super) async fn write_machine_ctl(
         .map_err(|err| anyhow!("write machine ctl failed: {err:?}"))
 }
 
-async fn read_latest_pending_request(
+pub(super) async fn read_latest_pending_request(
     shell: &alan_shell::Shell,
     agent_path: &str,
 ) -> Result<Option<RequestSnapshot>> {

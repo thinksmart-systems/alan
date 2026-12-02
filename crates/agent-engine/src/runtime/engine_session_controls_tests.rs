@@ -396,3 +396,194 @@ async fn trust_posture_toggle_switches_only_between_governed_and_confined_truste
         runtime.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn ctl_v1_emits_correlated_control_result_and_agent_settled() {
+    let temp = TempDir::new().unwrap();
+    let stores = build_stores(temp.path());
+    std::fs::create_dir_all(&stores.rollouts).unwrap();
+
+    let mock = MockLlmProvider::new().with_response(alan_llm::GenerationResponse {
+        content: "hello settled".to_string(),
+        thinking: None,
+        thinking_signature: None,
+        redacted_thinking: Vec::new(),
+        tool_calls: Vec::new(),
+        usage: None,
+        finish_reason: Some("stop".to_string()),
+        provider_response_id: None,
+        provider_response_status: None,
+        warnings: Vec::new(),
+    });
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    llmfs.register_connection("default", Box::new(mock));
+    let agentfs = Arc::new(alan_agentfs::AgentFs::new());
+    let agent_path = "/agent/4";
+    let mut ns = alan_kernel::Namespace::new();
+    ns.mount(
+        agent_path,
+        InProcessTransport::new(agentfs),
+        alan_kernel::Access::ReadWrite,
+    );
+    ns.mount(
+        "/mnt/llm",
+        InProcessTransport::new(llmfs),
+        alan_kernel::Access::ReadWrite,
+    );
+    let root = InProcessTransport::new(Arc::new(alan_kernel::MountFs::new(ns)));
+    let shell = alan_shell::Shell::new(root.clone());
+    let runner = ToolProcessRunner::from_registry(&ToolRegistry::new());
+    runner.register_process_binding(
+        4,
+        ToolExecutionBinding::awaiting_host_projection("/mnt/old".into(), temp.path().into())
+            .with_adapter(Arc::new(SelectionAdapter("/mnt/old".into()))),
+    );
+    runner.register_process_authority(4, Arc::new(SelectionAuthority));
+    let environment = NamespaceRuntimeEnvironment::new(root, agent_path, "default")
+        .with_namespace_cwd("/mnt/old")
+        .with_tool_process_context(4, runner);
+
+    let mut core =
+        crate::Config::for_openai_chat_completions_compatible("sk-test", None, Some("test-model"));
+    core.memory.enabled = false;
+    core.streaming_mode = crate::config::StreamingMode::Off;
+    let capabilities = crate::provider_capabilities_for_config(&core);
+    let mut runtime = spawn_with_namespace_environment(
+        AgentProcessConfig {
+            agent_config: crate::AgentConfig::from(core),
+            store_bindings: Some(stores),
+            trust_posture: TrustPosture::Governed,
+            ..Default::default()
+        },
+        environment,
+        crate::skills::SkillHostCapabilities::default(),
+        capabilities,
+    )
+    .unwrap();
+    runtime.wait_until_ready().await.unwrap();
+
+    // 1. Submit a normal turn and verify AgentSettled arrives after InputCompleted + Idle Activity.
+    submit_text(&runtime.handle, "say hello").await;
+    let events_path = format!("{agent_path}/machine/ui/events");
+    let settled_events = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(bytes) = shell.cat(&events_path).await {
+                let events: Vec<alan_agent_protocol::UiEvent> = String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect();
+                if events
+                    .iter()
+                    .any(|e| matches!(e, alan_agent_protocol::UiEvent::AgentSettled { .. }))
+                {
+                    return events;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for AgentSettled");
+
+    let completed_idx = settled_events
+        .iter()
+        .position(|e| matches!(e, alan_agent_protocol::UiEvent::InputCompleted { .. }))
+        .expect("InputCompleted present");
+    let idle_idx = settled_events
+        .iter()
+        .rposition(|e| {
+            matches!(
+                e,
+                alan_agent_protocol::UiEvent::Activity { snapshot }
+                    if snapshot.state == UiActivityState::Idle
+            )
+        })
+        .expect("Idle Activity present");
+    let settled_idx = settled_events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                alan_agent_protocol::UiEvent::AgentSettled {
+                    quiesced: true,
+                    active_children: 0,
+                    pending_requests: 0,
+                }
+            )
+        })
+        .expect("AgentSettled present");
+    assert!(completed_idx < idle_idx && idle_idx < settled_idx);
+
+    // 2. Test ctl-v1 correlated commands: valid, unknown, malformed with recoverable id, and unsafe-host-account.
+    let ctl_path = format!("{agent_path}/machine/ctl");
+    for payload in [
+        r#"ctl-v1 {"id":"ctl-ok","command":"trust-posture confined-smart"}"#,
+        r#"ctl-v1 {"id":"ctl-bad-cmd","command":"rollback 0"}"#,
+        r#"ctl-v1 {"id":"ctl-unsafe","command":"unsafe-host-account"}"#,
+        r#"ctl-v1 {"id":"ctl-malformed","command":123}"#,
+    ] {
+        shell.write(&ctl_path, payload.as_bytes()).await.unwrap();
+    }
+
+    let final_events = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(bytes) = shell.cat(&events_path).await {
+                let events: Vec<alan_agent_protocol::UiEvent> = String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect();
+                let count = events
+                    .iter()
+                    .filter(|e| matches!(e, alan_agent_protocol::UiEvent::ControlResult { .. }))
+                    .count();
+                if count >= 4 {
+                    return events;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for ControlResult events");
+
+    assert!(final_events.iter().any(|e| matches!(
+        e,
+        alan_agent_protocol::UiEvent::ControlResult {
+            id,
+            command,
+            ok: true,
+            ..
+        } if id == "ctl-ok" && command == "trust-posture confined-smart"
+    )));
+    assert!(final_events.iter().any(|e| matches!(
+        e,
+        alan_agent_protocol::UiEvent::ControlResult {
+            id,
+            command,
+            ok: false,
+            detail: Some(_),
+        } if id == "ctl-bad-cmd" && command == "rollback 0"
+    )));
+    assert!(final_events.iter().any(|e| matches!(
+        e,
+        alan_agent_protocol::UiEvent::ControlResult {
+            id,
+            command,
+            ok: false,
+            detail: Some(detail),
+        } if id == "ctl-unsafe" && command == "unsafe-host-account" && detail.contains("unsafe-host-account")
+    )));
+    assert!(final_events.iter().any(|e| matches!(
+        e,
+        alan_agent_protocol::UiEvent::ControlResult {
+            id,
+            ok: false,
+            detail: Some(_),
+            ..
+        } if id == "ctl-malformed"
+    )));
+
+    runtime.shutdown().await.unwrap();
+}

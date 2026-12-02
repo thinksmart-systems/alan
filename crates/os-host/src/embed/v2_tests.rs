@@ -802,3 +802,122 @@ async fn isolated_host_mount_shared_credentials_config_and_drop_work_cleanly() {
     assert!(sm_cfg.in_memory_stores);
     assert!(sm_cfg.connection_store.is_some());
 }
+
+#[tokio::test]
+async fn client_extensions_and_stream_emit_control_result_yield_resolved_and_settled() {
+    let invoked = Arc::new(AtomicBool::new(false));
+    let mut tools = ToolRegistry::new();
+    tools.register(AppNoteTool {
+        invoked: Arc::clone(&invoked),
+    });
+
+    let app_fs = Arc::new(alan_ap::reference::MemFs::writable());
+    let mode = Arc::new(std::sync::Mutex::new("escalate"));
+    let hook = Arc::new(RedLineHook {
+        mode: Arc::clone(&mode),
+    });
+
+    let provider = MockLlmProvider::new().with_responses(vec![
+        tool_call_response(
+            "call_escalated",
+            "app_note",
+            json!({ "op": "write", "dir": "my-app", "file": "yes.txt", "content": "ok" }),
+        ),
+        response_with_usage("all done"),
+    ]);
+
+    let app = EmbeddedAlan::boot(
+        EmbeddedConfig::ephemeral(LlmSource::Client(LlmClient::new(provider)))
+            .with_process_config(AgentProcessConfig {
+                trust_posture: TrustPosture::Governed,
+                ..Default::default()
+            })
+            .with_tools(tools)
+            .with_tool_policy_hook(hook)
+            .with_mount("/mnt/my-app", app_fs, Access::ReadWrite),
+    )
+    .await
+    .unwrap();
+
+    let client = app.root_agent();
+    let mut stream = EmbedEventStream::open(app.shell(), "/agent/root".to_string())
+        .await
+        .unwrap();
+
+    // Test read_file and list_dir (both relative and absolute).
+    let root_entries = client.list_dir("").await.unwrap();
+    assert!(root_entries.iter().any(|e| e == "machine"));
+    assert!(client.list_dir("/agent/root/requests").await.is_ok());
+    assert!(!client.read_file("machine/status").await.unwrap().is_empty());
+
+    // Test write_ctl_correlated -> ControlResult.
+    client
+        .write_ctl_correlated("c-1", "trust-posture confined-smart")
+        .await
+        .unwrap();
+    match next_embed_event(&mut stream).await {
+        EmbedEvent::ControlResult {
+            id, command, ok, ..
+        } => {
+            assert_eq!(id, "c-1");
+            assert_eq!(command, "trust-posture confined-smart");
+            assert!(ok);
+        }
+        other => panic!("unexpected event before ControlResult: {other:?}"),
+    }
+
+    // Test submit_input -> PendingRequest -> respond_request -> YieldResolved -> TurnFinished -> AgentSettled.
+    let sub_id = client
+        .submit_input(
+            InputIntent::Agent,
+            InputMode::FollowUp,
+            "run note tool",
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let req_id = loop {
+        match next_embed_event(&mut stream).await {
+            EmbedEvent::PendingRequest { request_id, .. } => break request_id,
+            EmbedEvent::TurnFinished { .. } => panic!("unexpected TurnFinished before yield"),
+            _ => {}
+        }
+    };
+
+    client.respond_request(&req_id, "approve").await.unwrap();
+
+    let mut saw_yield_resolved = false;
+    let mut saw_turn_finished = false;
+    let mut saw_settled = false;
+    while !(saw_yield_resolved && saw_turn_finished && saw_settled) {
+        match next_embed_event(&mut stream).await {
+            EmbedEvent::YieldResolved { request_id, status } if request_id == req_id => {
+                assert_eq!(status, "answered");
+                saw_yield_resolved = true;
+            }
+            EmbedEvent::TurnFinished {
+                submission_id,
+                status,
+                ..
+            } if submission_id == sub_id => {
+                assert_eq!(status, UiInputStatus::Completed);
+                saw_turn_finished = true;
+            }
+            EmbedEvent::AgentSettled {
+                quiesced,
+                pending_requests,
+                ..
+            } => {
+                assert!(quiesced);
+                assert_eq!(pending_requests, 0);
+                saw_settled = true;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(invoked.load(Ordering::SeqCst));
+    app.shutdown().await.unwrap();
+}

@@ -1,0 +1,64 @@
+# Spec Delta
+
+## ADDED Requirements
+
+### Requirement: Engine emits AgentSettled quiescence and correlated ControlResult events
+The Agent Engine SHALL emit `UiEvent::AgentSettled` on `machine/ui/events` after transitioning to `UiActivityState::Idle` with empty pending and active queues, no active retries or recovery, and zero unresolved blocking yields, and SHALL execute `ctl-v1` envelopes written to `machine/ctl` and emit correlated `UiEvent::ControlResult` events while rejecting `unsafe-host-account` fail-closed.
+
+#### Scenario: Turn settles with zero queues and zero pending yields
+- **WHEN** an Agent Process finishes a turn with empty active and queued submissions and zero unresolved requests
+- **THEN** `machine/ui/events` receives `UiEvent::AgentSettled` with `quiesced: true` and `pending_requests: 0` after `UiEvent::InputCompleted` and the idle `UiEvent::Activity` event
+
+#### Scenario: Correlated ctl-v1 command succeeds or fails cleanly
+- **WHEN** a client writes `ctl-v1 {"id":"c1","command":"compact"}` or an invalid `ctl-v1` command to `machine/ctl`
+- **THEN** the engine emits `UiEvent::ControlResult` on `machine/ui/events` with `id: "c1"` and `ok: true` for valid commands or `ok: false` with a diagnostic `detail` for invalid commands
+
+#### Scenario: Runtime ctl-v1 attempts trust escalation to unsafe-host-account
+- **WHEN** a client writes a `ctl-v1` command requesting `unsafe-host-account` to `machine/ctl`
+- **THEN** the engine rejects the command fail-closed without disabling OS confinement and emits `UiEvent::ControlResult` with `ok: false`
+
+### Requirement: Shared aP client facade, headless foreground host, symmetric attach, and ns CLI
+`EmbedEventStream::open` and `RootAgentClient` helpers SHALL operate over any `alan_shell::Shell`; `alan host serve [--reify-ro <dir>]` SHALL run a foreground `AlanOsHost` exposing `namespace.ap.sock` until stdin EOF or termination signal; `alan attach [--agent <path>]` SHALL attach as a non-owning `AgentActorView::Client`; and `alan ns` SHALL execute file-native operations against an explicitly targeted instance.
+
+#### Scenario: Headless foreground host exposes socket and optional read-only NFS view
+- **WHEN** a caller starts `alan host serve --reify-ro <dir>`
+- **THEN** the foreground process serves `namespace.ap.sock` under the instance runtime directory and mounts read-only `/agent`, `/proc`, `/mnt`, and `/srv` views under `<dir>` on macOS without a TUI
+- **AND** closing stdin or sending `SIGINT`/`SIGTERM` cleanly tears down the reified mounts and foreground instance
+
+#### Scenario: Symmetric non-owning attach disconnects without stopping host
+- **WHEN** a user runs `alan attach --agent /agent/root` against a live `ALAN_INSTANCE_RUNTIME_DIR` and then quits the attached TUI
+- **THEN** the attachment connects via `AttachClient` under `AgentActorView::Client` and disconnecting leaves the hosted `AlanOsHost` and its running Agent Processes alive
+
+#### Scenario: Namespace CLI respects AgentActorView::Client write bounds
+- **WHEN** a caller invokes `alan ns write` against an engine-owned path such as `io/output` or `machine/tape`
+- **THEN** `AgentActorView::Client` denies the open with `ErrorCode::NoAccess` while permitting `alan ns submit`, `alan ns respond`, and `alan ns ctl`
+
+### Requirement: Strict LF-only JSONL alan rpc and one-shot Yield exit code 42
+`alan rpc [--attach]` SHALL read and write single-line JSONL records delimited strictly by `0x0A` (`\n`) with `U+2028`/`U+2029` escaped, correlate `response` frames by optional `id`, stream asynchronous `EmbedEvent` frames, reject `unsafe_host_account` fail-closed, and `alan -p --json --schema` SHALL propagate `response_schema` and exit with code `42` on Yield.
+
+#### Scenario: JSONL stream carries U+2028 and U+2029 inside string values
+- **WHEN** `alan rpc` emits an event or response whose JSON text contains `U+2028` or `U+2029`
+- **THEN** the wire output encodes those code points as escaped `\u2028` and `\u2029` inside a single `\n`-terminated record so LF-only binary readers never split a frame mid-payload
+
+#### Scenario: Client sends correlated commands and receives interleaved events
+- **WHEN** a caller sends `submit`, `prompt`, `interrupt`, `clear_queue`, `continue_queue`, `respond_yield`, `compact`, `rollback`, `reset_session`, `select_model`, `set_project_cwd`, `set_trust_posture`, `get_state`, `get_tape`, `get_action`, `list_processes`, `memory_recall`, `ns_read`, or `ns_ls` with an `id`
+- **THEN** `alan rpc` emits a matching `response` frame with that `id` independently of interleaved `event` frames and shuts down cleanly on stdin EOF
+
+#### Scenario: RPC attempts unsafe_host_account or ungranted host access
+- **WHEN** a caller invokes `set_trust_posture` with `unsafe_host_account` or requests an ungranted host path
+- **THEN** `alan rpc` returns `success: false` without escalating OS confinement or bypassing Host Mount Service grants
+
+#### Scenario: One-shot JSON turn yields for human or controller input
+- **WHEN** `alan -p --json --schema <schema>` pauses on a Yield request
+- **THEN** stdout emits `YieldRequested` followed by `TurnFinished` with `status: "yielded"` and the process exits with code `42`
+
+### Requirement: Pure-Rust stdio MCP server exposes coarse-grained tools and alan:// resources
+`alan mcp-serve [--attach]` SHALL speak JSON-RPC 2.0 over stdin/stdout using workspace dependencies only, exposing `alan_start`, `alan_submit`, `alan_wait`, `alan_respond_yield`, `alan_control`, `alan_inspect`, and `alan_stop` plus read-only `alan://` resources, and SHALL end hosted instances cleanly on stdin EOF without spawning an ambient background daemon.
+
+#### Scenario: MCP client initializes, drives a turn, and inspects alan:// resources
+- **WHEN** an MCP client sends `initialize`, `tools/list`, `tools/call` for `alan_start` / `alan_submit` / `alan_wait`, and `resources/read` for `alan://agent/root/machine/status`
+- **THEN** `alan mcp-serve` returns valid JSON-RPC 2.0 results backed exclusively by `RootAgentClient` and `EmbedEventStream` over `aP`, keeping stdout free of non-protocol logs
+
+#### Scenario: MCP client stops or closes stdin
+- **WHEN** the MCP client calls `alan_stop` or closes stdin
+- **THEN** a hosted instance shuts down cleanly and an `--attach` client detaches without stopping the external host

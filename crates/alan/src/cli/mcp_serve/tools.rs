@@ -1,0 +1,532 @@
+//! Coarse-grained MCP tools and `alan://` resource reader.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use alan_agent_engine::TrustPosture;
+use alan_agent_protocol::{ContentPart, InputIntent, InputMode};
+use alan_ap::FileKind;
+use alan_os_host::{EmbedEvent, EmbedEventStream, HostEndpointPaths, RootAgentClient};
+use alan_service_manager::{RootBindingMode, RootPackageBinding, validate_package_id};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::cli::rpc::handler::{
+    enforce_posture_ceiling, parse_confined_posture, read_bounded_ap_file, validate_agent_target,
+    validate_ns_path,
+};
+use crate::cli::rpc::{OwnedHostHandle, boot_owned_host_instance, generated_runtime_dir};
+use crate::cli::trust::{ResolvedBareTrustOptions, parse_fileserver_cli_spec};
+
+use super::protocol::{EventCollector, WaitAccumulator, scan_wait_events, tool_text_result};
+use super::{McpInstance, McpRegistry, stop_instance_arc};
+
+const DEFAULT_WAIT_TIMEOUT_MS: u64 = 120_000;
+const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_INSPECT_MAX_BYTES: usize = 64 * 1024;
+
+/// Dispatch one MCP `tools/call` invocation and return an MCP `CallToolResult` JSON object.
+pub(crate) async fn dispatch_tool_call(
+    registry: &McpRegistry,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let outcome = match name {
+        "alan_start" => tool_start(registry, arguments).await,
+        "alan_submit" => tool_submit(registry, arguments).await,
+        "alan_wait" => tool_wait(registry, arguments).await,
+        "alan_respond_yield" => tool_respond_yield(registry, arguments).await,
+        "alan_control" => tool_control(registry, arguments).await,
+        "alan_inspect" => tool_inspect(registry, arguments).await,
+        "alan_stop" => tool_stop(registry, arguments).await,
+        other => Err(anyhow::anyhow!("unknown MCP tool `{other}`")),
+    };
+    match outcome {
+        Ok(payload) => tool_text_result(payload, false),
+        Err(err) => tool_text_result(json!({ "error": format!("{err:#}") }), true),
+    }
+}
+
+/// Read an `alan://` MCP resource URI.
+pub(crate) async fn read_mcp_resource(
+    registry: &McpRegistry,
+    uri: &str,
+) -> Result<(String, String)> {
+    let rest_uri = uri
+        .strip_prefix("alan://")
+        .context("resource URI must start with `alan://`")?;
+    let (host, tail) = rest_uri.split_once('/').unwrap_or((rest_uri, ""));
+    let (inst, ns_path) = registry.resolve_for_resource(host, tail)?;
+    let valid_path = validate_ns_path(&ns_path)?;
+    let stat = inst
+        .shell
+        .stat(&valid_path)
+        .await
+        .map_err(|c| anyhow::anyhow!("stat `{valid_path}` failed: {c:?}"))?;
+    if stat.qid.kind == FileKind::Dir {
+        let entries = inst
+            .shell
+            .ls_bounded(&valid_path, 1024, 512 * 1024)
+            .await
+            .map_err(|e| anyhow::anyhow!("list `{valid_path}` failed: {e:?}"))?;
+        return Ok(("text/plain".to_string(), entries.join("\n")));
+    }
+    let read = read_bounded_ap_file(&inst.shell, &valid_path, 0, 512 * 1024).await?;
+    let mime = if valid_path.ends_with("/tape") {
+        "application/x-ndjson"
+    } else if valid_path.contains("/machine/ui/") && !valid_path.ends_with("/events") {
+        "application/json"
+    } else {
+        "text/plain"
+    };
+    Ok((
+        mime.to_string(),
+        String::from_utf8_lossy(&read.bytes).into_owned(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlanStartArgs {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    grants: Vec<String>,
+    #[serde(default)]
+    posture: Option<String>,
+    #[serde(default)]
+    packages: Vec<String>,
+    #[serde(default)]
+    fileservers: Vec<String>,
+    #[serde(default)]
+    resume_rollout_id: Option<String>,
+    #[serde(default)]
+    ephemeral: bool,
+    #[serde(default)]
+    reify_ro: Option<String>,
+    #[serde(default)]
+    attach_runtime_dir: Option<String>,
+}
+
+async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
+    let args: AlanStartArgs = serde_json::from_value(args)?;
+    let posture = match args.posture.as_deref() {
+        Some(raw) => parse_confined_posture(raw)?.0,
+        None => TrustPosture::Governed,
+    };
+    let instance_id = Uuid::new_v4().to_string();
+    let reify_ro = args.reify_ro.map(PathBuf::from);
+    if let Some(runtime_dir) = args.attach_runtime_dir {
+        ensure!(
+            args.grants.is_empty()
+                && args.packages.is_empty()
+                && args.fileservers.is_empty()
+                && args.cwd.is_none()
+                && args.resume_rollout_id.is_none()
+                && !args.ephemeral,
+            "`attach_runtime_dir` cannot be combined with owner boot options"
+        );
+        return registry
+            .attach_instance(
+                instance_id,
+                PathBuf::from(runtime_dir),
+                "/agent/root",
+                reify_ro,
+            )
+            .await;
+    }
+
+    let mut explicit_packages = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let now = chrono::Utc::now();
+    for pkg in &args.packages {
+        let id = pkg.trim();
+        validate_package_id(id)?;
+        ensure!(seen.insert(id.to_string()), "duplicate package `{id}`");
+        explicit_packages.push(RootPackageBinding {
+            package_id: id.to_string(),
+            mode: RootBindingMode::Active,
+            fileserver: None,
+            updated_at: now,
+        });
+    }
+    for spec in &args.fileservers {
+        let binding = parse_fileserver_cli_spec(spec)?;
+        ensure!(
+            seen.insert(binding.package_id.clone()),
+            "duplicate package/fileserver `{}`",
+            binding.package_id
+        );
+        explicit_packages.push(binding);
+    }
+
+    let trust_options = ResolvedBareTrustOptions {
+        posture,
+        guardian_profile: None,
+        smart_profile: None,
+        grants: args.grants,
+        explicit_packages,
+    };
+    let runtime_dir = generated_runtime_dir(&std::env::temp_dir())?;
+    let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
+    let resume_root = args.resume_rollout_id.is_some();
+    let owned: OwnedHostHandle = match boot_owned_host_instance(
+        paths.clone(),
+        trust_options,
+        resume_root,
+        args.resume_rollout_id,
+        args.ephemeral,
+        false,
+        args.cwd.map(PathBuf::from),
+        reify_ro,
+    )
+    .await
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&runtime_dir);
+            return Err(err);
+        }
+    };
+
+    let stream = match EmbedEventStream::open(owned.shell.clone(), "/agent/root".to_string()).await
+    {
+        Ok(stream) => stream,
+        Err(err) => {
+            let _ = owned.shutdown().await;
+            let _ = std::fs::remove_dir_all(&runtime_dir);
+            return Err(err);
+        }
+    };
+    let collector = EventCollector::start(stream);
+    let reified_str = owned
+        .reified_mount
+        .as_ref()
+        .map(|m| m.mount_point().display().to_string());
+    let (boot_id, root_pid) = (owned.boot_id, owned.root_pid);
+    let inst = Arc::new(McpInstance {
+        runtime_dir: runtime_dir.clone(),
+        owned: true,
+        boot_ceiling: Some(posture),
+        shell: owned.shell,
+        reified_mount: StdMutex::new(owned.reified_mount),
+        host_shutdown: StdMutex::new(owned.shutdown_tx),
+        host_task: StdMutex::new(owned.server_task),
+        temp_runtime_dir: StdMutex::new(Some(runtime_dir.clone())),
+        collectors: StdMutex::new(HashMap::from([("/agent/root".to_string(), collector)])),
+    });
+    let attach_cmd = inst.attach_cmd();
+    registry.insert(instance_id.clone(), inst);
+    let mut out = json!({
+        "instance_id": instance_id,
+        "boot_id": boot_id.to_string(),
+        "runtime_dir": runtime_dir.display().to_string(),
+        "socket": paths.socket.display().to_string(),
+        "root_pid": root_pid,
+        "attach_cmd": attach_cmd,
+    });
+    if let Some(mount) = reified_str {
+        out["reified_mount"] = Value::String(mount);
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlanSubmitArgs {
+    instance_id: String,
+    prompt: String,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    intent: Option<String>,
+    #[serde(default)]
+    response_schema: Option<Value>,
+}
+
+async fn tool_submit(registry: &McpRegistry, args: Value) -> Result<Value> {
+    let args: AlanSubmitArgs = serde_json::from_value(args)?;
+    let inst = registry.get(&args.instance_id)?;
+    let target = validate_agent_target(args.target.as_deref().unwrap_or("/agent/root"))?;
+    let _ = inst.ensure_collector(&target).await?;
+    let mode = match args.mode.as_deref().unwrap_or("follow_up") {
+        "steer" => InputMode::Steer,
+        "follow_up" => InputMode::FollowUp,
+        "next_turn" => InputMode::NextTurn,
+        other => bail!("unsupported mode `{other}`"),
+    };
+    let intent = match args.intent.as_deref().unwrap_or("agent") {
+        "agent" => InputIntent::Agent,
+        "force_agent" => InputIntent::ForceAgent,
+        "command" => InputIntent::Command,
+        other => bail!("unsupported intent `{other}`"),
+    };
+    let client = RootAgentClient::new(inst.shell.clone(), target.clone());
+    let submission_id = client
+        .submit_input(
+            intent,
+            mode,
+            args.prompt,
+            Vec::<ContentPart>::new(),
+            args.response_schema,
+        )
+        .await?;
+    Ok(json!({ "submission_id": submission_id, "target": target }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlanWaitArgs {
+    instance_id: String,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+async fn tool_wait(registry: &McpRegistry, args: Value) -> Result<Value> {
+    let args: AlanWaitArgs = serde_json::from_value(args)?;
+    let inst = registry.get(&args.instance_id)?;
+    let target = validate_agent_target(args.target.as_deref().unwrap_or("/agent/root"))?;
+    let until = args.until.as_deref().unwrap_or("settled");
+    ensure!(
+        matches!(until, "settled" | "yield" | "turn_finished"),
+        "unsupported `until` value `{until}`"
+    );
+    let collector = inst.ensure_collector(&target).await?;
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(args.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS));
+    let mut acc = WaitAccumulator::default();
+    loop {
+        let notified = collector.notify.notified();
+        {
+            let mut guard = collector.buffer.lock().expect("event buffer poisoned");
+            if scan_wait_events(&mut guard, until, &mut acc) {
+                break;
+            }
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            acc.stop_reason = Some("timeout");
+            break;
+        }
+    }
+    Ok(json!({
+        "status": acc.stop_reason.unwrap_or("timeout"),
+        "answer": acc.answer,
+        "actions": acc.actions.into_values().collect::<Vec<_>>(),
+        "pending_yields": acc.pending_yields.into_values().collect::<Vec<_>>(),
+        "usage": acc.usage,
+        "attach_cmd": inst.attach_cmd(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlanRespondYieldArgs {
+    instance_id: String,
+    request_id: String,
+    response: Value,
+    #[serde(default)]
+    target: Option<String>,
+}
+
+async fn tool_respond_yield(registry: &McpRegistry, args: Value) -> Result<Value> {
+    let args: AlanRespondYieldArgs = serde_json::from_value(args)?;
+    ensure!(
+        !args.request_id.trim().is_empty() && !args.request_id.contains(['/', '\0']),
+        "invalid `request_id`"
+    );
+    let inst = registry.get(&args.instance_id)?;
+    let target = validate_agent_target(args.target.as_deref().unwrap_or("/agent/root"))?;
+    let encoded = match &args.response {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other)?,
+    };
+    RootAgentClient::new(inst.shell.clone(), target)
+        .respond_request(&args.request_id, &encoded)
+        .await?;
+    Ok(json!({ "ok": true, "request_id": args.request_id }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlanControlArgs {
+    instance_id: String,
+    verb: String,
+    #[serde(default)]
+    args: Option<Value>,
+    #[serde(default)]
+    target: Option<String>,
+}
+
+fn build_ctl_command(
+    verb: &str,
+    args: Option<&Value>,
+    ctl_id: &str,
+    ceiling: Option<TrustPosture>,
+) -> Result<String> {
+    let verb_trim = verb.trim();
+    if verb_trim.contains("unsafe-host-account")
+        || verb_trim.contains("unsafe_host_account")
+        || verb_trim.contains("host_account_trusted")
+    {
+        bail!("`unsafe-host-account` is forbidden via runtime MCP control");
+    }
+    if let Some(raw_posture) = verb_trim.strip_prefix("trust-posture ") {
+        let (requested, label) = parse_confined_posture(raw_posture)?;
+        enforce_posture_ceiling(requested, ceiling)?;
+        return Ok(format!("trust-posture {label}"));
+    }
+    match verb_trim {
+        "compact" => Ok("compact".to_string()),
+        "interrupt" => {
+            match args.and_then(|v| v.as_str().or_else(|| v.get("submission_id")?.as_str())) {
+                Some(id) => Ok(format!("queue-v1 interrupt {id}")),
+                None => Ok("interrupt".to_string()),
+            }
+        }
+        "clear_queue" | "queue_discard" => Ok("queue-v1 discard".to_string()),
+        "continue_queue" | "queue_continue" => Ok("queue-v1 continue".to_string()),
+        "reset_session" | "reset-session" => Ok("reset-session".to_string()),
+        "rollback" => {
+            let turns = args
+                .and_then(|v| v.as_u64().or_else(|| v.get("turns")?.as_u64()))
+                .unwrap_or(1);
+            ensure!(turns >= 1, "`turns` must be >= 1");
+            Ok(format!("rollback {turns}"))
+        }
+        "select_model" | "select-model" => {
+            let model = args
+                .and_then(|v| v.as_str().or_else(|| v.get("model")?.as_str()))
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !m.contains(['\r', '\n', '\0']))
+                .context("`select_model` requires non-empty `args.model`")?;
+            Ok(format!("select-model {ctl_id} {model}"))
+        }
+        "set_project_cwd" | "project_cwd" | "project-cwd" => {
+            let path = args
+                .and_then(|v| v.as_str().or_else(|| v.get("path")?.as_str()))
+                .context("`set_project_cwd` requires `args.path`")?;
+            Ok(format!(
+                "project-cwd-v1 {}",
+                json!({ "id": ctl_id, "path": validate_ns_path(path)? })
+            ))
+        }
+        "set_trust_posture" | "trust_posture" | "trust-posture" => {
+            let raw = args
+                .and_then(|v| v.as_str().or_else(|| v.get("posture")?.as_str()))
+                .context("`set_trust_posture` requires `args.posture`")?;
+            let (requested, label) = parse_confined_posture(raw)?;
+            enforce_posture_ceiling(requested, ceiling)?;
+            Ok(format!("trust-posture {label}"))
+        }
+        other => bail!("unsupported control verb `{other}`"),
+    }
+}
+
+async fn tool_control(registry: &McpRegistry, raw_args: Value) -> Result<Value> {
+    let args: AlanControlArgs = serde_json::from_value(raw_args)?;
+    let inst = registry.get(&args.instance_id)?;
+    let target = validate_agent_target(args.target.as_deref().unwrap_or("/agent/root"))?;
+    let ctl_id = Uuid::new_v4().to_string();
+    let command = build_ctl_command(&args.verb, args.args.as_ref(), &ctl_id, inst.boot_ceiling)?;
+    let collector = inst.ensure_collector(&target).await?;
+    let start_idx = collector.len();
+    RootAgentClient::new(inst.shell.clone(), target)
+        .write_ctl_correlated(&ctl_id, &command)
+        .await?;
+
+    let deadline = tokio::time::Instant::now() + CONTROL_ACK_TIMEOUT;
+    loop {
+        let notified = collector.notify.notified();
+        {
+            let guard = collector.buffer.lock().expect("event buffer poisoned");
+            if let Some((ok, detail)) = guard.events[start_idx..].iter().find_map(|ev| match ev {
+                EmbedEvent::ControlResult { id, ok, detail, .. } if id == &ctl_id => {
+                    Some((*ok, detail.clone()))
+                }
+                _ => None,
+            }) {
+                return Ok(json!({ "ok": ok, "id": ctl_id, "detail": detail }));
+            }
+            if guard.closed {
+                return Ok(json!({ "ok": false, "id": ctl_id, "detail": "event stream closed" }));
+            }
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return Ok(
+                json!({ "ok": false, "id": ctl_id, "detail": "timed out waiting for ControlResult" }),
+            );
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlanInspectArgs {
+    instance_id: String,
+    path: String,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+async fn tool_inspect(registry: &McpRegistry, args: Value) -> Result<Value> {
+    let args: AlanInspectArgs = serde_json::from_value(args)?;
+    let inst = registry.get(&args.instance_id)?;
+    let valid_path = validate_ns_path(&args.path)?;
+    let stat = inst
+        .shell
+        .stat(&valid_path)
+        .await
+        .map_err(|c| anyhow::anyhow!("stat `{valid_path}` failed: {c:?}"))?;
+    if stat.qid.kind == FileKind::Dir {
+        let entries = inst
+            .shell
+            .ls_bounded(&valid_path, 1024, 512 * 1024)
+            .await
+            .map_err(|e| anyhow::anyhow!("list `{valid_path}` failed: {e:?}"))?;
+        return Ok(json!({ "path": valid_path, "kind": "dir", "entries": entries }));
+    }
+    let offset = args.offset.unwrap_or(0);
+    let read = read_bounded_ap_file(
+        &inst.shell,
+        &valid_path,
+        offset,
+        args.max_bytes.unwrap_or(DEFAULT_INSPECT_MAX_BYTES),
+    )
+    .await?;
+    Ok(json!({
+        "path": valid_path,
+        "kind": if read.kind == FileKind::Stream { "stream" } else { "file" },
+        "offset": offset,
+        "next_offset": read.next_offset,
+        "total_bytes": read.total_bytes,
+        "truncated": read.truncated,
+        "content": String::from_utf8_lossy(&read.bytes),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlanStopArgs {
+    instance_id: String,
+}
+
+async fn tool_stop(registry: &McpRegistry, args: Value) -> Result<Value> {
+    let args: AlanStopArgs = serde_json::from_value(args)?;
+    let inst = registry
+        .remove(&args.instance_id)
+        .with_context(|| format!("unknown `instance_id`: `{}`", args.instance_id))?;
+    stop_instance_arc(inst).await?;
+    Ok(json!({ "stopped": true }))
+}

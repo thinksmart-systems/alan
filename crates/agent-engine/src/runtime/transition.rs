@@ -30,12 +30,13 @@ use turn_execution::run_turn_with_writer;
 #[cfg(test)]
 pub(super) use namespace_environment::NamespaceRequestRecord;
 pub(crate) use namespace_environment::{
-    ChildEventWake, ChildEventWatchers, DecisionProvenance, HostMountTerminalResult,
-    HostMountTerminalStatus, NamespaceAgentFiles, NamespaceChildLaunch,
+    ChildEventWake, ChildEventWatchers, CtlCorrelation, DecisionProvenance,
+    HostMountTerminalResult, HostMountTerminalStatus, NamespaceAgentFiles, NamespaceChildLaunch,
     NamespaceDecisionConnection, NamespaceGeneration, NamespaceHostMountRequests,
     NamespaceOperationCleanup, NamespaceOperationUncertainty, NamespaceProcessFiles,
     NamespaceTapeWriter, NamespaceToolActionEvidence, NamespaceToolAuthorization,
     NamespaceToolExecution, NamespaceToolProcessError, PendingActionPublication,
+    RuntimeControlEvent,
 };
 pub use namespace_environment::{
     NamespaceActionRecord, NamespaceDecision, NamespaceDecisionFailure,
