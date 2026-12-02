@@ -366,8 +366,18 @@ where
         .read()
         .expect("active binding snapshot")
         .clone();
-    let turn_request_controls = if let Some((binding, _)) = &captured {
-        binding.request_controls.clone()
+    let turn_request_controls = if let Some((binding, callable)) = &captured {
+        let turn_intent = state.machine.active_turn_request_control_intent();
+        if turn_intent.reasoning_effort.is_some() {
+            crate::resolve_turn_request_controls(
+                &callable.config,
+                initial_provider_capabilities,
+                state.runtime_config.request_control_intent,
+                turn_intent,
+            )?
+        } else {
+            binding.request_controls.clone()
+        }
     } else {
         crate::resolve_turn_request_controls(
             &state.core_config,

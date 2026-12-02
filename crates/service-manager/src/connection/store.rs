@@ -50,6 +50,9 @@ pub(crate) const ROLE_NAMES: [&str; 3] = ["default", "system1", "system2"];
 pub struct RoleTarget {
     /// llmfs-relative target path (`accounts/<acc>/call/<model>` | `pools/<pool>`).
     pub target: String,
+    /// Optional default reasoning/thinking effort for this role binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<alan_llm::ReasoningEffort>,
 }
 
 /// `roles.toml`: named role -> target bind.
@@ -127,6 +130,8 @@ pub struct PoolFile {
 pub struct PoolCandidate {
     pub account: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<alan_llm::ReasoningEffort>,
 }
 
 /// Persisted pool affinity in `runtime/affinity.json`.

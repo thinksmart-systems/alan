@@ -99,6 +99,12 @@ impl NamespaceAgentFiles {
                     .expect("submission response schema mutex poisoned")
                     .insert(record.submission_id.clone(), schema);
             }
+            if let Some(effort) = record.reasoning_effort {
+                self.submission_reasoning_efforts
+                    .lock()
+                    .expect("submission reasoning effort mutex poisoned")
+                    .insert(record.submission_id.clone(), effort);
+            }
             let text_part = (!record.body.trim().is_empty() || record.parts.is_empty())
                 .then(|| ContentPart::text(record.body));
             let parts = text_part.into_iter().chain(record.parts).collect();

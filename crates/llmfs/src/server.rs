@@ -151,6 +151,7 @@ impl FileServer for LlmFs {
             );
             generation.view_id = self.view_id;
             generation.account = callable.account().map(str::to_string);
+            generation.role_default_reasoning_effort = self.default_reasoning_effort;
             let id = generation.id();
             state.gens.insert(
                 crate::operation_key(self.view_id, &id),

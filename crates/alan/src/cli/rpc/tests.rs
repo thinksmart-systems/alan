@@ -855,6 +855,16 @@ async fn rpc_rejects_non_default_execution_targets_while_allowing_reads() {
         .await;
     assert_eq!(ok_read["success"], true, "{ok_read}");
 
+    let ok_effort = h
+        .req(
+            "sub-with-effort",
+            "submit",
+            json!({ "message": "hi", "reasoning_effort": "low" }),
+        )
+        .await;
+    assert_eq!(ok_effort["success"], true, "{ok_effort}");
+    let _settled = h.wait_settled().await;
+
     h.finish().await;
     app.shutdown().await.unwrap();
 }

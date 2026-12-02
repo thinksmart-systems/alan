@@ -704,6 +704,7 @@ async fn connection_reload_reconciles_live_pool_affinity() {
                 .map(|account| PoolCandidate {
                     account: account.into(),
                     model: "gpt-5.4".into(),
+                    reasoning_effort: None,
                 })
                 .to_vec(),
             cross_model_fallback: false,

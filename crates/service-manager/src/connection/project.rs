@@ -365,7 +365,10 @@ impl ConnectionService {
             let candidates = pool
                 .candidates
                 .into_iter()
-                .map(|candidate| alan_llmfs::Candidate::new(candidate.account, candidate.model))
+                .map(|candidate| {
+                    alan_llmfs::Candidate::new(candidate.account, candidate.model)
+                        .with_reasoning_effort(candidate.reasoning_effort)
+                })
                 .collect();
             registry.llmfs.refresh_pool(
                 &id,

@@ -52,6 +52,23 @@ impl fmt::Display for ReasoningEffort {
     }
 }
 
+impl std::str::FromStr for ReasoningEffort {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        Self::VALUES
+            .into_iter()
+            .find(|effort| effort.as_str() == normalized)
+            .ok_or_else(|| {
+                format!(
+                    "invalid reasoning effort `{raw}`; expected one of: {}",
+                    Self::supported_values()
+                )
+            })
+    }
+}
+
 /// Canonical reasoning controls carried through runtime and provider requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

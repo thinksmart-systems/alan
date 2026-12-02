@@ -293,14 +293,16 @@ async fn typesafe_fills_empty_system1_and_replaces_an_existing_binding_only_on_r
     assert_eq!(
         store.read_roles().unwrap().system1,
         Some(RoleTarget {
-            target: "accounts/typesafe-main/call/jev-1.13.0".into()
+            target: "accounts/typesafe-main/call/jev-1.13.0".into(),
+            reasoning_effort: None,
         })
     );
     assert!(bind_typesafe_system1(&store, "typesafe-other", Some(true)).unwrap());
     assert_eq!(
         store.read_roles().unwrap().system1,
         Some(RoleTarget {
-            target: "accounts/typesafe-other/call/jev-1.13.0".into()
+            target: "accounts/typesafe-other/call/jev-1.13.0".into(),
+            reasoning_effort: None,
         })
     );
 }

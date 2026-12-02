@@ -1,7 +1,7 @@
 use std::ops::Deref;
 
 use alan_agent_engine::{InputIntent, InputMode, UserInputRecord, validate_response_schema};
-use alan_agent_protocol::ContentPart;
+use alan_agent_protocol::{ContentPart, ReasoningEffort};
 use alan_kernel::Pid;
 use alan_service_manager::SessionHandle;
 use alan_shell::{Shell, Tail};
@@ -68,7 +68,24 @@ impl RootAgentClient {
         parts: Vec<ContentPart>,
         response_schema: Option<serde_json::Value>,
     ) -> Result<String> {
-        let mut record = UserInputRecord::new(intent, mode, text).with_parts(parts);
+        self.submit_input_with_effort(intent, mode, text, parts, response_schema, None)
+            .await
+    }
+
+    /// Submit a turn with explicit intent, scheduling mode, attachments, optional schema,
+    /// and optional per-turn reasoning effort override.
+    pub async fn submit_input_with_effort(
+        &self,
+        intent: InputIntent,
+        mode: InputMode,
+        text: impl Into<String>,
+        parts: Vec<ContentPart>,
+        response_schema: Option<serde_json::Value>,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> Result<String> {
+        let mut record = UserInputRecord::new(intent, mode, text)
+            .with_parts(parts)
+            .with_reasoning_effort(reasoning_effort);
         if let Some(schema) = response_schema {
             validate_response_schema(&schema).context("invalid per-turn response_schema")?;
             record = record.with_response_schema(schema);

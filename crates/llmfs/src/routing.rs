@@ -53,6 +53,7 @@ impl PoolStrategy {
 pub struct Candidate {
     pub account: String,
     pub model: String,
+    pub reasoning_effort: Option<alan_llm::ReasoningEffort>,
 }
 
 impl Candidate {
@@ -60,7 +61,13 @@ impl Candidate {
         Self {
             account: account.into(),
             model: model.into(),
+            reasoning_effort: None,
         }
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: Option<alan_llm::ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
+        self
     }
 }
 

@@ -213,6 +213,9 @@ pub struct NamespaceRuntimeEnvironment {
     smart_auto_extensions_enabled: Arc<std::sync::atomic::AtomicBool>,
     submission_response_schemas:
         Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    submission_reasoning_efforts: Arc<
+        std::sync::Mutex<std::collections::HashMap<String, alan_agent_protocol::ReasoningEffort>>,
+    >,
     action_recorder: Option<crate::rollout::RolloutRecorder>,
     child_run_registry: super::super::child_runs::ChildRunRegistry,
     async_workstreams: super::super::async_workstreams::AsyncWorkstreamRegistry,
@@ -254,6 +257,9 @@ pub(crate) struct NamespaceAgentFiles {
     control_offset: Arc<AtomicU64>,
     submission_response_schemas:
         Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    submission_reasoning_efforts: Arc<
+        std::sync::Mutex<std::collections::HashMap<String, alan_agent_protocol::ReasoningEffort>>,
+    >,
     action_recorder: Option<crate::rollout::RolloutRecorder>,
 }
 
@@ -427,6 +433,9 @@ impl NamespaceRuntimeEnvironment {
             submission_response_schemas: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            submission_reasoning_efforts: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             action_recorder: None,
             child_run_registry: super::super::child_runs::ChildRunRegistry::default(),
             async_workstreams: super::super::async_workstreams::AsyncWorkstreamRegistry::new(),
@@ -544,6 +553,16 @@ impl NamespaceRuntimeEnvironment {
             .remove(submission_id)
     }
 
+    pub(crate) fn take_submission_reasoning_effort(
+        &self,
+        submission_id: &str,
+    ) -> Option<alan_agent_protocol::ReasoningEffort> {
+        self.submission_reasoning_efforts
+            .lock()
+            .expect("submission reasoning effort mutex poisoned")
+            .remove(submission_id)
+    }
+
     pub(crate) fn agent_files(&self) -> NamespaceAgentFiles {
         NamespaceAgentFiles {
             root: self.root.clone(),
@@ -551,6 +570,7 @@ impl NamespaceRuntimeEnvironment {
             input_offset: Arc::clone(&self.input_offset),
             control_offset: Arc::clone(&self.control_offset),
             submission_response_schemas: Arc::clone(&self.submission_response_schemas),
+            submission_reasoning_efforts: Arc::clone(&self.submission_reasoning_efforts),
             action_recorder: self.action_recorder.clone(),
         }
     }

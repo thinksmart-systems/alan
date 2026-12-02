@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use alan_ap::{ErrorCode, Stream};
-use alan_llm::{CalibrationKind, TokenUsage};
+use alan_llm::{CalibrationKind, ReasoningEffort, TokenUsage};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 pub(crate) mod candidates;
@@ -89,6 +89,7 @@ pub(crate) struct Generation {
     pub(crate) view_id: u64,
     runtime: Option<tokio::runtime::Handle>,
     pub(crate) account: Option<String>,
+    pub(crate) role_default_reasoning_effort: Option<ReasoningEffort>,
     serving: StdMutex<Option<Arc<Connection>>>,
     attempt_account: StdMutex<Option<String>>,
     kind: OperationKind,
@@ -122,6 +123,7 @@ impl Generation {
             view_id: 0,
             runtime: tokio::runtime::Handle::try_current().ok(),
             account: None,
+            role_default_reasoning_effort: None,
             serving: StdMutex::new(None),
             attempt_account: StdMutex::new(None),
             kind,

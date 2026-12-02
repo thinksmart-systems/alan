@@ -1,7 +1,7 @@
 //! Versioned input payloads; AgentFS continues to own the outer length frame.
 use serde::{Deserialize, Serialize};
 
-use crate::{ContentPart, InputMode};
+use crate::{ContentPart, InputMode, ReasoningEffort};
 
 /// One-shot routing intent, independent from input scheduling mode.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -47,6 +47,9 @@ pub struct UserInputRecord {
     /// Optional per-turn JSON Schema constraining the assistant output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_schema: Option<serde_json::Value>,
+    /// Optional per-turn reasoning/thinking effort override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 const MAGIC: &[u8] = b"alan-input-v1\n";
@@ -62,6 +65,7 @@ impl UserInputRecord {
             body: body.into(),
             parts: Vec::new(),
             response_schema: None,
+            reasoning_effort: None,
         }
     }
 
@@ -74,6 +78,12 @@ impl UserInputRecord {
     /// Constrain this turn's assistant output to match the supplied JSON Schema.
     pub fn with_response_schema(mut self, schema: serde_json::Value) -> Self {
         self.response_schema = Some(schema);
+        self
+    }
+
+    /// Override the reasoning/thinking effort for this single turn.
+    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
         self
     }
 

@@ -33,6 +33,7 @@ fn roles_document_round_trips_and_rejects_unknown_roles() {
             "system1",
             Some(RoleTarget {
                 target: "pools/coding".into(),
+                reasoning_effort: None,
             }),
         )
         .unwrap();
@@ -41,6 +42,7 @@ fn roles_document_round_trips_and_rejects_unknown_roles() {
             "default",
             Some(RoleTarget {
                 target: "pools/other".into(),
+                reasoning_effort: None,
             }),
         )
         .unwrap();
@@ -98,6 +100,7 @@ fn role_target_requires_existing_account_or_pool_shape() {
             candidates: vec![PoolCandidate {
                 account: "acc1".into(),
                 model: "gpt-5.4".into(),
+                reasoning_effort: None,
             }],
             cross_model_fallback: false,
         })

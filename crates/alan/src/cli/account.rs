@@ -571,11 +571,18 @@ fn print_pool(pool: &PoolFile) {
     println!("strategy: {}", pool.strategy);
     println!("cross_model_fallback: {}", pool.cross_model_fallback);
     for candidate in &pool.candidates {
-        println!(
-            "candidate: {}/{}",
-            display_identifier(&candidate.account),
-            candidate.model
-        );
+        match candidate.reasoning_effort {
+            Some(effort) => println!(
+                "candidate: {}/{}@{effort}",
+                display_identifier(&candidate.account),
+                candidate.model
+            ),
+            None => println!(
+                "candidate: {}/{}",
+                display_identifier(&candidate.account),
+                candidate.model
+            ),
+        }
     }
 }
 
@@ -638,23 +645,39 @@ pub(crate) fn role_target<'a>(
     }
 }
 
+fn format_role_target(target: &RoleTarget) -> String {
+    match target.reasoning_effort {
+        Some(effort) => format!("{} (effort={effort})", target.target),
+        None => target.target.clone(),
+    }
+}
+
 /// Execute `alan role list`.
 pub fn run_role_list() -> Result<()> {
     let roles = RoutingStore::open()?.read_roles()?;
     for role in store::ROLES {
         match role_target(&roles, role) {
-            Some(target) => println!("{role}: {}", target.target),
+            Some(target) => println!("{role}: {}", format_role_target(target)),
             None => println!("{role}: (unbound)"),
         }
     }
     Ok(())
 }
 
-/// Execute `alan role set <role> <target>`.
-pub fn run_role_set(role: &str, target: &str) -> Result<()> {
+/// Execute `alan role set <role> <target> [--effort <effort>]`.
+pub fn run_role_set(
+    role: &str,
+    target: &str,
+    effort: Option<alan_agent_protocol::ReasoningEffort>,
+) -> Result<()> {
     let target = target.trim();
-    set_routing_role(&RoutingStore::open()?, role, Some(target))?;
-    println!("Recorded role `{role}` -> {target} for new instances.");
+    set_routing_role_with_effort(&RoutingStore::open()?, role, Some(target), effort)?;
+    match effort {
+        Some(effort) => {
+            println!("Recorded role `{role}` -> {target} (effort={effort}) for new instances.");
+        }
+        None => println!("Recorded role `{role}` -> {target} for new instances."),
+    }
     Ok(())
 }
 
@@ -671,12 +694,22 @@ pub(crate) fn set_routing_role(
     role: &str,
     target: Option<&str>,
 ) -> Result<()> {
+    set_routing_role_with_effort(store, role, target, None)
+}
+
+pub(crate) fn set_routing_role_with_effort(
+    store: &RoutingStore,
+    role: &str,
+    target: Option<&str>,
+    reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
+) -> Result<()> {
     let target = target
         .map(|target| {
             let target = target.trim();
             anyhow::ensure!(!target.is_empty(), "role target must not be empty");
             Ok(RoleTarget {
                 target: validate_role_target(store, target)?,
+                reasoning_effort,
             })
         })
         .transpose()?;
@@ -717,7 +750,7 @@ pub fn run_role_show(role: &str) -> Result<()> {
     let store = RoutingStore::open()?;
     let roles = store.read_roles()?;
     match role_target(&roles, role) {
-        Some(target) => println!("{role}: {}", target.target),
+        Some(target) => println!("{role}: {}", format_role_target(target)),
         None => println!("{role}: (unbound)"),
     }
     Ok(())

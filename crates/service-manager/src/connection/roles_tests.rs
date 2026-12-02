@@ -251,3 +251,67 @@ async fn role_mounts_narrow_child_access_and_isolate_operations() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn role_mount_injects_role_default_reasoning_effort_into_generation() {
+    let mock = MockLlmProvider::new();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    llmfs.register_account(
+        "acc1",
+        Some(ProviderPreset::OpenAi),
+        None,
+        Some("https://api.openai.com/v1".to_string()),
+        Some("openai-main".to_string()),
+        vec![(
+            "gpt-5.4".to_string(),
+            Box::new(mock.clone()) as Box<dyn alan_llm::LlmProvider>,
+        )],
+    );
+    let mut base = Namespace::new();
+    base.mount(
+        "/mnt/llm",
+        InProcessTransport::new(llmfs.clone()),
+        Access::ReadOnly,
+    );
+    let namespace = LiveNamespace::new(base);
+    let mut roles = RolesFile::default();
+    roles
+        .set(
+            "system2",
+            Some(
+                RoleTarget::new("accounts/acc1/call/gpt-5.4")
+                    .with_reasoning_effort(Some(alan_llm::ReasoningEffort::High)),
+            ),
+        )
+        .unwrap();
+    apply_role_binds(&namespace, llmfs, &roles);
+
+    let shell = shell_for(namespace);
+    let gen_id = String::from_utf8(shell.cat("/mnt/llm/system2/clone").await.unwrap()).unwrap();
+    let req = serde_json::json!({
+        "version": 2,
+        "messages": [{"role": "user", "content": "review this"}],
+    });
+    shell
+        .write(
+            &format!("/mnt/llm/system2/{gen_id}/data"),
+            &serde_json::to_vec(&req).unwrap(),
+        )
+        .await
+        .unwrap();
+    let recorded = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let reqs = mock.recorded_requests();
+            if !reqs.is_empty() {
+                return reqs;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded[0].reasoning.effort,
+        Some(alan_llm::ReasoningEffort::High)
+    );
+}

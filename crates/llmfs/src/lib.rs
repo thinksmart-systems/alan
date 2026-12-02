@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use alan_ap::{ErrorCode, Fid, OpenMode, Qid, Stream};
-use alan_llm::{CalibrationKind, LlmProvider, ProviderModel};
+use alan_llm::{CalibrationKind, LlmProvider, ProviderModel, ReasoningEffort};
 
 mod accounts;
 pub use accounts::{sanitized_base_url, validate_base_url};
@@ -241,6 +241,7 @@ pub struct LlmFs {
     state: Arc<StdMutex<State>>,
     shared: Arc<Shared>,
     allowed_connections: Option<Arc<HashSet<String>>>,
+    default_reasoning_effort: Option<ReasoningEffort>,
     view_id: u64,
 }
 
@@ -263,8 +264,16 @@ impl LlmFs {
             })),
             shared: Arc::new(Shared::new()),
             allowed_connections: None,
+            default_reasoning_effort: None,
             view_id: 0,
         }
+    }
+
+    /// Set the default reasoning effort applied to requests on this mount when
+    /// neither the request nor a pool candidate specifies one.
+    pub fn with_default_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.default_reasoning_effort = effort;
+        self
     }
 
     /// Create a capability-narrowed view exposing only one callable Connection.
@@ -295,6 +304,7 @@ impl LlmFs {
             state: self.state.clone(),
             shared: self.shared.clone(),
             allowed_connections: self.allowed_connections.clone(),
+            default_reasoning_effort: self.default_reasoning_effort,
             view_id,
         }
     }

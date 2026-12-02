@@ -379,3 +379,14 @@ async fn decode_fallback_generation_response_attaches_safe_diagnostics_without_s
         );
     }
 }
+
+#[test]
+fn fallback_request_honors_decision_reasoning_effort_override() {
+    let base = multi_question_request();
+    let default_gen = build_fallback_generation_request(&base).unwrap();
+    assert_eq!(default_gen.reasoning.effort, Some(ReasoningEffort::Low));
+
+    let high = base.with_reasoning_effort(Some(ReasoningEffort::High));
+    let high_gen = build_fallback_generation_request(&high).unwrap();
+    assert_eq!(high_gen.reasoning.effort, Some(ReasoningEffort::High));
+}

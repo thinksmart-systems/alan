@@ -11,6 +11,7 @@ fn pool_for(account: &str, strategy: &str) -> PoolFile {
         candidates: vec![PoolCandidate {
             account: account.into(),
             model: "gpt-5.4".into(),
+            reasoning_effort: None,
         }],
         cross_model_fallback: false,
     }
@@ -106,12 +107,7 @@ async fn default_pool_capture_is_exact_and_withholding_does_not_use_the_launch_p
     let store = service.store.as_ref().unwrap();
     assert_eq!(store.read_pools().unwrap()["coding"], calibrated);
     bindings
-        .set_role(
-            "default",
-            Some(RoleTarget {
-                target: "pools/coding".into(),
-            }),
-        )
+        .set_role("default", Some(RoleTarget::new("pools/coding")))
         .unwrap();
     assert!(
         bindings
@@ -264,4 +260,76 @@ async fn catalog_preserves_healthy_profiles_when_primary_profile_is_unpublished(
     let profiles = catalog["profiles"].as_array().unwrap();
     assert_eq!(profiles.len(), 1);
     assert_eq!(profiles[0]["profile"], "healthy");
+}
+
+#[tokio::test]
+async fn default_role_effort_propagates_to_captured_callable_config() {
+    use crate::RoleTarget;
+    use crate::connection::roles::RoleMounts;
+    use alan_kernel::{Access, LiveNamespace, Namespace};
+
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let service = ConnectionService::open(&bindings).unwrap();
+    let mut connections = service.metadata();
+    connections.profiles.insert("routed".into(), profile());
+    connections.credentials.insert(
+        "openai-main".into(),
+        crate::connection_profile::ConnectionCredential {
+            kind: crate::connection_profile::CredentialKind::SecretString,
+            provider_family: ProviderId::OpenAiResponses,
+            label: "test credential".into(),
+            backend: "host_credential_store".into(),
+        },
+    );
+    service
+        .apply(ConnectionCommand::ReplaceMetadata {
+            expected: service.metadata().fingerprint().unwrap(),
+            connections,
+        })
+        .await
+        .unwrap();
+    bindings
+        .set_role(
+            "default",
+            Some(
+                RoleTarget::new("accounts/routed/call/gpt-5.4")
+                    .with_reasoning_effort(Some(alan_llm::ReasoningEffort::High)),
+            ),
+        )
+        .unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(TestLlmClientFactory::default()),
+            Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    let namespace = LiveNamespace::new(Namespace::new());
+    namespace.mount(
+        "/mnt/llm",
+        InProcessTransport::new(llmfs.clone()),
+        Access::ReadWrite,
+    );
+    let mounts = RoleMounts::root(llmfs, &service.role_bindings());
+    mounts.mount(&namespace);
+    let authority = ProcessConnection {
+        service,
+        profile: "routed".into(),
+        namespace,
+        role_mounts: Some(Arc::new(std::sync::Mutex::new(mounts))),
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: true,
+        selected_profile: std::sync::Mutex::new(None),
+    };
+    let captured = authority.capture_initial().await.unwrap().unwrap();
+    assert_eq!(
+        captured.config.model_reasoning_effort,
+        Some(alan_llm::ReasoningEffort::High)
+    );
 }

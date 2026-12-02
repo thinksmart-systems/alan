@@ -134,7 +134,7 @@ pub(super) async fn stream_pool(
         if !resolved.is_live(&generation) {
             continue;
         }
-        let Ok(request) = parse_request(&buf, resolved.connection.capabilities) else {
+        let Ok(mut request) = parse_request(&buf, resolved.connection.capabilities) else {
             if claimed {
                 fail_generation(&generation, GenStatus::Rejected, "rejected").await;
             } else {
@@ -142,6 +142,12 @@ pub(super) async fn stream_pool(
             }
             return Err(ErrorCode::BadRequest);
         };
+        if request.reasoning.effort.is_none() {
+            request.reasoning.effort = resolved
+                .candidate
+                .reasoning_effort
+                .or(generation.role_default_reasoning_effort);
+        }
 
         if !claimed && !generation.claim(GenStatus::Running) {
             return Err(ErrorCode::BadRequest);

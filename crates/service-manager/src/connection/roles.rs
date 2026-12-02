@@ -15,7 +15,12 @@ use alan_llmfs::SubtreeFs;
 #[derive(Clone, Default)]
 pub(crate) struct RoleMounts {
     llmfs: Option<Arc<alan_llmfs::LlmFs>>,
-    roles: Vec<(&'static str, String, Access)>,
+    roles: Vec<(
+        &'static str,
+        String,
+        Option<alan_llm::ReasoningEffort>,
+        Access,
+    )>,
     root_owned: bool,
     synced_epoch: u64,
 }
@@ -58,8 +63,8 @@ impl RoleMounts {
     pub(crate) fn default_target(&self) -> Option<&str> {
         self.roles
             .iter()
-            .find(|(role, _, access)| *role == "default" && *access == Access::ReadWrite)
-            .map(|(_, target, _)| target.as_str())
+            .find(|(role, _, _, access)| *role == "default" && *access == Access::ReadWrite)
+            .map(|(_, target, _, _)| target.as_str())
     }
 
     pub(crate) fn rebind_default(
@@ -68,15 +73,23 @@ impl RoleMounts {
         llmfs: Arc<alan_llmfs::LlmFs>,
         target: &super::store::RoleTarget,
     ) {
-        let Some((_, current, access)) = self
+        let Some((_, current, effort, access)) = self
             .roles
             .iter_mut()
-            .find(|(role, _, _)| *role == "default")
+            .find(|(role, _, _, _)| *role == "default")
         else {
             return;
         };
         current.clone_from(&target.target);
-        let view = SubtreeFs::new(Arc::new(llmfs.operation_view()), current);
+        *effort = target.reasoning_effort;
+        let view = SubtreeFs::new(
+            Arc::new(
+                llmfs
+                    .operation_view()
+                    .with_default_reasoning_effort(*effort),
+            ),
+            current,
+        );
         namespace.replace_mount(
             "/mnt/llm/default",
             alan_ap::InProcessTransport::new(Arc::new(view)),
@@ -88,7 +101,7 @@ impl RoleMounts {
         let roles = self
             .roles
             .iter()
-            .filter_map(|(role, target, parent_access)| {
+            .filter_map(|(role, target, effort, parent_access)| {
                 let granted = child.resolve(&format!("/mnt/llm/{role}")).ok()?;
                 if !granted.rel.is_empty() {
                     return None;
@@ -99,7 +112,7 @@ impl RoleMounts {
                     } else {
                         Access::ReadWrite
                     };
-                Some((*role, target.clone(), access))
+                Some((*role, target.clone(), *effort, access))
             })
             .collect();
         Self {
@@ -115,8 +128,15 @@ impl RoleMounts {
             namespace.unmount(&format!("/mnt/llm/{role}"));
         }
         if let Some(llmfs) = self.llmfs.as_ref() {
-            for (role, target, access) in &self.roles {
-                let view = SubtreeFs::new(Arc::new(llmfs.operation_view()), target);
+            for (role, target, effort, access) in &self.roles {
+                let view = SubtreeFs::new(
+                    Arc::new(
+                        llmfs
+                            .operation_view()
+                            .with_default_reasoning_effort(*effort),
+                    ),
+                    target,
+                );
                 namespace.replace_mount(
                     &format!("/mnt/llm/{role}"),
                     alan_ap::InProcessTransport::new(Arc::new(view)),
@@ -127,11 +147,19 @@ impl RoleMounts {
     }
 }
 
-fn project_roles(configured: &super::store::RolesFile) -> Vec<(&'static str, String, Access)> {
+fn project_roles(
+    configured: &super::store::RolesFile,
+) -> Vec<(
+    &'static str,
+    String,
+    Option<alan_llm::ReasoningEffort>,
+    Access,
+)> {
     super::store::ROLE_NAMES
         .into_iter()
         .filter_map(|role| {
-            let target = &configured.get(role)?.target;
+            let role_target = configured.get(role)?;
+            let target = &role_target.target;
             let path = match target.split_once("/call/") {
                 Some((account, model))
                     if account.starts_with("accounts/") && model.contains('/') =>
@@ -144,7 +172,7 @@ fn project_roles(configured: &super::store::RolesFile) -> Vec<(&'static str, Str
                 }
                 _ => target.clone(),
             };
-            Some((role, path, Access::ReadWrite))
+            Some((role, path, role_target.reasoning_effort, Access::ReadWrite))
         })
         .collect()
 }
