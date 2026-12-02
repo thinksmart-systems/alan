@@ -19,6 +19,6 @@ reveals namespace source references. All project, process, and budget data are
 illustrative. No TypeScript project is needed to build or check this Rust root.
 
 This directory has its own Cargo workspace and lockfile; it is not a member of
-Alan's CLI workspace. See the [design note](../../docs/design/alan-gui-nsh-v0.1.md)
+Alan's CLI workspace. See the [OpenSpec design](../../openspec/changes/add-file-tree-native-alan-gui/design.md)
 for the live integration gates and the distinction between check, build, and
 native UI acceptance.
