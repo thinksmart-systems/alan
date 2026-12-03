@@ -54,9 +54,17 @@ pub(super) fn is_git_network_command(tokens: &[&str]) -> bool {
 }
 
 pub(super) fn is_git_read_command(tokens: &[&str]) -> bool {
-    let Some((_, subcommand)) = git_subcommand(tokens) else {
+    let Some((sub_idx, subcommand)) = git_subcommand(tokens) else {
         return true;
     };
+
+    if tokens[sub_idx + 1..]
+        .iter()
+        .take_while(|token| **token != "--")
+        .any(|token| *token == "--help")
+    {
+        return false;
+    }
 
     if subcommand == "submodule" {
         return is_git_submodule_read(tokens);
@@ -177,7 +185,7 @@ pub(super) fn is_git_help_invocation(raw_tokens: &[&str]) -> bool {
         .collect();
     match raw_args.as_slice() {
         ["-h" | "--help" | "help"] => true,
-        ["help", sub] | [sub, "-h" | "--help"] => GIT_BUILTIN_SUBCOMMANDS.contains(sub),
+        [sub, "-h"] => GIT_BUILTIN_SUBCOMMANDS.contains(sub),
         _ => false,
     }
 }

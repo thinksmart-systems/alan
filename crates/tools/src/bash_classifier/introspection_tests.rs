@@ -9,12 +9,12 @@ fn compound_readonly_introspection_commands_classify_as_read() {
         "cargo locate-project --workspace --message-format plain && git status --short --untracked-files=all",
         "nsh --version && nsh init --help && cargo --version && rustc -vV",
         "nsh -V; alan --version; alan -V; alan status --help",
-        "cargo -V; cargo --help; cargo help test; cargo --list",
+        "cargo -V; cargo --help; cargo help; cargo --list",
         "cargo test --help; cargo check --help; cargo build --help; cargo doc --help",
         "cargo metadata --format-version 1 --no-deps",
         "rustc -V; rustc -vV; rustc --help; rustc --print sysroot; rustc --print target-list",
         "rustup --version; rustup show home; rustup toolchain list",
-        "git --version; git --help; git help status; git commit --help",
+        "git --version; git --help; git help; git commit -h; git status -h",
         "openspec init --help; openspec archive --help",
         "python -V; python3 -V; tox -V; nox -V",
         "rustup --help; rustup run --help; rustup target list --help",
@@ -121,6 +121,11 @@ fn mutating_subcommands_and_unsafe_expansions_never_pass_as_read() {
         ("rustup show", ToolCapability::Unknown),
         ("rustup target list --installed", ToolCapability::Unknown),
         ("yarn --version", ToolCapability::Unknown),
+        ("git help status", ToolCapability::Write),
+        ("git commit --help", ToolCapability::Write),
+        ("git status --help", ToolCapability::Write),
+        ("cargo help test", ToolCapability::Unknown),
+        ("MANPAGER=evil git log", ToolCapability::Unknown),
     ];
 
     for (cmd, expected) in non_read_cases {
@@ -149,6 +154,10 @@ fn idempotent_verification_rejects_shell_expansions_and_subshells() {
         "rustup run stable cleanup --help",
         "cargo help foo",
         "git foo -h",
+        "git help status",
+        "git commit --help",
+        "git status --help",
+        "cargo help test",
     ] {
         assert!(
             !is_idempotent_verification_command(cmd),

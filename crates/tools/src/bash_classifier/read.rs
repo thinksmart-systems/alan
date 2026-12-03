@@ -185,6 +185,11 @@ fn is_dangerous_env_override(name: &str) -> bool {
             | "rustup_toolchain"
             | "cargo_home"
             | "cargo_target_dir"
+            | "pager"
+            | "manpager"
+            | "browser"
+            | "editor"
+            | "visual"
     ) {
         return true;
     }
@@ -299,7 +304,6 @@ fn is_cargo_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
         ["-h" | "--help" | "--version" | "-V" | "--list"] => true,
         ["version"] | ["version", "-v" | "--verbose" | "-h" | "--help"] => true,
         ["help"] => true,
-        ["help", target] => CARGO_INTERNAL_SUBCOMMANDS.contains(target),
         ["locate-project" | "read-manifest" | "verify-project", ..] => true,
         ["metadata", "-h" | "--help"] => true,
         ["metadata", ..] => tokens
