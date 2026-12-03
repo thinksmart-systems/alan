@@ -58,10 +58,6 @@ pub(super) fn is_git_read_command(tokens: &[&str]) -> bool {
         return true;
     };
 
-    if subcommand == "help" {
-        return true;
-    }
-
     if subcommand == "submodule" {
         return is_git_submodule_read(tokens);
     }
@@ -90,7 +86,7 @@ pub(super) fn has_unsafe_git_global_option(raw_tokens: &[&str]) -> bool {
             break;
         }
         if matches!(token, "-c" | "--config-env" | "--exec-path")
-            || token.starts_with("-c=")
+            || (token.starts_with("-c") && token.len() > 2)
             || token.starts_with("--config-env=")
             || token.starts_with("--exec-path=")
         {
@@ -106,6 +102,84 @@ pub(super) fn has_unsafe_git_global_option(raw_tokens: &[&str]) -> bool {
         }
     }
     false
+}
+
+const GIT_BUILTIN_SUBCOMMANDS: &[&str] = &[
+    "add",
+    "am",
+    "apply",
+    "archive",
+    "bisect",
+    "blame",
+    "branch",
+    "bundle",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "checkout",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "commit",
+    "config",
+    "describe",
+    "diff",
+    "fetch",
+    "for-each-ref",
+    "format-patch",
+    "fsck",
+    "gc",
+    "grep",
+    "hash-object",
+    "help",
+    "init",
+    "log",
+    "ls-files",
+    "ls-tree",
+    "maintenance",
+    "merge",
+    "mv",
+    "notes",
+    "pack-objects",
+    "prune",
+    "pull",
+    "push",
+    "rebase",
+    "reflog",
+    "remote",
+    "replace",
+    "reset",
+    "restore",
+    "rev-parse",
+    "revert",
+    "rm",
+    "shortlog",
+    "show",
+    "show-ref",
+    "sparse-checkout",
+    "stash",
+    "status",
+    "submodule",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "update-index",
+    "var",
+    "worktree",
+];
+
+pub(super) fn is_git_help_invocation(raw_tokens: &[&str]) -> bool {
+    let raw_args: Vec<&str> = raw_tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|token| !token.is_empty())
+        .collect();
+    match raw_args.as_slice() {
+        ["-h" | "--help" | "help"] => true,
+        ["help", sub] | [sub, "-h" | "--help"] => GIT_BUILTIN_SUBCOMMANDS.contains(sub),
+        _ => false,
+    }
 }
 
 fn is_git_branch_read(tokens: &[&str]) -> bool {

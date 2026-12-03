@@ -103,6 +103,19 @@ fn mutating_subcommands_and_unsafe_expansions_never_pass_as_read() {
         ("gh extension exec cleanup --help", ToolCapability::Network),
         ("ruff check cleanup --help", ToolCapability::Unknown),
         ("go test pkg --help", ToolCapability::Write),
+        ("cargo help foo", ToolCapability::Unknown),
+        ("cargo help clippy", ToolCapability::Unknown),
+        (
+            "cargo --config=alias.version=foo version",
+            ToolCapability::Unknown,
+        ),
+        ("cargo --config foo locate-project", ToolCapability::Unknown),
+        ("cargo locate-project --config foo", ToolCapability::Unknown),
+        ("git foo -h", ToolCapability::Write),
+        ("git help foo", ToolCapability::Write),
+        ("git help --web status", ToolCapability::Write),
+        ("git -ccore.fsmonitor=evil status", ToolCapability::Unknown),
+        ("gh help custom-ext", ToolCapability::Unknown),
     ];
 
     for (cmd, expected) in non_read_cases {
@@ -129,6 +142,8 @@ fn idempotent_verification_rejects_shell_expansions_and_subshells() {
         "npm -V pkg set reviewRepro=true",
         "uv run sh cleanup --help",
         "rustup run stable cleanup --help",
+        "cargo help foo",
+        "git foo -h",
     ] {
         assert!(
             !is_idempotent_verification_command(cmd),

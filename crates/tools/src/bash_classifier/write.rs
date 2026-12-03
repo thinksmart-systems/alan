@@ -1,4 +1,4 @@
-use super::git::{is_git_network_command, is_git_read_command};
+use super::git::{is_git_help_invocation, is_git_network_command, is_git_read_command};
 use super::read::{is_tool_query_command, is_unambiguous_help_invocation};
 use super::wrappers::command_basename;
 use std::path::Path;
@@ -30,7 +30,7 @@ pub(super) fn is_write_command(fragment: &str, tokens: &[&str], raw_tokens: &[&s
         if is_git_network_command(tokens) {
             return false;
         }
-        if !is_git_read_command(tokens) && !is_unambiguous_help_invocation(raw_tokens, 1) {
+        if !is_git_read_command(tokens) && !is_git_help_invocation(raw_tokens) {
             return true;
         }
     }

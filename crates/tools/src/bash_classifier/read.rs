@@ -1,8 +1,7 @@
-use super::git::{has_unsafe_git_global_option, is_git_read_command};
+use super::git::{has_unsafe_git_global_option, is_git_help_invocation, is_git_read_command};
 use super::wrappers::{
     command_basename, is_builtin_query, is_command_query, raw_effective_command_word,
 };
-use super::write::cargo_subcommand;
 
 pub(super) fn is_safe_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
     let head = tokens[0];
@@ -81,7 +80,7 @@ pub(super) fn is_safe_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool
     }
 
     if head == "git" {
-        return is_git_read_command(tokens) || is_unambiguous_help_invocation(raw_tokens, 1);
+        return is_git_read_command(tokens) || is_git_help_invocation(raw_tokens);
     }
 
     if matches!(head, "nsh" | "alan") {
@@ -242,17 +241,15 @@ fn is_clap_introspection_command(raw_tokens: &[&str]) -> bool {
     }
 }
 
-const CARGO_BUILTIN_SUBCOMMANDS: &[&str] = &[
+const CARGO_INTERNAL_SUBCOMMANDS: &[&str] = &[
     "add",
     "bench",
     "build",
     "check",
     "clean",
-    "clippy",
     "doc",
     "fetch",
     "fix",
-    "fmt",
     "generate-lockfile",
     "help",
     "info",
@@ -284,33 +281,39 @@ const CARGO_BUILTIN_SUBCOMMANDS: &[&str] = &[
     "yank",
 ];
 
+fn has_unsafe_cargo_flag(raw_args: &[&str]) -> bool {
+    raw_args.iter().copied().any(|token| {
+        matches!(token, "--config" | "-Z")
+            || token.starts_with("--config=")
+            || token.starts_with("-Z")
+    })
+}
+
 fn is_cargo_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
-    let subcommand = cargo_subcommand(tokens);
-    match subcommand {
-        None => {
-            let raw_args: Vec<&str> = raw_tokens
-                .iter()
-                .skip(1)
-                .copied()
-                .filter(|token| !token.is_empty())
-                .collect();
-            matches!(
-                raw_args.as_slice(),
-                ["-h" | "--help" | "--version" | "-V" | "--list"]
-            )
-        }
-        Some("help" | "version" | "locate-project" | "read-manifest" | "verify-project") => true,
-        Some("metadata") => {
-            is_unambiguous_help_invocation(raw_tokens, 1)
-                || tokens
-                    .iter()
-                    .skip(1)
-                    .copied()
-                    .take_while(|token| *token != "--")
-                    .any(|token| token == "--no-deps")
-        }
-        Some(sub) if CARGO_BUILTIN_SUBCOMMANDS.contains(&sub) => {
-            is_unambiguous_help_invocation(raw_tokens, 1)
+    let raw_args: Vec<&str> = raw_tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|token| !token.is_empty())
+        .collect();
+    if has_unsafe_cargo_flag(&raw_args) {
+        return false;
+    }
+    match raw_args.as_slice() {
+        ["-h" | "--help" | "--version" | "-V" | "--list"] => true,
+        ["version"] | ["version", "-v" | "--verbose" | "-h" | "--help"] => true,
+        ["help"] => true,
+        ["help", target] => CARGO_INTERNAL_SUBCOMMANDS.contains(target),
+        ["locate-project" | "read-manifest" | "verify-project", ..] => true,
+        ["metadata", "-h" | "--help"] => true,
+        ["metadata", ..] => tokens
+            .iter()
+            .skip(2)
+            .copied()
+            .take_while(|token| *token != "--")
+            .any(|token| token == "--no-deps"),
+        [sub, "-h" | "--help"] => {
+            CARGO_INTERNAL_SUBCOMMANDS.contains(sub) || matches!(*sub, "clippy" | "fmt")
         }
         _ => false,
     }
@@ -387,9 +390,6 @@ fn is_safe_rustc_print_kind(kind: &str) -> bool {
 }
 
 fn is_rustup_introspection_command(raw_tokens: &[&str]) -> bool {
-    if is_unambiguous_help_invocation(raw_tokens, 1) {
-        return true;
-    }
     let raw_args: Vec<&str> = raw_tokens
         .iter()
         .skip(1)
@@ -397,12 +397,31 @@ fn is_rustup_introspection_command(raw_tokens: &[&str]) -> bool {
         .filter(|token| !token.is_empty())
         .collect();
     match raw_args.as_slice() {
-        ["--version" | "-V"] => true,
+        ["--version" | "-V" | "-h" | "--help" | "help"] => true,
+        [sub, "-h" | "--help"] => matches!(
+            *sub,
+            "show"
+                | "update"
+                | "check"
+                | "default"
+                | "toolchain"
+                | "target"
+                | "component"
+                | "override"
+                | "run"
+                | "which"
+                | "doc"
+                | "man"
+                | "self"
+                | "set"
+                | "completions"
+                | "help"
+        ),
         ["help", rest @ ..] => {
             rest.len() <= 2 && rest.iter().all(|token| is_bare_subcommand_word(token))
         }
         [
-            "toolchain" | "target" | "component" | "override" | "default" | "self" | "show" | "doc",
+            "toolchain" | "target" | "component" | "override" | "default" | "self" | "show",
             subcmd,
             "-h" | "--help",
         ] if is_bare_subcommand_word(subcmd) => true,
@@ -436,18 +455,42 @@ fn is_gh_read_query(raw_tokens: &[&str]) -> bool {
         .filter(|token| !token.is_empty())
         .collect();
     match raw_args.as_slice() {
-        ["--version" | "-v" | "version" | "-h" | "--help"] => true,
-        ["help", rest @ ..] => {
-            rest.len() <= 2 && rest.iter().all(|token| is_bare_subcommand_word(token))
-        }
+        ["--version" | "-v" | "version" | "-h" | "--help" | "help"] => true,
+        ["help", target] => matches!(
+            *target,
+            "alias"
+                | "api"
+                | "attestation"
+                | "auth"
+                | "browse"
+                | "cache"
+                | "codespace"
+                | "completion"
+                | "config"
+                | "extension"
+                | "gist"
+                | "gpg-key"
+                | "issue"
+                | "label"
+                | "org"
+                | "pr"
+                | "project"
+                | "release"
+                | "repo"
+                | "ruleset"
+                | "run"
+                | "search"
+                | "secret"
+                | "ssh-key"
+                | "status"
+                | "variable"
+                | "workflow"
+        ),
         _ => false,
     }
 }
 
 fn is_uv_help_query(raw_tokens: &[&str]) -> bool {
-    if is_unambiguous_help_invocation(raw_tokens, 1) {
-        return true;
-    }
     let raw_args: Vec<&str> = raw_tokens
         .iter()
         .skip(1)
@@ -455,6 +498,30 @@ fn is_uv_help_query(raw_tokens: &[&str]) -> bool {
         .filter(|token| !token.is_empty())
         .collect();
     match raw_args.as_slice() {
+        ["-h" | "--help" | "help"] => true,
+        [sub, "-h" | "--help"] => matches!(
+            *sub,
+            "run"
+                | "init"
+                | "add"
+                | "remove"
+                | "version"
+                | "sync"
+                | "lock"
+                | "export"
+                | "tree"
+                | "tool"
+                | "python"
+                | "pip"
+                | "venv"
+                | "build"
+                | "publish"
+                | "cache"
+                | "self"
+                | "auth"
+                | "workspace"
+                | "help"
+        ),
         ["help", rest @ ..] => {
             rest.len() <= 2 && rest.iter().all(|token| is_bare_subcommand_word(token))
         }
@@ -550,7 +617,7 @@ const OPENSPEC_READ_SUBCOMMANDS: [&str; 11] = [
 ];
 
 fn is_openspec_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
-    if is_unambiguous_help_invocation(raw_tokens, 3) {
+    if is_unambiguous_help_invocation(raw_tokens, 2) {
         return true;
     }
     let raw_args: Vec<&str> = raw_tokens
