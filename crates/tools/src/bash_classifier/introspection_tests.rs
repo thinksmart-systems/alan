@@ -10,16 +10,13 @@ fn compound_readonly_introspection_commands_classify_as_read() {
         "nsh --version && nsh init --help && cargo --version && rustc -vV",
         "nsh -V; alan --version; alan -V; alan status --help",
         "cargo -V; cargo --help; cargo help test; cargo --list",
-        "cargo test --help; cargo check --help; cargo clippy --help; cargo fmt --help",
+        "cargo test --help; cargo check --help; cargo build --help; cargo doc --help",
         "cargo metadata --format-version 1 --no-deps",
         "rustc -V; rustc -vV; rustc --help; rustc --print sysroot; rustc --print target-list",
-        "rustup --version; rustup show; rustup toolchain list; rustup target list --installed",
+        "rustup --version; rustup show home; rustup toolchain list",
         "git --version; git --help; git help status; git commit --help",
         "openspec init --help; openspec archive --help",
         "python -V; python3 -V; tox -V; nox -V",
-        "npm -v; npm --version; pnpm -v; yarn -v; bun -v; node -v",
-        "go version; go help test; uv --help; ruff check --help",
-        "uv --help; uv run --help; uv pip install --help; uv help run; ruff check --help",
         "rustup --help; rustup run --help; rustup target list --help",
         "rg -n \"end$\" src && grep 'done$' Cargo.toml",
     ];
@@ -116,6 +113,14 @@ fn mutating_subcommands_and_unsafe_expansions_never_pass_as_read() {
         ("git help --web status", ToolCapability::Write),
         ("git -ccore.fsmonitor=evil status", ToolCapability::Unknown),
         ("gh help custom-ext", ToolCapability::Unknown),
+        ("pytest --help", ToolCapability::Write),
+        ("py.test --help", ToolCapability::Write),
+        ("pytest -h", ToolCapability::Write),
+        ("cargo clippy --help", ToolCapability::Write),
+        ("cargo fmt --help", ToolCapability::Write),
+        ("rustup show", ToolCapability::Unknown),
+        ("rustup target list --installed", ToolCapability::Unknown),
+        ("yarn --version", ToolCapability::Unknown),
     ];
 
     for (cmd, expected) in non_read_cases {

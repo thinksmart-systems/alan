@@ -83,8 +83,12 @@ pub(super) fn is_safe_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool
         return is_git_read_command(tokens) || is_git_help_invocation(raw_tokens);
     }
 
-    if matches!(head, "nsh" | "alan") {
-        return is_clap_introspection_command(raw_tokens);
+    if head == "nsh" {
+        return is_clap_introspection_command(raw_tokens, 1);
+    }
+
+    if head == "alan" {
+        return is_clap_introspection_command(raw_tokens, 2);
     }
 
     if head == "cargo" {
@@ -97,14 +101,6 @@ pub(super) fn is_safe_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool
 
     if head == "rustup" {
         return is_rustup_read_command(tokens, raw_tokens);
-    }
-
-    if head == "gh" {
-        return is_gh_read_query(raw_tokens);
-    }
-
-    if is_flat_tool_read_query(head, raw_tokens) {
-        return true;
     }
 
     false
@@ -222,8 +218,8 @@ pub(super) fn is_unambiguous_help_invocation(raw_tokens: &[&str], max_subcommand
         && prefix.iter().all(|token| is_bare_subcommand_word(token))
 }
 
-fn is_clap_introspection_command(raw_tokens: &[&str]) -> bool {
-    if is_unambiguous_help_invocation(raw_tokens, 2) {
+fn is_clap_introspection_command(raw_tokens: &[&str], max_subcommands: usize) -> bool {
+    if is_unambiguous_help_invocation(raw_tokens, max_subcommands) {
         return true;
     }
     let raw_args: Vec<&str> = raw_tokens
@@ -235,7 +231,7 @@ fn is_clap_introspection_command(raw_tokens: &[&str]) -> bool {
     match raw_args.as_slice() {
         ["--version" | "-V"] => true,
         ["help", rest @ ..] => {
-            rest.len() <= 2 && rest.iter().all(|token| is_bare_subcommand_word(token))
+            rest.len() <= max_subcommands && rest.iter().all(|token| is_bare_subcommand_word(token))
         }
         _ => false,
     }
@@ -312,9 +308,7 @@ fn is_cargo_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
             .copied()
             .take_while(|token| *token != "--")
             .any(|token| token == "--no-deps"),
-        [sub, "-h" | "--help"] => {
-            CARGO_INTERNAL_SUBCOMMANDS.contains(sub) || matches!(*sub, "clippy" | "fmt")
-        }
+        [sub, "-h" | "--help"] => CARGO_INTERNAL_SUBCOMMANDS.contains(sub),
         _ => false,
     }
 }
@@ -439,142 +433,10 @@ fn is_rustup_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
         .copied()
         .filter(|t| !t.is_empty())
         .collect();
-    match args.as_slice() {
-        ["show", ..] | ["which", _] => true,
-        ["toolchain", "list", ..] => true,
-        ["target" | "component", "list", rest @ ..] => rest.contains(&"--installed"),
-        _ => false,
-    }
-}
-
-fn is_gh_read_query(raw_tokens: &[&str]) -> bool {
-    let raw_args: Vec<&str> = raw_tokens
-        .iter()
-        .skip(1)
-        .copied()
-        .filter(|token| !token.is_empty())
-        .collect();
-    match raw_args.as_slice() {
-        ["--version" | "-v" | "version" | "-h" | "--help" | "help"] => true,
-        ["help", target] => matches!(
-            *target,
-            "alias"
-                | "api"
-                | "attestation"
-                | "auth"
-                | "browse"
-                | "cache"
-                | "codespace"
-                | "completion"
-                | "config"
-                | "extension"
-                | "gist"
-                | "gpg-key"
-                | "issue"
-                | "label"
-                | "org"
-                | "pr"
-                | "project"
-                | "release"
-                | "repo"
-                | "ruleset"
-                | "run"
-                | "search"
-                | "secret"
-                | "ssh-key"
-                | "status"
-                | "variable"
-                | "workflow"
-        ),
-        _ => false,
-    }
-}
-
-fn is_uv_help_query(raw_tokens: &[&str]) -> bool {
-    let raw_args: Vec<&str> = raw_tokens
-        .iter()
-        .skip(1)
-        .copied()
-        .filter(|token| !token.is_empty())
-        .collect();
-    match raw_args.as_slice() {
-        ["-h" | "--help" | "help"] => true,
-        [sub, "-h" | "--help"] => matches!(
-            *sub,
-            "run"
-                | "init"
-                | "add"
-                | "remove"
-                | "version"
-                | "sync"
-                | "lock"
-                | "export"
-                | "tree"
-                | "tool"
-                | "python"
-                | "pip"
-                | "venv"
-                | "build"
-                | "publish"
-                | "cache"
-                | "self"
-                | "auth"
-                | "workspace"
-                | "help"
-        ),
-        ["help", rest @ ..] => {
-            rest.len() <= 2 && rest.iter().all(|token| is_bare_subcommand_word(token))
-        }
-        [
-            "pip" | "python" | "cache" | "self" | "auth" | "workspace",
-            subcmd,
-            "-h" | "--help",
-        ] if is_bare_subcommand_word(subcmd) => true,
-        _ => false,
-    }
-}
-
-fn is_flat_tool_read_query(head: &str, raw_tokens: &[&str]) -> bool {
-    if is_tool_query_command(raw_tokens)
-        && matches!(
-            head,
-            "just"
-                | "make"
-                | "go"
-                | "uv"
-                | "ruff"
-                | "pip"
-                | "pip3"
-                | "pytest"
-                | "py.test"
-                | "docker"
-                | "podman"
-                | "kubectl"
-        )
-    {
-        return true;
-    }
-    let raw_args: Vec<&str> = raw_tokens
-        .iter()
-        .skip(1)
-        .copied()
-        .filter(|token| !token.is_empty())
-        .collect();
-    match head {
-        "npm" | "pnpm" | "yarn" | "bun" | "node" => {
-            matches!(raw_args.as_slice(), ["-h" | "--help" | "--version" | "-v"])
-        }
-        "go" => match raw_args.as_slice() {
-            ["version"] => true,
-            ["help", rest @ ..] => {
-                rest.len() <= 3 && rest.iter().all(|token| is_bare_subcommand_word(token))
-            }
-            _ => false,
-        },
-        "uv" => is_uv_help_query(raw_tokens),
-        "ruff" => is_unambiguous_help_invocation(raw_tokens, 1),
-        _ => false,
-    }
+    matches!(
+        args.as_slice(),
+        ["show", "home" | "profile"] | ["toolchain", "list", ..]
+    )
 }
 
 fn is_python_query_command(raw_tokens: &[&str]) -> bool {
