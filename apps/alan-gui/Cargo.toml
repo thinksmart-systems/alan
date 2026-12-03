@@ -1,0 +1,17 @@
+[package]
+name = "alan-gui"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Deliberately outside Alan's CLI workspace and dependency graph.
+[workspace]
+resolver = "3"
+
+[dependencies]
+nsh-core = "=0.8.0"
+nsh-base = "=0.8.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "=0.8.0", default-features = false }
