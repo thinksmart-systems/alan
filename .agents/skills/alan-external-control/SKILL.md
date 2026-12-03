@@ -35,8 +35,8 @@ Pick the lightest surface and narrowest sandbox boundary that fit the task:
 | `alan host serve [--reify-ro <dir>]` + `alan ns` | File-native `aP` inspection (`ls`, `cat`, `tail`, `ctl`) & macOS NFS read-only tree | Headless foreground host until stdin EOF / signal |
 
 Grant and posture mapping:
-- **Read-only audit / multi-repo research**: create `ro` grants (`alan host grant save <id> <dir> --access ro`), pass `grants=[...]`, and boot with `posture: "governed"` (or `"confined-smart"`).
-- **Confined implementation / builds (single or `/swarm` parallel)**: create a dedicated git worktree, save an `rw` grant for the worktree (`alan host grant save <wt-id> <wt-dir> --access rw`) plus `ro` grants for any reference repos, and boot with `cwd: "/mnt/grants/<wt-id>"` and `posture: "confined-smart"`.
+- **Read-only audit / multi-repo research**: create `read-only` grants (`alan host grant save <id> <dir> --access read-only`), pass `grants=[...]`, and boot with `posture: "governed"` (or `"confined-smart"`).
+- **Confined implementation / builds (single or `/swarm` parallel)**: create a dedicated git worktree, save a `read-write` grant for the worktree (`alan host grant save <wt-id> <wt-dir> --access read-write`) plus `read-only` grants for any reference repos, and boot with `cwd: "/mnt/grants/<wt-id>"` and `posture: "confined-smart"`.
 - **Pre-authorized confined automation in an isolated worktree**: `posture: "confined-trusted"` (never `unsafe-host-account` — rejected fail-closed by MCP and RPC).
 
 Routing roles and `reasoning_effort`:

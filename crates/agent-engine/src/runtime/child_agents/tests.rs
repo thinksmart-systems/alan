@@ -539,3 +539,278 @@ async fn parent_owned_child_launch_sets_link_parent_and_cascades_while_detached_
         .write_process_control_for_pid(&detached_pid_str, "cancel")
         .await;
 }
+
+#[tokio::test]
+async fn delegated_skill_child_launch_through_proc_clone_with_role_mounts_and_multi_grant_host_mounts()
+ {
+    let runner = Arc::new(RecordingHoldingRunner::new());
+    let procfs = ProcFs::new().with_runner(runner.clone());
+
+    let mut parent_ns = Namespace::new();
+    for (path, access) in [
+        ("/srv", Access::ReadOnly),
+        ("/bin/alan-agent", Access::ReadOnly),
+        ("/bin/read_file", Access::ReadOnly),
+        ("/bin/write_file", Access::ReadOnly),
+        ("/bin/bash", Access::ReadOnly),
+        ("/mnt/llm", Access::ReadWrite),
+        ("/mnt/llm/default", Access::ReadWrite),
+        ("/mnt/llm/system1", Access::ReadWrite),
+        ("/mnt/route", Access::ReadWrite),
+        ("/mnt/host-mount", Access::ReadWrite),
+        ("/man", Access::ReadOnly),
+        ("/lib/agents/root", Access::ReadOnly),
+        ("/lib/pkg/alan-repo-coding", Access::ReadOnly),
+        ("/mnt/grants/alan-gui-wt", Access::ReadWrite),
+        ("/mnt/grants/m3-ref", Access::ReadOnly),
+        ("/mnt/grants/slowpage-ref", Access::ReadOnly),
+    ] {
+        parent_ns.mount(
+            path,
+            InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::empty())),
+            access,
+        );
+    }
+    parent_ns.mount(
+        "/bin",
+        InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::with_read_only_files([
+            ("read_file".to_string(), Vec::new()),
+            ("write_file".to_string(), Vec::new()),
+            ("bash".to_string(), Vec::new()),
+        ]))),
+        Access::ReadOnly,
+    );
+    for (name, capability) in [
+        ("read_file", alan_agent_protocol::ToolCapability::Read),
+        ("write_file", alan_agent_protocol::ToolCapability::Write),
+        ("bash", alan_agent_protocol::ToolCapability::Write),
+    ] {
+        let manifest = crate::runtime::ToolPackageManifest {
+            version: crate::runtime::ToolPackageManifest::schema_version(),
+            name: name.to_string(),
+            description: format!("{name} tool"),
+            parameters: serde_json::json!({"type": "object"}),
+            capability,
+            capability_is_argument_dependent: false,
+            timeout_secs: 30,
+            execution: crate::runtime::tool_packages::ToolExecutionHints {
+                arguments: "json_first_arg".to_string(),
+                result: "stdout_json".to_string(),
+            },
+            network_domains: Vec::new(),
+            required_secrets: Vec::new(),
+            required_adc: None,
+        };
+        parent_ns.mount(
+            &format!("/lib/exec/{name}"),
+            InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::with_read_only_file(
+                "manifest",
+                serde_json::to_vec(&manifest).unwrap(),
+            ))),
+            Access::ReadOnly,
+        );
+    }
+    let agent_root = Arc::new(alan_agentfs::AgentRootFs::new(Arc::new(procfs.clone())));
+    parent_ns.mount(
+        "/agent",
+        InProcessTransport::new(agent_root.clone()),
+        Access::ReadWrite,
+    );
+    parent_ns.mount(
+        "/proc",
+        InProcessTransport::new(Arc::new(procfs.clone())),
+        Access::ReadWrite,
+    );
+
+    let bootstrap = procfs.for_spawner(None, parent_ns.clone(), Credentials::user("root-agent"));
+    let parent_exec = ExecSpec {
+        executable: "/bin/alan-agent".to_string(),
+        args: Vec::new(),
+        namespace: ExecNamespaceManifest::from_namespace(&parent_ns),
+        descriptors: BTreeMap::from([(
+            alan_agent_protocol::AGENT_DEFINITION_DESCRIPTOR,
+            "/lib/agents/root".to_string(),
+        )]),
+        link_parent: false,
+    };
+    let fid = alan_ap::Fid(778);
+    alan_ap::FileServer::walk(&bootstrap, alan_ap::Fid::ROOT, fid, &["clone".to_string()])
+        .await
+        .unwrap();
+    alan_ap::FileServer::open(&bootstrap, fid, alan_ap::OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    alan_ap::FileServer::write(
+        &bootstrap,
+        fid,
+        0,
+        &serde_json::to_vec(&parent_exec).unwrap(),
+    )
+    .await
+    .unwrap();
+    alan_ap::FileServer::clunk(&bootstrap, fid).await.unwrap();
+
+    let parent_procfs = procfs.for_spawner(
+        Some(Pid(1)),
+        parent_ns.clone(),
+        Credentials::user("root-agent"),
+    );
+    parent_ns.mount(
+        "/proc",
+        InProcessTransport::new(Arc::new(parent_procfs)),
+        Access::ReadWrite,
+    );
+    let root_transport = InProcessTransport::new(Arc::new(MountFs::new(parent_ns)));
+    let env =
+        crate::runtime::NamespaceRuntimeEnvironment::new(root_transport, "/agent/1", "default");
+
+    let pkg_tree = crate::ProcessFileTree::new(BTreeMap::from([
+        (
+            "SKILL.md".to_string(),
+            b"---\nname: repo-coding\ndescription: coding\n---\n".to_vec(),
+        ),
+        (
+            "agents/repo-worker/agent.toml".to_string(),
+            b"[[skill_overrides]]\nskill = \"repo-coding\"\nenabled = false\n".to_vec(),
+        ),
+    ]))
+    .unwrap();
+    let package = crate::ProcessPackageReference::new(
+        "alan-repo-coding",
+        "a".repeat(64),
+        crate::ProcessPackageKind::Preinstalled,
+        "/lib/pkg/alan-repo-coding",
+        vec![
+            crate::ProcessPackageSkillReference::new(
+                "repo-coding",
+                "skills/repo-coding",
+                Vec::new(),
+                pkg_tree,
+            )
+            .unwrap(),
+        ],
+        InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::empty())),
+    )
+    .unwrap();
+    let resolved_def = crate::ResolvedAgentDefinition::from_process_inputs(
+        None,
+        &[package],
+        &[],
+        crate::ConfigSourceKind::Default,
+    )
+    .unwrap();
+    let parent_runtime = ChildLaunchRuntime::new(
+        env.child_launch(),
+        env.tool_execution(),
+        env.child_run_registry().clone(),
+        "/proc/1".to_string(),
+        Some(resolved_def.capability_view),
+        ChildTaskContext::new(None, None, None),
+    );
+    let parent_descriptors = env
+        .process_files()
+        .read_process_descriptors("1")
+        .await
+        .unwrap();
+
+    let mut delegated_spec = SpawnSpec {
+        target: SpawnTarget::PackageChildAgent {
+            package_id: "builtin:alan-repo-coding".to_string(),
+            export_name: "repo-worker".to_string(),
+        },
+        launch: SpawnLaunchInputs {
+            task: "Inspect references and implement fix in /mnt/grants/alan-gui-wt".to_string(),
+            cwd: Some(PathBuf::from("/mnt/grants/alan-gui-wt")),
+            timeout_secs: Some(300),
+            output_dir: None,
+        },
+        handles: vec![SpawnHandle::ApprovalScope],
+        host_mounts: vec![
+            SpawnHostMount {
+                grant: "alan-gui-wt".to_string(),
+                target: PathBuf::from("/mnt/grants/alan-gui-wt"),
+                access: SpawnMountAccess::ReadWrite,
+            },
+            SpawnHostMount {
+                grant: "m3-ref".to_string(),
+                target: PathBuf::from("/mnt/grants/m3-ref"),
+                access: SpawnMountAccess::ReadOnly,
+            },
+            SpawnHostMount {
+                grant: "slowpage-ref".to_string(),
+                target: PathBuf::from("/mnt/grants/slowpage-ref"),
+                access: SpawnMountAccess::ReadOnly,
+            },
+        ],
+        runtime_overrides: SpawnRuntimeOverrides::default(),
+        delegated: None,
+    };
+    delegated_spec.delegated = Some(alan_agent_protocol::DelegatedSpawnContext {
+        requirements: crate::runtime::delegation_capabilities::classify_delegated_task_requirements(
+            &delegated_spec.launch.task,
+            delegated_spec.launch.cwd.as_deref(),
+        ),
+    });
+
+    let (child_pid_str, _, decision) = ChildProcessLaunch {
+        parent: &parent_runtime,
+        process_files: env.child_launch().process_files(),
+        parent_pid: "1",
+        parent_descriptors: &parent_descriptors,
+        requested_spec: &delegated_spec,
+        cancel: None,
+        resume: None,
+    }
+    .spawn()
+    .await
+    .expect("delegated skill launch through /proc/clone must succeed with role mounts and multi-grant host_mounts");
+    let child_pid = Pid(child_pid_str.parse().unwrap());
+    assert_eq!(
+        decision.expect("delegated capability decision").recovery,
+        alan_agent_protocol::DelegatedCapabilityRecovery::Satisfied
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while runner.exec_for(child_pid).is_none() {
+            runner.started.notified().await;
+        }
+    })
+    .await
+    .expect("runner should start child process");
+
+    let exec = runner.exec_for(child_pid).unwrap();
+    let mount_paths = exec
+        .namespace
+        .mounts
+        .iter()
+        .map(|mount| mount.path.as_str())
+        .collect::<BTreeSet<_>>();
+    assert!(mount_paths.contains("/mnt/llm"));
+    assert!(mount_paths.contains("/mnt/llm/default"));
+    assert!(mount_paths.contains("/mnt/llm/system1"));
+    assert!(
+        !mount_paths.contains("/mnt/llm/system2"),
+        "unbound system2 must remain omitted"
+    );
+    for grant_path in [
+        "/mnt/grants/alan-gui-wt",
+        "/mnt/grants/m3-ref",
+        "/mnt/grants/slowpage-ref",
+    ] {
+        assert!(
+            !mount_paths.contains(grant_path),
+            "host mount `{grant_path}` must not leak into /proc/clone ambient mounts"
+        );
+    }
+    assert_eq!(
+        exec.descriptors
+            .get(&AGENT_DEFINITION_FD)
+            .map(String::as_str),
+        Some("/lib/pkg/alan-repo-coding/skills/repo-coding/agents/repo-worker")
+    );
+
+    let _ = env
+        .process_files()
+        .write_process_control_for_pid(&child_pid_str, "cancel")
+        .await;
+}

@@ -477,7 +477,7 @@ where
                     };
                     let mut result = DelegatedSkillResult::failed(
                         format!(
-                            "Failed to launch delegated runtime for skill '{}': {err}",
+                            "Failed to launch delegated runtime for skill '{}': {err:#}",
                             request.skill_id
                         ),
                         Some(json!({

@@ -6,10 +6,10 @@ Use these templates when pairing a lightweight Antigravity coordinator/worker wi
 
 | Task Profile | Worktree / Path | Grants | Posture | Effort Guidance |
 | --- | --- | --- | --- | --- |
-| Read-only codebase/architecture audit | Target repo | `<repo-ro>` (`--access ro`) | `governed` or `confined-smart` | `medium` or `high` |
-| Feature design + scaffold (multi-repo ref) | Dedicated git worktree + reference repos | `<wt-rw>` (`--access rw`), `<ref-ro>` (`--access ro`) | `confined-smart` | `default`: `high`, `system1`: `low`, `system2`: `high` |
-| Focused unit fix or test authoring | Dedicated git worktree | `<wt-rw>` (`--access rw`) | `confined-smart` or `confined-trusted` | `medium` or turn `low` |
-| Independent verification / PR pre-check | Target branch/worktree | `<wt-ro>` (`--access ro`) | `confined-smart` | `high` |
+| Read-only codebase/architecture audit | Target repo | `<repo-ro>` (`--access read-only`) | `governed` or `confined-smart` | `medium` or `high` |
+| Feature design + scaffold (multi-repo ref) | Dedicated git worktree + reference repos | `<wt-rw>` (`--access read-write`), `<ref-ro>` (`--access read-only`) | `confined-smart` | `default`: `high`, `system1`: `low`, `system2`: `high` |
+| Focused unit fix or test authoring | Dedicated git worktree | `<wt-rw>` (`--access read-write`) | `confined-smart` or `confined-trusted` | `medium` or turn `low` |
+| Independent verification / PR pre-check | Target branch/worktree | `<wt-ro>` (`--access read-only`) | `confined-smart` | `high` |
 
 ## Pattern A: Thin Antigravity Subagent + `AlanRpcClient`
 

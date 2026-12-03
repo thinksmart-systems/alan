@@ -576,18 +576,42 @@ pub fn format_human_report(report: &DoctorReport) -> String {
                 pool.cooling_candidates,
                 pool.cross_model_fallback
             ));
+            for candidate in &pool.candidate_details {
+                let effort_suffix = candidate
+                    .reasoning_effort
+                    .map(|effort| format!("@{effort}"))
+                    .unwrap_or_default();
+                let cooling_suffix = if candidate.cooling { " (cooling)" } else { "" };
+                out.push_str(&format!(
+                    "      candidate: {}/{}{}{}\n",
+                    candidate.account, candidate.model, effort_suffix, cooling_suffix
+                ));
+            }
         }
     }
-    for (role, target) in [
-        ("default", &routing.roles.default),
-        ("system1", &routing.roles.system1),
-        ("system2", &routing.roles.system2),
+    for (role, target, effort) in [
+        (
+            "default",
+            &routing.roles.default,
+            routing.roles.default_reasoning_effort,
+        ),
+        (
+            "system1",
+            &routing.roles.system1,
+            routing.roles.system1_reasoning_effort,
+        ),
+        (
+            "system2",
+            &routing.roles.system2,
+            routing.roles.system2_reasoning_effort,
+        ),
     ] {
-        out.push_str(&format!(
-            "  role {:<8} {}\n",
-            role,
-            target.as_deref().unwrap_or("(unbound)")
-        ));
+        let formatted = match (target.as_deref(), effort) {
+            (Some(target), Some(effort)) => format!("{target} (effort={effort})"),
+            (Some(target), None) => target.to_string(),
+            (None, _) => "(unbound)".to_string(),
+        };
+        out.push_str(&format!("  role {:<8} {formatted}\n", role));
     }
     if routing.cooldowns.is_empty() {
         out.push_str("  cooldowns:    none active\n");

@@ -500,6 +500,15 @@ fn build_child_namespace_plan(
     ] {
         retain_exact_mount(parent_mounts, &mut selected, path)?;
     }
+    // Preserve bound runtime role mounts (`/mnt/llm/{default,system1,system2}`)
+    // from the parent namespace so `/proc/clone` does not omit non-restrictive
+    // descendants under `/mnt/llm` and `RoleMounts::narrow` retains them.
+    for mount in parent_mounts
+        .iter()
+        .filter(|mount| mount.path.starts_with("/mnt/llm/"))
+    {
+        selected.insert(mount.path.clone(), mount.access);
+    }
     // Children never inherit the parent's read-write `/agent` view; Agent
     // Runtime Service mounts `AgentActorView::Child { self_pid }` when the
     // child Process starts, keeping parent and sibling `/agent` trees read-only.

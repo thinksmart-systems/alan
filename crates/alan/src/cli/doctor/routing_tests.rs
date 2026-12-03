@@ -89,9 +89,15 @@ target = "pools/coding"
     assert_eq!(pool.healthy_candidates, 1);
     assert_eq!(pool.cooling_candidates, 1);
     assert!(pool.cross_model_fallback);
+    assert_eq!(pool.candidate_details.len(), 2);
+    assert!(!pool.candidate_details[0].cooling);
+    assert!(pool.candidate_details[1].cooling);
     assert_eq!(report.roles.default, None);
+    assert_eq!(report.roles.default_reasoning_effort, None);
     assert_eq!(report.roles.system1.as_deref(), Some("pools/coding"));
+    assert_eq!(report.roles.system1_reasoning_effort, None);
     assert_eq!(report.roles.system2, None);
+    assert_eq!(report.roles.system2_reasoning_effort, None);
     assert_eq!(report.cooldowns.len(), 1);
     assert_eq!(report.cooldowns[0].account, "acc2");
     assert_eq!(report.cooldowns[0].kind, "rate_limited");
@@ -99,6 +105,136 @@ target = "pools/coding"
     let json = serde_json::to_string(&report).unwrap();
     assert!(!json.contains("token"));
     assert!(!json.contains("secret"));
+}
+
+#[test]
+fn routing_diagnostics_and_human_report_expose_role_and_candidate_efforts() {
+    use crate::cli::doctor::{collect_diagnostics_at, format_human_report};
+    use alan_agent_protocol::ReasoningEffort;
+
+    let (_dir, system, host) = stores();
+    let dir = connections_dir(&system);
+    std::fs::create_dir_all(&system.root).unwrap();
+    std::fs::create_dir_all(&host.credentials).unwrap();
+    std::fs::create_dir_all(dir.join("pools")).unwrap();
+    std::fs::create_dir_all(dir.join("runtime")).unwrap();
+    std::fs::write(
+        dir.join("pools/system1-fallback.toml"),
+        r#"
+version = 1
+id = "system1-fallback"
+strategy = "ordered"
+cross_model_fallback = true
+
+[[candidates]]
+account = "chatgpt-main"
+model = "gpt-6.2-sol"
+reasoning_effort = "low"
+
+[[candidates]]
+account = "commandcode-main"
+model = "deepseek/deepseek-v4.1-flash"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("roles.toml"),
+        r#"
+version = 1
+
+[default]
+target = "accounts/chatgpt-main/call/gpt-6.2-sol"
+reasoning_effort = "high"
+
+[system1]
+target = "pools/system1-fallback"
+reasoning_effort = "low"
+"#,
+    )
+    .unwrap();
+    let future = chrono::Utc::now().timestamp() + 300;
+    std::fs::write(
+        dir.join("runtime/cooldowns.json"),
+        serde_json::json!({
+            "commandcode-main": {"kind": "rate_limited", "until_unix": future, "reason": "429"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let report = collect_diagnostics_at(None, &system, &host, "seatbelt".to_string(), None, false);
+    assert_eq!(
+        report.routing.roles.default.as_deref(),
+        Some("accounts/chatgpt-main/call/gpt-6.2-sol")
+    );
+    assert_eq!(
+        report.routing.roles.default_reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
+    assert_eq!(
+        report.routing.roles.system1.as_deref(),
+        Some("pools/system1-fallback")
+    );
+    assert_eq!(
+        report.routing.roles.system1_reasoning_effort,
+        Some(ReasoningEffort::Low)
+    );
+    assert_eq!(report.routing.roles.system2, None);
+    assert_eq!(report.routing.roles.system2_reasoning_effort, None);
+
+    let pool = &report.routing.pools[0];
+    assert_eq!(pool.candidate_details.len(), 2);
+    assert_eq!(pool.candidate_details[0].account, "chatgpt-main");
+    assert_eq!(pool.candidate_details[0].model, "gpt-6.2-sol");
+    assert_eq!(
+        pool.candidate_details[0].reasoning_effort,
+        Some(ReasoningEffort::Low)
+    );
+    assert!(!pool.candidate_details[0].cooling);
+    assert_eq!(pool.candidate_details[1].account, "commandcode-main");
+    assert_eq!(
+        pool.candidate_details[1].model,
+        "deepseek/deepseek-v4.1-flash"
+    );
+    assert_eq!(pool.candidate_details[1].reasoning_effort, None);
+    assert!(pool.candidate_details[1].cooling);
+
+    let json: serde_json::Value = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["routing"]["roles"]["default_reasoning_effort"], "high");
+    assert_eq!(json["routing"]["roles"]["system1_reasoning_effort"], "low");
+    assert!(
+        json["routing"]["roles"]
+            .get("system2_reasoning_effort")
+            .is_none()
+    );
+    assert_eq!(
+        json["routing"]["pools"][0]["candidate_details"][0]["reasoning_effort"],
+        "low"
+    );
+    assert!(
+        json["routing"]["pools"][0]["candidate_details"][1]
+            .get("reasoning_effort")
+            .is_none()
+    );
+
+    let human = format_human_report(&report);
+    assert!(
+        human.contains("candidate: chatgpt-main/gpt-6.2-sol@low"),
+        "{human}"
+    );
+    assert!(
+        human.contains("candidate: commandcode-main/deepseek/deepseek-v4.1-flash (cooling)"),
+        "{human}"
+    );
+    assert!(
+        human.contains("role default  accounts/chatgpt-main/call/gpt-6.2-sol (effort=high)"),
+        "{human}"
+    );
+    assert!(
+        human.contains("role system1  pools/system1-fallback (effort=low)"),
+        "{human}"
+    );
+    assert!(human.contains("role system2  (unbound)"), "{human}");
 }
 
 #[test]

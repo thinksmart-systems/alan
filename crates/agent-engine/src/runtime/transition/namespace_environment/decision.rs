@@ -88,6 +88,21 @@ impl NamespaceDecisionConnection {
         }
     }
 
+    /// Returns `true` when this role handle is mounted/bound in the Process namespace.
+    ///
+    /// Unbound roles are omitted from `/mnt/llm/<role>` and must fail closed without
+    /// falling back to the `default` conversation connection.
+    pub(crate) async fn is_bound(&self) -> bool {
+        let client = NamespaceClient::new(self.root.clone());
+        match client.walk_to(&self.base_path).await {
+            Ok(fid) => {
+                let _ = client.clunk(fid).await;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     pub(crate) async fn advertises_generation_only(&self) -> bool {
         let path = format!("{}/capabilities", self.base_path);
         let client = NamespaceClient::new(self.root.clone());

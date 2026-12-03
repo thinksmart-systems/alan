@@ -665,10 +665,10 @@ where
             };
             let summary = match &slot.kind {
                 PreparedChildKind::AdHocSubagent { request, .. } => {
-                    format!("Failed to launch subagent '{}': {err}", request.role)
+                    format!("Failed to launch subagent '{}': {err:#}", request.role)
                 }
                 PreparedChildKind::DelegatedSkill { request } => format!(
-                    "Failed to launch delegated runtime for skill '{}': {err}",
+                    "Failed to launch delegated runtime for skill '{}': {err:#}",
                     request.skill_id
                 ),
             };

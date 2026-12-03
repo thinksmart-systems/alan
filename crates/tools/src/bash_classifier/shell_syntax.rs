@@ -175,6 +175,11 @@ pub(super) fn split_shell_fragments(command: &str) -> Vec<String> {
                 push_shell_fragment(&mut fragments, &mut current);
                 word_started = false;
             }
+            '&' if !current.ends_with('>') && !current.ends_with('<') => {
+                push_shell_fragment(&mut fragments, &mut current);
+                fragments.push("&".to_string());
+                word_started = false;
+            }
             '|' if matches!(chars.peek(), Some('|')) => {
                 chars.next();
                 push_shell_fragment(&mut fragments, &mut current);
@@ -226,4 +231,60 @@ where
         }
         _ => false,
     }
+}
+
+/// Returns `true` when `fragment` contains shell syntax that can execute code,
+/// expand arbitrary variables/commands, open subshells/process substitutions, or
+/// redirect output — disqualifying it from `ToolCapability::Read`.
+pub(super) fn contains_unsafe_read_shell_syntax(fragment: &str) -> bool {
+    let mut chars = fragment.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while let Some(ch) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                '`' => return true,
+                '$' if is_shell_expansion_follow(chars.peek().copied(), false) => return true,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '`' => return true,
+            '$' if is_shell_expansion_follow(chars.peek().copied(), true) => return true,
+            '(' | ')' | '{' | '}' | '&' | '>' => return true,
+            '<' if matches!(chars.peek(), Some('(' | '<')) => return true,
+            _ => {}
+        }
+    }
+
+    in_single || in_double || escaped
+}
+
+fn is_shell_expansion_follow(next: Option<char>, unquoted: bool) -> bool {
+    let Some(ch) = next else {
+        return false;
+    };
+    matches!(
+        ch,
+        '(' | '{' | '[' | '_' | '@' | '*' | '#' | '?' | '-' | '$' | '!'
+    ) || ch.is_ascii_alphanumeric()
+        || (unquoted && matches!(ch, '\'' | '"'))
 }

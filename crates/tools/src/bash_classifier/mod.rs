@@ -5,8 +5,10 @@ mod wrappers;
 mod write;
 
 use git::is_git_network_command;
-use read::is_safe_read_command;
-use shell_syntax::{normalize_shell_line_continuations, split_shell_fragments};
+use read::{has_unsafe_read_command_context, is_safe_read_command};
+use shell_syntax::{
+    contains_unsafe_read_shell_syntax, normalize_shell_line_continuations, split_shell_fragments,
+};
 use wrappers::{
     contains_nested_eval_wrapper, contains_unsupported_shell_form, effective_command_tokens,
     is_wrapper_query_command,
@@ -16,13 +18,14 @@ use write::{
 };
 
 pub(super) fn classify_bash_command(command: &str) -> alan_agent_protocol::ToolCapability {
-    let normalized = normalize_shell_line_continuations(command).to_lowercase();
-    let fragments = split_shell_fragments(&normalized);
+    let normalized_raw = normalize_shell_line_continuations(command);
+    let raw_fragments = split_shell_fragments(&normalized_raw);
 
     let mut saw_write = false;
     let mut saw_unknown = false;
-    for fragment in fragments {
-        let capability = classify_bash_fragment(fragment.trim());
+    for raw_fragment in raw_fragments {
+        let lower_fragment = raw_fragment.to_lowercase();
+        let capability = classify_bash_fragment(lower_fragment.trim(), raw_fragment.trim());
         if matches!(capability, alan_agent_protocol::ToolCapability::Network) {
             return alan_agent_protocol::ToolCapability::Network;
         }
@@ -47,25 +50,26 @@ pub(super) fn classify_bash_command(command: &str) -> alan_agent_protocol::ToolC
 /// idempotent local verification command that produces no externally observable
 /// side effect when repeated.
 pub(super) fn is_idempotent_verification_command(command: &str) -> bool {
-    let normalized = normalize_shell_line_continuations(command).to_lowercase();
-    let fragments = split_shell_fragments(&normalized);
+    let normalized_raw = normalize_shell_line_continuations(command);
+    let raw_fragments = split_shell_fragments(&normalized_raw);
 
     let mut saw_fragment = false;
-    for fragment in fragments {
-        let fragment = fragment.trim();
-        if fragment.is_empty() {
+    for raw_fragment in raw_fragments {
+        let raw_trimmed = raw_fragment.trim();
+        if raw_trimmed.is_empty() {
             continue;
         }
+        let lower_fragment = raw_trimmed.to_lowercase();
         saw_fragment = true;
-        if !is_idempotent_verification_fragment(fragment) {
+        if !is_idempotent_verification_fragment(&lower_fragment, raw_trimmed) {
             return false;
         }
     }
     saw_fragment
 }
 
-fn is_idempotent_verification_fragment(fragment: &str) -> bool {
-    if contains_output_redirection(fragment) {
+fn is_idempotent_verification_fragment(fragment: &str, raw_fragment: &str) -> bool {
+    if contains_output_redirection(fragment) || contains_unsafe_read_shell_syntax(raw_fragment) {
         return false;
     }
 
@@ -80,17 +84,24 @@ fn is_idempotent_verification_fragment(fragment: &str) -> bool {
         return false;
     }
 
+    let raw_tokens: Vec<&str> = raw_fragment.split_whitespace().collect();
     let effective_tokens = effective_command_tokens(&tokens);
     let effective_tokens = effective_tokens.as_slice();
+    let raw_effective_tokens = effective_command_tokens(&raw_tokens);
+    let raw_effective_tokens = raw_effective_tokens.as_slice();
     if is_network_command(fragment, effective_tokens) {
         return false;
     }
 
-    is_safe_read_command(effective_tokens)
+    (!has_unsafe_read_command_context(&tokens, &raw_tokens, raw_effective_tokens)
+        && is_safe_read_command(effective_tokens, raw_effective_tokens))
         || is_idempotent_local_verification_command(effective_tokens)
 }
 
-fn classify_bash_fragment(fragment: &str) -> alan_agent_protocol::ToolCapability {
+fn classify_bash_fragment(
+    fragment: &str,
+    raw_fragment: &str,
+) -> alan_agent_protocol::ToolCapability {
     if fragment.is_empty() {
         return alan_agent_protocol::ToolCapability::Read;
     }
@@ -99,8 +110,11 @@ fn classify_bash_fragment(fragment: &str) -> alan_agent_protocol::ToolCapability
     if tokens.is_empty() {
         return alan_agent_protocol::ToolCapability::Read;
     }
+    let raw_tokens: Vec<&str> = raw_fragment.split_whitespace().collect();
     let effective_tokens = effective_command_tokens(&tokens);
     let effective_tokens = effective_tokens.as_slice();
+    let raw_effective_tokens = effective_command_tokens(&raw_tokens);
+    let raw_effective_tokens = raw_effective_tokens.as_slice();
 
     if contains_unsupported_shell_form(&tokens) {
         return alan_agent_protocol::ToolCapability::Unknown;
@@ -111,10 +125,17 @@ fn classify_bash_fragment(fragment: &str) -> alan_agent_protocol::ToolCapability
     if contains_nested_eval_wrapper(&tokens) {
         return alan_agent_protocol::ToolCapability::Unknown;
     }
-    if is_write_command(fragment, effective_tokens) {
+    if is_write_command(fragment, effective_tokens, raw_effective_tokens) {
         return alan_agent_protocol::ToolCapability::Write;
     }
-    if is_safe_read_command(effective_tokens) || is_wrapper_query_command(&tokens) {
+    if contains_unsafe_read_shell_syntax(raw_fragment)
+        || has_unsafe_read_command_context(&tokens, &raw_tokens, raw_effective_tokens)
+    {
+        return alan_agent_protocol::ToolCapability::Unknown;
+    }
+    if is_safe_read_command(effective_tokens, raw_effective_tokens)
+        || is_wrapper_query_command(&tokens)
+    {
         return alan_agent_protocol::ToolCapability::Read;
     }
     alan_agent_protocol::ToolCapability::Unknown
@@ -156,5 +177,7 @@ fn is_network_command(fragment: &str, tokens: &[&str]) -> bool {
     fragment.contains("http://") || fragment.contains("https://")
 }
 
+#[cfg(test)]
+mod introspection_tests;
 #[cfg(test)]
 mod tests;

@@ -3,9 +3,10 @@
 //! Strictly offline: reads the Host `auth.json` and the directory-backed Connection
 //! Store. Never emits tokens, API keys, or credential bytes.
 
+use alan_agent_protocol::ReasoningEffort;
 use alan_auth::AuthStorage;
 use alan_os_host::{HostStorePaths, SystemStorePaths};
-use alan_service_manager::{PoolStrategy, RolesFile};
+use alan_service_manager::{PoolFile, PoolStrategy, RolesFile};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,6 +22,16 @@ pub struct AuthStoreDiagnostics {
     pub error: Option<String>,
 }
 
+/// One routing pool candidate's offline summary.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PoolCandidateDiagnostics {
+    pub account: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub cooling: bool,
+}
+
 /// One routing pool's offline health summary.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PoolHealthDiagnostics {
@@ -30,14 +41,21 @@ pub struct PoolHealthDiagnostics {
     pub healthy_candidates: usize,
     pub cooling_candidates: usize,
     pub cross_model_fallback: bool,
+    pub candidate_details: Vec<PoolCandidateDiagnostics>,
 }
 
 /// Runtime role bindings (`default`/`system1`/`system2`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RolesDiagnostics {
     pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<ReasoningEffort>,
     pub system1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system1_reasoning_effort: Option<ReasoningEffort>,
     pub system2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system2_reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// One recorded cooldown.
@@ -58,22 +76,6 @@ pub struct RoutingDiagnostics {
     pub pools: Vec<PoolHealthDiagnostics>,
     pub roles: RolesDiagnostics,
     pub cooldowns: Vec<CooldownDiagnostics>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct PoolFile {
-    version: u32,
-    id: String,
-    strategy: String,
-    #[serde(default)]
-    candidates: Vec<CandidateFile>,
-    #[serde(default)]
-    cross_model_fallback: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct CandidateFile {
-    account: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -137,8 +139,11 @@ pub(super) fn inspect_routing(system_store: &SystemStorePaths) -> RoutingDiagnos
                 pools: Vec::new(),
                 roles: RolesDiagnostics {
                     default: None,
+                    default_reasoning_effort: None,
                     system1: None,
+                    system1_reasoning_effort: None,
                     system2: None,
+                    system2_reasoning_effort: None,
                 },
                 cooldowns: Vec::new(),
             };
@@ -199,15 +204,30 @@ pub(super) fn inspect_routing(system_store: &SystemStorePaths) -> RoutingDiagnos
             reason: record.reason,
         })
         .collect();
+    let (default, default_reasoning_effort) = match roles.default {
+        Some(target) => (Some(target.target), target.reasoning_effort),
+        None => (None, None),
+    };
+    let (system1, system1_reasoning_effort) = match roles.system1 {
+        Some(target) => (Some(target.target), target.reasoning_effort),
+        None => (None, None),
+    };
+    let (system2, system2_reasoning_effort) = match roles.system2 {
+        Some(target) => (Some(target.target), target.reasoning_effort),
+        None => (None, None),
+    };
     RoutingDiagnostics {
         connections_dir: dir.display().to_string(),
         exists,
         error,
         pools,
         roles: RolesDiagnostics {
-            default: roles.default.map(|target| target.target),
-            system1: roles.system1.map(|target| target.target),
-            system2: roles.system2.map(|target| target.target),
+            default,
+            default_reasoning_effort,
+            system1,
+            system1_reasoning_effort,
+            system2,
+            system2_reasoning_effort,
         },
         cooldowns,
     }
@@ -244,22 +264,31 @@ fn read_pools(
             "invalid pool document {}",
             path.display()
         );
-        let cooling = pool
-            .candidates
-            .iter()
-            .filter(|candidate| {
-                cooldowns
-                    .get(&candidate.account)
-                    .is_some_and(|record| record.until_unix > now)
-            })
-            .count();
+        let total_candidates = pool.candidates.len();
+        let mut cooling = 0usize;
+        let mut candidate_details = Vec::with_capacity(total_candidates);
+        for candidate in pool.candidates {
+            let is_cooling = cooldowns
+                .get(&candidate.account)
+                .is_some_and(|record| record.until_unix > now);
+            if is_cooling {
+                cooling += 1;
+            }
+            candidate_details.push(PoolCandidateDiagnostics {
+                account: super::display_identifier(&candidate.account),
+                model: candidate.model,
+                reasoning_effort: candidate.reasoning_effort,
+                cooling: is_cooling,
+            });
+        }
         pools.push(PoolHealthDiagnostics {
-            healthy_candidates: pool.candidates.len().saturating_sub(cooling),
+            healthy_candidates: total_candidates.saturating_sub(cooling),
             cooling_candidates: cooling,
-            candidates: pool.candidates.len(),
+            candidates: total_candidates,
             id: pool.id,
             strategy: pool.strategy,
             cross_model_fallback: pool.cross_model_fallback,
+            candidate_details,
         });
     }
     Ok(pools)

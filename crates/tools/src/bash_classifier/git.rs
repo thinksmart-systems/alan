@@ -54,9 +54,17 @@ pub(super) fn is_git_network_command(tokens: &[&str]) -> bool {
 }
 
 pub(super) fn is_git_read_command(tokens: &[&str]) -> bool {
-    let Some((_, subcommand)) = git_subcommand(tokens) else {
+    let Some((sub_idx, subcommand)) = git_subcommand(tokens) else {
         return true;
     };
+
+    if tokens[sub_idx + 1..]
+        .iter()
+        .take_while(|token| **token != "--")
+        .any(|token| *token == "--help")
+    {
+        return false;
+    }
 
     if subcommand == "submodule" {
         return is_git_submodule_read(tokens);
@@ -68,6 +76,116 @@ pub(super) fn is_git_read_command(tokens: &[&str]) -> bool {
         "branch" => is_git_branch_read(tokens),
         "remote" => is_git_remote_read(tokens),
         "tag" => is_git_tag_read(tokens),
+        _ => false,
+    }
+}
+
+pub(super) fn has_unsafe_git_global_option(raw_tokens: &[&str]) -> bool {
+    if !matches!(
+        raw_tokens.first().copied().map(command_basename),
+        Some("git")
+    ) {
+        return false;
+    }
+    let mut idx = 1;
+    while idx < raw_tokens.len() {
+        let token = raw_tokens[idx];
+        if token == "--" || !token.starts_with('-') {
+            break;
+        }
+        if matches!(token, "-c" | "--config-env" | "--exec-path")
+            || (token.starts_with("-c") && token.len() > 2)
+            || token.starts_with("--config-env=")
+            || token.starts_with("--exec-path=")
+        {
+            return true;
+        }
+        let takes_value = matches!(
+            token,
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+        );
+        idx += 1;
+        if takes_value && !token.contains('=') && idx < raw_tokens.len() {
+            idx += 1;
+        }
+    }
+    false
+}
+
+const GIT_BUILTIN_SUBCOMMANDS: &[&str] = &[
+    "add",
+    "am",
+    "apply",
+    "archive",
+    "bisect",
+    "blame",
+    "branch",
+    "bundle",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "checkout",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "commit",
+    "config",
+    "describe",
+    "diff",
+    "fetch",
+    "for-each-ref",
+    "format-patch",
+    "fsck",
+    "gc",
+    "grep",
+    "hash-object",
+    "help",
+    "init",
+    "log",
+    "ls-files",
+    "ls-tree",
+    "maintenance",
+    "merge",
+    "mv",
+    "notes",
+    "pack-objects",
+    "prune",
+    "pull",
+    "push",
+    "rebase",
+    "reflog",
+    "remote",
+    "replace",
+    "reset",
+    "restore",
+    "rev-parse",
+    "revert",
+    "rm",
+    "shortlog",
+    "show",
+    "show-ref",
+    "sparse-checkout",
+    "stash",
+    "status",
+    "submodule",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "update-index",
+    "var",
+    "worktree",
+];
+
+pub(super) fn is_git_help_invocation(raw_tokens: &[&str]) -> bool {
+    let raw_args: Vec<&str> = raw_tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|token| !token.is_empty())
+        .collect();
+    match raw_args.as_slice() {
+        ["-h" | "--help" | "help"] => true,
+        [sub, "-h"] => GIT_BUILTIN_SUBCOMMANDS.contains(sub),
         _ => false,
     }
 }

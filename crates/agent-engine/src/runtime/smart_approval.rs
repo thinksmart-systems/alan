@@ -39,7 +39,7 @@ pub(crate) use rubric::{
 };
 pub(crate) use rubric::{
     RubricAssessment, RubricContext, SmartRubricDecision, aggregate_rubric, build_rubric_request,
-    classify_action_risk,
+    classify_action_risk, uncalibrated_requires_human_review,
 };
 use tier2_fallback::{DecisionAttempt, remaining_duration, try_decision_with_tier2};
 
@@ -244,6 +244,7 @@ where
                 pre_review_authority,
                 &transcript,
                 &assessment,
+                risk,
                 &evaluator_source,
                 &reason,
                 deadline,
@@ -269,6 +270,7 @@ async fn handle_system2_escalation<E, F>(
     pre_review_authority: &AuthoritySnapshot,
     transcript: &str,
     assessment: &RubricAssessment,
+    risk: rubric::ActionRiskProfile,
     evaluator_source: &str,
     reason: &str,
     deadline: Instant,
@@ -282,7 +284,7 @@ where
     let mut s2_details = details.clone();
     s2_details["smart_approval_rubric"] = assessment.summary_for_system2(reason);
 
-    let s2_outcome = if assessment.calibration == CalibrationKind::Uncalibrated
+    let s2_outcome = if uncalibrated_requires_human_review(assessment, risk)
         || authority_changed(runtime, pre_review_authority)
     {
         ReviewOutcome::Unavailable {
@@ -585,9 +587,13 @@ async fn run_bounded_system2(
             reason: "system2 namespace authority unavailable".into(),
         };
     };
-    let generation = authority
-        .role_decision_connection("system2")
-        .as_unmetered_generation();
+    let connection = authority.role_decision_connection("system2");
+    if !connection.is_bound().await {
+        return ReviewOutcome::Unavailable {
+            reason: "system2 role not bound".into(),
+        };
+    }
+    let generation = connection.as_unmetered_generation();
     let request = build_review_request(&ReviewContext {
         policy,
         transcript,
