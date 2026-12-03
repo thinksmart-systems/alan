@@ -224,7 +224,7 @@ pub(super) fn is_unambiguous_help_invocation(raw_tokens: &[&str], max_subcommand
 }
 
 fn is_clap_introspection_command(raw_tokens: &[&str]) -> bool {
-    if is_unambiguous_help_invocation(raw_tokens, 3) {
+    if is_unambiguous_help_invocation(raw_tokens, 2) {
         return true;
     }
     let raw_args: Vec<&str> = raw_tokens
@@ -236,7 +236,7 @@ fn is_clap_introspection_command(raw_tokens: &[&str]) -> bool {
     match raw_args.as_slice() {
         ["--version" | "-V"] => true,
         ["help", rest @ ..] => {
-            rest.len() <= 3 && rest.iter().all(|token| is_bare_subcommand_word(token))
+            rest.len() <= 2 && rest.iter().all(|token| is_bare_subcommand_word(token))
         }
         _ => false,
     }
@@ -386,8 +386,32 @@ fn is_safe_rustc_print_kind(kind: &str) -> bool {
     )
 }
 
+fn is_rustup_introspection_command(raw_tokens: &[&str]) -> bool {
+    if is_unambiguous_help_invocation(raw_tokens, 1) {
+        return true;
+    }
+    let raw_args: Vec<&str> = raw_tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|token| !token.is_empty())
+        .collect();
+    match raw_args.as_slice() {
+        ["--version" | "-V"] => true,
+        ["help", rest @ ..] => {
+            rest.len() <= 2 && rest.iter().all(|token| is_bare_subcommand_word(token))
+        }
+        [
+            "toolchain" | "target" | "component" | "override" | "default" | "self" | "show" | "doc",
+            subcmd,
+            "-h" | "--help",
+        ] if is_bare_subcommand_word(subcmd) => true,
+        _ => false,
+    }
+}
+
 fn is_rustup_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
-    if is_clap_introspection_command(raw_tokens) {
+    if is_rustup_introspection_command(raw_tokens) {
         return true;
     }
     let args: Vec<&str> = tokens
@@ -405,7 +429,23 @@ fn is_rustup_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
 }
 
 fn is_gh_read_query(raw_tokens: &[&str]) -> bool {
-    if is_unambiguous_help_invocation(raw_tokens, 3) {
+    let raw_args: Vec<&str> = raw_tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|token| !token.is_empty())
+        .collect();
+    match raw_args.as_slice() {
+        ["--version" | "-v" | "version" | "-h" | "--help"] => true,
+        ["help", rest @ ..] => {
+            rest.len() <= 2 && rest.iter().all(|token| is_bare_subcommand_word(token))
+        }
+        _ => false,
+    }
+}
+
+fn is_uv_help_query(raw_tokens: &[&str]) -> bool {
+    if is_unambiguous_help_invocation(raw_tokens, 1) {
         return true;
     }
     let raw_args: Vec<&str> = raw_tokens
@@ -415,10 +455,14 @@ fn is_gh_read_query(raw_tokens: &[&str]) -> bool {
         .filter(|token| !token.is_empty())
         .collect();
     match raw_args.as_slice() {
-        ["--version" | "-v" | "version"] => true,
         ["help", rest @ ..] => {
-            rest.len() <= 3 && rest.iter().all(|token| is_bare_subcommand_word(token))
+            rest.len() <= 2 && rest.iter().all(|token| is_bare_subcommand_word(token))
         }
+        [
+            "pip" | "python" | "cache" | "self" | "auth" | "workspace",
+            subcmd,
+            "-h" | "--help",
+        ] if is_bare_subcommand_word(subcmd) => true,
         _ => false,
     }
 }
@@ -460,7 +504,8 @@ fn is_flat_tool_read_query(head: &str, raw_tokens: &[&str]) -> bool {
             }
             _ => false,
         },
-        "uv" | "ruff" => is_unambiguous_help_invocation(raw_tokens, 3),
+        "uv" => is_uv_help_query(raw_tokens),
+        "ruff" => is_unambiguous_help_invocation(raw_tokens, 1),
         _ => false,
     }
 }

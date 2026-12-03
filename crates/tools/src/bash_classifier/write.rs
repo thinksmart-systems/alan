@@ -89,7 +89,7 @@ fn is_local_verification_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
             "test" | "check" | "clippy" | "build" | "fmt" | "run" | "doc"
         )
     }) && !is_unambiguous_help_invocation(raw_tokens, 1))
-        || (head == "go" && pair == "test" && !is_unambiguous_help_invocation(raw_tokens, 3))
+        || (head == "go" && pair == "test" && !is_unambiguous_help_invocation(raw_tokens, 1))
         || package_manager_local_script(tokens)
         || (head == "make" && matches!(pair, "test" | "check"))
         || (head == "just" && !is_tool_query_command(raw_tokens))

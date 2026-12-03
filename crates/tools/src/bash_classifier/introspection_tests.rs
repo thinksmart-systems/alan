@@ -19,6 +19,8 @@ fn compound_readonly_introspection_commands_classify_as_read() {
         "python -V; python3 -V; tox -V; nox -V",
         "npm -v; npm --version; pnpm -v; yarn -v; bun -v; node -v",
         "go version; go help test; uv --help; ruff check --help",
+        "uv --help; uv run --help; uv pip install --help; uv help run; ruff check --help",
+        "rustup --help; rustup run --help; rustup target list --help",
         "rg -n \"end$\" src && grep 'done$' Cargo.toml",
     ];
 
@@ -90,6 +92,17 @@ fn mutating_subcommands_and_unsafe_expansions_never_pass_as_read() {
         ("git commit -H", ToolCapability::Write),
         ("nsh init -H", ToolCapability::Unknown),
         ("cargo test -H", ToolCapability::Write),
+        ("uv run sh cleanup --help", ToolCapability::Unknown),
+        ("uv run cleanup --help", ToolCapability::Unknown),
+        ("uv tool run cleanup --help", ToolCapability::Unknown),
+        ("rustup run stable cleanup --help", ToolCapability::Unknown),
+        (
+            "rustup run stable sh cleanup --help",
+            ToolCapability::Unknown,
+        ),
+        ("gh extension exec cleanup --help", ToolCapability::Network),
+        ("ruff check cleanup --help", ToolCapability::Unknown),
+        ("go test pkg --help", ToolCapability::Write),
     ];
 
     for (cmd, expected) in non_read_cases {
@@ -114,6 +127,8 @@ fn idempotent_verification_rejects_shell_expansions_and_subshells() {
         "LD_PRELOAD=/tmp/evil.so rg TODO src",
         "git commit --allow-empty -m --help",
         "npm -V pkg set reviewRepro=true",
+        "uv run sh cleanup --help",
+        "rustup run stable cleanup --help",
     ] {
         assert!(
             !is_idempotent_verification_command(cmd),
