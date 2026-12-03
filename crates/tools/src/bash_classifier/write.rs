@@ -30,7 +30,7 @@ pub(super) fn is_write_command(fragment: &str, tokens: &[&str], raw_tokens: &[&s
         if is_git_network_command(tokens) {
             return false;
         }
-        if !is_git_read_command(tokens) && !is_unambiguous_help_invocation(tokens, 1) {
+        if !is_git_read_command(tokens) && !is_unambiguous_help_invocation(raw_tokens, 1) {
             return true;
         }
     }
@@ -88,8 +88,8 @@ fn is_local_verification_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
             subcommand,
             "test" | "check" | "clippy" | "build" | "fmt" | "run" | "doc"
         )
-    }) && !is_unambiguous_help_invocation(tokens, 1))
-        || (head == "go" && pair == "test" && !is_unambiguous_help_invocation(tokens, 3))
+    }) && !is_unambiguous_help_invocation(raw_tokens, 1))
+        || (head == "go" && pair == "test" && !is_unambiguous_help_invocation(raw_tokens, 3))
         || package_manager_local_script(tokens)
         || (head == "make" && matches!(pair, "test" | "check"))
         || (head == "just" && !is_tool_query_command(raw_tokens))

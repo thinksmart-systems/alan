@@ -81,11 +81,11 @@ pub(super) fn is_safe_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool
     }
 
     if head == "git" {
-        return is_git_read_command(tokens) || is_unambiguous_help_invocation(tokens, 1);
+        return is_git_read_command(tokens) || is_unambiguous_help_invocation(raw_tokens, 1);
     }
 
     if matches!(head, "nsh" | "alan") {
-        return is_clap_introspection_command(tokens, raw_tokens);
+        return is_clap_introspection_command(raw_tokens);
     }
 
     if head == "cargo" {
@@ -101,10 +101,10 @@ pub(super) fn is_safe_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool
     }
 
     if head == "gh" {
-        return is_gh_read_query(tokens);
+        return is_gh_read_query(raw_tokens);
     }
 
-    if is_flat_tool_read_query(head, tokens, raw_tokens) {
+    if is_flat_tool_read_query(head, raw_tokens) {
         return true;
     }
 
@@ -208,8 +208,8 @@ fn is_bare_subcommand_word(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-pub(super) fn is_unambiguous_help_invocation(tokens: &[&str], max_subcommands: usize) -> bool {
-    let args: Vec<&str> = tokens
+pub(super) fn is_unambiguous_help_invocation(raw_tokens: &[&str], max_subcommands: usize) -> bool {
+    let args: Vec<&str> = raw_tokens
         .iter()
         .skip(1)
         .copied()
@@ -223,8 +223,8 @@ pub(super) fn is_unambiguous_help_invocation(tokens: &[&str], max_subcommands: u
         && prefix.iter().all(|token| is_bare_subcommand_word(token))
 }
 
-fn is_clap_introspection_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
-    if is_unambiguous_help_invocation(tokens, 3) {
+fn is_clap_introspection_command(raw_tokens: &[&str]) -> bool {
+    if is_unambiguous_help_invocation(raw_tokens, 3) {
         return true;
     }
     let raw_args: Vec<&str> = raw_tokens
@@ -301,7 +301,7 @@ fn is_cargo_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
         }
         Some("help" | "version" | "locate-project" | "read-manifest" | "verify-project") => true,
         Some("metadata") => {
-            is_unambiguous_help_invocation(tokens, 1)
+            is_unambiguous_help_invocation(raw_tokens, 1)
                 || tokens
                     .iter()
                     .skip(1)
@@ -310,14 +310,14 @@ fn is_cargo_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
                     .any(|token| token == "--no-deps")
         }
         Some(sub) if CARGO_BUILTIN_SUBCOMMANDS.contains(&sub) => {
-            is_unambiguous_help_invocation(tokens, 1)
+            is_unambiguous_help_invocation(raw_tokens, 1)
         }
         _ => false,
     }
 }
 
 fn is_rustc_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
-    if is_unambiguous_help_invocation(tokens, 0) {
+    if is_unambiguous_help_invocation(raw_tokens, 0) {
         return true;
     }
     let raw_args: Vec<&str> = raw_tokens
@@ -387,7 +387,7 @@ fn is_safe_rustc_print_kind(kind: &str) -> bool {
 }
 
 fn is_rustup_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
-    if is_clap_introspection_command(tokens, raw_tokens) {
+    if is_clap_introspection_command(raw_tokens) {
         return true;
     }
     let args: Vec<&str> = tokens
@@ -404,27 +404,32 @@ fn is_rustup_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
     }
 }
 
-fn is_gh_read_query(tokens: &[&str]) -> bool {
-    let pair = tokens.get(1).copied().unwrap_or_default();
-    matches!(
-        pair,
-        "--version" | "-v" | "version" | "help" | "--help" | "-h"
-    )
+fn is_gh_read_query(raw_tokens: &[&str]) -> bool {
+    if is_unambiguous_help_invocation(raw_tokens, 3) {
+        return true;
+    }
+    let raw_args: Vec<&str> = raw_tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|token| !token.is_empty())
+        .collect();
+    match raw_args.as_slice() {
+        ["--version" | "-v" | "version"] => true,
+        ["help", rest @ ..] => {
+            rest.len() <= 3 && rest.iter().all(|token| is_bare_subcommand_word(token))
+        }
+        _ => false,
+    }
 }
 
-fn is_flat_tool_read_query(head: &str, tokens: &[&str], raw_tokens: &[&str]) -> bool {
-    if is_tool_query_command(raw_tokens) {
-        return matches!(
+fn is_flat_tool_read_query(head: &str, raw_tokens: &[&str]) -> bool {
+    if is_tool_query_command(raw_tokens)
+        && matches!(
             head,
             "just"
                 | "make"
                 | "go"
-                | "npm"
-                | "pnpm"
-                | "yarn"
-                | "bun"
-                | "node"
-                | "deno"
                 | "uv"
                 | "ruff"
                 | "pip"
@@ -434,13 +439,28 @@ fn is_flat_tool_read_query(head: &str, tokens: &[&str], raw_tokens: &[&str]) -> 
                 | "docker"
                 | "podman"
                 | "kubectl"
-        );
+        )
+    {
+        return true;
     }
-    let pair = tokens.get(1).copied().unwrap_or_default();
+    let raw_args: Vec<&str> = raw_tokens
+        .iter()
+        .skip(1)
+        .copied()
+        .filter(|token| !token.is_empty())
+        .collect();
     match head {
-        "npm" | "pnpm" | "yarn" | "bun" | "node" => pair == "-v",
-        "go" => matches!(pair, "version" | "help"),
-        "uv" | "ruff" => is_unambiguous_help_invocation(tokens, 3),
+        "npm" | "pnpm" | "yarn" | "bun" | "node" => {
+            matches!(raw_args.as_slice(), ["-h" | "--help" | "--version" | "-v"])
+        }
+        "go" => match raw_args.as_slice() {
+            ["version"] => true,
+            ["help", rest @ ..] => {
+                rest.len() <= 3 && rest.iter().all(|token| is_bare_subcommand_word(token))
+            }
+            _ => false,
+        },
+        "uv" | "ruff" => is_unambiguous_help_invocation(raw_tokens, 3),
         _ => false,
     }
 }
@@ -454,8 +474,8 @@ fn is_python_query_command(raw_tokens: &[&str]) -> bool {
     is_tool_query_command(raw_tokens)
 }
 
-pub(super) fn is_tool_query_command(tokens: &[&str]) -> bool {
-    let args: Vec<&str> = tokens
+pub(super) fn is_tool_query_command(raw_tokens: &[&str]) -> bool {
+    let args: Vec<&str> = raw_tokens
         .iter()
         .skip(1)
         .copied()
@@ -463,7 +483,7 @@ pub(super) fn is_tool_query_command(tokens: &[&str]) -> bool {
         .collect();
     matches!(
         args.as_slice(),
-        [arg] if matches!(*arg, "-h" | "--help" | "--version") || arg.starts_with("-V")
+        ["-h" | "--help" | "--version" | "-V" | "-VV"]
     )
 }
 
@@ -485,7 +505,7 @@ const OPENSPEC_READ_SUBCOMMANDS: [&str; 11] = [
 ];
 
 fn is_openspec_read_command(tokens: &[&str], raw_tokens: &[&str]) -> bool {
-    if is_unambiguous_help_invocation(tokens, 3) {
+    if is_unambiguous_help_invocation(raw_tokens, 3) {
         return true;
     }
     let raw_args: Vec<&str> = raw_tokens

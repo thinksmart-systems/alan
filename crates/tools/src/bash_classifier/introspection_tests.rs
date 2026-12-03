@@ -17,6 +17,8 @@ fn compound_readonly_introspection_commands_classify_as_read() {
         "git --version; git --help; git help status; git commit --help",
         "openspec init --help; openspec archive --help",
         "python -V; python3 -V; tox -V; nox -V",
+        "npm -v; npm --version; pnpm -v; yarn -v; bun -v; node -v",
+        "go version; go help test; uv --help; ruff check --help",
         "rg -n \"end$\" src && grep 'done$' Cargo.toml",
     ];
 
@@ -78,6 +80,16 @@ fn mutating_subcommands_and_unsafe_expansions_never_pass_as_read() {
         ("python script --help", ToolCapability::Unknown),
         ("python -c --help", ToolCapability::Unknown),
         ("rustc foo --help", ToolCapability::Unknown),
+        ("npm -V pkg set reviewRepro=true", ToolCapability::Unknown),
+        ("npm -v pkg set reviewRepro=true", ToolCapability::Unknown),
+        ("npm -V", ToolCapability::Unknown),
+        ("node -V -e 'console.log(1)'", ToolCapability::Unknown),
+        ("pnpm -V add left-pad", ToolCapability::Unknown),
+        ("gh -V pr create", ToolCapability::Unknown),
+        ("gh -v pr create", ToolCapability::Unknown),
+        ("git commit -H", ToolCapability::Write),
+        ("nsh init -H", ToolCapability::Unknown),
+        ("cargo test -H", ToolCapability::Write),
     ];
 
     for (cmd, expected) in non_read_cases {
@@ -101,6 +113,7 @@ fn idempotent_verification_rejects_shell_expansions_and_subshells() {
         "ls &",
         "LD_PRELOAD=/tmp/evil.so rg TODO src",
         "git commit --allow-empty -m --help",
+        "npm -V pkg set reviewRepro=true",
     ] {
         assert!(
             !is_idempotent_verification_command(cmd),
