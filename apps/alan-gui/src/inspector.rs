@@ -5,8 +5,8 @@
 use nsh_core::prelude::*;
 
 use crate::components::{
-    BtnSize, Tone, body, button_sized, caption, card, column, divider_h, ink, list_row, mono, path,
-    row, section, segment, segmented_bar, small, sunken,
+    BtnSize, Tone, body, button_sized, caption, column, divider_h, hairline, ink, list_row, mono,
+    path, row, section, segment, segmented_bar, small, sunken,
 };
 use crate::model::{FsEntry, ProcessNode, compact_secs, compact_tokens};
 use crate::state::{DrawerTab, Store};
@@ -66,12 +66,13 @@ pub fn render(store: Store) -> View {
 fn overview(store: Store) -> View {
     let lines = move || xray_lines(store);
     let body_view = column()
-        .gap(px(8.0))
-        .p(px(12.0))
+        .gap(px(0.0))
+        .px(px(14.0))
+        .py(px(10.0))
         .child(when(
             move || store.focused().is_none(),
             || {
-                card().p(px(10.0)).child(small(
+                view().py(px(14.0)).child(small(
                     "Open a project or attach an instance to inspect its namespace.",
                 ))
             },
@@ -85,12 +86,12 @@ fn overview(store: Store) -> View {
                         .get()
                         .and_then(|k| store.mounted_paths.with(|m| m.get(&k).cloned()))
                 };
-                card()
-                    .p(px(10.0))
-                    .gap(px(6.0))
+                column()
+                    .gap(px(4.0))
+                    .py(px(10.0))
                     .child(
                         row()
-                            .child(small("macOS Finder"))
+                            .child(small("macOS Finder").font_weight(FontWeight::MEDIUM))
                             .child(view().flex_1())
                             .child(button_sized(
                                 move || {
@@ -123,61 +124,67 @@ fn overview(store: Store) -> View {
                     .is_some_and(|i| !i.snap.processes.is_empty())
             },
             move || {
-                card()
-                    .p(px(10.0))
-                    .gap(px(4.0))
-                    .child(small("Process tree (/proc)"))
-                    .child(each(
-                        move || {
-                            store
-                                .focused()
-                                .map(|i| i.snap.processes)
-                                .unwrap_or_default()
-                        },
-                        |p: &ProcessNode| p.pid,
-                        move |proc_item, _| {
-                            let p = proc_item.get();
-                            let p_agent = p.agent_path.clone();
-                            let p_check = p.agent_path.clone();
-                            list_row(
-                                move || store.focused().is_some_and(|i| i.agent_path() == p_check),
-                                move || {
-                                    if let Some(key) = store.focus.get_untracked() {
-                                        store.focus_agent(&key, p_agent.clone());
-                                    }
-                                },
-                            )
-                            .flex_row()
-                            .items_center()
-                            .child(mono(format!("#{} {}", p.pid, p.title)))
-                            .child(view().flex_1())
-                            .child(caption(p.status))
-                        },
-                    ))
+                column().gap(px(4.0)).child(divider_h()).child(
+                    column()
+                        .gap(px(4.0))
+                        .py(px(10.0))
+                        .child(small("Process tree (/proc)").font_weight(FontWeight::MEDIUM))
+                        .child(each(
+                            move || {
+                                store
+                                    .focused()
+                                    .map(|i| i.snap.processes)
+                                    .unwrap_or_default()
+                            },
+                            |p: &ProcessNode| p.pid,
+                            move |proc_item, _| {
+                                let p = proc_item.get();
+                                let p_agent = p.agent_path.clone();
+                                let p_check = p.agent_path.clone();
+                                list_row(
+                                    move || {
+                                        store.focused().is_some_and(|i| i.agent_path() == p_check)
+                                    },
+                                    move || {
+                                        if let Some(key) = store.focus.get_untracked() {
+                                            store.focus_agent(&key, p_agent.clone());
+                                        }
+                                    },
+                                )
+                                .flex_row()
+                                .items_center()
+                                .child(mono(format!("#{} {}", p.pid, p.title)))
+                                .child(view().flex_1())
+                                .child(caption(p.status))
+                            },
+                        )),
+                )
             },
         ))
         .child(each(
             lines,
             |(title, _, _): &(String, String, String)| title.clone(),
             move |line, _| {
-                card()
-                    .p(px(10.0))
-                    .gap(px(3.0))
-                    .child(
-                        row()
-                            .child(small(move || line.get().0))
-                            .child(view().flex_1())
-                            .child(when(
-                                move || line.get().0 == "Terminal handoff",
-                                move || {
-                                    button_sized("Copy", Tone::Plain, BtnSize::Xs, move || {
-                                        store.copy_attach()
-                                    })
-                                },
-                            )),
-                    )
-                    .child(mono(move || line.get().1))
-                    .child(path(move || line.get().2))
+                column().gap(px(0.0)).child(hairline()).child(
+                    column()
+                        .py(px(10.0))
+                        .gap(px(3.0))
+                        .child(
+                            row()
+                                .child(small(move || line.get().0).font_weight(FontWeight::MEDIUM))
+                                .child(view().flex_1())
+                                .child(when(
+                                    move || line.get().0 == "Terminal handoff",
+                                    move || {
+                                        button_sized("Copy", Tone::Plain, BtnSize::Xs, move || {
+                                            store.copy_attach()
+                                        })
+                                    },
+                                )),
+                        )
+                        .child(mono(move || line.get().1))
+                        .child(path(move || line.get().2)),
+                )
             },
         ));
     view()
@@ -214,22 +221,23 @@ fn files_explorer(store: Store) -> View {
         }));
 
     let tree = column()
-        .gap(px(8.0))
-        .p(px(12.0))
+        .gap(px(10.0))
+        .p(px(14.0))
         .child(quick)
         .child(path(move || store.fs_path.get()))
+        .child(divider_h())
         .child(when(
             move || store.fs_entries.with(Vec::is_empty),
             || {
-                card()
-                    .p(px(10.0))
+                view()
+                    .py(px(10.0))
                     .child(small("Click a root above to browse the live aP tree."))
             },
         ))
         .child(when(
             move || !store.fs_entries.with(Vec::is_empty),
             move || {
-                card().p(px(6.0)).gap(px(2.0)).child(each(
+                column().gap(px(1.0)).child(each(
                     move || store.fs_entries.get(),
                     |e: &FsEntry| e.path.clone(),
                     move |entry, _| {
@@ -272,9 +280,9 @@ fn files_explorer(store: Store) -> View {
         .child(when(
             move || store.fs_preview.get().is_some(),
             move || {
-                card()
-                    .p(px(10.0))
-                    .gap(px(6.0))
+                column()
+                    .gap(px(8.0))
+                    .child(divider_h())
                     .child(path(move || {
                         store
                             .fs_preview
@@ -290,8 +298,10 @@ fn files_explorer(store: Store) -> View {
                     }))
                     .child(
                         column()
-                            .p(px(8.0))
-                            .rounded(px(6.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(ink::line())
                             .bg(ink::well())
                             .shadow(sunken())
                             .child(mono(move || {

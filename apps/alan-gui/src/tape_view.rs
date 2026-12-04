@@ -5,8 +5,8 @@ use nsh_core::prelude::*;
 
 use crate::canvas::reading;
 use crate::components::{
-    MONO, Tone, body, button, caption, card, column, ink, mono, path, row, section, segment,
-    segmented_bar, small, sunken,
+    MONO, Tone, body, button, caption, column, divider_h, hairline, ink, mono, path, row, section,
+    segment, segmented_bar, small, sunken,
 };
 use crate::model::{TapeFrame, TapeKind};
 use crate::state::Store;
@@ -97,19 +97,25 @@ pub fn render(store: Store) -> View {
                 .map(|i| format!("{} · {}/machine/tape", i.label(), i.agent_path()))
                 .unwrap_or_default()
         }))
+        .child(divider_h())
         .child(when(
             move || frames().is_empty(),
             || {
-                card()
-                    .p(px(16.0))
+                view()
+                    .py(px(24.0))
                     .child(small("No matching tape frames recorded yet."))
             },
         ))
-        .child(each(
+        .child(column().gap(px(0.0)).child(each(
             frames,
             |f: &TapeFrame| (f.index, f.summary.len()),
-            move |frame, _| frame_card(frame.get(), expanded),
-        ));
+            move |frame, idx| {
+                column()
+                    .gap(px(0.0))
+                    .child(when(move || idx.get() > 0, hairline))
+                    .child(frame_row(frame.get(), expanded))
+            },
+        )));
 
     view()
         .flex()
@@ -119,7 +125,7 @@ pub fn render(store: Store) -> View {
         .child(scroll().flex_1().min_h(px(0.0)).child(reading(body)))
 }
 
-fn frame_card(frame: TapeFrame, expanded: Signal<Option<usize>>) -> View {
+fn frame_row(frame: TapeFrame, expanded: Signal<Option<usize>>) -> View {
     let idx = frame.index;
     let tag_color = match frame.kind {
         TapeKind::Input => ink::klein(),
@@ -130,7 +136,11 @@ fn frame_card(frame: TapeFrame, expanded: Signal<Option<usize>>) -> View {
     };
     let head = row()
         .gap(px(10.0))
+        .px(px(8.0))
+        .py(px(10.0))
+        .rounded(px(6.0))
         .cursor_pointer()
+        .hover(|s| s.bg(ink::hover()))
         .on_press(move || {
             tactile::play(tactile::Click::Toggle);
             expanded.update(|cur| {
@@ -177,8 +187,12 @@ fn frame_card(frame: TapeFrame, expanded: Signal<Option<usize>>) -> View {
         move || expanded.get() == Some(idx),
         move || {
             let box_view = column()
+                .ml(px(44.0))
+                .mb(px(10.0))
                 .p(px(10.0))
                 .rounded(px(8.0))
+                .border_1()
+                .border_color(ink::line())
                 .bg(ink::well())
                 .shadow(sunken())
                 .child(mono(payload.clone()));
@@ -186,5 +200,5 @@ fn frame_card(frame: TapeFrame, expanded: Signal<Option<usize>>) -> View {
         },
     );
 
-    card().p(px(12.0)).gap(px(8.0)).child(head).child(detail)
+    column().gap(px(0.0)).child(head).child(detail)
 }

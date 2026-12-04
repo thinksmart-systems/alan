@@ -5,15 +5,14 @@ use nsh_core::prelude::*;
 
 use crate::canvas::reading;
 use crate::components::{
-    MONO, Tone, body, button, caption, card, column, ink, list_row, mono, path, row, section,
-    small, status, sunken,
+    BtnSize, MONO, Tone, body, button_sized, caption, column, divider_h, hairline, ink, list_row,
+    mono, path, row, section, small, status, sunken,
 };
 use crate::model::{ProcessNode, RouteEdge};
 use crate::state::Store;
 
 pub fn render(store: Store) -> View {
-    let topology_card = card()
-        .p(px(14.0))
+    let topology_section = column()
         .gap(px(10.0))
         .child(
             row()
@@ -32,7 +31,7 @@ pub fn render(store: Store) -> View {
                 })
                 .rounded(px(10.0))
                 .border_1()
-                .border_color(ink::line())
+                .border_color(ink::line_strong())
                 .bg(ink::well())
                 .shadow(sunken())
                 .child(
@@ -53,85 +52,110 @@ pub fn render(store: Store) -> View {
     };
     let routes = move || store.focused().map(|i| i.snap.routes).unwrap_or_default();
 
-    let node_list = card()
-        .p(px(14.0))
-        .gap(px(8.0))
-        .child(section("Agent Processes"))
+    let node_section = column()
+        .gap(px(0.0))
+        .child(view().pb(px(8.0)).child(section("Agent Processes")))
+        .child(divider_h())
         .child(when(
             move || processes().is_empty(),
-            || small("Only the root process is visible right now."),
+            || {
+                view()
+                    .py(px(12.0))
+                    .child(small("Only the root process is visible right now."))
+            },
         ))
         .child(each(
             processes,
             |p: &ProcessNode| p.pid,
-            move |node, _| {
+            move |node, idx| {
                 let n = node.get();
                 let target_agent = n.agent_path.clone();
                 let target_click = target_agent.clone();
-                list_row(
-                    move || {
-                        store
-                            .focused()
-                            .is_some_and(|i| i.agent_path() == target_agent)
-                    },
-                    move || {
-                        if let Some(key) = store.focus.get_untracked() {
-                            store.focus_agent(&key, target_click.clone());
-                        }
-                    },
-                )
-                .flex_row()
-                .items_center()
-                .child(
-                    column()
-                        .gap(px(2.0))
-                        .child(
-                            row()
-                                .gap(px(8.0))
-                                .child(
-                                    body(format!("{} #{}", n.title, n.pid))
-                                        .font_weight(FontWeight::MEDIUM),
-                                )
-                                .child(status(move || n.status.clone())),
+                column()
+                    .gap(px(0.0))
+                    .child(when(move || idx.get() > 0, hairline))
+                    .child(
+                        list_row(
+                            move || {
+                                store
+                                    .focused()
+                                    .is_some_and(|i| i.agent_path() == target_agent)
+                            },
+                            move || {
+                                if let Some(key) = store.focus.get_untracked() {
+                                    store.focus_agent(&key, target_click.clone());
+                                }
+                            },
                         )
-                        .child(path(format!("{} · {}", n.agent_path, n.isolation))),
-                )
-                .child(view().flex_1())
-                .child(button("Dive in", Tone::Plain, move || {
-                    if let Some(key) = store.focus.get_untracked() {
-                        store.focus_agent(&key, n.agent_path.clone());
-                    }
-                }))
+                        .flex_row()
+                        .items_center()
+                        .py(px(10.0))
+                        .child(
+                            column()
+                                .gap(px(2.0))
+                                .child(
+                                    row()
+                                        .gap(px(8.0))
+                                        .child(
+                                            body(format!("{} #{}", n.title, n.pid))
+                                                .font_weight(FontWeight::MEDIUM),
+                                        )
+                                        .child(status(move || n.status.clone())),
+                                )
+                                .child(path(format!("{} · {}", n.agent_path, n.isolation))),
+                        )
+                        .child(view().flex_1())
+                        .child(button_sized(
+                            "Dive in",
+                            Tone::Plain,
+                            BtnSize::Xs,
+                            move || {
+                                if let Some(key) = store.focus.get_untracked() {
+                                    store.focus_agent(&key, n.agent_path.clone());
+                                }
+                            },
+                        )),
+                    )
             },
         ));
 
-    let route_list = card()
-        .p(px(14.0))
-        .gap(px(8.0))
-        .child(section("Route Log"))
+    let route_section = column()
+        .gap(px(0.0))
+        .child(view().pb(px(8.0)).child(section("Route Log")))
+        .child(divider_h())
         .child(when(
             move || routes().is_empty(),
-            || small("No /mnt/route/log handoffs recorded in this session."),
+            || {
+                view().py(px(12.0)).child(small(
+                    "No /mnt/route/log handoffs recorded in this session.",
+                ))
+            },
         ))
         .child(each(
             routes,
             |r: &RouteEdge| format!("{}:{}:{}", r.from, r.to, r.label),
-            |edge, _| {
+            |edge, idx| {
                 let e = edge.get();
-                row()
-                    .gap(px(8.0))
-                    .child(mono(format!("{} → {}", e.from, e.to)))
-                    .child(view().flex_1())
-                    .child(small(e.label))
+                column()
+                    .gap(px(0.0))
+                    .child(when(move || idx.get() > 0, hairline))
+                    .child(
+                        row()
+                            .py(px(9.0))
+                            .gap(px(8.0))
+                            .child(mono(format!("{} → {}", e.from, e.to)))
+                            .child(view().flex_1())
+                            .child(small(e.label)),
+                    )
             },
         ));
 
     let body_view = column()
-        .gap(px(14.0))
+        .gap(px(22.0))
         .py(px(22.0))
-        .child(topology_card)
-        .child(node_list)
-        .child(route_list);
+        .child(topology_section)
+        .child(node_section)
+        .child(route_section);
 
     view()
         .flex()

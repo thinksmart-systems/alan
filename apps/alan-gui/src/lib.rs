@@ -182,27 +182,61 @@ pub fn App() -> impl IntoElement {
                         .flex_row()
                         .flex_1()
                         .min_h(px(0.0))
-                        .child(rail::render(store))
-                        .child(divider_v())
-                        .child(
-                            view()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .min_h(px(0.0))
-                                .child(desk::layer())
-                                .child(canvas::render(store)),
-                        )
                         .child(when(
-                            move || store.xray_open.get(),
+                            move || !store.settings_open.get(),
                             move || {
                                 view()
                                     .flex()
                                     .flex_row()
-                                    .h_full()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .min_h(px(0.0))
+                                    .child(rail::render(store))
                                     .child(divider_v())
-                                    .child(inspector::render(store))
+                                    .child(
+                                        view()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .min_h(px(0.0))
+                                            .child(desk::layer())
+                                            .child(canvas::render(store)),
+                                    )
+                                    .child(when(
+                                        move || store.xray_open.get(),
+                                        move || {
+                                            view()
+                                                .flex()
+                                                .flex_row()
+                                                .h_full()
+                                                .child(divider_v())
+                                                .child(inspector::render(store))
+                                        },
+                                    ))
+                            },
+                        ))
+                        .child(when(
+                            move || store.settings_open.get(),
+                            move || {
+                                view()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .min_h(px(0.0))
+                                    .child(settings::render_rail(store))
+                                    .child(divider_v())
+                                    .child(
+                                        view()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .min_h(px(0.0))
+                                            .child(desk::layer())
+                                            .child(settings::render_page(store)),
+                                    )
                             },
                         ))
                         .child(when(
@@ -238,10 +272,6 @@ pub fn App() -> impl IntoElement {
                         .child(when(
                             move || store.confirm_quit.get(),
                             move || confirm_quit_modal(store),
-                        ))
-                        .child(when(
-                            move || store.settings_open.get(),
-                            move || settings::render(store),
                         )),
                 )
                 .child(divider_h())
@@ -551,7 +581,13 @@ fn shortcuts(store: Store) {
         store.palette_open.update(|open| *open = !*open)
     });
     on_key("mod+o", move |_| store.pick_project());
-    on_key("mod+,", move |_| store.open_settings());
+    on_key("mod+,", move |_| {
+        if store.settings_open.get_untracked() {
+            store.settings_open.set(false);
+        } else {
+            store.open_settings();
+        }
+    });
     on_key("mod+i", move |_| {
         store.xray_open.update(|open| *open = !*open)
     });
@@ -631,6 +667,9 @@ fn title(store: Store) -> View {
                 )
                 .child(
                     text(move || {
+                        if store.settings_open.get() {
+                            return "settings & extensions".to_string();
+                        }
                         let n = store.instances.with(Vec::len);
                         match n {
                             0 => "alan9 workbench".to_string(),

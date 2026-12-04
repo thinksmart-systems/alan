@@ -212,6 +212,11 @@ pub fn divider_h_inset() -> View {
     view().w_full().px(px(12.0)).child(divider_h())
 }
 
+/// Delicate single-pixel paper rule for separating rows within an unboxed ledger or section.
+pub fn hairline() -> View {
+    view().w_full().h(px(1.0)).bg(hexa(0x2a201014))
+}
+
 /// Two-tone vertical engraved divider for pane splits (rail / stage / drawer).
 pub fn divider_v() -> View {
     view()

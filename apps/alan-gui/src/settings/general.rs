@@ -1,140 +1,177 @@
-//! General & Sound preferences: mechanical acoustics, bundled CLI health, and defaults.
+//! General & Sound preferences: mechanical acoustics, bundled CLI health, and launch defaults.
 
 use std::path::PathBuf;
 
 use nsh_core::prelude::*;
 
 use crate::components::{
-    Tone, body, button, card, column, divider_h, path, row, section, segment, segmented_bar, small,
+    BtnSize, Tone, button_sized, column, hairline, path, row, segment, segmented_bar, small,
 };
 use crate::host_runner::{LaunchMode, Posture, resolve_alan_bin};
 use crate::state::Store;
 use crate::tactile;
 
-pub fn render(store: Store) -> View {
-    let sound_card = card()
-        .p(px(14.0))
-        .gap(px(10.0))
-        .child(section("Tactile Acoustics & Motion"))
-        .child(divider_h())
-        .child(
-            row()
-                .gap(px(8.0))
-                .child(body("Mechanical click sound (buttons & toggles)"))
-                .child(view().flex_1())
-                .child(button("Test click", Tone::Plain, move || {
-                    tactile::play(tactile::Click::Confirm);
-                }))
-                .child(button(
-                    move || {
-                        if store.sound_enabled.get() {
-                            "Enabled (Mute)"
-                        } else {
-                            "Muted (Enable)"
-                        }
-                    },
-                    Tone::Primary,
-                    move || store.toggle_sound(),
-                )),
-        )
-        .child(small(move || {
-            if reduce_motion() {
-                "macOS Reduce Motion is active: animations automatically use a 150ms fade."
-            } else {
-                "Continuity motion active: 100-220ms compositor transforms with Force Touch haptics."
-            }
-        }));
+use super::{page_header, page_shell, section_head, setting_row, status_pill};
 
-    let resolved_cli = resolve_alan_bin()
+pub fn render(store: Store) -> View {
+    let resolved_cli = resolve_alan_bin();
+    let resolved_ok = resolved_cli.is_some();
+    let resolved_text = resolved_cli
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| {
-            "Not found (bundle Alan.app/Contents/MacOS/alan or install via scripts/install-app.sh)"
-                .into()
+            "Not found (bundle Alan.app/Contents/MacOS/alan or run scripts/install-app.sh)".into()
         });
-    let local_bin_status = std::env::var_os("HOME")
+
+    let local_bin = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .map(|h| h.join(".local/bin/alan"))
-        .map(|p| match std::fs::symlink_metadata(&p) {
-            Ok(_) => format!("{} (present)", p.display()),
-            Err(_) => format!(
-                "{} (not linked yet — run scripts/install-app.sh)",
-                p.display()
-            ),
+        .map(|h| h.join(".local/bin/alan"));
+    let symlink_ok = local_bin
+        .as_ref()
+        .is_some_and(|p| std::fs::symlink_metadata(p).is_ok());
+    let symlink_text = local_bin
+        .map(|p| {
+            if symlink_ok {
+                format!("{} (linked)", p.display())
+            } else {
+                format!("{} (run scripts/install-app.sh to link)", p.display())
+            }
         })
         .unwrap_or_else(|| "HOME unset".into());
 
-    let cli_card = card()
-        .p(px(14.0))
-        .gap(px(6.0))
-        .child(section("CLI & App Installation"))
-        .child(divider_h())
-        .child(small(
-            "Resolved alan CLI binary used for managed hosts, Quartermaster, routing, and memory:",
-        ))
-        .child(path(resolved_cli))
-        .child(small("User PATH symlink:"))
-        .child(path(local_bin_status));
+    let reduced = reduce_motion();
 
-    let defaults_card = card()
-        .p(px(14.0))
-        .gap(px(10.0))
-        .child(section("Default Project Launch"))
-        .child(divider_h())
-        .child(
+    let feedback_group = column()
+        .gap(px(0.0))
+        .child(section_head("Feedback & Motion", None))
+        .child(setting_row(
+            "Mechanical click sound",
+            "Subtle 18ms Macintosh acoustic click on keycaps & toggles",
             row()
                 .gap(px(8.0))
-                .child(small("Session mode"))
-                .child(view().flex_1())
+                .child(button_sized("Test", Tone::Plain, BtnSize::Xs, move || {
+                    tactile::play(tactile::Click::Confirm);
+                }))
                 .child(
                     segmented_bar()
                         .child(segment(
-                            "Resume",
-                            move || store.default_mode.get() == LaunchMode::Resume,
-                            move || store.default_mode.set(LaunchMode::Resume),
+                            "On",
+                            move || store.sound_enabled.get(),
+                            move || {
+                                if !store.sound_enabled.get_untracked() {
+                                    store.toggle_sound();
+                                }
+                            },
                         ))
                         .child(segment(
-                            "Fresh",
-                            move || store.default_mode.get() == LaunchMode::Fresh,
-                            move || store.default_mode.set(LaunchMode::Fresh),
+                            "Muted",
+                            move || !store.sound_enabled.get(),
+                            move || {
+                                if store.sound_enabled.get_untracked() {
+                                    store.toggle_sound();
+                                }
+                            },
                         )),
                 ),
+        ))
+        .child(hairline())
+        .child(setting_row(
+            "Continuity motion & haptics",
+            if reduced {
+                "macOS Reduce Motion is active — using crisp 150ms crossfades."
+            } else {
+                "100–220ms GPU transform glides paired with Force Touch haptics."
+            },
+            status_pill(if reduced { "Reduced" } else { "Active" }, !reduced),
+        ));
+
+    let defaults_group = column()
+        .gap(px(0.0))
+        .child(section_head("Default Project Launch", None))
+        .child(setting_row(
+            "Session mode",
+            "Default launch behavior when opening a project folder",
+            segmented_bar()
+                .child(segment(
+                    "Resume",
+                    move || store.default_mode.get() == LaunchMode::Resume,
+                    move || store.default_mode.set(LaunchMode::Resume),
+                ))
+                .child(segment(
+                    "Fresh",
+                    move || store.default_mode.get() == LaunchMode::Fresh,
+                    move || store.default_mode.set(LaunchMode::Fresh),
+                )),
+        ))
+        .child(hairline())
+        .child(setting_row(
+            "Trust posture",
+            "Governance policy applied to newly opened app-hosted projects",
+            segmented_bar()
+                .child(segment(
+                    "Governed",
+                    move || store.default_posture.get() == Posture::Governed,
+                    move || store.default_posture.set(Posture::Governed),
+                ))
+                .child(segment(
+                    "Smart",
+                    move || store.default_posture.get() == Posture::Smart,
+                    move || store.default_posture.set(Posture::Smart),
+                ))
+                .child(segment(
+                    "Trusted",
+                    move || store.default_posture.get() == Posture::Trusted,
+                    move || store.default_posture.set(Posture::Trusted),
+                )),
+        ));
+
+    let cli_group = column()
+        .gap(px(0.0))
+        .child(section_head("CLI & Installation", None))
+        .child(
+            row()
+                .py(px(14.0))
+                .gap(px(18.0))
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(3.0))
+                        .child(small("Bundled alan CLI").font_weight(FontWeight::MEDIUM))
+                        .child(path(resolved_text)),
+                )
+                .child(status_pill(
+                    if resolved_ok { "Ready" } else { "Missing" },
+                    resolved_ok,
+                )),
         )
+        .child(hairline())
         .child(
             row()
-                .gap(px(8.0))
-                .child(small("Trust posture"))
-                .child(view().flex_1())
+                .py(px(14.0))
+                .gap(px(18.0))
                 .child(
-                    segmented_bar()
-                        .child(segment(
-                            "Governed",
-                            move || store.default_posture.get() == Posture::Governed,
-                            move || store.default_posture.set(Posture::Governed),
-                        ))
-                        .child(segment(
-                            "Smart",
-                            move || store.default_posture.get() == Posture::Smart,
-                            move || store.default_posture.set(Posture::Smart),
-                        ))
-                        .child(segment(
-                            "Trusted",
-                            move || store.default_posture.get() == Posture::Trusted,
-                            move || store.default_posture.set(Posture::Trusted),
-                        )),
-                ),
+                    column()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(3.0))
+                        .child(small("Terminal PATH symlink").font_weight(FontWeight::MEDIUM))
+                        .child(path(symlink_text)),
+                )
+                .child(status_pill(
+                    if symlink_ok { "Linked" } else { "Not linked" },
+                    symlink_ok,
+                )),
         );
 
-    let body_view = column()
-        .gap(px(12.0))
-        .p(px(18.0))
-        .child(sound_card)
-        .child(cli_card)
-        .child(defaults_card);
-
-    view()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .child(scroll().flex_1().min_h(px(0.0)).child(body_view))
+    page_shell(
+        column()
+            .child(page_header(
+                "General & Sound",
+                "Tactile acoustics, motion preferences, launch posture, and bundled CLI paths.",
+                view(),
+            ))
+            .child(feedback_group)
+            .child(defaults_group)
+            .child(cli_group),
+    )
 }

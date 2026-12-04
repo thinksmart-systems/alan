@@ -129,10 +129,17 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
 
 fn run(store: Store, command: &Command) {
     match command {
-        Command::OpenProject => store.pick_project(),
+        Command::OpenProject => {
+            store.settings_open.set(false);
+            store.pick_project();
+        }
         Command::OpenSettings => store.open_settings(),
-        Command::Focus(key) => store.focus.set(Some(key.clone())),
+        Command::Focus(key) => {
+            store.settings_open.set(false);
+            store.focus.set(Some(key.clone()));
+        }
         Command::Attach(boot) => {
+            store.settings_open.set(false);
             let candidate = store
                 .candidates
                 .with_untracked(|l| l.iter().find(|c| &c.status.boot_id == boot).cloned());
@@ -140,9 +147,18 @@ fn run(store: Store, command: &Command) {
                 store.attach(candidate);
             }
         }
-        Command::Scan => store.scan(),
-        Command::Stage(tab) => store.stage_tab.set(*tab),
-        Command::ToggleXRay => store.xray_open.update(|open| *open = !*open),
+        Command::Scan => {
+            store.settings_open.set(false);
+            store.scan();
+        }
+        Command::Stage(tab) => {
+            store.settings_open.set(false);
+            store.stage_tab.set(*tab);
+        }
+        Command::ToggleXRay => {
+            store.settings_open.set(false);
+            store.xray_open.update(|open| *open = !*open);
+        }
         Command::ToggleMountFinder => {
             if let Some(key) = store.focus.get_untracked() {
                 store.toggle_finder_mount(&key);
