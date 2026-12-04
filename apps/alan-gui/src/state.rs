@@ -712,28 +712,27 @@ impl Store {
         }
     }
 
+    fn matched_project_for_instance(
+        &self,
+        key: &str,
+    ) -> Option<crate::cli_bridge::ProjectRecordDto> {
+        self.instances.with_untracked(|list| {
+            self.projects.with_untracked(|projects| {
+                matched_project_for_instance_in(list, projects, key).cloned()
+            })
+        })
+    }
+
     pub fn select_instance(&self, key: &str) {
         self.settings_open.set(false);
         self.focus.set(Some(key.to_string()));
         self.project_inbox.set(None);
-        let dir = self.instances.with_untracked(|list| {
-            list.iter()
-                .find(|i| i.key() == key)
-                .and_then(|i| i.project_dir.clone())
-        });
-        if let Some(dir) = dir {
-            let matched = self.projects.with_untracked(|list| {
-                list.iter()
-                    .find(|p| same_dir(&p.canonical_root_path, &dir))
-                    .cloned()
-            });
-            if let Some(p) = matched {
-                self.selected_project.set(Some(p.project_key));
-                self.refresh_project_inbox(p.canonical_root_path);
-                return;
-            }
+        if let Some(p) = self.matched_project_for_instance(key) {
+            self.selected_project.set(Some(p.project_key));
+            self.refresh_project_inbox(p.canonical_root_path);
+        } else {
+            self.selected_project.set(None);
         }
-        self.selected_project.set(None);
     }
 
     pub fn wake_selected_project(&self) {
@@ -804,7 +803,21 @@ impl Store {
     }
 
     pub fn focus_agent(&self, key: &str, agent: String) {
-        self.focus.set(Some(key.to_string()));
+        let expected_project = self
+            .matched_project_for_instance(key)
+            .map(|p| p.project_key);
+        let focus = self.focus.get_untracked();
+        let selected = self.selected_project.get_untracked();
+        if should_sync_instance_for_focus(
+            focus.as_deref(),
+            selected.as_deref(),
+            key,
+            expected_project.as_deref(),
+        ) {
+            self.select_instance(key);
+        } else {
+            self.settings_open.set(false);
+        }
         let mut next_epoch = None;
         self.edit(key, |i| next_epoch = i.select_agent(agent.clone()));
         if let Some(epoch) = next_epoch {
@@ -1054,6 +1067,29 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
     }
+}
+
+fn matched_project_for_instance_in<'a>(
+    instances: &[Instance],
+    projects: &'a [crate::cli_bridge::ProjectRecordDto],
+    key: &str,
+) -> Option<&'a crate::cli_bridge::ProjectRecordDto> {
+    let dir = instances
+        .iter()
+        .find(|i| i.key() == key)
+        .and_then(|i| i.project_dir.as_ref())?;
+    projects
+        .iter()
+        .find(|p| same_dir(&p.canonical_root_path, dir))
+}
+
+fn should_sync_instance_for_focus(
+    current_focus: Option<&str>,
+    selected_project: Option<&str>,
+    target_key: &str,
+    expected_project: Option<&str>,
+) -> bool {
+    current_focus != Some(target_key) || selected_project != expected_project
 }
 
 fn enqueue_wake_prompt(
@@ -1335,5 +1371,70 @@ mod tests {
             merge_restored_draft("typing", &[("p1".into(), false)]),
             "p1\n\ntyping"
         );
+    }
+
+    #[test]
+    fn focus_agent_syncs_instance_and_project_selection() {
+        let mut inst_a = instance("aaaaaaaa-1", Link::Live, 0);
+        inst_a.project_dir = Some(PathBuf::from("/tmp/proj-a"));
+        let mut inst_b = instance("bbbbbbbb-1", Link::Live, 0);
+        inst_b.project_dir = Some(PathBuf::from("/tmp/proj-b"));
+        let inst_adhoc = instance("cccccccc-1", Link::Live, 0);
+
+        let projects = vec![
+            crate::cli_bridge::ProjectRecordDto {
+                project_key: "proj-a".into(),
+                canonical_root_path: PathBuf::from("/tmp/proj-a"),
+                grant_ref: None,
+                counts: crate::cli_bridge::ProjectCountsDto::default(),
+                active_non_archived: 0,
+                unread_inbox_count: 0,
+                streams: Vec::new(),
+            },
+            crate::cli_bridge::ProjectRecordDto {
+                project_key: "proj-b".into(),
+                canonical_root_path: PathBuf::from("/tmp/proj-b"),
+                grant_ref: None,
+                counts: crate::cli_bridge::ProjectCountsDto::default(),
+                active_non_archived: 0,
+                unread_inbox_count: 0,
+                streams: Vec::new(),
+            },
+        ];
+
+        let instances = vec![inst_a, inst_b, inst_adhoc];
+        let matched_b = matched_project_for_instance_in(&instances, &projects, "bbbbbbbb-1")
+            .map(|p| p.project_key.as_str());
+        assert_eq!(matched_b, Some("proj-b"));
+        assert!(matched_project_for_instance_in(&instances, &projects, "cccccccc-1").is_none());
+
+        // Switching across instances A -> B must synchronize selection and inbox.
+        assert!(should_sync_instance_for_focus(
+            Some("aaaaaaaa-1"),
+            Some("proj-a"),
+            "bbbbbbbb-1",
+            matched_b,
+        ));
+        // Switching agents inside the already-synchronized instance must not clear inbox.
+        assert!(!should_sync_instance_for_focus(
+            Some("bbbbbbbb-1"),
+            Some("proj-b"),
+            "bbbbbbbb-1",
+            matched_b,
+        ));
+        // Desynced project for the active instance must resynchronize.
+        assert!(should_sync_instance_for_focus(
+            Some("bbbbbbbb-1"),
+            Some("proj-a"),
+            "bbbbbbbb-1",
+            matched_b,
+        ));
+        // Ad-hoc instance with no project must clear stale selected_project.
+        assert!(should_sync_instance_for_focus(
+            Some("cccccccc-1"),
+            Some("proj-a"),
+            "cccccccc-1",
+            None,
+        ));
     }
 }
