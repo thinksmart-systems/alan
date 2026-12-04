@@ -20,8 +20,8 @@ use crate::discovery::{Candidate, HOST_DIR, parse_status};
 use crate::model::{
     ActionReceipt, Activity, BranchInfo, Budget, FsEntry, FsPreview, MAX_ACTIONS, MAX_MESSAGES,
     Message, PendingRequest, PlanStep, ProcessNode, RouteEdge, RuntimeNotice, TapeFrame, Usage,
-    parse_budget, parse_notice, parse_plan, parse_route_log, parse_tape, parse_tape_frames,
-    parse_usage,
+    parse_branch_record, parse_budget, parse_notice, parse_plan, parse_route_log, parse_tape,
+    parse_tape_frames, parse_usage,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -226,30 +226,44 @@ impl Session {
     }
 
     async fn branches(&self) -> Vec<BranchInfo> {
-        let Ok(entries) = self.shell.ls("/mnt/branch").await else {
+        let Ok(entries) = self.shell.ls("/mnt/branch/branches").await else {
             return Vec::new();
         };
-        entries
-            .into_iter()
-            .filter(|e| !e.trim().is_empty())
+        let mut out = Vec::new();
+        for id in entries
+            .iter()
+            .map(|e| e.trim())
+            .filter(|e| !e.is_empty())
             .take(16)
-            .map(|name| BranchInfo {
-                name: name.trim().to_string(),
-                status: "active".into(),
-            })
-            .collect()
+        {
+            if let Ok(bytes) = self.shell.cat(&format!("/mnt/branch/branches/{id}")).await {
+                out.push(parse_branch_record(id, &bytes));
+            }
+        }
+        out
     }
 
     async fn llm_summary(&self) -> Vec<String> {
-        let Ok(entries) = self.shell.ls("/mnt/llm").await else {
-            return Vec::new();
-        };
-        entries
-            .into_iter()
-            .map(|e| e.trim().to_string())
-            .filter(|e| !e.is_empty())
-            .take(16)
-            .collect()
+        let mut summary = Vec::new();
+        for (dir, label) in [
+            ("/mnt/llm/accounts", "accounts"),
+            ("/mnt/llm/pools", "pools"),
+            ("/mnt/llm/connections", "connections"),
+        ] {
+            let Ok(entries) = self.shell.ls(dir).await else {
+                continue;
+            };
+            let names: Vec<String> = entries
+                .into_iter()
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .take(8)
+                .collect();
+            if !names.is_empty() {
+                summary.push(format!("{label}: {}", names.join(", ")));
+            }
+        }
+        summary
     }
 
     /// Bounded read-only directory listing for the Namespace `Files` browser.

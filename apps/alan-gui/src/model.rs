@@ -573,6 +573,32 @@ pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
     frames
 }
 
+/// Parse one `BranchRecord` file at `/mnt/branch/branches/<id>`.
+pub fn parse_branch_record(fallback_id: &str, bytes: &[u8]) -> BranchInfo {
+    let fallback = fallback_id.trim();
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+        return BranchInfo {
+            name: fallback.to_string(),
+            status: "unknown".into(),
+        };
+    };
+    let name = v
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string();
+    let status = v
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    BranchInfo { name, status }
+}
+
 /// Recent cross-agent handoff decisions from `/mnt/route/log`.
 pub fn parse_route_log(bytes: &[u8], limit: usize) -> Vec<RouteEdge> {
     let text = String::from_utf8_lossy(bytes);
@@ -581,20 +607,25 @@ pub fn parse_route_log(bytes: &[u8], limit: usize) -> Vec<RouteEdge> {
         .filter(|l| !l.trim().is_empty())
         .map(|line| {
             if let Ok(v) = serde_json::from_str::<Value>(line) {
+                let msg = v.get("message");
                 let to = v
                     .get("port")
                     .or_else(|| v.get("to"))
                     .and_then(Value::as_str)
                     .unwrap_or("root")
                     .to_string();
-                let from = v
-                    .get("from")
+                let from = msg
+                    .and_then(|m| m.get("source_stream"))
+                    .or_else(|| v.get("from"))
                     .or_else(|| v.get("source"))
+                    .or_else(|| v.get("rule"))
                     .and_then(Value::as_str)
                     .unwrap_or("root")
                     .to_string();
-                let label = v
-                    .get("message_type")
+                let label = msg
+                    .and_then(|m| m.get("kind"))
+                    .or_else(|| v.get("rule"))
+                    .or_else(|| v.get("message_type"))
                     .or_else(|| v.get("kind"))
                     .or_else(|| v.get("reason"))
                     .and_then(Value::as_str)
@@ -780,10 +811,32 @@ not json
         assert_eq!(frames[2].checkpoint_id.as_deref(), Some("cp-4"));
 
         let routes = parse_route_log(
-            br#"{"from":"root","port":"worker-42","message_type":"handoff"}"#,
+            br#"{"from":"root","port":"worker-42","message_type":"handoff"}
+{"version":1,"port":"root","rule":"50-workstream-handoff-result","message":{"kind":"handoff_result","source_stream":"worker-1"}}"#,
             10,
         );
-        assert_eq!(routes.len(), 1);
+        assert_eq!(routes.len(), 2);
         assert_eq!(routes[0].to, "worker-42");
+        assert_eq!(routes[1].from, "worker-1");
+        assert_eq!(routes[1].to, "root");
+        assert_eq!(routes[1].label, "handoff_result");
+    }
+
+    #[test]
+    fn branch_record_parses_published_status_and_id() {
+        let selected = parse_branch_record(
+            "cand-1",
+            br#"{"version":1,"id":"cand-1","root":"abc","status":"selected"}"#,
+        );
+        assert_eq!(selected.name, "cand-1");
+        assert_eq!(selected.status, "selected");
+
+        let active = parse_branch_record("cand-2", br#"{"status":"active"}"#);
+        assert_eq!(active.name, "cand-2");
+        assert_eq!(active.status, "active");
+
+        let invalid = parse_branch_record("cand-3", b"");
+        assert_eq!(invalid.name, "cand-3");
+        assert_eq!(invalid.status, "unknown");
     }
 }

@@ -354,7 +354,11 @@ fn xray_lines(store: Store) -> Vec<(String, String, String)> {
     let Some(i) = store.focused() else {
         return Vec::new();
     };
-    let agent = i.agent_path();
+    let agent = if i.snap.agent.is_empty() {
+        i.agent_path()
+    } else {
+        i.snap.agent.clone()
+    };
     let mut rows = vec![
         (
             "Agent Process".into(),
@@ -364,8 +368,13 @@ fn xray_lines(store: Store) -> Vec<(String, String, String)> {
         (
             "Queue".into(),
             format!(
-                "{} queued{}",
+                "{} queued{}{}",
                 i.snap.queue_pending,
+                if i.snap.queue_paused {
+                    " · paused"
+                } else {
+                    ""
+                },
                 if i.snap.housekeeping {
                     " · updating memory"
                 } else {
@@ -383,7 +392,7 @@ fn xray_lines(store: Store) -> Vec<(String, String, String)> {
             .map(|b| format!("{} ({})", b.name, b.status))
             .collect::<Vec<_>>()
             .join("\n");
-        rows.push(("CoW Branches".into(), names, "/mnt/branch".into()));
+        rows.push(("CoW Branches".into(), names, "/mnt/branch/branches".into()));
     }
     if !i.snap.llm_summary.is_empty() {
         rows.push((
