@@ -11,6 +11,7 @@ use crate::tactile;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     OpenProject,
+    OpenSettings,
     Focus(String),
     Attach(String),
     Scan,
@@ -79,6 +80,11 @@ pub fn items(store: Store) -> Vec<Item> {
         command: Command::ToggleXRay,
     });
     out.push(Item {
+        label: "Open Settings & Extensions".into(),
+        hint: "⌘,".into(),
+        command: Command::OpenSettings,
+    });
+    out.push(Item {
         label: if store.sound_enabled.get_untracked() {
             "Mute click sound".into()
         } else {
@@ -122,6 +128,7 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
 fn run(store: Store, command: &Command) {
     match command {
         Command::OpenProject => store.pick_project(),
+        Command::OpenSettings => store.open_settings(),
         Command::Focus(key) => store.focus.set(Some(key.clone())),
         Command::Attach(boot) => {
             let candidate = store

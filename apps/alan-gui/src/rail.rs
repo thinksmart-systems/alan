@@ -57,20 +57,12 @@ fn settings_trigger(store: Store) -> View {
         .border_t_1()
         .border_color(ink::line())
         .child(
-            list_row(
-                || false,
-                move || {
-                    store.toast.set(Some((
-                        "Settings & Extensions Hub arrives in Milestone 3 (⌘,)".into(),
-                        true,
-                    )));
-                },
-            )
-            .flex_row()
-            .items_center()
-            .child(small("Settings & Extensions"))
-            .child(view().flex_1())
-            .child(kbd("⌘,")),
+            list_row(|| false, move || store.open_settings())
+                .flex_row()
+                .items_center()
+                .child(small("Settings & Extensions"))
+                .child(view().flex_1())
+                .child(kbd("⌘,")),
         )
 }
 

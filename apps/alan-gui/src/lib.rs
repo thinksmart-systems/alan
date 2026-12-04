@@ -10,6 +10,7 @@
 //! single accent.
 
 mod canvas;
+pub mod cli_bridge;
 pub mod client;
 mod components;
 mod desk;
@@ -20,6 +21,7 @@ mod inspector;
 pub mod model;
 mod palette;
 mod rail;
+mod settings;
 mod state;
 pub mod tactile;
 mod tape_view;
@@ -46,6 +48,19 @@ static LAUNCH_ATTACH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceL
 static LAUNCH_OPEN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static LAUNCH_STAGE: std::sync::OnceLock<state::StageTab> = std::sync::OnceLock::new();
 static LAUNCH_DRAWER: std::sync::OnceLock<state::DrawerTab> = std::sync::OnceLock::new();
+static LAUNCH_SETTINGS: std::sync::OnceLock<state::SettingsTab> = std::sync::OnceLock::new();
+
+/// Explicit launch-time Settings Hub tab (`--settings mcp|routing|skills|memory|general`).
+pub fn settings_on_launch(tab: &str) {
+    let parsed = match tab.trim().to_ascii_lowercase().as_str() {
+        "routing" => state::SettingsTab::Routing,
+        "skills" => state::SettingsTab::Skills,
+        "memory" => state::SettingsTab::Memory,
+        "general" => state::SettingsTab::General,
+        _ => state::SettingsTab::Mcp,
+    };
+    let _ = LAUNCH_SETTINGS.set(parsed);
+}
 
 /// Explicit launch-time selection (`alan-gui --attach <runtime-dir>`), the GUI
 /// counterpart of `alan attach --runtime-dir`. Never inferred.
@@ -119,6 +134,9 @@ pub fn App() -> impl IntoElement {
     if let Some(drawer) = LAUNCH_DRAWER.get().copied() {
         store.drawer_tab.set(drawer);
         store.xray_open.set(true);
+    }
+    if let Some(tab) = LAUNCH_SETTINGS.get().copied() {
+        store.open_settings_tab(tab);
     }
     effect(move || {
         if store.drawer_tab.get() == state::DrawerTab::Files
@@ -210,6 +228,10 @@ pub fn App() -> impl IntoElement {
                         .child(when(
                             move || store.confirm_quit.get(),
                             move || confirm_quit_modal(store),
+                        ))
+                        .child(when(
+                            move || store.settings_open.get(),
+                            move || settings::render(store),
                         )),
                 )
                 .child(status_line(store))
@@ -460,12 +482,7 @@ fn shortcuts(store: Store) {
         store.palette_open.update(|open| *open = !*open)
     });
     on_key("mod+o", move |_| store.pick_project());
-    on_key("mod+,", move |_| {
-        store.toast.set(Some((
-            "Settings & Extensions Hub arrives in Milestone 3".into(),
-            true,
-        )));
-    });
+    on_key("mod+,", move |_| store.open_settings());
     on_key("mod+i", move |_| {
         store.xray_open.update(|open| *open = !*open)
     });
@@ -509,6 +526,8 @@ fn shortcuts(store: Store) {
         if store.confirm_quit.get_untracked() {
             store.confirm_quit.set(false);
             cancel_quit_request();
+        } else if store.settings_open.get_untracked() {
+            store.settings_open.set(false);
         } else if store.open_prompt.get_untracked().is_some() {
             store.open_prompt.set(None);
         } else if store.palette_open.get_untracked() {

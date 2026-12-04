@@ -8,6 +8,11 @@ use std::path::PathBuf;
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 
+use crate::cli_bridge::{
+    MemoryListReport, MemoryShowReport, PackageEntry, RoutingOverview, disable_package_sync,
+    enable_package_sync, install_mcp_json_sync, list_memory_sync, list_packages_sync,
+    load_routing_sync, show_memory_sync, uninstall_package_sync,
+};
 use crate::client::Snapshot;
 use crate::discovery::{Candidate, attach_command, discover, search_roots};
 use crate::host_runner::{LaunchMode, ManagedHost, Posture, ReifiedMount};
@@ -28,6 +33,16 @@ pub enum DrawerTab {
     #[default]
     Overview,
     Files,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Mcp,
+    Routing,
+    Skills,
+    Memory,
+    General,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +136,16 @@ pub struct Store {
     pub fs_preview: Signal<Option<FsPreview>>,
     /// Live `alan ns reify` Finder mount paths keyed by instance boot_id.
     pub mounted_paths: Signal<HashMap<Key, PathBuf>>,
+    /// Dedicated Settings & Extensions Hub (`⌘,`).
+    pub settings_open: Signal<bool>,
+    pub settings_tab: Signal<SettingsTab>,
+    pub packages: Signal<Vec<PackageEntry>>,
+    pub routing: Signal<Option<RoutingOverview>>,
+    pub memory_list: Signal<MemoryListReport>,
+    pub memory_show: Signal<Option<MemoryShowReport>>,
+    pub cli_busy: Signal<bool>,
+    pub default_mode: Signal<LaunchMode>,
+    pub default_posture: Signal<Posture>,
     bridge: Stored<Option<Bridge>>,
     managed_hosts: Stored<HashMap<Key, ManagedHost>>,
     reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
@@ -150,6 +175,15 @@ impl Store {
             fs_entries: signal(Vec::new()),
             fs_preview: signal(None),
             mounted_paths: signal(HashMap::new()),
+            settings_open: signal(false),
+            settings_tab: signal(SettingsTab::Mcp),
+            packages: signal(Vec::new()),
+            routing: signal(None),
+            memory_list: signal(MemoryListReport::default()),
+            memory_show: signal(None),
+            cli_busy: signal(false),
+            default_mode: signal(LaunchMode::Resume),
+            default_posture: signal(Posture::Governed),
             bridge: stored(None),
             managed_hosts: stored(HashMap::new()),
             reified_mounts: stored(HashMap::new()),
@@ -251,9 +285,9 @@ impl Store {
                 if let Ok(Some(mut paths)) = pick_paths(dialog).await
                     && let Some(dir) = paths.pop()
                 {
-                    store
-                        .open_prompt
-                        .set(Some((dir, LaunchMode::Resume, Posture::Governed)));
+                    let mode = store.default_mode.get_untracked();
+                    let posture = store.default_posture.get_untracked();
+                    store.open_prompt.set(Some((dir, mode, posture)));
                 }
             }));
         });
@@ -474,6 +508,162 @@ impl Store {
             return;
         };
         self.send(Intent::Rollback { key, turns });
+    }
+
+    pub fn open_settings(&self) {
+        let tab = self.settings_tab.get_untracked();
+        self.open_settings_tab(tab);
+    }
+
+    pub fn open_settings_tab(&self, tab: SettingsTab) {
+        self.settings_tab.set(tab);
+        self.settings_open.set(true);
+        match tab {
+            SettingsTab::Mcp | SettingsTab::Skills => self.refresh_packages(),
+            SettingsTab::Routing => self.refresh_routing(),
+            SettingsTab::Memory => self.refresh_memory("all".into(), String::new()),
+            SettingsTab::General => {}
+        }
+    }
+
+    pub fn refresh_packages(&self) {
+        let store = *self;
+        store.cli_busy.set(true);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let res = blocking(list_packages_sync).await;
+                store.cli_busy.set(false);
+                match res {
+                    Ok(Ok(pkgs)) => store.packages.set(pkgs),
+                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
+                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
+                }
+            }));
+        });
+    }
+
+    pub fn install_mcp_json(&self, raw: String) {
+        let store = *self;
+        store.cli_busy.set(true);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let res = blocking(move || install_mcp_json_sync(&raw, true)).await;
+                store.cli_busy.set(false);
+                match res {
+                    Ok(Ok(ids)) => {
+                        store
+                            .toast
+                            .set(Some((format!("Installed MCP: {}", ids.join(", ")), true)));
+                        store.refresh_packages();
+                    }
+                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
+                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
+                }
+            }));
+        });
+    }
+
+    pub fn toggle_package(&self, id: &str, enable: bool) {
+        let store = *self;
+        let pkg_id = id.to_string();
+        store.cli_busy.set(true);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let res = blocking(move || {
+                    if enable {
+                        enable_package_sync(&pkg_id)
+                    } else {
+                        disable_package_sync(&pkg_id)
+                    }
+                })
+                .await;
+                store.cli_busy.set(false);
+                match res {
+                    Ok(Ok(_)) => {
+                        store.toast.set(Some((
+                            if enable {
+                                "Package enabled"
+                            } else {
+                                "Package disabled"
+                            }
+                            .into(),
+                            true,
+                        )));
+                        store.refresh_packages();
+                    }
+                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
+                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
+                }
+            }));
+        });
+    }
+
+    pub fn uninstall_package(&self, id: &str) {
+        let store = *self;
+        let pkg_id = id.to_string();
+        store.cli_busy.set(true);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let res = blocking(move || uninstall_package_sync(&pkg_id)).await;
+                store.cli_busy.set(false);
+                match res {
+                    Ok(Ok(_)) => {
+                        store.toast.set(Some(("Package uninstalled".into(), true)));
+                        store.refresh_packages();
+                    }
+                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
+                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
+                }
+            }));
+        });
+    }
+
+    pub fn refresh_routing(&self) {
+        let store = *self;
+        store.cli_busy.set(true);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let res = blocking(load_routing_sync).await;
+                store.cli_busy.set(false);
+                match res {
+                    Ok(Ok(overview)) => store.routing.set(Some(overview)),
+                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
+                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
+                }
+            }));
+        });
+    }
+
+    pub fn refresh_memory(&self, domain: String, query: String) {
+        let store = *self;
+        store.cli_busy.set(true);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let res = blocking(move || list_memory_sync(Some(&domain), Some(&query))).await;
+                store.cli_busy.set(false);
+                match res {
+                    Ok(Ok(report)) => store.memory_list.set(report),
+                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
+                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
+                }
+            }));
+        });
+    }
+
+    pub fn inspect_memory(&self, domain: String, target: String) {
+        let store = *self;
+        store.cli_busy.set(true);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let res = blocking(move || show_memory_sync(Some(&domain), &target)).await;
+                store.cli_busy.set(false);
+                match res {
+                    Ok(Ok(report)) => store.memory_show.set(Some(report)),
+                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
+                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
+                }
+            }));
+        });
     }
 
     pub fn toggle_finder_mount(&self, key: &str) {

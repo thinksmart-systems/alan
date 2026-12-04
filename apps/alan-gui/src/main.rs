@@ -88,6 +88,10 @@ fn main() -> std::process::ExitCode {
                 Some(drawer) => alan_gui::drawer_on_launch(&drawer),
                 None => return std::process::ExitCode::FAILURE,
             },
+            "--settings" => match args.next() {
+                Some(tab) => alan_gui::settings_on_launch(&tab),
+                None => return std::process::ExitCode::FAILURE,
+            },
             _ => {}
         }
     }
