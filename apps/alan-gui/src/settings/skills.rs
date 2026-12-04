@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 use crate::components::{BtnSize, Tone, body, button_sized, column, hairline, path, row, small};
 use crate::state::Store;
 
-use super::{page_header, page_shell, pill_tag, section_head};
+use super::{package_binding_controls, page_header, page_shell, section_head};
 
 pub fn render(store: Store) -> View {
     let items = move || {
@@ -30,10 +30,6 @@ pub fn render(store: Store) -> View {
         ))
         .child(each(items, Clone::clone, move |pkg, idx| {
             let p = pkg.get();
-            let active = p.root_binding.starts_with("active") || p.root_binding == "preinstalled";
-            let preinstalled = p.ownership == "preinstalled";
-            let toggle_id = p.id.clone();
-            let remove_id = p.id.clone();
             column()
                 .gap(px(0.0))
                 .child(when(move || idx.get() > 0, hairline))
@@ -52,31 +48,7 @@ pub fn render(store: Store) -> View {
                                     p.export_kind, p.ownership, p.root_binding, p.summary
                                 ))),
                         )
-                        .child(when(
-                            move || preinstalled,
-                            || pill_tag("preinstalled", false),
-                        ))
-                        .child(when(
-                            move || !preinstalled,
-                            move || {
-                                let tid = toggle_id.clone();
-                                let rid = remove_id.clone();
-                                row()
-                                    .gap(px(6.0))
-                                    .child(button_sized(
-                                        if active { "Disable" } else { "Enable" },
-                                        Tone::Plain,
-                                        BtnSize::Xs,
-                                        move || store.toggle_package(&tid, !active),
-                                    ))
-                                    .child(button_sized(
-                                        "Uninstall",
-                                        Tone::Danger,
-                                        BtnSize::Xs,
-                                        move || store.uninstall_package(&rid),
-                                    ))
-                            },
-                        )),
+                        .child(package_binding_controls(store, &p)),
                 )
         }));
 

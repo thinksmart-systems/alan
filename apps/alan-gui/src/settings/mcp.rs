@@ -4,14 +4,16 @@ use nsh_core::element::input;
 use nsh_core::prelude::*;
 
 use crate::components::{
-    BtnSize, Tone, body, button_sized, column, hairline, ink, path, row, small, sunken,
+    BtnSize, Tone, body, button_sized, caption, column, hairline, ink, path, row, segment,
+    segmented_bar, small, sunken,
 };
 use crate::state::Store;
 
-use super::{page_header, page_shell, section_head, status_pill};
+use super::{package_binding_controls, page_header, page_shell, section_head};
 
 pub fn render(store: Store) -> View {
     let mcp_json = signal(String::new());
+    let allow_net = signal(false);
     let mcps = move || {
         store
             .packages
@@ -37,9 +39,6 @@ pub fn render(store: Store) -> View {
             Clone::clone,
             move |pkg, idx| {
                 let p = pkg.get();
-                let active = p.root_binding.starts_with("active");
-                let toggle_id = p.id.clone();
-                let remove_id = p.id.clone();
                 column()
                     .gap(px(0.0))
                     .child(when(move || idx.get() > 0, hairline))
@@ -58,22 +57,7 @@ pub fn render(store: Store) -> View {
                                         p.revision, p.root_binding, p.summary
                                     ))),
                             )
-                            .child(status_pill(
-                                if active { "enabled" } else { "disabled" },
-                                active,
-                            ))
-                            .child(button_sized(
-                                if active { "Disable" } else { "Enable" },
-                                Tone::Plain,
-                                BtnSize::Xs,
-                                move || store.toggle_package(&toggle_id, !active),
-                            ))
-                            .child(button_sized(
-                                "Uninstall",
-                                Tone::Danger,
-                                BtnSize::Xs,
-                                move || store.uninstall_package(&remove_id),
-                            )),
+                            .child(package_binding_controls(store, &p)),
                     )
             },
         ));
@@ -100,6 +84,27 @@ pub fn render(store: Store) -> View {
                         .value(move || mcp_json.get())
                         .on_change(move |v: &str| mcp_json.set(v.to_string())),
                 ),
+        )
+        .child(
+            row()
+                .gap(px(10.0))
+                .items_center()
+                .child(caption("Stdio network"))
+                .child(
+                    segmented_bar()
+                        .child(segment(
+                            "Confined",
+                            move || !allow_net.get(),
+                            move || allow_net.set(false),
+                        ))
+                        .child(segment(
+                            "Allow network",
+                            move || allow_net.get(),
+                            move || allow_net.set(true),
+                        )),
+                )
+                .child(caption("npx / uvx require Allow network"))
+                .child(view().flex_1()),
         )
         .child(
             row()
@@ -130,7 +135,7 @@ pub fn render(store: Store) -> View {
                     move || {
                         let raw = mcp_json.get_untracked();
                         if !raw.trim().is_empty() {
-                            store.install_mcp_json(raw);
+                            store.install_mcp_json(raw, allow_net.get_untracked());
                         }
                     },
                 )),

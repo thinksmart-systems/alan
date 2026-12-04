@@ -10,9 +10,10 @@ mod skills;
 
 use nsh_core::prelude::*;
 
+use crate::cli_bridge::{BindingState, PackageEntry};
 use crate::components::{
-    MONO, body, caption, column, divider_h, divider_h_inset, hexa, ink, kbd, list_row, path, row,
-    section, segment_pill, small,
+    BtnSize, MONO, Tone, body, button_sized, caption, column, divider_h, divider_h_inset, hexa,
+    ink, kbd, list_row, path, row, section, segment_pill, small,
 };
 use crate::state::{SettingsTab, Store};
 use crate::tactile::{self, Click, play};
@@ -312,4 +313,53 @@ pub(super) fn status_pill(label: impl IntoReactive<SharedString>, ok: bool) -> V
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg),
         )
+}
+
+/// Unified Quartermaster binding status pill + Enable/Disable/Uninstall controls.
+pub(super) fn package_binding_controls(store: Store, pkg: &PackageEntry) -> View {
+    let binding = pkg.binding_state();
+    let mut r = row().gap(px(6.0));
+    match binding {
+        BindingState::Preinstalled => {
+            return r.child(pill_tag("preinstalled", false));
+        }
+        BindingState::Active => {
+            r = r.child(status_pill("active", true));
+        }
+        BindingState::SkillsOnly => {
+            r = r.child(status_pill("skills only", true));
+        }
+        BindingState::Catalog => {
+            r = r.child(status_pill("disabled", false));
+        }
+    }
+    if binding == BindingState::Catalog
+        || (binding == BindingState::SkillsOnly && pkg.export_kind != "skill")
+    {
+        let enable_id = pkg.id.clone();
+        r = r.child(button_sized(
+            "Enable",
+            Tone::Plain,
+            BtnSize::Xs,
+            move || {
+                store.toggle_package(&enable_id, true);
+            },
+        ));
+    }
+    if matches!(binding, BindingState::Active | BindingState::SkillsOnly) {
+        let disable_id = pkg.id.clone();
+        r = r.child(button_sized(
+            "Disable",
+            Tone::Plain,
+            BtnSize::Xs,
+            move || store.toggle_package(&disable_id, false),
+        ));
+    }
+    let remove_id = pkg.id.clone();
+    r.child(button_sized(
+        "Uninstall",
+        Tone::Danger,
+        BtnSize::Xs,
+        move || store.uninstall_package(&remove_id),
+    ))
 }

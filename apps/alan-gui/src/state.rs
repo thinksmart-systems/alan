@@ -651,12 +651,13 @@ impl Store {
         });
     }
 
-    pub fn install_mcp_json(&self, raw: String) {
+    pub fn install_mcp_json(&self, raw: String, allow_stdio_network: bool) {
         let store = *self;
         store.cli_busy.set(true);
         Owner::detached().run(move || {
             drop(spawn(async move {
-                let res = blocking(move || install_mcp_json_sync(&raw, true)).await;
+                let res =
+                    blocking(move || install_mcp_json_sync(&raw, allow_stdio_network, true)).await;
                 store.cli_busy.set(false);
                 match res {
                     Ok(Ok(ids)) => {

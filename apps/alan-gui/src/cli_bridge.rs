@@ -14,6 +14,14 @@ use serde_json::Value;
 
 use crate::host_runner::resolve_alan_bin;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingState {
+    Preinstalled,
+    Active,
+    SkillsOnly,
+    Catalog,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PackageEntry {
     pub id: String,
@@ -23,6 +31,20 @@ pub struct PackageEntry {
     pub export_kind: String,
     pub summary: String,
     pub root_binding: String,
+}
+
+impl PackageEntry {
+    pub fn binding_state(&self) -> BindingState {
+        if self.ownership == "preinstalled" || self.root_binding == "preinstalled" {
+            BindingState::Preinstalled
+        } else if self.root_binding.starts_with("active") {
+            BindingState::Active
+        } else if self.root_binding == "skills" {
+            BindingState::SkillsOnly
+        } else {
+            BindingState::Catalog
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -262,12 +284,26 @@ pub struct ConvertedMcpPackage {
     pub launcher: Option<String>,
 }
 
+fn requires_package_fetch_network(command: &str) -> bool {
+    let base = Path::new(command.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    matches!(base, "npx" | "uvx" | "pnpx" | "bunx")
+}
+
 /// Convert standard Claude/Cursor `mcp.json` (`{"mcpServers": { ... }}`) into
 /// package manifests plus optional `bin/run.sh` wrapper scripts.
 ///
 /// `capability` is intentionally omitted so `alan-service-manager` applies its
 /// canonical defaults (`unknown` for `stdio`, `network` for `streamable_http`).
-pub fn convert_mcp_json_packages(raw_json: &str) -> Result<Vec<ConvertedMcpPackage>> {
+/// When `allow_stdio_network` is `false`, package-fetching launchers (`npx`,
+/// `uvx`, `pnpx`, `bunx`) are rejected instead of failing silently inside OS
+/// network confinement.
+pub fn convert_mcp_json_packages(
+    raw_json: &str,
+    allow_stdio_network: bool,
+) -> Result<Vec<ConvertedMcpPackage>> {
     let root: Value = serde_json::from_str(raw_json.trim()).context("parse mcp.json")?;
     let servers = root
         .get("mcpServers")
@@ -326,6 +362,10 @@ pub fn convert_mcp_json_packages(raw_json: &str) -> Result<Vec<ConvertedMcpPacka
                 !command.contains('\0'),
                 "`{raw_name}` command contains NUL bytes"
             );
+            ensure!(
+                allow_stdio_network || !requires_package_fetch_network(command),
+                "MCP server `{raw_name}` uses `{command}`, which fetches packages over the network; enable `Allow network` for stdio MCP imports before installing"
+            );
             let args: Vec<String> = obj
                 .get("args")
                 .and_then(Value::as_array)
@@ -338,6 +378,9 @@ pub fn convert_mcp_json_packages(raw_json: &str) -> Result<Vec<ConvertedMcpPacka
                 .unwrap_or_default();
             toml.push_str("\n[mcp.transport]\n");
             toml.push_str("type = \"stdio\"\n");
+            if allow_stdio_network {
+                toml.push_str("allow_network = true\n");
+            }
             toml.push_str("command = \"bin/run.sh\"\n");
             let rendered_args = args
                 .iter()
@@ -368,8 +411,12 @@ pub fn convert_mcp_json_packages(raw_json: &str) -> Result<Vec<ConvertedMcpPacka
     Ok(manifests)
 }
 
-pub fn install_mcp_json_sync(raw_json: &str, enable: bool) -> Result<Vec<String>> {
-    let items = convert_mcp_json_packages(raw_json)?;
+pub fn install_mcp_json_sync(
+    raw_json: &str,
+    allow_stdio_network: bool,
+    enable: bool,
+) -> Result<Vec<String>> {
+    let items = convert_mcp_json_packages(raw_json, allow_stdio_network)?;
     let seq = MCP_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!("alan-gui-mcp-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&base)?;
@@ -436,12 +483,19 @@ mod tests {
                 }
             }
         }"#;
-        let pkgs = convert_mcp_json_packages(json).expect("valid mcp.json");
+        let confined_err = convert_mcp_json_packages(json, false).unwrap_err();
+        assert!(
+            confined_err.to_string().contains("Allow network"),
+            "{confined_err:#}"
+        );
+
+        let pkgs = convert_mcp_json_packages(json, true).expect("valid mcp.json");
         assert_eq!(pkgs.len(), 2);
         let fs_pkg = pkgs.iter().find(|p| p.id == "file-system").unwrap();
         assert!(fs_pkg.toml.contains("kind = \"mcp\""));
         assert!(!fs_pkg.toml.contains("capability"));
         assert!(fs_pkg.toml.contains("type = \"stdio\""));
+        assert!(fs_pkg.toml.contains("allow_network = true"));
         assert!(fs_pkg.toml.contains("command = \"bin/run.sh\""));
         assert!(
             fs_pkg
@@ -454,17 +508,21 @@ mod tests {
         assert!(!http_pkg.toml.contains("capability"));
         assert!(http_pkg.toml.contains("url = \"https://example.com/mcp\""));
         assert!(http_pkg.launcher.is_none());
+
+        let local_json = r#"{"mcpServers":{"local":{"command":"my-local-mcp"}}}"#;
+        let local_pkgs = convert_mcp_json_packages(local_json, false).expect("confined local ok");
+        assert!(!local_pkgs[0].toml.contains("allow_network"));
     }
 
     #[test]
     fn rejects_duplicate_canonical_mcp_server_ids() {
         let json = r#"{
             "mcpServers": {
-                "my_srv": { "command": "npx" },
-                "my-srv": { "command": "uvx" }
+                "my_srv": { "command": "my-srv-a" },
+                "my-srv": { "command": "my-srv-b" }
             }
         }"#;
-        let err = convert_mcp_json_packages(json).unwrap_err();
+        let err = convert_mcp_json_packages(json, false).unwrap_err();
         assert!(
             err.to_string()
                 .contains("duplicate canonical MCP server id"),
@@ -475,11 +533,17 @@ mod tests {
     #[test]
     fn parses_q_list_and_memory_json() {
         let raw = "git-skill r1 preinstalled installed export=skill refs=1 skills=git\n\
-                   fs-mcp r2 installed installed export=mcp refs=1 mcps=fs-mcp root=active\n";
+                   fs-mcp r2 installed installed export=mcp refs=1 mcps=fs-mcp root=active(ro,net)\n\
+                   guide-pack r3 installed installed export=skill refs=1 skills=guide root=skills\n\
+                   idle-pack r4 installed installed export=mcp refs=0 mcps=idle-pack root=catalog\n";
         let pkgs = parse_q_list(raw);
-        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs.len(), 4);
+        assert_eq!(pkgs[0].binding_state(), BindingState::Preinstalled);
         assert_eq!(pkgs[1].export_kind, "mcp");
-        assert_eq!(pkgs[1].root_binding, "active");
+        assert_eq!(pkgs[1].root_binding, "active(ro,net)");
+        assert_eq!(pkgs[1].binding_state(), BindingState::Active);
+        assert_eq!(pkgs[2].binding_state(), BindingState::SkillsOnly);
+        assert_eq!(pkgs[3].binding_state(), BindingState::Catalog);
 
         let mem: MemoryListReport = serde_json::from_str(
             r#"{"domains":["default"],"entries":[{"domain":"default","relative_path":"USER.md","bytes":42,"revisions":2}]}"#,
