@@ -242,12 +242,73 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
             }
             WorkstreamState::Idle => {
                 if existing.persistence != WorkstreamPersistence::Persistent {
-                    return Err(prelaunch_err(
-                        "workstream_invalid_state",
-                        format!(
-                            "Non-persistent workstream '{stream_name}' cannot be resumed from idle."
-                        ),
-                    ));
+                    if existing.last_checkpoint_ref.is_some() || existing.rollout_ref.is_some() {
+                        return Err(prelaunch_err(
+                            "workstream_invalid_state",
+                            format!(
+                                "Non-persistent workstream '{stream_name}' cannot be resumed from idle."
+                            ),
+                        ));
+                    }
+                    if request.persistence == Some(WorkstreamPersistence::Persistent) {
+                        return Err(prelaunch_err(
+                            "workstream_persistence_mismatch",
+                            format!(
+                                "Workstream '{stream_name}' is one_off and cannot be launched as persistent."
+                            ),
+                        ));
+                    }
+
+                    let lease = acquire_interactive_stream_lease(&store, stream_name)?;
+                    let effective_model = request
+                        .model
+                        .clone()
+                        .or_else(|| existing.model_override.clone());
+                    let mut launching = existing;
+                    launching.state = WorkstreamState::Running;
+                    if let Some(scope) = request
+                        .scope
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        launching.scope = scope.to_string();
+                    }
+                    launching.model_override.clone_from(&effective_model);
+                    launching.write_mode = write_isolation.write_mode;
+                    let next_worktree_ref = write_isolation
+                        .isolated_workspace
+                        .as_ref()
+                        .map(|ctx| ctx.allocation.workspace_ref.clone());
+                    if next_worktree_ref.is_some() {
+                        launching.worktree_ref = next_worktree_ref;
+                    }
+                    launching.updated_at = chrono::Utc::now().to_rfc3339();
+                    let persisted = upsert_workstream(
+                        &store.projects_root,
+                        &store.project_key,
+                        launching,
+                    )
+                    .map_err(|err| {
+                        prelaunch_err(
+                            "workstream_store_error",
+                            format!(
+                                "Failed to launch pre-created workstream '{stream_name}': {err}"
+                            ),
+                        )
+                    })?;
+
+                    return Ok(PreparedWorkstreamLaunch {
+                        tracked: Some(TrackedWorkstream {
+                            store,
+                            name: persisted.name,
+                            persistence: WorkstreamPersistence::OneOff,
+                            lease: Some(lease),
+                        }),
+                        checkpoint_resume: None,
+                        effective_model,
+                        write_isolation,
+                    });
                 }
                 if request.persistence == Some(WorkstreamPersistence::OneOff) {
                     return Err(prelaunch_err(
@@ -347,12 +408,10 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
     }
 
     let persistence = request.effective_persistence();
-    let lease = if persistence == WorkstreamPersistence::Persistent {
+    if persistence == WorkstreamPersistence::Persistent {
         revalidate_live_task_budget(runtime).await?;
-        Some(acquire_interactive_stream_lease(&store, stream_name)?)
-    } else {
-        None
-    };
+    }
+    let lease = Some(acquire_interactive_stream_lease(&store, stream_name)?);
 
     let scope = request
         .scope

@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 
 use alan_agent_engine::{
     InboxDigestEntry, InboxDigestStatus, ProjectBinding, WorkstreamCounts, WorkstreamPersistence,
-    WorkstreamRecord, WorkstreamState, WorkstreamWriteMode, archive_workstream, bind_project_dir,
-    list_inbox_digests, list_project_bindings, list_unread_inbox_digests, load_project_ledger,
-    mark_all_inbox_digests_digested, mark_inbox_digest_digested, resolve_bound_project,
-    upsert_workstream,
+    WorkstreamRecord, WorkstreamState, WorkstreamWriteMode, archive_workstream_with_lease,
+    bind_project_dir, list_inbox_digests, list_project_bindings, list_unread_inbox_digests,
+    load_project_ledger, mark_all_inbox_digests_digested, mark_inbox_digest_digested,
+    resolve_bound_project, upsert_workstream,
 };
 use alan_os_host::SystemStorePaths;
 use anyhow::{Context, Result, ensure};
@@ -340,7 +340,7 @@ pub fn run_with_projects_root(
             } else if let Some(name) = archive {
                 let name = name.trim();
                 ensure!(!name.is_empty(), "workstream name must not be empty");
-                archive_workstream(projects_root, &binding.project_key, name, None)?;
+                archive_workstream_with_lease(projects_root, &binding.project_key, name, None)?;
             }
             let ledger = load_project_ledger(projects_root, &binding.project_key)?;
             let counts = ledger.counts();
@@ -910,5 +910,61 @@ mod tests {
         let all_json: serde_json::Value = serde_json::from_str(&all_streams).unwrap();
         assert_eq!(all_json["streams"].as_array().unwrap().len(), 1);
         assert_eq!(all_json["streams"][0]["state"], "archived");
+    }
+
+    #[test]
+    fn archiving_workstream_respects_active_stream_lease() {
+        use alan_agent_engine::{
+            StreamLeaseAcquireResult, StreamLeaseGuard, StreamLeaseHolderKind,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let projects_root = temp.path().join("System Store/services/projects");
+        let repo = temp.path().join("work/alpha");
+        std::fs::create_dir_all(&repo).unwrap();
+        let binding = bind_project_dir(&projects_root, &repo, None).unwrap();
+
+        let mut record = WorkstreamRecord::new(
+            "nightly",
+            "Scheduled audit",
+            WorkstreamPersistence::Persistent,
+        );
+        record.state = WorkstreamState::Idle;
+        upsert_workstream(&projects_root, &binding.project_key, record).unwrap();
+
+        let lease = match StreamLeaseGuard::try_acquire(
+            &projects_root,
+            &binding.project_key,
+            "nightly",
+            StreamLeaseHolderKind::Cron,
+            Some("nightly-wf"),
+        )
+        .unwrap()
+        {
+            StreamLeaseAcquireResult::Acquired(guard) => guard,
+            StreamLeaseAcquireResult::Contention { .. } => panic!("expected lease"),
+        };
+
+        let archive_cmd = || ProjectArgs {
+            action: ProjectAction::Streams {
+                path: None,
+                create: None,
+                scope: None,
+                persistence: CliWorkstreamPersistence::Persistent,
+                write_mode: CliWorkstreamWriteMode::ReadOnly,
+                archive: Some("nightly".to_string()),
+                all: false,
+                json: true,
+            },
+        };
+        let err = run_with_projects_root(&projects_root, &repo, archive_cmd()).unwrap_err();
+        assert!(format!("{err:#}").contains("locked by"), "{err:#}");
+        let ledger = load_project_ledger(&projects_root, &binding.project_key).unwrap();
+        assert_eq!(ledger.active_streams().len(), 1);
+
+        drop(lease);
+        run_with_projects_root(&projects_root, &repo, archive_cmd()).unwrap();
+        let ledger = load_project_ledger(&projects_root, &binding.project_key).unwrap();
+        assert_eq!(ledger.active_streams().len(), 0);
+        assert_eq!(ledger.archived_streams().len(), 1);
     }
 }

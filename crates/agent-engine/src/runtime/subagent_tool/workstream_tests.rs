@@ -803,3 +803,163 @@ async fn running_workstream_rejects_concurrent_resume() {
         "workstream_running"
     );
 }
+
+#[tokio::test]
+async fn unstarted_idle_one_off_workstream_can_launch_while_completed_idle_rejects() {
+    let temp = TempDir::new().unwrap();
+    let projects_root = temp.path().join("projects");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let binding = bind_project_dir(&projects_root, &repo, None).unwrap();
+    let store = ProjectWorkstreamStoreRef {
+        projects_root: projects_root.clone(),
+        project_key: binding.project_key.clone(),
+        grant_ref: None,
+    };
+
+    // Simulate `alan project streams --create --persistence one-off` (Idle, no rollout/checkpoint yet).
+    let mut precreated = crate::runtime::project_workstreams::WorkstreamRecord::new(
+        "quick-fix",
+        "Fix typo cleanly",
+        WorkstreamPersistence::OneOff,
+    );
+    precreated.state = WorkstreamState::Idle;
+    crate::runtime::project_workstreams::upsert_workstream(
+        &projects_root,
+        &binding.project_key,
+        precreated,
+    )
+    .unwrap();
+
+    // Launching as persistent mismatches precreated persistence.
+    let mut harness = build_harness(Some(store.clone()), None, None);
+    let spawn_never: SubagentSpawnFn =
+        Arc::new(|_, _, _, _, _| Box::pin(async { unreachable!("must not spawn on mismatch") }));
+    let cancel = CancellationToken::new();
+    let mut emit = |_event: Event| async {};
+    let mismatch_call = NormalizedToolCall {
+        id: "call_oneoff_mismatch".to_string(),
+        name: "spawn_subagent".to_string(),
+        arguments: json!({
+            "role": "implementer",
+            "task": "Fix typo",
+            "stream_name": "quick-fix",
+            "persistence": "persistent"
+        }),
+    };
+    handle_spawn_subagent_with_spawn(
+        runtime_from_harness(&mut harness),
+        true,
+        &mismatch_call,
+        &mismatch_call.arguments,
+        &cancel,
+        &cancel,
+        &mut emit,
+        spawn_never,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last_tool_payload(&harness.machine, "call_oneoff_mismatch")["error_kind"],
+        "workstream_persistence_mismatch"
+    );
+
+    // Launching without persistence override (or as one_off) executes and archives it.
+    let saw_running = Arc::new(Mutex::new(false));
+    let saw_running_clone = saw_running.clone();
+    let projects_root_chk = projects_root.clone();
+    let project_key_chk = binding.project_key.clone();
+    let spawn_ok: SubagentSpawnFn = Arc::new(move |_, _, _, _, _| {
+        let projects_root_chk = projects_root_chk.clone();
+        let project_key_chk = project_key_chk.clone();
+        let saw_running_clone = saw_running_clone.clone();
+        Box::pin(async move {
+            let rec = load_workstream_record(&projects_root_chk, &project_key_chk, "quick-fix")
+                .unwrap()
+                .unwrap();
+            *saw_running_clone.lock().unwrap() = rec.state == WorkstreamState::Running;
+            Ok(ChildRuntimeResult {
+                status: ChildRuntimeStatus::Completed,
+                process_path: "/proc/42".to_string(),
+                child_run_id: None,
+                rollout_path: None,
+                output_text: "fixed".to_string(),
+                turn_summary: None,
+                structured_output: None,
+                warnings: Vec::new(),
+                error_message: None,
+                pause: None,
+                child_run: None,
+            })
+        })
+    });
+    let launch_call = NormalizedToolCall {
+        id: "call_oneoff_launch".to_string(),
+        name: "spawn_subagent".to_string(),
+        arguments: json!({
+            "role": "implementer",
+            "task": "Fix typo",
+            "stream_name": "quick-fix"
+        }),
+    };
+    handle_spawn_subagent_with_spawn(
+        runtime_from_harness(&mut harness),
+        true,
+        &launch_call,
+        &launch_call.arguments,
+        &cancel,
+        &cancel,
+        &mut emit,
+        spawn_ok,
+    )
+    .await
+    .unwrap();
+    assert!(*saw_running.lock().unwrap());
+    let finished = load_workstream_record(&projects_root, &binding.project_key, "quick-fix")
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished.state, WorkstreamState::Archived);
+    assert_eq!(finished.scope, "Fix typo cleanly");
+
+    // A previously executed Idle OneOff record (with existing rollout_ref) still rejects resume.
+    let mut stale_oneoff = crate::runtime::project_workstreams::WorkstreamRecord::new(
+        "stale-one-off",
+        "Old run",
+        WorkstreamPersistence::OneOff,
+    );
+    stale_oneoff.state = WorkstreamState::Idle;
+    stale_oneoff.rollout_ref = Some("/proc/99".to_string());
+    crate::runtime::project_workstreams::upsert_workstream(
+        &projects_root,
+        &binding.project_key,
+        stale_oneoff,
+    )
+    .unwrap();
+    let stale_call = NormalizedToolCall {
+        id: "call_stale_oneoff".to_string(),
+        name: "spawn_subagent".to_string(),
+        arguments: json!({
+            "role": "implementer",
+            "task": "Retry stale",
+            "stream_name": "stale-one-off"
+        }),
+    };
+    handle_spawn_subagent_with_spawn(
+        runtime_from_harness(&mut harness),
+        true,
+        &stale_call,
+        &stale_call.arguments,
+        &cancel,
+        &cancel,
+        &mut emit,
+        Arc::new(|_, _, _, _, _| {
+            Box::pin(async { unreachable!("must reject stale idle one_off") })
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last_tool_payload(&harness.machine, "call_stale_oneoff")["error_kind"],
+        "workstream_invalid_state"
+    );
+}
