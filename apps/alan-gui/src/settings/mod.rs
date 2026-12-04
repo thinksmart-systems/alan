@@ -12,22 +12,22 @@ use nsh_core::prelude::*;
 
 use crate::cli_bridge::{BindingState, PackageEntry};
 use crate::components::{
-    BtnSize, MONO, Tone, body, button_sized, caption, column, divider_h, divider_h_inset, hexa,
-    ink, kbd, list_row, path, row, section, segment_pill, small,
+    BtnSize, MONO, Tone, body, button_sized, caption, column, divider_h, divider_h_inset, ink, kbd,
+    list_row, path, row, section, segment_pill, small,
 };
 use crate::state::{SettingsTab, Store};
 use crate::tactile::{self, Click, play};
 
 /// Left navigation rail shown when `settings_open` is active (matches the
-/// workspace sidebar's exact `264px` width for a zero-jump transition).
+/// workspace sidebar's exact `216px` width for a zero-jump transition).
 pub fn render_rail(store: Store) -> View {
     column()
-        .w(px(264.0))
+        .w(px(216.0))
         .flex_shrink(0.0)
-        .gap(px(16.0))
-        .px(px(12.0))
-        .pt(px(14.0))
-        .pb(px(12.0))
+        .gap(px(12.0))
+        .px(px(10.0))
+        .pt(px(10.0))
+        .pb(px(10.0))
         .bg(ink::sidebar())
         .child(
             list_row(|| false, move || store.settings_open.set(false))
@@ -266,17 +266,17 @@ pub(super) fn setting_row(
 /// Lightweight inline status tag (`default`, `configured`, `Ready`, etc.).
 pub(super) fn pill_tag(label: impl IntoReactive<SharedString>, accent: bool) -> View {
     let (bg, fg, border) = if accent {
-        (ink::klein_wash(), ink::klein(), hexa(0x002fa733))
+        (ink::klein_wash(), ink::klein(), ink::accent_border())
     } else {
         (ink::well(), ink::muted(), ink::line())
     };
     view()
-        .px(px(8.0))
+        .px(px(7.0))
         .h(px(20.0))
         .flex()
         .flex_row()
         .items_center()
-        .rounded(px(10.0))
+        .rounded(px(3.0))
         .border_1()
         .border_color(border)
         .bg(bg)
@@ -292,17 +292,17 @@ pub(super) fn pill_tag(label: impl IntoReactive<SharedString>, accent: bool) -> 
 /// Quiet positive/neutral status tag (`configured` / `unset` / `Ready`).
 pub(super) fn status_pill(label: impl IntoReactive<SharedString>, ok: bool) -> View {
     let (bg, fg, border) = if ok {
-        (hexa(0x2f7d4f14), ink::run(), hexa(0x2f7d4f38))
+        (ink::run_wash(), ink::run(), ink::run_border())
     } else {
         (ink::well(), ink::muted(), ink::line())
     };
     view()
-        .px(px(8.0))
+        .px(px(7.0))
         .h(px(20.0))
         .flex()
         .flex_row()
         .items_center()
-        .rounded(px(10.0))
+        .rounded(px(3.0))
         .border_1()
         .border_color(border)
         .bg(bg)

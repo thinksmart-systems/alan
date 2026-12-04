@@ -66,7 +66,7 @@ fn main() -> std::process::ExitCode {
                 Some(dir) => alan_gui::attach_on_launch(dir.into()),
                 None => {
                     eprintln!(
-                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|graph>] [--drawer <overview|files>] [--probe [runtime-dir]]"
+                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape>] [--drawer <swarm|context|files|closed>] [--probe [runtime-dir]]"
                     );
                     return std::process::ExitCode::FAILURE;
                 }
@@ -75,7 +75,7 @@ fn main() -> std::process::ExitCode {
                 Some(dir) => alan_gui::open_on_launch(dir.into()),
                 None => {
                     eprintln!(
-                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|graph>] [--drawer <overview|files>] [--probe [runtime-dir]]"
+                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape>] [--drawer <swarm|context|files|closed>] [--probe [runtime-dir]]"
                     );
                     return std::process::ExitCode::FAILURE;
                 }
@@ -90,6 +90,10 @@ fn main() -> std::process::ExitCode {
             },
             "--settings" => match args.next() {
                 Some(tab) => alan_gui::settings_on_launch(&tab),
+                None => return std::process::ExitCode::FAILURE,
+            },
+            "--theme" => match args.next() {
+                Some(theme) => alan_gui::theme_on_launch(&theme),
                 None => return std::process::ExitCode::FAILURE,
             },
             _ => {}

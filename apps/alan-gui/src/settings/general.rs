@@ -8,7 +8,7 @@ use crate::components::{
     BtnSize, Tone, button_sized, column, hairline, path, row, segment, segmented_bar, small,
 };
 use crate::host_runner::{LaunchMode, Posture, resolve_alan_bin};
-use crate::state::Store;
+use crate::state::{Store, ThemeMode};
 use crate::tactile;
 
 use super::{page_header, page_shell, section_head, setting_row, status_pill};
@@ -43,7 +43,23 @@ pub fn render(store: Store) -> View {
 
     let feedback_group = column()
         .gap(px(0.0))
-        .child(section_head("Feedback & Motion", None))
+        .child(section_head("Appearance & Feedback", None))
+        .child(setting_row(
+            "Surface Finish",
+            "Field Silver (light aluminum) or Field Black (matte obsidian)",
+            segmented_bar()
+                .child(segment(
+                    "Field Silver",
+                    move || store.theme.get() == ThemeMode::Light,
+                    move || store.theme.set(ThemeMode::Light),
+                ))
+                .child(segment(
+                    "Field Black",
+                    move || store.theme.get() == ThemeMode::Dark,
+                    move || store.theme.set(ThemeMode::Dark),
+                )),
+        ))
+        .child(hairline())
         .child(setting_row(
             "Mechanical click sound",
             "Subtle 18ms Macintosh acoustic click on keycaps & toggles",

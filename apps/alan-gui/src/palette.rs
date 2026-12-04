@@ -14,12 +14,14 @@ use crate::tactile;
 pub enum Command {
     OpenProject,
     OpenSettings,
+    SelectProject(String),
     Focus(String),
     Attach(String),
     Scan,
     Stage(StageTab),
     ToggleXRay,
     ToggleMountFinder,
+    ToggleTheme,
     ToggleSound,
     CopyAttach,
     Stop,
@@ -38,6 +40,20 @@ pub fn items(store: Store) -> Vec<Item> {
         hint: "⌘O".into(),
         command: Command::OpenProject,
     }];
+    store.projects.with(|list| {
+        for p in list {
+            let state = if store.instance_for_project(p).is_some() {
+                "running"
+            } else {
+                "sleeping"
+            };
+            out.push(Item {
+                label: format!("Project · {}", p.display_name()),
+                hint: state.into(),
+                command: Command::SelectProject(p.project_key.clone()),
+            });
+        }
+    });
     store.instances.with(|list| {
         for i in list {
             out.push(Item {
@@ -57,13 +73,13 @@ pub fn items(store: Store) -> Vec<Item> {
         }
     });
     out.push(Item {
-        label: "Scan for running alan".into(),
-        hint: "lists only".into(),
+        label: "Scan projects & terminals".into(),
+        hint: "⌘R".into(),
         command: Command::Scan,
     });
     out.push(Item {
-        label: "Switch to Conversation".into(),
-        hint: "⌘1 / stage".into(),
+        label: "Switch to Chat".into(),
+        hint: "stage".into(),
         command: Command::Stage(StageTab::Conversation),
     });
     out.push(Item {
@@ -72,19 +88,22 @@ pub fn items(store: Store) -> Vec<Item> {
         command: Command::Stage(StageTab::Tape),
     });
     out.push(Item {
-        label: "Switch to Process Graph".into(),
-        hint: "⌘G".into(),
-        command: Command::Stage(StageTab::Graph),
-    });
-    out.push(Item {
-        label: "Toggle Namespace Drawer".into(),
-        hint: "⌘I".into(),
+        label: "Toggle Swarm & Context Panel".into(),
+        hint: "⌘\\".into(),
         command: Command::ToggleXRay,
     });
     out.push(Item {
         label: "Open Settings & Extensions".into(),
         hint: "⌘,".into(),
         command: Command::OpenSettings,
+    });
+    out.push(Item {
+        label: match store.theme.get_untracked() {
+            crate::state::ThemeMode::Light => "Switch to Field Black (Dark)".into(),
+            crate::state::ThemeMode::Dark => "Switch to Field Silver (Light)".into(),
+        },
+        hint: "⌘⇧L".into(),
+        command: Command::ToggleTheme,
     });
     out.push(Item {
         label: if store.sound_enabled.get_untracked() {
@@ -108,7 +127,7 @@ pub fn items(store: Store) -> Vec<Item> {
         });
         out.push(Item {
             label: "Stop the focused run".into(),
-            hint: "machine/ctl interrupt".into(),
+            hint: "⌘.".into(),
             command: Command::Stop,
         });
     }
@@ -134,10 +153,8 @@ fn run(store: Store, command: &Command) {
             store.pick_project();
         }
         Command::OpenSettings => store.open_settings(),
-        Command::Focus(key) => {
-            store.settings_open.set(false);
-            store.focus.set(Some(key.clone()));
-        }
+        Command::SelectProject(project_key) => store.select_project(project_key),
+        Command::Focus(key) => store.select_instance(key),
         Command::Attach(boot) => {
             store.settings_open.set(false);
             let candidate = store
@@ -150,6 +167,7 @@ fn run(store: Store, command: &Command) {
         Command::Scan => {
             store.settings_open.set(false);
             store.scan();
+            store.refresh_projects();
         }
         Command::Stage(tab) => {
             store.settings_open.set(false);
@@ -164,6 +182,7 @@ fn run(store: Store, command: &Command) {
                 store.toggle_finder_mount(&key);
             }
         }
+        Command::ToggleTheme => store.toggle_theme(),
         Command::ToggleSound => store.toggle_sound(),
         Command::CopyAttach => store.copy_attach(),
         Command::Stop => store.interrupt(),
@@ -175,27 +194,27 @@ fn run(store: Store, command: &Command) {
 pub fn render(store: Store) -> View {
     let visible = move || filter(items(store), &store.palette_query.get());
     let panel = card()
-        .w(px(540.0))
-        .rounded(px(14.0))
+        .w(px(520.0))
+        .rounded(px(4.0))
         .border_color(ink::line_strong())
         .shadow(modal_chassis())
         .child(
             row()
-                .px(px(14.0))
-                .py(px(10.0))
+                .px(px(12.0))
+                .py(px(8.0))
                 .child(
                     view()
                         .flex_1()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .rounded(px(3.0))
                         .border_1()
                         .border_color(ink::line())
                         .bg(ink::well())
                         .shadow(sunken())
                         .child(
                             input()
-                                .placeholder("Jump to session, attach, or run a command…")
+                                .placeholder("Jump to project, attach, or run a command…")
                                 .auto_focus(true)
                                 .caret_color(ink::klein())
                                 .value(move || store.palette_query.get())
@@ -223,7 +242,7 @@ pub fn render(store: Store) -> View {
             view()
                 .flex()
                 .flex_col()
-                .p(px(6.0))
+                .p(px(5.0))
                 .child(when(
                     move || visible().is_empty(),
                     || {
@@ -241,7 +260,7 @@ pub fn render(store: Store) -> View {
                         list_row(move || index.get() == 0, move || run(store, &command))
                             .flex_row()
                             .items_center()
-                            .child(body(move || item.get().label).text_size(px(13.5)))
+                            .child(body(move || item.get().label).text_size(px(13.0)))
                             .child(view().flex_1())
                             .child(caption(move || item.get().hint))
                     },
@@ -264,10 +283,12 @@ mod tests {
 
     #[test]
     fn filter_matches_all_words_case_insensitively() {
-        let list = vec![item("Toggle alan9 X-Ray"), item("Scan for running alan")];
-        assert_eq!(filter(list.clone(), "xray").len(), 0);
-        assert_eq!(filter(list.clone(), "x-ray TOGGLE").len(), 1);
-        assert_eq!(filter(list.clone(), "alan").len(), 2);
-        assert_eq!(filter(list, "").len(), 2);
+        let list = vec![
+            item("Toggle Swarm & Context Panel"),
+            item("Scan projects & terminals"),
+        ];
+        assert_eq!(filter(list.clone(), "missing").len(), 0);
+        assert_eq!(filter(list.clone(), "swarm PANEL").len(), 1);
+        assert_eq!(filter(list, "projects").len(), 1);
     }
 }

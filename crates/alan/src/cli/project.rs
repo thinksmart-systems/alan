@@ -3,13 +3,15 @@
 use std::path::{Path, PathBuf};
 
 use alan_agent_engine::{
-    InboxDigestEntry, InboxDigestStatus, ProjectBinding, WorkstreamCounts, bind_project_dir,
-    list_inbox_digests, list_unread_inbox_digests, load_project_ledger,
+    InboxDigestEntry, InboxDigestStatus, ProjectBinding, WorkstreamCounts, WorkstreamPersistence,
+    WorkstreamRecord, WorkstreamState, WorkstreamWriteMode, archive_workstream, bind_project_dir,
+    list_inbox_digests, list_project_bindings, list_unread_inbox_digests, load_project_ledger,
     mark_all_inbox_digests_digested, mark_inbox_digest_digested, resolve_bound_project,
+    upsert_workstream,
 };
 use alan_os_host::SystemStorePaths;
 use anyhow::{Context, Result, ensure};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 
 /// Top-level arguments for `alan project`.
@@ -62,6 +64,104 @@ pub enum ProjectAction {
         #[arg(long)]
         json: bool,
     },
+    /// List all bound projects and their active workstreams
+    List {
+        /// Emit structured JSON instead of plain text
+        #[arg(long)]
+        json: bool,
+    },
+    /// List, create, or archive workstreams for a bound project
+    Streams {
+        /// Target directory path inside a bound project (defaults to current working directory)
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Create a new workstream with this kebab-case name
+        #[arg(long, value_name = "NAME", conflicts_with = "archive")]
+        create: Option<String>,
+        /// Workstream goal/scope summary (required with --create)
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Workstream persistence lifetime when creating
+        #[arg(long, value_enum, default_value_t = CliWorkstreamPersistence::Persistent)]
+        persistence: CliWorkstreamPersistence,
+        /// Workstream write/isolation mode when creating
+        #[arg(long = "write-mode", value_enum, default_value_t = CliWorkstreamWriteMode::ReadOnly)]
+        write_mode: CliWorkstreamWriteMode,
+        /// Archive an existing workstream by name
+        #[arg(long, value_name = "NAME", conflicts_with = "create")]
+        archive: Option<String>,
+        /// Include archived workstreams when listing
+        #[arg(long)]
+        all: bool,
+        /// Emit structured JSON instead of plain text
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// CLI flag values for workstream persistence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliWorkstreamPersistence {
+    Persistent,
+    #[value(name = "one-off")]
+    OneOff,
+}
+
+impl From<CliWorkstreamPersistence> for WorkstreamPersistence {
+    fn from(value: CliWorkstreamPersistence) -> Self {
+        match value {
+            CliWorkstreamPersistence::Persistent => Self::Persistent,
+            CliWorkstreamPersistence::OneOff => Self::OneOff,
+        }
+    }
+}
+
+/// CLI flag values for workstream write mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliWorkstreamWriteMode {
+    #[value(name = "read-only")]
+    ReadOnly,
+    #[value(name = "shared-queue")]
+    SharedQueue,
+    Worktree,
+}
+
+impl From<CliWorkstreamWriteMode> for WorkstreamWriteMode {
+    fn from(value: CliWorkstreamWriteMode) -> Self {
+        match value {
+            CliWorkstreamWriteMode::ReadOnly => Self::ReadOnly,
+            CliWorkstreamWriteMode::SharedQueue => Self::SharedQueue,
+            CliWorkstreamWriteMode::Worktree => Self::Worktree,
+        }
+    }
+}
+
+/// Single bound project entry for `alan project list --json`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProjectListEntry {
+    pub project_key: String,
+    pub canonical_root_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_ref: Option<String>,
+    pub counts: WorkstreamCounts,
+    pub active_non_archived: usize,
+    pub unread_inbox_count: usize,
+    pub streams: Vec<WorkstreamRecord>,
+}
+
+/// Structured output for `alan project list --json`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProjectListReport {
+    pub projects: Vec<ProjectListEntry>,
+}
+
+/// Structured output for `alan project streams --json`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProjectStreamsReport {
+    pub project_key: String,
+    pub canonical_root_path: PathBuf,
+    pub counts: WorkstreamCounts,
+    pub streams: Vec<WorkstreamRecord>,
 }
 
 /// Structured output for `alan project status --json`.
@@ -185,6 +285,77 @@ pub fn run_with_projects_root(
                 };
                 format_inbox_list_output(&report, all, json)
             }
+        }
+        ProjectAction::List { json } => {
+            let mut bindings = list_project_bindings(projects_root)?;
+            bindings.sort_by(|a, b| a.canonical_root_path.cmp(&b.canonical_root_path));
+            let mut projects = Vec::with_capacity(bindings.len());
+            for binding in bindings {
+                let ledger = load_project_ledger(projects_root, &binding.project_key)?;
+                let counts = ledger.counts();
+                let unread = list_unread_inbox_digests(projects_root, &binding.project_key)?;
+                let streams = ledger.active_streams().into_iter().cloned().collect();
+                projects.push(ProjectListEntry {
+                    project_key: binding.project_key,
+                    canonical_root_path: binding.canonical_root_path,
+                    grant_ref: binding.grant_ref,
+                    counts,
+                    active_non_archived: counts.active_non_archived(),
+                    unread_inbox_count: unread.len(),
+                    streams,
+                });
+            }
+            format_list_output(&ProjectListReport { projects }, json)
+        }
+        ProjectAction::Streams {
+            path,
+            create,
+            scope,
+            persistence,
+            write_mode,
+            archive,
+            all,
+            json,
+        } => {
+            let target = resolve_target_dir(cwd, path.as_deref())?;
+            let binding = require_bound_project(projects_root, &target)?;
+            if let Some(name) = create {
+                let name = name.trim();
+                ensure!(!name.is_empty(), "workstream name must not be empty");
+                let scope_text = scope
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("--scope is required with --create"))?;
+                let existing = load_project_ledger(projects_root, &binding.project_key)?;
+                ensure!(
+                    !existing.active_streams().iter().any(|s| s.name == name),
+                    "workstream `{name}` already exists in project `{}`",
+                    binding.project_key
+                );
+                let mut record = WorkstreamRecord::new(name, scope_text, persistence.into());
+                record.state = WorkstreamState::Idle;
+                record.write_mode = write_mode.into();
+                upsert_workstream(projects_root, &binding.project_key, record)?;
+            } else if let Some(name) = archive {
+                let name = name.trim();
+                ensure!(!name.is_empty(), "workstream name must not be empty");
+                archive_workstream(projects_root, &binding.project_key, name, None)?;
+            }
+            let ledger = load_project_ledger(projects_root, &binding.project_key)?;
+            let counts = ledger.counts();
+            let mut streams: Vec<WorkstreamRecord> =
+                ledger.active_streams().into_iter().cloned().collect();
+            if all {
+                streams.extend(ledger.archived_streams().into_iter().cloned());
+            }
+            let report = ProjectStreamsReport {
+                project_key: binding.project_key,
+                canonical_root_path: binding.canonical_root_path,
+                counts,
+                streams,
+            };
+            format_streams_output(&report, json)
         }
     }
 }
@@ -312,6 +483,50 @@ fn format_inbox_list_output(
             entry.created_at,
             entry.summary,
             entry.evidence_ref
+        ));
+    }
+    Ok(out)
+}
+
+fn format_list_output(report: &ProjectListReport, json: bool) -> Result<String> {
+    if json {
+        return Ok(format!("{}\n", serde_json::to_string_pretty(report)?));
+    }
+    if report.projects.is_empty() {
+        return Ok("No bound projects registered.\n".to_string());
+    }
+    let mut out = String::new();
+    for entry in &report.projects {
+        out.push_str(&format!(
+            "{}  root={}  streams={} active ({} archived)  unread_inbox={}\n",
+            entry.project_key,
+            entry.canonical_root_path.display(),
+            entry.active_non_archived,
+            entry.counts.archived,
+            entry.unread_inbox_count
+        ));
+    }
+    Ok(out)
+}
+
+fn format_streams_output(report: &ProjectStreamsReport, json: bool) -> Result<String> {
+    if json {
+        return Ok(format!("{}\n", serde_json::to_string_pretty(report)?));
+    }
+    if report.streams.is_empty() {
+        return Ok(format!(
+            "No workstreams recorded for project `{}`.\n",
+            report.project_key
+        ));
+    }
+    let mut out = format!(
+        "Project `{}` workstreams ({} running, {} idle, {} archived):\n",
+        report.project_key, report.counts.running, report.counts.idle, report.counts.archived
+    );
+    for stream in &report.streams {
+        out.push_str(&format!(
+            "  {}  {:?}  {:?}  {:?}  scope={}\n",
+            stream.name, stream.state, stream.persistence, stream.write_mode, stream.scope
         ));
     }
     Ok(out)
@@ -570,5 +785,130 @@ mod tests {
         let all_after_json: serde_json::Value = serde_json::from_str(&all_after).unwrap();
         assert_eq!(all_after_json["unread_count"], 0);
         assert_eq!(all_after_json["entries"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn project_list_and_streams_lifecycle() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects_root = temp.path().join("System Store/services/projects");
+        let repo_a = temp.path().join("work/alpha");
+        let repo_b = temp.path().join("work/beta");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let empty_list = run_with_projects_root(
+            &projects_root,
+            &repo_a,
+            ProjectArgs {
+                action: ProjectAction::List { json: true },
+            },
+        )
+        .unwrap();
+        let empty_json: serde_json::Value = serde_json::from_str(&empty_list).unwrap();
+        assert_eq!(empty_json["projects"].as_array().unwrap().len(), 0);
+
+        bind_project_dir(&projects_root, &repo_a, Some("alpha-grant".to_string())).unwrap();
+        bind_project_dir(&projects_root, &repo_b, None).unwrap();
+
+        // Missing --scope on --create fails cleanly.
+        assert!(
+            run_with_projects_root(
+                &projects_root,
+                &repo_a,
+                ProjectArgs {
+                    action: ProjectAction::Streams {
+                        path: None,
+                        create: Some("api-refactor".to_string()),
+                        scope: None,
+                        persistence: CliWorkstreamPersistence::Persistent,
+                        write_mode: CliWorkstreamWriteMode::Worktree,
+                        archive: None,
+                        all: false,
+                        json: true,
+                    },
+                },
+            )
+            .is_err()
+        );
+
+        let created = run_with_projects_root(
+            &projects_root,
+            &repo_a,
+            ProjectArgs {
+                action: ProjectAction::Streams {
+                    path: None,
+                    create: Some("api-refactor".to_string()),
+                    scope: Some("Split HTTP handlers into domain modules".to_string()),
+                    persistence: CliWorkstreamPersistence::Persistent,
+                    write_mode: CliWorkstreamWriteMode::Worktree,
+                    archive: None,
+                    all: false,
+                    json: true,
+                },
+            },
+        )
+        .unwrap();
+        let created_json: serde_json::Value = serde_json::from_str(&created).unwrap();
+        assert_eq!(created_json["counts"]["idle"], 1);
+        assert_eq!(created_json["streams"][0]["name"], "api-refactor");
+        assert_eq!(created_json["streams"][0]["state"], "idle");
+        assert_eq!(created_json["streams"][0]["write_mode"], "worktree");
+
+        let listed = run_with_projects_root(
+            &projects_root,
+            &repo_a,
+            ProjectArgs {
+                action: ProjectAction::List { json: true },
+            },
+        )
+        .unwrap();
+        let listed_json: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        let projects = listed_json["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0]["streams"].as_array().unwrap().len(), 1);
+        assert_eq!(projects[1]["streams"].as_array().unwrap().len(), 0);
+
+        let archived = run_with_projects_root(
+            &projects_root,
+            &repo_a,
+            ProjectArgs {
+                action: ProjectAction::Streams {
+                    path: None,
+                    create: None,
+                    scope: None,
+                    persistence: CliWorkstreamPersistence::Persistent,
+                    write_mode: CliWorkstreamWriteMode::ReadOnly,
+                    archive: Some("api-refactor".to_string()),
+                    all: false,
+                    json: true,
+                },
+            },
+        )
+        .unwrap();
+        let archived_json: serde_json::Value = serde_json::from_str(&archived).unwrap();
+        assert_eq!(archived_json["counts"]["idle"], 0);
+        assert_eq!(archived_json["counts"]["archived"], 1);
+        assert_eq!(archived_json["streams"].as_array().unwrap().len(), 0);
+
+        let all_streams = run_with_projects_root(
+            &projects_root,
+            &repo_a,
+            ProjectArgs {
+                action: ProjectAction::Streams {
+                    path: None,
+                    create: None,
+                    scope: None,
+                    persistence: CliWorkstreamPersistence::Persistent,
+                    write_mode: CliWorkstreamWriteMode::ReadOnly,
+                    archive: None,
+                    all: true,
+                    json: true,
+                },
+            },
+        )
+        .unwrap();
+        let all_json: serde_json::Value = serde_json::from_str(&all_streams).unwrap();
+        assert_eq!(all_json["streams"].as_array().unwrap().len(), 1);
+        assert_eq!(all_json["streams"][0]["state"], "archived");
     }
 }

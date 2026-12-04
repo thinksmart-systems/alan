@@ -6,29 +6,39 @@ use nsh_core::element::{ImageSrc, input};
 use nsh_core::prelude::*;
 
 use crate::components::{
-    BtnSize, DISPLAY, Tone, body, button, button_sized, caption, card, column, divider_h,
-    divider_v_short, floating, hexa, ink, mono, path, raised, row, segment, segmented_bar, small,
-    status, sunken,
+    BtnSize, DISPLAY, Tone, body, button, button_sized, caption, card, column, floating, hairline,
+    ink, mono, path, raised, row, section, small, status, sunken,
 };
 use crate::model::{
     ActionReceipt, Activity, Message, PlanStep, RequestKind, Role, content_hash, is_reject,
     option_label, plan_glyph,
 };
 use crate::state::{Attention, Link, StageTab, Store};
-use crate::{graph_view, tactile, tape_view};
+use crate::{tactile, tape_view};
 
-const READING: f32 = 760.0;
+const READING: f32 = 880.0;
 
 pub fn render(store: Store) -> View {
     let has_focus = move || store.focused().is_some();
+    let has_project = move || store.focused_project().is_some();
+    let show_dock = move || {
+        (has_focus() && store.stage_tab.get() == StageTab::Conversation)
+            || (!has_focus() && has_project())
+    };
     view()
         .flex()
         .flex_col()
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .child(when(move || !has_focus(), move || empty_state(store)))
-        .child(when(has_focus, move || header(store)))
+        .child(when(
+            move || !has_focus() && !has_project(),
+            move || empty_state(store),
+        ))
+        .child(when(
+            move || !has_focus() && has_project(),
+            move || sleeping_project_stage(store),
+        ))
         .child(when(
             move || has_focus() && store.stage_tab.get() == StageTab::Conversation,
             move || conversation(store),
@@ -37,23 +47,16 @@ pub fn render(store: Store) -> View {
             move || has_focus() && store.stage_tab.get() == StageTab::Tape,
             move || tape_view::render(store),
         ))
-        .child(when(
-            move || has_focus() && store.stage_tab.get() == StageTab::Graph,
-            move || graph_view::render(store),
-        ))
-        .child(when(
-            move || has_focus() && store.stage_tab.get() == StageTab::Conversation,
-            move || dock(store),
-        ))
+        .child(when(show_dock, move || dock(store)))
 }
 
-/// Centered reading column helper.
+/// Centered fluid reading column helper (`max_w 880px`).
 pub fn reading(child: impl IntoElement) -> View {
     view()
         .flex()
         .flex_row()
         .justify_center()
-        .px(px(28.0))
+        .px(px(20.0))
         .child(
             view()
                 .flex_1()
@@ -74,8 +77,8 @@ fn empty_state(store: Store) -> View {
         .p(px(40.0))
         .child(
             view()
-                .p(px(7.0))
-                .rounded(px(14.0))
+                .p(px(6.0))
+                .rounded(px(4.0))
                 .border_1()
                 .border_color(ink::line_strong())
                 .bg(ink::card())
@@ -83,7 +86,7 @@ fn empty_state(store: Store) -> View {
                 .child(
                     view()
                         .p(px(2.0))
-                        .rounded(px(8.0))
+                        .rounded(px(3.0))
                         .border_1()
                         .border_color(ink::line())
                         .bg(ink::well())
@@ -96,7 +99,7 @@ fn empty_state(store: Store) -> View {
                             ))
                             .w(px(140.0))
                             .h(px(177.0))
-                            .rounded(px(6.0))
+                            .rounded(px(2.0))
                             .overflow_hidden()
                             .object_fit(ResizeMode::Cover),
                         ),
@@ -131,115 +134,109 @@ fn empty_state(store: Store) -> View {
         ))
 }
 
-fn header(store: Store) -> View {
-    let dive_in = when(
-        move || {
-            store.focused().is_some_and(|i| {
-                !i.snap.root_agent.is_empty() && i.agent_path() != i.snap.root_agent
-            })
-        },
-        move || {
-            row()
-                .gap(px(6.0))
-                .child(button_sized("Root", Tone::Quiet, BtnSize::Xs, move || {
-                    if let Some(i) = store.focused() {
-                        let k = i.key().to_string();
-                        store.focus_agent(&k, i.snap.root_agent);
-                    }
-                }))
-                .child(caption("▸"))
-        },
-    );
-
-    let stage_switcher = segmented_bar()
-        .child(segment(
-            "Conversation",
-            move || store.stage_tab.get() == StageTab::Conversation,
-            move || store.stage_tab.set(StageTab::Conversation),
-        ))
-        .child(segment(
-            "Tape",
-            move || store.stage_tab.get() == StageTab::Tape,
-            move || store.stage_tab.set(StageTab::Tape),
-        ))
-        .child(segment(
-            "Graph",
-            move || store.stage_tab.get() == StageTab::Graph,
-            move || store.stage_tab.set(StageTab::Graph),
-        ));
-
-    let bar = row()
-        .h(px(54.0))
-        .px(px(20.0))
-        .gap(px(10.0))
+fn sleeping_project_stage(store: Store) -> View {
+    let content = column()
+        .gap(px(14.0))
+        .py(px(22.0))
         .child(
-            column()
-                .gap(px(1.0))
+            row()
+                .gap(px(10.0))
                 .child(
-                    row()
-                        .gap(px(8.0))
+                    column()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(3.0))
                         .child(
-                            body(move || store.focused().map(|i| i.label()).unwrap_or_default())
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD),
+                            text(move || {
+                                store
+                                    .focused_project()
+                                    .map(|p| p.display_name())
+                                    .unwrap_or_default()
+                            })
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink::text()),
                         )
-                        .child(dive_in)
-                        .child(status(move || {
-                            store.focused().map(|i| i.state_text()).unwrap_or_default()
+                        .child(path(move || {
+                            store
+                                .focused_project()
+                                .map(|p| p.canonical_root_path.display().to_string())
+                                .unwrap_or_default()
                         })),
                 )
-                .child(path(move || {
-                    store.focused().map(|i| i.agent_path()).unwrap_or_default()
+                .child(button_sized("Start Project", Tone::Primary, BtnSize::Sm, move || {
+                    store.wake_selected_project()
                 })),
         )
-        .child(view().flex_1())
-        .child(stage_switcher)
-        .child(divider_v_short(18.0))
+        .child(hairline())
+        .child(
+            row()
+                .gap(px(12.0))
+                .child(caption(move || {
+                    store
+                        .focused_project()
+                        .map(|p| {
+                            let ws = p.streams.len();
+                            let ws_word = if ws == 1 { "workstream" } else { "workstreams" };
+                            format!(
+                                "{ws} {ws_word} · {} unread — Start Project or send below to wake Root.",
+                                p.unread_inbox_count
+                            )
+                        })
+                        .unwrap_or_default()
+                }))
+                .child(view().flex_1())
+                .child(button_sized("+ Workstream", Tone::Plain, BtnSize::Xs, move || {
+                    store.drawer_tab.set(crate::state::DrawerTab::Swarm);
+                    store.xray_open.set(true);
+                    store.workstream_form_open.set(true);
+                })),
+        )
         .child(when(
             move || {
                 store
-                    .focused()
-                    .is_some_and(|i| i.snap.activity == Activity::Running)
+                    .focused_project()
+                    .is_some_and(|p| !p.streams.is_empty())
             },
-            move || button("Stop  ⌘.", Tone::Danger, move || store.interrupt()),
-        ))
-        .child(when(
             move || {
-                store
-                    .focused()
-                    .is_some_and(|i| i.snap.queue_paused && i.snap.activity != Activity::Running)
-            },
-            move || button("Continue", Tone::Primary, move || store.continue_queue()),
-        ))
-        .child(button("Terminal", Tone::Plain, move || store.copy_attach()))
-        .child(button(
-            move || {
-                if store.xray_open.get() {
-                    "Hide ns"
-                } else {
-                    "Namespace"
-                }
-            },
-            Tone::Plain,
-            move || store.xray_open.update(|open| *open = !*open),
-        ))
-        .child(button(
-            move || {
-                if store.focused().is_some_and(|i| i.managed) {
-                    "Stop project"
-                } else {
-                    "Detach"
-                }
-            },
-            Tone::Quiet,
-            move || {
-                if let Some(key) = store.focus.get_untracked() {
-                    store.detach(&key);
-                }
+                column()
+                    .gap(px(0.0))
+                    .child(view().pb(px(6.0)).child(section("Workstreams")))
+                    .child(each(
+                        move || {
+                            store
+                                .focused_project()
+                                .map(|p| p.streams)
+                                .unwrap_or_default()
+                        },
+                        |s| s.name.clone(),
+                        move |item, idx| {
+                            let s = item.get();
+                            let meta = s.summary_meta();
+                            column()
+                                .gap(px(0.0))
+                                .child(when(move || idx.get() > 0, hairline))
+                                .child(
+                                    row()
+                                        .py(px(7.0))
+                                        .gap(px(8.0))
+                                        .child(status(move || s.state.clone()))
+                                        .child(body(s.name.clone()).font_weight(FontWeight::MEDIUM))
+                                        .child(caption(meta))
+                                        .child(view().flex_1())
+                                        .child(small(s.scope.clone())),
+                                )
+                        },
+                    ))
             },
         ));
 
-    column().gap(px(0.0)).child(bar).child(divider_h())
+    view()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(scroll().flex_1().min_h(px(0.0)).child(reading(content)))
 }
 
 fn conversation(store: Store) -> View {
@@ -287,8 +284,8 @@ fn conversation(store: Store) -> View {
             })
             .child(reading(
                 column()
-                    .gap(px(18.0))
-                    .py(px(28.0))
+                    .gap(px(14.0))
+                    .py(px(18.0))
                     .child(lost_banner(store))
                     .child(notice_banner(store))
                     .child(plan(store))
@@ -298,7 +295,7 @@ fn conversation(store: Store) -> View {
     )
 }
 
-/// Inline clickable Process Receipt cards when child Agent Processes exist.
+/// Flush hairline Process Receipts when child Agent Processes exist.
 fn process_receipts(store: Store) -> View {
     let children = move || {
         store
@@ -317,38 +314,55 @@ fn process_receipts(store: Store) -> View {
     view().child(when(
         move || !children().is_empty(),
         move || {
-            card()
-                .p(px(12.0))
-                .gap(px(8.0))
+            column()
+                .gap(px(4.0))
+                .child(hairline())
                 .child(
                     row()
-                        .child(small("Active & Child Agent Processes"))
+                        .pt(px(6.0))
+                        .child(section("Subagents & Processes"))
                         .child(view().flex_1())
-                        .child(button("View Graph  ⌘G", Tone::Quiet, move || {
-                            store.stage_tab.set(StageTab::Graph)
-                        })),
+                        .child(button_sized(
+                            "Inspect Swarm",
+                            Tone::Quiet,
+                            BtnSize::Xs,
+                            move || {
+                                store.drawer_tab.set(crate::state::DrawerTab::Swarm);
+                                store.xray_open.set(true);
+                            },
+                        )),
                 )
-                .child(each(children, Clone::clone, move |proc_item, _| {
+                .child(each(children, Clone::clone, move |proc_item, idx| {
                     let (_, p) = proc_item.get();
                     let target = p.agent_path.clone();
-                    row()
-                        .gap(px(8.0))
-                        .p(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(ink::well())
-                        .border_1()
-                        .border_color(ink::line())
-                        .child(mono(format!("#{}", p.pid)))
-                        .child(body(p.title))
-                        .child(caption(p.isolation))
-                        .child(status(move || p.status.clone()))
-                        .child(view().flex_1())
-                        .child(button("Dive in", Tone::Plain, move || {
-                            if let Some(key) = store.focus.get_untracked() {
-                                store.focus_agent(&key, target.clone());
-                            }
-                        }))
+                    column()
+                        .gap(px(0.0))
+                        .child(when(move || idx.get() > 0, hairline))
+                        .child(
+                            row()
+                                .gap(px(8.0))
+                                .py(px(6.0))
+                                .px(px(6.0))
+                                .rounded(px(6.0))
+                                .hover(|s| s.bg(ink::hover()))
+                                .child(mono(format!("#{}", p.pid)))
+                                .child(body(p.title))
+                                .child(caption(p.isolation))
+                                .child(status(move || p.status.clone()))
+                                .child(view().flex_1())
+                                .child(button_sized(
+                                    "Dive in",
+                                    Tone::Plain,
+                                    BtnSize::Xs,
+                                    move || {
+                                        if let Some(key) = store.focus.get_untracked() {
+                                            store.focus_agent(&key, target.clone());
+                                        }
+                                    },
+                                )),
+                        )
                 }))
+                .child(hairline())
         },
     ))
 }
@@ -396,9 +410,9 @@ fn notice_banner(store: Store) -> View {
                 })
                 .bg(move || {
                     if is_error() {
-                        hexa(0xa8321e10)
+                        ink::danger_wash()
                     } else {
-                        hexa(0xb26b0010)
+                        ink::warn_wash()
                     }
                 })
                 .gap(px(4.0))
@@ -787,7 +801,7 @@ fn decision(store: Store, attention: Attention) -> View {
 }
 
 fn hex_klein_line() -> Hsla {
-    crate::components::hexa(0x002fa74d)
+    ink::accent_border()
 }
 
 fn composer(store: Store) -> View {
@@ -799,9 +813,9 @@ fn composer(store: Store) -> View {
     view()
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .p(px(12.0))
-        .rounded(px(14.0))
+        .gap(px(6.0))
+        .p(px(10.0))
+        .rounded(px(4.0))
         .border_1()
         .border_color(ink::line_strong())
         .bg(ink::card())
@@ -816,18 +830,21 @@ fn composer(store: Store) -> View {
                 .on_change(move |v: &str| store.draft.set(v.to_string()))
                 .on_submit(move |_: &str| store.submit(false)),
         )
-        .child(divider_h())
+        .child(hairline())
         .child(
             row()
                 .child(path(move || {
-                    let Some(i) = store.focused() else {
-                        return String::new();
-                    };
-                    let mut s = format!("→ {}/io/input", i.agent_path());
-                    if i.snap.queue_pending > 0 {
-                        s.push_str(&format!(" · {} queued", i.snap.queue_pending));
+                    if let Some(i) = store.focused() {
+                        let mut s = format!("→ {}/io/input", i.agent_path());
+                        if i.snap.queue_pending > 0 {
+                            s.push_str(&format!(" · {} queued", i.snap.queue_pending));
+                        }
+                        s
+                    } else if let Some(p) = store.focused_project() {
+                        format!("→ wake & send to {}", p.display_name())
+                    } else {
+                        String::new()
                     }
-                    s
                 }))
                 .child(view().flex_1())
                 .child(caption(move || {
@@ -838,14 +855,14 @@ fn composer(store: Store) -> View {
                     }
                 }))
                 .child(when(running, move || {
-                    button_sized("Steer", Tone::Plain, BtnSize::Md, move || {
+                    button_sized("Steer", Tone::Plain, BtnSize::Sm, move || {
                         store.submit(true)
                     })
                 }))
                 .child(button_sized(
                     "Send",
                     Tone::Primary,
-                    BtnSize::Md,
+                    BtnSize::Sm,
                     move || store.submit(false),
                 )),
         )
