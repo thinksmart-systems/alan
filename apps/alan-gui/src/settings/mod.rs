@@ -12,23 +12,26 @@ use nsh_core::prelude::*;
 
 use crate::cli_bridge::{BindingState, PackageEntry};
 use crate::components::{
-    BtnSize, MONO, Tone, body, button_sized, caption, column, divider_h, divider_h_inset, hexa,
-    ink, kbd, list_row, path, row, section, segment_pill, small,
+    BtnSize, MONO, Tone, apply_font, body, button_sized, caption, chrome_font, column, divider_h,
+    divider_h_inset, indicator_accent, ink, kbd, list_row, path, row, section, segment_pill, small,
 };
 use crate::state::{SettingsTab, Store};
 use crate::tactile::{self, Click, play};
 
 /// Left navigation rail shown when `settings_open` is active (matches the
-/// workspace sidebar's exact `264px` width for a zero-jump transition).
+/// workspace sidebar's exact `216px` width for a zero-jump transition).
 pub fn render_rail(store: Store) -> View {
     column()
-        .w(px(264.0))
+        .relative()
+        .overflow_hidden()
+        .w(px(220.0))
         .flex_shrink(0.0)
-        .gap(px(16.0))
-        .px(px(12.0))
-        .pt(px(14.0))
-        .pb(px(12.0))
+        .gap(px(12.0))
+        .px(px(10.0))
+        .pt(px(10.0))
+        .pb(px(10.0))
         .bg(ink::sidebar())
+        .child(crate::desk::panel_layer())
         .child(
             list_row(|| false, move || store.settings_open.set(false))
                 .flex_row()
@@ -127,7 +130,7 @@ pub fn render_page(store: Store) -> View {
 fn nav_item(store: Store, label: &'static str, tab: SettingsTab) -> View {
     view()
         .relative()
-        .rounded(px(8.0))
+        .rounded(px(6.0))
         .px(px(10.0))
         .py(px(7.0))
         .flex()
@@ -149,7 +152,7 @@ fn nav_item(store: Store, label: &'static str, tab: SettingsTab) -> View {
                     .left(px(0.0))
                     .w_full()
                     .h_full()
-                    .rounded(px(8.0))
+                    .rounded(px(6.0))
                     .border_1()
                     .border_color(ink::line())
                     .bg(ink::card())
@@ -159,27 +162,27 @@ fn nav_item(store: Store, label: &'static str, tab: SettingsTab) -> View {
         .child(
             view()
                 .relative()
-                .w(px(3.0))
+                .w(px(2.0))
                 .h(px(15.0))
-                .rounded(px(1.5))
+                .rounded(px(1.0))
                 .bg(move || {
                     if store.settings_tab.get() == tab {
-                        ink::klein()
+                        indicator_accent()
                     } else {
                         ink::clear()
                     }
                 }),
         )
         .child(
-            text(label)
+            apply_font(text(label), chrome_font())
                 .relative()
-                .text_size(px(13.0))
+                .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if store.settings_tab.get() == tab {
-                        ink::klein()
-                    } else {
                         ink::text()
+                    } else {
+                        ink::muted()
                     }
                 }),
         )
@@ -224,7 +227,7 @@ pub(super) fn page_header(title: &'static str, subtitle: &'static str, right: Vi
                             text(title)
                                 .text_size(px(22.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .letter_spacing(px(-0.35))
+                                .letter_spacing(px(-0.45))
                                 .text_color(ink::text()),
                         )
                         .child(small(subtitle)),
@@ -266,23 +269,24 @@ pub(super) fn setting_row(
 /// Lightweight inline status tag (`default`, `configured`, `Ready`, etc.).
 pub(super) fn pill_tag(label: impl IntoReactive<SharedString>, accent: bool) -> View {
     let (bg, fg, border) = if accent {
-        (ink::klein_wash(), ink::klein(), hexa(0x002fa733))
+        (ink::klein_wash(), ink::klein(), ink::accent_border())
     } else {
         (ink::well(), ink::muted(), ink::line())
     };
     view()
-        .px(px(8.0))
+        .px(px(7.0))
         .h(px(20.0))
         .flex()
         .flex_row()
         .items_center()
-        .rounded(px(10.0))
+        .rounded(px(4.5))
         .border_1()
         .border_color(border)
         .bg(bg)
         .child(
             text(label)
                 .font_family(MONO)
+                .tabular_nums()
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg),
@@ -292,23 +296,24 @@ pub(super) fn pill_tag(label: impl IntoReactive<SharedString>, accent: bool) -> 
 /// Quiet positive/neutral status tag (`configured` / `unset` / `Ready`).
 pub(super) fn status_pill(label: impl IntoReactive<SharedString>, ok: bool) -> View {
     let (bg, fg, border) = if ok {
-        (hexa(0x2f7d4f14), ink::run(), hexa(0x2f7d4f38))
+        (ink::run_wash(), ink::run(), ink::run_border())
     } else {
         (ink::well(), ink::muted(), ink::line())
     };
     view()
-        .px(px(8.0))
+        .px(px(7.0))
         .h(px(20.0))
         .flex()
         .flex_row()
         .items_center()
-        .rounded(px(10.0))
+        .rounded(px(4.5))
         .border_1()
         .border_color(border)
         .bg(bg)
         .child(
             text(label)
                 .font_family(MONO)
+                .tabular_nums()
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg),

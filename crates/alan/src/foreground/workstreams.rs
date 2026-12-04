@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alan_agent_engine::{
-    InboxDigestStatus, WorkstreamPersistence, WorkstreamState, archive_workstream,
+    InboxDigestStatus, WorkstreamPersistence, WorkstreamState, archive_workstream_with_lease,
     list_unread_inbox_digests, load_project_ledger, load_workstream_record,
     mark_all_inbox_digests_digested, resolve_bound_project, upsert_workstream,
 };
@@ -116,7 +116,7 @@ pub(super) fn build_workstream_control_handler(
                     let Some((root, project_key)) = bound else {
                         bail!("archiving workstreams requires an explicitly bound project");
                     };
-                    archive_workstream(&root, &project_key, &name, None)?;
+                    archive_workstream_with_lease(&root, &project_key, &name, None)?;
                     let overview = build_overview(&root, &project_key, &live_pids)?;
                     Ok(WorkstreamControlResult::ActionCompleted {
                         message: format!("Archived workstream '{name}'."),

@@ -36,9 +36,10 @@ pub use lease::{
 pub use ledger::{
     CronStreamPolicy, PROJECT_LEDGER_VERSION, ProjectLedger, WORKSTREAM_RECORD_VERSION,
     WorkstreamCounts, WorkstreamPersistence, WorkstreamRecord, WorkstreamState,
-    WorkstreamWriteMode, archive_workstream, complete_workstream, idle_workstream, ledger_path,
-    load_project_ledger, load_workstream_record, pause_workstream_error, resume_workstream,
-    stream_path, streams_dir, upsert_workstream, workstream_counts,
+    WorkstreamWriteMode, archive_workstream, archive_workstream_with_lease, complete_workstream,
+    idle_workstream, ledger_path, load_project_ledger, load_workstream_record,
+    pause_workstream_error, resume_workstream, stream_path, streams_dir, upsert_workstream,
+    workstream_counts,
 };
 
 const MAX_IDENTIFIER_LEN: usize = 128;

@@ -103,8 +103,8 @@ pub fn render(store: Store) -> View {
     };
 
     let body = column()
-        .gap(px(12.0))
-        .py(px(22.0))
+        .gap(px(10.0))
+        .py(px(16.0))
         .child(controls)
         .child(path(move || {
             store
@@ -151,9 +151,9 @@ fn frame_row(frame: TapeFrame, expanded: Signal<Option<usize>>) -> View {
         TapeKind::System => ink::muted(),
     };
     let head = row()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .px(px(8.0))
-        .py(px(10.0))
+        .py(px(7.0))
         .rounded(px(6.0))
         .cursor_pointer()
         .hover(|s| s.bg(ink::hover()))

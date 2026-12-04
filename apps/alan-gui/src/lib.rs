@@ -9,13 +9,14 @@
 //! Macintosh shadows and bevelled controls, with alanworks Klein blue as the
 //! single accent.
 
+mod avatar;
 mod canvas;
 pub mod cli_bridge;
 pub mod client;
 mod components;
 mod desk;
 pub mod discovery;
-mod graph_view;
+mod hardware;
 pub mod host_runner;
 mod inspector;
 pub mod model;
@@ -23,33 +24,51 @@ mod palette;
 mod rail;
 mod settings;
 mod state;
+mod store_cli;
 pub mod tactile;
 mod tape_view;
 pub mod worker;
 
 use components::{
-    ALAN_THEME_JSON, BtnSize, DISPLAY, MONO, Tone, body, button, button_sized, caption, card,
-    column, divider_h, divider_v, divider_v_short, hexa, ink, kbd, modal_chassis, path, pinstripes,
-    row, section, segment, segmented_bar, small, status,
+    BtnSize, MONO, Tone, body, button, button_sized, caption, card, column, divider_h, divider_v,
+    ink, modal_chassis, oled, path, row, section, segment, segmented_bar, small, status_led,
 };
 use host_runner::{LaunchMode, Posture};
+use model::Activity;
 use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::{
     MenuItem, cancel_quit_request, on_quit_request, set_application_menu, title_bar, window,
 };
 use nsh_core::prelude::*;
-use state::Store;
+use state::{Store, StyleEdition, ThemeMode};
 
 /// Bundle identifier shared by the desktop launchers.
 pub const APP_ID: &str = "systems.thinksmart.alan";
 
-const BAR: f32 = 38.0;
+const BAR: f32 = 42.0;
 
 static LAUNCH_ATTACH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static LAUNCH_OPEN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static LAUNCH_STAGE: std::sync::OnceLock<state::StageTab> = std::sync::OnceLock::new();
 static LAUNCH_DRAWER: std::sync::OnceLock<state::DrawerTab> = std::sync::OnceLock::new();
+static LAUNCH_DRAWER_CLOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static LAUNCH_SETTINGS: std::sync::OnceLock<state::SettingsTab> = std::sync::OnceLock::new();
+static LAUNCH_THEME: std::sync::OnceLock<state::ThemeMode> = std::sync::OnceLock::new();
+static LAUNCH_STYLE: std::sync::OnceLock<state::StyleEdition> = std::sync::OnceLock::new();
+
+/// Explicit launch-time theme (`--theme light|dark`).
+pub fn theme_on_launch(theme: &str) {
+    let parsed = match theme.trim().to_ascii_lowercase().as_str() {
+        "dark" | "black" => state::ThemeMode::Dark,
+        _ => state::ThemeMode::Light,
+    };
+    let _ = LAUNCH_THEME.set(parsed);
+}
+
+/// Explicit launch-time design style (`--style field|swiss`).
+pub fn style_on_launch(style: &str) {
+    let _ = LAUNCH_STYLE.set(components::parse_style_edition(style));
+}
 
 /// Explicit launch-time Settings Hub tab (`--settings mcp|routing|skills|memory|general`).
 pub fn settings_on_launch(tab: &str) {
@@ -74,23 +93,25 @@ pub fn open_on_launch(project_dir: std::path::PathBuf) {
     let _ = LAUNCH_OPEN.set(project_dir);
 }
 
-/// Explicit launch-time stage view (`--stage conversation|tape|graph`).
+/// Explicit launch-time stage view (`--stage conversation|tape`).
 pub fn stage_on_launch(stage: &str) {
     let parsed = match stage.trim().to_ascii_lowercase().as_str() {
         "tape" => state::StageTab::Tape,
-        "graph" => state::StageTab::Graph,
         _ => state::StageTab::Conversation,
     };
     let _ = LAUNCH_STAGE.set(parsed);
 }
 
-/// Explicit launch-time Namespace drawer tab (`--drawer overview|files`).
+/// Explicit launch-time panel tab (`--drawer proc|mnt|fs|closed`).
 pub fn drawer_on_launch(drawer: &str) {
     let parsed = match drawer.trim().to_ascii_lowercase().as_str() {
-        "files" => state::DrawerTab::Files,
-        _ => state::DrawerTab::Overview,
+        "mnt" | "context" => Some(state::DrawerTab::Mnt),
+        "fs" | "files" => Some(state::DrawerTab::Fs),
+        "closed" => None,
+        _ => Some(state::DrawerTab::Proc),
     };
-    let _ = LAUNCH_DRAWER.set(parsed);
+    let _ = LAUNCH_DRAWER.set(parsed.unwrap_or(state::DrawerTab::Proc));
+    let _ = LAUNCH_DRAWER_CLOSED.set(parsed.is_none());
 }
 
 #[native_module("alan/native")]
@@ -114,8 +135,36 @@ fn window_attributes() -> WindowAttributes {
 #[component]
 pub fn App() -> impl IntoElement {
     register_fonts();
-    set_tokens(nsh_base::tokens_of(Some(ALAN_THEME_JSON)).expect("valid theme"));
     let store = Store::new();
+    let initial_theme = LAUNCH_THEME
+        .get()
+        .copied()
+        .or_else(|| {
+            std::env::var("ALAN_GUI_THEME").ok().map(|t| {
+                match t.trim().to_ascii_lowercase().as_str() {
+                    "dark" | "black" => ThemeMode::Dark,
+                    _ => ThemeMode::Light,
+                }
+            })
+        })
+        .unwrap_or_default();
+    let initial_style = LAUNCH_STYLE
+        .get()
+        .copied()
+        .or_else(|| {
+            std::env::var("ALAN_GUI_STYLE")
+                .ok()
+                .map(|s| components::parse_style_edition(&s))
+        })
+        .unwrap_or_default();
+    store.theme.set(initial_theme);
+    store.style.set(initial_style);
+    components::set_theme_mode(initial_theme);
+    components::set_style_edition(initial_style);
+    set_tokens(
+        nsh_base::tokens_of(Some(&components::theme_json(initial_theme, initial_style)))
+            .expect("valid theme"),
+    );
     store.start();
     if let Some(dir) = LAUNCH_ATTACH.get() {
         match discovery::inspect(dir, discovery::current_uid(), |_| true) {
@@ -129,14 +178,50 @@ pub fn App() -> impl IntoElement {
     if let Some(dir) = LAUNCH_OPEN.get() {
         store.open_project(dir.clone(), LaunchMode::Fresh, Posture::Governed);
     }
-    if let Some(stage) = LAUNCH_STAGE.get().copied() {
+    if let Some(stage) = LAUNCH_STAGE.get().copied().or_else(|| {
+        std::env::var("ALAN_GUI_STAGE")
+            .ok()
+            .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "tape" => state::StageTab::Tape,
+                _ => state::StageTab::Conversation,
+            })
+    }) {
         store.stage_tab.set(stage);
+    }
+    if let Ok(drawer_env) = std::env::var("ALAN_GUI_DRAWER") {
+        match drawer_env.trim().to_ascii_lowercase().as_str() {
+            "closed" => store.xray_open.set(false),
+            "mnt" | "context" => {
+                store.drawer_tab.set(state::DrawerTab::Mnt);
+                store.xray_open.set(true);
+            }
+            "fs" | "files" => {
+                store.drawer_tab.set(state::DrawerTab::Fs);
+                store.xray_open.set(true);
+            }
+            _ => {
+                store.drawer_tab.set(state::DrawerTab::Proc);
+                store.xray_open.set(true);
+            }
+        }
     }
     if let Some(drawer) = LAUNCH_DRAWER.get().copied() {
         store.drawer_tab.set(drawer);
-        store.xray_open.set(true);
+        store
+            .xray_open
+            .set(!LAUNCH_DRAWER_CLOSED.get().copied().unwrap_or(false));
     }
-    if let Some(tab) = LAUNCH_SETTINGS.get().copied() {
+    if let Some(tab) = LAUNCH_SETTINGS.get().copied().or_else(|| {
+        std::env::var("ALAN_GUI_SETTINGS").ok().map(|t| {
+            match t.trim().to_ascii_lowercase().as_str() {
+                "routing" => state::SettingsTab::Routing,
+                "skills" => state::SettingsTab::Skills,
+                "memory" => state::SettingsTab::Memory,
+                "general" => state::SettingsTab::General,
+                _ => state::SettingsTab::Mcp,
+            }
+        })
+    }) {
         store.open_settings_tab(tab);
     }
     let last_fs_focus = signal::<Option<String>>(None);
@@ -149,7 +234,7 @@ pub fn App() -> impl IntoElement {
             store.fs_preview.set(None);
             store.fs_path.set("/".into());
         }
-        if store.drawer_tab.get() == state::DrawerTab::Files
+        if store.drawer_tab.get() == state::DrawerTab::Fs
             && store.xray_open.get()
             && cur_focus.is_some()
             && (focus_changed || store.fs_entries.with_untracked(Vec::is_empty))
@@ -177,115 +262,130 @@ pub fn App() -> impl IntoElement {
         .default_size(size(px(1280.0), px(820.0)))
         .restore_bounds(true)
         .content(move || {
+            view().flex().flex_col().flex_1().child(each(
+                move || vec![(store.theme.get(), store.style.get())],
+                |k: &(ThemeMode, StyleEdition)| *k,
+                move |item, _| {
+                    let (m, st) = item.get();
+                    components::set_theme_mode(m);
+                    components::set_style_edition(st);
+                    set_tokens(
+                        nsh_base::tokens_of(Some(&components::theme_json(m, st)))
+                            .expect("valid theme"),
+                    );
+                    workbench_root(store)
+                },
+            ))
+        })
+}
+
+fn workbench_root(store: Store) -> View {
+    view()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .bg(ink::window())
+        .text_color(ink::text())
+        .child(topbar(store))
+        .child(divider_h())
+        .child(
             view()
                 .flex()
-                .flex_col()
+                .flex_row()
                 .flex_1()
-                .bg(ink::window())
-                .text_color(ink::text())
-                .child(title(store))
-                .child(divider_h())
-                .child(
-                    view()
-                        .flex()
-                        .flex_row()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .child(when(
-                            move || !store.settings_open.get(),
-                            move || {
+                .min_h(px(0.0))
+                .child(when(
+                    move || !store.settings_open.get(),
+                    move || {
+                        view()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .child(rail::render(store))
+                            .child(divider_v())
+                            .child(
                                 view()
                                     .flex()
-                                    .flex_row()
+                                    .flex_col()
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .min_h(px(0.0))
-                                    .child(rail::render(store))
-                                    .child(divider_v())
-                                    .child(
-                                        view()
-                                            .flex()
-                                            .flex_col()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .min_h(px(0.0))
-                                            .child(desk::layer())
-                                            .child(canvas::render(store)),
-                                    )
-                                    .child(when(
-                                        move || store.xray_open.get(),
-                                        move || {
-                                            view()
-                                                .flex()
-                                                .flex_row()
-                                                .h_full()
-                                                .child(divider_v())
-                                                .child(inspector::render(store))
-                                        },
-                                    ))
-                            },
-                        ))
-                        .child(when(
-                            move || store.settings_open.get(),
-                            move || {
+                                    .child(desk::layer())
+                                    .child(canvas::render(store)),
+                            )
+                            .child(when(
+                                move || store.xray_open.get(),
+                                move || {
+                                    view()
+                                        .flex()
+                                        .flex_row()
+                                        .h_full()
+                                        .child(divider_v())
+                                        .child(inspector::render(store))
+                                },
+                            ))
+                    },
+                ))
+                .child(when(
+                    move || store.settings_open.get(),
+                    move || {
+                        view()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .child(settings::render_rail(store))
+                            .child(divider_v())
+                            .child(
                                 view()
                                     .flex()
-                                    .flex_row()
+                                    .flex_col()
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .min_h(px(0.0))
-                                    .child(settings::render_rail(store))
-                                    .child(divider_v())
-                                    .child(
-                                        view()
-                                            .flex()
-                                            .flex_col()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .min_h(px(0.0))
-                                            .child(desk::layer())
-                                            .child(settings::render_page(store)),
-                                    )
-                            },
-                        ))
-                        .child(when(
-                            move || store.palette_open.get(),
-                            move || {
+                                    .child(desk::layer())
+                                    .child(settings::render_page(store)),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || store.palette_open.get(),
+                    move || {
+                        view()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .w_full()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .pt(px(64.0))
+                            .child(
                                 view()
                                     .absolute()
                                     .top(px(0.0))
                                     .left(px(0.0))
                                     .w_full()
                                     .h_full()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .pt(px(64.0))
-                                    .child(
-                                        view()
-                                            .absolute()
-                                            .top(px(0.0))
-                                            .left(px(0.0))
-                                            .w_full()
-                                            .h_full()
-                                            .bg(hexa(0x1d1b162e))
-                                            .on_press(move || store.palette_open.set(false)),
-                                    )
-                                    .child(palette::render(store))
-                            },
-                        ))
-                        .child(when(
-                            move || store.open_prompt.get().is_some(),
-                            move || open_prompt_modal(store),
-                        ))
-                        .child(when(
-                            move || store.confirm_quit.get(),
-                            move || confirm_quit_modal(store),
-                        )),
-                )
-                .child(divider_h())
-                .child(status_line(store))
-        })
+                                    .bg(ink::backdrop())
+                                    .on_press(move || store.palette_open.set(false)),
+                            )
+                            .child(palette::render(store))
+                    },
+                ))
+                .child(when(
+                    move || store.open_prompt.get().is_some(),
+                    move || open_prompt_modal(store),
+                ))
+                .child(when(
+                    move || store.confirm_quit.get(),
+                    move || confirm_quit_modal(store),
+                )),
+        )
 }
 
 /// The alanworks faces: Go and Go Mono (BSD) for text, League Gothic (OFL)
@@ -573,7 +673,7 @@ fn modal_backdrop(store: Store, dialog: View) -> View {
                 .left(px(0.0))
                 .w_full()
                 .h_full()
-                .bg(hexa(0x1d1b162e))
+                .bg(ink::backdrop())
                 .on_press(move || {
                     store.open_prompt.set(None);
                     if store.confirm_quit.get_untracked() {
@@ -597,6 +697,9 @@ fn shortcuts(store: Store) {
             store.open_settings();
         }
     });
+    on_key("mod+\\", move |_| {
+        store.xray_open.update(|open| *open = !*open)
+    });
     on_key("mod+i", move |_| {
         store.xray_open.update(|open| *open = !*open)
     });
@@ -609,30 +712,32 @@ fn shortcuts(store: Store) {
             };
         });
     });
-    on_key("mod+g", move |_| {
-        store.stage_tab.update(|tab| {
-            *tab = if *tab == state::StageTab::Graph {
-                state::StageTab::Conversation
-            } else {
-                state::StageTab::Graph
-            };
-        });
-    });
     on_key("mod+.", move |_| store.interrupt());
     on_key("mod+j", move |_| {
         if let Some(first) = store.attention().first() {
-            store.focus.set(Some(first.key.clone()));
+            store.select_instance(&first.key);
         }
     });
     on_key("mod+shift+c", move |_| store.copy_attach());
-    on_key("mod+r", move |_| store.scan());
+    on_key("mod+shift+l", move |_| store.toggle_theme());
+    on_key("mod+r", move |_| {
+        store.scan();
+        store.refresh_projects();
+    });
     for n in 1..=9usize {
         on_key(format!("mod+{n}").as_str(), move |_| {
+            let project_key = store
+                .projects
+                .with_untracked(|list| list.get(n - 1).map(|p| p.project_key.clone()));
+            if let Some(pk) = project_key {
+                store.select_project(&pk);
+                return;
+            }
             let key = store
                 .instances
                 .with_untracked(|list| list.get(n - 1).map(|i| i.key().to_string()));
-            if key.is_some() {
-                store.focus.set(key);
+            if let Some(k) = key {
+                store.select_instance(&k);
             }
         });
     }
@@ -651,103 +756,182 @@ fn shortcuts(store: Store) {
     });
 }
 
-/// Subtle Macintosh title bar: 4-line grooved pinstripes either side of a quiet plate.
-fn title(store: Store) -> View {
+/// Unified 40px Pro-App topbar: traffic lights clearance, workspace breadcrumb,
+/// subtle platinum drag spacer (never wrapping interactive controls), Chat/Tape switcher,
+/// and borderless panel actions.
+fn topbar(store: Store) -> View {
+    let has_stage_target = move || store.focused().is_some() || store.focused_project().is_some();
+    let has_focus = move || store.focused().is_some();
+    let is_running = move || {
+        store
+            .focused()
+            .is_some_and(|i| i.snap.activity == Activity::Running)
+    };
+    let queue_paused = move || {
+        store
+            .focused()
+            .is_some_and(|i| i.snap.queue_paused && i.snap.activity != Activity::Running)
+    };
+    let in_subagent = move || {
+        store
+            .focused()
+            .is_some_and(|i| !i.snap.root_agent.is_empty() && i.agent_path() != i.snap.root_agent)
+    };
+
+    let oled_text = move || {
+        if store.settings_open.get() {
+            return "CFG · SYS".to_string();
+        }
+        if let Some(i) = store.focused() {
+            let tag = match i.state_text().as_str() {
+                "working" | "running" => "RUN",
+                "needs you" => "REQ",
+                "attaching" => "LNK",
+                "disconnected" => "ERR",
+                _ => "RDY",
+            };
+            return format!("{tag} · {}", i.agent_path());
+        }
+        if let Some(p) = store.focused_project() {
+            return format!("SLP · {} WS", p.streams.len());
+        }
+        "IDLE · 0".to_string()
+    };
+
+    let oled_led = move || {
+        if store.settings_open.get() {
+            return ink::faint();
+        }
+        if let Some(i) = store.focused() {
+            return status_led(&i.state_text());
+        }
+        ink::faint()
+    };
+
+    let theme_dial = move || {
+        row()
+            .gap(px(4.0))
+            .pl(px(4.0))
+            .child(
+                components::apply_font(text("L"), components::chrome_font())
+                    .tabular_nums()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || {
+                        if store.theme.get() == ThemeMode::Light {
+                            ink::text()
+                        } else {
+                            ink::muted()
+                        }
+                    }),
+            )
+            .child(hardware::rotary_knob(
+                22.0,
+                move || {
+                    if store.theme.get() == ThemeMode::Dark {
+                        42.0
+                    } else {
+                        -42.0
+                    }
+                },
+                true,
+                move || store.toggle_theme(),
+            ))
+            .child(
+                components::apply_font(text("D"), components::chrome_font())
+                    .tabular_nums()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || {
+                        if store.theme.get() == ThemeMode::Dark {
+                            ink::text()
+                        } else {
+                            ink::muted()
+                        }
+                    }),
+            )
+    };
+
     view()
+        .relative()
+        .overflow_hidden()
         .h(px(BAR))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
-        .pl(move || px(title_bar().left.0.max(76.0) + 8.0))
-        .pr(px(14.0))
-        .bg(ink::window())
-        .window_drag(true)
-        .child(pinstripes(4))
+        .gap(px(8.0))
+        .pl(move || px(title_bar().left.0.max(76.0) + 10.0))
+        .pr(px(12.0))
+        .bg(ink::sidebar())
+        .child(desk::panel_layer())
         .child(
             row()
-                .gap(px(8.0))
-                .px(px(10.0))
+                .gap(px(5.0))
                 .child(
-                    text("ALAN")
-                        .font_family(DISPLAY)
-                        .text_size(px(18.0))
-                        .text_color(ink::klein()),
+                    components::apply_font(text("ALAN"), components::chrome_font())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .letter_spacing(px(2.2))
+                        .text_color(ink::text()),
                 )
                 .child(
-                    text(move || {
-                        if store.settings_open.get() {
-                            return "settings & extensions".to_string();
-                        }
-                        let n = store.instances.with(Vec::len);
-                        match n {
-                            0 => "alan9 workbench".to_string(),
-                            1 => "1 attached".to_string(),
-                            n => format!("{n} attached"),
-                        }
-                    })
-                    .font_family(MONO)
-                    .text_size(px(11.0))
-                    .text_color(ink::muted()),
+                    view()
+                        .w(px(4.5))
+                        .h(px(4.5))
+                        .rounded(px(2.25))
+                        .bg(ink::klein()),
+                )
+                .child(
+                    text("9")
+                        .font_family(MONO)
+                        .tabular_nums()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ink::muted()),
                 ),
         )
-        .child(pinstripes(4))
-}
-
-fn hint(key: &'static str, label: &'static str) -> View {
-    row().gap(px(4.0)).child(kbd(key)).child(caption(label))
-}
-
-/// Bottom status line: focus, state, context %, ephemeral receipt, key hints.
-fn status_line(store: Store) -> View {
-    row()
-        .h(px(28.0))
-        .px(px(14.0))
-        .gap(px(10.0))
-        .bg(ink::window())
-        .child(status(move || {
-            store
-                .focused()
-                .map(|i| i.state_text())
-                .unwrap_or_else(|| "nothing attached".into())
-        }))
         .child(when(
-            move || store.focused().is_some(),
-            || divider_v_short(12.0),
+            move || store.settings_open.get(),
+            || {
+                row()
+                    .gap(px(8.0))
+                    .child(caption("/"))
+                    .child(small("Settings & Extensions"))
+            },
         ))
-        .child(
-            text(move || {
-                store
-                    .focused()
-                    .map(|i| format!("{} · {}", i.label(), i.agent_path()))
-                    .unwrap_or_default()
-            })
-            .font_family(MONO)
-            .text_size(px(11.0))
-            .text_color(ink::muted()),
-        )
         .child(when(
-            move || store.focused().and_then(|i| i.snap.usage).is_some(),
-            || divider_v_short(12.0),
+            move || !store.settings_open.get() && has_stage_target(),
+            move || {
+                row()
+                    .gap(px(8.0))
+                    .child(caption("/"))
+                    .child(
+                        text(move || {
+                            if let Some(i) = store.focused() {
+                                i.label()
+                            } else if let Some(p) = store.focused_project() {
+                                p.display_name()
+                            } else {
+                                String::new()
+                            }
+                        })
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink::text()),
+                    )
+                    .child(when(in_subagent, move || {
+                        button_sized("↑ Root", Tone::Quiet, BtnSize::Xs, move || {
+                            if let Some(i) = store.focused() {
+                                let k = i.key().to_string();
+                                store.focus_agent(&k, i.snap.root_agent);
+                            }
+                        })
+                    }))
+            },
         ))
-        .child(
-            text(move || {
-                store
-                    .focused()
-                    .and_then(|i| i.snap.usage)
-                    .map(|u| {
-                        let pct = (u.context_tokens * 100)
-                            .checked_div(u.context_window)
-                            .unwrap_or(0);
-                        format!("ctx {pct}% · {}", model::compact_tokens(u.context_tokens))
-                    })
-                    .unwrap_or_default()
-            })
-            .font_family(MONO)
-            .text_size(px(11.0))
-            .text_color(ink::muted()),
-        )
-        .child(view().flex_1().child(when(
+        .child(oled(oled_led, oled_text))
+        .child(view().flex_1().min_w(px(24.0)).h_full().window_drag(true))
+        .child(when(
             move || store.toast.get().is_some(),
             move || {
                 let note = text(move || {
@@ -758,34 +942,84 @@ fn status_line(store: Store) -> View {
                         .unwrap_or_default()
                 })
                 .font_family(MONO)
-                .text_size(px(11.0))
-                .text_color(ink::klein());
+                .text_size(px(10.5))
+                .text_color(move || {
+                    if store.toast.get().is_some_and(|(_, ok)| ok) {
+                        ink::klein()
+                    } else {
+                        ink::danger()
+                    }
+                });
                 tactile::reveal(
-                    view().child(note),
+                    view().px(px(6.0)).child(note),
                     0.0,
-                    4.0,
+                    3.0,
                     None,
                     tactile::MESSAGE_MS,
                     false,
                 )
             },
-        )))
-        .child(button_sized(
-            move || {
-                if store.sound_enabled.get() {
-                    "Sound on"
-                } else {
-                    "Muted"
-                }
-            },
-            Tone::Plain,
-            BtnSize::Xs,
-            move || store.toggle_sound(),
         ))
-        .child(divider_v_short(12.0))
-        .child(hint("⌘K", "commands"))
-        .child(hint("⌘T", "tape"))
-        .child(hint("⌘G", "graph"))
-        .child(hint("⌘I", "namespace"))
-        .child(hint("⌘.", "stop"))
+        .child(when(
+            move || !store.settings_open.get(),
+            move || {
+                row()
+                    .gap(px(4.0))
+                    .child(when(has_stage_target, move || {
+                        segmented_bar()
+                            .child(segment(
+                                "Chat",
+                                move || store.stage_tab.get() == state::StageTab::Conversation,
+                                move || store.stage_tab.set(state::StageTab::Conversation),
+                            ))
+                            .child(segment(
+                                "Tape",
+                                move || store.stage_tab.get() == state::StageTab::Tape,
+                                move || store.stage_tab.set(state::StageTab::Tape),
+                            ))
+                    }))
+                    .child(when(has_focus, move || {
+                        row()
+                            .gap(px(4.0))
+                            .child(button_sized(
+                                "Terminal",
+                                Tone::Quiet,
+                                BtnSize::Xs,
+                                move || store.copy_attach(),
+                            ))
+                            .child(when(is_running, move || {
+                                button_sized("Stop", Tone::Danger, BtnSize::Xs, move || {
+                                    store.interrupt()
+                                })
+                                .gap(px(4.0))
+                                .child(
+                                    hardware::transport_symbol(
+                                        hardware::TransportKind::Stop,
+                                        ink::danger(),
+                                        8.5,
+                                    ),
+                                )
+                            }))
+                            .child(when(queue_paused, move || {
+                                button_sized("Continue", Tone::Primary, BtnSize::Xs, move || {
+                                    store.continue_queue()
+                                })
+                            }))
+                    }))
+                    .child(button_sized(
+                        move || {
+                            if store.xray_open.get() {
+                                "Hide Panel"
+                            } else {
+                                "Panel"
+                            }
+                        },
+                        Tone::Quiet,
+                        BtnSize::Xs,
+                        move || store.xray_open.update(|open| *open = !*open),
+                    ))
+                    .child(theme_dial())
+            },
+        ))
+        .child(when(move || store.settings_open.get(), theme_dial))
 }

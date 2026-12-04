@@ -178,8 +178,6 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
 ) -> std::result::Result<PreparedWorkstreamLaunch, Box<PrelaunchFailure>> {
     revalidate_live_host_mounts(runtime, &request.host_mounts).await?;
 
-    let write_isolation = prepare_write_isolation(runtime, request, None).await?;
-
     let Some(stream_name) = request.stream_name.as_deref() else {
         if request.persistence == Some(WorkstreamPersistence::Persistent) {
             return Err(prelaunch_err(
@@ -187,6 +185,7 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
                 "Persistent workstreams require a non-empty stream_name.",
             ));
         }
+        let write_isolation = prepare_write_isolation(runtime, request, None, None).await?;
         return Ok(PreparedWorkstreamLaunch {
             tracked: None,
             checkpoint_resume: None,
@@ -210,6 +209,7 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
             ));
         }
         // Ephemeral or unbound sessions never load or mutate ledger.json for one-off runs.
+        let write_isolation = prepare_write_isolation(runtime, request, None, None).await?;
         return Ok(PreparedWorkstreamLaunch {
             tracked: None,
             checkpoint_resume: None,
@@ -242,12 +242,69 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
             }
             WorkstreamState::Idle => {
                 if existing.persistence != WorkstreamPersistence::Persistent {
-                    return Err(prelaunch_err(
-                        "workstream_invalid_state",
-                        format!(
-                            "Non-persistent workstream '{stream_name}' cannot be resumed from idle."
-                        ),
-                    ));
+                    if existing.last_checkpoint_ref.is_some() || existing.rollout_ref.is_some() {
+                        return Err(prelaunch_err(
+                            "workstream_invalid_state",
+                            format!(
+                                "Non-persistent workstream '{stream_name}' cannot be resumed from idle."
+                            ),
+                        ));
+                    }
+                    if request.persistence == Some(WorkstreamPersistence::Persistent) {
+                        return Err(prelaunch_err(
+                            "workstream_persistence_mismatch",
+                            format!(
+                                "Workstream '{stream_name}' is one_off and cannot be launched as persistent."
+                            ),
+                        ));
+                    }
+
+                    let lease = acquire_interactive_stream_lease(&store, stream_name)?;
+                    let write_isolation = prepare_write_isolation(
+                        runtime,
+                        request,
+                        Some(existing.write_mode),
+                        existing.rollout_ref.as_deref(),
+                    )
+                    .await?;
+                    let effective_model = request
+                        .model
+                        .clone()
+                        .or_else(|| existing.model_override.clone());
+                    let mut launching = existing;
+                    launching.state = WorkstreamState::Running;
+                    apply_launch_overrides_to_record(
+                        &mut launching,
+                        request,
+                        &effective_model,
+                        &write_isolation,
+                    );
+                    launching.updated_at = chrono::Utc::now().to_rfc3339();
+                    let persisted = upsert_workstream(
+                        &store.projects_root,
+                        &store.project_key,
+                        launching,
+                    )
+                    .map_err(|err| {
+                        prelaunch_err(
+                            "workstream_store_error",
+                            format!(
+                                "Failed to launch pre-created workstream '{stream_name}': {err}"
+                            ),
+                        )
+                    })?;
+
+                    return Ok(PreparedWorkstreamLaunch {
+                        tracked: Some(TrackedWorkstream {
+                            store,
+                            name: persisted.name,
+                            persistence: WorkstreamPersistence::OneOff,
+                            lease: Some(lease),
+                        }),
+                        checkpoint_resume: None,
+                        effective_model,
+                        write_isolation,
+                    });
                 }
                 if request.persistence == Some(WorkstreamPersistence::OneOff) {
                     return Err(prelaunch_err(
@@ -260,6 +317,13 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
 
                 revalidate_live_task_budget(runtime).await?;
                 let lease = acquire_interactive_stream_lease(&store, stream_name)?;
+                let write_isolation = prepare_write_isolation(
+                    runtime,
+                    request,
+                    Some(existing.write_mode),
+                    existing.last_checkpoint_ref.as_deref(),
+                )
+                .await?;
 
                 let checkpoint_resume =
                     existing
@@ -283,30 +347,12 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
                             )
                         })?;
 
-                let mut metadata_updated = false;
-                if let Some(scope) = request.scope.as_deref()
-                    && resumed.scope != scope
-                {
-                    resumed.scope = scope.to_string();
-                    metadata_updated = true;
-                }
-                if effective_model != resumed.model_override {
-                    resumed.model_override.clone_from(&effective_model);
-                    metadata_updated = true;
-                }
-                if resumed.write_mode != write_isolation.write_mode {
-                    resumed.write_mode = write_isolation.write_mode;
-                    metadata_updated = true;
-                }
-                let next_worktree_ref = write_isolation
-                    .isolated_workspace
-                    .as_ref()
-                    .map(|ctx| ctx.allocation.workspace_ref.clone());
-                if next_worktree_ref.is_some() && resumed.worktree_ref != next_worktree_ref {
-                    resumed.worktree_ref = next_worktree_ref;
-                    metadata_updated = true;
-                }
-                if metadata_updated {
+                if apply_launch_overrides_to_record(
+                    &mut resumed,
+                    request,
+                    &effective_model,
+                    &write_isolation,
+                ) {
                     resumed = upsert_workstream(&store.projects_root, &store.project_key, resumed)
                         .map_err(|err| {
                             prelaunch_err(
@@ -347,12 +393,11 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
     }
 
     let persistence = request.effective_persistence();
-    let lease = if persistence == WorkstreamPersistence::Persistent {
+    if persistence == WorkstreamPersistence::Persistent {
         revalidate_live_task_budget(runtime).await?;
-        Some(acquire_interactive_stream_lease(&store, stream_name)?)
-    } else {
-        None
-    };
+    }
+    let lease = Some(acquire_interactive_stream_lease(&store, stream_name)?);
+    let write_isolation = prepare_write_isolation(runtime, request, None, None).await?;
 
     let scope = request
         .scope
@@ -415,15 +460,53 @@ fn acquire_interactive_stream_lease(
     }
 }
 
+fn apply_launch_overrides_to_record(
+    record: &mut WorkstreamRecord,
+    request: &SubagentSpawnRequest,
+    effective_model: &Option<String>,
+    write_isolation: &PreparedWriteIsolation,
+) -> bool {
+    let mut updated = false;
+    if let Some(scope) = request
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && record.scope != scope
+    {
+        record.scope = scope.to_string();
+        updated = true;
+    }
+    if &record.model_override != effective_model {
+        record.model_override.clone_from(effective_model);
+        updated = true;
+    }
+    if record.write_mode != write_isolation.write_mode {
+        record.write_mode = write_isolation.write_mode;
+        updated = true;
+    }
+    let next_worktree_ref = write_isolation
+        .isolated_workspace
+        .as_ref()
+        .map(|ctx| ctx.allocation.workspace_ref.clone());
+    if next_worktree_ref.is_some() && record.worktree_ref != next_worktree_ref {
+        record.worktree_ref = next_worktree_ref;
+        updated = true;
+    }
+    updated
+}
+
 async fn prepare_write_isolation(
     runtime: &DelegatedSkillRuntime<'_>,
     request: &SubagentSpawnRequest,
+    default_write_mode: Option<WorkstreamWriteMode>,
     rollout_ref: Option<&str>,
 ) -> std::result::Result<PreparedWriteIsolation, Box<PrelaunchFailure>> {
     let queue = runtime.write_isolation_queue().clone();
+    let requested_write_mode = request.write_mode.or(default_write_mode);
     let write_mode = resolve_effective_write_mode(
         request.read_only,
-        request.write_mode,
+        requested_write_mode,
         request.long_running,
         &request.host_mounts,
         &queue,

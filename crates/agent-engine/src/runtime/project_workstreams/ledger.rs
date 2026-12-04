@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::redact_secret_tokens;
 
 use super::{
-    atomic_write_json, ensure_projects_subdir, validate_identifier, validate_project_key,
-    validate_projects_root, verify_existing_regular_file, verify_existing_subdir,
+    StreamLeaseAcquireResult, StreamLeaseGuard, StreamLeaseHolderKind, atomic_write_json,
+    ensure_projects_subdir, validate_identifier, validate_project_key, validate_projects_root,
+    verify_existing_regular_file, verify_existing_subdir,
 };
 
 pub const PROJECT_LEDGER_VERSION: u16 = 1;
@@ -383,6 +384,41 @@ pub fn archive_workstream(
     record.state = WorkstreamState::Archived;
     record.updated_at = Utc::now().to_rfc3339();
     upsert_workstream(projects_root, project_key, record)
+}
+
+/// Acquire the exclusive per-stream lease lock and transition a workstream to `Archived`.
+///
+/// Interactive callers (`alan project streams --archive`, `/streams archive`) must use this so
+/// archiving fails cleanly instead of racing with an in-progress scheduled cron or interactive run.
+pub fn archive_workstream_with_lease(
+    projects_root: &Path,
+    project_key: &str,
+    name: &str,
+    rollout_ref: Option<String>,
+) -> Result<WorkstreamRecord> {
+    load_workstream_record(projects_root, project_key, name)?
+        .with_context(|| format!("workstream `{name}` not found in project `{project_key}`"))?;
+    let _lease = match StreamLeaseGuard::try_acquire(
+        projects_root,
+        project_key,
+        name,
+        StreamLeaseHolderKind::Interactive,
+        None,
+    )? {
+        StreamLeaseAcquireResult::Acquired(guard) => guard,
+        StreamLeaseAcquireResult::Contention { holder } => {
+            let holder_desc = holder
+                .map(|h| match h.workflow_id {
+                    Some(wf) => format!("{:?} workflow `{wf}` (pid {})", h.holder_kind, h.pid),
+                    None => format!("{:?} (pid {})", h.holder_kind, h.pid),
+                })
+                .unwrap_or_else(|| "another active execution".to_string());
+            bail!(
+                "cannot archive workstream `{name}` while locked by {holder_desc}; wait for it to finish and retry"
+            );
+        }
+    };
+    archive_workstream(projects_root, project_key, name, rollout_ref)
 }
 
 /// Transition a workstream to `PausedError`, preserving/updating durable refs.

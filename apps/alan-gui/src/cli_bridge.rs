@@ -465,9 +465,284 @@ fn toml_quote(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ProjectCountsDto {
+    #[serde(default)]
+    pub running: usize,
+    #[serde(default)]
+    pub idle: usize,
+    #[serde(default)]
+    pub paused_error: usize,
+    #[serde(default)]
+    pub archived: usize,
+}
+
+impl ProjectCountsDto {
+    pub fn active_non_archived(&self) -> usize {
+        self.running + self.idle + self.paused_error
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct CronStreamPolicyDto {
+    pub workflow_id: String,
+    #[serde(default)]
+    pub max_consecutive_failures: u32,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub compaction_threshold_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct WorkstreamDto {
+    pub name: String,
+    pub scope: String,
+    pub persistence: String,
+    pub state: String,
+    pub write_mode: String,
+    #[serde(default)]
+    pub worktree_ref: Option<String>,
+    #[serde(default)]
+    pub cron_binding: Option<CronStreamPolicyDto>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl WorkstreamDto {
+    pub fn summary_meta(&self) -> String {
+        let p = match self.persistence.as_str() {
+            "one_off" => "one-off",
+            other => other,
+        };
+        let w = match self.write_mode.as_str() {
+            "shared_queue" => "shared queue",
+            "read_only" => "read-only",
+            other => other,
+        };
+        format!("{p} · {w}")
+    }
+
+    pub fn compact_mode(&self) -> &'static str {
+        match self.write_mode.as_str() {
+            "worktree" => "worktree",
+            "shared_queue" => "shared",
+            _ => "read-only",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ProjectRecordDto {
+    pub project_key: String,
+    pub canonical_root_path: PathBuf,
+    #[serde(default)]
+    pub grant_ref: Option<String>,
+    #[serde(default)]
+    pub counts: ProjectCountsDto,
+    #[serde(default)]
+    pub active_non_archived: usize,
+    #[serde(default)]
+    pub unread_inbox_count: usize,
+    #[serde(default)]
+    pub streams: Vec<WorkstreamDto>,
+}
+
+impl ProjectRecordDto {
+    pub fn display_name(&self) -> String {
+        self.canonical_root_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.project_key.clone())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ProjectListDto {
+    projects: Vec<ProjectRecordDto>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProjectStreamsDto {
+    pub project_key: String,
+    pub canonical_root_path: PathBuf,
+    pub counts: ProjectCountsDto,
+    pub streams: Vec<WorkstreamDto>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct InboxDigestDto {
+    pub run_id: String,
+    pub workflow_id: String,
+    #[serde(default)]
+    pub schedule_name: Option<String>,
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub evidence_ref: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub digested_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ProjectInboxDto {
+    pub project_key: String,
+    #[serde(default)]
+    pub unread_count: usize,
+    #[serde(default)]
+    pub acknowledged_count: Option<usize>,
+    #[serde(default)]
+    pub entries: Vec<InboxDigestDto>,
+}
+
+pub fn list_projects_sync() -> Result<Vec<ProjectRecordDto>> {
+    let raw = run_alan_sync(&["project", "list", "--json"])?;
+    let report: ProjectListDto =
+        serde_json::from_str(&raw).context("parse `alan project list --json`")?;
+    Ok(report.projects)
+}
+
+pub fn bind_project_sync(dir: &Path, grant_ref: Option<&str>) -> Result<ProjectRecordDto> {
+    let dir_str = dir.to_string_lossy();
+    let mut args = vec!["project", "bind", dir_str.as_ref()];
+    if let Some(grant) = grant_ref.filter(|g| !g.trim().is_empty()) {
+        args.push("--grant");
+        args.push(grant.trim());
+    }
+    args.push("--json");
+    let raw = run_alan_sync(&args)?;
+    serde_json::from_str(&raw).context("parse `alan project bind --json`")
+}
+
+pub fn create_workstream_sync(
+    dir: &Path,
+    name: &str,
+    scope: &str,
+    persistence: &str,
+    write_mode: &str,
+) -> Result<ProjectStreamsDto> {
+    let dir_str = dir.to_string_lossy();
+    let args = [
+        "project",
+        "streams",
+        "--path",
+        dir_str.as_ref(),
+        "--create",
+        name.trim(),
+        "--scope",
+        scope.trim(),
+        "--persistence",
+        persistence,
+        "--write-mode",
+        write_mode,
+        "--json",
+    ];
+    let raw = run_alan_sync(&args)?;
+    serde_json::from_str(&raw).context("parse `alan project streams --create --json`")
+}
+
+pub fn archive_workstream_sync(dir: &Path, name: &str) -> Result<ProjectStreamsDto> {
+    let dir_str = dir.to_string_lossy();
+    let args = [
+        "project",
+        "streams",
+        "--path",
+        dir_str.as_ref(),
+        "--archive",
+        name.trim(),
+        "--json",
+    ];
+    let raw = run_alan_sync(&args)?;
+    serde_json::from_str(&raw).context("parse `alan project streams --archive --json`")
+}
+
+pub fn list_project_inbox_sync(dir: &Path) -> Result<ProjectInboxDto> {
+    let dir_str = dir.to_string_lossy();
+    let raw = run_alan_sync(&[
+        "project",
+        "inbox",
+        "--path",
+        dir_str.as_ref(),
+        "--all",
+        "--json",
+    ])?;
+    serde_json::from_str(&raw).context("parse `alan project inbox --all --json`")
+}
+
+pub fn ack_project_inbox_sync(dir: &Path) -> Result<ProjectInboxDto> {
+    let dir_str = dir.to_string_lossy();
+    let raw = run_alan_sync(&[
+        "project",
+        "inbox",
+        "--path",
+        dir_str.as_ref(),
+        "--ack-all",
+        "--json",
+    ])?;
+    serde_json::from_str(&raw).context("parse `alan project inbox --ack-all --json`")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_project_list_and_inbox_dtos() {
+        let list_json = r#"{
+            "projects": [{
+                "project_key": "proj_abc",
+                "canonical_root_path": "/tmp/alan-work",
+                "grant_ref": "alan-work",
+                "counts": { "running": 1, "idle": 1, "paused_error": 0, "archived": 2 },
+                "active_non_archived": 2,
+                "unread_inbox_count": 1,
+                "streams": [{
+                    "name": "api-refactor",
+                    "scope": "Split HTTP module",
+                    "persistence": "persistent",
+                    "state": "idle",
+                    "write_mode": "worktree",
+                    "cron_binding": {
+                        "workflow_id": "nightly-audit",
+                        "max_consecutive_failures": 3,
+                        "consecutive_failures": 1,
+                        "compaction_threshold_tokens": 32000,
+                        "per_run_budget_usd": 1.25
+                    },
+                    "updated_at": "2026-12-04T00:00:00Z"
+                }]
+            }]
+        }"#;
+        let list: ProjectListDto = serde_json::from_str(list_json).unwrap();
+        assert_eq!(list.projects.len(), 1);
+        assert_eq!(list.projects[0].display_name(), "alan-work");
+        assert_eq!(list.projects[0].streams[0].write_mode, "worktree");
+        assert_eq!(
+            list.projects[0].streams[0]
+                .cron_binding
+                .as_ref()
+                .map(|c| c.workflow_id.as_str()),
+            Some("nightly-audit")
+        );
+
+        let inbox_json = r#"{
+            "project_key": "proj_abc",
+            "unread_count": 1,
+            "entries": [{
+                "run_id": "run-1",
+                "workflow_id": "nightly",
+                "status": "ok",
+                "summary": "Clean pass",
+                "created_at": "2026-12-04T00:00:00Z"
+            }]
+        }"#;
+        let inbox: ProjectInboxDto = serde_json::from_str(inbox_json).unwrap();
+        assert_eq!(inbox.unread_count, 1);
+        assert_eq!(inbox.entries[0].workflow_id, "nightly");
+    }
 
     #[test]
     fn converts_stdio_and_http_mcp_json_to_package_toml() {

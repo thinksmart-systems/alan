@@ -120,13 +120,14 @@ pub use project_workstreams::{
     MAX_INBOX_SUMMARY_CHARS, PROJECT_BINDING_VERSION, PROJECT_LEDGER_VERSION, ProjectBinding,
     ProjectLedger, StreamLeaseAcquireResult, StreamLeaseGuard, StreamLeaseHolderKind,
     StreamLeaseMetadata, WORKSTREAM_RECORD_VERSION, WorkstreamCounts, WorkstreamPersistence,
-    WorkstreamRecord, WorkstreamState, WorkstreamWriteMode, archive_workstream, bind_project_dir,
-    binding_path, complete_workstream, idle_workstream, inbox_dir, inbox_entry_path, ledger_path,
-    list_inbox_digests, list_project_bindings, list_unread_inbox_digests, load_inbox_digest,
-    load_project_binding, load_project_ledger, load_workstream_record,
-    mark_all_inbox_digests_digested, mark_inbox_digest_digested, pause_workstream_error,
-    project_dir, resolve_bound_project, resume_workstream, scrub_inbox_summary, stream_path,
-    streams_dir, upsert_workstream, validate_project_key, workstream_counts, write_inbox_digest,
+    WorkstreamRecord, WorkstreamState, WorkstreamWriteMode, archive_workstream,
+    archive_workstream_with_lease, bind_project_dir, binding_path, complete_workstream,
+    idle_workstream, inbox_dir, inbox_entry_path, ledger_path, list_inbox_digests,
+    list_project_bindings, list_unread_inbox_digests, load_inbox_digest, load_project_binding,
+    load_project_ledger, load_workstream_record, mark_all_inbox_digests_digested,
+    mark_inbox_digest_digested, pause_workstream_error, project_dir, resolve_bound_project,
+    resume_workstream, scrub_inbox_summary, stream_path, streams_dir, upsert_workstream,
+    validate_project_key, workstream_counts, write_inbox_digest,
 };
 pub use shadow_evaluation::EvaluationSurface;
 pub use transition::{

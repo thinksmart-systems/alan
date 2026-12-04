@@ -3,15 +3,14 @@
 //! [`Update`] messages applied here.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 
 use crate::cli_bridge::{
-    MemoryListReport, MemoryShowReport, PackageEntry, RoutingOverview, disable_package_sync,
-    enable_package_sync, install_mcp_json_sync, list_memory_sync, list_packages_sync,
-    load_routing_sync, show_memory_sync, uninstall_package_sync,
+    MemoryListReport, MemoryShowReport, PackageEntry, ProjectInboxDto, ProjectRecordDto,
+    RoutingOverview,
 };
 use crate::client::Snapshot;
 use crate::discovery::{Candidate, attach_command, discover, search_roots};
@@ -25,14 +24,14 @@ pub enum StageTab {
     #[default]
     Conversation,
     Tape,
-    Graph,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawerTab {
     #[default]
-    Overview,
-    Files,
+    Proc,
+    Mnt,
+    Fs,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,6 +42,20 @@ pub enum SettingsTab {
     Skills,
     Memory,
     General,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ThemeMode {
+    #[default]
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StyleEdition {
+    #[default]
+    Field,
+    Swiss,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,17 +219,29 @@ pub struct Store {
     /// Progressive disclosure: Action receipts and request evidence.
     pub actions_open: Signal<bool>,
     pub details_open: Signal<Option<String>>,
-    /// Vintage mechanical click sound (default ON, mute toggle in status bar).
+    /// Vintage mechanical click sound (default ON).
     pub sound_enabled: Signal<bool>,
+    /// Hardware surface appearance: Field Silver (`Light`) or Field Black (`Dark`).
+    pub theme: Signal<ThemeMode>,
+    /// Visual typography & accent edition: `Field` (SF Mono + Signal Orange) or `Swiss` (SF Pro + Klein Blue).
+    pub style: Signal<StyleEdition>,
     /// Launch options sheet for a picked folder: (dir, mode, posture).
     pub open_prompt: Signal<Option<(PathBuf, LaunchMode, Posture)>>,
     /// Quit confirmation modal when managed projects are actively running.
     pub confirm_quit: Signal<bool>,
-    /// Center stage view tab: Conversation | Tape | Graph.
+    /// Center stage view tab: Conversation | Tape.
     pub stage_tab: Signal<StageTab>,
-    /// Right Namespace drawer tab: Overview | Files.
+    /// Right workbench panel tab: `/proc` | `/mnt` | `/fs`.
     pub drawer_tab: Signal<DrawerTab>,
-    /// Sidebar projects whose /proc process tree is expanded.
+    /// Persistent bound projects from `alan project list`.
+    pub projects: Signal<Vec<ProjectRecordDto>>,
+    /// Currently selected `project_key` (persists even when sleeping).
+    pub selected_project: Signal<Option<String>>,
+    /// Workflow inbox digests for the currently selected project.
+    pub project_inbox: Signal<Option<ProjectInboxDto>>,
+    /// Inline `+ New Workstream` form disclosure on the sleeping project stage.
+    pub workstream_form_open: Signal<bool>,
+    /// Sidebar projects/instances whose workstreams & /proc tree is expanded.
     pub expanded_projects: Signal<HashSet<Key>>,
     /// Namespace Files explorer state for the focused instance.
     pub fs_path: Signal<String>,
@@ -237,6 +262,8 @@ pub struct Store {
     bridge: Stored<Option<Bridge>>,
     managed_hosts: Stored<HashMap<Key, ManagedHost>>,
     reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
+    pending_wake_prompts: Stored<HashMap<PathBuf, Vec<(String, bool)>>>,
+    waking_projects: Stored<HashSet<PathBuf>>,
 }
 
 impl Store {
@@ -247,17 +274,23 @@ impl Store {
             focus: signal(None),
             draft: signal(String::new()),
             answer_draft: signal(String::new()),
-            xray_open: signal(false),
+            xray_open: signal(true),
             palette_open: signal(false),
             palette_query: signal(String::new()),
             toast: signal(None),
             actions_open: signal(false),
             details_open: signal(None),
             sound_enabled: signal(true),
+            theme: signal(ThemeMode::Light),
+            style: signal(StyleEdition::Field),
             open_prompt: signal(None),
             confirm_quit: signal(false),
             stage_tab: signal(StageTab::Conversation),
-            drawer_tab: signal(DrawerTab::Overview),
+            drawer_tab: signal(DrawerTab::Proc),
+            projects: signal(Vec::new()),
+            selected_project: signal(None),
+            project_inbox: signal(None),
+            workstream_form_open: signal(false),
             expanded_projects: signal(HashSet::new()),
             fs_path: signal("/".to_string()),
             fs_entries: signal(Vec::new()),
@@ -275,6 +308,8 @@ impl Store {
             bridge: stored(None),
             managed_hosts: stored(HashMap::new()),
             reified_mounts: stored(HashMap::new()),
+            pending_wake_prompts: stored(HashMap::new()),
+            waking_projects: stored(HashSet::new()),
         }
     }
 
@@ -291,7 +326,26 @@ impl Store {
                 }
             }));
         });
-        self.scan();
+        self.scan_with_feedback(false);
+        self.refresh_projects();
+    }
+
+    pub fn toggle_theme(&self) {
+        let next = match self.theme.get_untracked() {
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Light,
+        };
+        self.theme.set(next);
+        tactile::play(tactile::Click::Toggle);
+    }
+
+    pub fn toggle_style(&self) {
+        let next = match self.style.get_untracked() {
+            StyleEdition::Field => StyleEdition::Swiss,
+            StyleEdition::Swiss => StyleEdition::Field,
+        };
+        self.style.set(next);
+        tactile::play(tactile::Click::Toggle);
     }
 
     pub fn toggle_sound(&self) {
@@ -322,6 +376,10 @@ impl Store {
 
     /// List running instances; listing never attaches.
     pub fn scan(&self) {
+        self.scan_with_feedback(true);
+    }
+
+    fn scan_with_feedback(&self, notify: bool) {
         let attached: Vec<String> = self
             .instances
             .with_untracked(|list| list.iter().map(|i| i.key().to_string()).collect());
@@ -329,13 +387,16 @@ impl Store {
             .into_iter()
             .filter(|c| !attached.contains(&c.status.boot_id))
             .collect::<Vec<_>>();
-        let note = match found.len() {
-            0 => "No other running alan found".to_string(),
-            1 => "1 running alan available".to_string(),
-            n => format!("{n} running alan available"),
-        };
+        let count = found.len();
         self.candidates.set(found);
-        self.toast.set(Some((note, true)));
+        if notify {
+            let note = match count {
+                0 => "No other running alan found".to_string(),
+                1 => "1 running alan available".to_string(),
+                n => format!("{n} running alan available"),
+            };
+            self.toast.set(Some((note, true)));
+        }
     }
 
     pub fn attach(&self, candidate: Candidate) {
@@ -365,7 +426,7 @@ impl Store {
                 attach_epoch = Some(0);
             }
         });
-        self.focus.set(Some(key));
+        self.select_instance(&key);
         if let Some(epoch) = attach_epoch {
             self.send(Intent::Attach { candidate, epoch });
         }
@@ -393,24 +454,78 @@ impl Store {
 
     /// Launch an isolated `alan host serve` child process for `project_dir`.
     pub fn open_project(&self, project_dir: PathBuf, mode: LaunchMode, posture: Posture) {
+        if let Some(inst) = self.instances.with_untracked(|list| {
+            list.iter()
+                .find(|i| {
+                    i.project_dir
+                        .as_deref()
+                        .is_some_and(|d| same_dir(d, &project_dir))
+                })
+                .cloned()
+        }) {
+            self.select_instance(inst.key());
+            return;
+        }
+        let started_new = self
+            .waking_projects
+            .with(|set| mark_waking(set, &project_dir));
+        if !started_new {
+            return;
+        }
         let store = *self;
         let label = crate::host_runner::project_label(&project_dir);
+        self.settings_open.set(false);
         self.toast.set(Some((format!("Starting {label}…"), true)));
         Owner::detached().run(move || {
             drop(spawn(async move {
                 let dir = project_dir.clone();
-                let booted = blocking(move || ManagedHost::spawn(&dir, mode, posture)).await;
+                let booted = blocking(move || {
+                    let _ = crate::cli_bridge::bind_project_sync(&dir, None);
+                    ManagedHost::spawn(&dir, mode, posture)
+                })
+                .await;
+                store
+                    .waking_projects
+                    .with(|set| clear_waking(set, &project_dir));
                 match booted {
-                    Ok(Ok(host)) => store.attach_managed(host),
-                    Ok(Err(err)) => store
-                        .toast
-                        .set(Some((format!("Open failed: {err:#}"), false))),
-                    Err(err) => store
-                        .toast
-                        .set(Some((format!("Open failed: {err}"), false))),
+                    Ok(Ok(host)) => {
+                        store.attach_managed(host);
+                        store.refresh_projects();
+                    }
+                    Ok(Err(err)) => store.handle_open_failure(&project_dir, format!("{err:#}")),
+                    Err(err) => store.handle_open_failure(&project_dir, format!("{err}")),
                 }
             }));
         });
+    }
+
+    fn handle_open_failure(&self, dir: &Path, err: String) {
+        let focused_match = self
+            .selected_project
+            .get_untracked()
+            .and_then(|key| {
+                self.projects.with_untracked(|list| {
+                    list.iter()
+                        .find(|p| p.project_key == key)
+                        .map(|p| same_dir(&p.canonical_root_path, dir))
+                })
+            })
+            .unwrap_or(false);
+        if focused_match {
+            let drained = self
+                .pending_wake_prompts
+                .with(|map| take_wake_prompts(map, dir));
+            if !drained.is_empty() {
+                let current = self.draft.get_untracked();
+                self.draft.set(merge_restored_draft(&current, &drained));
+                self.toast.set(Some((
+                    format!("Open failed (draft restored): {err}"),
+                    false,
+                )));
+                return;
+            }
+        }
+        self.toast.set(Some((format!("Open failed: {err}"), false)));
     }
 
     fn attach_managed(&self, host: ManagedHost) {
@@ -447,7 +562,7 @@ impl Store {
                 attach_epoch = Some(0);
             }
         });
-        self.focus.set(Some(key));
+        self.select_instance(&key);
         if let Some(epoch) = attach_epoch {
             self.send(Intent::Attach { candidate, epoch });
         }
@@ -486,7 +601,11 @@ impl Store {
             let next = self
                 .instances
                 .with_untracked(|l| l.first().map(|i| i.key().to_string()));
-            self.focus.set(next);
+            if let Some(next_key) = next {
+                self.select_instance(&next_key);
+            } else {
+                self.focus.set(None);
+            }
         }
         self.scan();
     }
@@ -548,26 +667,117 @@ impl Store {
             .with(|list| list.iter().find(|i| i.key() == key).cloned())
     }
 
+    pub fn focused_project(&self) -> Option<ProjectRecordDto> {
+        if let Some(key) = self.selected_project.get()
+            && let Some(p) = self
+                .projects
+                .with(|list| list.iter().find(|p| p.project_key == key).cloned())
+        {
+            return Some(p);
+        }
+        let dir = self.focused().and_then(|i| i.project_dir)?;
+        self.projects.with(|list| {
+            list.iter()
+                .find(|p| same_dir(&p.canonical_root_path, &dir))
+                .cloned()
+        })
+    }
+
+    pub fn instance_for_project(&self, project: &ProjectRecordDto) -> Option<Instance> {
+        self.instances.with(|list| {
+            list.iter()
+                .find(|i| {
+                    i.project_dir
+                        .as_deref()
+                        .is_some_and(|dir| same_dir(dir, &project.canonical_root_path))
+                })
+                .cloned()
+        })
+    }
+
+    pub fn select_project(&self, project_key: &str) {
+        self.settings_open.set(false);
+        self.selected_project.set(Some(project_key.to_string()));
+        self.project_inbox.set(None);
+        let project = self
+            .projects
+            .with_untracked(|list| list.iter().find(|p| p.project_key == project_key).cloned());
+        if let Some(p) = project {
+            if let Some(inst) = self.instance_for_project(&p) {
+                self.focus.set(Some(inst.key().to_string()));
+            } else {
+                self.focus.set(None);
+            }
+            self.refresh_project_inbox(p.canonical_root_path);
+        }
+    }
+
+    fn matched_project_for_instance(
+        &self,
+        key: &str,
+    ) -> Option<crate::cli_bridge::ProjectRecordDto> {
+        self.instances.with_untracked(|list| {
+            self.projects.with_untracked(|projects| {
+                matched_project_for_instance_in(list, projects, key).cloned()
+            })
+        })
+    }
+
+    pub fn select_instance(&self, key: &str) {
+        self.settings_open.set(false);
+        self.focus.set(Some(key.to_string()));
+        self.project_inbox.set(None);
+        if let Some(p) = self.matched_project_for_instance(key) {
+            self.selected_project.set(Some(p.project_key));
+            self.refresh_project_inbox(p.canonical_root_path);
+        } else {
+            self.selected_project.set(None);
+        }
+    }
+
+    pub fn wake_selected_project(&self) {
+        let Some(p) = self.focused_project() else {
+            return;
+        };
+        if let Some(inst) = self.instance_for_project(&p) {
+            self.select_instance(inst.key());
+            return;
+        }
+        let mode = self.default_mode.get_untracked();
+        let posture = self.default_posture.get_untracked();
+        self.open_project(p.canonical_root_path, mode, posture);
+    }
+
     pub fn submit(&self, steer: bool) {
         let body = self.draft.get_untracked();
         if body.trim().is_empty() {
             return;
         }
-        let Some(instance) = self.focused() else {
-            self.toast
-                .set(Some(("Attach an instance before sending".into(), false)));
-            return;
-        };
-        if instance.link != Link::Live {
-            self.toast.set(Some((
-                "Cannot send while disconnected; draft preserved".into(),
-                false,
-            )));
+        if let Some(instance) = self.focused() {
+            if instance.link != Link::Live {
+                self.toast.set(Some((
+                    "Cannot send while disconnected; draft preserved".into(),
+                    false,
+                )));
+                return;
+            }
+            let key = instance.key().to_string();
+            self.send(Intent::Submit { key, body, steer });
+            self.draft.set(String::new());
             return;
         }
-        let key = instance.key().to_string();
-        self.send(Intent::Submit { key, body, steer });
-        self.draft.set(String::new());
+        if let Some(project) = self.focused_project() {
+            let dir = project.canonical_root_path.clone();
+            self.pending_wake_prompts
+                .with(|map| enqueue_wake_prompt(map, &dir, body, steer));
+            self.draft.set(String::new());
+            self.wake_selected_project();
+            return;
+        }
+        self.toast.set(Some((
+            "Select or open a project before sending".into(),
+            false,
+        )));
     }
 
     pub fn respond(&self, attention: &Attention, answer: &str) {
@@ -593,7 +803,21 @@ impl Store {
     }
 
     pub fn focus_agent(&self, key: &str, agent: String) {
-        self.focus.set(Some(key.to_string()));
+        let expected_project = self
+            .matched_project_for_instance(key)
+            .map(|p| p.project_key);
+        let focus = self.focus.get_untracked();
+        let selected = self.selected_project.get_untracked();
+        if should_sync_instance_for_focus(
+            focus.as_deref(),
+            selected.as_deref(),
+            key,
+            expected_project.as_deref(),
+        ) {
+            self.select_instance(key);
+        } else {
+            self.settings_open.set(false);
+        }
         let mut next_epoch = None;
         self.edit(key, |i| next_epoch = i.select_agent(agent.clone()));
         if let Some(epoch) = next_epoch {
@@ -650,147 +874,6 @@ impl Store {
             SettingsTab::Memory => self.refresh_memory("all".into(), String::new()),
             SettingsTab::General => {}
         }
-    }
-
-    pub fn refresh_packages(&self) {
-        let store = *self;
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res = blocking(list_packages_sync).await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(pkgs)) => store.packages.set(pkgs),
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
-    pub fn install_mcp_json(&self, raw: String, allow_stdio_network: bool) {
-        let store = *self;
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res =
-                    blocking(move || install_mcp_json_sync(&raw, allow_stdio_network, true)).await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(ids)) => {
-                        store
-                            .toast
-                            .set(Some((format!("Installed MCP: {}", ids.join(", ")), true)));
-                        store.refresh_packages();
-                    }
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
-    pub fn toggle_package(&self, id: &str, enable: bool) {
-        let store = *self;
-        let pkg_id = id.to_string();
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res = blocking(move || {
-                    if enable {
-                        enable_package_sync(&pkg_id)
-                    } else {
-                        disable_package_sync(&pkg_id)
-                    }
-                })
-                .await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(_)) => {
-                        store.toast.set(Some((
-                            if enable {
-                                "Package enabled"
-                            } else {
-                                "Package disabled"
-                            }
-                            .into(),
-                            true,
-                        )));
-                        store.refresh_packages();
-                    }
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
-    pub fn uninstall_package(&self, id: &str) {
-        let store = *self;
-        let pkg_id = id.to_string();
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res = blocking(move || uninstall_package_sync(&pkg_id)).await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(_)) => {
-                        store.toast.set(Some(("Package uninstalled".into(), true)));
-                        store.refresh_packages();
-                    }
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
-    pub fn refresh_routing(&self) {
-        let store = *self;
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res = blocking(load_routing_sync).await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(overview)) => store.routing.set(Some(overview)),
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
-    pub fn refresh_memory(&self, domain: String, query: String) {
-        let store = *self;
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res = blocking(move || list_memory_sync(Some(&domain), Some(&query))).await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(report)) => store.memory_list.set(report),
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
-    pub fn inspect_memory(&self, domain: String, target: String) {
-        let store = *self;
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res = blocking(move || show_memory_sync(Some(&domain), &target)).await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(report)) => store.memory_show.set(Some(report)),
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
     }
 
     pub fn toggle_finder_mount(&self, key: &str) {
@@ -868,8 +951,27 @@ impl Store {
             Update::Live { key, agent, epoch } => {
                 let mut accepted = false;
                 self.edit(&key, |i| accepted = i.apply_live(agent, epoch));
+                if accepted {
+                    let project_dir = self.instances.with_untracked(|list| {
+                        list.iter()
+                            .find(|i| i.key() == key)
+                            .and_then(|i| i.project_dir.clone())
+                    });
+                    if let Some(dir) = project_dir {
+                        let queued = self
+                            .pending_wake_prompts
+                            .with(|map| take_wake_prompts(map, &dir));
+                        for (wake_body, steer) in queued {
+                            self.send(Intent::Submit {
+                                key: key.clone(),
+                                body: wake_body,
+                                steer,
+                            });
+                        }
+                    }
+                }
                 if accepted
-                    && self.drawer_tab.get_untracked() == DrawerTab::Files
+                    && self.drawer_tab.get_untracked() == DrawerTab::Fs
                     && self.xray_open.get_untracked()
                     && self.focus.get_untracked().as_deref() == Some(key.as_str())
                 {
@@ -955,6 +1057,80 @@ pub fn preview(text: &str, max: usize) -> String {
             line.chars().take(max.saturating_sub(1)).collect::<String>()
         )
     }
+}
+
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn matched_project_for_instance_in<'a>(
+    instances: &[Instance],
+    projects: &'a [crate::cli_bridge::ProjectRecordDto],
+    key: &str,
+) -> Option<&'a crate::cli_bridge::ProjectRecordDto> {
+    let dir = instances
+        .iter()
+        .find(|i| i.key() == key)
+        .and_then(|i| i.project_dir.as_ref())?;
+    projects
+        .iter()
+        .find(|p| same_dir(&p.canonical_root_path, dir))
+}
+
+fn should_sync_instance_for_focus(
+    current_focus: Option<&str>,
+    selected_project: Option<&str>,
+    target_key: &str,
+    expected_project: Option<&str>,
+) -> bool {
+    current_focus != Some(target_key) || selected_project != expected_project
+}
+
+fn enqueue_wake_prompt(
+    map: &mut HashMap<PathBuf, Vec<(String, bool)>>,
+    dir: &Path,
+    body: String,
+    steer: bool,
+) {
+    if let Some((_, queue)) = map.iter_mut().find(|(k, _)| same_dir(k, dir)) {
+        queue.push((body, steer));
+    } else {
+        map.insert(dir.to_path_buf(), vec![(body, steer)]);
+    }
+}
+
+fn take_wake_prompts(
+    map: &mut HashMap<PathBuf, Vec<(String, bool)>>,
+    dir: &Path,
+) -> Vec<(String, bool)> {
+    let matched_key = map.keys().find(|k| same_dir(k, dir)).cloned();
+    matched_key.and_then(|k| map.remove(&k)).unwrap_or_default()
+}
+
+fn mark_waking(set: &mut HashSet<PathBuf>, dir: &Path) -> bool {
+    if set.iter().any(|p| same_dir(p, dir)) {
+        return false;
+    }
+    set.insert(dir.to_path_buf());
+    true
+}
+
+fn clear_waking(set: &mut HashSet<PathBuf>, dir: &Path) {
+    set.retain(|p| !same_dir(p, dir));
+}
+
+fn merge_restored_draft(current: &str, drained: &[(String, bool)]) -> String {
+    let mut parts: Vec<&str> = drained.iter().map(|(body, _)| body.as_str()).collect();
+    if !current.trim().is_empty() {
+        parts.push(current);
+    }
+    parts.join("\n\n")
 }
 
 #[cfg(test)]
@@ -1149,5 +1325,116 @@ mod tests {
     fn preview_is_single_line_and_bounded() {
         assert_eq!(preview("\n  hello world\nmore", 20), "hello world");
         assert_eq!(preview("abcdefgh", 5), "abcd…");
+    }
+
+    #[test]
+    fn v03_workbench_defaults_match_spec() {
+        assert_eq!(StageTab::default(), StageTab::Conversation);
+        assert_eq!(DrawerTab::default(), DrawerTab::Proc);
+        assert_eq!(ThemeMode::default(), ThemeMode::Light);
+        assert_eq!(StyleEdition::default(), StyleEdition::Field);
+        let dir = std::env::temp_dir();
+        assert!(same_dir(&dir, &dir));
+    }
+
+    #[test]
+    fn concurrent_wake_prompts_preserve_per_project_fifo_and_lock() {
+        let mut prompts = HashMap::new();
+        let dir_a = PathBuf::from("/tmp/proj-a");
+        let dir_b = PathBuf::from("/tmp/proj-b");
+        enqueue_wake_prompt(&mut prompts, &dir_a, "first-a".into(), false);
+        enqueue_wake_prompt(&mut prompts, &dir_b, "first-b".into(), true);
+        enqueue_wake_prompt(&mut prompts, &dir_a, "second-a".into(), true);
+
+        assert_eq!(
+            take_wake_prompts(&mut prompts, &dir_a),
+            vec![("first-a".into(), false), ("second-a".into(), true)]
+        );
+        assert!(take_wake_prompts(&mut prompts, &dir_a).is_empty());
+        assert_eq!(
+            take_wake_prompts(&mut prompts, &dir_b),
+            vec![("first-b".into(), true)]
+        );
+
+        let mut waking = HashSet::new();
+        assert!(mark_waking(&mut waking, &dir_a));
+        assert!(!mark_waking(&mut waking, &dir_a));
+        assert!(mark_waking(&mut waking, &dir_b));
+        clear_waking(&mut waking, &dir_a);
+        assert!(mark_waking(&mut waking, &dir_a));
+
+        assert_eq!(
+            merge_restored_draft("", &[("p1".into(), false), ("p2".into(), true)]),
+            "p1\n\np2"
+        );
+        assert_eq!(
+            merge_restored_draft("typing", &[("p1".into(), false)]),
+            "p1\n\ntyping"
+        );
+    }
+
+    #[test]
+    fn focus_agent_syncs_instance_and_project_selection() {
+        let mut inst_a = instance("aaaaaaaa-1", Link::Live, 0);
+        inst_a.project_dir = Some(PathBuf::from("/tmp/proj-a"));
+        let mut inst_b = instance("bbbbbbbb-1", Link::Live, 0);
+        inst_b.project_dir = Some(PathBuf::from("/tmp/proj-b"));
+        let inst_adhoc = instance("cccccccc-1", Link::Live, 0);
+
+        let projects = vec![
+            crate::cli_bridge::ProjectRecordDto {
+                project_key: "proj-a".into(),
+                canonical_root_path: PathBuf::from("/tmp/proj-a"),
+                grant_ref: None,
+                counts: crate::cli_bridge::ProjectCountsDto::default(),
+                active_non_archived: 0,
+                unread_inbox_count: 0,
+                streams: Vec::new(),
+            },
+            crate::cli_bridge::ProjectRecordDto {
+                project_key: "proj-b".into(),
+                canonical_root_path: PathBuf::from("/tmp/proj-b"),
+                grant_ref: None,
+                counts: crate::cli_bridge::ProjectCountsDto::default(),
+                active_non_archived: 0,
+                unread_inbox_count: 0,
+                streams: Vec::new(),
+            },
+        ];
+
+        let instances = vec![inst_a, inst_b, inst_adhoc];
+        let matched_b = matched_project_for_instance_in(&instances, &projects, "bbbbbbbb-1")
+            .map(|p| p.project_key.as_str());
+        assert_eq!(matched_b, Some("proj-b"));
+        assert!(matched_project_for_instance_in(&instances, &projects, "cccccccc-1").is_none());
+
+        // Switching across instances A -> B must synchronize selection and inbox.
+        assert!(should_sync_instance_for_focus(
+            Some("aaaaaaaa-1"),
+            Some("proj-a"),
+            "bbbbbbbb-1",
+            matched_b,
+        ));
+        // Switching agents inside the already-synchronized instance must not clear inbox.
+        assert!(!should_sync_instance_for_focus(
+            Some("bbbbbbbb-1"),
+            Some("proj-b"),
+            "bbbbbbbb-1",
+            matched_b,
+        ));
+        // Desynced project for the active instance must resynchronize.
+        assert!(should_sync_instance_for_focus(
+            Some("bbbbbbbb-1"),
+            Some("proj-a"),
+            "bbbbbbbb-1",
+            matched_b,
+        ));
+        // Ad-hoc instance with no project must clear stale selected_project.
+        assert!(should_sync_instance_for_focus(
+            Some("cccccccc-1"),
+            Some("proj-a"),
+            "cccccccc-1",
+            None,
+        ));
     }
 }
