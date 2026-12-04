@@ -17,9 +17,10 @@
 ### Requirement: Workbench organizes three zones plus command palette with honest evidence boundaries
 The `Alan.app` workbench SHALL present a left navigation rail (`Needs You`, `Inbox`, `Projects`), a center `Root + Workstreams` canvas with HITE approval cards, progress plans, and evidence disclosures, a default-collapsed right `alan9` X-Ray inspector, and a `⌘K` command palette that cannot bypass approvals or simulate unsupported mutations.
 
-#### Scenario: Phase 0 static preview declares illustrative fixture boundary
-- **WHEN** `apps/alan-gui` renders in Phase 0 static preview mode
-- **THEN** UI labels and `README.md` identify the view as fixture-only and read-only, display namespace source paths (never host backing paths), keep `alan9` X-Ray collapsed by default, and treat `alan attach…` as command preview without spawning a host or terminal
+#### Scenario: Live companion lists instances but attaches only on explicit selection
+- **WHEN** `Alan.app` scans for running instances
+- **THEN** it lists only runtime directories whose `host.json` is owned by the user, private (`0600`), `ready`, protocol ≥ 4 and backed by a live pid, never attaching until the user selects one (or passes `--attach <runtime-dir>`)
+- **AND** an attached view keeps `alan9` X-Ray collapsed by default, cites namespace source paths (never host backing paths), and treats `alan attach…` as a copyable command without spawning a host or terminal
 
 #### Scenario: Needs You separates human decisions from Inbox and keeps unavailable panels distinct
 - **WHEN** `Alan.app` renders pending `requests/*`, `inbox/*` digests, and disconnected or unbacked projections

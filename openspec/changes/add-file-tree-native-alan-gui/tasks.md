@@ -6,11 +6,11 @@
 - [x] 1.3 Scaffold standalone macOS pure-Rust `apps/alan-gui/` preview (`Cargo.toml`, `Cargo.lock`, `nsh.json`, `README.md`, `src/{main,lib,navigation,canvas,inspector,palette,projection,components}.rs`) with illustrative fixtures only, keeping root `Cargo.toml`, `Cargo.lock`, and `crates/` unmodified.
 - [x] 1.4 Verify offline compilation and gates: `cargo check --offline --locked`, `cargo test --offline --locked`, `CARGO_NET_OFFLINE=true nsh check`, `openspec validate --changes --strict`, `scripts/check-openspec-current-surfaces.sh`, and root Rust source/architecture/host-boundary scripts.
 
-## 2. Phase 1 — Live `aP` Client Wiring & HITE Workbench (Future)
-- [ ] 2.1 Verify `AgentActorView::Client` bounds, `ProcessReference { boot_id, pid }`, and per-instance attach runtime-dir exposure in `crates/os-host`.
-- [ ] 2.2 Implement `ap_client`, `projection` reducer, and bounded `ProjectionFrame` / `UiIntent` worker bridge inside `apps/alan-gui/` backed exclusively by owner `aP` files.
-- [ ] 2.3 Wire `Needs You`, `Inbox`, `Projects`, Root + Workstreams receipts/plans, Diff/Action cards, Host Mount grant confirmation, and external `alan attach --runtime-dir <dir> --agent <path>`.
-- [ ] 2.4 Validate dual-project fixture isolation, concurrent GUI + TUI resolution, and close-window detach vs App quit shutdown semantics.
+## 2. Phase 1 — Live `aP` Client Wiring & HITE Workbench
+- [x] 2.1 Verify `AgentActorView::Client` bounds (writes limited to `io/input`, `machine/ctl`, `requests/<id>/response`; `/proc` read-only) and per-instance runtime-dir exposure: every foreground `alan` serves `<runtime-dir>/Alan OS/namespace.ap.sock` + `host.json`; no registry exists, so the GUI lists validated `alan-*` runtime dirs and attaches only on explicit selection.
+- [x] 2.2 Implement the aP client (`client.rs`: `attach_client` handshake + boot-id check), pure projections (`model.rs`), explicit discovery (`discovery.rs`) and a worker↔UI bridge (`worker.rs`: Tokio thread, `Intent`/`Update`, events-as-hints with coalesced bounded re-reads) inside `apps/alan-gui/`, depending only on `alan-ap`, `alan-shell`, `alan-agent-protocol`.
+- [~] 2.3 Wired: `Needs You` across attachments, confirmation / single-question / free-text decision cards with namespace citations, Root transcript (Tape + live `io/output`), plan, Action receipts, X-Ray (activity, queue, usage, budget caps, grants), submit/steer/stop, and `alan attach --runtime-dir <dir> --agent <path>` copy. Open: `Inbox`, Ledger `Projects`, Workstream focus, Diff evidence, multi-field forms, Host Mount confirmation (Host native command plane, not aP).
+- [~] 2.4 Verified live: GUI write path and concurrent resolution (a request answered by another client clears from Needs You), detach leaves the terminal instance running. Open: dual-project fixture isolation test and an EmbeddedAlan host-managed quit/shutdown path.
 
 ## 3. Phase 2 & Phase 3 — `alan9` Extensions & Native macOS Release Gate (Future)
 - [ ] 3.1 Wire `memfs` evidence navigation/proposals, Checkpoint branch/fork controls, and Quartermaster `q` / `/mnt/llm` governance surfaces over owner contracts.

@@ -1,6 +1,6 @@
 # Design: Alan.app v0.1 (`nsh 0.8.0` File-Tree-Native Workbench)
 
-**Status**: Phase 0 static technical preview (`apps/alan-gui/`) + pre-integration design; live runtime integration is not yet wired. `apps/alan-gui/` uses illustrative fixture data only to validate layout, navigation, and offline `nsh 0.8.0` compilation, and neither boots Alan nor counts toward [ADR-0064](../../../docs/adr/0064-file-tree-native-alan-gui-direction.md) Qualification. It is distinct from the retired Alan for macOS terminal host.
+**Status**: Phase 1 thin companion in progress (`apps/alan-gui/` v0.2): live attachment to externally owned terminal instances over aP is wired (see tasks 2.1–2.4); host-managed `EmbeddedAlan` boot is deferred because `alan-os-host` would pull the whole runtime into the App. Phase 0 text below records the original preview scope. `apps/alan-gui/` uses illustrative fixture data only to validate layout, navigation, and offline `nsh 0.8.0` compilation, and neither boots Alan nor counts toward [ADR-0064](../../../docs/adr/0064-file-tree-native-alan-gui-direction.md) Qualification. It is distinct from the retired Alan for macOS terminal host.
 
 ## 1. Ownership and Lifecycle
 
