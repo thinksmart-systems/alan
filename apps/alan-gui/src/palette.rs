@@ -4,7 +4,9 @@
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::components::{body, caption, card, floating, ink, kbd, list_row, row, small};
+use crate::components::{
+    body, caption, card, divider_h, ink, kbd, list_row, modal_chassis, row, small, sunken,
+};
 use crate::state::{StageTab, Store};
 use crate::tactile;
 
@@ -160,39 +162,47 @@ pub fn render(store: Store) -> View {
         .w(px(540.0))
         .rounded(px(14.0))
         .border_color(ink::line_strong())
-        .shadow(floating())
+        .shadow(modal_chassis())
         .child(
             row()
                 .px(px(14.0))
                 .py(px(10.0))
-                .border_b_1()
-                .border_color(ink::line())
                 .child(
-                    view().flex_1().child(
-                        input()
-                            .placeholder("Jump to session, attach, or run a command…")
-                            .auto_focus(true)
-                            .caret_color(ink::klein())
-                            .value(move || store.palette_query.get())
-                            .on_change(move |v: &str| store.palette_query.set(v.to_string()))
-                            .on_key_press(move |key: &str| {
-                                if key == "Escape" {
-                                    store.palette_open.set(false);
-                                    store.palette_query.set(String::new());
-                                }
-                            })
-                            .on_submit(move |_: &str| {
-                                if let Some(first) = visible().into_iter().next() {
-                                    run(store, &first.command);
-                                }
-                            }),
-                    ),
+                    view()
+                        .flex_1()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(ink::line())
+                        .bg(ink::well())
+                        .shadow(sunken())
+                        .child(
+                            input()
+                                .placeholder("Jump to session, attach, or run a command…")
+                                .auto_focus(true)
+                                .caret_color(ink::klein())
+                                .value(move || store.palette_query.get())
+                                .on_change(move |v: &str| store.palette_query.set(v.to_string()))
+                                .on_key_press(move |key: &str| {
+                                    if key == "Escape" {
+                                        store.palette_open.set(false);
+                                        store.palette_query.set(String::new());
+                                    }
+                                })
+                                .on_submit(move |_: &str| {
+                                    if let Some(first) = visible().into_iter().next() {
+                                        run(store, &first.command);
+                                    }
+                                }),
+                        ),
                 )
                 .child(kbd("Esc").cursor_pointer().on_press(move || {
                     store.palette_open.set(false);
                     store.palette_query.set(String::new());
                 })),
         )
+        .child(divider_h())
         .child(
             view()
                 .flex()

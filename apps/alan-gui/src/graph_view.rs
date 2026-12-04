@@ -246,23 +246,39 @@ fn draw_node(p: Painter, x: f32, y: f32, node: &ProcessNode, active: bool) -> Pa
         _ => ink::wait(),
     };
     let box_rect = bounds(point(px(x), px(y)), size(px(w), px(h)));
-    p.fill_color(fill)
-        .fill_rect(x, y, w, h)
-        .line_width(if active { 2.0 } else { 1.0 })
-        .stroke_color(border)
-        .stroke_rect(box_rect)
-        .begin_path()
-        .arc(x + 14.0, y + 21.0, 4.0, 0.0, std::f32::consts::TAU)
-        .fill_color(dot)
-        .fill()
-        .font("600 12px Go Mono")
-        .fill_color(ink::text())
-        .fill_text(&format!("{} #{}", node.title, node.pid), x + 26.0, y + 18.0)
-        .font("400 10px Go Mono")
-        .fill_color(ink::muted())
-        .fill_text(
-            &format!("{} · {}", node.status, node.isolation),
-            x + 26.0,
-            y + 33.0,
-        )
+    p.shadow(
+        crate::components::hexa(0x2a201022),
+        px(6.0),
+        point(px(0.0), px(2.0)),
+    )
+    .fill_color(fill)
+    .fill_rect(x, y, w, h)
+    .shadow(
+        crate::components::ink::clear(),
+        px(0.0),
+        point(px(0.0), px(0.0)),
+    )
+    .line_width(1.0)
+    .stroke_color(crate::components::hexa(0xffffffd8))
+    .begin_path()
+    .move_to(x + 1.0, y + 1.0)
+    .line_to(x + w - 1.0, y + 1.0)
+    .stroke()
+    .line_width(if active { 2.0 } else { 1.0 })
+    .stroke_color(border)
+    .stroke_rect(box_rect)
+    .begin_path()
+    .arc(x + 14.0, y + 21.0, 4.0, 0.0, std::f32::consts::TAU)
+    .fill_color(dot)
+    .fill()
+    .font("600 12px Go Mono")
+    .fill_color(ink::text())
+    .fill_text(&format!("{} #{}", node.title, node.pid), x + 26.0, y + 18.0)
+    .font("400 10px Go Mono")
+    .fill_color(ink::muted())
+    .fill_text(
+        &format!("{} · {}", node.status, node.isolation),
+        x + 26.0,
+        y + 33.0,
+    )
 }

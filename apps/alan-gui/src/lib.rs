@@ -28,8 +28,9 @@ mod tape_view;
 pub mod worker;
 
 use components::{
-    ALAN_THEME_JSON, DISPLAY, MONO, Tone, body, button, caption, card, column, floating, hexa, ink,
-    kbd, path, pinstripes, row, section, small, status,
+    ALAN_THEME_JSON, BtnSize, DISPLAY, MONO, Tone, body, button, button_sized, caption, card,
+    column, divider_h, divider_v, divider_v_short, hexa, ink, kbd, modal_chassis, path, pinstripes,
+    row, section, segment, segmented_bar, small, status,
 };
 use host_runner::{LaunchMode, Posture};
 use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
@@ -174,6 +175,7 @@ pub fn App() -> impl IntoElement {
                 .bg(ink::window())
                 .text_color(ink::text())
                 .child(title(store))
+                .child(divider_h())
                 .child(
                     view()
                         .flex()
@@ -181,6 +183,7 @@ pub fn App() -> impl IntoElement {
                         .flex_1()
                         .min_h(px(0.0))
                         .child(rail::render(store))
+                        .child(divider_v())
                         .child(
                             view()
                                 .flex()
@@ -193,7 +196,14 @@ pub fn App() -> impl IntoElement {
                         )
                         .child(when(
                             move || store.xray_open.get(),
-                            move || inspector::render(store),
+                            move || {
+                                view()
+                                    .flex()
+                                    .flex_row()
+                                    .h_full()
+                                    .child(divider_v())
+                                    .child(inspector::render(store))
+                            },
                         ))
                         .child(when(
                             move || store.palette_open.get(),
@@ -234,6 +244,7 @@ pub fn App() -> impl IntoElement {
                             move || settings::render(store),
                         )),
                 )
+                .child(divider_h())
                 .child(status_line(store))
         })
 }
@@ -305,10 +316,10 @@ fn open_prompt_modal(store: Store) -> View {
     let sheet = card()
         .w(px(460.0))
         .rounded(px(14.0))
-        .p(px(18.0))
+        .p(px(20.0))
         .gap(px(14.0))
         .border_color(ink::line_strong())
-        .shadow(floating())
+        .shadow(modal_chassis())
         .child(
             column()
                 .gap(px(4.0))
@@ -331,21 +342,42 @@ fn open_prompt_modal(store: Store) -> View {
         .child(
             column().gap(px(6.0)).child(small("Session")).child(
                 row()
-                    .gap(px(8.0))
-                    .child(button("Resume", Tone::Plain, move || {
-                        store.open_prompt.update(|opt| {
-                            if let Some((_, m, _)) = opt {
-                                *m = LaunchMode::Resume;
-                            }
-                        });
-                    }))
-                    .child(button("Fresh", Tone::Plain, move || {
-                        store.open_prompt.update(|opt| {
-                            if let Some((_, m, _)) = opt {
-                                *m = LaunchMode::Fresh;
-                            }
-                        });
-                    }))
+                    .gap(px(10.0))
+                    .child(
+                        segmented_bar()
+                            .child(segment(
+                                "Resume",
+                                move || {
+                                    store
+                                        .open_prompt
+                                        .get()
+                                        .is_some_and(|(_, m, _)| m == LaunchMode::Resume)
+                                },
+                                move || {
+                                    store.open_prompt.update(|opt| {
+                                        if let Some((_, m, _)) = opt {
+                                            *m = LaunchMode::Resume;
+                                        }
+                                    });
+                                },
+                            ))
+                            .child(segment(
+                                "Fresh",
+                                move || {
+                                    store
+                                        .open_prompt
+                                        .get()
+                                        .is_some_and(|(_, m, _)| m == LaunchMode::Fresh)
+                                },
+                                move || {
+                                    store.open_prompt.update(|opt| {
+                                        if let Some((_, m, _)) = opt {
+                                            *m = LaunchMode::Fresh;
+                                        }
+                                    });
+                                },
+                            )),
+                    )
                     .child(view().flex_1())
                     .child(caption(move || {
                         store
@@ -362,28 +394,58 @@ fn open_prompt_modal(store: Store) -> View {
         .child(
             column().gap(px(6.0)).child(small("Trust posture")).child(
                 row()
-                    .gap(px(8.0))
-                    .child(button("Governed", Tone::Plain, move || {
-                        store.open_prompt.update(|opt| {
-                            if let Some((_, _, p)) = opt {
-                                *p = Posture::Governed;
-                            }
-                        });
-                    }))
-                    .child(button("Smart", Tone::Plain, move || {
-                        store.open_prompt.update(|opt| {
-                            if let Some((_, _, p)) = opt {
-                                *p = Posture::Smart;
-                            }
-                        });
-                    }))
-                    .child(button("Trusted", Tone::Plain, move || {
-                        store.open_prompt.update(|opt| {
-                            if let Some((_, _, p)) = opt {
-                                *p = Posture::Trusted;
-                            }
-                        });
-                    }))
+                    .gap(px(10.0))
+                    .child(
+                        segmented_bar()
+                            .child(segment(
+                                "Governed",
+                                move || {
+                                    store
+                                        .open_prompt
+                                        .get()
+                                        .is_some_and(|(_, _, p)| p == Posture::Governed)
+                                },
+                                move || {
+                                    store.open_prompt.update(|opt| {
+                                        if let Some((_, _, p)) = opt {
+                                            *p = Posture::Governed;
+                                        }
+                                    });
+                                },
+                            ))
+                            .child(segment(
+                                "Smart",
+                                move || {
+                                    store
+                                        .open_prompt
+                                        .get()
+                                        .is_some_and(|(_, _, p)| p == Posture::Smart)
+                                },
+                                move || {
+                                    store.open_prompt.update(|opt| {
+                                        if let Some((_, _, p)) = opt {
+                                            *p = Posture::Smart;
+                                        }
+                                    });
+                                },
+                            ))
+                            .child(segment(
+                                "Trusted",
+                                move || {
+                                    store
+                                        .open_prompt
+                                        .get()
+                                        .is_some_and(|(_, _, p)| p == Posture::Trusted)
+                                },
+                                move || {
+                                    store.open_prompt.update(|opt| {
+                                        if let Some((_, _, p)) = opt {
+                                            *p = Posture::Trusted;
+                                        }
+                                    });
+                                },
+                            )),
+                    )
                     .child(view().flex_1())
                     .child(caption(move || {
                         store
@@ -394,6 +456,7 @@ fn open_prompt_modal(store: Store) -> View {
                     })),
             ),
         )
+        .child(divider_h())
         .child(
             row()
                 .gap(px(8.0))
@@ -401,12 +464,17 @@ fn open_prompt_modal(store: Store) -> View {
                 .child(button("Cancel", Tone::Quiet, move || {
                     store.open_prompt.set(None)
                 }))
-                .child(button("Start Host", Tone::Primary, move || {
-                    if let Some((dir, mode, posture)) = store.open_prompt.get_untracked() {
-                        store.open_prompt.set(None);
-                        store.open_project(dir, mode, posture);
-                    }
-                })),
+                .child(button_sized(
+                    "Start Host",
+                    Tone::Primary,
+                    BtnSize::Md,
+                    move || {
+                        if let Some((dir, mode, posture)) = store.open_prompt.get_untracked() {
+                            store.open_prompt.set(None);
+                            store.open_project(dir, mode, posture);
+                        }
+                    },
+                )),
         );
     modal_backdrop(
         store,
@@ -418,10 +486,10 @@ fn confirm_quit_modal(store: Store) -> View {
     let sheet = card()
         .w(px(430.0))
         .rounded(px(14.0))
-        .p(px(18.0))
+        .p(px(20.0))
         .gap(px(14.0))
         .border_color(ink::line_strong())
-        .shadow(floating())
+        .shadow(modal_chassis())
         .child(section("Active projects running"))
         .child(body(move || {
             let n = store.running_managed_count();
@@ -429,6 +497,7 @@ fn confirm_quit_modal(store: Store) -> View {
                 "{n} app-hosted project(s) are currently running. Quitting Alan.app checkpoints and stops managed hosts cleanly; terminal sessions keep running."
             )
         }))
+        .child(divider_h())
         .child(
             row()
                 .gap(px(8.0))
@@ -437,7 +506,7 @@ fn confirm_quit_modal(store: Store) -> View {
                     store.confirm_quit.set(false);
                     cancel_quit_request();
                 }))
-                .child(button("Stop & Quit", Tone::Danger, move || {
+                .child(button_sized("Stop & Quit", Tone::Danger, BtnSize::Md, move || {
                     store.quit_now()
                 })),
         );
@@ -537,7 +606,7 @@ fn shortcuts(store: Store) {
     });
 }
 
-/// Subtle Macintosh title bar: 4-line pinstripes either side of a quiet plate.
+/// Subtle Macintosh title bar: 4-line grooved pinstripes either side of a quiet plate.
 fn title(store: Store) -> View {
     view()
         .h(px(BAR))
@@ -548,8 +617,6 @@ fn title(store: Store) -> View {
         .pl(move || px(title_bar().left.0.max(76.0) + 8.0))
         .pr(px(14.0))
         .bg(ink::window())
-        .border_b_1()
-        .border_color(ink::line())
         .window_drag(true)
         .child(pinstripes(4))
         .child(
@@ -586,18 +653,20 @@ fn hint(key: &'static str, label: &'static str) -> View {
 /// Bottom status line: focus, state, context %, ephemeral receipt, key hints.
 fn status_line(store: Store) -> View {
     row()
-        .h(px(26.0))
+        .h(px(28.0))
         .px(px(14.0))
-        .gap(px(12.0))
+        .gap(px(10.0))
         .bg(ink::window())
-        .border_t_1()
-        .border_color(ink::line())
         .child(status(move || {
             store
                 .focused()
                 .map(|i| i.state_text())
                 .unwrap_or_else(|| "nothing attached".into())
         }))
+        .child(when(
+            move || store.focused().is_some(),
+            || divider_v_short(12.0),
+        ))
         .child(
             text(move || {
                 store
@@ -609,6 +678,10 @@ fn status_line(store: Store) -> View {
             .text_size(px(11.0))
             .text_color(ink::muted()),
         )
+        .child(when(
+            move || store.focused().and_then(|i| i.snap.usage).is_some(),
+            || divider_v_short(12.0),
+        ))
         .child(
             text(move || {
                 store
@@ -649,7 +722,7 @@ fn status_line(store: Store) -> View {
                 )
             },
         )))
-        .child(button(
+        .child(button_sized(
             move || {
                 if store.sound_enabled.get() {
                     "Sound on"
@@ -657,9 +730,11 @@ fn status_line(store: Store) -> View {
                     "Muted"
                 }
             },
-            Tone::Quiet,
+            Tone::Plain,
+            BtnSize::Xs,
             move || store.toggle_sound(),
         ))
+        .child(divider_v_short(12.0))
         .child(hint("⌘K", "commands"))
         .child(hint("⌘T", "tape"))
         .child(hint("⌘G", "graph"))

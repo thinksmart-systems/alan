@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use nsh_core::prelude::*;
 
-use crate::components::{Tone, body, button, card, column, path, row, section, small};
+use crate::components::{
+    Tone, body, button, card, column, divider_h, path, row, section, segment, segmented_bar, small,
+};
 use crate::host_runner::{LaunchMode, Posture, resolve_alan_bin};
 use crate::state::Store;
 use crate::tactile;
@@ -14,6 +16,7 @@ pub fn render(store: Store) -> View {
         .p(px(14.0))
         .gap(px(10.0))
         .child(section("Tactile Acoustics & Motion"))
+        .child(divider_h())
         .child(
             row()
                 .gap(px(8.0))
@@ -64,8 +67,9 @@ pub fn render(store: Store) -> View {
         .p(px(14.0))
         .gap(px(6.0))
         .child(section("CLI & App Installation"))
+        .child(divider_h())
         .child(small(
-            "Resolved `alan` binary used for managed hosts, q, routing, and memory:",
+            "Resolved alan CLI binary used for managed hosts, Quartermaster, routing, and memory:",
         ))
         .child(path(resolved_cli))
         .child(small("User PATH symlink:"))
@@ -75,39 +79,49 @@ pub fn render(store: Store) -> View {
         .p(px(14.0))
         .gap(px(10.0))
         .child(section("Default Project Launch"))
+        .child(divider_h())
         .child(
             row()
                 .gap(px(8.0))
-                .child(small("Session mode:"))
-                .child(button("Resume", Tone::Plain, move || {
-                    store.default_mode.set(LaunchMode::Resume)
-                }))
-                .child(button("Fresh", Tone::Plain, move || {
-                    store.default_mode.set(LaunchMode::Fresh)
-                }))
+                .child(small("Session mode"))
                 .child(view().flex_1())
-                .child(body(move || match store.default_mode.get() {
-                    LaunchMode::Resume => "Resume",
-                    LaunchMode::Fresh => "Fresh",
-                })),
+                .child(
+                    segmented_bar()
+                        .child(segment(
+                            "Resume",
+                            move || store.default_mode.get() == LaunchMode::Resume,
+                            move || store.default_mode.set(LaunchMode::Resume),
+                        ))
+                        .child(segment(
+                            "Fresh",
+                            move || store.default_mode.get() == LaunchMode::Fresh,
+                            move || store.default_mode.set(LaunchMode::Fresh),
+                        )),
+                ),
         )
         .child(
             row()
                 .gap(px(8.0))
-                .child(small("Trust posture:"))
-                .child(button("Governed", Tone::Plain, move || {
-                    store.default_posture.set(Posture::Governed)
-                }))
-                .child(button("Smart", Tone::Plain, move || {
-                    store.default_posture.set(Posture::Smart)
-                }))
-                .child(button("Trusted", Tone::Plain, move || {
-                    store.default_posture.set(Posture::Trusted)
-                }))
+                .child(small("Trust posture"))
                 .child(view().flex_1())
-                .child(body(move || {
-                    store.default_posture.get().label().to_string()
-                })),
+                .child(
+                    segmented_bar()
+                        .child(segment(
+                            "Governed",
+                            move || store.default_posture.get() == Posture::Governed,
+                            move || store.default_posture.set(Posture::Governed),
+                        ))
+                        .child(segment(
+                            "Smart",
+                            move || store.default_posture.get() == Posture::Smart,
+                            move || store.default_posture.set(Posture::Smart),
+                        ))
+                        .child(segment(
+                            "Trusted",
+                            move || store.default_posture.get() == Posture::Trusted,
+                            move || store.default_posture.set(Posture::Trusted),
+                        )),
+                ),
         );
 
     let body_view = column()

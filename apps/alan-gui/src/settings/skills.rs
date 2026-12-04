@@ -3,7 +3,9 @@
 use nsh_core::prelude::*;
 
 use crate::cli_bridge::PackageEntry;
-use crate::components::{Tone, body, button, card, column, ink, path, row, section, small};
+use crate::components::{
+    BtnSize, Tone, body, button_sized, card, column, divider_h, ink, path, row, section, small,
+};
 use crate::state::Store;
 
 pub fn render(store: Store) -> View {
@@ -23,13 +25,17 @@ pub fn render(store: Store) -> View {
             row()
                 .child(section("Installed Skills & Packages"))
                 .child(view().flex_1())
-                .child(button("Refresh", Tone::Plain, move || {
-                    store.refresh_packages()
-                })),
+                .child(button_sized(
+                    "Refresh",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || store.refresh_packages(),
+                )),
         )
+        .child(divider_h())
         .child(when(
             move || items().is_empty(),
-            || small("No skills or Quartermaster packages installed (`alan q list`)."),
+            || small("No skills or Quartermaster packages installed yet."),
         ))
         .child(each(
             items,
@@ -66,14 +72,18 @@ pub fn render(store: Store) -> View {
                             let rid = remove_id.clone();
                             row()
                                 .gap(px(6.0))
-                                .child(button(
+                                .child(button_sized(
                                     if active { "Disable" } else { "Enable" },
                                     Tone::Plain,
+                                    BtnSize::Xs,
                                     move || store.toggle_package(&tid, !active),
                                 ))
-                                .child(button("Uninstall", Tone::Danger, move || {
-                                    store.uninstall_package(&rid)
-                                }))
+                                .child(button_sized(
+                                    "Uninstall",
+                                    Tone::Danger,
+                                    BtnSize::Xs,
+                                    move || store.uninstall_package(&rid),
+                                ))
                         },
                     ))
             },

@@ -5,7 +5,8 @@ use nsh_core::prelude::*;
 
 use crate::canvas::reading;
 use crate::components::{
-    MONO, Tone, body, button, caption, card, column, ink, mono, path, row, section, small, sunken,
+    MONO, Tone, body, button, caption, card, column, ink, mono, path, row, section, segment,
+    segmented_bar, small, sunken,
 };
 use crate::model::{TapeFrame, TapeKind};
 use crate::state::Store;
@@ -42,23 +43,26 @@ pub fn render(store: Store) -> View {
     };
 
     let controls = row()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .child(section("Execution Tape"))
-        .child(pill(
-            "All",
-            move || filter.get() == Filter::All,
-            move || filter.set(Filter::All),
-        ))
-        .child(pill(
-            "Tools",
-            move || filter.get() == Filter::Tools,
-            move || filter.set(Filter::Tools),
-        ))
-        .child(pill(
-            "Checkpoints",
-            move || filter.get() == Filter::Checkpoints,
-            move || filter.set(Filter::Checkpoints),
-        ))
+        .child(
+            segmented_bar()
+                .child(segment(
+                    "All",
+                    move || filter.get() == Filter::All,
+                    move || filter.set(Filter::All),
+                ))
+                .child(segment(
+                    "Tools",
+                    move || filter.get() == Filter::Tools,
+                    move || filter.set(Filter::Tools),
+                ))
+                .child(segment(
+                    "Checkpoints",
+                    move || filter.get() == Filter::Checkpoints,
+                    move || filter.set(Filter::Checkpoints),
+                )),
+        )
         .child(view().flex_1())
         .child(when(
             move || !confirm_rollback.get(),
@@ -113,20 +117,6 @@ pub fn render(store: Store) -> View {
         .flex_1()
         .min_h(px(0.0))
         .child(scroll().flex_1().min_h(px(0.0)).child(reading(body)))
-}
-
-fn pill(
-    label: &'static str,
-    active: impl Fn() -> bool + 'static,
-    on_click: impl Fn() + 'static,
-) -> View {
-    let tone = Tone::Plain;
-    let btn = button(label, tone, on_click);
-    view()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || if active() { ink::klein() } else { ink::clear() })
-        .child(btn)
 }
 
 fn frame_card(frame: TapeFrame, expanded: Signal<Option<usize>>) -> View {

@@ -5,8 +5,8 @@ use nsh_core::prelude::*;
 
 use crate::cli_bridge::{MemoryListEntry, MemorySearchHit};
 use crate::components::{
-    Tone, body, button, caption, card, column, ink, list_row, mono, path, row, section, small,
-    sunken,
+    Tone, body, button, caption, card, column, ink, list_row, mono, path, row, section, segment,
+    segmented_bar, small, sunken,
 };
 use crate::state::Store;
 
@@ -16,16 +16,19 @@ pub fn render(store: Store) -> View {
 
     let controls = card()
         .p(px(12.0))
-        .gap(px(8.0))
+        .gap(px(10.0))
         .child(
             row()
                 .gap(px(6.0))
                 .child(section("Memory Stores"))
                 .child(view().flex_1())
-                .child(domain_btn(store, domain, query, "all"))
-                .child(domain_btn(store, domain, query, "default"))
-                .child(domain_btn(store, domain, query, "personal"))
-                .child(domain_btn(store, domain, query, "continuity")),
+                .child(
+                    segmented_bar()
+                        .child(domain_segment(store, domain, query, "all"))
+                        .child(domain_segment(store, domain, query, "default"))
+                        .child(domain_segment(store, domain, query, "personal"))
+                        .child(domain_segment(store, domain, query, "continuity")),
+                ),
         )
         .child(
             row()
@@ -156,24 +159,18 @@ pub fn render(store: Store) -> View {
         .child(scroll().flex_1().min_h(px(0.0)).child(body_view))
 }
 
-fn domain_btn(
+fn domain_segment(
     store: Store,
     domain: Signal<String>,
     query: Signal<String>,
     target: &'static str,
 ) -> View {
-    view()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || {
-            if domain.get() == target {
-                ink::klein()
-            } else {
-                ink::clear()
-            }
-        })
-        .child(button(target, Tone::Plain, move || {
+    segment(
+        target,
+        move || domain.get() == target,
+        move || {
             domain.set(target.to_string());
             store.refresh_memory(target.to_string(), query.get_untracked());
-        }))
+        },
+    )
 }

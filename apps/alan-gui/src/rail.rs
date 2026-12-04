@@ -5,8 +5,8 @@ use nsh_core::TransformKind;
 use nsh_core::prelude::*;
 
 use crate::components::{
-    Tone, badge, body, button, caption, column, ink, kbd, list_row, path, row, section, small,
-    status, sunken,
+    BtnSize, Tone, badge, body, button_sized, caption, column, divider_h_inset, ink, kbd, list_row,
+    path, row, section, small, status, sunken,
 };
 use crate::discovery::Candidate;
 use crate::model::{ProcessNode, Role};
@@ -17,13 +17,11 @@ pub fn render(store: Store) -> View {
     column()
         .w(px(264.0))
         .flex_shrink(0.0)
-        .gap(px(18.0))
+        .gap(px(16.0))
         .px(px(12.0))
         .pt(px(14.0))
         .pb(px(12.0))
         .bg(ink::sidebar())
-        .border_r_1()
-        .border_color(ink::line())
         .child(
             view()
                 .flex()
@@ -47,23 +45,21 @@ pub fn render(store: Store) -> View {
         .child(needs_you(store))
         .child(sessions(store))
         .child(view().flex_1())
+        .child(divider_h_inset())
         .child(available(store))
+        .child(divider_h_inset())
         .child(settings_trigger(store))
 }
 
 fn settings_trigger(store: Store) -> View {
-    view()
-        .pt(px(8.0))
-        .border_t_1()
-        .border_color(ink::line())
-        .child(
-            list_row(|| false, move || store.open_settings())
-                .flex_row()
-                .items_center()
-                .child(small("Settings & Extensions"))
-                .child(view().flex_1())
-                .child(kbd("⌘,")),
-        )
+    view().child(
+        list_row(|| false, move || store.open_settings())
+            .flex_row()
+            .items_center()
+            .child(small("Settings & Extensions"))
+            .child(view().flex_1())
+            .child(kbd("⌘,")),
+    )
 }
 
 fn needs_you(store: Store) -> View {
@@ -118,7 +114,12 @@ fn sessions(store: Store) -> View {
                 .px(px(6.0))
                 .child(section("Sessions"))
                 .child(view().flex_1())
-                .child(button("+ Open", Tone::Quiet, move || store.pick_project())),
+                .child(button_sized(
+                    "+ Open",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || store.pick_project(),
+                )),
         )
         .child(when(
             move || store.instances.with(Vec::is_empty),
@@ -264,15 +265,14 @@ fn sessions(store: Store) -> View {
 fn available(store: Store) -> View {
     column()
         .gap(px(4.0))
-        .pt(px(10.0))
-        .border_t_1()
-        .border_color(ink::line())
         .child(
             row()
                 .px(px(6.0))
                 .child(section("Running in terminals"))
                 .child(view().flex_1())
-                .child(button("Scan", Tone::Quiet, move || store.scan())),
+                .child(button_sized("Scan", Tone::Plain, BtnSize::Xs, move || {
+                    store.scan()
+                })),
         )
         .child(when(
             move || store.candidates.with(Vec::is_empty),

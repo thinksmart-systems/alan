@@ -5,22 +5,33 @@
 use nsh_core::prelude::*;
 
 use crate::components::{
-    Tone, body, button, caption, card, column, ink, list_row, mono, path, row, section, small,
-    sunken,
+    BtnSize, Tone, body, button_sized, caption, card, column, divider_h, ink, list_row, mono, path,
+    row, section, segment, segmented_bar, small, sunken,
 };
 use crate::model::{FsEntry, ProcessNode, compact_secs, compact_tokens};
 use crate::state::{DrawerTab, Store};
 use crate::tactile;
 
 pub fn render(store: Store) -> View {
-    let tabs = row()
-        .gap(px(6.0))
-        .px(px(12.0))
-        .py(px(8.0))
-        .border_b_1()
-        .border_color(ink::line())
-        .child(tab_button(store, "Overview", DrawerTab::Overview))
-        .child(tab_button(store, "Files", DrawerTab::Files));
+    let tabs = row().px(px(12.0)).py(px(8.0)).child(
+        segmented_bar()
+            .child(segment(
+                "Overview",
+                move || store.drawer_tab.get() == DrawerTab::Overview,
+                move || store.drawer_tab.set(DrawerTab::Overview),
+            ))
+            .child(segment(
+                "Files",
+                move || store.drawer_tab.get() == DrawerTab::Files,
+                move || {
+                    store.drawer_tab.set(DrawerTab::Files);
+                    if store.fs_entries.with_untracked(Vec::is_empty) {
+                        let p = store.fs_path.get_untracked();
+                        store.browse_fs(p);
+                    }
+                },
+            )),
+    );
 
     let drawer = view()
         .flex()
@@ -28,21 +39,19 @@ pub fn render(store: Store) -> View {
         .w(px(320.0))
         .flex_shrink(0.0)
         .bg(ink::sidebar())
-        .border_l_1()
-        .border_color(ink::line())
         .child(
             row()
-                .h(px(52.0))
+                .h(px(54.0))
                 .px(px(16.0))
-                .border_b_1()
-                .border_color(ink::line())
                 .child(section("Namespace"))
                 .child(view().flex_1())
-                .child(button("Close", Tone::Quiet, move || {
+                .child(button_sized("Close", Tone::Quiet, BtnSize::Xs, move || {
                     store.xray_open.set(false)
                 })),
         )
+        .child(divider_h())
         .child(tabs)
+        .child(divider_h())
         .child(when(
             move || store.drawer_tab.get() == DrawerTab::Overview,
             move || overview(store),
@@ -52,26 +61,6 @@ pub fn render(store: Store) -> View {
             move || files_explorer(store),
         ));
     tactile::reveal(drawer, 20.0, 0.0, None, tactile::DRAWER_MS, false)
-}
-
-fn tab_button(store: Store, label: &'static str, tab: DrawerTab) -> View {
-    view()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || {
-            if store.drawer_tab.get() == tab {
-                ink::klein()
-            } else {
-                ink::clear()
-            }
-        })
-        .child(button(label, Tone::Plain, move || {
-            store.drawer_tab.set(tab);
-            if tab == DrawerTab::Files && store.fs_entries.with_untracked(Vec::is_empty) {
-                let p = store.fs_path.get_untracked();
-                store.browse_fs(p);
-            }
-        }))
 }
 
 fn overview(store: Store) -> View {
@@ -103,7 +92,7 @@ fn overview(store: Store) -> View {
                         row()
                             .child(small("macOS Finder"))
                             .child(view().flex_1())
-                            .child(button(
+                            .child(button_sized(
                                 move || {
                                     if mounted().is_some() {
                                         "Unmount"
@@ -112,6 +101,7 @@ fn overview(store: Store) -> View {
                                     }
                                 },
                                 Tone::Plain,
+                                BtnSize::Xs,
                                 move || {
                                     if let Some(key) = store.focus.get_untracked() {
                                         store.toggle_finder_mount(&key);
@@ -122,7 +112,7 @@ fn overview(store: Store) -> View {
                     .child(path(move || {
                         mounted()
                             .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "read-only `alan ns reify` loopback NFSv3".into())
+                            .unwrap_or_else(|| "read-only alan ns reify loopback NFSv3".into())
                     }))
             },
         ))
@@ -179,7 +169,11 @@ fn overview(store: Store) -> View {
                             .child(view().flex_1())
                             .child(when(
                                 move || line.get().0 == "Terminal handoff",
-                                move || button("Copy", Tone::Quiet, move || store.copy_attach()),
+                                move || {
+                                    button_sized("Copy", Tone::Plain, BtnSize::Xs, move || {
+                                        store.copy_attach()
+                                    })
+                                },
                             )),
                     )
                     .child(mono(move || line.get().1))
@@ -196,21 +190,24 @@ fn overview(store: Store) -> View {
 
 fn files_explorer(store: Store) -> View {
     let quick = row()
-        .gap(px(6.0))
-        .child(button("/", Tone::Quiet, move || {
+        .gap(px(4.0))
+        .child(button_sized("/", Tone::Plain, BtnSize::Xs, move || {
             store.browse_fs("/".into())
         }))
-        .child(button("/proc", Tone::Quiet, move || {
+        .child(button_sized("/proc", Tone::Plain, BtnSize::Xs, move || {
             store.browse_fs("/proc".into())
         }))
-        .child(button("/agent", Tone::Quiet, move || {
-            store.browse_fs("/agent".into())
-        }))
-        .child(button("/mnt", Tone::Quiet, move || {
+        .child(button_sized(
+            "/agent",
+            Tone::Plain,
+            BtnSize::Xs,
+            move || store.browse_fs("/agent".into()),
+        ))
+        .child(button_sized("/mnt", Tone::Plain, BtnSize::Xs, move || {
             store.browse_fs("/mnt".into())
         }))
         .child(view().flex_1())
-        .child(button("Up", Tone::Plain, move || {
+        .child(button_sized("Up", Tone::Plain, BtnSize::Xs, move || {
             let cur = store.fs_path.get_untracked();
             let parent = parent_ns_path(&cur);
             store.browse_fs(parent);

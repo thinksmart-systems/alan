@@ -5,7 +5,8 @@ use nsh_core::prelude::*;
 
 use crate::cli_bridge::PackageEntry;
 use crate::components::{
-    Tone, body, button, caption, card, column, ink, path, row, section, small, sunken,
+    BtnSize, Tone, body, button_sized, caption, card, column, divider_h, ink, path, row, section,
+    small, sunken,
 };
 use crate::state::Store;
 
@@ -27,13 +28,17 @@ pub fn render(store: Store) -> View {
             row()
                 .child(section("Installed MCP Servers"))
                 .child(view().flex_1())
-                .child(button("Refresh", Tone::Plain, move || {
-                    store.refresh_packages()
-                })),
+                .child(button_sized(
+                    "Refresh",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || store.refresh_packages(),
+                )),
         )
+        .child(divider_h())
         .child(when(
             move || mcps().is_empty(),
-            || small("No MCP packages installed in Quartermaster (`alan q list`) yet."),
+            || small("No MCP packages installed in Quartermaster yet."),
         ))
         .child(each(
             mcps,
@@ -61,14 +66,18 @@ pub fn render(store: Store) -> View {
                                 p.revision, p.root_binding, p.summary
                             ))),
                     )
-                    .child(button(
+                    .child(button_sized(
                         if active { "Disable" } else { "Enable" },
                         Tone::Plain,
+                        BtnSize::Xs,
                         move || store.toggle_package(&toggle_id, !active),
                     ))
-                    .child(button("Uninstall", Tone::Danger, move || {
-                        store.uninstall_package(&remove_id)
-                    }))
+                    .child(button_sized(
+                        "Uninstall",
+                        Tone::Danger,
+                        BtnSize::Xs,
+                        move || store.uninstall_package(&remove_id),
+                    ))
             },
         ));
 
@@ -81,6 +90,7 @@ pub fn render(store: Store) -> View {
                 .child(view().flex_1())
                 .child(caption("converts to alan-package.toml -> alan q install")),
         )
+        .child(divider_h())
         .child(
             view()
                 .h(px(130.0))
@@ -101,7 +111,7 @@ pub fn render(store: Store) -> View {
         .child(
             row()
                 .gap(px(8.0))
-                .child(button("Insert sample", Tone::Quiet, move || {
+                .child(button_sized("Insert sample", Tone::Quiet, BtnSize::Sm, move || {
                     mcp_json.set(
                         r#"{
   "mcpServers": {
@@ -115,7 +125,7 @@ pub fn render(store: Store) -> View {
                     );
                 }))
                 .child(view().flex_1())
-                .child(button("Install & Enable", Tone::Primary, move || {
+                .child(button_sized("Install & Enable", Tone::Primary, BtnSize::Md, move || {
                     let raw = mcp_json.get_untracked();
                     if !raw.trim().is_empty() {
                         store.install_mcp_json(raw);

@@ -6,8 +6,9 @@ use nsh_core::element::{ImageSrc, input};
 use nsh_core::prelude::*;
 
 use crate::components::{
-    DISPLAY, Tone, body, button, caption, card, column, floating, ink, mono, path, raised, row,
-    small, status, sunken,
+    BtnSize, DISPLAY, Tone, body, button, button_sized, caption, card, column, divider_h,
+    divider_v_short, floating, ink, mono, path, raised, row, segment, segmented_bar, small, status,
+    sunken,
 };
 use crate::model::{
     ActionReceipt, Activity, Message, PlanStep, ProcessNode, RequestKind, Role, is_reject,
@@ -73,23 +74,32 @@ fn empty_state(store: Store) -> View {
         .p(px(40.0))
         .child(
             view()
-                .p(px(8.0))
-                .rounded(px(12.0))
+                .p(px(7.0))
+                .rounded(px(14.0))
                 .border_1()
-                .border_color(ink::line())
+                .border_color(ink::line_strong())
                 .bg(ink::card())
                 .shadow(raised())
                 .child(
-                    image(ImageSrc::rgba(
-                        280,
-                        354,
-                        include_bytes!("rabbit.rgba").as_slice(),
-                    ))
-                    .w(px(140.0))
-                    .h(px(177.0))
-                    .rounded(px(6.0))
-                    .overflow_hidden()
-                    .object_fit(ResizeMode::Cover),
+                    view()
+                        .p(px(2.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(ink::line())
+                        .bg(ink::well())
+                        .shadow(sunken())
+                        .child(
+                            image(ImageSrc::rgba(
+                                280,
+                                354,
+                                include_bytes!("rabbit.rgba").as_slice(),
+                            ))
+                            .w(px(140.0))
+                            .h(px(177.0))
+                            .rounded(px(6.0))
+                            .overflow_hidden()
+                            .object_fit(ResizeMode::Cover),
+                        ),
                 ),
         )
         .child(
@@ -106,10 +116,12 @@ fn empty_state(store: Store) -> View {
         .child(
             row()
                 .gap(px(10.0))
-                .child(button("Open project folder…", Tone::Primary, move || {
+                .child(button_sized("Open project folder…", Tone::Primary, BtnSize::Md, move || {
                     store.pick_project()
                 }))
-                .child(button("Scan terminals", Tone::Plain, move || store.scan()))
+                .child(button_sized("Scan terminals", Tone::Plain, BtnSize::Md, move || {
+                    store.scan()
+                }))
                 .child(button("How it works", Tone::Quiet, move || {
                     store.xray_open.update(|open| *open = !*open)
                 })),
@@ -129,7 +141,7 @@ fn header(store: Store) -> View {
         move || {
             row()
                 .gap(px(6.0))
-                .child(button("Root", Tone::Quiet, move || {
+                .child(button_sized("Root", Tone::Quiet, BtnSize::Xs, move || {
                     if let Some(i) = store.focused() {
                         let k = i.key().to_string();
                         store.focus_agent(&k, i.snap.root_agent);
@@ -139,23 +151,27 @@ fn header(store: Store) -> View {
         },
     );
 
-    let stage_switcher = row()
-        .gap(px(4.0))
-        .p(px(2.0))
-        .rounded(px(10.0))
-        .bg(ink::well())
-        .border_1()
-        .border_color(ink::line())
-        .child(stage_pill(store, "Conversation", StageTab::Conversation))
-        .child(stage_pill(store, "Tape", StageTab::Tape))
-        .child(stage_pill(store, "Graph", StageTab::Graph));
+    let stage_switcher = segmented_bar()
+        .child(segment(
+            "Conversation",
+            move || store.stage_tab.get() == StageTab::Conversation,
+            move || store.stage_tab.set(StageTab::Conversation),
+        ))
+        .child(segment(
+            "Tape",
+            move || store.stage_tab.get() == StageTab::Tape,
+            move || store.stage_tab.set(StageTab::Tape),
+        ))
+        .child(segment(
+            "Graph",
+            move || store.stage_tab.get() == StageTab::Graph,
+            move || store.stage_tab.set(StageTab::Graph),
+        ));
 
-    row()
-        .h(px(52.0))
+    let bar = row()
+        .h(px(54.0))
         .px(px(20.0))
         .gap(px(10.0))
-        .border_b_1()
-        .border_color(ink::line())
         .child(
             column()
                 .gap(px(1.0))
@@ -178,6 +194,7 @@ fn header(store: Store) -> View {
         )
         .child(view().flex_1())
         .child(stage_switcher)
+        .child(divider_v_short(18.0))
         .child(when(
             move || {
                 store
@@ -195,7 +212,7 @@ fn header(store: Store) -> View {
                     "Namespace"
                 }
             },
-            Tone::Quiet,
+            Tone::Plain,
             move || store.xray_open.update(|open| *open = !*open),
         ))
         .child(button(
@@ -212,21 +229,9 @@ fn header(store: Store) -> View {
                     store.detach(&key);
                 }
             },
-        ))
-}
+        ));
 
-fn stage_pill(store: Store, label: &'static str, tab: StageTab) -> View {
-    view()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || {
-            if store.stage_tab.get() == tab {
-                ink::klein()
-            } else {
-                ink::clear()
-            }
-        })
-        .child(button(label, Tone::Quiet, move || store.stage_tab.set(tab)))
+    column().gap(px(0.0)).child(bar).child(divider_h())
 }
 
 fn conversation(store: Store) -> View {
@@ -706,6 +711,7 @@ fn composer(store: Store) -> View {
                 .on_change(move |v: &str| store.draft.set(v.to_string()))
                 .on_submit(move |_: &str| store.submit(false)),
         )
+        .child(divider_h())
         .child(
             row()
                 .child(path(move || {
@@ -727,8 +733,15 @@ fn composer(store: Store) -> View {
                     }
                 }))
                 .child(when(running, move || {
-                    button("Steer", Tone::Plain, move || store.submit(true))
+                    button_sized("Steer", Tone::Plain, BtnSize::Md, move || {
+                        store.submit(true)
+                    })
                 }))
-                .child(button("Send", Tone::Primary, move || store.submit(false))),
+                .child(button_sized(
+                    "Send",
+                    Tone::Primary,
+                    BtnSize::Md,
+                    move || store.submit(false),
+                )),
         )
 }

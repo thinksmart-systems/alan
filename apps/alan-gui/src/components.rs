@@ -45,7 +45,7 @@ pub mod ink {
         hex(0x6f6a5d)
     }
     pub fn faint() -> Hsla {
-        hex(0x9c9686)
+        hex(0x847e70)
     }
     pub fn klein() -> Hsla {
         hex(0x002fa7)
@@ -84,28 +84,72 @@ fn layer(x: f32, y: f32, blur: f32, spread: f32, color: u32, inset: bool) -> Box
     }
 }
 
-/// Resting surface: inner top highlight, hairline lift, soft ambient.
-pub fn raised() -> [BoxShadow; 3] {
+/// Resting card/panel surface: inner top catchlight, crisp hairline, soft ambient depth.
+pub fn raised() -> [BoxShadow; 4] {
     [
-        layer(0.0, 1.0, 0.0, 0.0, 0xffffffd9, true),
-        layer(0.0, 1.0, 1.0, 0.0, 0x2a20101a, false),
-        layer(0.0, 6.0, 18.0, -4.0, 0x2a201014, false),
+        layer(0.0, 1.0, 0.0, 0.0, 0xffffffe6, true),
+        layer(0.0, -1.0, 0.0, 0.0, 0x2a20100d, true),
+        layer(0.0, 1.0, 1.5, 0.0, 0x2a20101e, false),
+        layer(0.0, 6.0, 16.0, -4.0, 0x2a201016, false),
     ]
 }
 
-/// Floating surface (composer, palette): adds the crisp Macintosh drop.
+/// Floating control surface (composer, popovers): crisp lift and ambient spread.
 pub fn floating() -> [BoxShadow; 4] {
     [
-        layer(0.0, 1.0, 0.0, 0.0, 0xffffffe6, true),
-        layer(0.0, 1.0, 0.0, 0.0, 0x2a20101f, false),
-        layer(0.0, 2.0, 0.0, 0.0, 0x2a20100d, false),
+        layer(0.0, 1.0, 0.0, 0.0, 0xffffffeb, true),
+        layer(0.0, 1.0, 0.0, 0.0, 0x2a201022, false),
+        layer(0.0, 3.0, 8.0, -2.0, 0x2a201014, false),
         layer(0.0, 18.0, 40.0, -8.0, 0x2a201029, false),
     ]
 }
 
-/// Pressed-in well (inputs, code).
-pub fn sunken() -> [BoxShadow; 1] {
-    [layer(0.0, 1.0, 2.0, 0.0, 0x2a20101a, true)]
+/// Heavy modal chassis (Command Palette, Settings Hub, Open Project sheet).
+pub fn modal_chassis() -> [BoxShadow; 4] {
+    [
+        layer(0.0, 1.0, 0.0, 0.0, 0xfffffff2, true),
+        layer(0.0, 1.0, 0.0, 0.0, 0x2a201028, false),
+        layer(0.0, 6.0, 14.0, -3.0, 0x2a20101a, false),
+        layer(0.0, 26.0, 58.0, -12.0, 0x2a20103a, false),
+    ]
+}
+
+/// Physical keycap bevel for plain/danger buttons.
+pub fn keycap() -> [BoxShadow; 4] {
+    [
+        layer(0.0, 1.0, 0.0, 0.0, 0xfffffff0, true),
+        layer(0.0, -1.0, 0.0, 0.0, 0x2a201014, true),
+        layer(0.0, 1.5, 0.0, 0.0, 0x2a201024, false),
+        layer(0.0, 2.0, 4.0, -1.0, 0x2a201012, false),
+    ]
+}
+
+/// Tactile Klein-blue keycap bevel for primary CTAs.
+pub fn primary_keycap() -> [BoxShadow; 4] {
+    [
+        layer(0.0, 1.0, 0.0, 0.0, 0xffffff4d, true),
+        layer(0.0, -1.0, 0.0, 0.0, 0x00124a44, true),
+        layer(0.0, 1.5, 0.0, 0.0, 0x00185c55, false),
+        layer(0.0, 4.0, 10.0, -2.0, 0x002fa728, false),
+    ]
+}
+
+/// Recessed well (inputs, search boxes, segmented switch tracks, code blocks).
+pub fn sunken() -> [BoxShadow; 3] {
+    [
+        layer(0.0, 1.5, 3.0, 0.0, 0x2a201020, true),
+        layer(0.0, 1.0, 0.0, 0.0, 0x2a201012, true),
+        layer(0.0, -1.0, 0.0, 0.0, 0xffffffcc, true),
+    ]
+}
+
+/// Active raised tab pill inside a `segmented_bar` well.
+pub fn segment_pill() -> [BoxShadow; 3] {
+    [
+        layer(0.0, 1.0, 0.0, 0.0, 0xffffffef, true),
+        layer(0.0, 1.0, 1.0, 0.0, 0x2a20101f, false),
+        layer(0.0, 2.0, 5.0, -1.0, 0x2a201012, false),
+    ]
 }
 
 pub fn column() -> View {
@@ -117,7 +161,7 @@ pub fn row() -> View {
 }
 
 pub fn body(value: impl IntoReactive<SharedString>) -> Text {
-    text(value).text_size(px(14.0)).text_color(ink::text())
+    text(value).text_size(px(13.5)).text_color(ink::text())
 }
 
 pub fn small(value: impl IntoReactive<SharedString>) -> Text {
@@ -145,23 +189,67 @@ pub fn path(value: impl IntoReactive<SharedString>) -> Text {
 
 pub fn section(value: &'static str) -> Text {
     text(value)
-        .text_size(px(11.0))
+        .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(ink::faint())
         .uppercase()
-        .letter_spacing(px(0.6))
+        .letter_spacing(px(0.8))
 }
 
-/// Faint pinstripes: the one literal nod to the classic title bar.
+/// Two-tone horizontal engraved divider: 1px recessed shadow groove + 1px warm catchlight below.
+pub fn divider_h() -> View {
+    view()
+        .w_full()
+        .h(px(2.0))
+        .flex()
+        .flex_col()
+        .child(view().h(px(1.0)).w_full().bg(hexa(0x2a20101f)))
+        .child(view().h(px(1.0)).w_full().bg(hexa(0xffffffcc)))
+}
+
+/// Inset horizontal engraved divider with consistent left/right breathing margin.
+pub fn divider_h_inset() -> View {
+    view().w_full().px(px(12.0)).child(divider_h())
+}
+
+/// Two-tone vertical engraved divider for pane splits (rail / stage / drawer).
+pub fn divider_v() -> View {
+    view()
+        .h_full()
+        .w(px(2.0))
+        .flex()
+        .flex_row()
+        .child(view().w(px(1.0)).h_full().bg(hexa(0x2a20101f)))
+        .child(view().w(px(1.0)).h_full().bg(hexa(0xffffffcc)))
+}
+
+/// Short vertical engraved separator for toolbars and bottom status bars.
+pub fn divider_v_short(height: f32) -> View {
+    view()
+        .h(px(height))
+        .w(px(2.0))
+        .flex()
+        .flex_row()
+        .child(view().w(px(1.0)).h_full().bg(hexa(0x2a201022)))
+        .child(view().w(px(1.0)).h_full().bg(hexa(0xffffffcc)))
+}
+
+/// Faint etched pinstripes: grooved 2-tone nod to the classic Macintosh title bar.
 pub fn pinstripes(rows: usize) -> View {
     let mut stripes = view()
         .flex()
         .flex_col()
         .flex_1()
-        .gap(px(2.0))
+        .gap(px(1.5))
         .justify_center();
     for _ in 0..rows {
-        stripes = stripes.child(view().h(px(1.0)).bg(hexa(0x2a201016)));
+        stripes = stripes.child(
+            view()
+                .flex()
+                .flex_col()
+                .child(view().h(px(1.0)).bg(hexa(0x2a201018)))
+                .child(view().h(px(1.0)).bg(hexa(0xffffffa8))),
+        );
     }
     stripes
 }
@@ -170,7 +258,7 @@ pub fn card() -> View {
     view()
         .flex()
         .flex_col()
-        .rounded(px(12.0))
+        .rounded(px(11.0))
         .border_1()
         .border_color(ink::line())
         .bg(ink::card())
@@ -185,25 +273,48 @@ pub enum Tone {
     Danger,
 }
 
-/// Bevelled push button: highlight on top, hairline shadow below, 1px physical key travel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BtnSize {
+    Xs,
+    Sm,
+    Md,
+}
+
+/// Standard-sized bevelled push button (`BtnSize::Sm`, 28px).
 pub fn button(
     caption: impl IntoReactive<SharedString>,
     tone: Tone,
     action: impl Fn() + 'static,
 ) -> View {
+    button_sized(caption, tone, BtnSize::Sm, action)
+}
+
+/// Bevelled push button with explicit Pro App size scale (`Xs` 22px, `Sm` 28px, `Md` 34px).
+pub fn button_sized(
+    caption: impl IntoReactive<SharedString>,
+    tone: Tone,
+    size: BtnSize,
+    action: impl Fn() + 'static,
+) -> View {
     let (bg, fg, border, click) = match tone {
-        Tone::Primary => (ink::klein(), hex(0xffffff), hex(0x00238a), Click::Confirm),
+        Tone::Primary => (ink::klein(), hex(0xffffff), hex(0x001f7a), Click::Confirm),
         Tone::Danger => (ink::card(), ink::danger(), ink::line_strong(), Click::Crisp),
         Tone::Plain => (ink::card(), ink::text(), ink::line_strong(), Click::Crisp),
         Tone::Quiet => (ink::clear(), ink::muted(), ink::clear(), Click::Soft),
+    };
+    let (height, pad_x, radius, font_px, weight) = match size {
+        BtnSize::Xs => (22.0, 8.0, 6.0, 11.0, FontWeight::MEDIUM),
+        BtnSize::Sm => (28.0, 12.0, 7.5, 12.0, FontWeight::MEDIUM),
+        BtnSize::Md => (34.0, 16.0, 9.0, 13.0, FontWeight::SEMIBOLD),
     };
     let mut b = view()
         .flex()
         .flex_row()
         .items_center()
-        .px(px(12.0))
-        .h(px(28.0))
-        .rounded(px(8.0))
+        .justify_center()
+        .px(px(pad_x))
+        .h(px(height))
+        .rounded(px(radius))
         .border_1()
         .border_color(border)
         .bg(bg)
@@ -217,24 +328,99 @@ pub fn button(
         })
         .child(
             text(caption)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(font_px))
+                .font_weight(weight)
                 .text_color(fg),
         );
-    if tone == Tone::Quiet {
-        b = b
-            .hover(|s| s.bg(ink::hover()))
-            .active(|s| s.translate_y(px(1.0)).opacity(0.82));
-    } else {
-        b = b
-            .shadow([
-                layer(0.0, 1.0, 0.0, 0.0, 0xffffff40, true),
-                layer(0.0, 1.0, 1.0, 0.0, 0x2a20101f, false),
-            ])
-            .hover(|s| s.opacity(0.94))
-            .active(|s| s.translate_y(px(1.0)).shadow(sunken()).opacity(0.98));
+    match tone {
+        Tone::Quiet => {
+            b = b
+                .hover(|s| s.bg(ink::hover()))
+                .active(|s| s.translate_y(px(1.0)).opacity(0.82));
+        }
+        Tone::Primary => {
+            b = b
+                .shadow(primary_keycap())
+                .hover(|s| s.opacity(0.94))
+                .active(|s| s.translate_y(px(1.0)).shadow(sunken()).opacity(0.98));
+        }
+        Tone::Plain | Tone::Danger => {
+            b = b
+                .shadow(keycap())
+                .hover(|s| s.opacity(0.94))
+                .active(|s| s.translate_y(px(1.0)).shadow(sunken()).opacity(0.98));
+        }
     }
     b
+}
+
+/// Recessed Macintosh-era segmented control track (28px total height, matching `BtnSize::Sm`).
+pub fn segmented_bar() -> View {
+    view()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(8.5))
+        .border_1()
+        .border_color(ink::line())
+        .bg(ink::well())
+        .shadow(sunken())
+}
+
+/// Segment pill inside a `segmented_bar`: raised ivory keycap when active, quiet ink when inactive.
+pub fn segment(
+    label: impl IntoReactive<SharedString>,
+    active: impl Fn() -> bool + 'static,
+    action: impl Fn() + 'static,
+) -> View {
+    let active_bg = std::rc::Rc::new(active);
+    let active_text = active_bg.clone();
+    view()
+        .relative()
+        .h(px(22.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(ink::hover()))
+        .on_press(move || {
+            play(Click::Toggle);
+            action();
+        })
+        .child(when(
+            move || active_bg(),
+            || {
+                view()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .w_full()
+                    .h_full()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(ink::line_strong())
+                    .bg(ink::card())
+                    .shadow(segment_pill())
+            },
+        ))
+        .child(
+            text(label)
+                .relative()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if active_text() {
+                        ink::text()
+                    } else {
+                        ink::muted()
+                    }
+                }),
+        )
 }
 
 /// Sidebar / list row with a quiet selection plate and smooth color transition.
@@ -283,16 +469,29 @@ pub fn status(state: impl Fn() -> String + 'static) -> View {
         .child(caption(move || word_state()))
 }
 
-/// Keyboard hint chip (`⌘K`).
+/// Keyboard hint chip (`⌘K`) with subtle miniature keycap lip shadow.
 pub fn kbd(value: &'static str) -> View {
     view()
         .px(px(5.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
+        .h(px(18.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.5))
         .border_1()
-        .border_color(ink::line())
+        .border_color(ink::line_strong())
         .bg(ink::card())
-        .child(text(value).text_size(px(10.5)).text_color(ink::muted()))
+        .shadow([
+            layer(0.0, 1.0, 0.0, 0.0, 0xffffffe6, true),
+            layer(0.0, 1.0, 0.0, 0.0, 0x2a20101f, false),
+        ])
+        .child(
+            text(value)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink::muted()),
+        )
 }
 
 /// Count badge for "Needs you".
