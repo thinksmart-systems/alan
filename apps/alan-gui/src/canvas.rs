@@ -11,7 +11,7 @@ use crate::components::{
     status, sunken,
 };
 use crate::model::{
-    ActionReceipt, Activity, Message, PlanStep, ProcessNode, RequestKind, Role, is_reject,
+    ActionReceipt, Activity, Message, PlanStep, RequestKind, Role, content_hash, is_reject,
     option_label, plan_glyph,
 };
 use crate::state::{Attention, Link, StageTab, Store};
@@ -304,10 +304,12 @@ fn process_receipts(store: Store) -> View {
         store
             .focused()
             .map(|i| {
+                let fk = i.key().to_string();
                 i.snap
                     .processes
                     .into_iter()
                     .filter(|p| p.agent_path != i.snap.root_agent)
+                    .map(|p| (fk.clone(), p))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
@@ -326,31 +328,27 @@ fn process_receipts(store: Store) -> View {
                             store.stage_tab.set(StageTab::Graph)
                         })),
                 )
-                .child(each(
-                    children,
-                    |p: &ProcessNode| p.pid,
-                    move |proc_item, _| {
-                        let p = proc_item.get();
-                        let target = p.agent_path.clone();
-                        row()
-                            .gap(px(8.0))
-                            .p(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(ink::well())
-                            .border_1()
-                            .border_color(ink::line())
-                            .child(mono(format!("#{}", p.pid)))
-                            .child(body(p.title))
-                            .child(caption(p.isolation))
-                            .child(status(move || p.status.clone()))
-                            .child(view().flex_1())
-                            .child(button("Dive in", Tone::Plain, move || {
-                                if let Some(key) = store.focus.get_untracked() {
-                                    store.focus_agent(&key, target.clone());
-                                }
-                            }))
-                    },
-                ))
+                .child(each(children, Clone::clone, move |proc_item, _| {
+                    let (_, p) = proc_item.get();
+                    let target = p.agent_path.clone();
+                    row()
+                        .gap(px(8.0))
+                        .p(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(ink::well())
+                        .border_1()
+                        .border_color(ink::line())
+                        .child(mono(format!("#{}", p.pid)))
+                        .child(body(p.title))
+                        .child(caption(p.isolation))
+                        .child(status(move || p.status.clone()))
+                        .child(view().flex_1())
+                        .child(button("Dive in", Tone::Plain, move || {
+                            if let Some(key) = store.focus.get_untracked() {
+                                store.focus_agent(&key, target.clone());
+                            }
+                        }))
+                }))
         },
     ))
 }
@@ -464,7 +462,20 @@ fn plan(store: Store) -> View {
 }
 
 fn transcript(store: Store) -> View {
-    let messages = move || store.focused().map(|i| i.snap.messages).unwrap_or_default();
+    let messages = move || {
+        store
+            .focused()
+            .map(|i| {
+                let scope = format!("{}|{}", i.key(), i.agent_path());
+                i.snap
+                    .messages
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, m)| (scope.clone(), idx, m))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
     column()
         .gap(px(18.0))
         .child(when(
@@ -473,14 +484,8 @@ fn transcript(store: Store) -> View {
         ))
         .child(each(
             messages,
-            |m: &Message| {
-                let mut hash = 0u64;
-                for b in m.text.bytes().take(64) {
-                    hash = hash.wrapping_mul(31).wrapping_add(u64::from(b));
-                }
-                (m.role as u8, m.text.len(), hash)
-            },
-            |m, _| message_row(m.get()),
+            |(scope, idx, m): &(String, usize, Message)| (scope.clone(), *idx, content_hash(m)),
+            |m, _| message_row(m.get().2),
         ))
         .child(when(
             move || store.focused().is_some_and(|i| !i.live.is_empty()),
@@ -614,7 +619,7 @@ fn dock(store: Store) -> View {
             .pb(px(18.0))
             .child(each(
                 move || focused_attention(store),
-                |a: &Attention| format!("{}/{}", a.key, a.request.id),
+                Clone::clone,
                 move |a, _| decision(store, a.get()),
             ))
             .child(composer(store)),
@@ -625,7 +630,7 @@ fn dock(store: Store) -> View {
 /// the namespace source behind "Details".
 fn decision(store: Store, attention: Attention) -> View {
     let request = attention.request.clone();
-    let id = format!("{}/{}", attention.key, request.id);
+    let id = attention.identity();
     let details_id = id.clone();
     let toggle_id = id.clone();
     let mut head = column()

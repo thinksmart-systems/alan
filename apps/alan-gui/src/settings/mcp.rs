@@ -3,7 +3,6 @@
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::cli_bridge::PackageEntry;
 use crate::components::{
     BtnSize, Tone, body, button_sized, column, hairline, ink, path, row, small, sunken,
 };
@@ -35,7 +34,7 @@ pub fn render(store: Store) -> View {
         ))
         .child(each(
             mcps,
-            |p: &PackageEntry| format!("{}:{}:{}", p.id, p.revision, p.root_binding),
+            Clone::clone,
             move |pkg, idx| {
                 let p = pkg.get();
                 let active = p.root_binding.starts_with("active");

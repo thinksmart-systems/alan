@@ -9,8 +9,8 @@ use crate::components::{
     path, row, section, small, status, sunken,
 };
 use crate::discovery::Candidate;
-use crate::model::{ProcessNode, Role};
-use crate::state::{Attention, Instance, Store, preview};
+use crate::model::Role;
+use crate::state::{Instance, Store, preview};
 use crate::tactile::{CONTINUITY_EASE, Click, play};
 
 pub fn render(store: Store) -> View {
@@ -76,7 +76,7 @@ fn needs_you(store: Store) -> View {
                 )
                 .child(each(
                     move || store.attention(),
-                    |a: &Attention| format!("{}/{}", a.key, a.request.id),
+                    Clone::clone,
                     move |a, _| {
                         let a = a.get();
                         let key = a.key.clone();
@@ -230,7 +230,7 @@ fn sessions(store: Store) -> View {
                             let focus_k = tree_focus_key.clone();
                             column().pl(px(18.0)).gap(px(2.0)).child(each(
                                 move || item.get().snap.processes,
-                                |p: &ProcessNode| p.pid,
+                                Clone::clone,
                                 move |proc_item, _| {
                                     let p = proc_item.get();
                                     let p_agent = p.agent_path.clone();

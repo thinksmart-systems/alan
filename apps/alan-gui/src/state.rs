@@ -96,13 +96,19 @@ impl Instance {
 }
 
 /// One pending decision with enough identity to route the answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Attention {
     pub key: Key,
     pub agent: String,
     pub instance_label: String,
     pub source: String,
     pub request: PendingRequest,
+}
+
+impl Attention {
+    pub fn identity(&self) -> String {
+        format!("{}:{}", self.key, self.source)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -900,6 +906,19 @@ mod tests {
         assert_eq!(attention[0].instance_label, "alan · aaaaaaaa");
         assert_eq!(list[0].state_text(), "needs you");
         assert_eq!(list[1].state_text(), "disconnected");
+    }
+
+    #[test]
+    fn attention_identity_and_equality_distinguish_agent_processes() {
+        let mut root_inst = instance("aaaaaaaa-1", Link::Live, 1);
+        root_inst.agent = Some("/agent/root".into());
+        root_inst.snap.requests[0].id = "r0".into();
+        let mut child_inst = root_inst.clone();
+        child_inst.agent = Some("/agent/7".into());
+        let a_root = collect_attention(&[root_inst]).pop().unwrap();
+        let a_child = collect_attention(&[child_inst]).pop().unwrap();
+        assert_ne!(a_root.identity(), a_child.identity());
+        assert_ne!(a_root, a_child);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::components::{
     MONO, Tone, body, button, caption, column, divider_h, hairline, ink, mono, path, row, section,
     segment, segmented_bar, small, sunken,
 };
-use crate::model::{TapeFrame, TapeKind};
+use crate::model::{TapeFrame, TapeKind, content_hash};
 use crate::state::Store;
 use crate::tactile;
 
@@ -98,17 +98,7 @@ pub fn render(store: Store) -> View {
         let prefix = scope_key();
         frames()
             .into_iter()
-            .map(|f| {
-                let row_key = format!(
-                    "{prefix}|{}|{}|{}|{}|{}",
-                    f.index,
-                    f.kind.tag(),
-                    f.label,
-                    f.summary,
-                    f.body.len()
-                );
-                (row_key, f)
-            })
+            .map(|f| (prefix.clone(), f))
             .collect::<Vec<_>>()
     };
 
@@ -133,7 +123,7 @@ pub fn render(store: Store) -> View {
         ))
         .child(column().gap(px(0.0)).child(each(
             scoped_frames,
-            |(row_key, _): &(String, TapeFrame)| row_key.clone(),
+            |(prefix, f): &(String, TapeFrame)| (prefix.clone(), f.index, content_hash(f)),
             move |item, idx| {
                 let (_, frame) = item.get();
                 column()

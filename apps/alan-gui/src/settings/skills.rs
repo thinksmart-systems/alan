@@ -2,7 +2,6 @@
 
 use nsh_core::prelude::*;
 
-use crate::cli_bridge::PackageEntry;
 use crate::components::{BtnSize, Tone, body, button_sized, column, hairline, path, row, small};
 use crate::state::Store;
 
@@ -29,62 +28,57 @@ pub fn render(store: Store) -> View {
                     .child(small("No skills or Quartermaster packages installed yet."))
             },
         ))
-        .child(each(
-            items,
-            |p: &PackageEntry| format!("{}:{}:{}", p.id, p.revision, p.root_binding),
-            move |pkg, idx| {
-                let p = pkg.get();
-                let active =
-                    p.root_binding.starts_with("active") || p.root_binding == "preinstalled";
-                let preinstalled = p.ownership == "preinstalled";
-                let toggle_id = p.id.clone();
-                let remove_id = p.id.clone();
-                column()
-                    .gap(px(0.0))
-                    .child(when(move || idx.get() > 0, hairline))
-                    .child(
-                        row()
-                            .gap(px(10.0))
-                            .py(px(12.0))
-                            .child(
-                                column()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(2.0))
-                                    .child(body(p.id.clone()).font_weight(FontWeight::MEDIUM))
-                                    .child(path(format!(
-                                        "{} · {} · root={} · {}",
-                                        p.export_kind, p.ownership, p.root_binding, p.summary
-                                    ))),
-                            )
-                            .child(when(
-                                move || preinstalled,
-                                || pill_tag("preinstalled", false),
-                            ))
-                            .child(when(
-                                move || !preinstalled,
-                                move || {
-                                    let tid = toggle_id.clone();
-                                    let rid = remove_id.clone();
-                                    row()
-                                        .gap(px(6.0))
-                                        .child(button_sized(
-                                            if active { "Disable" } else { "Enable" },
-                                            Tone::Plain,
-                                            BtnSize::Xs,
-                                            move || store.toggle_package(&tid, !active),
-                                        ))
-                                        .child(button_sized(
-                                            "Uninstall",
-                                            Tone::Danger,
-                                            BtnSize::Xs,
-                                            move || store.uninstall_package(&rid),
-                                        ))
-                                },
-                            )),
-                    )
-            },
-        ));
+        .child(each(items, Clone::clone, move |pkg, idx| {
+            let p = pkg.get();
+            let active = p.root_binding.starts_with("active") || p.root_binding == "preinstalled";
+            let preinstalled = p.ownership == "preinstalled";
+            let toggle_id = p.id.clone();
+            let remove_id = p.id.clone();
+            column()
+                .gap(px(0.0))
+                .child(when(move || idx.get() > 0, hairline))
+                .child(
+                    row()
+                        .gap(px(10.0))
+                        .py(px(12.0))
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(body(p.id.clone()).font_weight(FontWeight::MEDIUM))
+                                .child(path(format!(
+                                    "{} · {} · root={} · {}",
+                                    p.export_kind, p.ownership, p.root_binding, p.summary
+                                ))),
+                        )
+                        .child(when(
+                            move || preinstalled,
+                            || pill_tag("preinstalled", false),
+                        ))
+                        .child(when(
+                            move || !preinstalled,
+                            move || {
+                                let tid = toggle_id.clone();
+                                let rid = remove_id.clone();
+                                row()
+                                    .gap(px(6.0))
+                                    .child(button_sized(
+                                        if active { "Disable" } else { "Enable" },
+                                        Tone::Plain,
+                                        BtnSize::Xs,
+                                        move || store.toggle_package(&tid, !active),
+                                    ))
+                                    .child(button_sized(
+                                        "Uninstall",
+                                        Tone::Danger,
+                                        BtnSize::Xs,
+                                        move || store.uninstall_package(&rid),
+                                    ))
+                            },
+                        )),
+                )
+        }));
 
     page_shell(
         column()

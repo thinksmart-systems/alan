@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::host_runner::resolve_alan_bin;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PackageEntry {
     pub id: String,
     pub revision: String,
@@ -25,7 +25,7 @@ pub struct PackageEntry {
     pub root_binding: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub struct MemoryListEntry {
     pub domain: String,
     pub relative_path: String,

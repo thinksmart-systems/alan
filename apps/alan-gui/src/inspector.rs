@@ -8,7 +8,7 @@ use crate::components::{
     BtnSize, Tone, body, button_sized, caption, column, divider_h, hairline, ink, list_row, mono,
     path, row, section, segment, segmented_bar, small, sunken,
 };
-use crate::model::{FsEntry, ProcessNode, compact_secs, compact_tokens};
+use crate::model::{compact_secs, compact_tokens};
 use crate::state::{DrawerTab, Store};
 use crate::tactile;
 
@@ -133,12 +133,19 @@ fn overview(store: Store) -> View {
                             move || {
                                 store
                                     .focused()
-                                    .map(|i| i.snap.processes)
+                                    .map(|i| {
+                                        let fk = i.key().to_string();
+                                        i.snap
+                                            .processes
+                                            .into_iter()
+                                            .map(|p| (fk.clone(), p))
+                                            .collect::<Vec<_>>()
+                                    })
                                     .unwrap_or_default()
                             },
-                            |p: &ProcessNode| p.pid,
+                            Clone::clone,
                             move |proc_item, _| {
-                                let p = proc_item.get();
+                                let (_, p) = proc_item.get();
                                 let p_agent = p.agent_path.clone();
                                 let p_check = p.agent_path.clone();
                                 list_row(
@@ -238,10 +245,18 @@ fn files_explorer(store: Store) -> View {
             move || !store.fs_entries.with(Vec::is_empty),
             move || {
                 column().gap(px(1.0)).child(each(
-                    move || store.fs_entries.get(),
-                    |e: &FsEntry| e.path.clone(),
+                    move || {
+                        let fk = store.focus.get().unwrap_or_default();
+                        store
+                            .fs_entries
+                            .get()
+                            .into_iter()
+                            .map(|e| (fk.clone(), e))
+                            .collect::<Vec<_>>()
+                    },
+                    Clone::clone,
                     move |entry, _| {
-                        let e = entry.get();
+                        let (_, e) = entry.get();
                         let click_path = e.path.clone();
                         let is_dir = e.is_dir;
                         let selected_path = e.path.clone();

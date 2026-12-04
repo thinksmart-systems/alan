@@ -3,7 +3,7 @@
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::cli_bridge::{MemoryListEntry, MemorySearchHit};
+use crate::cli_bridge::MemorySearchHit;
 use crate::components::{
     BtnSize, Tone, body, button_sized, caption, column, divider_h, hairline, ink, list_row, mono,
     path, row, segment, segmented_bar, small, sunken,
@@ -72,7 +72,7 @@ pub fn render(store: Store) -> View {
         ))
         .child(each(
             move || store.memory_list.get().entries,
-            |e: &MemoryListEntry| format!("{}:{}", e.domain, e.relative_path),
+            Clone::clone,
             move |entry, idx| {
                 let e = entry.get();
                 let d = e.domain.clone();
@@ -105,7 +105,14 @@ pub fn render(store: Store) -> View {
         ))
         .child(each(
             move || store.memory_list.get().hits,
-            |h: &MemorySearchHit| format!("{}:{}", h.domain, h.relative_path),
+            |h: &MemorySearchHit| {
+                (
+                    h.domain.clone(),
+                    h.relative_path.clone(),
+                    h.score.to_bits(),
+                    h.snippet.clone(),
+                )
+            },
             move |hit, idx| {
                 let h = hit.get();
                 let d = h.domain.clone();

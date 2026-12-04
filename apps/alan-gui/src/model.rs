@@ -1,6 +1,8 @@
 //! Disposable projections of owner files. Nothing here is a source of truth:
 //! every value is re-derived from aP reads and can be dropped at any time.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use alan_agent_protocol::{UiNoticeKind, UiNoticeSnapshot};
 use serde_json::Value;
 
@@ -9,14 +11,20 @@ pub const MAX_MESSAGES: usize = 200;
 /// Upper bound on Action receipts kept per instance.
 pub const MAX_ACTIONS: usize = 40;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub fn content_hash<T: Hash>(value: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     User,
     Command,
     Assistant,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Message {
     pub role: Role,
     pub text: String,
@@ -83,7 +91,7 @@ impl ActionReceipt {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RequestKind {
     /// Choice among options; answered as `{"choice": "<option>"}`.
     Confirmation,
@@ -92,7 +100,7 @@ pub enum RequestKind {
 }
 
 /// One pending `requests/<id>` owned by an Agent Process.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PendingRequest {
     pub id: String,
     pub raw_kind: String,
@@ -109,7 +117,7 @@ pub struct PendingRequest {
 }
 
 /// A single structured question (`text`, `single_select` or `boolean`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Question {
     pub id: String,
     pub prompt: String,
@@ -402,7 +410,7 @@ pub fn parse_tape(bytes: &[u8], limit: usize) -> Vec<Message> {
     messages
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProcessNode {
     pub pid: u64,
     pub agent_path: String,
@@ -412,14 +420,14 @@ pub struct ProcessNode {
     pub title: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RouteEdge {
     pub from: String,
     pub to: String,
     pub label: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TapeKind {
     Input,
     Output,
@@ -440,7 +448,7 @@ impl TapeKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TapeFrame {
     pub index: usize,
     pub kind: TapeKind,
@@ -484,7 +492,7 @@ pub fn parse_notice(bytes: &[u8]) -> Option<RuntimeNotice> {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FsEntry {
     pub name: String,
     pub path: String,

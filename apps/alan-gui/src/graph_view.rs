@@ -47,10 +47,30 @@ pub fn render(store: Store) -> View {
     let processes = move || {
         store
             .focused()
-            .map(|i| i.snap.processes)
+            .map(|i| {
+                let fk = i.key().to_string();
+                i.snap
+                    .processes
+                    .into_iter()
+                    .map(|p| (fk.clone(), p))
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default()
     };
-    let routes = move || store.focused().map(|i| i.snap.routes).unwrap_or_default();
+    let routes = move || {
+        store
+            .focused()
+            .map(|i| {
+                let fk = i.key().to_string();
+                i.snap
+                    .routes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, r)| (fk.clone(), idx, r))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
 
     let node_section = column()
         .gap(px(0.0))
@@ -64,60 +84,56 @@ pub fn render(store: Store) -> View {
                     .child(small("Only the root process is visible right now."))
             },
         ))
-        .child(each(
-            processes,
-            |p: &ProcessNode| p.pid,
-            move |node, idx| {
-                let n = node.get();
-                let target_agent = n.agent_path.clone();
-                let target_click = target_agent.clone();
-                column()
-                    .gap(px(0.0))
-                    .child(when(move || idx.get() > 0, hairline))
-                    .child(
-                        list_row(
-                            move || {
-                                store
-                                    .focused()
-                                    .is_some_and(|i| i.agent_path() == target_agent)
-                            },
-                            move || {
-                                if let Some(key) = store.focus.get_untracked() {
-                                    store.focus_agent(&key, target_click.clone());
-                                }
-                            },
-                        )
-                        .flex_row()
-                        .items_center()
-                        .py(px(10.0))
-                        .child(
-                            column()
-                                .gap(px(2.0))
-                                .child(
-                                    row()
-                                        .gap(px(8.0))
-                                        .child(
-                                            body(format!("{} #{}", n.title, n.pid))
-                                                .font_weight(FontWeight::MEDIUM),
-                                        )
-                                        .child(status(move || n.status.clone())),
-                                )
-                                .child(path(format!("{} · {}", n.agent_path, n.isolation))),
-                        )
-                        .child(view().flex_1())
-                        .child(button_sized(
-                            "Dive in",
-                            Tone::Plain,
-                            BtnSize::Xs,
-                            move || {
-                                if let Some(key) = store.focus.get_untracked() {
-                                    store.focus_agent(&key, n.agent_path.clone());
-                                }
-                            },
-                        )),
+        .child(each(processes, Clone::clone, move |node, idx| {
+            let (_, n) = node.get();
+            let target_agent = n.agent_path.clone();
+            let target_click = target_agent.clone();
+            column()
+                .gap(px(0.0))
+                .child(when(move || idx.get() > 0, hairline))
+                .child(
+                    list_row(
+                        move || {
+                            store
+                                .focused()
+                                .is_some_and(|i| i.agent_path() == target_agent)
+                        },
+                        move || {
+                            if let Some(key) = store.focus.get_untracked() {
+                                store.focus_agent(&key, target_click.clone());
+                            }
+                        },
                     )
-            },
-        ));
+                    .flex_row()
+                    .items_center()
+                    .py(px(10.0))
+                    .child(
+                        column()
+                            .gap(px(2.0))
+                            .child(
+                                row()
+                                    .gap(px(8.0))
+                                    .child(
+                                        body(format!("{} #{}", n.title, n.pid))
+                                            .font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .child(status(move || n.status.clone())),
+                            )
+                            .child(path(format!("{} · {}", n.agent_path, n.isolation))),
+                    )
+                    .child(view().flex_1())
+                    .child(button_sized(
+                        "Dive in",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || {
+                            if let Some(key) = store.focus.get_untracked() {
+                                store.focus_agent(&key, n.agent_path.clone());
+                            }
+                        },
+                    )),
+                )
+        }));
 
     let route_section = column()
         .gap(px(0.0))
@@ -131,24 +147,20 @@ pub fn render(store: Store) -> View {
                 ))
             },
         ))
-        .child(each(
-            routes,
-            |r: &RouteEdge| format!("{}:{}:{}", r.from, r.to, r.label),
-            |edge, idx| {
-                let e = edge.get();
-                column()
-                    .gap(px(0.0))
-                    .child(when(move || idx.get() > 0, hairline))
-                    .child(
-                        row()
-                            .py(px(9.0))
-                            .gap(px(8.0))
-                            .child(mono(format!("{} → {}", e.from, e.to)))
-                            .child(view().flex_1())
-                            .child(small(e.label)),
-                    )
-            },
-        ));
+        .child(each(routes, Clone::clone, |edge, idx| {
+            let (_, _, e) = edge.get();
+            column()
+                .gap(px(0.0))
+                .child(when(move || idx.get() > 0, hairline))
+                .child(
+                    row()
+                        .py(px(9.0))
+                        .gap(px(8.0))
+                        .child(mono(format!("{} → {}", e.from, e.to)))
+                        .child(view().flex_1())
+                        .child(small(e.label)),
+                )
+        }));
 
     let body_view = column()
         .gap(px(22.0))
