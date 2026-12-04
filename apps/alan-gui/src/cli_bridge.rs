@@ -3,9 +3,10 @@
 //! Keeps secrets and System Store writes inside the bundled `alan` binary;
 //! never reads or writes credential files directly from the GUI.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -154,7 +155,7 @@ pub fn install_package_sync(dir: &Path, id: Option<&str>, enable: bool) -> Resul
     args.push(&dir_s);
     let out = run_alan_sync(&args)?;
     if enable && let Some(name) = id {
-        let _ = run_alan_sync(&["q", "enable", name]);
+        run_alan_sync(&["q", "enable", name])?;
     }
     Ok(out)
 }
@@ -244,6 +245,16 @@ pub fn canonical_package_id(raw: &str) -> Result<String> {
     Ok(trimmed)
 }
 
+static MCP_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConvertedMcpPackage {
     pub id: String,
@@ -252,16 +263,10 @@ pub struct ConvertedMcpPackage {
 }
 
 /// Convert standard Claude/Cursor `mcp.json` (`{"mcpServers": { ... }}`) into
-/// `(canonical_package_id, alan-package.toml)` pairs matching `RawPackageManifest`.
-pub fn convert_mcp_json_to_package_toml(raw_json: &str) -> Result<Vec<(String, String)>> {
-    Ok(convert_mcp_json_packages(raw_json)?
-        .into_iter()
-        .map(|p| (p.id, p.toml))
-        .collect())
-}
-
-/// Convert `mcp.json` entries into package manifests plus optional `bin/run.sh`
-/// wrapper scripts so stdio commands satisfy snapshot-relative validation.
+/// package manifests plus optional `bin/run.sh` wrapper scripts.
+///
+/// `capability` is intentionally omitted so `alan-service-manager` applies its
+/// canonical defaults (`unknown` for `stdio`, `network` for `streamable_http`).
 pub fn convert_mcp_json_packages(raw_json: &str) -> Result<Vec<ConvertedMcpPackage>> {
     let root: Value = serde_json::from_str(raw_json.trim()).context("parse mcp.json")?;
     let servers = root
@@ -273,9 +278,14 @@ pub fn convert_mcp_json_packages(raw_json: &str) -> Result<Vec<ConvertedMcpPacka
         "`mcpServers` contains no server entries"
     );
 
+    let mut seen_ids = BTreeSet::new();
     let mut manifests = Vec::new();
     for (raw_name, spec) in servers {
         let id = canonical_package_id(raw_name)?;
+        ensure!(
+            seen_ids.insert(id.clone()),
+            "duplicate canonical MCP server id `{id}` from `{raw_name}`"
+        );
         let obj = spec
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("MCP server `{raw_name}` must be a JSON object"))?;
@@ -292,7 +302,7 @@ pub fn convert_mcp_json_packages(raw_json: &str) -> Result<Vec<ConvertedMcpPacka
 
         if let Some(url) = obj.get("url").and_then(Value::as_str) {
             ensure!(!url.trim().is_empty(), "`{raw_name}` url cannot be empty");
-            toml.push_str("capability = \"network\"\n\n[mcp.transport]\n");
+            toml.push_str("\n[mcp.transport]\n");
             toml.push_str("type = \"streamable_http\"\n");
             toml.push_str(&format!("url = {}\n", toml_quote(url)));
             let headers = string_map(obj.get("headers"));
@@ -312,6 +322,10 @@ pub fn convert_mcp_json_packages(raw_json: &str) -> Result<Vec<ConvertedMcpPacka
                 !command.trim().is_empty(),
                 "`{raw_name}` command cannot be empty"
             );
+            ensure!(
+                !command.contains('\0'),
+                "`{raw_name}` command contains NUL bytes"
+            );
             let args: Vec<String> = obj
                 .get("args")
                 .and_then(Value::as_array)
@@ -322,7 +336,7 @@ pub fn convert_mcp_json_packages(raw_json: &str) -> Result<Vec<ConvertedMcpPacka
                         .collect()
                 })
                 .unwrap_or_default();
-            toml.push_str("capability = \"read\"\n\n[mcp.transport]\n");
+            toml.push_str("\n[mcp.transport]\n");
             toml.push_str("type = \"stdio\"\n");
             toml.push_str("command = \"bin/run.sh\"\n");
             let rendered_args = args
@@ -356,9 +370,11 @@ pub fn convert_mcp_json_packages(raw_json: &str) -> Result<Vec<ConvertedMcpPacka
 
 pub fn install_mcp_json_sync(raw_json: &str, enable: bool) -> Result<Vec<String>> {
     let items = convert_mcp_json_packages(raw_json)?;
-    let mut installed = Vec::new();
-    let base = std::env::temp_dir().join(format!("alan-gui-mcp-{}", std::process::id()));
+    let seq = MCP_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("alan-gui-mcp-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&base)?;
+    let _guard = TempDirGuard(base.clone());
+    let mut installed = Vec::new();
     for pkg in items {
         let pkg_dir = base.join(&pkg.id);
         std::fs::create_dir_all(&pkg_dir)?;
@@ -379,7 +395,6 @@ pub fn install_mcp_json_sync(raw_json: &str, enable: bool) -> Result<Vec<String>
         install_package_sync(&pkg_dir, Some(&pkg.id), enable)?;
         installed.push(pkg.id);
     }
-    let _ = std::fs::remove_dir_all(&base);
     Ok(installed)
 }
 
@@ -425,6 +440,7 @@ mod tests {
         assert_eq!(pkgs.len(), 2);
         let fs_pkg = pkgs.iter().find(|p| p.id == "file-system").unwrap();
         assert!(fs_pkg.toml.contains("kind = \"mcp\""));
+        assert!(!fs_pkg.toml.contains("capability"));
         assert!(fs_pkg.toml.contains("type = \"stdio\""));
         assert!(fs_pkg.toml.contains("command = \"bin/run.sh\""));
         assert!(
@@ -435,8 +451,25 @@ mod tests {
         );
         let http_pkg = pkgs.iter().find(|p| p.id == "remotedocs").unwrap();
         assert!(http_pkg.toml.contains("type = \"streamable_http\""));
+        assert!(!http_pkg.toml.contains("capability"));
         assert!(http_pkg.toml.contains("url = \"https://example.com/mcp\""));
         assert!(http_pkg.launcher.is_none());
+    }
+
+    #[test]
+    fn rejects_duplicate_canonical_mcp_server_ids() {
+        let json = r#"{
+            "mcpServers": {
+                "my_srv": { "command": "npx" },
+                "my-srv": { "command": "uvx" }
+            }
+        }"#;
+        let err = convert_mcp_json_packages(json).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("duplicate canonical MCP server id"),
+            "{err:#}"
+        );
     }
 
     #[test]
