@@ -1,37 +1,66 @@
-//! Right rail: alan9 X-Ray. Collapsed by default; shows what each panel cites.
+//! Right drawer: alan9 X-Ray. Collapsed by default; every tile names the
+//! namespace file it reads (never a host backing path).
 
-use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use crate::components::{column, mono, muted, section_title, source};
+use crate::components::{Tone, button, card, column, ink, mono, path, row, section, small};
 use crate::model::{compact_secs, compact_tokens};
 use crate::state::Store;
 
 pub fn render(store: Store) -> View {
     let lines = move || xray_lines(store);
-    column()
-        .w(px(270.0))
-        .flex_shrink(0.0)
-        .p_3()
+    let body = column()
         .gap(px(8.0))
-        .border_l_1()
-        .border_color(move || theme().border)
-        .child(section_title("alan9 X-Ray"))
+        .p(px(12.0))
         .child(when(
             move || store.focused().is_none(),
-            || muted("Attach an instance to inspect its namespace."),
+            || {
+                card()
+                    .p(px(10.0))
+                    .child(small("Attach an instance to inspect its namespace."))
+            },
         ))
         .child(each(
             lines,
             |(title, _, _): &(String, String, String)| title.clone(),
-            |line, _| {
-                column()
-                    .gap(px(1.0))
-                    .child(muted(move || line.get().0))
+            move |line, _| {
+                card()
+                    .p(px(10.0))
+                    .gap(px(3.0))
+                    .child(
+                        row()
+                            .child(small(move || line.get().0))
+                            .child(view().flex_1())
+                            .child(when(
+                                move || line.get().0 == "Terminal handoff",
+                                move || button("Copy", Tone::Quiet, move || store.copy_attach()),
+                            )),
+                    )
                     .child(mono(move || line.get().1))
-                    .child(source(move || line.get().2))
+                    .child(path(move || line.get().2))
             },
-        ))
+        ));
+    view()
+        .flex()
+        .flex_col()
+        .w(px(300.0))
+        .flex_shrink(0.0)
+        .bg(ink::sidebar())
+        .border_l_1()
+        .border_color(ink::line())
+        .child(
+            row()
+                .h(px(52.0))
+                .px(px(16.0))
+                .border_b_1()
+                .border_color(ink::line())
+                .child(section("alan9 X-Ray"))
+                .child(view().flex_1())
+                .child(button("Close", Tone::Quiet, move || {
+                    store.xray_open.set(false)
+                })),
+        )
+        .child(scroll().flex_1().min_h(px(0.0)).child(body))
 }
 
 /// (title, value, namespace source) rows for the focused instance.

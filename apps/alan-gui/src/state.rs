@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 
 use crate::client::Snapshot;
 use crate::discovery::{Candidate, attach_command, discover, search_roots};
-use crate::model::{Activity, PendingRequest, Role};
+use crate::model::{Activity, PendingRequest};
 use crate::worker::{Bridge, Intent, Key, Update};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +73,9 @@ pub struct Store {
     pub palette_open: Signal<bool>,
     pub palette_query: Signal<String>,
     pub toast: Signal<Option<(String, bool)>>,
+    /// Progressive disclosure: Action receipts and request evidence.
+    pub actions_open: Signal<bool>,
+    pub details_open: Signal<Option<String>>,
     bridge: Stored<Option<Bridge>>,
 }
 
@@ -88,6 +91,8 @@ impl Store {
             palette_open: signal(false),
             palette_query: signal(String::new()),
             toast: signal(None),
+            actions_open: signal(false),
+            details_open: signal(None),
             bridge: stored(None),
         }
     }
@@ -275,22 +280,15 @@ pub fn preview(text: &str, max: usize) -> String {
         .lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("")
-        .trim();
+        .trim()
+        .replace('`', "");
     if line.chars().count() <= max {
-        line.to_string()
+        line
     } else {
         format!(
             "{}…",
             line.chars().take(max.saturating_sub(1)).collect::<String>()
         )
-    }
-}
-
-pub fn role_prefix(role: Role) -> &'static str {
-    match role {
-        Role::User => ": ",
-        Role::Command => "! ",
-        Role::Assistant => "",
     }
 }
 

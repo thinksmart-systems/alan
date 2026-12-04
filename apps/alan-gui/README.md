@@ -1,9 +1,12 @@
 # Alan.app v0.2 — live HITE companion (nsh 0.8.0)
 
 A pure-Rust NSH 0.8.0 macOS workbench that attaches to `alan` instances you
-already run in a terminal. The terminal stays primary; Alan.app adds the views a
-terminal is bad at: cross-instance **Needs You** triage, decision cards with
-their evidence paths, and an `alan9` X-Ray of the namespace.
+already run in a terminal. The surface pairs tactile classic-Macintosh material
+(warm paper with subtle grain, crisp hairlines, layered shadows, title-bar
+pinstripes, Klein blue accent) with modern progressive disclosure: cross-instance
+**Needs You** triage, inline decision cards with expandable `Details`,
+`nsh_base::text_view` Markdown rendering, collapsed action receipts, and a
+collapsible `alan9` X-Ray drawer.
 
 ## What it does
 
@@ -19,18 +22,18 @@ their evidence paths, and an `alan9` X-Ray of the namespace.
 - **Events are hints.** `events`, `requests/events` and `actions/events` are
   tailed from their live edge; any byte triggers one bounded, coalesced re-read
   of `machine/tape`, `machine/ui/*`, `requests/*` and `actions/*`. `io/output`
-  streams live assistant text until the Tape commits it.
+  streams live assistant Markdown until the Tape commits it.
 - **Closing detaches.** Quitting or `Detach` drops the aP session; the instance
-  keeps running in its terminal. `Copy alan attach` hands the Focus back to any
-  terminal with `alan attach --runtime-dir <dir> --agent /agent/<pid>`.
+  keeps running in its terminal. `Open in terminal` copies
+  `alan attach --runtime-dir <dir> --agent /agent/<pid>` to the clipboard.
 
 | Zone | Source |
 | --- | --- |
 | Needs You | pending `requests/*` across attached instances |
-| Attached / Running in terminals | attachments · validated `host.json` listing |
-| Decision card | `kind`, `prompt`, `options` (`details.policy.reason`, capability) |
-| Transcript | `machine/tape` messages + live `io/output` |
-| Plan · Recent Actions | `machine/ui/plan` · `actions/<id>/{name,status,result}` |
+| Sessions / Running in terminals | attachments · validated `host.json` listing |
+| Decision card | `kind`, `prompt`, `options` (`Details` reveals `details.policy.reason`, capability, source path) |
+| Transcript | `machine/tape` messages + live `io/output` rendered via `nsh_base::text_view` |
+| Plan · Actions | `machine/ui/plan` · collapsed `actions/<id>/{name,status,result}` |
 | X-Ray (`⌘I`) | `machine/ui/{activity,queue,usage,budget}`, `/mnt/host-mount/grants` |
 
 Confirmations answer `{"choice":"<option>"}`; single-question forms answer
@@ -52,7 +55,8 @@ cargo run --offline -- --probe            # headless projection of every listed 
 cargo run --offline --example live_smoke -- "<prompt>" [answer]   # live write path (costs tokens)
 ```
 
-`⌘K` opens the command palette (focus, attach, scan, X-Ray, copy attach, stop),
-`⌘I` toggles X-Ray, `Esc` closes the palette. See the
+Shortcuts: `⌘K` command palette (`Esc` closes), `⌘I` toggle X-Ray, `⌘J` jump to
+next decision, `⌘.` stop focused run, `⌘1–9` switch attached session, `⌘R` scan
+for running instances, `⌘⇧C` copy `alan attach` command. See the
 [OpenSpec change](../../openspec/changes/add-file-tree-native-alan-gui/design.md)
 for gates that remain open.

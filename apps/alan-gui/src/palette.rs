@@ -4,7 +4,7 @@
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::components::{card, list_row, muted};
+use crate::components::{body, caption, card, floating, ink, kbd, list_row, row, small};
 use crate::state::Store;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,29 +104,70 @@ fn run(store: Store, command: &Command) {
 pub fn render(store: Store) -> View {
     let visible = move || filter(items(store), &store.palette_query.get());
     card()
-        .w(px(520.0))
+        .w(px(540.0))
+        .rounded(px(14.0))
+        .border_color(ink::line_strong())
+        .shadow(floating())
         .child(
-            input()
-                .placeholder("Type a command · Esc closes")
-                .auto_focus(true)
-                .value(move || store.palette_query.get())
-                .on_change(move |v: &str| store.palette_query.set(v.to_string()))
-                .on_submit(move |_: &str| {
-                    if let Some(first) = visible().into_iter().next() {
-                        run(store, &first.command);
-                    }
-                }),
+            row()
+                .px(px(14.0))
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(ink::line())
+                .child(
+                    view().flex_1().child(
+                        input()
+                            .placeholder("Jump to session, attach, or run a command…")
+                            .auto_focus(true)
+                            .caret_color(ink::klein())
+                            .value(move || store.palette_query.get())
+                            .on_change(move |v: &str| store.palette_query.set(v.to_string()))
+                            .on_key_press(move |key: &str| {
+                                if key == "Escape" {
+                                    store.palette_open.set(false);
+                                    store.palette_query.set(String::new());
+                                }
+                            })
+                            .on_submit(move |_: &str| {
+                                if let Some(first) = visible().into_iter().next() {
+                                    run(store, &first.command);
+                                }
+                            }),
+                    ),
+                )
+                .child(kbd("Esc").cursor_pointer().on_press(move || {
+                    store.palette_open.set(false);
+                    store.palette_query.set(String::new());
+                })),
         )
-        .child(each(
-            visible,
-            |item: &Item| format!("{:?}", item.command),
-            move |item, _| {
-                let command = item.get().command;
-                list_row(|| false, move || run(store, &command))
-                    .child(text(move || item.get().label).text_size(px(13.0)))
-                    .child(muted(move || item.get().hint))
-            },
-        ))
+        .child(
+            view()
+                .flex()
+                .flex_col()
+                .p(px(6.0))
+                .child(when(
+                    move || visible().is_empty(),
+                    || {
+                        view()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .child(small("No matching commands"))
+                    },
+                ))
+                .child(each(
+                    visible,
+                    |item: &Item| format!("{:?}", item.command),
+                    move |item, index| {
+                        let command = item.get().command;
+                        list_row(move || index.get() == 0, move || run(store, &command))
+                            .flex_row()
+                            .items_center()
+                            .child(body(move || item.get().label).text_size(px(13.5)))
+                            .child(view().flex_1())
+                            .child(caption(move || item.get().hint))
+                    },
+                )),
+        )
 }
 
 #[cfg(test)]

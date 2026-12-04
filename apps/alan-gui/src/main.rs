@@ -75,7 +75,7 @@ fn main() -> std::process::ExitCode {
         platform::AppOptions {
             title: "Alan".to_owned(),
             app_id: alan_gui::APP_ID.to_owned(),
-            size: (1180, 780),
+            size: (1280, 820),
             ..Default::default()
         },
     )

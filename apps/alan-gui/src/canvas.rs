@@ -1,260 +1,240 @@
-//! Center: Focus header, HITE decisions, plan, transcript and composer.
-//! Reversible work stays quiet; decisions and their evidence come first.
+//! Main pane: one focused session. Reading column in the middle, decisions
+//! inline right above the composer, evidence one click away.
 
-use nsh_base::theme;
-use nsh_core::element::input;
+use nsh_base::{MarkdownOptions, text_view};
+use nsh_core::element::{ImageSrc, input};
 use nsh_core::prelude::*;
 
 use crate::components::{
-    MONO, Tone, button, card, column, heading, label, mono, muted, row, rule, source,
+    DISPLAY, Tone, body, button, caption, card, column, floating, ink, mono, path, raised, row,
+    small, status, sunken,
 };
 use crate::model::{
     ActionReceipt, Activity, Message, PlanStep, RequestKind, Role, is_reject, option_label,
     plan_glyph,
 };
-use crate::state::{Attention, Link, Store, role_prefix};
+use crate::state::{Attention, Link, Store};
+
+const READING: f32 = 760.0;
 
 pub fn render(store: Store) -> View {
     let has_focus = move || store.focused().is_some();
-    let transcript_end = element_ref();
-    // Follow new output like a terminal does.
+    view()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .child(when(move || !has_focus(), move || empty_state(store)))
+        .child(when(has_focus, move || header(store)))
+        .child(when(has_focus, move || conversation(store)))
+        .child(when(has_focus, move || dock(store)))
+}
+
+/// Centered reading column helper.
+fn reading(child: impl IntoElement) -> View {
+    view()
+        .flex()
+        .flex_row()
+        .justify_center()
+        .px(px(28.0))
+        .child(
+            view()
+                .flex_1()
+                .max_w(px(READING))
+                .min_w(px(0.0))
+                .child(child),
+        )
+}
+
+fn empty_state(store: Store) -> View {
+    view()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap(px(18.0))
+        .p(px(40.0))
+        .child(
+            view()
+                .p(px(8.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(ink::line())
+                .bg(ink::card())
+                .shadow(raised())
+                .child(
+                    image(ImageSrc::rgba(
+                        280,
+                        354,
+                        include_bytes!("rabbit.rgba").as_slice(),
+                    ))
+                    .w(px(140.0))
+                    .h(px(177.0))
+                    .rounded(px(6.0))
+                    .overflow_hidden()
+                    .object_fit(ResizeMode::Cover),
+                ),
+        )
+        .child(
+            text("EVERYTHING IS A FILE. EVEN AN AGENT.")
+                .font_family(DISPLAY)
+                .text_size(px(30.0))
+                .text_color(ink::klein()),
+        )
+        .child(
+            body("Attach to an alan you started in a terminal. You'll see what it is doing and what it needs from you.")
+                .text_color(ink::muted())
+                .max_w(px(460.0)),
+        )
+        .child(
+            row()
+                .gap(px(10.0))
+                .child(button("Scan for running alan", Tone::Primary, move || store.scan()))
+                .child(button("How it works", Tone::Quiet, move || {
+                    store.xray_open.update(|open| *open = !*open)
+                })),
+        )
+        .child(caption(
+            "Read-only by default · writes only to io/input, machine/ctl and request answers · closing detaches",
+        ))
+}
+
+fn header(store: Store) -> View {
+    row()
+        .h(px(52.0))
+        .px(px(20.0))
+        .gap(px(12.0))
+        .border_b_1()
+        .border_color(ink::line())
+        .child(
+            column()
+                .gap(px(1.0))
+                .child(
+                    row()
+                        .gap(px(10.0))
+                        .child(
+                            body(move || store.focused().map(|i| i.label()).unwrap_or_default())
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(status(move || {
+                            store.focused().map(|i| i.state_text()).unwrap_or_default()
+                        })),
+                )
+                .child(path(move || {
+                    store.focused().map(|i| i.agent_path()).unwrap_or_default()
+                })),
+        )
+        .child(view().flex_1())
+        .child(when(
+            move || {
+                store
+                    .focused()
+                    .is_some_and(|i| i.snap.activity == Activity::Running)
+            },
+            move || button("Stop  ⌘.", Tone::Danger, move || store.interrupt()),
+        ))
+        .child(button("Open in terminal", Tone::Plain, move || {
+            store.copy_attach()
+        }))
+        .child(button(
+            move || {
+                if store.xray_open.get() {
+                    "Hide details"
+                } else {
+                    "Details"
+                }
+            },
+            Tone::Quiet,
+            move || store.xray_open.update(|open| *open = !*open),
+        ))
+        .child(button("Detach", Tone::Quiet, move || {
+            if let Some(key) = store.focus.get_untracked() {
+                store.detach(&key);
+            }
+        }))
+}
+
+fn conversation(store: Store) -> View {
+    let end = element_ref();
     effect(move || {
         let _ = store
             .focused()
             .map(|i| (i.snap.messages.len(), i.live.len(), i.snap.actions.len()));
-        transcript_end.scroll_to_end(false);
+        end.scroll_to_end(false);
     });
-    column()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .gap(px(12.0))
-        .p_4()
-        .child(when(move || !has_focus(), move || empty_state(store)))
-        .child(when(has_focus, move || header(store)))
-        .child(when(has_focus, move || decisions(store)))
-        .child(when(has_focus, move || plan(store)))
-        .child(
-            scroll()
-                .element_ref(&transcript_end)
-                .flex_1()
-                .min_h(px(0.0))
-                .child(when(has_focus, move || transcript(store))),
-        )
-        .child(when(has_focus, move || composer(store)))
+    view().flex().flex_col().flex_1().min_h(px(0.0)).child(
+        scroll()
+            .element_ref(&end)
+            .flex_1()
+            .min_h(px(0.0))
+            .child(reading(
+                column()
+                    .gap(px(18.0))
+                    .py(px(28.0))
+                    .child(lost_banner(store))
+                    .child(plan(store))
+                    .child(transcript(store)),
+            )),
+    )
 }
 
-fn empty_state(store: Store) -> View {
-    column()
-        .flex_1()
-        .gap(px(10.0))
-        .child(heading("Nothing attached"))
-        .child(label(
-            "Alan.app is a companion to the terminal. Each `alan` you run in a terminal \
-             owns its instance; here you can attach to one, answer what is waiting on you, \
-             read evidence and hand back to the terminal.",
-        ))
-        .child(muted(
-            "Reads and writes go only through owner files over aP: io/input, machine/ctl \
-             and requests/<id>/response. No private database, no daemon. Closing this \
-             window detaches; it never stops an instance.",
-        ))
-        .child(
-            row().child(button("Scan for running alan", Tone::Primary, move || {
-                store.scan()
-            })),
-        )
-}
-
-fn header(store: Store) -> View {
-    let field = move |f: fn(&crate::state::Instance) -> String| {
-        move || store.focused().map(|i| f(&i)).unwrap_or_default()
-    };
-    column()
-        .gap(px(6.0))
-        .child(
-            row()
-                .child(heading(field(|i| i.label())))
-                .child(muted(field(|i| i.state_text())))
-                .child(view().flex_1())
-                .child(when(
-                    move || {
-                        store
-                            .focused()
-                            .is_some_and(|i| i.snap.activity == Activity::Running)
-                    },
-                    move || button("Stop · Esc", Tone::Danger, move || store.interrupt()),
-                ))
-                .child(button("Copy alan attach", Tone::Plain, move || {
-                    store.copy_attach()
+fn lost_banner(store: Store) -> View {
+    view().child(when(
+        move || matches!(store.focused().map(|i| i.link), Some(Link::Lost(_))),
+        move || {
+            card()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .p(px(12.0))
+                .child(body(move || match store.focused().map(|i| i.link) {
+                    Some(Link::Lost(reason)) => format!("Disconnected — {reason}"),
+                    _ => String::new(),
                 }))
-                .child(button("Detach", Tone::Plain, move || {
+                .child(view().flex_1())
+                .child(button("Reattach", Tone::Plain, move || {
                     if let Some(key) = store.focus.get_untracked() {
-                        store.detach(&key);
+                        store.reattach(&key);
                     }
-                })),
-        )
-        .child(source(field(|i| {
-            format!(
-                "{} · /proc/{} · boot {}",
-                i.agent_path(),
-                i.agent_path().trim_start_matches("/agent/"),
-                i.candidate.short_id()
-            )
-        })))
-        .child(when(
-            move || matches!(store.focused().map(|i| i.link), Some(Link::Lost(_))),
-            move || {
-                card()
-                    .child(label(move || match store.focused().map(|i| i.link) {
-                        Some(Link::Lost(reason)) => format!("Disconnected · {reason}"),
-                        _ => String::new(),
-                    }))
-                    .child(row().child(button("Reattach", Tone::Plain, move || {
-                        if let Some(key) = store.focus.get_untracked() {
-                            store.reattach(&key);
-                        }
-                    })))
-            },
-        ))
-}
-
-fn focused_attention(store: Store) -> Vec<Attention> {
-    let key = store.focus.get();
-    store
-        .attention()
-        .into_iter()
-        .filter(|a| Some(&a.key) == key.as_ref())
-        .collect()
-}
-
-fn decisions(store: Store) -> View {
-    column().gap(px(8.0)).child(each(
-        move || focused_attention(store),
-        |a: &Attention| format!("{}/{}", a.key, a.request.id),
-        move |a, _| decision_card(store, a.get()),
+                }))
+        },
     ))
-}
-
-/// One HITE decision: what, why, scope, then the owner's own choices.
-fn decision_card(store: Store, attention: Attention) -> View {
-    let request = attention.request.clone();
-    let mut body = card()
-        .border_color(move || theme().ring)
-        .child(muted(format!("Waiting for you · {}", request.raw_kind)))
-        .child(heading(request.title.clone()));
-    if let Some(detail) = &request.detail {
-        body = body.child(label(detail.clone()));
-    }
-    if let Some(reason) = &request.reason {
-        body = body.child(muted(format!("Why: {reason}")));
-    }
-    if let Some(capability) = &request.capability {
-        body = body.child(muted(format!("Capability: {capability}")));
-    }
-    body = body.child(source(attention.source.clone()));
-    if !request.answerable_here() {
-        return body.child(muted(
-            "This request is a multi-field form. Answer it in the terminal (Copy alan attach).",
-        ));
-    }
-    match request.kind {
-        RequestKind::Confirmation => {
-            let mut choices = row().gap(px(6.0));
-            for option in request.choices() {
-                let tone = if is_reject(&option) {
-                    Tone::Danger
-                } else if Some(&option) == request.default_option.as_ref()
-                    || (request.default_option.is_none() && option == "approve")
-                {
-                    Tone::Primary
-                } else {
-                    Tone::Plain
-                };
-                let attention = attention.clone();
-                let wire = option.clone();
-                choices = choices.child(button(option_label(&option), tone, move || {
-                    store.respond(&attention, &wire)
-                }));
-            }
-            body.child(choices)
-        }
-        RequestKind::Input => {
-            if let Some(q) = &request.question
-                && !q.prompt.is_empty()
-                && Some(&q.prompt) != request.detail.as_ref()
-            {
-                body = body.child(label(q.prompt.clone()));
-            }
-            let answers = request.quick_answers();
-            let mut quick = row().gap(px(6.0));
-            for (wire, caption) in answers.iter().cloned() {
-                let attention = attention.clone();
-                quick = quick.child(button(caption, Tone::Plain, move || {
-                    store.respond(&attention, &wire)
-                }));
-            }
-            if !answers.is_empty() {
-                body = body.child(quick);
-            }
-            let send_attention = attention.clone();
-            body.child(
-                row()
-                    .child(
-                        view().flex_1().child(
-                            input()
-                                .placeholder("Your answer")
-                                .value(move || store.answer_draft.get())
-                                .on_change(move |v: &str| store.answer_draft.set(v.to_string()))
-                                .on_submit(move |v: &str| store.respond(&attention, v)),
-                        ),
-                    )
-                    .child(button("Send answer", Tone::Primary, move || {
-                        let answer = store.answer_draft.get_untracked();
-                        store.respond(&send_attention, &answer)
-                    })),
-            )
-        }
-    }
 }
 
 fn plan(store: Store) -> View {
     let steps = move || store.focused().map(|i| i.snap.plan).unwrap_or_default();
-    column()
-        .gap(px(4.0))
-        .child(when(
-            move || !steps().is_empty(),
-            || muted("Plan · machine/ui/plan"),
-        ))
-        .child(each(
-            steps,
-            |s: &PlanStep| s.content.clone(),
-            |step, _| {
-                mono(move || {
-                    let s = step.get();
-                    format!("{} {}", plan_glyph(&s.status), s.content)
-                })
-            },
-        ))
+    view().child(when(
+        move || !steps().is_empty(),
+        move || {
+            card()
+                .p(px(14.0))
+                .gap(px(6.0))
+                .child(small("Plan"))
+                .child(each(
+                    steps,
+                    |s: &PlanStep| s.content.clone(),
+                    |step, _| {
+                        body(move || {
+                            let s = step.get();
+                            format!("{}  {}", plan_glyph(&s.status), s.content)
+                        })
+                        .text_size(px(13.0))
+                    },
+                ))
+        },
+    ))
 }
 
 fn transcript(store: Store) -> View {
     let messages = move || store.focused().map(|i| i.snap.messages).unwrap_or_default();
-    let actions = move || {
-        store
-            .focused()
-            .map(|i| {
-                let n = i.snap.actions.len();
-                i.snap.actions[n.saturating_sub(8)..].to_vec()
-            })
-            .unwrap_or_default()
-    };
     column()
-        .gap(px(12.0))
-        .pr_2()
+        .gap(px(18.0))
         .child(when(
             move || messages().is_empty(),
-            || muted("No messages on this Tape yet."),
+            || small("Nothing here yet. Whatever you send also appears in the terminal."),
         ))
         .child(each(
             messages,
@@ -270,48 +250,293 @@ fn transcript(store: Store) -> View {
         .child(when(
             move || store.focused().is_some_and(|i| !i.live.is_empty()),
             move || {
-                text(move || store.focused().map(|i| i.live).unwrap_or_default())
-                    .text_size(px(14.0))
+                text_view()
+                    .markdown(move || {
+                        let live = store.focused().map(|i| i.live).unwrap_or_default();
+                        Some(SharedString::from(format!("{live} ▍")))
+                    })
+                    .options(MarkdownOptions {
+                        streaming: true,
+                        ..Default::default()
+                    })
                     .selectable(true)
             },
         ))
-        .child(when(
-            move || !actions().is_empty(),
-            move || {
-                column()
-                    .gap(px(2.0))
-                    .child(rule())
-                    .child(muted("Recent Actions · actions/*"))
-                    .child(each(
-                        actions,
-                        |a: &ActionReceipt| a.id.clone(),
-                        |a, _| {
-                            mono(move || {
-                                let a = a.get();
-                                let glyph = if a.running() { "●" } else { "·" };
-                                format!("{glyph} {} · {}  ({})", a.title, a.status, a.id)
-                            })
-                        },
-                    ))
-            },
-        ))
+        .child(actions(store))
 }
 
 fn message_row(message: Message) -> View {
     match message.role {
-        Role::Assistant => view().child(text(message.text).text_size(px(14.0)).selectable(true)),
-        role => view()
-            .px_3()
-            .py_2()
-            .rounded(px(6.0))
-            .bg(move || theme().muted)
-            .child(
-                text(format!("{}{}", role_prefix(role), message.text))
-                    .text_size(px(13.0))
-                    .font_family(MONO)
+        Role::Assistant => view().child(
+            text_view()
+                .markdown(Some(SharedString::from(message.text)))
+                .selectable(true),
+        ),
+        role => view().flex().flex_row().justify_end().child(
+            view()
+                .max_w(px(560.0))
+                .px(px(14.0))
+                .py(px(9.0))
+                .rounded(px(12.0))
+                .bg(ink::well())
+                .border_1()
+                .border_color(ink::line())
+                .child(
+                    text(if role == Role::Command {
+                        format!("! {}", message.text)
+                    } else {
+                        message.text
+                    })
+                    .text_size(px(14.0))
+                    .text_color(ink::text())
                     .selectable(true),
-            ),
+                ),
+        ),
     }
+}
+
+/// Action receipts collapse to one line until asked for.
+fn actions(store: Store) -> View {
+    let list = move || {
+        store
+            .focused()
+            .map(|i| {
+                let n = i.snap.actions.len();
+                i.snap.actions[n.saturating_sub(12)..].to_vec()
+            })
+            .unwrap_or_default()
+    };
+    view().child(when(
+        move || !list().is_empty(),
+        move || {
+            column()
+                .gap(px(6.0))
+                .child(
+                    row()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .on_press(move || store.actions_open.update(|o| *o = !*o))
+                        .child(caption(move || {
+                            if store.actions_open.get() {
+                                "▾"
+                            } else {
+                                "▸"
+                            }
+                        }))
+                        .child(small(move || {
+                            let items = list();
+                            let running = items.iter().filter(|a| a.running()).count();
+                            match running {
+                                0 => format!("{} actions", items.len()),
+                                n => format!("{} actions · {n} running", items.len()),
+                            }
+                        })),
+                )
+                .child(when(
+                    move || store.actions_open.get(),
+                    move || {
+                        card().p(px(10.0)).gap(px(4.0)).child(each(
+                            list,
+                            |a: &ActionReceipt| a.id.clone(),
+                            |a, _| {
+                                row()
+                                    .child(mono(move || {
+                                        let a = a.get();
+                                        let glyph = if a.running() { "●" } else { "✓" };
+                                        format!("{glyph} {}", a.title)
+                                    }))
+                                    .child(view().flex_1())
+                                    .child(caption(move || a.get().status))
+                            },
+                        ))
+                    },
+                ))
+        },
+    ))
+}
+
+fn focused_attention(store: Store) -> Vec<Attention> {
+    let key = store.focus.get();
+    store
+        .attention()
+        .into_iter()
+        .filter(|a| Some(&a.key) == key.as_ref())
+        .collect()
+}
+
+/// Decisions + composer, docked at the bottom of the reading column.
+fn dock(store: Store) -> View {
+    reading(
+        column()
+            .gap(px(10.0))
+            .pb(px(18.0))
+            .child(each(
+                move || focused_attention(store),
+                |a: &Attention| format!("{}/{}", a.key, a.request.id),
+                move |a, _| decision(store, a.get()),
+            ))
+            .child(composer(store)),
+    )
+}
+
+/// A decision: what is asked and the owner's choices up front; why, scope and
+/// the namespace source behind "Details".
+fn decision(store: Store, attention: Attention) -> View {
+    let request = attention.request.clone();
+    let id = format!("{}/{}", attention.key, request.id);
+    let details_id = id.clone();
+    let toggle_id = id.clone();
+    let mut head = column()
+        .gap(px(4.0))
+        .child(
+            row()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded(px(4.0))
+                        .bg(ink::klein()),
+                )
+                .child(
+                    text("Waiting for you")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink::klein()),
+                ),
+        )
+        .child(
+            body(request.title.clone())
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD),
+        );
+    if let Some(detail) = &request.detail {
+        head = head.child(body(detail.clone()).text_color(ink::muted()));
+    }
+    if let Some(q) = &request.question
+        && !q.prompt.is_empty()
+        && Some(&q.prompt) != request.detail.as_ref()
+    {
+        head = head.child(body(q.prompt.clone()).text_color(ink::muted()));
+    }
+
+    let reason = request.reason.clone();
+    let capability = request.capability.clone();
+    let source = attention.source.clone();
+    let raw_kind = request.raw_kind.clone();
+    let details = when(
+        move || store.details_open.get().as_deref() == Some(details_id.as_str()),
+        move || {
+            let mut d = column()
+                .gap(px(4.0))
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(ink::well())
+                .shadow(sunken());
+            if let Some(reason) = &reason {
+                d = d.child(small(format!("Why · {reason}")));
+            }
+            if let Some(capability) = &capability {
+                d = d.child(small(format!("Capability · {capability}")));
+            }
+            d.child(small(format!("Kind · {raw_kind}")))
+                .child(path(source.clone()))
+        },
+    );
+
+    let mut choices = row().gap(px(8.0));
+    if !request.answerable_here() {
+        choices = choices
+            .child(small(
+                "This form has several fields — answer it in the terminal.",
+            ))
+            .child(view().flex_1())
+            .child(button("Open in terminal", Tone::Plain, move || {
+                store.copy_attach()
+            }));
+    } else if request.kind == RequestKind::Confirmation {
+        choices = choices.child(view().flex_1());
+        for option in request.choices() {
+            let tone = if is_reject(&option) {
+                Tone::Danger
+            } else if Some(&option) == request.default_option.as_ref()
+                || (request.default_option.is_none() && option == "approve")
+            {
+                Tone::Primary
+            } else {
+                Tone::Plain
+            };
+            let attention = attention.clone();
+            let wire = option.clone();
+            choices = choices.child(button(option_label(&option), tone, move || {
+                store.respond(&attention, &wire)
+            }));
+        }
+    } else {
+        for (wire, label) in request.quick_answers() {
+            let attention = attention.clone();
+            choices = choices.child(button(label, Tone::Plain, move || {
+                store.respond(&attention, &wire)
+            }));
+        }
+        let submit = attention.clone();
+        let send = attention.clone();
+        choices = choices
+            .child(
+                view()
+                    .flex_1()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(ink::line_strong())
+                    .bg(ink::card())
+                    .shadow(sunken())
+                    .child(
+                        input()
+                            .placeholder("Or type an answer")
+                            .value(move || store.answer_draft.get())
+                            .on_change(move |v: &str| store.answer_draft.set(v.to_string()))
+                            .on_submit(move |v: &str| store.respond(&submit, v)),
+                    ),
+            )
+            .child(button("Answer", Tone::Primary, move || {
+                let answer = store.answer_draft.get_untracked();
+                store.respond(&send, &answer)
+            }));
+    }
+
+    card()
+        .border_color(hex_klein_line())
+        .p(px(16.0))
+        .gap(px(12.0))
+        .child(row().items_start().child(head.flex_1()).child(button(
+            move || {
+                if store.details_open.get().as_deref() == Some(id.as_str()) {
+                    "Hide details"
+                } else {
+                    "Details"
+                }
+            },
+            Tone::Quiet,
+            move || {
+                let id = toggle_id.clone();
+                store.details_open.update(|open| {
+                    *open = if open.as_deref() == Some(id.as_str()) {
+                        None
+                    } else {
+                        Some(id)
+                    }
+                })
+            },
+        )))
+        .child(details)
+        .child(choices)
+}
+
+fn hex_klein_line() -> Hsla {
+    crate::components::hexa(0x002fa74d)
 }
 
 fn composer(store: Store) -> View {
@@ -320,45 +545,49 @@ fn composer(store: Store) -> View {
             .focused()
             .is_some_and(|i| i.snap.activity == Activity::Running)
     };
-    let live = move || store.focused().is_some_and(|i| i.link == Link::Live);
-    column()
-        .gap(px(6.0))
+    view()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(14.0))
+        .border_1()
+        .border_color(ink::line_strong())
+        .bg(ink::card())
+        .shadow(floating())
         .child(
-            view()
-                .p_2()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(move || theme().input)
-                .child(
-                    input()
-                        .multiline(true)
-                        .submit_behavior(SubmitBehavior::Submit)
-                        .placeholder("Ask the focused Agent · Return sends · Shift+Return newline")
-                        .value(move || store.draft.get())
-                        .on_change(move |v: &str| store.draft.set(v.to_string()))
-                        .on_submit(move |_: &str| store.submit(false)),
-                ),
+            input()
+                .multiline(true)
+                .submit_behavior(SubmitBehavior::Submit)
+                .placeholder("Ask, or give the next task…")
+                .caret_color(ink::klein())
+                .value(move || store.draft.get())
+                .on_change(move |v: &str| store.draft.set(v.to_string()))
+                .on_submit(move |_: &str| store.submit(false)),
         )
         .child(
             row()
-                .child(view().flex_1().child(muted(move || {
+                .child(path(move || {
                     let Some(i) = store.focused() else {
                         return String::new();
                     };
-                    let mut parts = vec![format!("→ {}/io/input", i.agent_path())];
+                    let mut s = format!("→ {}/io/input", i.agent_path());
                     if i.snap.queue_pending > 0 {
-                        parts.push(format!("{} queued", i.snap.queue_pending));
+                        s.push_str(&format!(" · {} queued", i.snap.queue_pending));
                     }
+                    s
+                }))
+                .child(view().flex_1())
+                .child(caption(move || {
                     if running() {
-                        parts.push("Return queues next · Steer sends now".into());
+                        "↩ queue · Steer sends now"
+                    } else {
+                        "↩ send · ⇧↩ newline"
                     }
-                    parts.join(" · ")
-                })))
+                }))
                 .child(when(running, move || {
                     button("Steer", Tone::Plain, move || store.submit(true))
                 }))
-                .child(when(live, move || {
-                    button("Send", Tone::Primary, move || store.submit(false))
-                })),
+                .child(button("Send", Tone::Primary, move || store.submit(false))),
         )
 }
