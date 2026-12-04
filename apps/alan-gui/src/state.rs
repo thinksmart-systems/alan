@@ -426,7 +426,7 @@ impl Store {
                 attach_epoch = Some(0);
             }
         });
-        self.focus.set(Some(key));
+        self.select_instance(&key);
         if let Some(epoch) = attach_epoch {
             self.send(Intent::Attach { candidate, epoch });
         }
@@ -463,7 +463,7 @@ impl Store {
                 })
                 .cloned()
         }) {
-            self.focus.set(Some(inst.key().to_string()));
+            self.select_instance(inst.key());
             return;
         }
         let started_new = self
@@ -492,25 +492,40 @@ impl Store {
                         store.attach_managed(host);
                         store.refresh_projects();
                     }
-                    Ok(Err(err)) => {
-                        store
-                            .pending_wake_prompts
-                            .with(|map| take_wake_prompts(map, &project_dir));
-                        store
-                            .toast
-                            .set(Some((format!("Open failed: {err:#}"), false)));
-                    }
-                    Err(err) => {
-                        store
-                            .pending_wake_prompts
-                            .with(|map| take_wake_prompts(map, &project_dir));
-                        store
-                            .toast
-                            .set(Some((format!("Open failed: {err}"), false)));
-                    }
+                    Ok(Err(err)) => store.handle_open_failure(&project_dir, format!("{err:#}")),
+                    Err(err) => store.handle_open_failure(&project_dir, format!("{err}")),
                 }
             }));
         });
+    }
+
+    fn handle_open_failure(&self, dir: &Path, err: String) {
+        let focused_match = self
+            .selected_project
+            .get_untracked()
+            .and_then(|key| {
+                self.projects.with_untracked(|list| {
+                    list.iter()
+                        .find(|p| p.project_key == key)
+                        .map(|p| same_dir(&p.canonical_root_path, dir))
+                })
+            })
+            .unwrap_or(false);
+        if focused_match {
+            let drained = self
+                .pending_wake_prompts
+                .with(|map| take_wake_prompts(map, dir));
+            if !drained.is_empty() {
+                let current = self.draft.get_untracked();
+                self.draft.set(merge_restored_draft(&current, &drained));
+                self.toast.set(Some((
+                    format!("Open failed (draft restored): {err}"),
+                    false,
+                )));
+                return;
+            }
+        }
+        self.toast.set(Some((format!("Open failed: {err}"), false)));
     }
 
     fn attach_managed(&self, host: ManagedHost) {
@@ -586,7 +601,11 @@ impl Store {
             let next = self
                 .instances
                 .with_untracked(|l| l.first().map(|i| i.key().to_string()));
-            self.focus.set(next);
+            if let Some(next_key) = next {
+                self.select_instance(&next_key);
+            } else {
+                self.focus.set(None);
+            }
         }
         self.scan();
     }
@@ -722,7 +741,7 @@ impl Store {
             return;
         };
         if let Some(inst) = self.instance_for_project(&p) {
-            self.focus.set(Some(inst.key().to_string()));
+            self.select_instance(inst.key());
             return;
         }
         let mode = self.default_mode.get_untracked();
@@ -1070,6 +1089,14 @@ fn clear_waking(set: &mut HashSet<PathBuf>, dir: &Path) {
     set.retain(|p| !same_dir(p, dir));
 }
 
+fn merge_restored_draft(current: &str, drained: &[(String, bool)]) -> String {
+    let mut parts: Vec<&str> = drained.iter().map(|(body, _)| body.as_str()).collect();
+    if !current.trim().is_empty() {
+        parts.push(current);
+    }
+    parts.join("\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1299,5 +1326,14 @@ mod tests {
         assert!(mark_waking(&mut waking, &dir_b));
         clear_waking(&mut waking, &dir_a);
         assert!(mark_waking(&mut waking, &dir_a));
+
+        assert_eq!(
+            merge_restored_draft("", &[("p1".into(), false), ("p2".into(), true)]),
+            "p1\n\np2"
+        );
+        assert_eq!(
+            merge_restored_draft("typing", &[("p1".into(), false)]),
+            "p1\n\ntyping"
+        );
     }
 }
