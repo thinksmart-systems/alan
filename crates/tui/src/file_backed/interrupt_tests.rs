@@ -77,7 +77,7 @@ async fn ctrl_c_routes_accepted_input_before_running_ui_arrives() {
         super::super::dispatch_with_pending_submissions(&mut app, ctrl_c(), &pending).is_none()
     );
     assert!(app.composer.text().is_empty());
-    assert_eq!(app.notice.as_deref(), Some("draft cleared"));
+    assert_eq!(app.notice.as_deref(), Some("Draft cleared"));
 }
 
 #[tokio::test]
@@ -205,7 +205,7 @@ fn matching_non_success_completion_is_visible_before_pending_is_released() {
                     .as_deref()
                     .filter(|reason| !reason.trim().is_empty())
                     .map(|reason| format!("Input cancelled: {reason}"))
-                    .unwrap_or_else(|| "Input cancelled".to_string());
+                    .unwrap_or_else(|| "Stopped".to_string());
                 assert!(
                     matches!(last, Some(crate::history::HistoryCell::Rendered(lines)) if lines.join(" ") == expected)
                 );

@@ -223,8 +223,7 @@ impl FileBackedApp {
             presentation::TuiTrustPosture::Smart => {
                 self.trust_posture_label = Some("smart".to_string());
                 self.refresh_welcome_header();
-                let msg =
-                    "Permissions: smart (OS sandbox + adaptive smart review; Shift+Tab cycles).";
+                let msg = super::notice::TRUST_SMART_NOTICE;
                 self.notice = Some(msg.into());
                 Some(FileBackedAction::MachineCtl {
                     command: "trust-posture confined-smart".to_string(),
@@ -234,7 +233,7 @@ impl FileBackedApp {
             presentation::TuiTrustPosture::Trust => {
                 self.trust_posture_label = Some("trust".to_string());
                 self.refresh_welcome_header();
-                let msg = "Permissions: trust (OS sandbox active; Shift+Tab cycles).";
+                let msg = super::notice::TRUST_TRUSTED_NOTICE;
                 self.notice = Some(msg.into());
                 Some(FileBackedAction::MachineCtl {
                     command: "trust-posture confined-trusted".to_string(),
@@ -244,7 +243,7 @@ impl FileBackedApp {
             presentation::TuiTrustPosture::Governed => {
                 self.trust_posture_label = None;
                 self.refresh_welcome_header();
-                let msg = "Permissions: governed (OS sandbox + approvals; Shift+Tab cycles).";
+                let msg = super::notice::TRUST_GOVERNED_NOTICE;
                 self.notice = Some(msg.into());
                 Some(FileBackedAction::MachineCtl {
                     command: "trust-posture governed".to_string(),
@@ -334,7 +333,7 @@ impl FileBackedApp {
             && ((key.code == KeyCode::Esc
                 && !self.interruptible_work_active(has_pending_submission)
                 && {
-                    self.completion = None;
+                    self.dismiss_completion();
                     true
                 })
                 || (key.code != KeyCode::Esc && self.consume_completion_key(key)))
@@ -342,6 +341,15 @@ impl FileBackedApp {
             return std::ops::ControlFlow::Break(None);
         }
         std::ops::ControlFlow::Continue(())
+    }
+
+    /// Close the completion menu. A draft that is only the bare trigger
+    /// (`/`, `$`, `@`) is cleared too, so a later retype cannot become `//cmd`.
+    fn dismiss_completion(&mut self) {
+        self.completion = None;
+        if matches!(self.composer.text(), "/" | "$" | "@") {
+            self.composer.set_text("");
+        }
     }
 
     pub(in crate::file_backed) fn consume_completion_key(&mut self, key: KeyEvent) -> bool {

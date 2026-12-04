@@ -183,7 +183,7 @@ fn wide_narrow_and_dumb_status_bar_layout_hides_sandbox_backend_and_uses_no_nerd
     );
 
     // Wide layout: activity above composer, 2-row status bar below composer.
-    let rendered = render_screen(&app, 140, 10);
+    let rendered = render_screen(&app, 160, 10);
     let activity_idx = rendered
         .iter()
         .position(|l| l.contains("Working"))
@@ -198,7 +198,7 @@ fn wide_narrow_and_dumb_status_bar_layout_hides_sandbox_backend_and_uses_no_nerd
         .expect("status row 1 below composer");
     let row2_idx = rendered
         .iter()
-        .position(|l| l.contains("ctx 42%") && l.contains("18m/30m 84/256t 43/64m"))
+        .position(|l| l.contains("ctx 42%") && l.contains("18m/30m · 84/256 tools · 43/64 calls"))
         .expect("status row 2 below composer");
     assert!(activity_idx < composer_idx, "{rendered:?}");
     assert!(
@@ -212,7 +212,7 @@ fn wide_narrow_and_dumb_status_bar_layout_hides_sandbox_backend_and_uses_no_nerd
     assert!(row1.contains("rw·gov"), "{row1}");
     assert!(row1.contains("openai-main/gpt-5.4 · high"), "{row1}");
     assert!(row2.contains("60% hit"), "{row2}");
-    assert!(row2.contains("$0.0250"), "{row2}");
+    assert!(row2.contains("$0.03"), "{row2}");
     assert!(row2.contains("1a·2i·3in"), "{row2}");
     assert!(row2.contains("queued 2"), "{row2}");
     assert!(row2.contains("cow:2"), "{row2}");
@@ -364,7 +364,7 @@ fn unsandboxed_badge_and_semantic_threshold_colors_match_contract() {
     let budget_red = red_row
         .spans
         .iter()
-        .find(|s| s.content.contains("240/256t"))
+        .find(|s| s.content.contains("240/256 tools"))
         .expect("red budget span");
     assert_eq!(budget_red.style, theme.block_style());
 }
@@ -713,8 +713,8 @@ async fn budget_read_and_status_panel_diagnostics_read_live_namespace_files() {
     let mut app = FileBackedApp::new(owner.clone());
     app.budget.apply(&owner, observed);
     assert_eq!(
-        app.budget.compact_label(true).as_deref(),
-        Some("10m/30m 25/256t 8/64m")
+        app.budget.compact_label(true, " · ").as_deref(),
+        Some("10m/30m · 25/256 tools · 8/64 calls")
     );
 
     // Collect live Status Panel diagnostics + active CoW branch count.

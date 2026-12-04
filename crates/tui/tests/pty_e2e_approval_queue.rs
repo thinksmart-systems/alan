@@ -783,11 +783,13 @@ fn pty_e2e_confirmation_selector_reject_note_and_queued_preview() -> Result<()> 
             screen.wait_for("bash confirmation selector", Duration::from_secs(5), |s| {
                 s.contains("Approval required")
                     && s.contains("$ cargo test -p alan-terminal-ui")
-                    && s.contains("[1] approve (default)")
+                    && s.contains("[1] Allow once (default)")
                     && s.contains("[4] Reject with note")
-                    && s.contains("choose · Enter confirm · Esc cancel")
+                    && s.contains("choose · Enter confirm · Esc stop run")
             })?;
         assert!(!bash_prompt.contains("exit "), "{bash_prompt}");
+        // Approval cards ignore Enter/digits for 400ms after appearing (typeahead guard).
+        std::thread::sleep(Duration::from_millis(450));
 
         // Printable 'z' must be swallowed, not leaked into composer.
         write_master(&master_write, b"z")?;
@@ -798,7 +800,7 @@ fn pty_e2e_confirmation_selector_reject_note_and_queued_preview() -> Result<()> 
         })?;
         write_master(&master_write, b"tmp\x1b")?;
         screen.wait_for("note exited back to options", Duration::from_secs(3), |s| {
-            s.contains("choose · Enter confirm · Esc cancel")
+            s.contains("choose · Enter confirm · Esc stop run")
                 && !s.contains("Enter submit rejection note")
         })?;
         write_master(&master_write, b"4\x15use rg instead\r")?;
@@ -806,7 +808,7 @@ fn pty_e2e_confirmation_selector_reject_note_and_queued_preview() -> Result<()> 
             screen.wait_for("settled reject receipt", Duration::from_secs(5), |s| {
                 s.contains("✕ Rejected · bash: cargo test -p alan-terminal-ui (use rg instead)")
             })?;
-        assert!(!after_reject.contains("[1] approve"), "{after_reject}");
+        assert!(!after_reject.contains("[1] Allow once"), "{after_reject}");
         assert!(!after_reject.contains(": z"), "{after_reject}");
 
         let bash_resp = wait_for_json_file(&log_dir.join("bash.json"), Duration::from_secs(3))?;
@@ -818,6 +820,8 @@ fn pty_e2e_confirmation_selector_reject_note_and_queued_preview() -> Result<()> 
         screen.wait_for("diff confirmation selector", Duration::from_secs(5), |s| {
             s.contains("src/main.rs") && s.contains("-old_fn()") && s.contains("+new_fn()")
         })?;
+        // Approval cards ignore Enter/digits for 400ms after appearing (typeahead guard).
+        std::thread::sleep(Duration::from_millis(450));
         write_master(&master_write, b"2")?;
         let after_diff = screen.wait_for(
             "settled allow receipt + details footer",
@@ -827,7 +831,7 @@ fn pty_e2e_confirmation_selector_reject_note_and_queued_preview() -> Result<()> 
                     && s.contains("^O details · ^T status")
             },
         )?;
-        assert!(!after_diff.contains("[1] approve"), "{after_diff}");
+        assert!(!after_diff.contains("[1] Allow once"), "{after_diff}");
         assert!(!after_diff.contains(": 2"), "{after_diff}");
 
         let diff_resp = wait_for_json_file(&log_dir.join("diff.json"), Duration::from_secs(3))?;
@@ -836,7 +840,7 @@ fn pty_e2e_confirmation_selector_reject_note_and_queued_preview() -> Result<()> 
         // 3. Running turn footer + queued preview above composer + no `Input active` / `· input queued`.
         write_master(&master_write, b"start-running\r")?;
         screen.wait_for("running footer", Duration::from_secs(4), |s| {
-            s.contains("Working ·") && s.contains("Enter queue · ^S steer · Esc stop · ^T status")
+            s.contains("Working ·") && s.contains("Enter queue · ^S steer · ^T status")
         })?;
         write_master(&master_write, b"follow up build check\r")?;
         let queued_screen =
@@ -893,9 +897,12 @@ fn pty_e2e_dumb_terminal_confirmation_and_queue_preview() -> Result<()> {
 
         write_master(&master_write, b"bash-escalate\r")?;
         let dumb_conf = screen.wait_for("dumb confirmation", Duration::from_secs(5), |s| {
-            s.contains("> [1] approve (default)") && s.contains("$ cargo test -p alan-terminal-ui")
+            s.contains("> [1] Allow once (default)")
+                && s.contains("$ cargo test -p alan-terminal-ui")
         })?;
         assert!(!dumb_conf.contains("▶"), "{dumb_conf}");
+        // Approval cards ignore Enter/digits for 400ms after appearing (typeahead guard).
+        std::thread::sleep(Duration::from_millis(450));
 
         write_master(&master_write, b"\r")?;
         screen.wait_for("dumb settled approved", Duration::from_secs(5), |s| {
@@ -903,6 +910,9 @@ fn pty_e2e_dumb_terminal_confirmation_and_queue_preview() -> Result<()> {
         })?;
         let dumb_bash = wait_for_json_file(&log_dir.join("bash.json"), Duration::from_secs(3))?;
         assert_eq!(dumb_bash["choice"], "approve");
+        // Let the fake runtime publish idle + InputCompleted for the approved turn
+        // before the next submission (otherwise its queue snapshot races).
+        std::thread::sleep(Duration::from_millis(500));
 
         write_master(&master_write, b"start-running\r")?;
         screen.wait_for("dumb running", Duration::from_secs(4), |s| {
@@ -952,12 +962,14 @@ fn pty_e2e_overflowing_confirmation_scrolls_in_80x10_terminal() -> Result<()> {
         })?;
         write_master(&master_write, b"bash-overflow\r")?;
         let clipped = screen.wait_for("80x10 overflow footer", Duration::from_secs(5), |s| {
-            s.contains("[1] approve (default)")
+            s.contains("[1] Allow once (default)")
                 && s.contains("PgUp/PgDn scroll")
                 && s.contains("(d to expand)")
         })?;
         assert!(!clipped.contains("$ head-marker-cmd"), "{clipped}");
         assert!(!clipped.contains("tail-line-ten"), "{clipped}");
+        // Approval cards ignore Enter/digits for 400ms after appearing (typeahead guard).
+        std::thread::sleep(Duration::from_millis(450));
         write_master(&master_write, b"d")?;
         screen.wait_for("d expands full preview", Duration::from_secs(3), |s| {
             s.contains("tail-line-ten") && s.contains("d collapse")

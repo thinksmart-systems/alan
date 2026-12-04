@@ -73,10 +73,11 @@ fn posture_badge_span(
     theme: Theme,
     max_width: usize,
 ) -> Option<Span<'static>> {
+    use super::app::presentation::{TuiTrustPosture, classify_trust_posture};
     let raw = banner.trust_posture.as_deref()?;
     let label = super::model::safe(raw);
-    let unsandboxed = super::app::presentation::is_unsandboxed_posture(&label);
-    let text = if unsandboxed && theme.is_dumb {
+    let posture = classify_trust_posture(Some(&label));
+    let text = if posture == TuiTrustPosture::Unsandboxed && theme.is_dumb {
         format!("! {label}")
     } else {
         label
@@ -85,10 +86,12 @@ fn posture_badge_span(
     if clamped.is_empty() {
         return None;
     }
-    let style = if unsandboxed {
-        theme.bold_if_capable(theme.block_style())
-    } else {
-        theme.run_style()
+    // Least guarded reads loudest: trust amber, smart accent, governed muted.
+    let style = match posture {
+        TuiTrustPosture::Unsandboxed => theme.bold_if_capable(theme.block_style()),
+        TuiTrustPosture::Trust => theme.wait_style(),
+        TuiTrustPosture::Smart => theme.accent_style(),
+        TuiTrustPosture::Governed => theme.muted_style(),
     };
     Some(Span::styled(clamped, style))
 }

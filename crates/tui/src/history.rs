@@ -11,7 +11,7 @@ pub(crate) use action_summary::{
     action_summary_with_theme, clamp_text_width, group_summary_header_with_theme,
     group_summary_member_with_theme,
 };
-pub use yield_validation::ConfirmationOutcome;
+pub use yield_validation::{ConfirmationOutcome, approval_option_label, approval_option_style};
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -662,10 +662,11 @@ impl PendingYieldCell {
 
     fn format_option_hint(&self, index: usize, option: &str) -> String {
         let is_default = self.default_choice_ref() == Some(option);
+        let label = approval_option_label(option);
         if is_default {
-            format!("[{}] {option} (default)", index + 1)
+            format!("[{}] {label} (default)", index + 1)
         } else {
-            format!("[{}] {option}", index + 1)
+            format!("[{}] {label}", index + 1)
         }
     }
 
@@ -777,13 +778,10 @@ fn render_pending_yield_styled_lines(
                 spans.push(Span::styled(" · ", metadata_style(theme)));
             }
             spans.push(Span::styled(format!("[{}] ", idx + 1), theme.accent_bold()));
-            let label_style = match option.as_str() {
-                "approve" => theme.bold_if_capable(theme.run_style()),
-                "allow_session" => theme.accent_bold(),
-                "reject" => theme.block_style(),
-                _ => Style::default(),
-            };
-            spans.push(Span::styled(clean_text(option), label_style));
+            spans.push(Span::styled(
+                approval_option_label(option),
+                approval_option_style(option, theme),
+            ));
             if default_opt == Some(option.as_str()) {
                 spans.push(Span::styled(" (default)", metadata_style(theme)));
             }

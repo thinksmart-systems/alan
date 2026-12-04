@@ -184,9 +184,9 @@ fn confirmation_yield_card_shows_numbered_hints_default_allow_session_and_colore
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(joined.contains("[1] approve (default)"), "{joined}");
-    assert!(joined.contains("[2] allow_session"), "{joined}");
-    assert!(joined.contains("[3] reject"), "{joined}");
+    assert!(joined.contains("[1] Allow once (default)"), "{joined}");
+    assert!(joined.contains("[2] Allow for this session"), "{joined}");
+    assert!(joined.contains("[3] Reject"), "{joined}");
     let theme = Theme::default();
     assert!(
         rows.iter().any(|r| {
@@ -302,4 +302,25 @@ fn inline_code_uses_calm_tint_without_underline_while_links_remain_underlined() 
             .flat_map(|row| &row.spans)
             .all(|s| s.style.fg.is_none() && s.style.add_modifier.is_empty())
     );
+}
+
+#[test]
+fn plain_text_fence_hides_language_tag_and_code_tag_is_dim_label() {
+    for lang in ["text", "TEXT", "plain", "txt", ""] {
+        let src = format!("```{lang}\nhello\n```");
+        let rows = HistoryCell::Assistant(src).render_styled_lines(RenderOpts::new(80, false));
+        let text: Vec<String> = rows.iter().map(ToString::to_string).collect();
+        assert_eq!(text[0].trim_end(), "▎", "{lang}: {text:?}");
+        assert!(text.iter().all(|row| !row.contains("text")), "{text:?}");
+        assert!(text.iter().any(|row| row.contains("hello")), "{text:?}");
+    }
+    let rows = HistoryCell::Assistant("```rust\nfn main() {}\n```".into())
+        .render_styled_lines(RenderOpts::new(80, false));
+    assert_eq!(rows[0].to_string().trim_end(), "▎ rust");
+    let label = rows[0]
+        .spans
+        .iter()
+        .find(|span| span.content.contains('r'))
+        .unwrap();
+    assert_eq!(label.style.fg, Some(Theme::default().muted));
 }

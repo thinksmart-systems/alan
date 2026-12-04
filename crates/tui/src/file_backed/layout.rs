@@ -37,7 +37,7 @@ pub(super) fn draw_at(frame: &mut Frame<'_>, app: &FileBackedApp, now_ms: u64) {
     let history_height = wrapped_line_count(&lines, width);
     let (mut live_lines, prompt_start) =
         live_region_lines_in(app, width, Some(area.height.max(1) as usize), now_ms);
-    let menu_start = prompt_start.map(|start| start + app.composer_lines().len());
+    let menu_start = prompt_start.map(|start| start + app.composer_lines(width).len());
     let menu = menu_start
         .map(|start| live_lines.split_off(start))
         .unwrap_or_default();
@@ -249,10 +249,15 @@ fn live_region_lines_in(
             Span::styled(tool.title.clone(), app.theme.accent_style()),
             Span::styled(" · running", app.theme.muted_style()),
         ]));
-        for tail in &tool.tail_lines {
+        // One terminal row per tail line: the gutter takes four columns.
+        let tail_width = width.saturating_sub(4).max(1);
+        for tail in tool.tail_lines.iter().take(4) {
             lines.push(Line::from(vec![
                 Span::styled(format!("  {}", app.theme.gutter()), app.theme.rule_style()),
-                Span::styled(tail.clone(), app.theme.muted_style()),
+                Span::styled(
+                    crate::history::clamp_text_width(tail, tail_width),
+                    app.theme.muted_style(),
+                ),
             ]));
         }
     }
@@ -280,7 +285,7 @@ fn live_region_lines_in(
             }
         }
         let prompt_start = lines.len();
-        lines.extend(app.composer_lines());
+        lines.extend(app.composer_lines(width));
         if let Some(state) = &app.completion {
             let start = state.selected.saturating_sub(MAX_COMPLETION_ROWS - 1);
             let visible: Vec<(usize, &crate::completion::CompletionCandidate)> = state
@@ -377,7 +382,7 @@ pub(super) fn history_prefix_to_drain(
 pub(super) fn live_region_height(app: &FileBackedApp, width: usize) -> u16 {
     let (lines, start) = live_region_lines(app, width);
     let menu_height = start.map_or(0, |start| {
-        wrapped_line_count(&lines[start + app.composer_lines().len()..], width)
+        wrapped_line_count(&lines[start + app.composer_lines(width).len()..], width)
     });
     base_region_height(app, width)
         .saturating_add(menu_height.saturating_sub(if start.is_some() { 2 } else { 0 }))
@@ -391,7 +396,7 @@ pub(super) fn base_region_height(app: &FileBackedApp, width: usize) -> usize {
     };
 
     let before_prompt = wrapped_line_count(&lines[..prompt_start], width);
-    let rendered_composer_height = wrapped_line_count(&app.composer_lines(), width);
+    let rendered_composer_height = wrapped_line_count(&app.composer_lines(width), width);
     let cursor_height = (composer_cursor_position(app, width, before_prompt)
         .1
         .saturating_add(1) as usize)
@@ -436,32 +441,12 @@ pub(super) fn inline_viewport_height(
 }
 
 fn composer_cursor_position(app: &FileBackedApp, width: usize, prompt_start: usize) -> (u16, u16) {
-    let (text, cursor) = if let Some((buf, cur, masked)) = app.login.input_display() {
-        if masked {
-            let display = "*".repeat(buf.chars().count());
-            let mapped = buf[..cur.min(buf.len())].chars().count();
-            (display, mapped)
-        } else {
-            (buf.to_string(), cur.min(buf.len()))
-        }
-    } else {
-        let text = app.composer.text().to_string();
-        let cursor = app.composer.cursor().min(text.len());
-        (text, cursor)
-    };
-    let before_cursor = text.get(..cursor).unwrap_or_default();
-    let line_index = before_cursor.bytes().filter(|byte| *byte == b'\n').count();
-    let cursor_in_line = before_cursor
-        .rsplit_once('\n')
-        .map_or(before_cursor.len(), |(_, line)| line.len());
-    let composer_lines = app.composer_lines();
-    let preceding_lines = composer_lines
-        .iter()
-        .take(line_index)
-        .map(|line| wrapped_line_count(std::slice::from_ref(line), width))
-        .sum::<usize>();
-    let line = composer_lines.get(line_index).cloned().unwrap_or_default();
-    line_cursor_position(line, cursor_in_line, width, prompt_start + preceding_lines)
+    let (x, row) = app.composer_cursor(width);
+    let y = prompt_start + row;
+    (
+        x.min(u16::MAX as usize) as u16,
+        y.min(u16::MAX as usize) as u16,
+    )
 }
 
 fn confirmation_cursor_position(
@@ -674,7 +659,6 @@ fn attention_line_at_width(
             Some(q) if q.paused && !app.has_pending_response() && primary != "Paused /continue" => {
                 "paused".into()
             }
-            Some(q) if q.deferred => "deferred".into(),
             Some(q) if !q.pending_submission_ids.is_empty() => {
                 format!("{} queued", q.pending_submission_ids.len())
             }
@@ -758,7 +742,10 @@ fn activity_line(app: &FileBackedApp, now_ms: u64) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{} ", SPINNER[frame_idx]), app.theme.run_style()),
         Span::styled(
-            format!("{verb} · {elapsed}s · Esc interrupt"),
+            format!(
+                "{verb} · {} · Esc stop",
+                super::budget::format_detailed_secs(elapsed)
+            ),
             Style::default(),
         ),
     ])

@@ -299,10 +299,20 @@ fn decorate_fence(
     if count == 0 {
         return;
     }
+    let info: String = atoms
+        .get(leading + count..)
+        .unwrap_or_default()
+        .iter()
+        .map(|atom| atom.ch)
+        .collect();
+    let lang = info.split_whitespace().next().unwrap_or("");
+    // Plain-text fences carry no useful label; real languages get a dim tag.
     let has_info = opening
-        && atoms
-            .get(leading + count..)
-            .is_some_and(|rest| rest.iter().any(|atom| !atom.ch.is_whitespace()));
+        && !lang.is_empty()
+        && !matches!(
+            lang.to_ascii_lowercase().as_str(),
+            "text" | "txt" | "plain" | "plaintext"
+        );
     atoms[leading].ch = gutter_char;
     atoms[leading].style = gutter_style;
     if has_info {
@@ -314,8 +324,9 @@ fn decorate_fence(
             }
         }
         let info_start = leading + 2.min(count);
+        let label_style = theme.dim_if_capable(theme.muted_style());
         for atom in &mut atoms[info_start..] {
-            atom.style = theme.accent_style();
+            atom.style = label_style;
         }
     } else {
         atoms.truncate(leading + 1);

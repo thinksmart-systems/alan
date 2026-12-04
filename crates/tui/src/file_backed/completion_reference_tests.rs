@@ -30,7 +30,7 @@ fn references_wrapped_unicode_and_selected_clipping_share_layout() {
                     assert_eq!(cursor.0, 8, "Unicode cursor X: {text}");
                     assert!(cursor.1 < pane);
                     let composer_rows = crate::transcript_ui::wrapped_line_count(
-                        &app.composer_lines(),
+                        &app.composer_lines(width as usize),
                         width as usize,
                     );
                     if pane == 30 && composer_rows < MAX_COMPOSER_LINES {

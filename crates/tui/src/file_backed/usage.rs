@@ -67,7 +67,7 @@ impl UsageProjection {
         u.session_cost_usd
             .or(u.cost_usd)
             .filter(|&cost| cost > 0.0)
-            .map(|cost| format!("${cost:.4}"))
+            .map(format_cost)
     }
 
     pub fn prompt_label(&self) -> Option<String> {
@@ -149,6 +149,15 @@ fn append_cached_status(text: &mut String, cached: Option<u64>, input: u64) {
             Some(pct) => text.push_str(&format!(" (cached {cached}, {pct}%)")),
             None => text.push_str(&format!(" (cached {cached})")),
         }
+    }
+}
+
+/// Two decimals for ordinary spend; four below one cent so it never reads `$0.00`.
+fn format_cost(cost: f64) -> String {
+    if cost < 0.01 {
+        format!("${cost:.4}")
+    } else {
+        format!("${cost:.2}")
     }
 }
 

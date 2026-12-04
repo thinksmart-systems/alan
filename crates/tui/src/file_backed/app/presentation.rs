@@ -135,7 +135,7 @@ impl FileBackedApp {
             crate::theme::DotState::Block
         } else if self.pending_yield.is_some() || self.form.is_some() || unconfigured {
             crate::theme::DotState::Wait
-        } else if self.turn_active() || self.project.is_some() {
+        } else if self.turn_active() {
             crate::theme::DotState::Run
         } else {
             crate::theme::DotState::Muted
@@ -434,9 +434,8 @@ impl FileBackedApp {
             if !q.uncertain_submission_ids.is_empty() {
                 labels.push("Input outcome uncertain · /status".into());
             }
-            if q.deferred {
-                labels.push("Input deferred · /status".into());
-            }
+            // `deferred` is post-turn housekeeping (memory promotion), not user
+            // input; status row 2 shows it as a muted "Updating memory…" cue.
         } else if !self.queue.owner.is_empty() && !self.queue.is_fresh_unknown() {
             labels.push("Queue unavailable · /status".into());
         }
@@ -453,38 +452,48 @@ impl FileBackedApp {
         labels
     }
 
-    pub(in crate::file_backed) fn composer_lines(&self) -> Vec<Line<'static>> {
-        if let Some((buf, _, masked)) = self.login.input_display() {
-            let display = if masked {
-                "*".repeat(buf.chars().count())
+    /// Visual composer rows for `width` columns; each row fits the terminal.
+    pub(in crate::file_backed) fn composer_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let (prompt, wrapped) = self.wrapped_composer(width);
+        wrapped
+            .rows
+            .into_iter()
+            .map(|row| {
+                let gutter = if row.prompt { prompt } else { "  " };
+                Line::from(vec![
+                    Span::styled(gutter, self.theme.run_style()),
+                    Span::raw(row.text),
+                ])
+            })
+            .collect()
+    }
+
+    /// Composer cursor as `(column, row)` relative to the first composer row.
+    pub(in crate::file_backed) fn composer_cursor(&self, width: usize) -> (usize, usize) {
+        self.wrapped_composer(width).1.cursor
+    }
+
+    fn wrapped_composer(
+        &self,
+        width: usize,
+    ) -> (&'static str, super::super::composer_wrap::WrappedComposer) {
+        let (prompt, text, cursor) = if let Some((buf, cur, masked)) = self.login.input_display() {
+            let cur = cur.min(buf.len());
+            if masked {
+                let display = "*".repeat(buf.chars().count());
+                let mapped = buf[..cur].chars().count();
+                ("? ", display, mapped)
             } else {
-                buf.to_string()
-            };
-            return vec![Line::from(vec![
-                Span::styled("? ", self.theme.run_style()),
-                Span::raw(display),
-            ])];
-        }
-        let mut lines = Vec::new();
-        let segments = self.composer.text().split('\n').collect::<Vec<_>>();
-        for (idx, segment) in segments.iter().enumerate() {
-            let prompt = if idx == 0 {
-                self.input_prompt_prefix()
-            } else {
-                "  "
-            };
-            lines.push(Line::from(vec![
-                Span::styled(prompt, self.theme.run_style()),
-                Span::raw((*segment).to_string()),
-            ]));
-        }
-        if lines.is_empty() {
-            lines.push(Line::from(vec![Span::styled(
-                self.input_prompt_prefix(),
-                self.theme.run_style(),
-            )]));
-        }
-        lines
+                ("? ", buf.to_string(), cur)
+            }
+        } else {
+            let text = self.composer.text().to_string();
+            let cursor = self.composer.cursor().min(text.len());
+            (self.input_prompt_prefix(), text, cursor)
+        };
+        let gutter = UnicodeWidthStr::width(prompt);
+        let wrapped = super::super::composer_wrap::wrap_composer(&text, cursor, gutter, width);
+        (prompt, wrapped)
     }
 
     pub(in crate::file_backed) fn input_prompt_prefix(&self) -> &'static str {

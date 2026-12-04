@@ -67,7 +67,7 @@ impl QueueProjection {
                 } else {
                     " · active"
                 },
-                if q.deferred { " · deferred" } else { "" },
+                if q.deferred { " · housekeeping" } else { "" },
                 if q.uncertain_submission_ids.is_empty() {
                     ""
                 } else {

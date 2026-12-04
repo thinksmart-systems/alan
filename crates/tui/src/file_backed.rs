@@ -26,6 +26,7 @@ mod image_render;
 mod interrupt;
 mod issue_flow;
 pub use issue_flow::{IssueControl, IssueControlFuture, IssueControlHandler, IssueSubmitResult};
+mod composer_wrap;
 mod layout;
 mod login;
 mod login_flow;
@@ -163,6 +164,8 @@ mod completion_anchor_tests;
 mod completion_layout_tests;
 #[cfg(test)]
 mod completion_reference_tests;
+#[cfg(test)]
+mod friction_tests;
 mod observation_io;
 mod project_dispatch;
 mod project_io;
@@ -752,7 +755,7 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
                         tx.clone(),
                         owner,
                         "queue-v1 continue".to_string(),
-                        "cancelled — ready".to_string(),
+                        String::new(),
                         "auto-continue failed".to_string(),
                     );
                 }

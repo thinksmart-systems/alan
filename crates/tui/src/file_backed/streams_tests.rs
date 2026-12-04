@@ -149,12 +149,12 @@ fn footer_status_bar_counts_appear_only_when_active_and_fit_narrow_panes() {
         .to_string();
     assert_eq!(wide, "streams: 2 active · 1 idle · 4 inbox");
 
-    // Combined with Running hint on wide 120-col screen without losing Esc interrupt spacing.
+    // Combined with Running hint on wide 120-col screen without losing Esc stop spacing.
     app.activity = alan_agent_protocol::UiActivitySnapshot::running(1);
     let running_wide = footer_status_line(&app, 120)
         .expect("running footer")
         .to_string();
-    assert!(running_wide.contains("Esc interrupt"), "{running_wide}");
+    assert!(running_wide.contains("Esc stop"), "{running_wide}");
     assert!(
         running_wide.contains("streams: 2 active · 1 idle · 4 inbox"),
         "{running_wide}"

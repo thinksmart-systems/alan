@@ -75,16 +75,18 @@ fn help_wraps_with_hanging_indent_and_idle_esc_dismisses_notice() {
     let lines = try_render_help_lines(app.notice.as_deref().unwrap(), Theme::midnight(), 80)
         .expect("help lines");
     let rendered: Vec<String> = lines.iter().map(ToString::to_string).collect();
-    let ctrl_o_idx = rendered
-        .iter()
-        .position(|line| line.starts_with("  Ctrl+T / Ctrl+O"))
-        .expect("Ctrl+T / Ctrl+O row present");
-    let wrapped = rendered
-        .get(ctrl_o_idx + 1)
-        .expect("Ctrl+O continuation line at 80 cols");
     assert!(
-        wrapped.starts_with(&" ".repeat(29)),
-        "expected hanging indent on wrapped description: {wrapped:?}"
+        rendered
+            .iter()
+            .any(|line| line.starts_with("  Ctrl+T / Ctrl+O")),
+        "Ctrl+T / Ctrl+O row present: {rendered:?}"
+    );
+    // Every help row fits one 80-column line (no hanging continuation rows).
+    assert!(
+        rendered
+            .iter()
+            .all(|line| !line.starts_with(&" ".repeat(29))),
+        "help row wrapped at 80 cols: {rendered:?}"
     );
 
     assert!(
@@ -238,7 +240,7 @@ fn in_tui_login_wizard_supports_provider_selection_oauth_url_secondary_list_and_
         "sk-secret-1234".into(),
     )));
     let composer_rendered: String = app
-        .composer_lines()
+        .composer_lines(80)
         .iter()
         .map(ToString::to_string)
         .collect();
@@ -429,12 +431,7 @@ fn shift_tab_and_permissions_cycle_trust_posture_and_respect_unsandboxed_and_for
     ));
     assert_eq!(app.trust_posture_label.as_deref(), Some("smart"));
     assert!(app.context_line(100).to_string().contains("smart"));
-    assert!(
-        app.notice
-            .as_deref()
-            .unwrap_or("")
-            .contains("Permissions: smart")
-    );
+    assert!(app.notice.as_deref().unwrap_or("").contains("Trust: smart"));
 
     let second = app
         .handle_key(key(KeyCode::Tab, KeyModifiers::SHIFT))
@@ -446,10 +443,7 @@ fn shift_tab_and_permissions_cycle_trust_posture_and_respect_unsandboxed_and_for
     assert_eq!(app.trust_posture_label.as_deref(), Some("trust"));
     assert!(app.context_line(100).to_string().contains("trust"));
     let trust_notice = app.notice.as_deref().unwrap_or("");
-    assert!(
-        trust_notice.contains("Permissions: trust"),
-        "{trust_notice}"
-    );
+    assert!(trust_notice.contains("Trust: trusted"), "{trust_notice}");
     assert!(!trust_notice.contains("auto-approve"), "{trust_notice}");
 
     let third = app
@@ -468,7 +462,7 @@ fn shift_tab_and_permissions_cycle_trust_posture_and_respect_unsandboxed_and_for
         app.notice
             .as_deref()
             .unwrap_or("")
-            .contains("Permissions: governed")
+            .contains("Trust: governed")
     );
 
     // /permissions explicit subcommands work cleanly.

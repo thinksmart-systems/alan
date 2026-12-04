@@ -14,6 +14,12 @@ impl Notice {
         if snapshot.kind == UiNoticeKind::None || snapshot.message.trim().is_empty() {
             return None;
         }
+        if let Some(message) = calm_runtime_message(&snapshot.message) {
+            return Some(Self {
+                runtime_owned: true,
+                ..Self::from(message)
+            });
+        }
         Some(Self {
             kind: snapshot.kind,
             submission: None,
@@ -79,6 +85,33 @@ impl std::fmt::Display for Notice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
+}
+
+/// Human copy for trust posture changes, shared by Shift+Tab and runtime receipts.
+pub(in crate::file_backed) const TRUST_SMART_NOTICE: &str =
+    "Trust: smart — System 1 reviews risky actions inside the sandbox";
+pub(in crate::file_backed) const TRUST_TRUSTED_NOTICE: &str =
+    "Trust: trusted — runs without asking (OS sandbox still applies)";
+pub(in crate::file_backed) const TRUST_GOVERNED_NOTICE: &str =
+    "Trust: governed — asks before risky actions";
+
+/// Runtime notices that confirm an ordinary user-initiated change. The engine
+/// publishes them with warning severity and internal names; render them as
+/// calm, human copy instead.
+pub(in crate::file_backed) fn calm_runtime_message(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("Trust posture set to ") {
+        return if rest.starts_with("ConfinedSmart") {
+            Some(TRUST_SMART_NOTICE)
+        } else if rest.starts_with("ConfinedTrusted") {
+            Some(TRUST_TRUSTED_NOTICE)
+        } else if rest.starts_with("Governed") {
+            Some(TRUST_GOVERNED_NOTICE)
+        } else {
+            None
+        };
+    }
+    (trimmed == "Input queue resumed").then_some("Queue resumed")
 }
 
 /// Rewrite low-level protocol/provider errors into clear, actionable guidance.

@@ -61,13 +61,13 @@ fn accessibility_critical_model_status_and_interrupt_use_default_foreground() {
     let mut terminal = Terminal::new(TestBackend::new(120, 8)).unwrap();
     terminal.draw(|frame| draw(frame, &app)).unwrap();
     let buffer = terminal.backend().buffer();
-    for needle in ["model-critical", "Working", "Esc interrupt"] {
+    for needle in ["model-critical", "Working", "Esc stop"] {
         let mut found = false;
         for y in 0..8 {
             let row = (0..120)
                 .map(|x| buffer.cell((x, y)).unwrap().symbol())
                 .collect::<String>();
-            if needle == "Esc interrupt" && !row.contains("Working") {
+            if needle == "Esc stop" && !row.contains("Working") {
                 continue;
             }
             if let Some(start) = row.find(needle) {
@@ -145,7 +145,8 @@ fn accessibility_ordinary_code_keeps_literal_projection_and_source_slot_cutoffs(
     let theme = crate::theme::Theme::default();
     for boundary in [&before[1], &before[before.len() - 2]] {
         assert!(boundary.spans.iter().all(|span| {
-            span.style.fg == Some(theme.rule) || span.style.fg == Some(theme.accent)
+            // Rule-colored gutter plus an optional muted language label.
+            span.style.fg == Some(theme.rule) || span.style.fg == Some(theme.muted)
         }));
     }
     assert!(cell.trim_rendered_prefix(opts, 3));

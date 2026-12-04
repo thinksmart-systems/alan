@@ -305,7 +305,7 @@ fn streaming_thinking_renders_thinking_label_and_live_preview() {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("Thinking · 4s · Esc interrupt"), "{text}");
+    assert!(text.contains("Thinking · 4s · Esc stop"), "{text}");
     assert!(text.contains("Inspecting workspace layout"), "{text}");
     assert!(text.contains("Checking Cargo.toml"), "{text}");
     assert!(
@@ -345,7 +345,7 @@ fn usage_snapshot_renders_in_context_line_and_status() {
     );
     let header = app.context_line(100).to_string();
     assert!(header.contains("ctx 10% (12.8k/128.0k)"), "{header}");
-    assert!(header.contains("$0.0125"), "{header}");
+    assert!(header.contains("$0.01"), "{header}");
     app.handle_command("/status");
     let status = app.notice.as_deref().unwrap();
     assert!(status.contains("usage: turn in 12800 out 500"), "{status}");
@@ -378,7 +378,7 @@ fn usage_context_occupancy_uses_context_tokens_and_reports_cache_hit_rate() {
         "ctx must reflect single-generation context_tokens, not cumulative input_tokens: {header}"
     );
     assert!(header.contains("75% hit"), "{header}");
-    assert!(header.contains("$0.0250"), "{header}");
+    assert!(header.contains("$0.03"), "{header}");
     assert_eq!(app.usage.short_prompt_label().as_deref(), Some("ctx 10%"));
 
     app.handle_command("/status");

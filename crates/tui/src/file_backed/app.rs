@@ -119,6 +119,9 @@ pub(super) struct FileBackedApp {
     pub(super) streams: super::streams::StreamsState,
     pub(super) last_input_failed: bool,
     pub(super) auto_continue_on_empty_cancel: bool,
+    /// The next runtime "queue resumed" notice answers our own post-stop
+    /// auto-continue and stays silent.
+    pub(super) quiet_auto_continue_notice: bool,
     pub(super) expand_thinking: bool,
     pub(super) theme: crate::theme::Theme,
     pub(super) notice: Option<Notice>,
@@ -236,6 +239,7 @@ impl FileBackedApp {
             streams: super::streams::StreamsState::default(),
             last_input_failed: false,
             auto_continue_on_empty_cancel: false,
+            quiet_auto_continue_notice: false,
             expand_thinking: false,
             theme: crate::theme::Theme::default(),
             should_quit: false,
@@ -610,6 +614,8 @@ impl FileBackedApp {
         if self.issue.is_active() {
             return self.issue_key(key);
         }
+        // Ctrl+C from a drill-in stops the run; the hidden draft is not its target.
+        let from_modal = self.modal.active;
         if self.modal_key(key, has_pending_submission) {
             return None;
         }
@@ -627,14 +633,18 @@ impl FileBackedApp {
                 self.cancel_project_selection();
                 return None;
             }
+            // Readline semantics: a non-empty draft is cleared first, even while
+            // running; only Ctrl+C on an empty draft stops the run.
+            if !self.composer.text().is_empty() && self.confirmation.is_none() && !from_modal {
+                self.composer.set_text("");
+                self.input_intent = InputIntent::Agent;
+                self.completion = None;
+                self.notice = Some("Draft cleared".into());
+                return None;
+            }
             // A successfully written input can precede its Running UI snapshot.
             // Admission truth comes from the caller's existing pending queue.
             if !has_pending_submission && self.pending_yield.is_none() && !self.turn_active() {
-                if !self.composer.text().is_empty() {
-                    self.composer.set_text("");
-                    self.input_intent = InputIntent::Agent;
-                    self.notice = Some("draft cleared".into());
-                }
                 return None;
             }
             return Some(self.interrupt_action());

@@ -37,7 +37,8 @@ fn fenced_styles_keep_literal_body_inline_distinction_and_secondary_boundaries()
                     rows[1]
                         .spans
                         .iter()
-                        .filter(|s| s.style.fg == Some(theme.accent))
+                        // The language tag is a dim muted label, not content.
+                        .filter(|s| s.style.fg == Some(theme.muted))
                         .map(|s| s.content.as_ref())
                         .collect::<String>(),
                     language

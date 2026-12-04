@@ -19,6 +19,9 @@ use super::file_surface::response_text_from_content;
 const CONFIRMATION_PREVIEW_MAX_LINES: usize = 8;
 const CONFIRMATION_PROMPT_MAX_LINES: usize = 3;
 pub(in crate::file_backed) const REJECT_WITH_NOTE_LABEL: &str = "Reject with note…";
+/// Enter and digit choices are ignored this long after a card appears, so
+/// typeahead meant for the composer cannot approve an action unseen.
+const CONFIRMATION_ARM_MS: u64 = if cfg!(test) { 0 } else { 400 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::file_backed) struct ConfirmationOutcomeDraft {
@@ -40,6 +43,8 @@ pub(in crate::file_backed) struct ConfirmationState {
     pub scroll_from_bottom: usize,
     pub expanded_details: bool,
     pub error: Option<String>,
+    /// Wall-clock millisecond after which Enter and digits may submit.
+    pub armed_at_ms: u64,
 }
 
 pub(in crate::file_backed) struct ConfirmationRender {
@@ -74,7 +79,13 @@ impl ConfirmationState {
             scroll_from_bottom: 0,
             expanded_details: false,
             error: None,
+            armed_at_ms: super::unix_time_ms().saturating_add(CONFIRMATION_ARM_MS),
         }
+    }
+
+    /// Whether submitting keys are accepted yet (see `CONFIRMATION_ARM_MS`).
+    pub fn is_armed(&self, now_ms: u64) -> bool {
+        now_ms >= self.armed_at_ms
     }
 
     pub fn has_collapsible_details(&self) -> bool {
@@ -262,20 +273,20 @@ impl ConfirmationState {
         let (full, medium) = match (scrollable, self.expanded_details) {
             (true, true) => (
                 format!(
-                    "↑↓ / 1-{total} choose · PgUp/PgDn scroll · d collapse · Enter confirm · Esc cancel"
+                    "↑↓ / 1-{total} choose · PgUp/PgDn scroll · d collapse · Enter confirm · Esc stop run"
                 ),
                 format!("↑↓/1-{total} · PgUp/PgDn · d · Enter · Esc"),
             ),
             (true, false) => (
-                format!("↑↓ / 1-{total} choose · PgUp/PgDn scroll · Enter confirm · Esc cancel"),
+                format!("↑↓ / 1-{total} choose · PgUp/PgDn scroll · Enter confirm · Esc stop run"),
                 format!("↑↓/1-{total} · PgUp/PgDn · Enter · Esc"),
             ),
             (false, true) => (
-                format!("↑↓ / 1-{total} choose · d collapse · Enter confirm · Esc cancel"),
+                format!("↑↓ / 1-{total} choose · d collapse · Enter confirm · Esc stop run"),
                 format!("↑↓/1-{total} · d · Enter · Esc"),
             ),
             (false, false) => (
-                format!("↑↓ / 1-{total} choose · Enter confirm · Esc cancel"),
+                format!("↑↓ / 1-{total} choose · Enter confirm · Esc stop run"),
                 format!("↑↓/1-{total} · Enter · Esc"),
             ),
         };
@@ -514,12 +525,7 @@ fn render_option_line(
     let mut label_style = if is_reject_note {
         theme.block_style()
     } else {
-        match label {
-            "approve" => theme.bold_if_capable(theme.run_style()),
-            "allow_session" | "allow_persistent" => theme.accent_bold(),
-            "reject" => theme.block_style(),
-            _ => Style::default(),
-        }
+        crate::history::approval_option_style(label, theme)
     };
     let mut default_style = metadata_style(theme);
 
@@ -534,17 +540,14 @@ fn render_option_line(
     }
 
     let display_label = if is_reject_note {
-        label
+        clean_text(label)
     } else {
-        match label {
-            "allow_persistent" => "allow & remember",
-            _ => label,
-        }
+        crate::history::approval_option_label(label)
     };
     let mut spans = vec![
         Span::styled(prefix, prefix_style),
         Span::styled(format!("[{}] ", idx + 1), num_style),
-        Span::styled(clean_text(display_label), label_style),
+        Span::styled(display_label, label_style),
     ];
     if is_default {
         spans.push(Span::styled(" (default)", default_style));
@@ -748,6 +751,14 @@ impl FileBackedApp {
             return Some(ConfirmationKeyResult::Swallowed);
         }
 
+        let submits = match key.code {
+            KeyCode::Enter => true,
+            KeyCode::Char(ch) => ('1'..='9').contains(&ch),
+            _ => false,
+        };
+        if submits && !ctrl && !alt && !conf.is_armed(super::unix_time_ms()) {
+            return Some(ConfirmationKeyResult::Swallowed);
+        }
         match key.code {
             KeyCode::Esc => {
                 return Some(ConfirmationKeyResult::Action(self.interrupt_action()));
