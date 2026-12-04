@@ -99,6 +99,7 @@ impl Instance {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attention {
     pub key: Key,
+    pub agent: String,
     pub instance_label: String,
     pub source: String,
     pub request: PendingRequest,
@@ -182,7 +183,7 @@ impl Store {
             memory_list: signal(MemoryListReport::default()),
             memory_show: signal(None),
             cli_busy: signal(false),
-            default_mode: signal(LaunchMode::Resume),
+            default_mode: signal(LaunchMode::default()),
             default_posture: signal(Posture::Governed),
             bridge: stored(None),
             managed_hosts: stored(HashMap::new()),
@@ -443,11 +444,19 @@ impl Store {
         if body.trim().is_empty() {
             return;
         }
-        let Some(key) = self.focus.get_untracked() else {
+        let Some(instance) = self.focused() else {
             self.toast
                 .set(Some(("Attach an instance before sending".into(), false)));
             return;
         };
+        if instance.link != Link::Live {
+            self.toast.set(Some((
+                "Cannot send while disconnected; draft preserved".into(),
+                false,
+            )));
+            return;
+        }
+        let key = instance.key().to_string();
         self.send(Intent::Submit { key, body, steer });
         self.draft.set(String::new());
     }
@@ -455,6 +464,7 @@ impl Store {
     pub fn respond(&self, attention: &Attention, answer: &str) {
         self.send(Intent::Respond {
             key: attention.key.clone(),
+            agent: attention.agent.clone(),
             request_id: attention.request.id.clone(),
             bytes: attention.request.response_bytes(answer),
         });
@@ -464,6 +474,12 @@ impl Store {
     pub fn interrupt(&self) {
         if let Some(key) = self.focus.get_untracked() {
             self.send(Intent::Interrupt(key));
+        }
+    }
+
+    pub fn continue_queue(&self) {
+        if let Some(key) = self.focus.get_untracked() {
+            self.send(Intent::ContinueQueue(key));
         }
     }
 
@@ -772,6 +788,12 @@ impl Store {
             Update::Lost { key, reason } => self.edit(&key, |i| i.link = Link::Lost(reason)),
             Update::Detached(_) => {}
             Update::Receipt { message, ok, .. } => self.toast.set(Some((message, ok))),
+            Update::SubmitFailed { body, message, .. } => {
+                if self.draft.with_untracked(|d| d.trim().is_empty()) {
+                    self.draft.set(body);
+                }
+                self.toast.set(Some((message, false)));
+            }
         }
     }
 
@@ -787,11 +809,13 @@ impl Store {
 pub fn collect_attention(list: &[Instance]) -> Vec<Attention> {
     let mut out = Vec::new();
     for instance in list.iter().filter(|i| i.link == Link::Live) {
+        let agent = instance.agent_path();
         for request in &instance.snap.requests {
             out.push(Attention {
                 key: instance.key().to_string(),
+                agent: agent.clone(),
                 instance_label: instance.label(),
-                source: format!("{}/requests/{}", instance.agent_path(), request.id),
+                source: format!("{agent}/requests/{}", request.id),
                 request: request.clone(),
             });
         }
@@ -871,6 +895,7 @@ mod tests {
         ];
         let attention = collect_attention(&list);
         assert_eq!(attention.len(), 2);
+        assert_eq!(attention[1].agent, "/agent/7");
         assert_eq!(attention[1].source, "/agent/7/requests/r1");
         assert_eq!(attention[0].instance_label, "alan · aaaaaaaa");
         assert_eq!(list[0].state_text(), "needs you");

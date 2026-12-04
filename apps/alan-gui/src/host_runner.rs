@@ -21,8 +21,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LaunchMode {
     #[default]
-    Resume,
     Fresh,
+    Ephemeral,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,8 +121,8 @@ pub fn build_host_serve_args(
         project_dir.display().to_string(),
     ];
     match mode {
-        LaunchMode::Resume => args.push("--resume".to_string()),
-        LaunchMode::Fresh => args.push("--ephemeral".to_string()),
+        LaunchMode::Fresh => {}
+        LaunchMode::Ephemeral => args.push("--ephemeral".to_string()),
     }
     if let Some(flag) = posture.cli_flag() {
         args.push(flag.to_string());
@@ -404,11 +404,11 @@ mod tests {
     fn builds_expected_host_serve_flags() {
         let dir = Path::new("/tmp/my-repo");
         assert_eq!(
-            build_host_serve_args(dir, LaunchMode::Resume, Posture::Governed),
-            vec!["host", "serve", "--cwd", "/tmp/my-repo", "--resume"]
+            build_host_serve_args(dir, LaunchMode::Fresh, Posture::Governed),
+            vec!["host", "serve", "--cwd", "/tmp/my-repo"]
         );
         assert_eq!(
-            build_host_serve_args(dir, LaunchMode::Fresh, Posture::Smart),
+            build_host_serve_args(dir, LaunchMode::Ephemeral, Posture::Smart),
             vec![
                 "host",
                 "serve",

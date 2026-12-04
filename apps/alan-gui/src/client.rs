@@ -19,8 +19,9 @@ use tokio::net::UnixStream;
 use crate::discovery::{Candidate, HOST_DIR, parse_status};
 use crate::model::{
     ActionReceipt, Activity, BranchInfo, Budget, FsEntry, FsPreview, MAX_ACTIONS, MAX_MESSAGES,
-    Message, PendingRequest, PlanStep, ProcessNode, RouteEdge, TapeFrame, Usage, parse_budget,
-    parse_plan, parse_route_log, parse_tape, parse_tape_frames, parse_usage,
+    Message, PendingRequest, PlanStep, ProcessNode, RouteEdge, RuntimeNotice, TapeFrame, Usage,
+    parse_budget, parse_notice, parse_plan, parse_route_log, parse_tape, parse_tape_frames,
+    parse_usage,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -117,11 +118,17 @@ impl Session {
             .and_then(|q| q.get("pending_submission_ids"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
+        let queue_paused = queue
+            .as_ref()
+            .and_then(|q| q.get("paused"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let housekeeping = queue
             .as_ref()
             .and_then(|q| q.get("deferred"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let notice = parse_notice(&sh.cat(&ui("notice")).await.unwrap_or_default());
         let processes = self.processes(&root_agent).await;
         let routes = self.routes().await;
         let branches = self.branches().await;
@@ -138,7 +145,9 @@ impl Session {
             usage: parse_usage(&sh.cat(&ui("usage")).await.unwrap_or_default()),
             budget: parse_budget(&sh.cat(&ui("budget")).await.unwrap_or_default()),
             queue_pending,
+            queue_paused,
             housekeeping,
+            notice,
             grants: self.grants().await,
             processes,
             routes,
@@ -282,14 +291,24 @@ impl Session {
         Ok(entries)
     }
 
-    /// Bounded 16KB preview for a selected namespace file.
+    /// Bounded 16KB preview for a selected namespace file without reading full file.
     pub async fn read_preview(&self, path: &str) -> Result<FsPreview> {
         const MAX_PREVIEW: usize = 16 * 1024;
-        let bytes = self
+        const READ_LIMIT: u64 = (MAX_PREVIEW + 1) as u64;
+        const PREVIEW_TIMEOUT: Duration = Duration::from_secs(3);
+        let bytes = match self
             .shell
-            .cat(path)
+            .read_range_bounded(path, 0, None, READ_LIMIT, PREVIEW_TIMEOUT)
             .await
-            .map_err(|e| anyhow!("cat {path}: {e:?}"))?;
+        {
+            Ok(bytes) => bytes,
+            Err(ErrorCode::BadRequest) => self
+                .shell
+                .read_range_bounded(path, 0, Some(READ_LIMIT), READ_LIMIT, PREVIEW_TIMEOUT)
+                .await
+                .map_err(|e| anyhow!("preview {path}: {e:?}"))?,
+            Err(err) => return Err(anyhow!("preview {path}: {err:?}")),
+        };
         let truncated = bytes.len() > MAX_PREVIEW;
         let slice = if truncated {
             &bytes[..MAX_PREVIEW]
@@ -419,6 +438,11 @@ impl Session {
             .await
     }
 
+    pub async fn continue_queue(&self, agent: &str) -> Result<()> {
+        self.write(&format!("{agent}/machine/ctl"), b"queue-v1 continue")
+            .await
+    }
+
     pub async fn rollback(&self, agent: &str, turns: usize) -> Result<()> {
         ensure!(turns > 0, "rollback requires at least 1 turn");
         self.write(
@@ -450,7 +474,9 @@ pub struct Snapshot {
     pub usage: Option<Usage>,
     pub budget: Option<Budget>,
     pub queue_pending: usize,
+    pub queue_paused: bool,
     pub housekeeping: bool,
+    pub notice: Option<RuntimeNotice>,
     pub grants: Vec<String>,
     pub processes: Vec<ProcessNode>,
     pub routes: Vec<RouteEdge>,

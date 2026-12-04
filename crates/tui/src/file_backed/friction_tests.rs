@@ -185,3 +185,30 @@ fn housekeeping_is_a_muted_status_cue_not_an_attention_item() {
     assert!(row2.contains("Updating memory…"), "{row2}");
     assert!(app.queue.label().contains("housekeeping"));
 }
+
+#[test]
+fn ctrl_c_with_active_form_preserves_hidden_composer_draft() {
+    let mut app = FileBackedApp::new("/agent/root".into());
+    app.activity = alan_agent_protocol::UiActivitySnapshot::running(1);
+    app.composer.set_text("hidden follow-up draft");
+    app.form = Some(crate::form::FormState::new(
+        "r0".into(),
+        ["first", "second"]
+            .into_iter()
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "label": id,
+                    "prompt": "Answer?",
+                    "kind": "text",
+                    "required": false
+                }))
+                .unwrap()
+            })
+            .collect(),
+    ));
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let action = app.handle_key(ctrl_c);
+    assert!(matches!(action, Some(FileBackedAction::Interrupt)));
+    assert_eq!(app.composer.text(), "hidden follow-up draft");
+}

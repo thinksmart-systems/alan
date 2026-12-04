@@ -1,6 +1,7 @@
 //! Disposable projections of owner files. Nothing here is a source of truth:
 //! every value is re-derived from aP reads and can be dropped at any time.
 
+use alan_agent_protocol::{UiNoticeKind, UiNoticeSnapshot};
 use serde_json::Value;
 
 /// Upper bound on transcript messages kept per instance (tail of the Tape).
@@ -453,6 +454,34 @@ pub struct TapeFrame {
 pub struct BranchInfo {
     pub name: String,
     pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeNotice {
+    pub kind: &'static str,
+    pub message: String,
+    pub is_error: bool,
+}
+
+pub fn parse_notice(bytes: &[u8]) -> Option<RuntimeNotice> {
+    let snap = serde_json::from_slice::<UiNoticeSnapshot>(bytes).ok()?;
+    let message = snap.message.trim().to_string();
+    if snap.kind == UiNoticeKind::None || message.is_empty() {
+        return None;
+    }
+    let (kind, is_error) = match snap.kind {
+        UiNoticeKind::None => return None,
+        UiNoticeKind::Error => ("error", true),
+        UiNoticeKind::Warning => ("warning", false),
+        UiNoticeKind::Rollback => ("rollback", false),
+        UiNoticeKind::Compaction => ("compaction", false),
+        UiNoticeKind::MemoryFlush => ("memory", false),
+    };
+    Some(RuntimeNotice {
+        kind,
+        message,
+        is_error,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

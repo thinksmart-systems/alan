@@ -50,10 +50,12 @@ pub enum Intent {
     },
     Respond {
         key: Key,
+        agent: String,
         request_id: String,
         bytes: Vec<u8>,
     },
     Interrupt(Key),
+    ContinueQueue(Key),
 }
 
 #[derive(Debug)]
@@ -83,6 +85,11 @@ pub enum Update {
         key: Key,
         message: String,
         ok: bool,
+    },
+    SubmitFailed {
+        key: Key,
+        body: String,
+        message: String,
     },
 }
 
@@ -143,11 +150,26 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                     | Intent::Browse { key, .. }
                     | Intent::Preview { key, .. }
                     | Intent::Rollback { key, .. }
-                    | Intent::Interrupt(key) => key.clone(),
+                    | Intent::Interrupt(key)
+                    | Intent::ContinueQueue(key) => key.clone(),
                     _ => continue,
                 };
                 if let Some((tx, _)) = sessions.get(&key) {
-                    let _ = tx.send(other);
+                    if let Err(err) = tx.send(other)
+                        && let Intent::Submit { key, body, .. } = err.0
+                    {
+                        let _ = updates.send(Update::SubmitFailed {
+                            key,
+                            body,
+                            message: "Attachment session ended; draft preserved".into(),
+                        });
+                    }
+                } else if let Intent::Submit { key, body, .. } = other {
+                    let _ = updates.send(Update::SubmitFailed {
+                        key,
+                        body,
+                        message: "Instance not attached; draft preserved".into(),
+                    });
                 }
             }
         }
@@ -211,6 +233,16 @@ enum Follow {
     Lost(String),
 }
 
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 async fn follow(
     key: &str,
     session: &Session,
@@ -238,11 +270,8 @@ async fn follow(
         key.to_string(),
         updates.clone(),
     )));
-    let result = refresh_loop(key, session, agent, next_agent, &dirty, commands, updates).await;
-    for tail in tails {
-        tail.abort();
-    }
-    result
+    let _tail_guard = AbortOnDrop(tails);
+    refresh_loop(key, session, agent, next_agent, &dirty, commands, updates).await
 }
 
 async fn refresh_loop(
@@ -321,12 +350,9 @@ async fn refresh_loop(
                         }
                     }
                     other => {
-                        let receipt = execute(session, agent, other).await;
-                        let _ = updates.send(Update::Receipt {
-                            key: key.to_string(),
-                            message: receipt.0,
-                            ok: receipt.1,
-                        });
+                        let queue_paused = last.as_ref().is_some_and(|s| s.queue_paused);
+                        let update = execute(session, agent, queue_paused, other).await;
+                        let _ = updates.send(update);
                     }
                 }
             }
@@ -334,32 +360,101 @@ async fn refresh_loop(
     }
 }
 
-async fn execute(session: &Session, agent: &str, command: Intent) -> (String, bool) {
-    let outcome = match &command {
-        Intent::Submit { body, steer, .. } => {
-            let mode = if *steer {
+async fn execute(session: &Session, agent: &str, queue_paused: bool, command: Intent) -> Update {
+    match command {
+        Intent::Submit { key, body, steer } => {
+            let mode = if steer {
                 InputMode::Steer
             } else {
                 InputMode::FollowUp
             };
-            session.submit(agent, body, mode).await.map(|_| "Sent")
+            match session.submit(agent, &body, mode).await {
+                Ok(()) => {
+                    if queue_paused {
+                        let _ = session.continue_queue(agent).await;
+                    }
+                    Update::Receipt {
+                        key,
+                        message: "Sent".into(),
+                        ok: true,
+                    }
+                }
+                Err(err) => Update::SubmitFailed {
+                    key,
+                    body,
+                    message: format!("{err:#}"),
+                },
+            }
         }
         Intent::Respond {
-            request_id, bytes, ..
-        } => session
-            .respond(agent, request_id, bytes)
-            .await
-            .map(|_| "Answer delivered"),
-        Intent::Rollback { turns, .. } => session
-            .rollback(agent, *turns)
-            .await
-            .map(|_| "Rollback requested"),
-        Intent::Interrupt(_) => session.interrupt(agent).await.map(|_| "Stop requested"),
-        _ => Ok("Ignored"),
-    };
-    match outcome {
-        Ok(message) => (message.to_string(), true),
-        Err(err) => (format!("{err:#}"), false),
+            key,
+            agent: target_agent,
+            request_id,
+            bytes,
+        } => {
+            if target_agent != agent {
+                return Update::Receipt {
+                    key,
+                    message: format!(
+                        "Stale decision ({target_agent} replaced by {agent}); answer withheld"
+                    ),
+                    ok: false,
+                };
+            }
+            match session.respond(&target_agent, &request_id, &bytes).await {
+                Ok(()) => Update::Receipt {
+                    key,
+                    message: "Answer delivered".into(),
+                    ok: true,
+                },
+                Err(err) => Update::Receipt {
+                    key,
+                    message: format!("{err:#}"),
+                    ok: false,
+                },
+            }
+        }
+        Intent::Rollback { key, turns } => match session.rollback(agent, turns).await {
+            Ok(()) => Update::Receipt {
+                key,
+                message: "Rollback requested".into(),
+                ok: true,
+            },
+            Err(err) => Update::Receipt {
+                key,
+                message: format!("{err:#}"),
+                ok: false,
+            },
+        },
+        Intent::Interrupt(key) => match session.interrupt(agent).await {
+            Ok(()) => Update::Receipt {
+                key,
+                message: "Stop requested".into(),
+                ok: true,
+            },
+            Err(err) => Update::Receipt {
+                key,
+                message: format!("{err:#}"),
+                ok: false,
+            },
+        },
+        Intent::ContinueQueue(key) => match session.continue_queue(agent).await {
+            Ok(()) => Update::Receipt {
+                key,
+                message: "Queue resumed".into(),
+                ok: true,
+            },
+            Err(err) => Update::Receipt {
+                key,
+                message: format!("{err:#}"),
+                ok: false,
+            },
+        },
+        other => Update::Receipt {
+            key: String::new(),
+            message: format!("Ignored {other:?}"),
+            ok: true,
+        },
     }
 }
 

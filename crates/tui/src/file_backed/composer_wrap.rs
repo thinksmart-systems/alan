@@ -6,7 +6,8 @@
 //! any run longer than a row breaks at character width boundaries. This keeps
 //! long spaceless input on the prompt row instead of jumping below it.
 
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// One visual composer row: whether it carries the input prompt, and its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,41 +75,33 @@ fn wrap_segment(segment: &str, avail: usize) -> Vec<(usize, String)> {
             used = token_width;
             continue;
         }
-        // Too long for a row (or a boundary space): fill by character width.
-        for (char_offset, ch) in token.char_indices() {
-            let ch_width = ch.width().unwrap_or(0);
-            if ch_width > 0 && used + ch_width > avail && used > 0 {
-                rows.push((start + char_offset, String::new()));
+        // Too long for a row (or a boundary space): fill by grapheme cluster width.
+        for (grapheme_offset, grapheme) in token.grapheme_indices(true) {
+            let g_width = grapheme_width(grapheme);
+            if g_width > 0 && used + g_width > avail && used > 0 {
+                rows.push((start + grapheme_offset, String::new()));
                 used = 0;
             }
-            rows.last_mut().expect("row").1.push(ch);
-            used += ch_width;
+            rows.last_mut().expect("row").1.push_str(grapheme);
+            used += g_width;
         }
     }
     rows
 }
 
 /// Break opportunities: runs of narrow non-space characters, single wide
-/// characters (with trailing zero-width marks), and single whitespace.
+/// grapheme clusters, and single whitespace graphemes.
 fn tokens(segment: &str) -> Vec<(usize, &str)> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
-    let mut chars = segment.char_indices().peekable();
-    while let Some((index, ch)) = chars.next() {
-        let wide = ch.width().unwrap_or(0) > 1;
-        if ch.is_whitespace() || wide {
+    for (index, grapheme) in segment.grapheme_indices(true) {
+        let is_ws = grapheme.chars().all(char::is_whitespace);
+        let wide = grapheme_width(grapheme) > 1;
+        if is_ws || wide {
             if let Some(run) = start.take() {
                 out.push((run, &segment[run..index]));
             }
-            let mut end = index + ch.len_utf8();
-            while let Some(&(next, next_ch)) = chars.peek() {
-                if next_ch.width().unwrap_or(0) != 0 || next_ch.is_whitespace() {
-                    break;
-                }
-                end = next + next_ch.len_utf8();
-                chars.next();
-            }
-            out.push((index, &segment[index..end]));
+            out.push((index, grapheme));
         } else if start.is_none() {
             start = Some(index);
         }
@@ -138,8 +131,19 @@ fn locate(
     (column, first_row + index)
 }
 
+fn grapheme_width(grapheme: &str) -> usize {
+    if grapheme.chars().all(char::is_control) {
+        return 0;
+    }
+    if grapheme.chars().any(char::is_control) {
+        let visible: String = grapheme.chars().filter(|c| !c.is_control()).collect();
+        return UnicodeWidthStr::width(visible.as_str());
+    }
+    UnicodeWidthStr::width(grapheme)
+}
+
 fn str_width(text: &str) -> usize {
-    text.chars().map(|ch| ch.width().unwrap_or(0)).sum()
+    text.graphemes(true).map(grapheme_width).sum()
 }
 
 #[cfg(test)]
@@ -190,5 +194,19 @@ mod tests {
         let wrapped = wrap_composer("", 0, 2, 6);
         assert_eq!(texts(&wrapped), [""]);
         assert_eq!(wrapped.cursor, (2, 0));
+    }
+
+    #[test]
+    fn grapheme_clusters_preserve_zwj_emoji_boundaries_and_cursor() {
+        let emoji = "👩‍💻";
+        assert_eq!(str_width(emoji), 2);
+        let wrapped = wrap_composer(emoji, emoji.len(), 2, 10);
+        assert_eq!(texts(&wrapped), [emoji]);
+        assert_eq!(wrapped.cursor, (4, 0));
+
+        let line = format!("abc{emoji}");
+        let wrapped = wrap_composer(&line, line.len(), 2, 6);
+        assert_eq!(texts(&wrapped), ["abc", emoji]);
+        assert_eq!(wrapped.cursor, (4, 1));
     }
 }

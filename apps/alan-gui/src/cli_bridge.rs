@@ -244,9 +244,25 @@ pub fn canonical_package_id(raw: &str) -> Result<String> {
     Ok(trimmed)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvertedMcpPackage {
+    pub id: String,
+    pub toml: String,
+    pub launcher: Option<String>,
+}
+
 /// Convert standard Claude/Cursor `mcp.json` (`{"mcpServers": { ... }}`) into
 /// `(canonical_package_id, alan-package.toml)` pairs matching `RawPackageManifest`.
 pub fn convert_mcp_json_to_package_toml(raw_json: &str) -> Result<Vec<(String, String)>> {
+    Ok(convert_mcp_json_packages(raw_json)?
+        .into_iter()
+        .map(|p| (p.id, p.toml))
+        .collect())
+}
+
+/// Convert `mcp.json` entries into package manifests plus optional `bin/run.sh`
+/// wrapper scripts so stdio commands satisfy snapshot-relative validation.
+pub fn convert_mcp_json_packages(raw_json: &str) -> Result<Vec<ConvertedMcpPackage>> {
     let root: Value = serde_json::from_str(raw_json.trim()).context("parse mcp.json")?;
     let servers = root
         .get("mcpServers")
@@ -286,6 +302,11 @@ pub fn convert_mcp_json_to_package_toml(raw_json: &str) -> Result<Vec<(String, S
                     toml.push_str(&format!("{} = {}\n", toml_quote(&k), toml_quote(&v)));
                 }
             }
+            manifests.push(ConvertedMcpPackage {
+                id,
+                toml,
+                launcher: None,
+            });
         } else if let Some(command) = obj.get("command").and_then(Value::as_str) {
             ensure!(
                 !command.trim().is_empty(),
@@ -303,7 +324,7 @@ pub fn convert_mcp_json_to_package_toml(raw_json: &str) -> Result<Vec<(String, S
                 .unwrap_or_default();
             toml.push_str("capability = \"read\"\n\n[mcp.transport]\n");
             toml.push_str("type = \"stdio\"\n");
-            toml.push_str(&format!("command = {}\n", toml_quote(command)));
+            toml.push_str("command = \"bin/run.sh\"\n");
             let rendered_args = args
                 .iter()
                 .map(|a| toml_quote(a))
@@ -317,28 +338,53 @@ pub fn convert_mcp_json_to_package_toml(raw_json: &str) -> Result<Vec<(String, S
                     toml.push_str(&format!("{} = {}\n", toml_quote(&k), toml_quote(&v)));
                 }
             }
+            let launcher = format!(
+                "#!/usr/bin/env sh\nexec {} \"$@\"\n",
+                sh_single_quote(command)
+            );
+            manifests.push(ConvertedMcpPackage {
+                id,
+                toml,
+                launcher: Some(launcher),
+            });
         } else {
             bail!("MCP server `{raw_name}` must specify either `command` or `url`");
         }
-        manifests.push((id, toml));
     }
     Ok(manifests)
 }
 
 pub fn install_mcp_json_sync(raw_json: &str, enable: bool) -> Result<Vec<String>> {
-    let items = convert_mcp_json_to_package_toml(raw_json)?;
+    let items = convert_mcp_json_packages(raw_json)?;
     let mut installed = Vec::new();
     let base = std::env::temp_dir().join(format!("alan-gui-mcp-{}", std::process::id()));
     std::fs::create_dir_all(&base)?;
-    for (id, toml) in items {
-        let pkg_dir = base.join(&id);
+    for pkg in items {
+        let pkg_dir = base.join(&pkg.id);
         std::fs::create_dir_all(&pkg_dir)?;
-        std::fs::write(pkg_dir.join("alan-package.toml"), toml)?;
-        install_package_sync(&pkg_dir, Some(&id), enable)?;
-        installed.push(id);
+        std::fs::write(pkg_dir.join("alan-package.toml"), pkg.toml)?;
+        if let Some(script) = pkg.launcher {
+            let bin_dir = pkg_dir.join("bin");
+            std::fs::create_dir_all(&bin_dir)?;
+            let script_path = bin_dir.join("run.sh");
+            std::fs::write(&script_path, script)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&script_path)?.permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&script_path, perms)?;
+            }
+        }
+        install_package_sync(&pkg_dir, Some(&pkg.id), enable)?;
+        installed.push(pkg.id);
     }
     let _ = std::fs::remove_dir_all(&base);
     Ok(installed)
+}
+
+fn sh_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn string_map(val: Option<&Value>) -> BTreeMap<String, String> {
@@ -375,16 +421,22 @@ mod tests {
                 }
             }
         }"#;
-        let out = convert_mcp_json_to_package_toml(json).expect("valid mcp.json");
-        assert_eq!(out.len(), 2);
-        let (fs_id, fs_toml) = out.iter().find(|(id, _)| id == "file-system").unwrap();
-        assert_eq!(fs_id, "file-system");
-        assert!(fs_toml.contains("kind = \"mcp\""));
-        assert!(fs_toml.contains("type = \"stdio\""));
-        assert!(fs_toml.contains("command = \"npx\""));
-        let (_, http_toml) = out.iter().find(|(id, _)| id == "remotedocs").unwrap();
-        assert!(http_toml.contains("type = \"streamable_http\""));
-        assert!(http_toml.contains("url = \"https://example.com/mcp\""));
+        let pkgs = convert_mcp_json_packages(json).expect("valid mcp.json");
+        assert_eq!(pkgs.len(), 2);
+        let fs_pkg = pkgs.iter().find(|p| p.id == "file-system").unwrap();
+        assert!(fs_pkg.toml.contains("kind = \"mcp\""));
+        assert!(fs_pkg.toml.contains("type = \"stdio\""));
+        assert!(fs_pkg.toml.contains("command = \"bin/run.sh\""));
+        assert!(
+            fs_pkg
+                .launcher
+                .as_deref()
+                .is_some_and(|s| s.contains("exec 'npx' \"$@\""))
+        );
+        let http_pkg = pkgs.iter().find(|p| p.id == "remotedocs").unwrap();
+        assert!(http_pkg.toml.contains("type = \"streamable_http\""));
+        assert!(http_pkg.toml.contains("url = \"https://example.com/mcp\""));
+        assert!(http_pkg.launcher.is_none());
     }
 
     #[test]

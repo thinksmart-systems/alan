@@ -87,6 +87,31 @@ pub fn render(store: Store) -> View {
             },
         ));
 
+    let scope_key = move || {
+        store
+            .focused()
+            .map(|i| format!("{}|{}", i.key(), i.agent_path()))
+            .unwrap_or_default()
+    };
+
+    let scoped_frames = move || {
+        let prefix = scope_key();
+        frames()
+            .into_iter()
+            .map(|f| {
+                let row_key = format!(
+                    "{prefix}|{}|{}|{}|{}|{}",
+                    f.index,
+                    f.kind.tag(),
+                    f.label,
+                    f.summary,
+                    f.body.len()
+                );
+                (row_key, f)
+            })
+            .collect::<Vec<_>>()
+    };
+
     let body = column()
         .gap(px(12.0))
         .py(px(22.0))
@@ -107,13 +132,14 @@ pub fn render(store: Store) -> View {
             },
         ))
         .child(column().gap(px(0.0)).child(each(
-            frames,
-            |f: &TapeFrame| (f.index, f.summary.len()),
-            move |frame, idx| {
+            scoped_frames,
+            |(row_key, _): &(String, TapeFrame)| row_key.clone(),
+            move |item, idx| {
+                let (_, frame) = item.get();
                 column()
                     .gap(px(0.0))
                     .child(when(move || idx.get() > 0, hairline))
-                    .child(frame_row(frame.get(), expanded))
+                    .child(frame_row(frame, expanded))
             },
         )));
 

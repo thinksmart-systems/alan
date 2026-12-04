@@ -127,7 +127,7 @@ pub fn App() -> impl IntoElement {
         }
     }
     if let Some(dir) = LAUNCH_OPEN.get() {
-        store.open_project(dir.clone(), LaunchMode::Resume, Posture::Governed);
+        store.open_project(dir.clone(), LaunchMode::Fresh, Posture::Governed);
     }
     if let Some(stage) = LAUNCH_STAGE.get().copied() {
         store.stage_tab.set(stage);
@@ -139,11 +139,20 @@ pub fn App() -> impl IntoElement {
     if let Some(tab) = LAUNCH_SETTINGS.get().copied() {
         store.open_settings_tab(tab);
     }
+    let last_fs_focus = signal::<Option<String>>(None);
     effect(move || {
+        let cur_focus = store.focus.get();
+        let focus_changed = last_fs_focus.with_untracked(|prev| *prev != cur_focus);
+        if focus_changed {
+            last_fs_focus.set(cur_focus.clone());
+            store.fs_entries.set(Vec::new());
+            store.fs_preview.set(None);
+            store.fs_path.set("/".into());
+        }
         if store.drawer_tab.get() == state::DrawerTab::Files
             && store.xray_open.get()
-            && store.focus.get().is_some()
-            && store.fs_entries.with_untracked(Vec::is_empty)
+            && cur_focus.is_some()
+            && (focus_changed || store.fs_entries.with_untracked(Vec::is_empty))
         {
             let p = store.fs_path.get_untracked();
             store.browse_fs(p);
@@ -376,23 +385,7 @@ fn open_prompt_modal(store: Store) -> View {
                     .child(
                         segmented_bar()
                             .child(segment(
-                                "Resume",
-                                move || {
-                                    store
-                                        .open_prompt
-                                        .get()
-                                        .is_some_and(|(_, m, _)| m == LaunchMode::Resume)
-                                },
-                                move || {
-                                    store.open_prompt.update(|opt| {
-                                        if let Some((_, m, _)) = opt {
-                                            *m = LaunchMode::Resume;
-                                        }
-                                    });
-                                },
-                            ))
-                            .child(segment(
-                                "Fresh",
+                                "Standard",
                                 move || {
                                     store
                                         .open_prompt
@@ -406,6 +399,22 @@ fn open_prompt_modal(store: Store) -> View {
                                         }
                                     });
                                 },
+                            ))
+                            .child(segment(
+                                "Ephemeral",
+                                move || {
+                                    store
+                                        .open_prompt
+                                        .get()
+                                        .is_some_and(|(_, m, _)| m == LaunchMode::Ephemeral)
+                                },
+                                move || {
+                                    store.open_prompt.update(|opt| {
+                                        if let Some((_, m, _)) = opt {
+                                            *m = LaunchMode::Ephemeral;
+                                        }
+                                    });
+                                },
                             )),
                     )
                     .child(view().flex_1())
@@ -414,8 +423,8 @@ fn open_prompt_modal(store: Store) -> View {
                             .open_prompt
                             .get()
                             .map(|(_, m, _)| match m {
-                                LaunchMode::Resume => "resume latest checkpoint",
-                                LaunchMode::Fresh => "new clean session",
+                                LaunchMode::Fresh => "new project-scoped session",
+                                LaunchMode::Ephemeral => "scratch ephemeral session",
                             })
                             .unwrap_or_default()
                     })),

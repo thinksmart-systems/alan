@@ -398,6 +398,7 @@ dependencies = [
  "textwrap",
  "tokio",
  "tracing",
+ "unicode-segmentation",
  "unicode-width",
  "vt100",
 ]

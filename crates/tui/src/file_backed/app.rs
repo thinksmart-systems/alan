@@ -635,7 +635,11 @@ impl FileBackedApp {
             }
             // Readline semantics: a non-empty draft is cleared first, even while
             // running; only Ctrl+C on an empty draft stops the run.
-            if !self.composer.text().is_empty() && self.confirmation.is_none() && !from_modal {
+            if !self.composer.text().is_empty()
+                && self.confirmation.is_none()
+                && self.form.is_none()
+                && !from_modal
+            {
                 self.composer.set_text("");
                 self.input_intent = InputIntent::Agent;
                 self.completion = None;

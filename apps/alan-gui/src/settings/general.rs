@@ -93,14 +93,14 @@ pub fn render(store: Store) -> View {
             "Default launch behavior when opening a project folder",
             segmented_bar()
                 .child(segment(
-                    "Resume",
-                    move || store.default_mode.get() == LaunchMode::Resume,
-                    move || store.default_mode.set(LaunchMode::Resume),
-                ))
-                .child(segment(
-                    "Fresh",
+                    "Standard",
                     move || store.default_mode.get() == LaunchMode::Fresh,
                     move || store.default_mode.set(LaunchMode::Fresh),
+                ))
+                .child(segment(
+                    "Ephemeral",
+                    move || store.default_mode.get() == LaunchMode::Ephemeral,
+                    move || store.default_mode.set(LaunchMode::Ephemeral),
                 )),
         ))
         .child(hairline())

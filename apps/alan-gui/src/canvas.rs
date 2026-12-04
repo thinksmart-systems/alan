@@ -7,8 +7,8 @@ use nsh_core::prelude::*;
 
 use crate::components::{
     BtnSize, DISPLAY, Tone, body, button, button_sized, caption, card, column, divider_h,
-    divider_v_short, floating, ink, mono, path, raised, row, segment, segmented_bar, small, status,
-    sunken,
+    divider_v_short, floating, hexa, ink, mono, path, raised, row, segment, segmented_bar, small,
+    status, sunken,
 };
 use crate::model::{
     ActionReceipt, Activity, Message, PlanStep, ProcessNode, RequestKind, Role, is_reject,
@@ -203,6 +203,14 @@ fn header(store: Store) -> View {
             },
             move || button("Stop  ⌘.", Tone::Danger, move || store.interrupt()),
         ))
+        .child(when(
+            move || {
+                store
+                    .focused()
+                    .is_some_and(|i| i.snap.queue_paused && i.snap.activity != Activity::Running)
+            },
+            move || button("Continue", Tone::Primary, move || store.continue_queue()),
+        ))
         .child(button("Terminal", Tone::Plain, move || store.copy_attach()))
         .child(button(
             move || {
@@ -236,22 +244,53 @@ fn header(store: Store) -> View {
 
 fn conversation(store: Store) -> View {
     let end = element_ref();
+    let at_bottom = signal(true);
+    let last_seen = std::rc::Rc::new(std::cell::RefCell::new(
+        None::<(String, usize, usize, usize)>,
+    ));
     effect(move || {
-        let _ = store
-            .focused()
-            .map(|i| (i.snap.messages.len(), i.live.len(), i.snap.actions.len()));
-        end.scroll_to_end(false);
+        let cur = store.focused().map(|i| {
+            (
+                i.key().to_string(),
+                i.snap.messages.len(),
+                i.live.len(),
+                i.snap.actions.len(),
+            )
+        });
+        let Some(cur) = cur else {
+            *last_seen.borrow_mut() = None;
+            return;
+        };
+        let mut prev = last_seen.borrow_mut();
+        let focus_changed = prev.as_ref().is_none_or(|p| p.0 != cur.0);
+        let content_grew = prev
+            .as_ref()
+            .is_some_and(|p| p.1 != cur.1 || p.2 != cur.2 || p.3 != cur.3);
+        *prev = Some(cur);
+        drop(prev);
+        if focus_changed {
+            at_bottom.set(true);
+            end.scroll_to_end(false);
+        } else if content_grew && at_bottom.get_untracked() {
+            end.scroll_to_end(false);
+        }
     });
     view().flex().flex_col().flex_1().min_h(px(0.0)).child(
         scroll()
             .element_ref(&end)
             .flex_1()
             .min_h(px(0.0))
+            .on_scroll(move |ev: &nsh_core::element::ScrollEvent| {
+                let near_bottom =
+                    ev.offset.y.0 + ev.size.height.0 + 48.0 >= ev.content_size.height.0;
+                at_bottom.set(near_bottom);
+            })
             .child(reading(
                 column()
                     .gap(px(18.0))
                     .py(px(28.0))
                     .child(lost_banner(store))
+                    .child(notice_banner(store))
                     .child(plan(store))
                     .child(process_receipts(store))
                     .child(transcript(store)),
@@ -334,6 +373,67 @@ fn lost_banner(store: Store) -> View {
                     if let Some(key) = store.focus.get_untracked() {
                         store.reattach(&key);
                     }
+                }))
+        },
+    ))
+}
+
+fn notice_banner(store: Store) -> View {
+    view().child(when(
+        move || store.focused().and_then(|i| i.snap.notice).is_some(),
+        move || {
+            let is_error = move || {
+                store
+                    .focused()
+                    .and_then(|i| i.snap.notice)
+                    .is_some_and(|n| n.is_error)
+            };
+            card()
+                .border_color(move || {
+                    if is_error() {
+                        ink::danger()
+                    } else {
+                        ink::wait()
+                    }
+                })
+                .bg(move || {
+                    if is_error() {
+                        hexa(0xa8321e10)
+                    } else {
+                        hexa(0xb26b0010)
+                    }
+                })
+                .gap(px(4.0))
+                .p(px(12.0))
+                .child(
+                    row()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || {
+                                store
+                                    .focused()
+                                    .and_then(|i| i.snap.notice)
+                                    .map(|n| n.kind.to_uppercase())
+                                    .unwrap_or_default()
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                if is_error() {
+                                    ink::danger()
+                                } else {
+                                    ink::wait()
+                                }
+                            }),
+                        )
+                        .child(view().flex_1()),
+                )
+                .child(body(move || {
+                    store
+                        .focused()
+                        .and_then(|i| i.snap.notice)
+                        .map(|n| n.message)
+                        .unwrap_or_default()
                 }))
         },
     ))
