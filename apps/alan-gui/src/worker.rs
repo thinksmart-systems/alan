@@ -25,11 +25,15 @@ pub type Key = String;
 
 #[derive(Debug)]
 pub enum Intent {
-    Attach(Candidate),
+    Attach {
+        candidate: Candidate,
+        epoch: u64,
+    },
     Detach(Key),
     FocusAgent {
         key: Key,
         agent: String,
+        epoch: u64,
     },
     Browse {
         key: Key,
@@ -60,15 +64,24 @@ pub enum Intent {
 
 #[derive(Debug)]
 pub enum Update {
-    Attaching(Key),
+    Attaching {
+        key: Key,
+        epoch: u64,
+    },
     Live {
         key: Key,
         agent: String,
+        epoch: u64,
     },
-    Snapshot(Key, Box<Snapshot>),
+    Snapshot {
+        key: Key,
+        epoch: u64,
+        snap: Box<Snapshot>,
+    },
     Output {
         key: Key,
         agent: String,
+        epoch: u64,
         text: String,
     },
     FsDir {
@@ -131,13 +144,13 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
     let mut sessions: HashMap<Key, (Commands, tokio::task::JoinHandle<()>)> = HashMap::new();
     while let Some(intent) = intents.recv().await {
         match intent {
-            Intent::Attach(candidate) => {
+            Intent::Attach { candidate, epoch } => {
                 let key = candidate.status.boot_id.clone();
                 if sessions.get(&key).is_some_and(|(_, h)| !h.is_finished()) {
                     continue;
                 }
                 let (tx, rx) = mpsc::unbounded_channel();
-                let handle = tokio::spawn(instance(candidate, rx, updates.clone()));
+                let handle = tokio::spawn(instance(candidate, epoch, rx, updates.clone()));
                 sessions.insert(key, (tx, handle));
             }
             Intent::Detach(key) => {
@@ -186,11 +199,16 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
 /// Supervises one attachment; reconnects only while the same boot is listed.
 async fn instance(
     candidate: Candidate,
+    initial_epoch: u64,
     mut commands: mpsc::UnboundedReceiver<Intent>,
     updates: mpsc::UnboundedSender<Update>,
 ) {
     let key = candidate.status.boot_id.clone();
-    let _ = updates.send(Update::Attaching(key.clone()));
+    let mut epoch = initial_epoch;
+    let _ = updates.send(Update::Attaching {
+        key: key.clone(),
+        epoch,
+    });
     let session = match attach(&candidate).await {
         Ok(session) => session,
         Err(err) => {
@@ -213,11 +231,15 @@ async fn instance(
                 return;
             }
         };
+        if target_agent.as_deref() == Some(root_agent.as_str()) {
+            target_agent = None;
+        }
         let active = target_agent.clone().unwrap_or(root_agent);
         let reason = match follow(
             &key,
             &session,
             &active,
+            &mut epoch,
             &mut target_agent,
             &mut commands,
             &updates,
@@ -251,13 +273,16 @@ async fn follow(
     key: &str,
     session: &Session,
     agent: &str,
+    epoch: &mut u64,
     next_agent: &mut Option<String>,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> Follow {
+    let cur_epoch = *epoch;
     let _ = updates.send(Update::Live {
         key: key.to_string(),
         agent: agent.to_string(),
+        epoch: cur_epoch,
     });
     let dirty = std::sync::Arc::new(Notify::new());
     let mut tails = Vec::new();
@@ -271,17 +296,23 @@ async fn follow(
     tails.push(tokio::spawn(output_tail(
         session.clone(),
         agent.to_string(),
+        cur_epoch,
         key.to_string(),
         updates.clone(),
     )));
     let _tail_guard = AbortOnDrop(tails);
-    refresh_loop(key, session, agent, next_agent, &dirty, commands, updates).await
+    refresh_loop(
+        key, session, agent, epoch, next_agent, &dirty, commands, updates,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn refresh_loop(
     key: &str,
     session: &Session,
     agent: &str,
+    epoch: &mut u64,
     next_agent: &mut Option<String>,
     dirty: &Notify,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
@@ -301,7 +332,11 @@ async fn refresh_loop(
         match session.snapshot(agent).await {
             Ok(snapshot) if last.as_ref() != Some(&snapshot) => {
                 last = Some(snapshot.clone());
-                let _ = updates.send(Update::Snapshot(key.to_string(), Box::new(snapshot)));
+                let _ = updates.send(Update::Snapshot {
+                    key: key.to_string(),
+                    epoch: *epoch,
+                    snap: Box::new(snapshot),
+                });
             }
             Ok(_) => {}
             Err(err) => return Follow::Lost(format!("{err:#}")),
@@ -314,7 +349,8 @@ async fn refresh_loop(
                     return Follow::Lost("detached".into());
                 };
                 match command {
-                    Intent::FocusAgent { agent: target, .. } => {
+                    Intent::FocusAgent { agent: target, epoch: next_epoch, .. } => {
+                        *epoch = next_epoch;
                         *next_agent = Some(target);
                         return Follow::AgentChanged;
                     }
@@ -482,6 +518,7 @@ async fn hint_tail(session: Session, path: String, dirty: std::sync::Arc<Notify>
 async fn output_tail(
     session: Session,
     agent: String,
+    epoch: u64,
     key: String,
     updates: mpsc::UnboundedSender<Update>,
 ) {
@@ -503,6 +540,7 @@ async fn output_tail(
                 .send(Update::Output {
                     key: key.clone(),
                     agent: agent.clone(),
+                    epoch,
                     text,
                 })
                 .is_err()

@@ -56,6 +56,7 @@ pub enum Link {
 pub struct Instance {
     pub candidate: Candidate,
     pub agent: Option<String>,
+    pub focus_epoch: u64,
     pub link: Link,
     pub snap: Snapshot,
     /// Assistant text streamed since the last Tape commit.
@@ -84,6 +85,65 @@ impl Instance {
     /// True when `self.snap` belongs to the currently selected Agent Process.
     pub fn snap_current(&self) -> bool {
         !self.snap.agent.is_empty() && self.snap.agent == self.agent_path()
+    }
+
+    pub fn begin_reattach(&mut self) -> u64 {
+        self.focus_epoch += 1;
+        self.agent = None;
+        self.live.clear();
+        self.focus_epoch
+    }
+
+    pub fn select_agent(&mut self, agent: String) -> Option<u64> {
+        if self.agent.as_deref() == Some(agent.as_str()) {
+            return None;
+        }
+        self.focus_epoch += 1;
+        self.agent = Some(agent);
+        self.live.clear();
+        Some(self.focus_epoch)
+    }
+
+    pub fn apply_attaching(&mut self, epoch: u64) {
+        if epoch == self.focus_epoch {
+            self.link = Link::Attaching;
+            self.agent = None;
+            self.live.clear();
+        }
+    }
+
+    pub fn apply_live(&mut self, agent: String, epoch: u64) -> bool {
+        if epoch != self.focus_epoch {
+            return false;
+        }
+        self.link = Link::Live;
+        self.agent = Some(agent);
+        true
+    }
+
+    pub fn apply_snapshot(&mut self, snap: Snapshot, epoch: u64) {
+        if epoch != self.focus_epoch {
+            return;
+        }
+        if let Some(wanted) = self.agent.as_deref()
+            && !snap.agent.is_empty()
+            && snap.agent != wanted
+        {
+            return;
+        }
+        if snap.agent != self.snap.agent
+            || snap.messages != self.snap.messages
+            || snap.activity != Activity::Running
+        {
+            self.live.clear();
+        }
+        self.snap = snap;
+    }
+
+    pub fn apply_output(&mut self, agent: &str, text: &str, epoch: u64) {
+        if epoch == self.focus_epoch && self.snap_current() && self.snap.agent == agent {
+            self.live.push_str(text);
+        }
     }
 
     pub fn state_text(&self) -> String {
@@ -267,11 +327,17 @@ impl Store {
         let key = candidate.status.boot_id.clone();
         self.candidates
             .update(|list| list.retain(|c| c.status.boot_id != key));
+        let mut attach_epoch = None;
         self.instances.update(|list| {
-            if !list.iter().any(|i| i.key() == key) {
+            if let Some(existing) = list.iter_mut().find(|i| i.key() == key) {
+                if matches!(existing.link, Link::Lost(_)) {
+                    attach_epoch = Some(existing.begin_reattach());
+                }
+            } else {
                 list.push(Instance {
                     candidate: candidate.clone(),
                     agent: None,
+                    focus_epoch: 0,
                     link: Link::Attaching,
                     snap: Snapshot::default(),
                     live: String::new(),
@@ -280,10 +346,13 @@ impl Store {
                     project_dir: None,
                     posture: String::new(),
                 });
+                attach_epoch = Some(0);
             }
         });
         self.focus.set(Some(key));
-        self.send(Intent::Attach(candidate));
+        if let Some(epoch) = attach_epoch {
+            self.send(Intent::Attach { candidate, epoch });
+        }
     }
 
     /// Pick a project directory via the native macOS folder sheet, then prompt
@@ -339,11 +408,17 @@ impl Store {
         });
         self.candidates
             .update(|list| list.retain(|c| c.status.boot_id != key));
+        let mut attach_epoch = None;
         self.instances.update(|list| {
-            if !list.iter().any(|i| i.key() == key) {
+            if let Some(existing) = list.iter_mut().find(|i| i.key() == key) {
+                if matches!(existing.link, Link::Lost(_)) {
+                    attach_epoch = Some(existing.begin_reattach());
+                }
+            } else {
                 list.push(Instance {
                     candidate: candidate.clone(),
                     agent: None,
+                    focus_epoch: 0,
                     link: Link::Attaching,
                     snap: Snapshot::default(),
                     live: String::new(),
@@ -352,21 +427,26 @@ impl Store {
                     project_dir: Some(dir),
                     posture,
                 });
+                attach_epoch = Some(0);
             }
         });
         self.focus.set(Some(key));
-        self.send(Intent::Attach(candidate));
+        if let Some(epoch) = attach_epoch {
+            self.send(Intent::Attach { candidate, epoch });
+        }
         self.toast.set(Some((format!("{name} ready"), true)));
     }
 
     pub fn reattach(&self, key: &str) {
-        let candidate = self.instances.with_untracked(|l| {
-            l.iter()
-                .find(|i| i.key() == key)
-                .map(|i| i.candidate.clone())
+        let mut attach = None;
+        self.instances.update(|list| {
+            if let Some(existing) = list.iter_mut().find(|i| i.key() == key) {
+                let epoch = existing.begin_reattach();
+                attach = Some((existing.candidate.clone(), epoch));
+            }
         });
-        if let Some(candidate) = candidate {
-            self.send(Intent::Attach(candidate));
+        if let Some((candidate, epoch)) = attach {
+            self.send(Intent::Attach { candidate, epoch });
         }
     }
 
@@ -497,18 +577,13 @@ impl Store {
 
     pub fn focus_agent(&self, key: &str, agent: String) {
         self.focus.set(Some(key.to_string()));
-        let mut changed = false;
-        self.edit(key, |i| {
-            if i.agent.as_deref() != Some(agent.as_str()) {
-                i.agent = Some(agent.clone());
-                i.live.clear();
-                changed = true;
-            }
-        });
-        if changed {
+        let mut next_epoch = None;
+        self.edit(key, |i| next_epoch = i.select_agent(agent.clone()));
+        if let Some(epoch) = next_epoch {
             self.send(Intent::FocusAgent {
                 key: key.to_string(),
                 agent,
+                epoch,
             });
         }
     }
@@ -771,19 +846,12 @@ impl Store {
 
     fn apply(&self, update: Update) {
         match update {
-            Update::Attaching(key) => self.edit(&key, |i| {
-                i.link = Link::Attaching;
-                i.agent = None;
-                i.live.clear();
-            }),
-            Update::Live { key, agent } => {
-                self.edit(&key, |i| {
-                    i.link = Link::Live;
-                    if i.agent.is_none() {
-                        i.agent = Some(agent);
-                    }
-                });
-                if self.drawer_tab.get_untracked() == DrawerTab::Files
+            Update::Attaching { key, epoch } => self.edit(&key, |i| i.apply_attaching(epoch)),
+            Update::Live { key, agent, epoch } => {
+                let mut accepted = false;
+                self.edit(&key, |i| accepted = i.apply_live(agent, epoch));
+                if accepted
+                    && self.drawer_tab.get_untracked() == DrawerTab::Files
                     && self.xray_open.get_untracked()
                     && self.focus.get_untracked().as_deref() == Some(key.as_str())
                 {
@@ -791,26 +859,15 @@ impl Store {
                     self.send(Intent::Browse { key, path });
                 }
             }
-            Update::Snapshot(key, snap) => self.edit(&key, |i| {
-                if let Some(wanted) = i.agent.as_deref()
-                    && !snap.agent.is_empty()
-                    && snap.agent != wanted
-                {
-                    return;
-                }
-                if snap.agent != i.snap.agent
-                    || snap.messages != i.snap.messages
-                    || snap.activity != Activity::Running
-                {
-                    i.live.clear();
-                }
-                i.snap = *snap;
-            }),
-            Update::Output { key, agent, text } => self.edit(&key, |i| {
-                if i.snap_current() && i.snap.agent == agent {
-                    i.live.push_str(&text);
-                }
-            }),
+            Update::Snapshot { key, epoch, snap } => {
+                self.edit(&key, |i| i.apply_snapshot(*snap, epoch))
+            }
+            Update::Output {
+                key,
+                agent,
+                epoch,
+                text,
+            } => self.edit(&key, |i| i.apply_output(&agent, &text, epoch)),
             Update::FsDir { key, path, entries } => {
                 if self.focus.get_untracked().as_deref() == Some(key.as_str()) {
                     self.fs_path.set(path);
@@ -912,6 +969,7 @@ mod tests {
                 },
             },
             agent: Some("/agent/7".into()),
+            focus_epoch: 0,
             link,
             snap,
             live: String::new(),
@@ -973,6 +1031,70 @@ mod tests {
         let attention = collect_attention(&[switching]);
         assert_eq!(attention.len(), 1);
         assert_eq!(attention[0].agent, "/agent/9");
+    }
+
+    #[test]
+    fn root_replacement_at_same_epoch_advances_selected_agent_and_snapshot() {
+        let mut inst = instance("aaaaaaaa-1", Link::Live, 1);
+        assert!(inst.apply_live("/agent/8".into(), 0));
+        assert_eq!(inst.agent.as_deref(), Some("/agent/8"));
+        assert!(!inst.snap_current());
+        assert_eq!(inst.state_text(), "switching");
+        assert!(collect_attention(std::slice::from_ref(&inst)).is_empty());
+
+        inst.apply_output("/agent/7", "stale", 0);
+        assert!(inst.live.is_empty());
+
+        let mut replacement = Snapshot {
+            agent: "/agent/8".into(),
+            activity: Activity::Running,
+            ..Snapshot::default()
+        };
+        replacement.requests.push(PendingRequest::from_files(
+            "r0",
+            "confirmation",
+            "Approve replacement",
+            "{}",
+        ));
+        inst.apply_snapshot(replacement, 0);
+        assert!(inst.snap_current());
+        inst.apply_output("/agent/8", "live ok", 0);
+        assert_eq!(inst.live, "live ok");
+        let attention = collect_attention(&[inst]);
+        assert_eq!(attention.len(), 1);
+        assert_eq!(attention[0].agent, "/agent/8");
+    }
+
+    #[test]
+    fn stale_epoch_updates_are_ignored_after_rapid_agent_switch() {
+        let mut inst = instance("aaaaaaaa-1", Link::Live, 0);
+        assert_eq!(inst.select_agent("/agent/8".into()), Some(1));
+        assert_eq!(inst.select_agent("/agent/9".into()), Some(2));
+
+        assert!(!inst.apply_live("/agent/8".into(), 1));
+        assert_eq!(inst.agent.as_deref(), Some("/agent/9"));
+        inst.apply_snapshot(
+            Snapshot {
+                agent: "/agent/8".into(),
+                ..Snapshot::default()
+            },
+            1,
+        );
+        assert_eq!(inst.snap.agent, "/agent/7");
+
+        assert!(inst.apply_live("/agent/9".into(), 2));
+        inst.apply_snapshot(
+            Snapshot {
+                agent: "/agent/9".into(),
+                activity: Activity::Running,
+                ..Snapshot::default()
+            },
+            2,
+        );
+        inst.apply_output("/agent/8", "stale", 1);
+        inst.apply_output("/agent/9", "fresh", 2);
+        assert_eq!(inst.snap.agent, "/agent/9");
+        assert_eq!(inst.live, "fresh");
     }
 
     #[test]
