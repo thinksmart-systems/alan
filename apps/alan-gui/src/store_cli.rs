@@ -117,6 +117,7 @@ impl Store {
         scope: String,
         persistence: String,
         write_mode: String,
+        on_success: impl FnOnce() + 'static,
     ) {
         let store = *self;
         store.cli_busy.set(true);
@@ -140,6 +141,7 @@ impl Store {
                                 p.streams = report.streams.clone();
                             }
                         });
+                        on_success();
                         store.workstream_form_open.set(false);
                         store
                             .toast

@@ -590,3 +590,156 @@ async fn worktree_isolation_narrows_mounts_emits_merge_handoff_and_commits_ro_ch
     let summary_view = inspect_project_summary(&memory_dir, Some("/mnt/project")).unwrap();
     assert!(summary_view.exists);
 }
+
+#[tokio::test]
+async fn precreated_idle_oneoff_honors_saved_worktree_mode_and_allows_explicit_override() {
+    use crate::runtime::project_workstreams::{
+        WorkstreamPersistence, WorkstreamRecord, WorkstreamState, WorkstreamWriteMode,
+        load_workstream_record, upsert_workstream,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let repo_dir = temp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@alan.dev"],
+        &["config", "user.name", "Alan Test"],
+    ] {
+        Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+    }
+    fs::write(repo_dir.join("README.md"), "# Alan\n").unwrap();
+    for args in [&["add", "README.md"][..], &["commit", "-m", "init"]] {
+        Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+    }
+
+    let projects_root = temp.path().join("projects");
+    let binding = bind_project_dir(&projects_root, &repo_dir, Some("repo-rw".to_string())).unwrap();
+    let store = ProjectWorkstreamStoreRef {
+        projects_root: projects_root.clone(),
+        project_key: binding.project_key.clone(),
+        grant_ref: Some("repo-rw".to_string()),
+    };
+
+    let mut wt_record = WorkstreamRecord::new(
+        "wt-precreated",
+        "Use worktree",
+        WorkstreamPersistence::OneOff,
+    );
+    wt_record.state = WorkstreamState::Idle;
+    wt_record.write_mode = WorkstreamWriteMode::Worktree;
+    upsert_workstream(&projects_root, &binding.project_key, wt_record).unwrap();
+
+    let mut override_record = WorkstreamRecord::new(
+        "wt-overridden",
+        "Override mode",
+        WorkstreamPersistence::OneOff,
+    );
+    override_record.state = WorkstreamState::Idle;
+    override_record.write_mode = WorkstreamWriteMode::Worktree;
+    upsert_workstream(&projects_root, &binding.project_key, override_record).unwrap();
+
+    let git_port = Arc::new(GitWorktreeIsolationPort::new(
+        temp.path().join("wt"),
+        temp.path().join("evidence"),
+    ));
+    git_port.register_grant("repo-rw", &repo_dir, "/mnt/project");
+    let port: Arc<dyn WorkspaceIsolationPort> = git_port;
+    let mut harness = build_isolation_harness(&repo_dir, store, temp.path().join("mem"), port);
+
+    let child_spawn: SubagentSpawnFn = Arc::new(|_runtime, _spec, _resume, _cancel, _emit| {
+        Box::pin(async {
+            Ok(ChildRuntimeResult {
+                status: ChildRuntimeStatus::Completed,
+                process_path: "/proc/77".to_string(),
+                child_run_id: Some("run-77".to_string()),
+                rollout_path: None,
+                output_text: "ok".to_string(),
+                turn_summary: None,
+                structured_output: None,
+                warnings: Vec::new(),
+                error_message: None,
+                pause: None,
+                child_run: None,
+            })
+        })
+    });
+
+    let cancel = CancellationToken::new();
+    let mut emit = |_e: Event| async {};
+
+    // Dispatch without explicit write_mode -> inherits saved `worktree` isolation.
+    let call_saved = NormalizedToolCall {
+        id: "call_saved_wt".to_string(),
+        name: "spawn_subagent".to_string(),
+        arguments: json!({
+            "role": "implementer",
+            "task": "Run with saved isolation",
+            "stream_name": "wt-precreated",
+            "host_mounts": [{"grant": "repo-rw", "target": "/mnt/project", "access": "read_write"}]
+        }),
+    };
+    handle_spawn_subagent_with_spawn(
+        runtime_of(&mut harness),
+        true,
+        &call_saved,
+        &call_saved.arguments,
+        &cancel,
+        &cancel,
+        &mut emit,
+        Arc::clone(&child_spawn),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last_payload(&harness.machine, "call_saved_wt")["write_mode"],
+        "worktree"
+    );
+    let saved_rec = load_workstream_record(&projects_root, &binding.project_key, "wt-precreated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_rec.write_mode, WorkstreamWriteMode::Worktree);
+    assert!(saved_rec.worktree_ref.is_some());
+
+    // Explicit `write_mode: "shared_queue"` overrides saved `worktree`.
+    let call_override = NormalizedToolCall {
+        id: "call_override_sq".to_string(),
+        name: "spawn_subagent".to_string(),
+        arguments: json!({
+            "role": "implementer",
+            "task": "Run with override",
+            "stream_name": "wt-overridden",
+            "write_mode": "shared_queue",
+            "host_mounts": [{"grant": "repo-rw", "target": "/mnt/project", "access": "read_write"}]
+        }),
+    };
+    handle_spawn_subagent_with_spawn(
+        runtime_of(&mut harness),
+        true,
+        &call_override,
+        &call_override.arguments,
+        &cancel,
+        &cancel,
+        &mut emit,
+        child_spawn,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last_payload(&harness.machine, "call_override_sq")["write_mode"],
+        "shared_queue"
+    );
+    let overridden_rec =
+        load_workstream_record(&projects_root, &binding.project_key, "wt-overridden")
+            .unwrap()
+            .unwrap();
+    assert_eq!(overridden_rec.write_mode, WorkstreamWriteMode::SharedQueue);
+}

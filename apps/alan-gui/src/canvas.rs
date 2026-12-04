@@ -145,6 +145,9 @@ fn sleeping_project_stage(store: Store) -> View {
     let ws_write_mode = signal("read-only");
 
     let submit_ws = move || {
+        if store.cli_busy.get_untracked() {
+            return;
+        }
         let Some(p) = store.focused_project() else {
             return;
         };
@@ -156,15 +159,23 @@ fn sleeping_project_stage(store: Store) -> View {
                 .set(Some(("Enter workstream name and scope".into(), false)));
             return;
         }
+        let submitted_name = name.clone();
+        let submitted_scope = scope.clone();
         store.create_workstream(
             p.canonical_root_path,
             name,
             scope,
             ws_persist.get_untracked().to_string(),
             ws_write_mode.get_untracked().to_string(),
+            move || {
+                if ws_name.get_untracked() == submitted_name {
+                    ws_name.set(String::new());
+                }
+                if ws_scope.get_untracked() == submitted_scope {
+                    ws_scope.set(String::new());
+                }
+            },
         );
-        ws_name.set(String::new());
-        ws_scope.set(String::new());
     };
 
     let streams_for_project = move || {
