@@ -19,7 +19,8 @@ pub fn render(store: Store) -> View {
     let resolved_text = resolved_cli
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| {
-            "Not found (bundle Alan.app/Contents/MacOS/alan or run scripts/install-app.sh)".into()
+            "Not found (bundle Alan.app/Contents/Resources/bin/alan or run scripts/install-app.sh)"
+                .into()
         });
 
     let local_bin = std::env::var_os("HOME")

@@ -64,7 +64,7 @@ fi
 
 DEST_APP="$APP_DIR/Alan.app"
 DEST_BIN="$BIN_DIR/alan"
-CLI_IN_APP="$DEST_APP/Contents/MacOS/alan"
+CLI_IN_APP="$DEST_APP/Contents/Resources/bin/alan"
 
 echo "Alan.app dual-mode installer (repo=$REPO)"
 echo "  app target: $DEST_APP"
@@ -84,7 +84,7 @@ if [ "$USE_LOCAL" = "1" ]; then
   ALAN_BUILD_PROFILE="$BUILD_PROFILE" "$SCRIPT_DIR/assemble-macos-app.sh"
 fi
 
-if [ ! -x "$BUNDLE_SRC/Contents/MacOS/Alan" ] || [ ! -x "$BUNDLE_SRC/Contents/MacOS/alan" ]; then
+if [ ! -x "$BUNDLE_SRC/Contents/MacOS/Alan" ] || [ ! -x "$BUNDLE_SRC/Contents/Resources/bin/alan" ]; then
   echo "error: Alan.app bundle missing GUI/CLI binaries at $BUNDLE_SRC" >&2
   echo "hint: pass --local to build from source or --bundle <path-to-Alan.app>." >&2
   exit 1

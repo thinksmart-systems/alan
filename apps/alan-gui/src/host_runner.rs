@@ -1,8 +1,8 @@
 //! App-first per-project `alan host serve` lifecycle manager.
 //!
 //! Each project opened in Alan.app spawns an isolated `alan host serve` child
-//! process using the bundled `alan` binary (`Alan.app/Contents/MacOS/alan` or
-//! dev/PATH fallback). Closing its stdin pipe triggers graceful checkpoint &
+//! process using the bundled `alan` binary (`Alan.app/Contents/Resources/bin/alan`
+//! or dev/PATH fallback). Closing its stdin pipe triggers graceful checkpoint &
 //! shutdown; externally started terminal instances are never owned or stopped.
 
 use std::io::{BufRead, BufReader};
@@ -62,14 +62,25 @@ struct InstanceReady {
     trust_posture: String,
 }
 
-/// Locate the official `alan` binary bundled alongside Alan.app (or dev/PATH).
+/// Locate the official `alan` binary bundled inside Alan.app (or dev/PATH).
 pub fn resolve_alan_bin() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("alan");
-        if is_executable(&sibling) {
-            return Some(sibling);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bundled) = exe
+            .parent()
+            .and_then(|dir| dir.parent())
+            .map(|contents| contents.join("Resources/bin/alan"))
+            && is_executable(&bundled)
+        {
+            return Some(bundled);
+        }
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("alan");
+            // Guard against matching `Contents/MacOS/Alan` on case-insensitive APFS.
+            let same_binary =
+                std::fs::canonicalize(&sibling).ok() == std::fs::canonicalize(&exe).ok();
+            if !same_binary && is_executable(&sibling) {
+                return Some(sibling);
+            }
         }
     }
     if let Some(explicit) = std::env::var_os("ALAN_BIN").map(PathBuf::from)
