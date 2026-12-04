@@ -1,18 +1,19 @@
-//! Design primitives: Teenage Engineering Field System (`TP-7` / `TX-6` / `OP-1`
-//! Silver + `OP-XY` / `TP-7` Matte Black) machined geometry, micro-bevels,
-//! flat keycaps, TE Signal Orange focal accents, and black OLED telemetry windows.
+//! Design primitives: Modern CNC Anodized Aluminum & Obsidian (`Field Silver` / `Field Black`)
+//! with two switchable typography & accent editions:
+//! - `StyleEdition::Field` (default): `SF Mono` technical chrome + `SF Pro` copy + TE Signal Orange focal key
+//! - `StyleEdition::Swiss`: `SF Pro` UI + `SF Mono` machine facts + Alanworks Klein Blue jewel + Leica monochrome primary key
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use nsh_core::prelude::*;
 
-use crate::state::ThemeMode;
+use crate::state::{StyleEdition, ThemeMode};
 use crate::tactile::{Click, play};
 
-pub const MONO: &str = "Go Mono";
-pub const DISPLAY: &str = "League Gothic";
+pub const MONO: &str = "monospace";
 
 static DARK_MODE: AtomicBool = AtomicBool::new(false);
+static STYLE_EDITION: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_theme_mode(mode: ThemeMode) {
     DARK_MODE.store(mode == ThemeMode::Dark, Ordering::Relaxed);
@@ -20,6 +21,42 @@ pub fn set_theme_mode(mode: ThemeMode) {
 
 pub fn is_dark() -> bool {
     DARK_MODE.load(Ordering::Relaxed)
+}
+
+pub fn set_style_edition(style: StyleEdition) {
+    let v = match style {
+        StyleEdition::Field => 0,
+        StyleEdition::Swiss => 1,
+    };
+    STYLE_EDITION.store(v, Ordering::Relaxed);
+}
+
+pub fn style_edition() -> StyleEdition {
+    match STYLE_EDITION.load(Ordering::Relaxed) {
+        1 => StyleEdition::Swiss,
+        _ => StyleEdition::Field,
+    }
+}
+
+pub fn parse_style_edition(raw: &str) -> StyleEdition {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "swiss" | "a" | "klein" => StyleEdition::Swiss,
+        _ => StyleEdition::Field,
+    }
+}
+
+pub fn chrome_font() -> Option<&'static str> {
+    match style_edition() {
+        StyleEdition::Field => Some(MONO),
+        StyleEdition::Swiss => None,
+    }
+}
+
+pub fn apply_font(t: Text, family: Option<&'static str>) -> Text {
+    match family {
+        Some(f) => t.font_family(f),
+        None => t,
+    }
 }
 
 pub fn hex(rgb: u32) -> Hsla {
@@ -31,89 +68,136 @@ pub fn hexa(rgba: u32) -> Hsla {
 }
 
 pub mod ink {
-    use super::{Hsla, hex, hexa, is_dark};
+    use super::{Hsla, StyleEdition, hex, hexa, is_dark, style_edition};
 
     pub fn window() -> Hsla {
-        hex(if is_dark() { 0x17181a } else { 0xefefef })
+        hex(if is_dark() { 0x141416 } else { 0xf1f1ef })
     }
     pub fn sidebar() -> Hsla {
-        hex(if is_dark() { 0x111214 } else { 0xe2e3e5 })
+        hex(if is_dark() { 0x0f0f11 } else { 0xeaeae7 })
     }
     pub fn panel() -> Hsla {
-        hex(if is_dark() { 0x141517 } else { 0xe8e9eb })
+        hex(if is_dark() { 0x101012 } else { 0xeaeae7 })
     }
     pub fn card() -> Hsla {
-        hex(if is_dark() { 0x222428 } else { 0xfbfbfb })
+        hex(if is_dark() { 0x1b1b1e } else { 0xfafaf8 })
     }
     pub fn well() -> Hsla {
-        hex(if is_dark() { 0x0c0d0f } else { 0xd8dadf })
+        hex(if is_dark() { 0x0a0a0c } else { 0xe3e3df })
     }
     pub fn oled_bg() -> Hsla {
-        hex(if is_dark() { 0x070809 } else { 0x0d0e10 })
+        hex(if is_dark() { 0x060607 } else { 0x0c0c0e })
     }
     pub fn oled_fg() -> Hsla {
-        hex(0xf4f5f6)
+        hex(0xf4f4f2)
     }
     pub fn oled_dim() -> Hsla {
-        hex(0x8e929b)
+        hex(0x8c8c87)
     }
     pub fn line() -> Hsla {
-        hexa(if is_dark() { 0xffffff16 } else { 0x0000001c })
+        hexa(if is_dark() { 0xffffff13 } else { 0x00000014 })
     }
     pub fn line_strong() -> Hsla {
-        hexa(if is_dark() { 0xffffff2b } else { 0x00000034 })
+        hexa(if is_dark() { 0xffffff22 } else { 0x00000022 })
     }
     pub fn text() -> Hsla {
-        hex(if is_dark() { 0xeceef0 } else { 0x121315 })
+        hex(if is_dark() { 0xf2f2f0 } else { 0x141413 })
     }
     pub fn muted() -> Hsla {
-        hex(if is_dark() { 0x9a9fa8 } else { 0x55585f })
+        hex(if is_dark() { 0x9a9a95 } else { 0x5f5f5b })
     }
     pub fn faint() -> Hsla {
-        hex(if is_dark() { 0x6b707a } else { 0x7d818a })
+        hex(if is_dark() { 0x686863 } else { 0x8c8c87 })
     }
-    /// TE Signal Orange primary focal accent.
+    /// Edition-aware brand accent: TE Signal Orange (`Field`) or Alan Klein Blue (`Swiss`).
     pub fn klein() -> Hsla {
-        hex(if is_dark() { 0xff570a } else { 0xff4f00 })
+        match (style_edition(), is_dark()) {
+            (StyleEdition::Field, false) => hex(0xf24e1e),
+            (StyleEdition::Field, true) => hex(0xff5722),
+            (StyleEdition::Swiss, false) => hex(0x002fa7),
+            (StyleEdition::Swiss, true) => hex(0x4d7cfe),
+        }
     }
     pub fn klein_wash() -> Hsla {
-        hexa(if is_dark() { 0xff570a24 } else { 0xff4f0016 })
+        match (style_edition(), is_dark()) {
+            (StyleEdition::Field, false) => hexa(0xf24e1e14),
+            (StyleEdition::Field, true) => hexa(0xff572220),
+            (StyleEdition::Swiss, false) => hexa(0x002fa714),
+            (StyleEdition::Swiss, true) => hexa(0x4d7cfe22),
+        }
     }
     pub fn accent_border() -> Hsla {
-        hex(if is_dark() { 0xff7333 } else { 0xd63e00 })
+        match (style_edition(), is_dark()) {
+            (StyleEdition::Field, false) => hex(0xd84315),
+            (StyleEdition::Field, true) => hex(0xd94314),
+            (StyleEdition::Swiss, false) => hex(0x002482),
+            (StyleEdition::Swiss, true) => hex(0x3664e8),
+        }
     }
     pub fn select() -> Hsla {
-        hexa(if is_dark() { 0xffffff14 } else { 0x00000014 })
+        hexa(if is_dark() { 0xffffff10 } else { 0x0000000c })
     }
     pub fn hover() -> Hsla {
-        hexa(if is_dark() { 0xffffff0c } else { 0x0000000b })
+        hexa(if is_dark() { 0xffffff0a } else { 0x00000008 })
     }
     pub fn run() -> Hsla {
         hex(if is_dark() { 0x22c55e } else { 0x16a34a })
     }
     pub fn run_wash() -> Hsla {
-        hexa(if is_dark() { 0x22c55e22 } else { 0x16a34a18 })
+        hexa(if is_dark() { 0x22c55e20 } else { 0x16a34a14 })
     }
     pub fn run_border() -> Hsla {
-        hexa(if is_dark() { 0x22c55e44 } else { 0x16a34a44 })
+        hexa(if is_dark() { 0x22c55e44 } else { 0x16a34a3a })
     }
     pub fn wait() -> Hsla {
         hex(if is_dark() { 0xf59e0b } else { 0xd97706 })
     }
     pub fn warn_wash() -> Hsla {
-        hexa(if is_dark() { 0xf59e0b22 } else { 0xd9770618 })
+        hexa(if is_dark() { 0xf59e0b20 } else { 0xd9770614 })
     }
     pub fn danger() -> Hsla {
         hex(if is_dark() { 0xef4444 } else { 0xdc2626 })
     }
     pub fn danger_wash() -> Hsla {
-        hexa(if is_dark() { 0xef444424 } else { 0xdc262618 })
+        hexa(if is_dark() { 0xef444420 } else { 0xdc262614 })
     }
     pub fn backdrop() -> Hsla {
-        hexa(if is_dark() { 0x00000078 } else { 0x00000038 })
+        hexa(if is_dark() { 0x0000007a } else { 0x00000034 })
     }
     pub fn clear() -> Hsla {
         hexa(0x00000000)
+    }
+}
+
+/// Primary key surface color (`Field`: Signal Orange focal key; `Swiss`: monochrome obsidian/ivory).
+pub fn primary_bg() -> Hsla {
+    match style_edition() {
+        StyleEdition::Field => ink::klein(),
+        StyleEdition::Swiss => hex(if is_dark() { 0xf2f2f0 } else { 0x141413 }),
+    }
+}
+
+/// Primary key text/glyph foreground.
+pub fn primary_fg() -> Hsla {
+    match style_edition() {
+        StyleEdition::Field => hex(0xffffff),
+        StyleEdition::Swiss => hex(if is_dark() { 0x111112 } else { 0xffffff }),
+    }
+}
+
+/// Primary key border hairline.
+pub fn primary_border() -> Hsla {
+    match style_edition() {
+        StyleEdition::Field => ink::accent_border(),
+        StyleEdition::Swiss => hex(if is_dark() { 0xffffff } else { 0x000000 }),
+    }
+}
+
+/// Selection indicator bar (`Field`: monochrome so focal key owns Signal Orange; `Swiss`: Klein Blue jewel).
+pub fn indicator_accent() -> Hsla {
+    match style_edition() {
+        StyleEdition::Field => ink::text(),
+        StyleEdition::Swiss => ink::klein(),
     }
 }
 
@@ -128,103 +212,88 @@ fn layer(x: f32, y: f32, blur: f32, spread: f32, color: u32, inset: bool) -> Box
     }
 }
 
-/// Tight machined hardware contact shadow.
-pub fn raised() -> [BoxShadow; 4] {
+/// Whisper-subtle top CNC rim highlight + ambient contact shadow.
+pub fn raised() -> [BoxShadow; 2] {
     if is_dark() {
         [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffff14, true),
-            layer(0.0, 0.0, 0.0, 0.0, 0x00000000, false),
-            layer(0.0, 1.0, 2.0, 0.0, 0x00000048, false),
-            layer(0.0, 3.0, 8.0, -2.0, 0x00000038, false),
+            layer(0.0, 1.0, 0.0, 0.0, 0xffffff0e, true),
+            layer(0.0, 1.0, 2.0, 0.0, 0x00000038, false),
         ]
     } else {
         [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffffd8, true),
-            layer(0.0, 0.0, 0.0, 0.0, 0x00000000, false),
-            layer(0.0, 1.0, 1.5, 0.0, 0x00000018, false),
-            layer(0.0, 2.5, 6.0, -1.5, 0x00000010, false),
+            layer(0.0, 1.0, 0.0, 0.0, 0xffffff90, true),
+            layer(0.0, 1.0, 2.0, 0.0, 0x0000000e, false),
         ]
     }
 }
 
-/// Floating composer / overlay housing: sharp chassis with tight drop edge.
-pub fn floating() -> [BoxShadow; 4] {
+/// Floating composer / focused surface: calm modern architectural elevation.
+pub fn floating() -> [BoxShadow; 3] {
     if is_dark() {
         [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffff18, true),
-            layer(0.0, 1.0, 0.0, 0.0, 0x00000068, false),
-            layer(0.0, 4.0, 10.0, -2.0, 0x00000050, false),
-            layer(0.0, 12.0, 26.0, -6.0, 0x0000005a, false),
+            layer(0.0, 1.0, 0.0, 0.0, 0xffffff0c, true),
+            layer(0.0, 2.0, 6.0, -1.0, 0x00000040, false),
+            layer(0.0, 10.0, 24.0, -8.0, 0x00000050, false),
         ]
     } else {
         [
-            layer(0.0, 1.0, 0.0, 0.0, 0xfffffff2, true),
-            layer(0.0, 1.0, 0.0, 0.0, 0x00000022, false),
-            layer(0.0, 3.0, 8.0, -2.0, 0x00000016, false),
-            layer(0.0, 10.0, 22.0, -6.0, 0x0000001c, false),
+            layer(0.0, 1.0, 0.0, 0.0, 0xffffffa8, true),
+            layer(0.0, 2.0, 6.0, -1.0, 0x0000000c, false),
+            layer(0.0, 10.0, 24.0, -8.0, 0x00000012, false),
         ]
     }
 }
 
 /// Centered modal / command palette chassis.
-pub fn modal_chassis() -> [BoxShadow; 4] {
+pub fn modal_chassis() -> [BoxShadow; 3] {
     if is_dark() {
         [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffff1a, true),
-            layer(0.0, 1.0, 0.0, 0.0, 0x0000007a, false),
-            layer(0.0, 6.0, 14.0, -2.0, 0x00000060, false),
-            layer(0.0, 20.0, 44.0, -8.0, 0x00000070, false),
+            layer(0.0, 1.0, 0.0, 0.0, 0xffffff10, true),
+            layer(0.0, 6.0, 16.0, -2.0, 0x00000058, false),
+            layer(0.0, 22.0, 48.0, -10.0, 0x0000006e, false),
         ]
     } else {
         [
-            layer(0.0, 1.0, 0.0, 0.0, 0xfffffff4, true),
-            layer(0.0, 1.0, 0.0, 0.0, 0x00000028, false),
-            layer(0.0, 6.0, 14.0, -2.0, 0x0000001c, false),
-            layer(0.0, 20.0, 42.0, -8.0, 0x00000026, false),
+            layer(0.0, 1.0, 0.0, 0.0, 0xffffffb8, true),
+            layer(0.0, 6.0, 16.0, -2.0, 0x00000012, false),
+            layer(0.0, 22.0, 48.0, -10.0, 0x0000001e, false),
         ]
     }
 }
 
-/// Signal Orange focal hardware keycap: tight top specular + bottom lip.
-pub fn primary_keycap() -> [BoxShadow; 4] {
+/// Crisp flat matte hardware key shadow (no plastic 3D skirt).
+pub fn keycap() -> [BoxShadow; 2] {
+    raised()
+}
+
+/// Flat matte primary key shadow.
+pub fn primary_keycap() -> [BoxShadow; 2] {
     [
-        layer(0.0, 1.0, 0.0, 0.0, 0xffffff4a, true),
-        layer(0.0, -1.0, 0.0, 0.0, 0x80200066, true),
-        layer(0.0, 1.5, 0.0, 0.0, 0x80200055, false),
-        layer(0.0, 2.0, 6.0, -1.5, 0xff4f0030, false),
+        layer(0.0, 1.0, 0.0, 0.0, 0xffffff2e, true),
+        layer(0.0, 1.0, 2.0, 0.0, 0x00000024, false),
     ]
 }
 
-/// Recessed machined slot for segmented tracks, inputs, and OLED windows.
-pub fn sunken() -> [BoxShadow; 3] {
+/// Ultra-subtle flush recess for inputs & segmented tracks (zero chalky bottom bevel).
+pub fn sunken() -> [BoxShadow; 1] {
     if is_dark() {
-        [
-            layer(0.0, 1.0, 2.0, 0.0, 0x00000068, true),
-            layer(0.0, 1.0, 0.0, 0.0, 0x00000040, true),
-            layer(0.0, -1.0, 0.0, 0.0, 0xffffff12, true),
-        ]
+        [layer(0.0, 1.0, 1.5, 0.0, 0x00000048, true)]
     } else {
-        [
-            layer(0.0, 1.0, 2.0, 0.0, 0x0000001e, true),
-            layer(0.0, 1.0, 0.0, 0.0, 0x00000010, true),
-            layer(0.0, -1.0, 0.0, 0.0, 0xffffffc8, true),
-        ]
+        [layer(0.0, 1.0, 1.5, 0.0, 0x0000000e, true)]
     }
 }
 
-/// Active keycap segment inside a `segmented_bar`.
-pub fn segment_pill() -> [BoxShadow; 3] {
+/// Active pill inside a `segmented_bar`.
+pub fn segment_pill() -> [BoxShadow; 2] {
     if is_dark() {
         [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffff1a, true),
-            layer(0.0, 1.0, 1.0, 0.0, 0x00000055, false),
-            layer(0.0, 1.0, 3.0, -1.0, 0x00000040, false),
+            layer(0.0, 1.0, 0.0, 0.0, 0xffffff0e, true),
+            layer(0.0, 1.0, 2.0, 0.0, 0x00000036, false),
         ]
     } else {
         [
-            layer(0.0, 1.0, 0.0, 0.0, 0xfffffff0, true),
-            layer(0.0, 1.0, 1.0, 0.0, 0x0000001c, false),
-            layer(0.0, 1.0, 3.0, -1.0, 0x00000012, false),
+            layer(0.0, 1.0, 0.0, 0.0, 0xffffffa0, true),
+            layer(0.0, 1.0, 2.0, 0.0, 0x00000010, false),
         ]
     }
 }
@@ -238,61 +307,63 @@ pub fn row() -> View {
 }
 
 pub fn body(value: impl IntoReactive<SharedString>) -> Text {
-    text(value).text_size(px(13.0)).text_color(ink::text())
+    text(value)
+        .text_size(px(13.0))
+        .line_height(px(18.5))
+        .text_color(ink::text())
 }
 
 pub fn small(value: impl IntoReactive<SharedString>) -> Text {
-    text(value).text_size(px(11.5)).text_color(ink::muted())
+    text(value)
+        .text_size(px(11.5))
+        .line_height(px(16.5))
+        .text_color(ink::muted())
 }
 
 pub fn caption(value: impl IntoReactive<SharedString>) -> Text {
-    text(value).text_size(px(11.0)).text_color(ink::faint())
+    text(value)
+        .text_size(px(11.0))
+        .line_height(px(15.5))
+        .text_color(ink::faint())
 }
 
 pub fn mono(value: impl IntoReactive<SharedString>) -> Text {
     text(value)
         .font_family(MONO)
-        .text_size(px(11.5))
+        .tabular_nums()
+        .text_size(px(11.0))
+        .line_height(px(16.0))
         .text_color(ink::text())
 }
 
 pub fn path(value: impl IntoReactive<SharedString>) -> Text {
     text(value)
         .font_family(MONO)
+        .tabular_nums()
         .text_size(px(10.5))
+        .line_height(px(15.0))
         .text_color(ink::faint())
 }
 
 pub fn section(value: &'static str) -> Text {
-    text(value)
-        .font_family(MONO)
-        .text_size(px(10.0))
+    let (fam, size, spacing) = match style_edition() {
+        StyleEdition::Field => (Some(MONO), 9.5, 1.1),
+        StyleEdition::Swiss => (None, 10.0, 0.85),
+    };
+    apply_font(text(value), fam)
+        .text_size(px(size))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(ink::faint())
         .uppercase()
-        .letter_spacing(px(1.0))
+        .letter_spacing(px(spacing))
 }
 
-fn seam_dark() -> Hsla {
-    hexa(if is_dark() { 0x00000078 } else { 0x00000020 })
-}
-
-fn seam_light() -> Hsla {
-    hexa(if is_dark() { 0xffffff10 } else { 0xffffffb8 })
-}
-
-/// Machined 2px panel seam (crisp groove + highlight rim).
+/// Razor-thin 1px CNC horizontal parting hairline.
 pub fn divider_h() -> View {
-    view()
-        .w_full()
-        .h(px(2.0))
-        .flex()
-        .flex_col()
-        .child(view().h(px(1.0)).w_full().bg(seam_dark()))
-        .child(view().h(px(1.0)).w_full().bg(seam_light()))
+    view().w_full().h(px(1.0)).bg(ink::line())
 }
 
-/// Inset etched horizontal divider for rail groups.
+/// Inset horizontal CNC parting hairline for rail groups.
 pub fn divider_h_inset() -> View {
     view().w_full().px(px(8.0)).child(divider_h())
 }
@@ -302,80 +373,49 @@ pub fn hairline() -> View {
     view().w_full().h(px(1.0)).bg(ink::line())
 }
 
-/// Machined 2px vertical seam between panes.
+/// Razor-thin 1px CNC vertical parting hairline between panes.
 pub fn divider_v() -> View {
-    view()
-        .h_full()
-        .w(px(2.0))
-        .flex()
-        .flex_row()
-        .child(view().w(px(1.0)).h_full().bg(seam_dark()))
-        .child(view().w(px(1.0)).h_full().bg(seam_light()))
+    view().h_full().w(px(1.0)).bg(ink::line())
 }
 
-/// Short vertical engraved separator for compact toolbars.
-pub fn divider_v_short(height: f32) -> View {
-    view()
-        .h(px(height))
-        .w(px(2.0))
-        .flex()
-        .flex_row()
-        .child(view().w(px(1.0)).h_full().bg(seam_dark()))
-        .child(view().w(px(1.0)).h_full().bg(seam_light()))
-}
-
-/// Fine hardware ruler pinstripes on the unified topbar.
-pub fn pinstripes(rows: usize) -> View {
-    let dark_groove = hexa(if is_dark() { 0x00000060 } else { 0x00000018 });
-    let light_rim = hexa(if is_dark() { 0xffffff0e } else { 0xffffff96 });
-    let mut stripes = view()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .gap(px(1.5))
-        .justify_center();
-    for _ in 0..rows {
-        stripes = stripes.child(
-            view()
-                .flex()
-                .flex_col()
-                .child(view().h(px(1.0)).bg(dark_groove))
-                .child(view().h(px(1.0)).bg(light_rim)),
-        );
-    }
-    stripes
-}
-
-/// Crisp machined card chassis reserved for composer & focused overlays.
+/// Crisp machined card chassis (`8px` modern radius).
 pub fn card() -> View {
     view()
         .flex()
         .flex_col()
-        .rounded(px(4.0))
+        .rounded(px(8.0))
         .border_1()
-        .border_color(ink::line_strong())
+        .border_color(ink::line())
         .bg(ink::card())
         .shadow(raised())
 }
 
-/// Embedded black OLED readout module (`TP-7` / `TX-6` screen strip).
+/// Flush sapphire-black OLED readout window (`TP-7` / `TX-6` / Leica shoulder screen)
+/// with precision micro-LED and razor-clean tabular telemetry.
 pub fn oled(led: impl Fn() -> Hsla + 'static, readout: impl IntoReactive<SharedString>) -> View {
+    let led_color = std::rc::Rc::new(led);
     view()
         .h(px(22.0))
         .px(px(8.0))
-        .rounded(px(3.0))
+        .rounded(px(5.0))
         .border_1()
         .border_color(ink::line_strong())
         .bg(ink::oled_bg())
-        .shadow(sunken())
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .child(view().w(px(5.5)).h(px(5.5)).rounded(px(3.0)).bg(led))
+        .child(
+            view()
+                .w(px(5.0))
+                .h(px(5.0))
+                .rounded(px(2.5))
+                .bg(move || led_color()),
+        )
         .child(
             text(readout)
                 .font_family(MONO)
+                .tabular_nums()
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ink::oled_fg()),
@@ -406,29 +446,24 @@ pub fn button(
     button_sized(caption, tone, BtnSize::Sm, action)
 }
 
-/// Teenage Engineering Field button scale (`Xs` 22px, `Sm` 26px, `Md` 32px):
-/// `Plain` & `Danger` are flat `1px` crisp machined caps; `Primary` is Signal Orange.
+/// Flat matte anodized keycap scale (`Xs` 22px, `Sm` 26px, `Md` 32px):
+/// Zero plastic gradients; clean solid machined tones + subtle press travel.
 pub fn button_sized(
     caption: impl IntoReactive<SharedString>,
     tone: Tone,
     size: BtnSize,
     action: impl Fn() + 'static,
 ) -> View {
-    let (bg, fg, border, click) = match tone {
-        Tone::Primary => (
-            ink::klein(),
-            hex(0xffffff),
-            ink::accent_border(),
-            Click::Confirm,
-        ),
-        Tone::Danger => (ink::card(), ink::danger(), ink::line_strong(), Click::Crisp),
-        Tone::Plain => (ink::card(), ink::text(), ink::line_strong(), Click::Crisp),
-        Tone::Quiet => (ink::clear(), ink::muted(), ink::clear(), Click::Soft),
+    let (fg, border, click) = match tone {
+        Tone::Primary => (primary_fg(), primary_border(), Click::Confirm),
+        Tone::Danger => (ink::danger(), ink::line_strong(), Click::Crisp),
+        Tone::Plain => (ink::text(), ink::line_strong(), Click::Crisp),
+        Tone::Quiet => (ink::muted(), ink::clear(), Click::Soft),
     };
     let (height, pad_x, radius, font_px, weight) = match size {
-        BtnSize::Xs => (22.0, 7.0, 2.5, 11.0, FontWeight::MEDIUM),
-        BtnSize::Sm => (26.0, 10.0, 3.0, 11.5, FontWeight::MEDIUM),
-        BtnSize::Md => (32.0, 14.0, 3.5, 12.5, FontWeight::SEMIBOLD),
+        BtnSize::Xs => (22.0, 8.0, 4.0, 11.0, FontWeight::MEDIUM),
+        BtnSize::Sm => (26.0, 11.0, 5.0, 11.5, FontWeight::MEDIUM),
+        BtnSize::Md => (32.0, 14.0, 6.0, 12.5, FontWeight::SEMIBOLD),
     };
     let mut b = view()
         .flex()
@@ -440,17 +475,17 @@ pub fn button_sized(
         .rounded(px(radius))
         .border_1()
         .border_color(border)
-        .bg(bg)
         .cursor_pointer()
         .transition_transform()
-        .duration(80.0)
+        .duration(75.0)
         .ease_bezier(0.32, 0.72, 0.0, 1.0)
         .on_press(move || {
             play(click);
             action();
         })
         .child(
-            text(caption)
+            apply_font(text(caption), chrome_font())
+                .tabular_nums()
                 .text_size(px(font_px))
                 .font_weight(weight)
                 .text_color(fg),
@@ -458,25 +493,29 @@ pub fn button_sized(
     match tone {
         Tone::Quiet => {
             b = b
+                .bg(ink::clear())
                 .hover(|s| s.bg(ink::hover()))
-                .active(|s| s.translate_y(px(1.0)).opacity(0.84));
+                .active(|s| s.translate_y(px(0.5)).opacity(0.84));
         }
         Tone::Primary => {
             b = b
+                .bg(primary_bg())
                 .shadow(primary_keycap())
                 .hover(|s| s.opacity(0.92))
-                .active(|s| s.translate_y(px(1.0)).shadow(sunken()).opacity(0.98));
+                .active(|s| s.translate_y(px(0.5)).opacity(0.96));
         }
         Tone::Plain | Tone::Danger => {
             b = b
-                .hover(|s| s.bg(ink::select()).border_color(ink::line_strong()))
-                .active(|s| s.translate_y(px(1.0)).bg(ink::well()));
+                .bg(ink::card())
+                .shadow(keycap())
+                .hover(|s| s.opacity(0.92))
+                .active(|s| s.translate_y(px(0.5)).bg(ink::well()));
         }
     }
     b
 }
 
-/// Recessed machined segmented track (26px height, crisp 3px corners).
+/// Flush matte segmented track (`26px` height, `6px` corners).
 pub fn segmented_bar() -> View {
     view()
         .flex()
@@ -485,14 +524,14 @@ pub fn segmented_bar() -> View {
         .gap(px(2.0))
         .p(px(2.0))
         .h(px(26.0))
-        .rounded(px(3.5))
+        .rounded(px(6.0))
         .border_1()
-        .border_color(ink::line_strong())
+        .border_color(ink::line())
         .bg(ink::well())
         .shadow(sunken())
 }
 
-/// Segment key inside a `segmented_bar`: bright keycap when active.
+/// Flat matte porcelain/graphite pill inside a `segmented_bar`.
 pub fn segment(
     label: impl IntoReactive<SharedString>,
     active: impl Fn() -> bool + 'static,
@@ -504,7 +543,7 @@ pub fn segment(
         .relative()
         .h(px(20.0))
         .px(px(9.0))
-        .rounded(px(2.5))
+        .rounded(px(4.5))
         .flex()
         .flex_row()
         .items_center()
@@ -517,22 +556,22 @@ pub fn segment(
         })
         .child(when(
             move || active_bg(),
-            || {
+            move || {
                 view()
                     .absolute()
                     .top(px(0.0))
                     .left(px(0.0))
                     .w_full()
                     .h_full()
-                    .rounded(px(2.5))
+                    .rounded(px(4.5))
                     .border_1()
-                    .border_color(ink::line_strong())
+                    .border_color(ink::line())
                     .bg(ink::card())
                     .shadow(segment_pill())
             },
         ))
         .child(
-            text(label)
+            apply_font(text(label), chrome_font())
                 .relative()
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
@@ -553,8 +592,8 @@ pub fn list_row(selected: impl Fn() -> bool + 'static, action: impl Fn() + 'stat
         .flex_col()
         .gap(px(1.5))
         .px(px(8.0))
-        .py(px(5.0))
-        .rounded(px(3.0))
+        .py(px(6.0))
+        .rounded(px(5.0))
         .transition_colors()
         .duration(120.0)
         .ease_in_out()
@@ -574,7 +613,7 @@ pub fn list_row(selected: impl Fn() -> bool + 'static, action: impl Fn() + 'stat
         })
 }
 
-/// Hardware LED color for status strings (Signal Orange = active/alert, Green = ready, Dim = sleep).
+/// Hardware LED color for status strings (Focal accent = active/alert, Green = ready, Dim = sleep).
 pub fn status_led(state: &str) -> Hsla {
     match state {
         "working" | "running" | "needs you" => ink::klein(),
@@ -585,7 +624,7 @@ pub fn status_led(state: &str) -> Hsla {
     }
 }
 
-/// Hardware LED dot plus monospace label.
+/// Hardware LED dot plus crisp sans/chrome label.
 pub fn status(state: impl Fn() -> String + 'static) -> View {
     let dot_state = std::rc::Rc::new(state);
     let word_state = dot_state.clone();
@@ -593,182 +632,111 @@ pub fn status(state: impl Fn() -> String + 'static) -> View {
         .gap(px(5.0))
         .child(
             view()
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded(px(3.0))
+                .w(px(5.5))
+                .h(px(5.5))
+                .rounded(px(2.75))
                 .bg(move || status_led(&dot_state())),
         )
-        .child(caption(move || word_state()))
+        .child(
+            apply_font(text(move || word_state()), chrome_font())
+                .text_size(px(11.0))
+                .text_color(ink::faint()),
+        )
 }
 
 pub fn kbd(value: &'static str) -> View {
     view()
-        .px(px(4.5))
+        .px(px(5.0))
         .h(px(17.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
-        .rounded(px(2.5))
+        .rounded(px(4.0))
         .border_1()
-        .border_color(ink::line_strong())
+        .border_color(ink::line())
         .bg(ink::card())
         .child(
             text(value)
                 .font_family(MONO)
+                .tabular_nums()
                 .text_size(px(9.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ink::muted()),
         )
 }
 
-/// Signal Orange count badge for inbox alerts & Needs You.
+/// Focal accent count badge for inbox alerts & Needs You.
 pub fn badge(value: impl IntoReactive<SharedString>) -> View {
-    view().px(px(5.0)).rounded(px(2.5)).bg(ink::klein()).child(
+    view().px(px(5.0)).rounded(px(4.0)).bg(ink::klein()).child(
         text(value)
             .font_family(MONO)
+            .tabular_nums()
             .text_size(px(9.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(hex(0xffffff)),
     )
 }
 
-pub fn theme_json(mode: ThemeMode) -> &'static str {
-    match mode {
-        ThemeMode::Light => ALAN_THEME_LIGHT_JSON,
-        ThemeMode::Dark => ALAN_THEME_DARK_JSON,
-    }
+/// Builds the NSH base token palette JSON matching the selected `ThemeMode` and `StyleEdition`.
+pub fn theme_json(mode: ThemeMode, style: StyleEdition) -> String {
+    let (primary, accent_bg, destructive) = match (mode, style) {
+        (ThemeMode::Light, StyleEdition::Field) => ("#f24e1e", "#fdeae4", "#dc2626"),
+        (ThemeMode::Dark, StyleEdition::Field) => ("#ff5722", "#361e16", "#ef4444"),
+        (ThemeMode::Light, StyleEdition::Swiss) => ("#002fa7", "#e6ecfc", "#dc2626"),
+        (ThemeMode::Dark, StyleEdition::Swiss) => ("#4d7cfe", "#1c2642", "#ef4444"),
+    };
+    let (bg, fg, card, secondary, border, input, muted_fg) = match mode {
+        ThemeMode::Light => (
+            "#f1f1ef", "#141413", "#fafaf8", "#eaeae7", "#d2d2ce", "#ccccca", "#5f5f5b",
+        ),
+        ThemeMode::Dark => (
+            "#141416", "#f2f2f0", "#1b1b1e", "#0f0f11", "#28282c", "#2e2e33", "#9a9a95",
+        ),
+    };
+    let scheme = format!(
+        r##"{{
+      "background": "{bg}",
+      "foreground": "{fg}",
+      "card": "{card}",
+      "card-foreground": "{fg}",
+      "popover": "{card}",
+      "popover-foreground": "{fg}",
+      "primary": "{primary}",
+      "primary-foreground": "#ffffff",
+      "secondary": "{secondary}",
+      "secondary-foreground": "{fg}",
+      "muted": "{secondary}",
+      "muted-foreground": "{muted_fg}",
+      "accent": "{accent_bg}",
+      "accent-foreground": "{primary}",
+      "destructive": "{destructive}",
+      "border": "{border}",
+      "input": "{input}",
+      "ring": "{primary}",
+      "sidebar": "{secondary}",
+      "sidebar-foreground": "{fg}",
+      "sidebar-primary": "{primary}",
+      "sidebar-primary-foreground": "#ffffff",
+      "sidebar-accent": "{accent_bg}",
+      "sidebar-accent-foreground": "{primary}",
+      "sidebar-border": "{border}",
+      "sidebar-ring": "{primary}"
+    }}"##
+    );
+    format!(
+        r##"{{
+  "cssVars": {{
+    "theme": {{
+      "font-mono": "'SF Mono', ui-monospace",
+      "radius": "0.375rem"
+    }},
+    "light": {scheme},
+    "dark": {scheme}
+  }}
+}}"##
+    )
 }
-
-const ALAN_THEME_LIGHT_JSON: &str = r##"{
-  "cssVars": {
-    "theme": {
-      "font-mono": "'Go Mono', ui-monospace",
-      "radius": "0.25rem"
-    },
-    "light": {
-      "background": "#efefef",
-      "foreground": "#121315",
-      "card": "#fbfbfb",
-      "card-foreground": "#121315",
-      "popover": "#fbfbfb",
-      "popover-foreground": "#121315",
-      "primary": "#ff4f00",
-      "primary-foreground": "#ffffff",
-      "secondary": "#e2e3e5",
-      "secondary-foreground": "#121315",
-      "muted": "#e2e3e5",
-      "muted-foreground": "#55585f",
-      "accent": "#ffe8de",
-      "accent-foreground": "#ff4f00",
-      "destructive": "#dc2626",
-      "border": "#c9ccd1",
-      "input": "#c2c5cb",
-      "ring": "#ff4f00",
-      "sidebar": "#e2e3e5",
-      "sidebar-foreground": "#121315",
-      "sidebar-primary": "#ff4f00",
-      "sidebar-primary-foreground": "#ffffff",
-      "sidebar-accent": "#ffe8de",
-      "sidebar-accent-foreground": "#ff4f00",
-      "sidebar-border": "#c9ccd1",
-      "sidebar-ring": "#ff4f00"
-    },
-    "dark": {
-      "background": "#efefef",
-      "foreground": "#121315",
-      "card": "#fbfbfb",
-      "card-foreground": "#121315",
-      "popover": "#fbfbfb",
-      "popover-foreground": "#121315",
-      "primary": "#ff4f00",
-      "primary-foreground": "#ffffff",
-      "secondary": "#e2e3e5",
-      "secondary-foreground": "#121315",
-      "muted": "#e2e3e5",
-      "muted-foreground": "#55585f",
-      "accent": "#ffe8de",
-      "accent-foreground": "#ff4f00",
-      "destructive": "#dc2626",
-      "border": "#c9ccd1",
-      "input": "#c2c5cb",
-      "ring": "#ff4f00",
-      "sidebar": "#e2e3e5",
-      "sidebar-foreground": "#121315",
-      "sidebar-primary": "#ff4f00",
-      "sidebar-primary-foreground": "#ffffff",
-      "sidebar-accent": "#ffe8de",
-      "sidebar-accent-foreground": "#ff4f00",
-      "sidebar-border": "#c9ccd1",
-      "sidebar-ring": "#ff4f00"
-    }
-  }
-}"##;
-
-const ALAN_THEME_DARK_JSON: &str = r##"{
-  "cssVars": {
-    "theme": {
-      "font-mono": "'Go Mono', ui-monospace",
-      "radius": "0.25rem"
-    },
-    "light": {
-      "background": "#17181a",
-      "foreground": "#eceef0",
-      "card": "#222428",
-      "card-foreground": "#eceef0",
-      "popover": "#222428",
-      "popover-foreground": "#eceef0",
-      "primary": "#ff570a",
-      "primary-foreground": "#ffffff",
-      "secondary": "#111214",
-      "secondary-foreground": "#eceef0",
-      "muted": "#111214",
-      "muted-foreground": "#9a9fa8",
-      "accent": "#382118",
-      "accent-foreground": "#ff570a",
-      "destructive": "#ef4444",
-      "border": "#2d3036",
-      "input": "#363940",
-      "ring": "#ff570a",
-      "sidebar": "#111214",
-      "sidebar-foreground": "#eceef0",
-      "sidebar-primary": "#ff570a",
-      "sidebar-primary-foreground": "#ffffff",
-      "sidebar-accent": "#382118",
-      "sidebar-accent-foreground": "#ff570a",
-      "sidebar-border": "#2d3036",
-      "sidebar-ring": "#ff570a"
-    },
-    "dark": {
-      "background": "#17181a",
-      "foreground": "#eceef0",
-      "card": "#222428",
-      "card-foreground": "#eceef0",
-      "popover": "#222428",
-      "popover-foreground": "#eceef0",
-      "primary": "#ff570a",
-      "primary-foreground": "#ffffff",
-      "secondary": "#111214",
-      "secondary-foreground": "#eceef0",
-      "muted": "#111214",
-      "muted-foreground": "#9a9fa8",
-      "accent": "#382118",
-      "accent-foreground": "#ff570a",
-      "destructive": "#ef4444",
-      "border": "#2d3036",
-      "input": "#363940",
-      "ring": "#ff570a",
-      "sidebar": "#111214",
-      "sidebar-foreground": "#eceef0",
-      "sidebar-primary": "#ff570a",
-      "sidebar-primary-foreground": "#ffffff",
-      "sidebar-accent": "#382118",
-      "sidebar-accent-foreground": "#ff570a",
-      "sidebar-border": "#2d3036",
-      "sidebar-ring": "#ff570a"
-    }
-  }
-}"##;
 
 #[cfg(test)]
 mod tests {
@@ -777,8 +745,14 @@ mod tests {
     #[test]
     fn theme_json_parses_cleanly() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            let tokens = nsh_base::tokens_of(Some(theme_json(mode)));
-            assert!(tokens.is_ok(), "theme json failed for {mode:?}: {tokens:?}");
+            for style in [StyleEdition::Field, StyleEdition::Swiss] {
+                let json = theme_json(mode, style);
+                let tokens = nsh_base::tokens_of(Some(&json));
+                assert!(
+                    tokens.is_ok(),
+                    "theme json failed for {mode:?}/{style:?}: {tokens:?}"
+                );
+            }
         }
     }
 }

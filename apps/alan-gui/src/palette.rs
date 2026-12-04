@@ -22,6 +22,7 @@ pub enum Command {
     ToggleXRay,
     ToggleMountFinder,
     ToggleTheme,
+    ToggleStyle,
     ToggleSound,
     CopyAttach,
     Stop,
@@ -88,7 +89,7 @@ pub fn items(store: Store) -> Vec<Item> {
         command: Command::Stage(StageTab::Tape),
     });
     out.push(Item {
-        label: "Toggle Swarm & Context Panel".into(),
+        label: "Toggle /proc & /mnt Inspector".into(),
         hint: "⌘\\".into(),
         command: Command::ToggleXRay,
     });
@@ -104,6 +105,14 @@ pub fn items(store: Store) -> Vec<Item> {
         },
         hint: "⌘⇧L".into(),
         command: Command::ToggleTheme,
+    });
+    out.push(Item {
+        label: match store.style.get_untracked() {
+            crate::state::StyleEdition::Field => "Switch to Swiss (SF Pro · Klein Blue)".into(),
+            crate::state::StyleEdition::Swiss => "Switch to Field (SF Mono · Signal Orange)".into(),
+        },
+        hint: "style".into(),
+        command: Command::ToggleStyle,
     });
     out.push(Item {
         label: if store.sound_enabled.get_untracked() {
@@ -183,6 +192,7 @@ fn run(store: Store, command: &Command) {
             }
         }
         Command::ToggleTheme => store.toggle_theme(),
+        Command::ToggleStyle => store.toggle_style(),
         Command::ToggleSound => store.toggle_sound(),
         Command::CopyAttach => store.copy_attach(),
         Command::Stop => store.interrupt(),
@@ -284,11 +294,11 @@ mod tests {
     #[test]
     fn filter_matches_all_words_case_insensitively() {
         let list = vec![
-            item("Toggle Swarm & Context Panel"),
+            item("Toggle /proc & /mnt Inspector"),
             item("Scan projects & terminals"),
         ];
         assert_eq!(filter(list.clone(), "missing").len(), 0);
-        assert_eq!(filter(list.clone(), "swarm PANEL").len(), 1);
+        assert_eq!(filter(list.clone(), "proc mnt").len(), 1);
         assert_eq!(filter(list, "projects").len(), 1);
     }
 }

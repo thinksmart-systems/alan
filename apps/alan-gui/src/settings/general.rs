@@ -4,12 +4,10 @@ use std::path::PathBuf;
 
 use nsh_core::prelude::*;
 
-use crate::components::{
-    BtnSize, Tone, button_sized, column, hairline, path, row, segment, segmented_bar, small,
-};
+use crate::components::{column, hairline, hex, path, row, segment, segmented_bar, small};
 use crate::host_runner::{LaunchMode, Posture, resolve_alan_bin};
-use crate::state::{Store, ThemeMode};
-use crate::tactile;
+use crate::state::{Store, StyleEdition, ThemeMode};
+use crate::{hardware, tactile};
 
 use super::{page_header, page_shell, section_head, setting_row, status_pill};
 
@@ -47,25 +45,77 @@ pub fn render(store: Store) -> View {
         .child(setting_row(
             "Surface Finish",
             "Field Silver (light aluminum) or Field Black (matte obsidian)",
-            segmented_bar()
-                .child(segment(
-                    "Field Silver",
-                    move || store.theme.get() == ThemeMode::Light,
-                    move || store.theme.set(ThemeMode::Light),
-                ))
-                .child(segment(
-                    "Field Black",
-                    move || store.theme.get() == ThemeMode::Dark,
-                    move || store.theme.set(ThemeMode::Dark),
-                )),
+            row()
+                .gap(px(10.0))
+                .child(
+                    row()
+                        .gap(px(4.0))
+                        .child(hardware::finish_swatch(
+                            false,
+                            move || store.theme.get() == ThemeMode::Light,
+                            move || store.theme.set(ThemeMode::Light),
+                        ))
+                        .child(hardware::finish_swatch(
+                            true,
+                            move || store.theme.get() == ThemeMode::Dark,
+                            move || store.theme.set(ThemeMode::Dark),
+                        )),
+                )
+                .child(
+                    segmented_bar()
+                        .child(segment(
+                            "Field Silver",
+                            move || store.theme.get() == ThemeMode::Light,
+                            move || store.theme.set(ThemeMode::Light),
+                        ))
+                        .child(segment(
+                            "Field Black",
+                            move || store.theme.get() == ThemeMode::Dark,
+                            move || store.theme.set(ThemeMode::Dark),
+                        )),
+                ),
+        ))
+        .child(hairline())
+        .child(setting_row(
+            "Design Style",
+            "Field (SF Mono · Signal Orange) or Swiss (SF Pro · Klein Blue)",
+            row()
+                .gap(px(10.0))
+                .child(
+                    row()
+                        .gap(px(4.0))
+                        .child(hardware::accent_swatch(
+                            hex(0xf24e1e),
+                            move || store.style.get() == StyleEdition::Field,
+                            move || store.style.set(StyleEdition::Field),
+                        ))
+                        .child(hardware::accent_swatch(
+                            hex(0x002fa7),
+                            move || store.style.get() == StyleEdition::Swiss,
+                            move || store.style.set(StyleEdition::Swiss),
+                        )),
+                )
+                .child(
+                    segmented_bar()
+                        .child(segment(
+                            "Field",
+                            move || store.style.get() == StyleEdition::Field,
+                            move || store.style.set(StyleEdition::Field),
+                        ))
+                        .child(segment(
+                            "Swiss",
+                            move || store.style.get() == StyleEdition::Swiss,
+                            move || store.style.set(StyleEdition::Swiss),
+                        )),
+                ),
         ))
         .child(hairline())
         .child(setting_row(
             "Mechanical click sound",
-            "Subtle 18ms Macintosh acoustic click on keycaps & toggles",
+            "Subtle 18ms acoustic switch click & speaker grille",
             row()
-                .gap(px(8.0))
-                .child(button_sized("Test", Tone::Plain, BtnSize::Xs, move || {
+                .gap(px(10.0))
+                .child(hardware::speaker_grille(12, 3, 4.5, 0.95, move || {
                     tactile::play(tactile::Click::Confirm);
                 }))
                 .child(

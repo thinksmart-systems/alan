@@ -1,46 +1,47 @@
 //! Right Workbench Panel (`300px`, default open, toggleable via `⌘\` / `⌘I`).
-//! Tabs: `Swarm` (Workstreams ledger + `/proc` + `branchfs` + `routefs`),
-//! `Context` (Host Mounts + Workflow Inbox + Context/Budget/LLM), and
-//! `Files` (live read-only `aP` namespace explorer).
+//! Alan9 OS native views:
+//! - `/proc`: live Process Bus Topology (`Root` -> child `/proc/<pid>` + `branchfs` + `routefs`)
+//! - `/mnt`: Host Mounts + Workflow Inbox + `TX-6` Faders / Leica Shoulder-Screen OLED + `/mnt/llm`
+//! - `/fs`: read-only `aP` namespace browser (`/`, `/proc`, `/agent`, `/mnt`)
 
-use nsh_core::element::input;
 use nsh_core::prelude::*;
 
+use crate::avatar::{self, AvatarRole};
 use crate::components::{
-    BtnSize, Tone, badge, body, button_sized, caption, divider_h, hairline, ink, list_row, mono,
-    path, row, section, segment, segmented_bar, small, status, sunken,
+    BtnSize, MONO, Tone, badge, body, button_sized, caption, card, divider_h, hairline, ink,
+    list_row, mono, path, row, section, segment, segmented_bar, small, status, sunken,
 };
 use crate::model::{compact_secs, compact_tokens};
 use crate::state::{DrawerTab, Store};
-use crate::tactile;
+use crate::{desk, hardware, tactile};
 
 pub fn render(store: Store) -> View {
     let header = row()
-        .h(px(36.0))
+        .h(px(40.0))
         .px(px(10.0))
         .gap(px(6.0))
         .child(
             segmented_bar()
                 .child(segment(
-                    "Swarm",
-                    move || store.drawer_tab.get() == DrawerTab::Swarm,
-                    move || store.drawer_tab.set(DrawerTab::Swarm),
+                    "/proc",
+                    move || store.drawer_tab.get() == DrawerTab::Proc,
+                    move || store.drawer_tab.set(DrawerTab::Proc),
                 ))
                 .child(segment(
-                    "Context",
-                    move || store.drawer_tab.get() == DrawerTab::Context,
+                    "/mnt",
+                    move || store.drawer_tab.get() == DrawerTab::Mnt,
                     move || {
-                        store.drawer_tab.set(DrawerTab::Context);
+                        store.drawer_tab.set(DrawerTab::Mnt);
                         if let Some(p) = store.focused_project() {
                             store.refresh_project_inbox(p.canonical_root_path);
                         }
                     },
                 ))
                 .child(segment(
-                    "Files",
-                    move || store.drawer_tab.get() == DrawerTab::Files,
+                    "/fs",
+                    move || store.drawer_tab.get() == DrawerTab::Fs,
                     move || {
-                        store.drawer_tab.set(DrawerTab::Files);
+                        store.drawer_tab.set(DrawerTab::Fs);
                         if store.focused().is_some()
                             && store.fs_entries.with_untracked(Vec::is_empty)
                         {
@@ -56,37 +57,39 @@ pub fn render(store: Store) -> View {
         }));
 
     let panel = view()
+        .relative()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .w(px(300.0))
         .flex_shrink(0.0)
         .bg(ink::panel())
+        .child(desk::panel_layer())
         .child(header)
         .child(divider_h())
         .child(when(
-            move || store.drawer_tab.get() == DrawerTab::Swarm,
-            move || swarm_tab(store),
+            move || store.drawer_tab.get() == DrawerTab::Proc,
+            move || proc_tab(store),
         ))
         .child(when(
-            move || store.drawer_tab.get() == DrawerTab::Context,
-            move || context_tab(store),
+            move || store.drawer_tab.get() == DrawerTab::Mnt,
+            move || mnt_tab(store),
         ))
         .child(when(
-            move || store.drawer_tab.get() == DrawerTab::Files,
-            move || files_tab(store),
+            move || store.drawer_tab.get() == DrawerTab::Fs,
+            move || fs_tab(store),
         ));
 
     tactile::reveal(panel, 10.0, 0.0, None, tactile::DRAWER_MS, false)
 }
 
-fn swarm_tab(store: Store) -> View {
+fn proc_tab(store: Store) -> View {
     let body_view = view()
         .flex()
         .flex_col()
         .gap(px(12.0))
         .p(px(12.0))
-        .child(workstreams_section(store))
-        .child(processes_section(store))
+        .child(process_topology_section(store))
         .child(branches_section(store))
         .child(routes_section(store));
 
@@ -98,44 +101,22 @@ fn swarm_tab(store: Store) -> View {
         .child(scroll().flex_1().min_h(px(0.0)).child(body_view))
 }
 
-fn workstreams_section(store: Store) -> View {
-    let ws_name = signal(String::new());
-    let ws_scope = signal(String::new());
-    let ws_persist = signal("persistent");
-    let ws_write_mode = signal("read-only");
+fn process_topology_section(store: Store) -> View {
+    let has_live = move || store.focused().is_some();
+    let has_project = move || store.focused_project().is_some();
 
-    let submit_ws = move || {
-        let Some(p) = store.focused_project() else {
-            return;
-        };
-        let name = ws_name.get_untracked();
-        let scope = ws_scope.get_untracked();
-        if name.trim().is_empty() || scope.trim().is_empty() {
-            store
-                .toast
-                .set(Some(("Enter workstream name and scope".into(), false)));
-            return;
-        }
-        store.create_workstream(
-            p.canonical_root_path,
-            name,
-            scope,
-            ws_persist.get_untracked().to_string(),
-            ws_write_mode.get_untracked().to_string(),
-        );
-        ws_name.set(String::new());
-        ws_scope.set(String::new());
-    };
-
-    let streams_for_project = move || {
+    let children = move || {
         store
-            .focused_project()
-            .map(|p| {
-                let pk = p.project_key.clone();
-                let dir = p.canonical_root_path.clone();
-                p.streams
+            .focused()
+            .map(|i| {
+                let fk = i.key().to_string();
+                let cur = i.agent_path();
+                let root = i.snap.root_agent.clone();
+                i.snap
+                    .processes
                     .into_iter()
-                    .map(|s| (pk.clone(), dir.clone(), s))
+                    .filter(|p| p.agent_path != root)
+                    .map(|p| (fk.clone(), cur.clone(), p))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
@@ -144,268 +125,253 @@ fn workstreams_section(store: Store) -> View {
     view()
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(
             row()
-                .child(section("Workstreams"))
+                .child(section("Process Tree"))
                 .child(view().flex_1())
-                .child(when(
-                    move || store.focused_project().is_some(),
-                    move || {
-                        button_sized(
-                            move || {
-                                if store.workstream_form_open.get() {
-                                    "Cancel"
-                                } else {
-                                    "+ New"
-                                }
-                            },
-                            Tone::Plain,
-                            BtnSize::Xs,
-                            move || store.workstream_form_open.update(|open| *open = !*open),
-                        )
-                    },
-                )),
+                .child(path("/proc")),
         )
         .child(when(
-            move || store.focused_project().is_none(),
-            || caption("Bind or open a project to manage durable workstreams."),
+            move || !has_live() && !has_project(),
+            || caption("Select a project or attach an alan9 host to inspect /proc."),
         ))
-        .child(when(
-            move || store.workstream_form_open.get() && store.focused_project().is_some(),
-            move || {
-                view()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .p(px(8.0))
-                    .rounded(px(3.5))
-                    .border_1()
-                    .border_color(ink::line_strong())
-                    .bg(ink::card())
-                    .child(
-                        view()
-                            .px(px(7.0))
-                            .py(px(4.0))
-                            .rounded(px(3.0))
-                            .border_1()
-                            .border_color(ink::line())
-                            .bg(ink::well())
-                            .child(
-                                input()
-                                    .placeholder("name (e.g. api-refactor)")
-                                    .caret_color(ink::klein())
-                                    .value(move || ws_name.get())
-                                    .on_change(move |v: &str| ws_name.set(v.to_string())),
-                            ),
+        .child(when(has_live, move || {
+            let root_seed = store
+                .focused()
+                .map(|i| format!("root:{}", i.label()))
+                .unwrap_or_else(|| "root".into());
+            card()
+                .p(px(12.0))
+                .gap(px(8.0))
+                .child(
+                    list_row(
+                        move || {
+                            store
+                                .focused()
+                                .is_some_and(|i| i.agent_path() == i.snap.root_agent)
+                        },
+                        move || {
+                            if let Some(i) = store.focused() {
+                                let k = i.key().to_string();
+                                store.focus_agent(&k, i.snap.root_agent);
+                            }
+                        },
                     )
-                    .child(
-                        view()
-                            .px(px(7.0))
-                            .py(px(4.0))
-                            .rounded(px(3.0))
-                            .border_1()
-                            .border_color(ink::line())
-                            .bg(ink::well())
-                            .child(
-                                input()
-                                    .placeholder("goal or scope summary")
-                                    .caret_color(ink::klein())
-                                    .value(move || ws_scope.get())
-                                    .on_change(move |v: &str| ws_scope.set(v.to_string()))
-                                    .on_submit(move |_: &str| submit_ws()),
-                            ),
-                    )
-                    .child(
-                        segmented_bar()
-                            .child(segment(
-                                "Persistent",
-                                move || ws_persist.get() == "persistent",
-                                move || ws_persist.set("persistent"),
-                            ))
-                            .child(segment(
-                                "One-off",
-                                move || ws_persist.get() == "one-off",
-                                move || ws_persist.set("one-off"),
-                            )),
-                    )
-                    .child(
-                        segmented_bar()
-                            .child(segment(
-                                "Read-only",
-                                move || ws_write_mode.get() == "read-only",
-                                move || ws_write_mode.set("read-only"),
-                            ))
-                            .child(segment(
-                                "Shared",
-                                move || ws_write_mode.get() == "shared-queue",
-                                move || ws_write_mode.set("shared-queue"),
-                            ))
-                            .child(segment(
-                                "Worktree",
-                                move || ws_write_mode.get() == "worktree",
-                                move || ws_write_mode.set("worktree"),
-                            )),
-                    )
+                    .px(px(6.0))
+                    .py(px(5.0))
                     .child(
                         row()
-                            .gap(px(6.0))
-                            .child(view().flex_1())
-                            .child(button_sized(
-                                "Cancel",
-                                Tone::Quiet,
-                                BtnSize::Xs,
-                                move || store.workstream_form_open.set(false),
+                            .gap(px(8.0))
+                            .child(avatar::agent_avatar(
+                                root_seed,
+                                AvatarRole::Root,
+                                move || {
+                                    store
+                                        .focused()
+                                        .map(|i| i.state_text())
+                                        .unwrap_or_else(|| "idle".into())
+                                },
+                                24.0,
                             ))
-                            .child(button_sized(
-                                "Create",
-                                Tone::Primary,
-                                BtnSize::Xs,
-                                submit_ws,
-                            )),
-                    )
-            },
-        ))
-        .child(when(
-            move || store.focused_project().is_some() && streams_for_project().is_empty(),
-            || caption("No active workstreams. Click + New to create one."),
-        ))
-        .child(each(
-            streams_for_project,
-            |(pk, _, s)| {
-                (
-                    pk.clone(),
-                    s.name.clone(),
-                    s.state.clone(),
-                    s.write_mode.clone(),
-                )
-            },
-            move |entry, idx| {
-                let (_, dir, s) = entry.get();
-                let archive_name = s.name.clone();
-                let archive_dir = dir.clone();
-                let meta = s.summary_meta();
-                view()
-                    .flex()
-                    .flex_col()
-                    .gap(px(0.0))
-                    .child(when(move || idx.get() > 0, hairline))
-                    .child(
-                        view()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.5))
-                            .py(px(7.0))
                             .child(
-                                row()
-                                    .gap(px(6.0))
-                                    .child(body(s.name.clone()).font_weight(FontWeight::MEDIUM))
-                                    .child(status(move || s.state.clone()))
-                                    .child(view().flex_1())
-                                    .child(button_sized(
-                                        "Archive",
-                                        Tone::Quiet,
-                                        BtnSize::Xs,
-                                        move || {
-                                            store.archive_workstream(
-                                                archive_dir.clone(),
-                                                archive_name.clone(),
-                                            );
-                                        },
-                                    )),
+                                view()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(1.0))
+                                    .child(body("Root").font_weight(FontWeight::MEDIUM))
+                                    .child(path(move || {
+                                        store
+                                            .focused()
+                                            .map(|i| i.snap.root_agent)
+                                            .unwrap_or_else(|| "/agent/root".into())
+                                    })),
                             )
-                            .child(caption(meta))
-                            .child(small(s.scope.clone())),
-                    )
-            },
-        ))
-}
-
-fn processes_section(store: Store) -> View {
-    let procs = move || {
-        store
-            .focused()
-            .map(|i| {
-                let fk = i.key().to_string();
-                let cur = i.agent_path();
-                i.snap
-                    .processes
-                    .into_iter()
-                    .map(|p| (fk.clone(), cur.clone(), p))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
-
-    view().child(when(
-        move || store.focused().is_some(),
-        move || {
-            view()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(hairline())
+                            .child(status(move || {
+                                store
+                                    .focused()
+                                    .map(|i| i.state_text())
+                                    .unwrap_or_else(|| "idle".into())
+                            })),
+                    ),
+                )
                 .child(
                     row()
-                        .pt(px(6.0))
-                        .child(section("Processes"))
-                        .child(view().flex_1())
-                        .child(path("/proc")),
+                        .pl(px(17.0))
+                        .gap(px(10.0))
+                        .items_stretch()
+                        .child(view().w(px(1.0)).bg(ink::line_strong()))
+                        .child(
+                            view()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(4.0))
+                                .child(when(
+                                    move || children().is_empty(),
+                                    || {
+                                        view().py(px(4.0)).child(caption(
+                                            "No child /proc spawned (Root clones via /proc/clone)",
+                                        ))
+                                    },
+                                ))
+                                .child(each(
+                                    children,
+                                    |(fk, cur, p)| {
+                                        (
+                                            fk.clone(),
+                                            cur.clone(),
+                                            p.agent_path.clone(),
+                                            p.status.clone(),
+                                        )
+                                    },
+                                    move |entry, _| {
+                                        let (fk, cur, p) = entry.get();
+                                        let target = p.agent_path.clone();
+                                        let seed = p.agent_path.clone();
+                                        let p_state = p.status.clone();
+                                        let active = cur == p.agent_path;
+                                        list_row(
+                                            move || active,
+                                            move || store.focus_agent(&fk, target.clone()),
+                                        )
+                                        .px(px(6.0))
+                                        .py(px(5.0))
+                                        .child(
+                                            row()
+                                                .gap(px(7.0))
+                                                .child(avatar::agent_avatar(
+                                                    seed,
+                                                    AvatarRole::Worker,
+                                                    move || p_state.clone(),
+                                                    20.0,
+                                                ))
+                                                .child(
+                                                    view()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .child(
+                                                            row()
+                                                                .gap(px(5.0))
+                                                                .child(mono(format!("#{}", p.pid)))
+                                                                .child(small(p.title).font_weight(
+                                                                    FontWeight::MEDIUM,
+                                                                )),
+                                                        )
+                                                        .child(caption(p.isolation)),
+                                                )
+                                                .child(if active {
+                                                    caption("focused").text_color(ink::klein())
+                                                } else {
+                                                    caption(p.status)
+                                                }),
+                                        )
+                                    },
+                                )),
+                        ),
                 )
-                .child(when(
-                    move || procs().is_empty(),
-                    || caption("No child processes spawned."),
-                ))
-                .child(each(
-                    procs,
-                    |(fk, cur, p)| {
-                        (
-                            fk.clone(),
-                            cur.clone(),
-                            p.agent_path.clone(),
-                            p.status.clone(),
-                        )
-                    },
-                    move |entry, idx| {
-                        let (fk, cur, p) = entry.get();
-                        let target = p.agent_path.clone();
-                        let active = cur == p.agent_path;
-                        view()
-                            .flex()
-                            .flex_col()
-                            .gap(px(0.0))
-                            .child(when(move || idx.get() > 0, hairline))
+        }))
+        .child(when(
+            move || !has_live() && has_project(),
+            move || {
+                let root_seed = store
+                    .focused_project()
+                    .map(|p| format!("root:{}", p.project_key))
+                    .unwrap_or_else(|| "root".into());
+                let streams = move || {
+                    store
+                        .focused_project()
+                        .map(|p| p.streams)
+                        .unwrap_or_default()
+                };
+                card()
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .child(
+                        row()
+                            .gap(px(8.0))
+                            .child(avatar::agent_avatar(
+                                root_seed,
+                                AvatarRole::Root,
+                                || "sleeping".into(),
+                                24.0,
+                            ))
                             .child(
-                                row()
-                                    .gap(px(6.0))
-                                    .py(px(6.0))
-                                    .child(mono(format!("#{}", p.pid)))
-                                    .child(small(p.title).font_weight(FontWeight::MEDIUM))
-                                    .child(caption(p.isolation))
-                                    .child(view().flex_1())
-                                    .child(if active {
-                                        caption("focused").text_color(ink::klein())
-                                    } else {
-                                        caption(p.status)
-                                    })
-                                    .child(when(
-                                        move || !active,
-                                        move || {
-                                            let t = target.clone();
-                                            let k = fk.clone();
-                                            button_sized(
-                                                "Open",
-                                                Tone::Plain,
-                                                BtnSize::Xs,
-                                                move || store.focus_agent(&k, t.clone()),
-                                            )
-                                        },
-                                    )),
+                                view()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(1.0))
+                                    .child(body("Root").font_weight(FontWeight::MEDIUM))
+                                    .child(path("/agent/root · host dormant")),
                             )
-                    },
-                ))
-        },
-    ))
+                            .child(status(|| "sleeping".into())),
+                    )
+                    .child(when(
+                        move || !streams().is_empty(),
+                        move || {
+                            row()
+                                .pl(px(12.0))
+                                .gap(px(10.0))
+                                .items_stretch()
+                                .child(view().w(px(1.0)).bg(ink::line()))
+                                .child(
+                                    view()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .gap(px(6.0))
+                                        .child(each(
+                                            streams,
+                                            |s| s.name.clone(),
+                                            move |item, _| {
+                                                let s = item.get();
+                                                let av_seed = s.name.clone();
+                                                let av_state = s.state.clone();
+                                                let mode = s.compact_mode();
+                                                row()
+                                                    .gap(px(7.0))
+                                                    .child(avatar::agent_avatar(
+                                                        av_seed,
+                                                        AvatarRole::Worker,
+                                                        move || av_state.clone(),
+                                                        18.0,
+                                                    ))
+                                                    .child(
+                                                        small(s.name)
+                                                            .font_weight(FontWeight::MEDIUM),
+                                                    )
+                                                    .child(view().flex_1())
+                                                    .child(
+                                                        text(mode)
+                                                            .font_family(MONO)
+                                                            .text_size(px(10.0))
+                                                            .text_color(ink::faint()),
+                                                    )
+                                            },
+                                        )),
+                                )
+                        },
+                    ))
+                    .child(hairline())
+                    .child(
+                        row()
+                            .gap(px(8.0))
+                            .child(caption("Wake host to mount /proc"))
+                            .child(view().flex_1())
+                            .child(button_sized("Wake", Tone::Plain, BtnSize::Xs, move || {
+                                store.wake_selected_project();
+                            })),
+                    )
+            },
+        ))
 }
 
 fn branches_section(store: Store) -> View {
@@ -516,7 +482,7 @@ fn routes_section(store: Store) -> View {
     ))
 }
 
-fn context_tab(store: Store) -> View {
+fn mnt_tab(store: Store) -> View {
     let body_view = view()
         .flex()
         .flex_col()
@@ -576,8 +542,8 @@ fn project_mounts_section(store: Store) -> View {
                 view()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .child(mono(move || {
+                    .gap(px(6.0))
+                    .child(path(move || {
                         let grants = store.focused().map(|i| i.snap.grants).unwrap_or_default();
                         if grants.is_empty() {
                             "no active /mnt/host grants".into()
@@ -597,6 +563,7 @@ fn project_mounts_section(store: Store) -> View {
                     ))
                     .child(
                         row()
+                            .pt(px(2.0))
                             .gap(px(6.0))
                             .child(button_sized(
                                 move || {
@@ -736,7 +703,7 @@ fn inbox_section(store: Store) -> View {
 }
 
 fn budget_llm_section(store: Store) -> View {
-    let lines = move || {
+    let oled_rows = move || {
         let Some(i) = store.focused() else {
             return Vec::new();
         };
@@ -746,7 +713,7 @@ fn budget_llm_section(store: Store) -> View {
                 .checked_div(u.context_window)
                 .unwrap_or(0);
             out.push((
-                "Context".to_string(),
+                "CONTEXT".to_string(),
                 format!(
                     "{pct}% · {} / {}",
                     compact_tokens(u.context_tokens),
@@ -756,48 +723,217 @@ fn budget_llm_section(store: Store) -> View {
         }
         if let Some(b) = &i.snap.budget {
             out.push((
-                "Budget".to_string(),
+                "RUNTIME".to_string(),
                 format!(
-                    "{}/{} · {}/{} tools · {}/{} calls",
+                    "{} / {}",
                     compact_secs(b.elapsed_secs),
-                    compact_secs(b.max_secs),
-                    b.tool_calls,
-                    b.max_tool_calls,
-                    b.model_calls,
-                    b.max_model_calls
+                    compact_secs(b.max_secs)
                 ),
             ));
+            out.push((
+                "TOOLS".to_string(),
+                format!("{} / {}", b.tool_calls, b.max_tool_calls),
+            ));
+            out.push((
+                "CALLS".to_string(),
+                format!("{} / {}", b.model_calls, b.max_model_calls),
+            ));
         }
-        if !i.snap.llm_summary.is_empty() {
-            out.push(("LLM (/mnt/llm)".to_string(), i.snap.llm_summary.join(" · ")));
+        if let Some(pool) = i
+            .snap
+            .llm_summary
+            .iter()
+            .flat_map(|s| s.split(" · "))
+            .find_map(|seg| seg.strip_prefix("pools: "))
+        {
+            out.push(("POOL".to_string(), pool.trim().to_string()));
         }
         out
     };
 
-    view().child(when(
-        move || !lines().is_empty(),
-        move || {
-            view()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(hairline())
-                .child(view().pt(px(6.0)).child(section("Model & Budget")))
-                .child(
+    let llm_rows = move || {
+        let Some(i) = store.focused() else {
+            return Vec::new();
+        };
+        i.snap
+            .llm_summary
+            .iter()
+            .flat_map(|s| s.split(" · "))
+            .filter_map(|seg| {
+                let seg = seg.trim();
+                if seg.is_empty() || seg.starts_with("pools: ") {
+                    return None;
+                }
+                let (k, v) = seg.split_once(": ").unwrap_or(("summary", seg));
+                Some((k.to_uppercase(), v.trim().to_string()))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let has_any = move || !oled_rows().is_empty() || !llm_rows().is_empty();
+
+    let has_meters = move || {
+        store
+            .focused()
+            .is_some_and(|i| i.snap.usage.is_some() || i.snap.budget.is_some())
+    };
+
+    let ctx_ratio = move || {
+        store
+            .focused()
+            .and_then(|i| i.snap.usage)
+            .map(|u| {
+                if u.context_window == 0 {
+                    0.0
+                } else {
+                    u.context_tokens as f32 / u.context_window as f32
+                }
+            })
+            .unwrap_or(0.0)
+    };
+    let ctx_readout = move || {
+        store
+            .focused()
+            .and_then(|i| i.snap.usage)
+            .map(|u| {
+                let pct = (u.context_tokens * 100)
+                    .checked_div(u.context_window)
+                    .unwrap_or(0);
+                format!("{pct}%")
+            })
+            .unwrap_or_else(|| "0%".into())
+    };
+    let tools_ratio = move || {
+        store
+            .focused()
+            .and_then(|i| i.snap.budget)
+            .map(|b| {
+                if b.max_tool_calls == 0 {
+                    0.0
+                } else {
+                    b.tool_calls as f32 / b.max_tool_calls as f32
+                }
+            })
+            .unwrap_or(0.0)
+    };
+    let tools_readout = move || {
+        store
+            .focused()
+            .and_then(|i| i.snap.budget)
+            .map(|b| format!("{}/{}", b.tool_calls, b.max_tool_calls))
+            .unwrap_or_else(|| "0".into())
+    };
+    let calls_ratio = move || {
+        store
+            .focused()
+            .and_then(|i| i.snap.budget)
+            .map(|b| {
+                if b.max_model_calls == 0 {
+                    0.0
+                } else {
+                    b.model_calls as f32 / b.max_model_calls as f32
+                }
+            })
+            .unwrap_or(0.0)
+    };
+    let calls_readout = move || {
+        store
+            .focused()
+            .and_then(|i| i.snap.budget)
+            .map(|b| format!("{}/{}", b.model_calls, b.max_model_calls))
+            .unwrap_or_else(|| "0".into())
+    };
+
+    view().child(when(has_any, move || {
+        view()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(hairline())
+            .child(view().pt(px(6.0)).child(section("Model & Budget")))
+            .child(when(has_meters, move || {
+                row()
+                    .justify_between()
+                    .px(px(18.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(ink::line())
+                    .bg(ink::card())
+                    .shadow(crate::components::raised())
+                    .child(hardware::fader_meter("CTX", ctx_ratio, ctx_readout, true))
+                    .child(hardware::fader_meter(
+                        "TLS",
+                        tools_ratio,
+                        tools_readout,
+                        false,
+                    ))
+                    .child(hardware::fader_meter(
+                        "REQ",
+                        calls_ratio,
+                        calls_readout,
+                        false,
+                    ))
+            }))
+            .child(when(
+                move || !oled_rows().is_empty(),
+                move || {
                     view()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
-                        .p(px(9.0))
-                        .rounded(px(3.0))
+                        .gap(px(5.0))
+                        .px(px(10.0))
+                        .py(px(9.0))
+                        .rounded(px(6.0))
                         .border_1()
                         .border_color(ink::line_strong())
                         .bg(ink::oled_bg())
-                        .shadow(sunken())
                         .child(each(
                             move || {
                                 let fk = store.focus.get().unwrap_or_default();
-                                lines()
+                                oled_rows()
+                                    .into_iter()
+                                    .map(|(k, v)| (fk.clone(), k, v))
+                                    .collect::<Vec<_>>()
+                            },
+                            Clone::clone,
+                            move |entry, _| {
+                                let (_, k, v) = entry.get();
+                                row()
+                                    .gap(px(8.0))
+                                    .child(
+                                        text(k)
+                                            .font_family(MONO)
+                                            .tabular_nums()
+                                            .text_size(px(9.5))
+                                            .text_color(ink::oled_dim()),
+                                    )
+                                    .child(view().flex_1())
+                                    .child(
+                                        text(v)
+                                            .font_family(MONO)
+                                            .tabular_nums()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ink::oled_fg()),
+                                    )
+                            },
+                        ))
+                },
+            ))
+            .child(when(
+                move || !llm_rows().is_empty(),
+                move || {
+                    view()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .pt(px(2.0))
+                        .child(section("LLM (/mnt/llm)"))
+                        .child(each(
+                            move || {
+                                let fk = store.focus.get().unwrap_or_default();
+                                llm_rows()
                                     .into_iter()
                                     .map(|(k, v)| (fk.clone(), k, v))
                                     .collect::<Vec<_>>()
@@ -811,25 +947,27 @@ fn budget_llm_section(store: Store) -> View {
                                     .gap(px(2.0))
                                     .child(
                                         text(k)
-                                            .font_family(crate::components::MONO)
-                                            .text_size(px(9.5))
-                                            .text_color(ink::oled_dim())
-                                            .uppercase(),
+                                            .font_family(MONO)
+                                            .text_size(px(9.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .letter_spacing(px(0.8))
+                                            .text_color(ink::faint()),
                                     )
                                     .child(
                                         text(v)
-                                            .font_family(crate::components::MONO)
-                                            .text_size(px(11.0))
-                                            .text_color(ink::oled_fg()),
+                                            .font_family(MONO)
+                                            .text_size(px(10.5))
+                                            .line_height(px(15.5))
+                                            .text_color(ink::muted()),
                                     )
                             },
-                        )),
-                )
-        },
-    ))
+                        ))
+                },
+            ))
+    }))
 }
 
-fn files_tab(store: Store) -> View {
+fn fs_tab(store: Store) -> View {
     let quick = row()
         .gap(px(4.0))
         .child(button_sized("/", Tone::Plain, BtnSize::Xs, move || {

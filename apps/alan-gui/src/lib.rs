@@ -9,12 +9,14 @@
 //! Macintosh shadows and bevelled controls, with alanworks Klein blue as the
 //! single accent.
 
+mod avatar;
 mod canvas;
 pub mod cli_bridge;
 pub mod client;
 mod components;
 mod desk;
 pub mod discovery;
+mod hardware;
 pub mod host_runner;
 mod inspector;
 pub mod model;
@@ -28,9 +30,8 @@ mod tape_view;
 pub mod worker;
 
 use components::{
-    BtnSize, DISPLAY, MONO, Tone, body, button, button_sized, caption, card, column, divider_h,
-    divider_v, divider_v_short, ink, modal_chassis, oled, path, pinstripes, row, section, segment,
-    segmented_bar, small, status_led,
+    BtnSize, MONO, Tone, body, button, button_sized, caption, card, column, divider_h, divider_v,
+    ink, modal_chassis, oled, path, row, section, segment, segmented_bar, small, status_led,
 };
 use host_runner::{LaunchMode, Posture};
 use model::Activity;
@@ -39,12 +40,12 @@ use nsh_core::element::desktop::{
     MenuItem, cancel_quit_request, on_quit_request, set_application_menu, title_bar, window,
 };
 use nsh_core::prelude::*;
-use state::{Store, ThemeMode};
+use state::{Store, StyleEdition, ThemeMode};
 
 /// Bundle identifier shared by the desktop launchers.
 pub const APP_ID: &str = "systems.thinksmart.alan";
 
-const BAR: f32 = 40.0;
+const BAR: f32 = 42.0;
 
 static LAUNCH_ATTACH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static LAUNCH_OPEN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -53,6 +54,7 @@ static LAUNCH_DRAWER: std::sync::OnceLock<state::DrawerTab> = std::sync::OnceLoc
 static LAUNCH_DRAWER_CLOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static LAUNCH_SETTINGS: std::sync::OnceLock<state::SettingsTab> = std::sync::OnceLock::new();
 static LAUNCH_THEME: std::sync::OnceLock<state::ThemeMode> = std::sync::OnceLock::new();
+static LAUNCH_STYLE: std::sync::OnceLock<state::StyleEdition> = std::sync::OnceLock::new();
 
 /// Explicit launch-time theme (`--theme light|dark`).
 pub fn theme_on_launch(theme: &str) {
@@ -61,6 +63,11 @@ pub fn theme_on_launch(theme: &str) {
         _ => state::ThemeMode::Light,
     };
     let _ = LAUNCH_THEME.set(parsed);
+}
+
+/// Explicit launch-time design style (`--style field|swiss`).
+pub fn style_on_launch(style: &str) {
+    let _ = LAUNCH_STYLE.set(components::parse_style_edition(style));
 }
 
 /// Explicit launch-time Settings Hub tab (`--settings mcp|routing|skills|memory|general`).
@@ -95,15 +102,15 @@ pub fn stage_on_launch(stage: &str) {
     let _ = LAUNCH_STAGE.set(parsed);
 }
 
-/// Explicit launch-time panel tab (`--drawer swarm|context|files|closed`).
+/// Explicit launch-time panel tab (`--drawer proc|mnt|fs|closed`).
 pub fn drawer_on_launch(drawer: &str) {
     let parsed = match drawer.trim().to_ascii_lowercase().as_str() {
-        "context" => Some(state::DrawerTab::Context),
-        "files" => Some(state::DrawerTab::Files),
+        "mnt" | "context" => Some(state::DrawerTab::Mnt),
+        "fs" | "files" => Some(state::DrawerTab::Fs),
         "closed" => None,
-        _ => Some(state::DrawerTab::Swarm),
+        _ => Some(state::DrawerTab::Proc),
     };
-    let _ = LAUNCH_DRAWER.set(parsed.unwrap_or(state::DrawerTab::Swarm));
+    let _ = LAUNCH_DRAWER.set(parsed.unwrap_or(state::DrawerTab::Proc));
     let _ = LAUNCH_DRAWER_CLOSED.set(parsed.is_none());
 }
 
@@ -141,10 +148,22 @@ pub fn App() -> impl IntoElement {
             })
         })
         .unwrap_or_default();
+    let initial_style = LAUNCH_STYLE
+        .get()
+        .copied()
+        .or_else(|| {
+            std::env::var("ALAN_GUI_STYLE")
+                .ok()
+                .map(|s| components::parse_style_edition(&s))
+        })
+        .unwrap_or_default();
     store.theme.set(initial_theme);
+    store.style.set(initial_style);
     components::set_theme_mode(initial_theme);
+    components::set_style_edition(initial_style);
     set_tokens(
-        nsh_base::tokens_of(Some(components::theme_json(initial_theme))).expect("valid theme"),
+        nsh_base::tokens_of(Some(&components::theme_json(initial_theme, initial_style)))
+            .expect("valid theme"),
     );
     store.start();
     if let Some(dir) = LAUNCH_ATTACH.get() {
@@ -172,16 +191,16 @@ pub fn App() -> impl IntoElement {
     if let Ok(drawer_env) = std::env::var("ALAN_GUI_DRAWER") {
         match drawer_env.trim().to_ascii_lowercase().as_str() {
             "closed" => store.xray_open.set(false),
-            "context" => {
-                store.drawer_tab.set(state::DrawerTab::Context);
+            "mnt" | "context" => {
+                store.drawer_tab.set(state::DrawerTab::Mnt);
                 store.xray_open.set(true);
             }
-            "files" => {
-                store.drawer_tab.set(state::DrawerTab::Files);
+            "fs" | "files" => {
+                store.drawer_tab.set(state::DrawerTab::Fs);
                 store.xray_open.set(true);
             }
             _ => {
-                store.drawer_tab.set(state::DrawerTab::Swarm);
+                store.drawer_tab.set(state::DrawerTab::Proc);
                 store.xray_open.set(true);
             }
         }
@@ -215,7 +234,7 @@ pub fn App() -> impl IntoElement {
             store.fs_preview.set(None);
             store.fs_path.set("/".into());
         }
-        if store.drawer_tab.get() == state::DrawerTab::Files
+        if store.drawer_tab.get() == state::DrawerTab::Fs
             && store.xray_open.get()
             && cur_focus.is_some()
             && (focus_changed || store.fs_entries.with_untracked(Vec::is_empty))
@@ -244,13 +263,15 @@ pub fn App() -> impl IntoElement {
         .restore_bounds(true)
         .content(move || {
             view().flex().flex_col().flex_1().child(each(
-                move || vec![store.theme.get()],
-                |m: &ThemeMode| *m,
-                move |mode, _| {
-                    let m = mode.get();
+                move || vec![(store.theme.get(), store.style.get())],
+                |k: &(ThemeMode, StyleEdition)| *k,
+                move |item, _| {
+                    let (m, st) = item.get();
                     components::set_theme_mode(m);
+                    components::set_style_edition(st);
                     set_tokens(
-                        nsh_base::tokens_of(Some(components::theme_json(m))).expect("valid theme"),
+                        nsh_base::tokens_of(Some(&components::theme_json(m, st)))
+                            .expect("valid theme"),
                     );
                     workbench_root(store)
                 },
@@ -787,7 +808,53 @@ fn topbar(store: Store) -> View {
         ink::faint()
     };
 
+    let theme_dial = move || {
+        row()
+            .gap(px(4.0))
+            .pl(px(4.0))
+            .child(
+                components::apply_font(text("L"), components::chrome_font())
+                    .tabular_nums()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || {
+                        if store.theme.get() == ThemeMode::Light {
+                            ink::text()
+                        } else {
+                            ink::muted()
+                        }
+                    }),
+            )
+            .child(hardware::rotary_knob(
+                22.0,
+                move || {
+                    if store.theme.get() == ThemeMode::Dark {
+                        42.0
+                    } else {
+                        -42.0
+                    }
+                },
+                true,
+                move || store.toggle_theme(),
+            ))
+            .child(
+                components::apply_font(text("D"), components::chrome_font())
+                    .tabular_nums()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || {
+                        if store.theme.get() == ThemeMode::Dark {
+                            ink::text()
+                        } else {
+                            ink::muted()
+                        }
+                    }),
+            )
+    };
+
     view()
+        .relative()
+        .overflow_hidden()
         .h(px(BAR))
         .flex()
         .flex_row()
@@ -795,32 +862,32 @@ fn topbar(store: Store) -> View {
         .gap(px(8.0))
         .pl(move || px(title_bar().left.0.max(76.0) + 10.0))
         .pr(px(12.0))
-        .bg(ink::window())
+        .bg(ink::sidebar())
+        .child(desk::panel_layer())
         .child(
             row()
-                .gap(px(4.0))
+                .gap(px(5.0))
                 .child(
-                    text("ALAN")
-                        .font_family(DISPLAY)
-                        .text_size(px(17.0))
+                    components::apply_font(text("ALAN"), components::chrome_font())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .letter_spacing(px(2.2))
                         .text_color(ink::text()),
                 )
                 .child(
                     view()
-                        .w(px(15.0))
-                        .h(px(15.0))
-                        .rounded(px(2.0))
-                        .bg(ink::klein())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            text("9")
-                                .font_family(MONO)
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(components::hex(0xffffff)),
-                        ),
+                        .w(px(4.5))
+                        .h(px(4.5))
+                        .rounded(px(2.25))
+                        .bg(ink::klein()),
+                )
+                .child(
+                    text("9")
+                        .font_family(MONO)
+                        .tabular_nums()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ink::muted()),
                 ),
         )
         .child(when(
@@ -828,7 +895,7 @@ fn topbar(store: Store) -> View {
             || {
                 row()
                     .gap(px(8.0))
-                    .child(divider_v_short(14.0))
+                    .child(caption("/"))
                     .child(small("Settings & Extensions"))
             },
         ))
@@ -837,7 +904,7 @@ fn topbar(store: Store) -> View {
             move || {
                 row()
                     .gap(px(8.0))
-                    .child(divider_v_short(14.0))
+                    .child(caption("/"))
                     .child(
                         text(move || {
                             if let Some(i) = store.focused() {
@@ -863,18 +930,7 @@ fn topbar(store: Store) -> View {
             },
         ))
         .child(oled(oled_led, oled_text))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(24.0))
-                .h_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .px(px(6.0))
-                .window_drag(true)
-                .child(pinstripes(3)),
-        )
+        .child(view().flex_1().min_w(px(24.0)).h_full().window_drag(true))
         .child(when(
             move || store.toast.get().is_some(),
             move || {
@@ -924,7 +980,7 @@ fn topbar(store: Store) -> View {
                     }))
                     .child(when(has_focus, move || {
                         row()
-                            .gap(px(2.0))
+                            .gap(px(4.0))
                             .child(button_sized(
                                 "Terminal",
                                 Tone::Quiet,
@@ -935,6 +991,14 @@ fn topbar(store: Store) -> View {
                                 button_sized("Stop", Tone::Danger, BtnSize::Xs, move || {
                                     store.interrupt()
                                 })
+                                .gap(px(4.0))
+                                .child(
+                                    hardware::transport_symbol(
+                                        hardware::TransportKind::Stop,
+                                        ink::danger(),
+                                        8.5,
+                                    ),
+                                )
                             }))
                             .child(when(queue_paused, move || {
                                 button_sized("Continue", Tone::Primary, BtnSize::Xs, move || {
@@ -954,29 +1018,8 @@ fn topbar(store: Store) -> View {
                         BtnSize::Xs,
                         move || store.xray_open.update(|open| *open = !*open),
                     ))
-                    .child(button_sized(
-                        move || match store.theme.get() {
-                            ThemeMode::Dark => "LIGHT",
-                            ThemeMode::Light => "DARK",
-                        },
-                        Tone::Plain,
-                        BtnSize::Xs,
-                        move || store.toggle_theme(),
-                    ))
+                    .child(theme_dial())
             },
         ))
-        .child(when(
-            move || store.settings_open.get(),
-            move || {
-                button_sized(
-                    move || match store.theme.get() {
-                        ThemeMode::Dark => "LIGHT",
-                        ThemeMode::Light => "DARK",
-                    },
-                    Tone::Plain,
-                    BtnSize::Xs,
-                    move || store.toggle_theme(),
-                )
-            },
-        ))
+        .child(when(move || store.settings_open.get(), theme_dial))
 }

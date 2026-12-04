@@ -5,10 +5,13 @@ use nsh_base::{MarkdownOptions, text_view};
 use nsh_core::element::{ImageSrc, input};
 use nsh_core::prelude::*;
 
+use crate::avatar::{self, AvatarRole};
 use crate::components::{
-    BtnSize, DISPLAY, Tone, body, button, button_sized, caption, card, column, floating, hairline,
-    ink, mono, path, raised, row, section, small, status, sunken,
+    BtnSize, MONO, Tone, body, button, button_sized, caption, card, column, floating, hairline,
+    ink, mono, path, primary_fg, raised, row, section, segment, segmented_bar, small, status,
+    sunken,
 };
+use crate::hardware::{self, TransportKind};
 use crate::model::{
     ActionReceipt, Activity, Message, PlanStep, RequestKind, Role, content_hash, is_reject,
     option_label, plan_glyph,
@@ -107,8 +110,9 @@ fn empty_state(store: Store) -> View {
         )
         .child(
             text("EVERYTHING IS A FILE. EVEN AN AGENT.")
-                .font_family(DISPLAY)
-                .text_size(px(30.0))
+                .text_size(px(28.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .letter_spacing(px(-0.4))
                 .text_color(ink::klein()),
         )
         .child(
@@ -135,17 +139,71 @@ fn empty_state(store: Store) -> View {
 }
 
 fn sleeping_project_stage(store: Store) -> View {
+    let ws_name = signal(String::new());
+    let ws_scope = signal(String::new());
+    let ws_persist = signal("persistent");
+    let ws_write_mode = signal("read-only");
+
+    let submit_ws = move || {
+        let Some(p) = store.focused_project() else {
+            return;
+        };
+        let name = ws_name.get_untracked();
+        let scope = ws_scope.get_untracked();
+        if name.trim().is_empty() || scope.trim().is_empty() {
+            store
+                .toast
+                .set(Some(("Enter workstream name and scope".into(), false)));
+            return;
+        }
+        store.create_workstream(
+            p.canonical_root_path,
+            name,
+            scope,
+            ws_persist.get_untracked().to_string(),
+            ws_write_mode.get_untracked().to_string(),
+        );
+        ws_name.set(String::new());
+        ws_scope.set(String::new());
+    };
+
+    let streams_for_project = move || {
+        store
+            .focused_project()
+            .map(|p| {
+                let dir = p.canonical_root_path.clone();
+                p.streams
+                    .into_iter()
+                    .map(|s| (dir.clone(), s))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
     let content = column()
         .gap(px(14.0))
-        .py(px(22.0))
+        .py(px(26.0))
         .child(
             row()
-                .gap(px(10.0))
+                .gap(px(12.0))
+                .child(each(
+                    move || {
+                        store
+                            .focused_project()
+                            .map(|p| vec![p.project_key])
+                            .unwrap_or_default()
+                    },
+                    Clone::clone,
+                    move |pk, _| {
+                        let seed = format!("root:{}", pk.get());
+                        avatar::agent_avatar(seed, AvatarRole::Root, || "sleeping".into(), 28.0)
+                    },
+                ))
                 .child(
                     column()
                         .flex_1()
                         .min_w(px(0.0))
-                        .gap(px(3.0))
+                        .gap(px(4.0))
                         .child(
                             text(move || {
                                 store
@@ -153,8 +211,10 @@ fn sleeping_project_stage(store: Store) -> View {
                                     .map(|p| p.display_name())
                                     .unwrap_or_default()
                             })
-                            .text_size(px(18.0))
+                            .text_size(px(24.0))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .letter_spacing(px(-0.45))
+                            .line_height(px(29.0))
                             .text_color(ink::text()),
                         )
                         .child(path(move || {
@@ -164,34 +224,145 @@ fn sleeping_project_stage(store: Store) -> View {
                                 .unwrap_or_default()
                         })),
                 )
-                .child(button_sized("Start Project", Tone::Primary, BtnSize::Sm, move || {
-                    store.wake_selected_project()
-                })),
+                .child(
+                    button_sized("Start Project", Tone::Primary, BtnSize::Sm, move || {
+                        store.wake_selected_project()
+                    })
+                    .gap(px(6.0))
+                    .child(hardware::transport_symbol(
+                        TransportKind::Play,
+                        primary_fg(),
+                        9.5,
+                    )),
+                ),
         )
         .child(hairline())
         .child(
             row()
                 .gap(px(12.0))
-                .child(caption(move || {
-                    store
-                        .focused_project()
-                        .map(|p| {
-                            let ws = p.streams.len();
-                            let ws_word = if ws == 1 { "workstream" } else { "workstreams" };
-                            format!(
-                                "{ws} {ws_word} · {} unread — Start Project or send below to wake Root.",
-                                p.unread_inbox_count
-                            )
-                        })
-                        .unwrap_or_default()
-                }))
+                .child(
+                    caption(move || {
+                        store
+                            .focused_project()
+                            .map(|p| {
+                                let ws = p.streams.len();
+                                let ws_word = if ws == 1 {
+                                    "workstream"
+                                } else {
+                                    "workstreams"
+                                };
+                                format!(
+                                    "{ws} {ws_word} · {} unread — Start Project or send below to wake Root.",
+                                    p.unread_inbox_count
+                                )
+                            })
+                            .unwrap_or_default()
+                    })
+                    .tabular_nums(),
+                )
                 .child(view().flex_1())
-                .child(button_sized("+ Workstream", Tone::Plain, BtnSize::Xs, move || {
-                    store.drawer_tab.set(crate::state::DrawerTab::Swarm);
-                    store.xray_open.set(true);
-                    store.workstream_form_open.set(true);
-                })),
+                .child(button_sized(
+                    move || {
+                        if store.workstream_form_open.get() {
+                            "Cancel"
+                        } else {
+                            "+ Workstream"
+                        }
+                    },
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || store.workstream_form_open.update(|open| *open = !*open),
+                )),
         )
+        .child(when(
+            move || store.workstream_form_open.get() && store.focused_project().is_some(),
+            move || {
+                card()
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .child(
+                        row()
+                            .gap(px(8.0))
+                            .child(
+                                view()
+                                    .w(px(200.0))
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(ink::line())
+                                    .bg(ink::well())
+                                    .child(
+                                        input()
+                                            .placeholder("name (e.g. api-refactor)")
+                                            .caret_color(ink::klein())
+                                            .value(move || ws_name.get())
+                                            .on_change(move |v: &str| ws_name.set(v.to_string())),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(ink::line())
+                                    .bg(ink::well())
+                                    .child(
+                                        input()
+                                            .placeholder("goal or scope summary")
+                                            .caret_color(ink::klein())
+                                            .value(move || ws_scope.get())
+                                            .on_change(move |v: &str| ws_scope.set(v.to_string()))
+                                            .on_submit(move |_: &str| submit_ws()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(8.0))
+                            .child(
+                                segmented_bar()
+                                    .child(segment(
+                                        "Persistent",
+                                        move || ws_persist.get() == "persistent",
+                                        move || ws_persist.set("persistent"),
+                                    ))
+                                    .child(segment(
+                                        "One-off",
+                                        move || ws_persist.get() == "one-off",
+                                        move || ws_persist.set("one-off"),
+                                    )),
+                            )
+                            .child(
+                                segmented_bar()
+                                    .child(segment(
+                                        "Read-only",
+                                        move || ws_write_mode.get() == "read-only",
+                                        move || ws_write_mode.set("read-only"),
+                                    ))
+                                    .child(segment(
+                                        "Shared",
+                                        move || ws_write_mode.get() == "shared-queue",
+                                        move || ws_write_mode.set("shared-queue"),
+                                    ))
+                                    .child(segment(
+                                        "Worktree",
+                                        move || ws_write_mode.get() == "worktree",
+                                        move || ws_write_mode.set("worktree"),
+                                    )),
+                            )
+                            .child(view().flex_1())
+                            .child(button_sized(
+                                "Create",
+                                Tone::Primary,
+                                BtnSize::Xs,
+                                submit_ws,
+                            )),
+                    )
+            },
+        ))
         .child(when(
             move || {
                 store
@@ -199,32 +370,72 @@ fn sleeping_project_stage(store: Store) -> View {
                     .is_some_and(|p| !p.streams.is_empty())
             },
             move || {
-                column()
+                card()
+                    .px(px(16.0))
+                    .py(px(12.0))
                     .gap(px(0.0))
                     .child(view().pb(px(6.0)).child(section("Workstreams")))
                     .child(each(
-                        move || {
-                            store
-                                .focused_project()
-                                .map(|p| p.streams)
-                                .unwrap_or_default()
-                        },
-                        |s| s.name.clone(),
+                        streams_for_project,
+                        |(dir, s)| (dir.clone(), s.name.clone(), s.state.clone(), s.write_mode.clone()),
                         move |item, idx| {
-                            let s = item.get();
+                            let (dir, s) = item.get();
+                            let archive_dir = dir.clone();
+                            let archive_name = s.name.clone();
+                            let av_seed = s.name.clone();
+                            let av_state = s.state.clone();
                             let meta = s.summary_meta();
                             column()
                                 .gap(px(0.0))
                                 .child(when(move || idx.get() > 0, hairline))
                                 .child(
                                     row()
-                                        .py(px(7.0))
-                                        .gap(px(8.0))
-                                        .child(status(move || s.state.clone()))
-                                        .child(body(s.name.clone()).font_weight(FontWeight::MEDIUM))
-                                        .child(caption(meta))
-                                        .child(view().flex_1())
-                                        .child(small(s.scope.clone())),
+                                        .items_start()
+                                        .gap(px(12.0))
+                                        .py(px(10.0))
+                                        .child(
+                                            view().pt(px(2.0)).child(avatar::agent_avatar(
+                                                av_seed,
+                                                AvatarRole::Worker,
+                                                move || av_state.clone(),
+                                                24.0,
+                                            )),
+                                        )
+                                        .child(
+                                            column()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .gap(px(3.5))
+                                                .child(
+                                                    row()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            body(s.name.clone())
+                                                                .font_weight(FontWeight::MEDIUM),
+                                                        )
+                                                        .child(
+                                                            text(meta)
+                                                                .font_family(MONO)
+                                                                .tabular_nums()
+                                                                .text_size(px(10.5))
+                                                                .text_color(ink::faint()),
+                                                        )
+                                                        .child(view().flex_1())
+                                                        .child(status(move || s.state.clone()))
+                                                        .child(button_sized(
+                                                            "Archive",
+                                                            Tone::Quiet,
+                                                            BtnSize::Xs,
+                                                            move || {
+                                                                store.archive_workstream(
+                                                                    archive_dir.clone(),
+                                                                    archive_name.clone(),
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(small(s.scope.clone())),
+                                        ),
                                 )
                         },
                     ))
@@ -286,6 +497,7 @@ fn conversation(store: Store) -> View {
                 column()
                     .gap(px(14.0))
                     .py(px(18.0))
+                    .child(focused_agent_strip(store))
                     .child(lost_banner(store))
                     .child(notice_banner(store))
                     .child(plan(store))
@@ -293,6 +505,82 @@ fn conversation(store: Store) -> View {
                     .child(transcript(store)),
             )),
     )
+}
+
+fn focused_agent_strip(store: Store) -> View {
+    view().child(each(
+        move || {
+            store
+                .focused()
+                .map(|i| {
+                    vec![(
+                        i.key().to_string(),
+                        i.agent_path(),
+                        i.snap.root_agent.clone(),
+                    )]
+                })
+                .unwrap_or_default()
+        },
+        Clone::clone,
+        move |item, _| {
+            let (_, agent_path, root_agent) = item.get();
+            let is_root = root_agent.is_empty() || agent_path == root_agent;
+            let role = if is_root {
+                AvatarRole::Root
+            } else {
+                AvatarRole::Worker
+            };
+            let title = if is_root {
+                "Root".to_string()
+            } else {
+                store
+                    .focused()
+                    .and_then(|i| {
+                        i.snap
+                            .processes
+                            .into_iter()
+                            .find(|p| p.agent_path == agent_path)
+                            .map(|p| format!("#{} {}", p.pid, p.title))
+                    })
+                    .unwrap_or_else(|| agent_path.clone())
+            };
+            let seed = if is_root {
+                format!(
+                    "root:{}",
+                    store.focused().map(|i| i.label()).unwrap_or_default()
+                )
+            } else {
+                agent_path.clone()
+            };
+            column()
+                .gap(px(10.0))
+                .child(
+                    row()
+                        .gap(px(10.0))
+                        .child(avatar::agent_avatar(
+                            seed,
+                            role,
+                            move || {
+                                store
+                                    .focused()
+                                    .map(|i| i.state_text())
+                                    .unwrap_or_else(|| "idle".into())
+                            },
+                            22.0,
+                        ))
+                        .child(body(title).font_weight(FontWeight::MEDIUM))
+                        .child(path(agent_path))
+                        .child(view().flex_1())
+                        .child(status(move || {
+                            store
+                                .focused()
+                                .map(|i| i.state_text())
+                                .unwrap_or_else(|| "idle".into())
+                        })),
+                )
+                .child(hairline())
+        },
+    ))
 }
 
 /// Flush hairline Process Receipts when child Agent Processes exist.
@@ -323,11 +611,11 @@ fn process_receipts(store: Store) -> View {
                         .child(section("Subagents & Processes"))
                         .child(view().flex_1())
                         .child(button_sized(
-                            "Inspect Swarm",
+                            "Inspect /proc",
                             Tone::Quiet,
                             BtnSize::Xs,
                             move || {
-                                store.drawer_tab.set(crate::state::DrawerTab::Swarm);
+                                store.drawer_tab.set(crate::state::DrawerTab::Proc);
                                 store.xray_open.set(true);
                             },
                         )),
@@ -813,9 +1101,10 @@ fn composer(store: Store) -> View {
     view()
         .flex()
         .flex_col()
-        .gap(px(6.0))
-        .p(px(10.0))
-        .rounded(px(4.0))
+        .gap(px(7.0))
+        .px(px(14.0))
+        .py(px(11.0))
+        .rounded(px(8.0))
         .border_1()
         .border_color(ink::line_strong())
         .bg(ink::card())
@@ -847,23 +1136,31 @@ fn composer(store: Store) -> View {
                     }
                 }))
                 .child(view().flex_1())
-                .child(caption(move || {
-                    if running() {
-                        "↩ queue · Steer sends now"
-                    } else {
-                        "↩ send · ⇧↩ newline"
-                    }
-                }))
+                .child(
+                    caption(move || {
+                        if running() {
+                            "↩ queue · Steer sends now"
+                        } else {
+                            "↩ send · ⇧↩ newline"
+                        }
+                    })
+                    .tabular_nums(),
+                )
                 .child(when(running, move || {
                     button_sized("Steer", Tone::Plain, BtnSize::Sm, move || {
                         store.submit(true)
                     })
                 }))
-                .child(button_sized(
-                    "Send",
-                    Tone::Primary,
-                    BtnSize::Sm,
-                    move || store.submit(false),
-                )),
+                .child(
+                    button_sized("Send", Tone::Primary, BtnSize::Sm, move || {
+                        store.submit(false)
+                    })
+                    .gap(px(5.0))
+                    .child(hardware::transport_symbol(
+                        TransportKind::Send,
+                        primary_fg(),
+                        9.5,
+                    )),
+                ),
         )
 }

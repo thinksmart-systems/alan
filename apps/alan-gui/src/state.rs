@@ -29,9 +29,9 @@ pub enum StageTab {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawerTab {
     #[default]
-    Swarm,
-    Context,
-    Files,
+    Proc,
+    Mnt,
+    Fs,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +49,13 @@ pub enum ThemeMode {
     #[default]
     Light,
     Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StyleEdition {
+    #[default]
+    Field,
+    Swiss,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,13 +223,15 @@ pub struct Store {
     pub sound_enabled: Signal<bool>,
     /// Hardware surface appearance: Field Silver (`Light`) or Field Black (`Dark`).
     pub theme: Signal<ThemeMode>,
+    /// Visual typography & accent edition: `Field` (SF Mono + Signal Orange) or `Swiss` (SF Pro + Klein Blue).
+    pub style: Signal<StyleEdition>,
     /// Launch options sheet for a picked folder: (dir, mode, posture).
     pub open_prompt: Signal<Option<(PathBuf, LaunchMode, Posture)>>,
     /// Quit confirmation modal when managed projects are actively running.
     pub confirm_quit: Signal<bool>,
     /// Center stage view tab: Conversation | Tape.
     pub stage_tab: Signal<StageTab>,
-    /// Right workbench panel tab: Swarm | Context | Files.
+    /// Right workbench panel tab: `/proc` | `/mnt` | `/fs`.
     pub drawer_tab: Signal<DrawerTab>,
     /// Persistent bound projects from `alan project list`.
     pub projects: Signal<Vec<ProjectRecordDto>>,
@@ -230,7 +239,7 @@ pub struct Store {
     pub selected_project: Signal<Option<String>>,
     /// Workflow inbox digests for the currently selected project.
     pub project_inbox: Signal<Option<ProjectInboxDto>>,
-    /// Inline `+ New Workstream` form disclosure inside Swarm tab.
+    /// Inline `+ New Workstream` form disclosure on the sleeping project stage.
     pub workstream_form_open: Signal<bool>,
     /// Pending prompt queued while waking a sleeping project (`(dir, body, steer)`).
     pub pending_wake_prompt: Signal<Option<(PathBuf, String, bool)>>,
@@ -273,10 +282,11 @@ impl Store {
             details_open: signal(None),
             sound_enabled: signal(true),
             theme: signal(ThemeMode::Light),
+            style: signal(StyleEdition::Field),
             open_prompt: signal(None),
             confirm_quit: signal(false),
             stage_tab: signal(StageTab::Conversation),
-            drawer_tab: signal(DrawerTab::Swarm),
+            drawer_tab: signal(DrawerTab::Proc),
             projects: signal(Vec::new()),
             selected_project: signal(None),
             project_inbox: signal(None),
@@ -325,6 +335,15 @@ impl Store {
             ThemeMode::Dark => ThemeMode::Light,
         };
         self.theme.set(next);
+        tactile::play(tactile::Click::Toggle);
+    }
+
+    pub fn toggle_style(&self) {
+        let next = match self.style.get_untracked() {
+            StyleEdition::Field => StyleEdition::Swiss,
+            StyleEdition::Swiss => StyleEdition::Field,
+        };
+        self.style.set(next);
         tactile::play(tactile::Click::Toggle);
     }
 
@@ -886,7 +905,7 @@ impl Store {
                     }
                 }
                 if accepted
-                    && self.drawer_tab.get_untracked() == DrawerTab::Files
+                    && self.drawer_tab.get_untracked() == DrawerTab::Fs
                     && self.xray_open.get_untracked()
                     && self.focus.get_untracked().as_deref() == Some(key.as_str())
                 {
@@ -1181,7 +1200,9 @@ mod tests {
     #[test]
     fn v03_workbench_defaults_match_spec() {
         assert_eq!(StageTab::default(), StageTab::Conversation);
-        assert_eq!(DrawerTab::default(), DrawerTab::Swarm);
+        assert_eq!(DrawerTab::default(), DrawerTab::Proc);
+        assert_eq!(ThemeMode::default(), ThemeMode::Light);
+        assert_eq!(StyleEdition::default(), StyleEdition::Field);
         let dir = std::env::temp_dir();
         assert!(same_dir(&dir, &dir));
     }
