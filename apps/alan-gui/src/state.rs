@@ -81,10 +81,16 @@ impl Instance {
         self.agent.clone().unwrap_or_else(|| "/agent/root".into())
     }
 
+    /// True when `self.snap` belongs to the currently selected Agent Process.
+    pub fn snap_current(&self) -> bool {
+        !self.snap.agent.is_empty() && self.snap.agent == self.agent_path()
+    }
+
     pub fn state_text(&self) -> String {
         match &self.link {
             Link::Attaching => "attaching".into(),
             Link::Lost(_) => "disconnected".into(),
+            Link::Live if !self.snap_current() => "switching".into(),
             Link::Live if !self.snap.requests.is_empty() => "needs you".into(),
             Link::Live => self.snap.activity.label().into(),
         }
@@ -491,14 +497,20 @@ impl Store {
 
     pub fn focus_agent(&self, key: &str, agent: String) {
         self.focus.set(Some(key.to_string()));
+        let mut changed = false;
         self.edit(key, |i| {
-            i.agent = Some(agent.clone());
-            i.live.clear();
+            if i.agent.as_deref() != Some(agent.as_str()) {
+                i.agent = Some(agent.clone());
+                i.live.clear();
+                changed = true;
+            }
         });
-        self.send(Intent::FocusAgent {
-            key: key.to_string(),
-            agent,
-        });
+        if changed {
+            self.send(Intent::FocusAgent {
+                key: key.to_string(),
+                agent,
+            });
+        }
     }
 
     pub fn toggle_project_tree(&self, key: &str) {
@@ -759,11 +771,17 @@ impl Store {
 
     fn apply(&self, update: Update) {
         match update {
-            Update::Attaching(key) => self.edit(&key, |i| i.link = Link::Attaching),
+            Update::Attaching(key) => self.edit(&key, |i| {
+                i.link = Link::Attaching;
+                i.agent = None;
+                i.live.clear();
+            }),
             Update::Live { key, agent } => {
                 self.edit(&key, |i| {
                     i.link = Link::Live;
-                    i.agent = Some(agent);
+                    if i.agent.is_none() {
+                        i.agent = Some(agent);
+                    }
                 });
                 if self.drawer_tab.get_untracked() == DrawerTab::Files
                     && self.xray_open.get_untracked()
@@ -774,12 +792,25 @@ impl Store {
                 }
             }
             Update::Snapshot(key, snap) => self.edit(&key, |i| {
-                if snap.messages != i.snap.messages || snap.activity != Activity::Running {
+                if let Some(wanted) = i.agent.as_deref()
+                    && !snap.agent.is_empty()
+                    && snap.agent != wanted
+                {
+                    return;
+                }
+                if snap.agent != i.snap.agent
+                    || snap.messages != i.snap.messages
+                    || snap.activity != Activity::Running
+                {
                     i.live.clear();
                 }
                 i.snap = *snap;
             }),
-            Update::Output(key, text) => self.edit(&key, |i| i.live.push_str(&text)),
+            Update::Output { key, agent, text } => self.edit(&key, |i| {
+                if i.snap_current() && i.snap.agent == agent {
+                    i.live.push_str(&text);
+                }
+            }),
             Update::FsDir { key, path, entries } => {
                 if self.focus.get_untracked().as_deref() == Some(key.as_str()) {
                     self.fs_path.set(path);
@@ -814,8 +845,11 @@ impl Store {
 
 pub fn collect_attention(list: &[Instance]) -> Vec<Attention> {
     let mut out = Vec::new();
-    for instance in list.iter().filter(|i| i.link == Link::Live) {
-        let agent = instance.agent_path();
+    for instance in list
+        .iter()
+        .filter(|i| i.link == Link::Live && i.snap_current())
+    {
+        let agent = instance.snap.agent.clone();
         for request in &instance.snap.requests {
             out.push(Attention {
                 key: instance.key().to_string(),
@@ -853,7 +887,10 @@ mod tests {
     use crate::discovery::HostStatus;
 
     fn instance(boot: &str, link: Link, requests: usize) -> Instance {
-        let mut snap = Snapshot::default();
+        let mut snap = Snapshot {
+            agent: "/agent/7".into(),
+            ..Snapshot::default()
+        };
         for n in 0..requests {
             snap.requests.push(PendingRequest::from_files(
                 &format!("r{n}"),
@@ -912,13 +949,30 @@ mod tests {
     fn attention_identity_and_equality_distinguish_agent_processes() {
         let mut root_inst = instance("aaaaaaaa-1", Link::Live, 1);
         root_inst.agent = Some("/agent/root".into());
+        root_inst.snap.agent = "/agent/root".into();
         root_inst.snap.requests[0].id = "r0".into();
         let mut child_inst = root_inst.clone();
         child_inst.agent = Some("/agent/7".into());
+        child_inst.snap.agent = "/agent/7".into();
         let a_root = collect_attention(&[root_inst]).pop().unwrap();
         let a_child = collect_attention(&[child_inst]).pop().unwrap();
         assert_ne!(a_root.identity(), a_child.identity());
         assert_ne!(a_root, a_child);
+    }
+
+    #[test]
+    fn collect_attention_suppresses_stale_snapshot_during_agent_switch() {
+        let mut switching = instance("aaaaaaaa-1", Link::Live, 1);
+        switching.agent = Some("/agent/9".into());
+        assert!(!switching.snap_current());
+        assert_eq!(switching.state_text(), "switching");
+        assert!(collect_attention(std::slice::from_ref(&switching)).is_empty());
+
+        switching.snap.agent = "/agent/9".into();
+        assert!(switching.snap_current());
+        let attention = collect_attention(&[switching]);
+        assert_eq!(attention.len(), 1);
+        assert_eq!(attention[0].agent, "/agent/9");
     }
 
     #[test]

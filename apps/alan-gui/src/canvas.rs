@@ -466,7 +466,7 @@ fn transcript(store: Store) -> View {
         store
             .focused()
             .map(|i| {
-                let scope = format!("{}|{}", i.key(), i.agent_path());
+                let scope = format!("{}|{}", i.key(), i.snap.agent);
                 i.snap
                     .messages
                     .into_iter()

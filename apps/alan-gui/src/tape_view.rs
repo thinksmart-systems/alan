@@ -90,7 +90,7 @@ pub fn render(store: Store) -> View {
     let scope_key = move || {
         store
             .focused()
-            .map(|i| format!("{}|{}", i.key(), i.agent_path()))
+            .map(|i| format!("{}|{}", i.key(), i.snap.agent))
             .unwrap_or_default()
     };
 

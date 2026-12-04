@@ -66,7 +66,11 @@ pub enum Update {
         agent: String,
     },
     Snapshot(Key, Box<Snapshot>),
-    Output(Key, String),
+    Output {
+        key: Key,
+        agent: String,
+        text: String,
+    },
     FsDir {
         key: Key,
         path: String,
@@ -494,7 +498,15 @@ async fn output_tail(
             break;
         }
         let text = carry.push(&bytes);
-        if !text.is_empty() && updates.send(Update::Output(key.clone(), text)).is_err() {
+        if !text.is_empty()
+            && updates
+                .send(Update::Output {
+                    key: key.clone(),
+                    agent: agent.clone(),
+                    text,
+                })
+                .is_err()
+        {
             break;
         }
     }
