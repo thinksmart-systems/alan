@@ -5,7 +5,7 @@ use nsh_core::element::input;
 use nsh_core::prelude::*;
 
 use crate::components::{body, caption, card, floating, ink, kbd, list_row, row, small};
-use crate::state::Store;
+use crate::state::{StageTab, Store};
 use crate::tactile;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,7 +14,9 @@ pub enum Command {
     Focus(String),
     Attach(String),
     Scan,
+    Stage(StageTab),
     ToggleXRay,
+    ToggleMountFinder,
     ToggleSound,
     CopyAttach,
     Stop,
@@ -57,7 +59,22 @@ pub fn items(store: Store) -> Vec<Item> {
         command: Command::Scan,
     });
     out.push(Item {
-        label: "Toggle alan9 X-Ray".into(),
+        label: "Switch to Conversation".into(),
+        hint: "⌘1 / stage".into(),
+        command: Command::Stage(StageTab::Conversation),
+    });
+    out.push(Item {
+        label: "Switch to Execution Tape".into(),
+        hint: "⌘T".into(),
+        command: Command::Stage(StageTab::Tape),
+    });
+    out.push(Item {
+        label: "Switch to Process Graph".into(),
+        hint: "⌘G".into(),
+        command: Command::Stage(StageTab::Graph),
+    });
+    out.push(Item {
+        label: "Toggle Namespace Drawer".into(),
         hint: "⌘I".into(),
         command: Command::ToggleXRay,
     });
@@ -71,6 +88,11 @@ pub fn items(store: Store) -> Vec<Item> {
         command: Command::ToggleSound,
     });
     if store.focused().is_some() {
+        out.push(Item {
+            label: "Mount or Unmount in Finder".into(),
+            hint: "alan ns reify".into(),
+            command: Command::ToggleMountFinder,
+        });
         out.push(Item {
             label: "Copy alan attach command".into(),
             hint: "terminal handoff".into(),
@@ -110,7 +132,13 @@ fn run(store: Store, command: &Command) {
             }
         }
         Command::Scan => store.scan(),
+        Command::Stage(tab) => store.stage_tab.set(*tab),
         Command::ToggleXRay => store.xray_open.update(|open| *open = !*open),
+        Command::ToggleMountFinder => {
+            if let Some(key) = store.focus.get_untracked() {
+                store.toggle_finder_mount(&key);
+            }
+        }
         Command::ToggleSound => store.toggle_sound(),
         Command::CopyAttach => store.copy_attach(),
         Command::Stop => store.interrupt(),

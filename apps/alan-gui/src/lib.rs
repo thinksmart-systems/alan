@@ -14,6 +14,7 @@ pub mod client;
 mod components;
 mod desk;
 pub mod discovery;
+mod graph_view;
 pub mod host_runner;
 mod inspector;
 pub mod model;
@@ -21,6 +22,7 @@ mod palette;
 mod rail;
 mod state;
 pub mod tactile;
+mod tape_view;
 pub mod worker;
 
 use components::{
@@ -42,6 +44,8 @@ const BAR: f32 = 38.0;
 
 static LAUNCH_ATTACH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static LAUNCH_OPEN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static LAUNCH_STAGE: std::sync::OnceLock<state::StageTab> = std::sync::OnceLock::new();
+static LAUNCH_DRAWER: std::sync::OnceLock<state::DrawerTab> = std::sync::OnceLock::new();
 
 /// Explicit launch-time selection (`alan-gui --attach <runtime-dir>`), the GUI
 /// counterpart of `alan attach --runtime-dir`. Never inferred.
@@ -52,6 +56,25 @@ pub fn attach_on_launch(runtime_dir: std::path::PathBuf) {
 /// Explicit launch-time project open (`alan-gui --open <project-dir>`).
 pub fn open_on_launch(project_dir: std::path::PathBuf) {
     let _ = LAUNCH_OPEN.set(project_dir);
+}
+
+/// Explicit launch-time stage view (`--stage conversation|tape|graph`).
+pub fn stage_on_launch(stage: &str) {
+    let parsed = match stage.trim().to_ascii_lowercase().as_str() {
+        "tape" => state::StageTab::Tape,
+        "graph" => state::StageTab::Graph,
+        _ => state::StageTab::Conversation,
+    };
+    let _ = LAUNCH_STAGE.set(parsed);
+}
+
+/// Explicit launch-time Namespace drawer tab (`--drawer overview|files`).
+pub fn drawer_on_launch(drawer: &str) {
+    let parsed = match drawer.trim().to_ascii_lowercase().as_str() {
+        "files" => state::DrawerTab::Files,
+        _ => state::DrawerTab::Overview,
+    };
+    let _ = LAUNCH_DRAWER.set(parsed);
 }
 
 #[native_module("alan/native")]
@@ -90,6 +113,23 @@ pub fn App() -> impl IntoElement {
     if let Some(dir) = LAUNCH_OPEN.get() {
         store.open_project(dir.clone(), LaunchMode::Resume, Posture::Governed);
     }
+    if let Some(stage) = LAUNCH_STAGE.get().copied() {
+        store.stage_tab.set(stage);
+    }
+    if let Some(drawer) = LAUNCH_DRAWER.get().copied() {
+        store.drawer_tab.set(drawer);
+        store.xray_open.set(true);
+    }
+    effect(move || {
+        if store.drawer_tab.get() == state::DrawerTab::Files
+            && store.xray_open.get()
+            && store.focus.get().is_some()
+            && store.fs_entries.with_untracked(Vec::is_empty)
+        {
+            let p = store.fs_path.get_untracked();
+            store.browse_fs(p);
+        }
+    });
     setup_menu(store);
     on_quit_request(move || store.request_quit());
     shortcuts(store);
@@ -429,6 +469,24 @@ fn shortcuts(store: Store) {
     on_key("mod+i", move |_| {
         store.xray_open.update(|open| *open = !*open)
     });
+    on_key("mod+t", move |_| {
+        store.stage_tab.update(|tab| {
+            *tab = if *tab == state::StageTab::Tape {
+                state::StageTab::Conversation
+            } else {
+                state::StageTab::Tape
+            };
+        });
+    });
+    on_key("mod+g", move |_| {
+        store.stage_tab.update(|tab| {
+            *tab = if *tab == state::StageTab::Graph {
+                state::StageTab::Conversation
+            } else {
+                state::StageTab::Graph
+            };
+        });
+    });
     on_key("mod+.", move |_| store.interrupt());
     on_key("mod+j", move |_| {
         if let Some(first) = store.attention().first() {
@@ -584,7 +642,8 @@ fn status_line(store: Store) -> View {
             move || store.toggle_sound(),
         ))
         .child(hint("⌘K", "commands"))
-        .child(hint("⌘O", "open"))
-        .child(hint("⌘I", "x-ray"))
+        .child(hint("⌘T", "tape"))
+        .child(hint("⌘G", "graph"))
+        .child(hint("⌘I", "namespace"))
         .child(hint("⌘.", "stop"))
 }

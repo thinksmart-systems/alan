@@ -2,7 +2,7 @@
 //! Signals live on the engine thread; the worker reaches them only through
 //! [`Update`] messages applied here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use nsh_core::file_dialog::OpenDialog;
@@ -10,10 +10,25 @@ use nsh_core::prelude::*;
 
 use crate::client::Snapshot;
 use crate::discovery::{Candidate, attach_command, discover, search_roots};
-use crate::host_runner::{LaunchMode, ManagedHost, Posture};
-use crate::model::{Activity, PendingRequest};
+use crate::host_runner::{LaunchMode, ManagedHost, Posture, ReifiedMount};
+use crate::model::{Activity, FsEntry, FsPreview, PendingRequest};
 use crate::tactile;
 use crate::worker::{Bridge, Intent, Key, Update};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StageTab {
+    #[default]
+    Conversation,
+    Tape,
+    Graph,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DrawerTab {
+    #[default]
+    Overview,
+    Files,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -94,8 +109,21 @@ pub struct Store {
     pub open_prompt: Signal<Option<(PathBuf, LaunchMode, Posture)>>,
     /// Quit confirmation modal when managed projects are actively running.
     pub confirm_quit: Signal<bool>,
+    /// Center stage view tab: Conversation | Tape | Graph.
+    pub stage_tab: Signal<StageTab>,
+    /// Right Namespace drawer tab: Overview | Files.
+    pub drawer_tab: Signal<DrawerTab>,
+    /// Sidebar projects whose /proc process tree is expanded.
+    pub expanded_projects: Signal<HashSet<Key>>,
+    /// Namespace Files explorer state for the focused instance.
+    pub fs_path: Signal<String>,
+    pub fs_entries: Signal<Vec<FsEntry>>,
+    pub fs_preview: Signal<Option<FsPreview>>,
+    /// Live `alan ns reify` Finder mount paths keyed by instance boot_id.
+    pub mounted_paths: Signal<HashMap<Key, PathBuf>>,
     bridge: Stored<Option<Bridge>>,
     managed_hosts: Stored<HashMap<Key, ManagedHost>>,
+    reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
 }
 
 impl Store {
@@ -115,8 +143,16 @@ impl Store {
             sound_enabled: signal(true),
             open_prompt: signal(None),
             confirm_quit: signal(false),
+            stage_tab: signal(StageTab::Conversation),
+            drawer_tab: signal(DrawerTab::Overview),
+            expanded_projects: signal(HashSet::new()),
+            fs_path: signal("/".to_string()),
+            fs_entries: signal(Vec::new()),
+            fs_preview: signal(None),
+            mounted_paths: signal(HashMap::new()),
             bridge: stored(None),
             managed_hosts: stored(HashMap::new()),
+            reified_mounts: stored(HashMap::new()),
         }
     }
 
@@ -290,6 +326,12 @@ impl Store {
     /// Detach an external instance, or gracefully checkpoint & stop a managed one.
     pub fn detach(&self, key: &str) {
         self.send(Intent::Detach(key.to_string()));
+        if let Some(mount) = self.reified_mounts.with(|map| map.remove(key)) {
+            self.mounted_paths.update(|m| {
+                m.remove(key);
+            });
+            drop(blocking(move || mount.unmount()));
+        }
         let managed = self.managed_hosts.with(|map| map.remove(key));
         if let Some(host) = managed {
             drop(blocking(move || host.shutdown()));
@@ -332,12 +374,19 @@ impl Store {
         let hosts: Vec<ManagedHost> = self
             .managed_hosts
             .with(|map| map.drain().map(|(_, h)| h).collect());
-        if hosts.is_empty() {
+        let mounts: Vec<ReifiedMount> = self
+            .reified_mounts
+            .with(|map| map.drain().map(|(_, m)| m).collect());
+        self.mounted_paths.update(HashMap::clear);
+        if hosts.is_empty() && mounts.is_empty() {
             nsh_core::element::desktop::quit();
         } else {
             Owner::detached().run(move || {
                 drop(spawn(async move {
                     let _ = blocking(move || {
+                        for mount in mounts {
+                            mount.unmount();
+                        }
                         for host in hosts {
                             host.shutdown();
                         }
@@ -384,6 +433,105 @@ impl Store {
         }
     }
 
+    pub fn focus_agent(&self, key: &str, agent: String) {
+        self.focus.set(Some(key.to_string()));
+        self.edit(key, |i| {
+            i.agent = Some(agent.clone());
+            i.live.clear();
+        });
+        self.send(Intent::FocusAgent {
+            key: key.to_string(),
+            agent,
+        });
+    }
+
+    pub fn toggle_project_tree(&self, key: &str) {
+        self.expanded_projects.update(|set| {
+            if !set.remove(key) {
+                set.insert(key.to_string());
+            }
+        });
+    }
+
+    pub fn browse_fs(&self, path: String) {
+        let Some(key) = self.focus.get_untracked() else {
+            return;
+        };
+        self.fs_path.set(path.clone());
+        self.fs_preview.set(None);
+        self.send(Intent::Browse { key, path });
+    }
+
+    pub fn preview_fs(&self, path: String) {
+        let Some(key) = self.focus.get_untracked() else {
+            return;
+        };
+        self.send(Intent::Preview { key, path });
+    }
+
+    pub fn rollback(&self, turns: usize) {
+        let Some(key) = self.focus.get_untracked() else {
+            return;
+        };
+        self.send(Intent::Rollback { key, turns });
+    }
+
+    pub fn toggle_finder_mount(&self, key: &str) {
+        if let Some(mount) = self.reified_mounts.with(|map| map.remove(key)) {
+            self.mounted_paths.update(|m| {
+                m.remove(key);
+            });
+            self.toast
+                .set(Some(("Unmounting Finder view…".into(), true)));
+            Owner::detached().run(move || {
+                drop(spawn(async move {
+                    let _ = blocking(move || mount.unmount()).await;
+                }));
+            });
+            return;
+        }
+        let Some(instance) = self
+            .instances
+            .with_untracked(|l| l.iter().find(|i| i.key() == key).cloned())
+        else {
+            return;
+        };
+        let mount_dir =
+            std::env::temp_dir().join(format!("alan-finder-{}", instance.candidate.short_id()));
+        let runtime_dir = instance.candidate.runtime_dir;
+        let store = *self;
+        let k = key.to_string();
+        self.toast
+            .set(Some(("Mounting namespace in Finder…".into(), true)));
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let target = mount_dir.clone();
+                let mounted = blocking(move || ReifiedMount::spawn(&runtime_dir, &target)).await;
+                match mounted {
+                    Ok(Ok(mount)) => {
+                        let shown = mount.mount_dir.clone();
+                        store.reified_mounts.with(|map| {
+                            map.insert(k.clone(), mount);
+                        });
+                        store.mounted_paths.update(|m| {
+                            m.insert(k, shown.clone());
+                        });
+                        drop(reveal_path(shown.clone()));
+                        store
+                            .toast
+                            .set(Some((format!("Mounted at {}", shown.display()), true)));
+                    }
+                    Ok(Err(err)) => store
+                        .toast
+                        .set(Some((format!("Mount failed: {err:#}"), false))),
+                    Err(err) => store
+                        .toast
+                        .set(Some((format!("Mount failed: {err}"), false))),
+                }
+            }));
+        });
+    }
+
     pub fn copy_attach(&self) {
         if let Some(instance) = self.focused() {
             drop(set_clipboard(instance.attach_command()));
@@ -400,10 +548,19 @@ impl Store {
     fn apply(&self, update: Update) {
         match update {
             Update::Attaching(key) => self.edit(&key, |i| i.link = Link::Attaching),
-            Update::Live { key, agent } => self.edit(&key, |i| {
-                i.link = Link::Live;
-                i.agent = Some(agent);
-            }),
+            Update::Live { key, agent } => {
+                self.edit(&key, |i| {
+                    i.link = Link::Live;
+                    i.agent = Some(agent);
+                });
+                if self.drawer_tab.get_untracked() == DrawerTab::Files
+                    && self.xray_open.get_untracked()
+                    && self.focus.get_untracked().as_deref() == Some(key.as_str())
+                {
+                    let path = self.fs_path.get_untracked();
+                    self.send(Intent::Browse { key, path });
+                }
+            }
             Update::Snapshot(key, snap) => self.edit(&key, |i| {
                 if snap.messages != i.snap.messages || snap.activity != Activity::Running {
                     i.live.clear();
@@ -411,6 +568,17 @@ impl Store {
                 i.snap = *snap;
             }),
             Update::Output(key, text) => self.edit(&key, |i| i.live.push_str(&text)),
+            Update::FsDir { key, path, entries } => {
+                if self.focus.get_untracked().as_deref() == Some(key.as_str()) {
+                    self.fs_path.set(path);
+                    self.fs_entries.set(entries);
+                }
+            }
+            Update::FsFile { key, preview } => {
+                if self.focus.get_untracked().as_deref() == Some(key.as_str()) {
+                    self.fs_preview.set(Some(preview));
+                }
+            }
             Update::Lost { key, reason } => self.edit(&key, |i| i.link = Link::Lost(reason)),
             Update::Detached(_) => {}
             Update::Receipt { message, ok, .. } => self.toast.set(Some((message, ok))),

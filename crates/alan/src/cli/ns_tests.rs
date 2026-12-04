@@ -414,3 +414,30 @@ async fn ns_submit_wait_exits_promptly_on_shutdown_signal() {
     let _ = shutdown_tx.send(());
     server.await.unwrap().unwrap();
 }
+
+#[test]
+fn parse_ns_reify_cli_args() {
+    use crate::cli::dispatch::{Cli, Commands};
+    let cli = <Cli as clap::Parser>::try_parse_from([
+        "alan",
+        "ns",
+        "reify",
+        "--runtime-dir",
+        "/tmp/alan-rt",
+        "--mount-dir",
+        "/tmp/alan-mnt",
+    ])
+    .expect("ns reify args should parse");
+    match cli.command {
+        Some(Commands::Ns(ns)) => {
+            assert_eq!(ns.runtime_dir, Some(PathBuf::from("/tmp/alan-rt")));
+            match ns.action {
+                NsAction::Reify { mount_dir } => {
+                    assert_eq!(mount_dir, PathBuf::from("/tmp/alan-mnt"));
+                }
+                other => panic!("expected Reify, got {other:?}"),
+            }
+        }
+        _ => panic!("expected Ns command"),
+    }
+}

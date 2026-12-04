@@ -264,6 +264,118 @@ impl ManagedHost {
     }
 }
 
+/// One live read-only macOS Finder mount managed via `alan ns reify`.
+pub struct ReifiedMount {
+    pub mount_dir: PathBuf,
+    stdin: Option<ChildStdin>,
+    child: Child,
+}
+
+impl ReifiedMount {
+    pub fn spawn(runtime_dir: &Path, mount_dir: &Path) -> Result<Self> {
+        let bin = resolve_alan_bin().ok_or_else(|| {
+            anyhow!("could not find `alan` binary beside Alan.app, in ALAN_BIN, or on PATH")
+        })?;
+        let mut child = Command::new(&bin)
+            .args([
+                "ns",
+                "reify",
+                "--runtime-dir",
+                &runtime_dir.display().to_string(),
+                "--mount-dir",
+                &mount_dir.display().to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("mount aP namespace at {}", mount_dir.display()))?;
+
+        let stdin = child.stdin.take();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("ns reify stdout missing"))?;
+        let stderr = child.stderr.take();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf>>();
+
+        std::thread::Builder::new()
+            .name("alan-ns-reify-wait".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            let err = stderr
+                                .and_then(|s| std::io::read_to_string(s).ok())
+                                .unwrap_or_default();
+                            let msg = if err.trim().is_empty() {
+                                "alan ns reify exited before mounting".to_string()
+                            } else {
+                                format!("alan ns reify failed: {}", err.trim())
+                            };
+                            let _ = tx.send(Err(anyhow!(msg)));
+                            break;
+                        }
+                        Ok(_) => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
+                                && v.get("type").and_then(|t| t.as_str()) == Some("reify_ready")
+                            {
+                                let mp = v
+                                    .get("mount_point")
+                                    .and_then(|m| m.as_str())
+                                    .map(PathBuf::from)
+                                    .unwrap_or_default();
+                                let _ = tx.send(Ok(mp));
+                                let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(anyhow!("read ns reify stdout: {err}")));
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let mounted_at = match rx.recv_timeout(BOOT_TIMEOUT) {
+            Ok(res) => res?,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("timed out mounting namespace in Finder");
+            }
+        };
+        Ok(Self {
+            mount_dir: if mounted_at.as_os_str().is_empty() {
+                mount_dir.to_path_buf()
+            } else {
+                mounted_at
+            },
+            stdin,
+            child,
+        })
+    }
+
+    pub fn unmount(mut self) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

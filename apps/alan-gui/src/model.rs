@@ -401,6 +401,184 @@ pub fn parse_tape(bytes: &[u8], limit: usize) -> Vec<Message> {
     messages
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessNode {
+    pub pid: u64,
+    pub agent_path: String,
+    pub parent_pid: Option<u64>,
+    pub status: String,
+    pub isolation: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteEdge {
+    pub from: String,
+    pub to: String,
+    pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapeKind {
+    Input,
+    Output,
+    Tool,
+    Checkpoint,
+    System,
+}
+
+impl TapeKind {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Input => "INPUT",
+            Self::Output => "OUTPUT",
+            Self::Tool => "TOOL",
+            Self::Checkpoint => "CHECKPOINT",
+            Self::System => "STATE",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TapeFrame {
+    pub index: usize,
+    pub kind: TapeKind,
+    pub label: String,
+    pub summary: String,
+    pub body: String,
+    pub checkpoint_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchInfo {
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsPreview {
+    pub path: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+/// Structured view of `machine/tape` frames for the Turing Machine `Tape` tab.
+pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut frames: Vec<TapeFrame> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .enumerate()
+        .map(|(i, v)| {
+            let raw_kind = v
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("record")
+                .to_string();
+            let role = v.get("role").and_then(Value::as_str).unwrap_or("");
+            let kind = match (raw_kind.as_str(), role) {
+                ("message", "user") => TapeKind::Input,
+                ("message", "assistant") => TapeKind::Output,
+                ("tool_call" | "tool_result" | "action", _) => TapeKind::Tool,
+                ("checkpoint", _) => TapeKind::Checkpoint,
+                _ => TapeKind::System,
+            };
+            let label = match (raw_kind.as_str(), role) {
+                ("message", "user") => "User input".to_string(),
+                ("message", "assistant") => "Assistant output".to_string(),
+                ("tool_call", _) => v
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(|n| format!("Tool · {n}"))
+                    .unwrap_or_else(|| "Tool call".into()),
+                ("checkpoint", _) => "Checkpoint".to_string(),
+                _ => raw_kind.clone(),
+            };
+            let body = v
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| serde_json::to_string_pretty(&v).unwrap_or_default());
+            let summary = body
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or(&label)
+                .trim()
+                .chars()
+                .take(88)
+                .collect();
+            let checkpoint_id = v
+                .get("checkpoint_id")
+                .or_else(|| v.get("id"))
+                .and_then(Value::as_str)
+                .filter(|_| kind == TapeKind::Checkpoint)
+                .map(str::to_string);
+            TapeFrame {
+                index: i + 1,
+                kind,
+                label,
+                summary,
+                body,
+                checkpoint_id,
+            }
+        })
+        .collect();
+    if frames.len() > limit {
+        frames.drain(..frames.len() - limit);
+    }
+    frames
+}
+
+/// Recent cross-agent handoff decisions from `/mnt/route/log`.
+pub fn parse_route_log(bytes: &[u8], limit: usize) -> Vec<RouteEdge> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut edges: Vec<RouteEdge> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                let to = v
+                    .get("port")
+                    .or_else(|| v.get("to"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("root")
+                    .to_string();
+                let from = v
+                    .get("from")
+                    .or_else(|| v.get("source"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("root")
+                    .to_string();
+                let label = v
+                    .get("message_type")
+                    .or_else(|| v.get("kind"))
+                    .or_else(|| v.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("route")
+                    .to_string();
+                RouteEdge { from, to, label }
+            } else {
+                RouteEdge {
+                    from: "root".into(),
+                    to: "route".into(),
+                    label: line.trim().chars().take(60).collect(),
+                }
+            }
+        })
+        .collect();
+    if edges.len() > limit {
+        edges.drain(..edges.len() - limit);
+    }
+    edges
+}
+
 /// UTF-8 decoder for `io/output` chunks that may split code points.
 #[derive(Default)]
 pub struct Utf8Carry {
@@ -550,5 +728,25 @@ not json
         assert_eq!(carry.push(&bytes[..2]), "");
         assert_eq!(carry.push(&bytes[2..4]), "你");
         assert_eq!(carry.push(&bytes[4..]), "好");
+    }
+
+    #[test]
+    fn tape_frames_and_route_log_parse_cleanly() {
+        let tape = br#"{"version":1,"kind":"message","role":"user","content":"run tests"}
+{"version":1,"kind":"tool_call","name":"bash","content":"cargo test"}
+{"version":1,"kind":"checkpoint","id":"cp-4","content":"verified baseline"}
+"#;
+        let frames = parse_tape_frames(tape, 10);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].kind, TapeKind::Input);
+        assert_eq!(frames[1].label, "Tool · bash");
+        assert_eq!(frames[2].checkpoint_id.as_deref(), Some("cp-4"));
+
+        let routes = parse_route_log(
+            br#"{"from":"root","port":"worker-42","message_type":"handoff"}"#,
+            10,
+        );
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].to, "worker-42");
     }
 }

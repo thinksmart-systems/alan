@@ -9,9 +9,9 @@ use crate::components::{
     status, sunken,
 };
 use crate::discovery::Candidate;
-use crate::model::Role;
+use crate::model::{ProcessNode, Role};
 use crate::state::{Attention, Instance, Store, preview};
-use crate::tactile::CONTINUITY_EASE;
+use crate::tactile::{CONTINUITY_EASE, Click, play};
 
 pub fn render(store: Store) -> View {
     column()
@@ -143,6 +143,9 @@ fn sessions(store: Store) -> View {
                 let key = item.get().key().to_string();
                 let select_key = key.clone();
                 let bar_key = key.clone();
+                let tree_key = key.clone();
+                let tree_open_key = key.clone();
+                let tree_focus_key = key.clone();
                 let initial_selected =
                     store.focus.get_untracked().as_deref() == Some(bar_key.as_str());
                 let bar_progress = animated_value(if initial_selected { 1.0 } else { 0.0 });
@@ -160,36 +163,108 @@ fn sessions(store: Store) -> View {
                     .bg(ink::klein())
                     .bind_opacity(&bar_progress)
                     .bind_transform(TransformKind::Scale, &bar_scale);
-                list_row(
-                    move || store.focus.get().as_deref() == Some(key.as_str()),
-                    move || store.focus.set(Some(select_key.clone())),
-                )
-                .child(
-                    row().gap(px(8.0)).items_center().child(indicator).child(
-                        column()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(2.0))
-                            .child(
-                                row()
+                column()
+                    .gap(px(2.0))
+                    .child(
+                        list_row(
+                            move || store.focus.get().as_deref() == Some(key.as_str()),
+                            move || store.focus.set(Some(select_key.clone())),
+                        )
+                        .child(
+                            row().gap(px(8.0)).items_center().child(indicator).child(
+                                column()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
                                     .child(
-                                        body(move || item.get().label())
-                                            .font_weight(FontWeight::MEDIUM),
+                                        row()
+                                            .child(
+                                                body(move || item.get().label())
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            )
+                                            .child(view().flex_1())
+                                            .child(caption(move || {
+                                                let n = index.get() + 1;
+                                                if n <= 9 {
+                                                    format!("⌘{n}")
+                                                } else {
+                                                    String::new()
+                                                }
+                                            })),
                                     )
-                                    .child(view().flex_1())
-                                    .child(caption(move || {
-                                        let n = index.get() + 1;
-                                        if n <= 9 {
-                                            format!("⌘{n}")
-                                        } else {
-                                            String::new()
-                                        }
-                                    })),
-                            )
-                            .child(small(move || last_line(&item.get())))
-                            .child(status(move || item.get().state_text())),
-                    ),
-                )
+                                    .child(small(move || last_line(&item.get())))
+                                    .child(
+                                        row()
+                                            .child(status(move || item.get().state_text()))
+                                            .child(view().flex_1())
+                                            .child(when(
+                                                move || !item.get().snap.processes.is_empty(),
+                                                move || {
+                                                    let toggle_key = tree_key.clone();
+                                                    let open_key = tree_key.clone();
+                                                    view()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(ink::hover()))
+                                                        .on_press(move || {
+                                                            play(Click::Toggle);
+                                                            store.toggle_project_tree(&toggle_key);
+                                                        })
+                                                        .child(caption(move || {
+                                                            let count =
+                                                                item.get().snap.processes.len();
+                                                            let glyph = if store
+                                                                .expanded_projects
+                                                                .with(|s| s.contains(&open_key))
+                                                            {
+                                                                "▾"
+                                                            } else {
+                                                                "▸"
+                                                            };
+                                                            format!("{glyph} {count}")
+                                                        }))
+                                                },
+                                            )),
+                                    ),
+                            ),
+                        ),
+                    )
+                    .child(when(
+                        move || store.expanded_projects.with(|s| s.contains(&tree_open_key)),
+                        move || {
+                            let focus_k = tree_focus_key.clone();
+                            column().pl(px(18.0)).gap(px(2.0)).child(each(
+                                move || item.get().snap.processes,
+                                |p: &ProcessNode| p.pid,
+                                move |proc_item, _| {
+                                    let p = proc_item.get();
+                                    let p_agent = p.agent_path.clone();
+                                    let p_check = p.agent_path.clone();
+                                    let k = focus_k.clone();
+                                    let ck = focus_k.clone();
+                                    list_row(
+                                        move || {
+                                            store.focus.get().as_deref() == Some(ck.as_str())
+                                                && store
+                                                    .focused()
+                                                    .is_some_and(|i| i.agent_path() == p_check)
+                                        },
+                                        move || store.focus_agent(&k, p_agent.clone()),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap(px(6.0))
+                                            .child(small(format!("#{}", p.pid)))
+                                            .child(caption(p.isolation))
+                                            .child(view().flex_1())
+                                            .child(caption(p.status)),
+                                    )
+                                },
+                            ))
+                        },
+                    ))
             },
         ))
 }

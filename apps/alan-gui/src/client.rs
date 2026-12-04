@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alan_agent_protocol::{InputIntent, InputMode, UserInputRecord};
-use alan_ap::{ErrorCode, ImportedFileServer, InProcessTransport};
+use alan_ap::{ErrorCode, FileKind, ImportedFileServer, InProcessTransport};
 use alan_shell::Shell;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
@@ -18,8 +18,9 @@ use tokio::net::UnixStream;
 
 use crate::discovery::{Candidate, HOST_DIR, parse_status};
 use crate::model::{
-    ActionReceipt, Activity, Budget, MAX_ACTIONS, MAX_MESSAGES, Message, PendingRequest, PlanStep,
-    Usage, parse_budget, parse_plan, parse_tape, parse_usage,
+    ActionReceipt, Activity, BranchInfo, Budget, FsEntry, FsPreview, MAX_ACTIONS, MAX_MESSAGES,
+    Message, PendingRequest, PlanStep, ProcessNode, RouteEdge, TapeFrame, Usage, parse_budget,
+    parse_plan, parse_route_log, parse_tape, parse_tape_frames, parse_usage,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -95,6 +96,10 @@ impl Session {
 
     /// One bounded, coherent-enough read of everything the workbench shows.
     pub async fn snapshot(&self, agent: &str) -> Result<Snapshot> {
+        let root_agent = self
+            .root_agent()
+            .await
+            .unwrap_or_else(|_| agent.to_string());
         let sh = &self.shell;
         let tape = sh
             .cat(&format!("{agent}/machine/tape"))
@@ -117,10 +122,16 @@ impl Session {
             .and_then(|q| q.get("deferred"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let processes = self.processes(&root_agent).await;
+        let routes = self.routes().await;
+        let branches = self.branches().await;
+        let llm_summary = self.llm_summary().await;
         Ok(Snapshot {
+            root_agent,
             agent: agent.to_string(),
             activity,
             messages: parse_tape(&tape, MAX_MESSAGES),
+            tape_frames: parse_tape_frames(&tape, MAX_MESSAGES),
             actions: self.actions(agent).await,
             requests: self.pending_requests(agent).await,
             plan: parse_plan(&sh.cat(&ui("plan")).await.unwrap_or_default()),
@@ -129,6 +140,166 @@ impl Session {
             queue_pending,
             housekeeping,
             grants: self.grants().await,
+            processes,
+            routes,
+            branches,
+            llm_summary,
+        })
+    }
+
+    async fn processes(&self, root_agent: &str) -> Vec<ProcessNode> {
+        let root_pid = root_agent
+            .rsplit('/')
+            .next()
+            .and_then(|p| p.parse::<u64>().ok());
+        let entries = self.shell.ls("/agent").await.unwrap_or_default();
+        let mut pids: Vec<u64> = entries
+            .into_iter()
+            .filter_map(|name| name.trim().parse::<u64>().ok())
+            .collect();
+        if let Some(rp) = root_pid
+            && !pids.contains(&rp)
+        {
+            pids.push(rp);
+        }
+        pids.sort_unstable();
+        if let Some(rp) = root_pid {
+            pids.sort_by_key(|&pid| (pid != rp, pid));
+        }
+
+        let mut nodes = Vec::new();
+        for pid in pids.into_iter().take(32) {
+            let base = format!("/proc/{pid}");
+            let status = lossy(self.shell.cat(&format!("{base}/status")).await)
+                .trim()
+                .to_string();
+            let parent_pid = lossy(self.shell.cat(&format!("{base}/parent")).await)
+                .trim()
+                .parse::<u64>()
+                .ok();
+            let cred = lossy(self.shell.cat(&format!("{base}/credentials")).await)
+                .trim()
+                .to_string();
+            let is_root = Some(pid) == root_pid;
+            let isolation = if is_root {
+                "root".to_string()
+            } else if cred.is_empty() || cred == "system" {
+                "subagent".to_string()
+            } else {
+                cred
+            };
+            let title = if is_root {
+                "Root".to_string()
+            } else {
+                "Subagent".to_string()
+            };
+            nodes.push(ProcessNode {
+                pid,
+                agent_path: format!("/agent/{pid}"),
+                parent_pid,
+                status: if status.is_empty() {
+                    "unknown".into()
+                } else {
+                    status
+                },
+                isolation,
+                title,
+            });
+        }
+        nodes
+    }
+
+    async fn routes(&self) -> Vec<RouteEdge> {
+        let Ok(bytes) = self.shell.cat("/mnt/route/log").await else {
+            return Vec::new();
+        };
+        parse_route_log(&bytes, 24)
+    }
+
+    async fn branches(&self) -> Vec<BranchInfo> {
+        let Ok(entries) = self.shell.ls("/mnt/branch").await else {
+            return Vec::new();
+        };
+        entries
+            .into_iter()
+            .filter(|e| !e.trim().is_empty())
+            .take(16)
+            .map(|name| BranchInfo {
+                name: name.trim().to_string(),
+                status: "active".into(),
+            })
+            .collect()
+    }
+
+    async fn llm_summary(&self) -> Vec<String> {
+        let Ok(entries) = self.shell.ls("/mnt/llm").await else {
+            return Vec::new();
+        };
+        entries
+            .into_iter()
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+            .take(16)
+            .collect()
+    }
+
+    /// Bounded read-only directory listing for the Namespace `Files` browser.
+    pub async fn list_dir(&self, path: &str) -> Result<Vec<FsEntry>> {
+        let clean = if path == "/" {
+            "/"
+        } else {
+            path.trim_end_matches('/')
+        };
+        let names = self
+            .shell
+            .ls(clean)
+            .await
+            .map_err(|e| anyhow!("ls {clean}: {e:?}"))?;
+        let mut entries = Vec::new();
+        for name in names
+            .into_iter()
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .take(96)
+        {
+            let child_path = if clean == "/" {
+                format!("/{name}")
+            } else {
+                format!("{clean}/{name}")
+            };
+            let is_dir = self
+                .shell
+                .stat(&child_path)
+                .await
+                .is_ok_and(|s| s.qid.kind == FileKind::Dir);
+            entries.push(FsEntry {
+                name,
+                path: child_path,
+                is_dir,
+            });
+        }
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        Ok(entries)
+    }
+
+    /// Bounded 16KB preview for a selected namespace file.
+    pub async fn read_preview(&self, path: &str) -> Result<FsPreview> {
+        const MAX_PREVIEW: usize = 16 * 1024;
+        let bytes = self
+            .shell
+            .cat(path)
+            .await
+            .map_err(|e| anyhow!("cat {path}: {e:?}"))?;
+        let truncated = bytes.len() > MAX_PREVIEW;
+        let slice = if truncated {
+            &bytes[..MAX_PREVIEW]
+        } else {
+            &bytes[..]
+        };
+        Ok(FsPreview {
+            path: path.to_string(),
+            content: String::from_utf8_lossy(slice).into_owned(),
+            truncated,
         })
     }
 
@@ -248,6 +419,15 @@ impl Session {
             .await
     }
 
+    pub async fn rollback(&self, agent: &str, turns: usize) -> Result<()> {
+        ensure!(turns > 0, "rollback requires at least 1 turn");
+        self.write(
+            &format!("{agent}/machine/ctl"),
+            format!("rollback {turns}").as_bytes(),
+        )
+        .await
+    }
+
     async fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
         self.shell
             .write(path, bytes)
@@ -259,9 +439,11 @@ impl Session {
 /// Immutable view handed to the UI thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub root_agent: String,
     pub agent: String,
     pub activity: Activity,
     pub messages: Vec<Message>,
+    pub tape_frames: Vec<TapeFrame>,
     pub actions: Vec<ActionReceipt>,
     pub requests: Vec<PendingRequest>,
     pub plan: Vec<PlanStep>,
@@ -270,4 +452,8 @@ pub struct Snapshot {
     pub queue_pending: usize,
     pub housekeeping: bool,
     pub grants: Vec<String>,
+    pub processes: Vec<ProcessNode>,
+    pub routes: Vec<RouteEdge>,
+    pub branches: Vec<BranchInfo>,
+    pub llm_summary: Vec<String>,
 }

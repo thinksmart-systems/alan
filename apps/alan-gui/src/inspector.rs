@@ -1,24 +1,169 @@
-//! Right drawer: alan9 X-Ray. Collapsed by default; every tile names the
-//! namespace file it reads (never a host backing path).
+//! Right drawer: `Namespace` (collapsed by default).
+//! Tabs: `Overview` (live /proc, branchfs, llmfs, grants, Finder mount, terminal handoff)
+//! and `Files` (live read-only `aP` tree explorer).
 
 use nsh_core::prelude::*;
 
-use crate::components::{Tone, button, card, column, ink, mono, path, row, section, small};
-use crate::model::{compact_secs, compact_tokens};
-use crate::state::Store;
+use crate::components::{
+    Tone, body, button, caption, card, column, ink, list_row, mono, path, row, section, small,
+    sunken,
+};
+use crate::model::{FsEntry, ProcessNode, compact_secs, compact_tokens};
+use crate::state::{DrawerTab, Store};
 use crate::tactile;
 
 pub fn render(store: Store) -> View {
+    let tabs = row()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(ink::line())
+        .child(tab_button(store, "Overview", DrawerTab::Overview))
+        .child(tab_button(store, "Files", DrawerTab::Files));
+
+    let drawer = view()
+        .flex()
+        .flex_col()
+        .w(px(320.0))
+        .flex_shrink(0.0)
+        .bg(ink::sidebar())
+        .border_l_1()
+        .border_color(ink::line())
+        .child(
+            row()
+                .h(px(52.0))
+                .px(px(16.0))
+                .border_b_1()
+                .border_color(ink::line())
+                .child(section("Namespace"))
+                .child(view().flex_1())
+                .child(button("Close", Tone::Quiet, move || {
+                    store.xray_open.set(false)
+                })),
+        )
+        .child(tabs)
+        .child(when(
+            move || store.drawer_tab.get() == DrawerTab::Overview,
+            move || overview(store),
+        ))
+        .child(when(
+            move || store.drawer_tab.get() == DrawerTab::Files,
+            move || files_explorer(store),
+        ));
+    tactile::reveal(drawer, 20.0, 0.0, None, tactile::DRAWER_MS, false)
+}
+
+fn tab_button(store: Store, label: &'static str, tab: DrawerTab) -> View {
+    view()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || {
+            if store.drawer_tab.get() == tab {
+                ink::klein()
+            } else {
+                ink::clear()
+            }
+        })
+        .child(button(label, Tone::Plain, move || {
+            store.drawer_tab.set(tab);
+            if tab == DrawerTab::Files && store.fs_entries.with_untracked(Vec::is_empty) {
+                let p = store.fs_path.get_untracked();
+                store.browse_fs(p);
+            }
+        }))
+}
+
+fn overview(store: Store) -> View {
     let lines = move || xray_lines(store);
-    let body = column()
+    let body_view = column()
         .gap(px(8.0))
         .p(px(12.0))
         .child(when(
             move || store.focused().is_none(),
             || {
+                card().p(px(10.0)).child(small(
+                    "Open a project or attach an instance to inspect its namespace.",
+                ))
+            },
+        ))
+        .child(when(
+            move || store.focused().is_some(),
+            move || {
+                let mounted = move || {
+                    store
+                        .focus
+                        .get()
+                        .and_then(|k| store.mounted_paths.with(|m| m.get(&k).cloned()))
+                };
                 card()
                     .p(px(10.0))
-                    .child(small("Attach an instance to inspect its namespace."))
+                    .gap(px(6.0))
+                    .child(
+                        row()
+                            .child(small("macOS Finder"))
+                            .child(view().flex_1())
+                            .child(button(
+                                move || {
+                                    if mounted().is_some() {
+                                        "Unmount"
+                                    } else {
+                                        "Mount in Finder"
+                                    }
+                                },
+                                Tone::Plain,
+                                move || {
+                                    if let Some(key) = store.focus.get_untracked() {
+                                        store.toggle_finder_mount(&key);
+                                    }
+                                },
+                            )),
+                    )
+                    .child(path(move || {
+                        mounted()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "read-only `alan ns reify` loopback NFSv3".into())
+                    }))
+            },
+        ))
+        .child(when(
+            move || {
+                store
+                    .focused()
+                    .is_some_and(|i| !i.snap.processes.is_empty())
+            },
+            move || {
+                card()
+                    .p(px(10.0))
+                    .gap(px(4.0))
+                    .child(small("Process tree (/proc)"))
+                    .child(each(
+                        move || {
+                            store
+                                .focused()
+                                .map(|i| i.snap.processes)
+                                .unwrap_or_default()
+                        },
+                        |p: &ProcessNode| p.pid,
+                        move |proc_item, _| {
+                            let p = proc_item.get();
+                            let p_agent = p.agent_path.clone();
+                            let p_check = p.agent_path.clone();
+                            list_row(
+                                move || store.focused().is_some_and(|i| i.agent_path() == p_check),
+                                move || {
+                                    if let Some(key) = store.focus.get_untracked() {
+                                        store.focus_agent(&key, p_agent.clone());
+                                    }
+                                },
+                            )
+                            .flex_row()
+                            .items_center()
+                            .child(mono(format!("#{} {}", p.pid, p.title)))
+                            .child(view().flex_1())
+                            .child(caption(p.status))
+                        },
+                    ))
             },
         ))
         .child(each(
@@ -41,28 +186,145 @@ pub fn render(store: Store) -> View {
                     .child(path(move || line.get().2))
             },
         ));
-    let drawer = view()
+    view()
         .flex()
         .flex_col()
-        .w(px(300.0))
-        .flex_shrink(0.0)
-        .bg(ink::sidebar())
-        .border_l_1()
-        .border_color(ink::line())
-        .child(
-            row()
-                .h(px(52.0))
-                .px(px(16.0))
-                .border_b_1()
-                .border_color(ink::line())
-                .child(section("alan9 X-Ray"))
-                .child(view().flex_1())
-                .child(button("Close", Tone::Quiet, move || {
-                    store.xray_open.set(false)
-                })),
-        )
-        .child(scroll().flex_1().min_h(px(0.0)).child(body));
-    tactile::reveal(drawer, 20.0, 0.0, None, tactile::DRAWER_MS, false)
+        .flex_1()
+        .min_h(px(0.0))
+        .child(scroll().flex_1().min_h(px(0.0)).child(body_view))
+}
+
+fn files_explorer(store: Store) -> View {
+    let quick = row()
+        .gap(px(6.0))
+        .child(button("/", Tone::Quiet, move || {
+            store.browse_fs("/".into())
+        }))
+        .child(button("/proc", Tone::Quiet, move || {
+            store.browse_fs("/proc".into())
+        }))
+        .child(button("/agent", Tone::Quiet, move || {
+            store.browse_fs("/agent".into())
+        }))
+        .child(button("/mnt", Tone::Quiet, move || {
+            store.browse_fs("/mnt".into())
+        }))
+        .child(view().flex_1())
+        .child(button("Up", Tone::Plain, move || {
+            let cur = store.fs_path.get_untracked();
+            let parent = parent_ns_path(&cur);
+            store.browse_fs(parent);
+        }));
+
+    let tree = column()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .child(quick)
+        .child(path(move || store.fs_path.get()))
+        .child(when(
+            move || store.fs_entries.with(Vec::is_empty),
+            || {
+                card()
+                    .p(px(10.0))
+                    .child(small("Click a root above to browse the live aP tree."))
+            },
+        ))
+        .child(when(
+            move || !store.fs_entries.with(Vec::is_empty),
+            move || {
+                card().p(px(6.0)).gap(px(2.0)).child(each(
+                    move || store.fs_entries.get(),
+                    |e: &FsEntry| e.path.clone(),
+                    move |entry, _| {
+                        let e = entry.get();
+                        let click_path = e.path.clone();
+                        let is_dir = e.is_dir;
+                        let selected_path = e.path.clone();
+                        list_row(
+                            move || {
+                                store
+                                    .fs_preview
+                                    .get()
+                                    .is_some_and(|p| p.path == selected_path)
+                            },
+                            move || {
+                                if is_dir {
+                                    store.browse_fs(click_path.clone());
+                                } else {
+                                    store.preview_fs(click_path.clone());
+                                }
+                            },
+                        )
+                        .flex_row()
+                        .items_center()
+                        .child(body(if e.is_dir {
+                            format!("{}/", e.name)
+                        } else {
+                            e.name
+                        }))
+                        .child(view().flex_1())
+                        .child(caption(if is_dir {
+                            "dir"
+                        } else {
+                            "file"
+                        }))
+                    },
+                ))
+            },
+        ))
+        .child(when(
+            move || store.fs_preview.get().is_some(),
+            move || {
+                card()
+                    .p(px(10.0))
+                    .gap(px(6.0))
+                    .child(path(move || {
+                        store
+                            .fs_preview
+                            .get()
+                            .map(|p| {
+                                if p.truncated {
+                                    format!("{} (truncated 16KB)", p.path)
+                                } else {
+                                    p.path
+                                }
+                            })
+                            .unwrap_or_default()
+                    }))
+                    .child(
+                        column()
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(ink::well())
+                            .shadow(sunken())
+                            .child(mono(move || {
+                                store
+                                    .fs_preview
+                                    .get()
+                                    .map(|p| p.content)
+                                    .unwrap_or_default()
+                            })),
+                    )
+            },
+        ));
+
+    view()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(scroll().flex_1().min_h(px(0.0)).child(tree))
+}
+
+fn parent_ns_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".into();
+    }
+    match trimmed.rsplit_once('/') {
+        Some(("", _)) | None => "/".into(),
+        Some((parent, _)) => parent.to_string(),
+    }
 }
 
 /// (title, value, namespace source) rows for the focused instance.
@@ -91,6 +353,23 @@ fn xray_lines(store: Store) -> Vec<(String, String, String)> {
             format!("{agent}/machine/ui/queue"),
         ),
     ];
+    if !i.snap.branches.is_empty() {
+        let names = i
+            .snap
+            .branches
+            .iter()
+            .map(|b| format!("{} ({})", b.name, b.status))
+            .collect::<Vec<_>>()
+            .join("\n");
+        rows.push(("CoW Branches".into(), names, "/mnt/branch".into()));
+    }
+    if !i.snap.llm_summary.is_empty() {
+        rows.push((
+            "LLM & Quotas".into(),
+            i.snap.llm_summary.join("\n"),
+            "/mnt/llm".into(),
+        ));
+    }
     if let Some(u) = &i.snap.usage {
         let pct = (u.context_tokens * 100)
             .checked_div(u.context_window)

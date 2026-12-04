@@ -14,7 +14,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::client::{Session, Snapshot, attach};
 use crate::discovery::Candidate;
-use crate::model::Utf8Carry;
+use crate::model::{FsEntry, FsPreview, Utf8Carry};
 
 /// Debounce between an owner event and the re-read it triggers.
 const COALESCE: Duration = Duration::from_millis(120);
@@ -27,6 +27,22 @@ pub type Key = String;
 pub enum Intent {
     Attach(Candidate),
     Detach(Key),
+    FocusAgent {
+        key: Key,
+        agent: String,
+    },
+    Browse {
+        key: Key,
+        path: String,
+    },
+    Preview {
+        key: Key,
+        path: String,
+    },
+    Rollback {
+        key: Key,
+        turns: usize,
+    },
     Submit {
         key: Key,
         body: String,
@@ -43,12 +59,31 @@ pub enum Intent {
 #[derive(Debug)]
 pub enum Update {
     Attaching(Key),
-    Live { key: Key, agent: String },
+    Live {
+        key: Key,
+        agent: String,
+    },
     Snapshot(Key, Box<Snapshot>),
     Output(Key, String),
-    Lost { key: Key, reason: String },
+    FsDir {
+        key: Key,
+        path: String,
+        entries: Vec<FsEntry>,
+    },
+    FsFile {
+        key: Key,
+        preview: FsPreview,
+    },
+    Lost {
+        key: Key,
+        reason: String,
+    },
     Detached(Key),
-    Receipt { key: Key, message: String, ok: bool },
+    Receipt {
+        key: Key,
+        message: String,
+        ok: bool,
+    },
 }
 
 pub struct Bridge {
@@ -104,6 +139,10 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                 let key = match &other {
                     Intent::Submit { key, .. }
                     | Intent::Respond { key, .. }
+                    | Intent::FocusAgent { key, .. }
+                    | Intent::Browse { key, .. }
+                    | Intent::Preview { key, .. }
+                    | Intent::Rollback { key, .. }
                     | Intent::Interrupt(key) => key.clone(),
                     _ => continue,
                 };
@@ -136,9 +175,30 @@ async fn instance(
             return;
         }
     };
+    let mut target_agent: Option<String> = None;
     loop {
-        let reason = match follow(&key, &session, &mut commands, &updates).await {
-            Follow::RootChanged => continue,
+        let root_agent = match session.root_agent().await {
+            Ok(agent) => agent,
+            Err(err) => {
+                let _ = updates.send(Update::Lost {
+                    key,
+                    reason: format!("{err:#}"),
+                });
+                return;
+            }
+        };
+        let active = target_agent.clone().unwrap_or(root_agent);
+        let reason = match follow(
+            &key,
+            &session,
+            &active,
+            &mut target_agent,
+            &mut commands,
+            &updates,
+        )
+        .await
+        {
+            Follow::AgentChanged => continue,
             Follow::Lost(reason) => reason,
         };
         let _ = updates.send(Update::Lost { key, reason });
@@ -147,23 +207,21 @@ async fn instance(
 }
 
 enum Follow {
-    RootChanged,
+    AgentChanged,
     Lost(String),
 }
 
 async fn follow(
     key: &str,
     session: &Session,
+    agent: &str,
+    next_agent: &mut Option<String>,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> Follow {
-    let agent = match session.root_agent().await {
-        Ok(agent) => agent,
-        Err(err) => return Follow::Lost(format!("{err:#}")),
-    };
     let _ = updates.send(Update::Live {
         key: key.to_string(),
-        agent: agent.clone(),
+        agent: agent.to_string(),
     });
     let dirty = std::sync::Arc::new(Notify::new());
     let mut tails = Vec::new();
@@ -176,11 +234,11 @@ async fn follow(
     }
     tails.push(tokio::spawn(output_tail(
         session.clone(),
-        agent.clone(),
+        agent.to_string(),
         key.to_string(),
         updates.clone(),
     )));
-    let result = refresh_loop(key, session, &agent, &dirty, commands, updates).await;
+    let result = refresh_loop(key, session, agent, next_agent, &dirty, commands, updates).await;
     for tail in tails {
         tail.abort();
     }
@@ -191,6 +249,7 @@ async fn refresh_loop(
     key: &str,
     session: &Session,
     agent: &str,
+    next_agent: &mut Option<String>,
     dirty: &Notify,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
     updates: &mpsc::UnboundedSender<Update>,
@@ -199,10 +258,12 @@ async fn refresh_loop(
     loop {
         // Every wakeup (hint, heartbeat or own write) ends in one bounded re-read.
         tokio::time::sleep(COALESCE).await;
-        match session.root_agent().await {
-            Ok(current) if current != agent => return Follow::RootChanged,
-            Ok(_) => {}
-            Err(err) => return Follow::Lost(format!("{err:#}")),
+        if next_agent.is_none() {
+            match session.root_agent().await {
+                Ok(current) if current != agent => return Follow::AgentChanged,
+                Ok(_) => {}
+                Err(err) => return Follow::Lost(format!("{err:#}")),
+            }
         }
         match session.snapshot(agent).await {
             Ok(snapshot) if last.as_ref() != Some(&snapshot) => {
@@ -219,12 +280,55 @@ async fn refresh_loop(
                 let Some(command) = command else {
                     return Follow::Lost("detached".into());
                 };
-                let receipt = execute(session, agent, command).await;
-                let _ = updates.send(Update::Receipt {
-                    key: key.to_string(),
-                    message: receipt.0,
-                    ok: receipt.1,
-                });
+                match command {
+                    Intent::FocusAgent { agent: target, .. } => {
+                        *next_agent = Some(target);
+                        return Follow::AgentChanged;
+                    }
+                    Intent::Browse { path, .. } => {
+                        match session.list_dir(&path).await {
+                            Ok(entries) => {
+                                let _ = updates.send(Update::FsDir {
+                                    key: key.to_string(),
+                                    path,
+                                    entries,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = updates.send(Update::Receipt {
+                                    key: key.to_string(),
+                                    message: format!("{err:#}"),
+                                    ok: false,
+                                });
+                            }
+                        }
+                    }
+                    Intent::Preview { path, .. } => {
+                        match session.read_preview(&path).await {
+                            Ok(preview) => {
+                                let _ = updates.send(Update::FsFile {
+                                    key: key.to_string(),
+                                    preview,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = updates.send(Update::Receipt {
+                                    key: key.to_string(),
+                                    message: format!("{err:#}"),
+                                    ok: false,
+                                });
+                            }
+                        }
+                    }
+                    other => {
+                        let receipt = execute(session, agent, other).await;
+                        let _ = updates.send(Update::Receipt {
+                            key: key.to_string(),
+                            message: receipt.0,
+                            ok: receipt.1,
+                        });
+                    }
+                }
             }
         }
     }
@@ -246,6 +350,10 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> (String, bo
             .respond(agent, request_id, bytes)
             .await
             .map(|_| "Answer delivered"),
+        Intent::Rollback { turns, .. } => session
+            .rollback(agent, *turns)
+            .await
+            .map(|_| "Rollback requested"),
         Intent::Interrupt(_) => session.interrupt(agent).await.map(|_| "Stop requested"),
         _ => Ok("Ignored"),
     };

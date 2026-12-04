@@ -59,27 +59,37 @@ fn main() -> std::process::ExitCode {
     use nsh_platform_macos as platform;
 
     let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("--probe") => return probe(args.next()),
-        Some("--attach") => match args.next() {
-            Some(dir) => alan_gui::attach_on_launch(dir.into()),
-            None => {
-                eprintln!(
-                    "usage: alan-gui [--open <project-dir> | --attach <runtime-dir> | --probe [runtime-dir]]"
-                );
-                return std::process::ExitCode::FAILURE;
-            }
-        },
-        Some("--open") => match args.next() {
-            Some(dir) => alan_gui::open_on_launch(dir.into()),
-            None => {
-                eprintln!(
-                    "usage: alan-gui [--open <project-dir> | --attach <runtime-dir> | --probe [runtime-dir]]"
-                );
-                return std::process::ExitCode::FAILURE;
-            }
-        },
-        _ => {}
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--probe" => return probe(args.next()),
+            "--attach" => match args.next() {
+                Some(dir) => alan_gui::attach_on_launch(dir.into()),
+                None => {
+                    eprintln!(
+                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|graph>] [--drawer <overview|files>] [--probe [runtime-dir]]"
+                    );
+                    return std::process::ExitCode::FAILURE;
+                }
+            },
+            "--open" => match args.next() {
+                Some(dir) => alan_gui::open_on_launch(dir.into()),
+                None => {
+                    eprintln!(
+                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|graph>] [--drawer <overview|files>] [--probe [runtime-dir]]"
+                    );
+                    return std::process::ExitCode::FAILURE;
+                }
+            },
+            "--stage" => match args.next() {
+                Some(stage) => alan_gui::stage_on_launch(&stage),
+                None => return std::process::ExitCode::FAILURE,
+            },
+            "--drawer" => match args.next() {
+                Some(drawer) => alan_gui::drawer_on_launch(&drawer),
+                None => return std::process::ExitCode::FAILURE,
+            },
+            _ => {}
+        }
     }
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<alan_gui::App>().app_id(alan_gui::APP_ID)),

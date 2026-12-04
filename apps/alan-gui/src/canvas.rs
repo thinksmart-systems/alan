@@ -10,11 +10,11 @@ use crate::components::{
     small, status, sunken,
 };
 use crate::model::{
-    ActionReceipt, Activity, Message, PlanStep, RequestKind, Role, is_reject, option_label,
-    plan_glyph,
+    ActionReceipt, Activity, Message, PlanStep, ProcessNode, RequestKind, Role, is_reject,
+    option_label, plan_glyph,
 };
-use crate::state::{Attention, Link, Store};
-use crate::tactile;
+use crate::state::{Attention, Link, StageTab, Store};
+use crate::{graph_view, tactile, tape_view};
 
 const READING: f32 = 760.0;
 
@@ -28,12 +28,26 @@ pub fn render(store: Store) -> View {
         .min_h(px(0.0))
         .child(when(move || !has_focus(), move || empty_state(store)))
         .child(when(has_focus, move || header(store)))
-        .child(when(has_focus, move || conversation(store)))
-        .child(when(has_focus, move || dock(store)))
+        .child(when(
+            move || has_focus() && store.stage_tab.get() == StageTab::Conversation,
+            move || conversation(store),
+        ))
+        .child(when(
+            move || has_focus() && store.stage_tab.get() == StageTab::Tape,
+            move || tape_view::render(store),
+        ))
+        .child(when(
+            move || has_focus() && store.stage_tab.get() == StageTab::Graph,
+            move || graph_view::render(store),
+        ))
+        .child(when(
+            move || has_focus() && store.stage_tab.get() == StageTab::Conversation,
+            move || dock(store),
+        ))
 }
 
 /// Centered reading column helper.
-fn reading(child: impl IntoElement) -> View {
+pub fn reading(child: impl IntoElement) -> View {
     view()
         .flex()
         .flex_row()
@@ -106,10 +120,40 @@ fn empty_state(store: Store) -> View {
 }
 
 fn header(store: Store) -> View {
+    let dive_in = when(
+        move || {
+            store.focused().is_some_and(|i| {
+                !i.snap.root_agent.is_empty() && i.agent_path() != i.snap.root_agent
+            })
+        },
+        move || {
+            row()
+                .gap(px(6.0))
+                .child(button("Root", Tone::Quiet, move || {
+                    if let Some(i) = store.focused() {
+                        let k = i.key().to_string();
+                        store.focus_agent(&k, i.snap.root_agent);
+                    }
+                }))
+                .child(caption("▸"))
+        },
+    );
+
+    let stage_switcher = row()
+        .gap(px(4.0))
+        .p(px(2.0))
+        .rounded(px(10.0))
+        .bg(ink::well())
+        .border_1()
+        .border_color(ink::line())
+        .child(stage_pill(store, "Conversation", StageTab::Conversation))
+        .child(stage_pill(store, "Tape", StageTab::Tape))
+        .child(stage_pill(store, "Graph", StageTab::Graph));
+
     row()
         .h(px(52.0))
         .px(px(20.0))
-        .gap(px(12.0))
+        .gap(px(10.0))
         .border_b_1()
         .border_color(ink::line())
         .child(
@@ -117,12 +161,13 @@ fn header(store: Store) -> View {
                 .gap(px(1.0))
                 .child(
                     row()
-                        .gap(px(10.0))
+                        .gap(px(8.0))
                         .child(
                             body(move || store.focused().map(|i| i.label()).unwrap_or_default())
                                 .text_size(px(15.0))
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
+                        .child(dive_in)
                         .child(status(move || {
                             store.focused().map(|i| i.state_text()).unwrap_or_default()
                         })),
@@ -132,6 +177,7 @@ fn header(store: Store) -> View {
                 })),
         )
         .child(view().flex_1())
+        .child(stage_switcher)
         .child(when(
             move || {
                 store
@@ -140,15 +186,13 @@ fn header(store: Store) -> View {
             },
             move || button("Stop  ⌘.", Tone::Danger, move || store.interrupt()),
         ))
-        .child(button("Open in terminal", Tone::Plain, move || {
-            store.copy_attach()
-        }))
+        .child(button("Terminal", Tone::Plain, move || store.copy_attach()))
         .child(button(
             move || {
                 if store.xray_open.get() {
-                    "Hide details"
+                    "Hide ns"
                 } else {
-                    "Details"
+                    "Namespace"
                 }
             },
             Tone::Quiet,
@@ -171,6 +215,20 @@ fn header(store: Store) -> View {
         ))
 }
 
+fn stage_pill(store: Store, label: &'static str, tab: StageTab) -> View {
+    view()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || {
+            if store.stage_tab.get() == tab {
+                ink::klein()
+            } else {
+                ink::clear()
+            }
+        })
+        .child(button(label, Tone::Quiet, move || store.stage_tab.set(tab)))
+}
+
 fn conversation(store: Store) -> View {
     let end = element_ref();
     effect(move || {
@@ -190,9 +248,67 @@ fn conversation(store: Store) -> View {
                     .py(px(28.0))
                     .child(lost_banner(store))
                     .child(plan(store))
+                    .child(process_receipts(store))
                     .child(transcript(store)),
             )),
     )
+}
+
+/// Inline clickable Process Receipt cards when child Agent Processes exist.
+fn process_receipts(store: Store) -> View {
+    let children = move || {
+        store
+            .focused()
+            .map(|i| {
+                i.snap
+                    .processes
+                    .into_iter()
+                    .filter(|p| p.agent_path != i.snap.root_agent)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    view().child(when(
+        move || !children().is_empty(),
+        move || {
+            card()
+                .p(px(12.0))
+                .gap(px(8.0))
+                .child(
+                    row()
+                        .child(small("Active & Child Agent Processes"))
+                        .child(view().flex_1())
+                        .child(button("View Graph  ⌘G", Tone::Quiet, move || {
+                            store.stage_tab.set(StageTab::Graph)
+                        })),
+                )
+                .child(each(
+                    children,
+                    |p: &ProcessNode| p.pid,
+                    move |proc_item, _| {
+                        let p = proc_item.get();
+                        let target = p.agent_path.clone();
+                        row()
+                            .gap(px(8.0))
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(ink::well())
+                            .border_1()
+                            .border_color(ink::line())
+                            .child(mono(format!("#{}", p.pid)))
+                            .child(body(p.title))
+                            .child(caption(p.isolation))
+                            .child(status(move || p.status.clone()))
+                            .child(view().flex_1())
+                            .child(button("Dive in", Tone::Plain, move || {
+                                if let Some(key) = store.focus.get_untracked() {
+                                    store.focus_agent(&key, target.clone());
+                                }
+                            }))
+                    },
+                ))
+        },
+    ))
 }
 
 fn lost_banner(store: Store) -> View {
