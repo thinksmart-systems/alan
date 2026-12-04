@@ -82,6 +82,7 @@ pub enum Update {
         key: Key,
         agent: String,
         epoch: u64,
+        end_offset: u64,
         text: String,
     },
     FsDir {
@@ -529,11 +530,13 @@ async fn output_tail(
     let Ok(mut tail) = session.shell.tail_from(&path, length).await else {
         return;
     };
+    let mut offset = length;
     let mut carry = Utf8Carry::default();
     while let Ok(bytes) = tail.read(4096).await {
         if bytes.is_empty() {
             break;
         }
+        offset = offset.saturating_add(bytes.len() as u64);
         let text = carry.push(&bytes);
         if !text.is_empty()
             && updates
@@ -541,6 +544,7 @@ async fn output_tail(
                     key: key.clone(),
                     agent: agent.clone(),
                     epoch,
+                    end_offset: offset,
                     text,
                 })
                 .is_err()

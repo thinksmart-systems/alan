@@ -108,6 +108,11 @@ impl Session {
             .map_err(|e| anyhow!("read {agent}/machine/tape: {e:?}"))?;
         let ui = |name: &str| format!("{agent}/machine/ui/{name}");
         let activity = Activity::parse(&sh.cat(&ui("activity")).await.unwrap_or_default());
+        let output_offset = sh
+            .stat(&format!("{agent}/io/output"))
+            .await
+            .map(|s| s.length)
+            .unwrap_or(0);
         let queue = sh
             .cat(&ui("queue"))
             .await
@@ -137,6 +142,7 @@ impl Session {
             root_agent,
             agent: agent.to_string(),
             activity,
+            output_offset,
             messages: parse_tape(&tape, MAX_MESSAGES),
             tape_frames: parse_tape_frames(&tape, MAX_MESSAGES),
             actions: self.actions(agent).await,
@@ -480,6 +486,7 @@ pub struct Snapshot {
     pub root_agent: String,
     pub agent: String,
     pub activity: Activity,
+    pub output_offset: u64,
     pub messages: Vec<Message>,
     pub tape_frames: Vec<TapeFrame>,
     pub actions: Vec<ActionReceipt>,

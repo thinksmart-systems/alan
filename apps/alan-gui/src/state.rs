@@ -61,6 +61,7 @@ pub struct Instance {
     pub snap: Snapshot,
     /// Assistant text streamed since the last Tape commit.
     pub live: String,
+    pub output_watermark: u64,
     pub managed: bool,
     pub project_name: Option<String>,
     pub project_dir: Option<PathBuf>,
@@ -91,6 +92,7 @@ impl Instance {
         self.focus_epoch += 1;
         self.agent = None;
         self.live.clear();
+        self.output_watermark = 0;
         self.focus_epoch
     }
 
@@ -101,6 +103,7 @@ impl Instance {
         self.focus_epoch += 1;
         self.agent = Some(agent);
         self.live.clear();
+        self.output_watermark = 0;
         Some(self.focus_epoch)
     }
 
@@ -109,6 +112,7 @@ impl Instance {
             self.link = Link::Attaching;
             self.agent = None;
             self.live.clear();
+            self.output_watermark = 0;
         }
     }
 
@@ -131,18 +135,29 @@ impl Instance {
         {
             return;
         }
-        if snap.agent != self.snap.agent
+        let agent_changed = snap.agent != self.snap.agent;
+        if agent_changed
             || snap.messages != self.snap.messages
             || snap.activity != Activity::Running
         {
             self.live.clear();
+            self.output_watermark = if agent_changed {
+                snap.output_offset
+            } else {
+                self.output_watermark.max(snap.output_offset)
+            };
         }
         self.snap = snap;
     }
 
-    pub fn apply_output(&mut self, agent: &str, text: &str, epoch: u64) {
-        if epoch == self.focus_epoch && self.snap_current() && self.snap.agent == agent {
+    pub fn apply_output(&mut self, agent: &str, text: &str, end_offset: u64, epoch: u64) {
+        if epoch == self.focus_epoch
+            && self.snap_current()
+            && self.snap.agent == agent
+            && end_offset > self.output_watermark
+        {
             self.live.push_str(text);
+            self.output_watermark = end_offset;
         }
     }
 
@@ -341,6 +356,7 @@ impl Store {
                     link: Link::Attaching,
                     snap: Snapshot::default(),
                     live: String::new(),
+                    output_watermark: 0,
                     managed: false,
                     project_name: None,
                     project_dir: None,
@@ -422,6 +438,7 @@ impl Store {
                     link: Link::Attaching,
                     snap: Snapshot::default(),
                     live: String::new(),
+                    output_watermark: 0,
                     managed: true,
                     project_name: Some(name.clone()),
                     project_dir: Some(dir),
@@ -867,8 +884,9 @@ impl Store {
                 key,
                 agent,
                 epoch,
+                end_offset,
                 text,
-            } => self.edit(&key, |i| i.apply_output(&agent, &text, epoch)),
+            } => self.edit(&key, |i| i.apply_output(&agent, &text, end_offset, epoch)),
             Update::FsDir { key, path, entries } => {
                 if self.focus.get_untracked().as_deref() == Some(key.as_str()) {
                     self.fs_path.set(path);
@@ -974,6 +992,7 @@ mod tests {
             link,
             snap,
             live: String::new(),
+            output_watermark: 0,
             managed: false,
             project_name: None,
             project_dir: None,
@@ -1043,7 +1062,7 @@ mod tests {
         assert_eq!(inst.state_text(), "switching");
         assert!(collect_attention(std::slice::from_ref(&inst)).is_empty());
 
-        inst.apply_output("/agent/7", "stale", 0);
+        inst.apply_output("/agent/7", "stale", 10, 0);
         assert!(inst.live.is_empty());
 
         let mut replacement = Snapshot {
@@ -1059,7 +1078,7 @@ mod tests {
         ));
         inst.apply_snapshot(replacement, 0);
         assert!(inst.snap_current());
-        inst.apply_output("/agent/8", "live ok", 0);
+        inst.apply_output("/agent/8", "live ok", 7, 0);
         assert_eq!(inst.live, "live ok");
         let attention = collect_attention(&[inst]);
         assert_eq!(attention.len(), 1);
@@ -1092,10 +1111,38 @@ mod tests {
             },
             2,
         );
-        inst.apply_output("/agent/8", "stale", 1);
-        inst.apply_output("/agent/9", "fresh", 2);
+        inst.apply_output("/agent/8", "stale", 5, 1);
+        inst.apply_output("/agent/9", "fresh", 5, 2);
         assert_eq!(inst.snap.agent, "/agent/9");
         assert_eq!(inst.live, "fresh");
+    }
+
+    #[test]
+    fn late_output_chunks_before_snapshot_watermark_are_ignored() {
+        let mut inst = instance("aaaaaaaa-1", Link::Live, 0);
+        inst.snap.activity = Activity::Running;
+        inst.apply_output("/agent/7", "hel", 10, 0);
+        assert_eq!(inst.live, "hel");
+
+        inst.apply_snapshot(
+            Snapshot {
+                agent: "/agent/7".into(),
+                activity: Activity::Idle,
+                output_offset: 25,
+                ..Snapshot::default()
+            },
+            0,
+        );
+        assert!(inst.live.is_empty());
+        assert_eq!(inst.output_watermark, 25);
+
+        // Late chunk already covered by the committed snapshot must not recreate `live`.
+        inst.apply_output("/agent/7", "lo world", 25, 0);
+        assert!(inst.live.is_empty());
+
+        // Later output from a new turn beyond the watermark streams normally.
+        inst.apply_output("/agent/7", "next", 32, 0);
+        assert_eq!(inst.live, "next");
     }
 
     #[test]
