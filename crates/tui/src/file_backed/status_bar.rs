@@ -124,7 +124,7 @@ pub(in crate::file_backed) fn row1_line(app: &FileBackedApp, width: usize) -> Li
         DotState::Block
     } else if app.pending_yield.is_some() || app.form.is_some() || unconfigured {
         DotState::Wait
-    } else if app.turn_active() || app.project.is_some() {
+    } else if app.turn_active() {
         DotState::Run
     } else {
         DotState::Muted
@@ -336,7 +336,8 @@ pub(in crate::file_backed) fn row1_line(app: &FileBackedApp, width: usize) -> Li
 }
 
 /// Row 2 (hybrid tiering):
-/// Left:  `ctx X% (used/max) · Y% hit · $cost` + conditional compact budget (`18m/30m 84/256t 43/64m`)
+/// Left:  `ctx X% (used/max) · Y% hit · $cost` + conditional compact budget
+/// (`18m/30m · 84/256 tools · 43/64 calls`)
 /// Right: conditional non-zero streams `Xa·Yi·Zin`, `queued N`, `cow:N`, non-default `no-resume`/`ephemeral`, subtle `^T status`
 pub(in crate::file_backed) fn row2_line(app: &FileBackedApp, width: usize) -> Line<'static> {
     if width == 0 {
@@ -371,7 +372,7 @@ pub(in crate::file_backed) fn row2_line(app: &FileBackedApp, width: usize) -> Li
     let budget_style = ratio_semantic_style(budget_ratio, theme);
     let budget_seg = app
         .budget
-        .compact_label(running)
+        .compact_label(running, sep)
         .map(|t| Segment::new(t, budget_style));
 
     // --- Right segments ---
@@ -410,6 +411,21 @@ pub(in crate::file_backed) fn row2_line(app: &FileBackedApp, width: usize) -> Li
             )
         });
 
+    // Post-turn memory promotion is housekeeping, not input: a muted cue only.
+    let housekeeping_seg = app
+        .queue
+        .snapshot
+        .as_ref()
+        .filter(|q| q.known && q.deferred)
+        .map(|_| {
+            let label = if theme.is_dumb {
+                "Updating memory..."
+            } else {
+                "Updating memory…"
+            };
+            Segment::new(label, theme.muted_style())
+        });
+
     let cow_seg = (app.cow_branch_count > 0).then(|| {
         Segment::new(
             format!("cow:{}", app.cow_branch_count),
@@ -426,17 +442,14 @@ pub(in crate::file_backed) fn row2_line(app: &FileBackedApp, width: usize) -> Li
 
     let has_details = !app.projected_actions.is_empty() || !app.plan_owners.is_empty();
     let hint_levels: Vec<Option<Segment>> = if running {
+        // The activity line already carries `Esc stop`; do not repeat it here.
         vec![
             Some(Segment::new(
-                format!("Enter queue{sep}^S steer{sep}Esc stop{sep}^T status"),
+                format!("Enter queue{sep}^S steer{sep}^T status"),
                 theme.faint_style(),
             )),
             Some(Segment::new(
-                format!("^S steer{sep}Esc stop{sep}^T status"),
-                theme.faint_style(),
-            )),
-            Some(Segment::new(
-                format!("Esc stop{sep}^T status"),
+                format!("^S steer{sep}^T status"),
                 theme.faint_style(),
             )),
             Some(Segment::new("^T status", theme.faint_style())),
@@ -462,6 +475,7 @@ pub(in crate::file_backed) fn row2_line(app: &FileBackedApp, width: usize) -> Li
     let mut include_budget = budget_seg.is_some();
     let mut include_no_resume = no_resume_seg.is_some();
     let mut include_cow = cow_seg.is_some();
+    let mut include_housekeeping = housekeeping_seg.is_some();
     let mut hint_idx = 0usize;
 
     let build_left = |full_ctx: bool, hit: bool, cost: bool, budget: bool| -> Vec<Segment> {
@@ -481,13 +495,16 @@ pub(in crate::file_backed) fn row2_line(app: &FileBackedApp, width: usize) -> Li
         out
     };
 
-    let build_right = |cow: bool, no_resume: bool, h_idx: usize| -> Vec<Segment> {
+    let build_right = |cow: bool, no_resume: bool, chores: bool, h_idx: usize| -> Vec<Segment> {
         let mut out = Vec::new();
         if let Some(ref s) = streams_seg {
             out.push(s.clone());
         }
         if let Some(ref q) = queued_seg {
             out.push(q.clone());
+        }
+        if chores && let Some(ref h) = housekeeping_seg {
+            out.push(h.clone());
         }
         if cow && let Some(ref c) = cow_seg {
             out.push(c.clone());
@@ -513,7 +530,12 @@ pub(in crate::file_backed) fn row2_line(app: &FileBackedApp, width: usize) -> Li
 
     loop {
         let left = build_left(use_ctx_full, include_hit, include_cost, include_budget);
-        let right = build_right(include_cow, include_no_resume, hint_idx);
+        let right = build_right(
+            include_cow,
+            include_no_resume,
+            include_housekeeping,
+            hint_idx,
+        );
         if fits(&left, &right) {
             break;
         }
@@ -542,6 +564,10 @@ pub(in crate::file_backed) fn row2_line(app: &FileBackedApp, width: usize) -> Li
             include_cow = false;
             continue;
         }
+        if include_housekeeping {
+            include_housekeeping = false;
+            continue;
+        }
         if hint_idx + 1 < hint_levels.len() {
             hint_idx += 1;
             continue;
@@ -554,7 +580,12 @@ pub(in crate::file_backed) fn row2_line(app: &FileBackedApp, width: usize) -> Li
     }
 
     let left_segs = build_left(use_ctx_full, include_hit, include_cost, include_budget);
-    let right_segs = build_right(include_cow, include_no_resume, hint_idx);
+    let right_segs = build_right(
+        include_cow,
+        include_no_resume,
+        include_housekeeping,
+        hint_idx,
+    );
 
     let mut left_spans = join_segments(left_segs, sep, theme.muted_style());
     let mut right_spans = join_segments(right_segs, sep, theme.muted_style());
@@ -600,7 +631,7 @@ fn row1_posture_segments(app: &FileBackedApp, theme: Theme, mid_dot: &str) -> (V
             (segs, true)
         }
         TuiTrustPosture::Trust => {
-            let trust_style = theme.run_style();
+            let trust_style = theme.wait_style();
             let segs = match access_short {
                 Some(acc) => vec![
                     Segment::new(format!("{acc}{mid_dot}"), theme.muted_style()),

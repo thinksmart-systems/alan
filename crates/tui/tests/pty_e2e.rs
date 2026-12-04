@@ -827,13 +827,13 @@ fn pty_e2e_m6_help_no_ghost_esc_dismiss_completion_shift_tab_and_login() -> Resu
             !s.contains(": /")
         })?;
 
-        // /help at 80x24 leaves zero welcome-banner ghosting and wraps with hanging indent.
+        // /help at 80x24 leaves zero welcome-banner ghosting and every row fits one line.
         write_master(&master_write, b"/help\r")?;
         let help_screen =
             screen.wait_for("/help rendered cleanly", Duration::from_secs(3), |s, _| {
                 s.contains("Commands:")
                     && s.contains("Shortcuts & Modals:")
-                    && s.contains("↑↓/jk, Esc)")
+                    && s.contains("In details")
             })?;
         assert!(
             !help_screen.contains("=(o.o)="),
@@ -843,13 +843,13 @@ fn pty_e2e_m6_help_no_ghost_esc_dismiss_completion_shift_tab_and_login() -> Resu
             !help_screen.contains("ALAN(1)") && !help_screen.contains("Everything is a file."),
             "welcome banner text bled into /help:\n{help_screen}"
         );
-        let continuation_line = help_screen
+        let ctrl_o_line = help_screen
             .lines()
-            .find(|line| line.contains("Esc)"))
-            .expect("wrapped Ctrl+O continuation line");
+            .find(|line| line.contains("Ctrl+T / Ctrl+O"))
+            .expect("Ctrl+T / Ctrl+O help row");
         assert!(
-            continuation_line.starts_with("   "),
-            "expected /help right-column wrap to keep hanging indent: {continuation_line:?}\n{help_screen}"
+            ctrl_o_line.contains("Esc close"),
+            "expected the Ctrl+O help row to fit on one line: {ctrl_o_line:?}\n{help_screen}"
         );
 
         // Idle Esc dismisses /help notice cleanly without interrupting.
@@ -861,17 +861,17 @@ fn pty_e2e_m6_help_no_ghost_esc_dismiss_completion_shift_tab_and_login() -> Resu
         // Shift+Tab cycles trust posture governed -> smart -> trust -> governed.
         write_master(&master_write, b"\x1b[Z")?;
         screen.wait_for("Shift+Tab smart", Duration::from_secs(3), |s, _| {
-            s.contains("Permissions: smart")
+            s.contains("Trust: smart")
         })?;
         write_master(&master_write, b"\x1b[Z")?;
         screen.wait_for("Shift+Tab trust", Duration::from_secs(3), |s, _| {
-            s.contains("Permissions: trust")
+            s.contains("Trust: trusted")
         })?;
         write_master(&master_write, b"\x1b[Z")?;
         screen.wait_for(
             "Shift+Tab back to governed",
             Duration::from_secs(3),
-            |s, _| s.contains("Permissions: governed"),
+            |s, _| s.contains("Trust: governed"),
         )?;
 
         // Unconfigured prompt submission settles cleanly, shows guidance, and clears composer so /login runs right after.

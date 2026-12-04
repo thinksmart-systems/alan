@@ -1,0 +1,555 @@
+//! Real CLI bridge for `alan` Quartermaster (`q`), Connections/Routing, and Memory.
+//!
+//! Keeps secrets and System Store writes inside the bundled `alan` binary;
+//! never reads or writes credential files directly from the GUI.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::host_runner::resolve_alan_bin;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingState {
+    Preinstalled,
+    Active,
+    SkillsOnly,
+    Catalog,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PackageEntry {
+    pub id: String,
+    pub revision: String,
+    pub ownership: String,
+    pub state: String,
+    pub export_kind: String,
+    pub summary: String,
+    pub root_binding: String,
+}
+
+impl PackageEntry {
+    pub fn binding_state(&self) -> BindingState {
+        if self.ownership == "preinstalled" || self.root_binding == "preinstalled" {
+            BindingState::Preinstalled
+        } else if self.root_binding.starts_with("active") {
+            BindingState::Active
+        } else if self.root_binding == "skills" {
+            BindingState::SkillsOnly
+        } else {
+            BindingState::Catalog
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+pub struct MemoryListEntry {
+    pub domain: String,
+    pub relative_path: String,
+    pub bytes: usize,
+    pub revisions: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct MemorySearchHit {
+    pub domain: String,
+    pub relative_path: String,
+    pub score: f64,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct MemoryListReport {
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<MemoryListEntry>,
+    #[serde(default)]
+    pub hits: Vec<MemorySearchHit>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct MemoryShowReport {
+    pub domain: String,
+    pub relative_path: String,
+    pub bytes: usize,
+    pub sha256: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutingOverview {
+    pub accounts: Vec<String>,
+    pub pools: Vec<String>,
+    pub roles: Vec<String>,
+    pub connections: Vec<String>,
+}
+
+pub fn run_alan_sync(args: &[&str]) -> Result<String> {
+    let bin = resolve_alan_bin().ok_or_else(|| {
+        anyhow::anyhow!("could not locate `alan` CLI binary beside Alan.app or on PATH")
+    })?;
+    let out = Command::new(&bin)
+        .args(args)
+        .output()
+        .with_context(|| format!("run `{} {}`", bin.display(), args.join(" ")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        let msg = if stderr.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        bail!(
+            "`alan {}` failed: {}",
+            args.join(" "),
+            if msg.is_empty() {
+                "unknown error"
+            } else {
+                &msg
+            }
+        );
+    }
+    Ok(stdout)
+}
+
+pub fn parse_q_list(raw: &str) -> Vec<PackageEntry> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "no packages installed" {
+        return Vec::new();
+    }
+    trimmed
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 4 {
+                return None;
+            }
+            let id = parts[0].to_string();
+            let revision = parts[1].to_string();
+            let ownership = parts[2].to_string();
+            let state = parts[3].to_string();
+            let mut export_kind = "unknown".to_string();
+            let mut root_binding = "catalog-only".to_string();
+            let mut extras = Vec::new();
+            for token in &parts[4..] {
+                if let Some(v) = token.strip_prefix("export=") {
+                    export_kind = v.to_string();
+                } else if let Some(v) = token.strip_prefix("root=") {
+                    root_binding = v.to_string();
+                } else if !token.starts_with("refs=") {
+                    extras.push(*token);
+                }
+            }
+            Some(PackageEntry {
+                id,
+                revision,
+                ownership,
+                state,
+                export_kind,
+                summary: extras.join(" "),
+                root_binding,
+            })
+        })
+        .collect()
+}
+
+pub fn list_packages_sync() -> Result<Vec<PackageEntry>> {
+    let raw = run_alan_sync(&["q", "list"])?;
+    Ok(parse_q_list(&raw))
+}
+
+pub fn install_package_sync(dir: &Path, id: Option<&str>, enable: bool) -> Result<String> {
+    let dir_s = dir.display().to_string();
+    let mut args = vec!["q", "install"];
+    if let Some(name) = id {
+        args.push("--name");
+        args.push(name);
+    }
+    args.push(&dir_s);
+    let out = run_alan_sync(&args)?;
+    if enable && let Some(name) = id {
+        run_alan_sync(&["q", "enable", name])?;
+    }
+    Ok(out)
+}
+
+pub fn enable_package_sync(id: &str) -> Result<String> {
+    run_alan_sync(&["q", "enable", id])
+}
+
+pub fn disable_package_sync(id: &str) -> Result<String> {
+    run_alan_sync(&["q", "disable", id])
+}
+
+pub fn uninstall_package_sync(id: &str) -> Result<String> {
+    let _ = run_alan_sync(&["q", "disable", id]);
+    run_alan_sync(&["q", "uninstall", id])
+}
+
+pub fn inspect_package_sync(id: &str) -> Result<String> {
+    run_alan_sync(&["q", "inspect", id])
+}
+
+pub fn load_routing_sync() -> Result<RoutingOverview> {
+    let lines = |args: &[&str]| -> Vec<String> {
+        run_alan_sync(args)
+            .map(|s| {
+                s.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(RoutingOverview {
+        connections: lines(&["connection", "list"]),
+        accounts: lines(&["account", "list"]),
+        pools: lines(&["pool", "list"]),
+        roles: lines(&["role", "list"]),
+    })
+}
+
+pub fn list_memory_sync(domain: Option<&str>, query: Option<&str>) -> Result<MemoryListReport> {
+    let mut args = vec!["memory", "list", "--json"];
+    if let Some(d) = domain
+        && !d.trim().is_empty()
+    {
+        args.push("--domain");
+        args.push(d);
+    }
+    if let Some(q) = query
+        && !q.trim().is_empty()
+    {
+        args.push("--query");
+        args.push(q);
+    }
+    let out = run_alan_sync(&args)?;
+    serde_json::from_str(&out).context("decode `alan memory list --json`")
+}
+
+pub fn show_memory_sync(domain: Option<&str>, target: &str) -> Result<MemoryShowReport> {
+    let mut args = vec!["memory", "show", target, "--json"];
+    if let Some(d) = domain
+        && !d.trim().is_empty()
+        && d != "all"
+    {
+        args.push("--domain");
+        args.push(d);
+    }
+    let out = run_alan_sync(&args)?;
+    serde_json::from_str(&out).context("decode `alan memory show --json`")
+}
+
+pub fn canonical_package_id(raw: &str) -> Result<String> {
+    let mut out = String::new();
+    let mut last_dash = true;
+    for c in raw.trim().to_ascii_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    ensure!(!trimmed.is_empty(), "invalid MCP server identifier: {raw}");
+    Ok(trimmed)
+}
+
+static MCP_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvertedMcpPackage {
+    pub id: String,
+    pub toml: String,
+    pub launcher: Option<String>,
+}
+
+fn requires_package_fetch_network(command: &str) -> bool {
+    let base = Path::new(command.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    matches!(base, "npx" | "uvx" | "pnpx" | "bunx")
+}
+
+/// Convert standard Claude/Cursor `mcp.json` (`{"mcpServers": { ... }}`) into
+/// package manifests plus optional `bin/run.sh` wrapper scripts.
+///
+/// `capability` is intentionally omitted so `alan-service-manager` applies its
+/// canonical defaults (`unknown` for `stdio`, `network` for `streamable_http`).
+/// When `allow_stdio_network` is `false`, package-fetching launchers (`npx`,
+/// `uvx`, `pnpx`, `bunx`) are rejected instead of failing silently inside OS
+/// network confinement.
+pub fn convert_mcp_json_packages(
+    raw_json: &str,
+    allow_stdio_network: bool,
+) -> Result<Vec<ConvertedMcpPackage>> {
+    let root: Value = serde_json::from_str(raw_json.trim()).context("parse mcp.json")?;
+    let servers = root
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("mcp.json must contain a top-level `mcpServers` object"))?;
+    ensure!(
+        !servers.is_empty(),
+        "`mcpServers` contains no server entries"
+    );
+
+    let mut seen_ids = BTreeSet::new();
+    let mut manifests = Vec::new();
+    for (raw_name, spec) in servers {
+        let id = canonical_package_id(raw_name)?;
+        ensure!(
+            seen_ids.insert(id.clone()),
+            "duplicate canonical MCP server id `{id}` from `{raw_name}`"
+        );
+        let obj = spec
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("MCP server `{raw_name}` must be a JSON object"))?;
+
+        let mut toml = String::new();
+        toml.push_str("schema_version = 1\n");
+        toml.push_str("kind = \"mcp\"\n");
+        toml.push_str(&format!(
+            "description = {}\n\n",
+            toml_quote(&format!("MCP server imported from {raw_name}"))
+        ));
+        toml.push_str("[mcp]\n");
+        toml.push_str(&format!("id = {}\n", toml_quote(&id)));
+
+        if let Some(url) = obj.get("url").and_then(Value::as_str) {
+            ensure!(!url.trim().is_empty(), "`{raw_name}` url cannot be empty");
+            toml.push_str("\n[mcp.transport]\n");
+            toml.push_str("type = \"streamable_http\"\n");
+            toml.push_str(&format!("url = {}\n", toml_quote(url)));
+            let headers = string_map(obj.get("headers"));
+            if !headers.is_empty() {
+                toml.push_str("\n[mcp.transport.headers]\n");
+                for (k, v) in headers {
+                    toml.push_str(&format!("{} = {}\n", toml_quote(&k), toml_quote(&v)));
+                }
+            }
+            manifests.push(ConvertedMcpPackage {
+                id,
+                toml,
+                launcher: None,
+            });
+        } else if let Some(command) = obj.get("command").and_then(Value::as_str) {
+            ensure!(
+                !command.trim().is_empty(),
+                "`{raw_name}` command cannot be empty"
+            );
+            ensure!(
+                !command.contains('\0'),
+                "`{raw_name}` command contains NUL bytes"
+            );
+            ensure!(
+                allow_stdio_network || !requires_package_fetch_network(command),
+                "MCP server `{raw_name}` uses `{command}`, which fetches packages over the network; enable `Allow network` for stdio MCP imports before installing"
+            );
+            let args: Vec<String> = obj
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            toml.push_str("\n[mcp.transport]\n");
+            toml.push_str("type = \"stdio\"\n");
+            if allow_stdio_network {
+                toml.push_str("allow_network = true\n");
+            }
+            toml.push_str("command = \"bin/run.sh\"\n");
+            let rendered_args = args
+                .iter()
+                .map(|a| toml_quote(a))
+                .collect::<Vec<_>>()
+                .join(", ");
+            toml.push_str(&format!("args = [{rendered_args}]\n"));
+            let env = string_map(obj.get("env"));
+            if !env.is_empty() {
+                toml.push_str("\n[mcp.transport.env]\n");
+                for (k, v) in env {
+                    toml.push_str(&format!("{} = {}\n", toml_quote(&k), toml_quote(&v)));
+                }
+            }
+            let launcher = format!(
+                "#!/usr/bin/env sh\nexec {} \"$@\"\n",
+                sh_single_quote(command)
+            );
+            manifests.push(ConvertedMcpPackage {
+                id,
+                toml,
+                launcher: Some(launcher),
+            });
+        } else {
+            bail!("MCP server `{raw_name}` must specify either `command` or `url`");
+        }
+    }
+    Ok(manifests)
+}
+
+pub fn install_mcp_json_sync(
+    raw_json: &str,
+    allow_stdio_network: bool,
+    enable: bool,
+) -> Result<Vec<String>> {
+    let items = convert_mcp_json_packages(raw_json, allow_stdio_network)?;
+    let seq = MCP_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("alan-gui-mcp-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&base)?;
+    let _guard = TempDirGuard(base.clone());
+    let mut installed = Vec::new();
+    for pkg in items {
+        let pkg_dir = base.join(&pkg.id);
+        std::fs::create_dir_all(&pkg_dir)?;
+        std::fs::write(pkg_dir.join("alan-package.toml"), pkg.toml)?;
+        if let Some(script) = pkg.launcher {
+            let bin_dir = pkg_dir.join("bin");
+            std::fs::create_dir_all(&bin_dir)?;
+            let script_path = bin_dir.join("run.sh");
+            std::fs::write(&script_path, script)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&script_path)?.permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&script_path, perms)?;
+            }
+        }
+        install_package_sync(&pkg_dir, Some(&pkg.id), enable)?;
+        installed.push(pkg.id);
+    }
+    Ok(installed)
+}
+
+fn sh_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn string_map(val: Option<&Value>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = val.and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn toml_quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_stdio_and_http_mcp_json_to_package_toml() {
+        let json = r#"{
+            "mcpServers": {
+                "File System": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+                },
+                "remoteDocs": {
+                    "url": "https://example.com/mcp",
+                    "headers": { "X-Client": "alan" }
+                }
+            }
+        }"#;
+        let confined_err = convert_mcp_json_packages(json, false).unwrap_err();
+        assert!(
+            confined_err.to_string().contains("Allow network"),
+            "{confined_err:#}"
+        );
+
+        let pkgs = convert_mcp_json_packages(json, true).expect("valid mcp.json");
+        assert_eq!(pkgs.len(), 2);
+        let fs_pkg = pkgs.iter().find(|p| p.id == "file-system").unwrap();
+        assert!(fs_pkg.toml.contains("kind = \"mcp\""));
+        assert!(!fs_pkg.toml.contains("capability"));
+        assert!(fs_pkg.toml.contains("type = \"stdio\""));
+        assert!(fs_pkg.toml.contains("allow_network = true"));
+        assert!(fs_pkg.toml.contains("command = \"bin/run.sh\""));
+        assert!(
+            fs_pkg
+                .launcher
+                .as_deref()
+                .is_some_and(|s| s.contains("exec 'npx' \"$@\""))
+        );
+        let http_pkg = pkgs.iter().find(|p| p.id == "remotedocs").unwrap();
+        assert!(http_pkg.toml.contains("type = \"streamable_http\""));
+        assert!(!http_pkg.toml.contains("capability"));
+        assert!(http_pkg.toml.contains("url = \"https://example.com/mcp\""));
+        assert!(http_pkg.launcher.is_none());
+
+        let local_json = r#"{"mcpServers":{"local":{"command":"my-local-mcp"}}}"#;
+        let local_pkgs = convert_mcp_json_packages(local_json, false).expect("confined local ok");
+        assert!(!local_pkgs[0].toml.contains("allow_network"));
+    }
+
+    #[test]
+    fn rejects_duplicate_canonical_mcp_server_ids() {
+        let json = r#"{
+            "mcpServers": {
+                "my_srv": { "command": "my-srv-a" },
+                "my-srv": { "command": "my-srv-b" }
+            }
+        }"#;
+        let err = convert_mcp_json_packages(json, false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("duplicate canonical MCP server id"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn parses_q_list_and_memory_json() {
+        let raw = "git-skill r1 preinstalled installed export=skill refs=1 skills=git\n\
+                   fs-mcp r2 installed installed export=mcp refs=1 mcps=fs-mcp root=active(ro,net)\n\
+                   guide-pack r3 installed installed export=skill refs=1 skills=guide root=skills\n\
+                   idle-pack r4 installed installed export=mcp refs=0 mcps=idle-pack root=catalog\n";
+        let pkgs = parse_q_list(raw);
+        assert_eq!(pkgs.len(), 4);
+        assert_eq!(pkgs[0].binding_state(), BindingState::Preinstalled);
+        assert_eq!(pkgs[1].export_kind, "mcp");
+        assert_eq!(pkgs[1].root_binding, "active(ro,net)");
+        assert_eq!(pkgs[1].binding_state(), BindingState::Active);
+        assert_eq!(pkgs[2].binding_state(), BindingState::SkillsOnly);
+        assert_eq!(pkgs[3].binding_state(), BindingState::Catalog);
+
+        let mem: MemoryListReport = serde_json::from_str(
+            r#"{"domains":["default"],"entries":[{"domain":"default","relative_path":"USER.md","bytes":42,"revisions":2}]}"#,
+        )
+        .unwrap();
+        assert_eq!(mem.entries.len(), 1);
+        assert_eq!(mem.entries[0].relative_path, "USER.md");
+    }
+}

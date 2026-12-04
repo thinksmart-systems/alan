@@ -1,0 +1,219 @@
+//! Connections, Routing Accounts, Pools, and Runtime Role Bindings tab
+//! backed read-only by `alan connection|account|pool|role list` (zero secrets shown).
+
+use nsh_core::prelude::*;
+
+use crate::components::{
+    BtnSize, Tone, body, button_sized, caption, column, hairline, mono, path, row, small,
+};
+use crate::state::Store;
+
+use super::{page_header, page_shell, pill_tag, section_head, status_pill};
+
+pub fn render(store: Store) -> View {
+    let connections = move || {
+        store
+            .routing
+            .get()
+            .map(|r| r.connections)
+            .unwrap_or_default()
+    };
+    let profiles = move || {
+        connections()
+            .into_iter()
+            .filter(|l| l.contains('|'))
+            .collect::<Vec<_>>()
+    };
+    let meta = move || {
+        connections()
+            .into_iter()
+            .filter(|l| !l.contains('|'))
+            .collect::<Vec<_>>()
+    };
+
+    let connections_group = column()
+        .gap(px(0.0))
+        .child(section_head("Connections", Some("alan connection list")))
+        .child(when(
+            move || profiles().is_empty() && meta().is_empty(),
+            || {
+                view()
+                    .py(px(14.0))
+                    .child(small("No connection profiles configured."))
+            },
+        ))
+        .child(each(
+            profiles,
+            |line: &String| line.clone(),
+            |line, idx| {
+                let line_val = line.get();
+                column()
+                    .gap(px(0.0))
+                    .child(when(move || idx.get() > 0, hairline))
+                    .child(parsed_profile_row(&line_val))
+            },
+        ))
+        .child(when(
+            move || !meta().is_empty(),
+            move || {
+                column().gap(px(4.0)).pt(px(10.0)).child(hairline()).child(
+                    column().gap(px(4.0)).pt(px(8.0)).child(each(
+                        meta,
+                        |line: &String| line.clone(),
+                        |line, _| {
+                            let raw = line.get();
+                            if let Some((k, v)) = raw.split_once(':') {
+                                row()
+                                    .items_start()
+                                    .gap(px(8.0))
+                                    .child(caption(format!("{}:", k.trim())))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(path(v.trim().to_string())),
+                                    )
+                            } else {
+                                view().child(path(raw))
+                            }
+                        },
+                    )),
+                )
+            },
+        ));
+
+    let accounts_group = editorial_list(
+        "Accounts & Quotas",
+        "alan account list",
+        "No routing accounts configured.",
+        move || store.routing.get().map(|r| r.accounts).unwrap_or_default(),
+    );
+    let pools_group = editorial_list(
+        "Routing Pools",
+        "alan pool list",
+        "No routing pools configured.",
+        move || store.routing.get().map(|r| r.pools).unwrap_or_default(),
+    );
+    let roles_group = editorial_list(
+        "Runtime Role Bindings",
+        "alan role list",
+        "No explicit role bindings.",
+        move || store.routing.get().map(|r| r.roles).unwrap_or_default(),
+    );
+
+    page_shell(
+        column()
+            .child(page_header(
+                "Connections & Routing",
+                "Read-only view from alan CLI. API credentials stay sealed in macOS Keychain.",
+                button_sized("Refresh", Tone::Plain, BtnSize::Xs, move || {
+                    store.refresh_routing()
+                }),
+            ))
+            .child(connections_group)
+            .child(accounts_group)
+            .child(pools_group)
+            .child(roles_group),
+    )
+}
+
+fn parsed_profile_row(line: &str) -> View {
+    let parts: Vec<&str> = line
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let name = parts.first().copied().unwrap_or(line).to_string();
+    let mut is_default = false;
+    let mut cred_state: Option<(&'static str, bool)> = None;
+    let mut details = Vec::new();
+    for part in parts.iter().skip(1) {
+        if *part == "default" {
+            is_default = true;
+        } else if *part == "credential=configured" {
+            cred_state = Some(("configured", true));
+        } else if *part == "credential=unset" {
+            cred_state = Some(("unset", false));
+        } else {
+            details.push(part.strip_prefix("provider=").unwrap_or(part));
+        }
+    }
+    let subtitle = details.join(" · ");
+    let has_subtitle = !subtitle.is_empty();
+
+    row()
+        .py(px(12.0))
+        .gap(px(12.0))
+        .child(
+            column()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(body(name).font_weight(FontWeight::MEDIUM))
+                .child(when(move || has_subtitle, move || path(subtitle.clone()))),
+        )
+        .child(when(move || is_default, || pill_tag("default", true)))
+        .child(when(
+            move || cred_state.is_some(),
+            move || {
+                let (label, ok) = cred_state.unwrap_or(("", false));
+                status_pill(label, ok)
+            },
+        ))
+}
+
+fn editorial_list(
+    title: &'static str,
+    cli_hint: &'static str,
+    empty: &'static str,
+    rows: impl Fn() -> Vec<String> + 'static,
+) -> View {
+    let rows_rc = std::rc::Rc::new(rows);
+    let r_empty = rows_rc.clone();
+    let r_each = rows_rc.clone();
+    column()
+        .gap(px(0.0))
+        .child(section_head(title, Some(cli_hint)))
+        .child(when(
+            move || r_empty().is_empty(),
+            move || view().py(px(14.0)).child(small(empty)),
+        ))
+        .child(each(
+            move || r_each(),
+            |line: &String| line.clone(),
+            |line, idx| {
+                let raw = line.get();
+                column()
+                    .gap(px(0.0))
+                    .child(when(move || idx.get() > 0, hairline))
+                    .child(plain_or_piped_row(&raw))
+            },
+        ))
+}
+
+fn plain_or_piped_row(line: &str) -> View {
+    let parts: Vec<&str> = line
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() >= 2 {
+        let primary = parts[0].to_string();
+        let detail = parts[1..].join(" · ");
+        row().py(px(11.0)).child(
+            column()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(body(primary).font_weight(FontWeight::MEDIUM))
+                .child(path(detail)),
+        )
+    } else {
+        row().py(px(11.0)).child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(mono(line.to_string()).text_size(px(12.0))),
+        )
+    }
+}

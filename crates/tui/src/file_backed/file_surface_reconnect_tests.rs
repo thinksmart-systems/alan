@@ -39,10 +39,10 @@ async fn cancelled_reconnect_completion_uses_shared_non_error_presentation() {
     .unwrap();
 
     assert_eq!(settled_ids, [submission_id]);
-    assert_eq!(app.notice.as_deref(), Some("Input cancelled"));
+    assert_eq!(app.notice.as_deref(), Some("Stopped"));
     assert!(matches!(
         app.transcript.as_slice(),
-        [HistoryCell::Rendered(lines)] if lines.join(" ") == "Input cancelled"
+        [HistoryCell::Rendered(lines)] if lines.join(" ") == "Stopped"
     ));
 }
 

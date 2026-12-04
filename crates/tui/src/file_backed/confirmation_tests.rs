@@ -105,10 +105,10 @@ fn confirmation_selector_renders_pre_execution_command_and_diff_cleanly() {
         screen.contains("why: Runs tests outside sandbox"),
         "{screen}"
     );
-    assert!(screen.contains("▶ [1] approve (default)"), "{screen}");
+    assert!(screen.contains("▶ [1] Allow once (default)"), "{screen}");
     assert!(screen.contains("[4] Reject with note…"), "{screen}");
     assert!(
-        screen.contains("↑↓ / 1-4 choose · Enter confirm · Esc cancel"),
+        screen.contains("↑↓ / 1-4 choose · Enter confirm · Esc stop run"),
         "{screen}"
     );
     assert!(
@@ -124,7 +124,7 @@ fn confirmation_selector_renders_pre_execution_command_and_diff_cleanly() {
     );
     let diff_screen = render_lines(&app, 100, 18).join("\n");
     assert!(
-        diff_screen.contains("▶ [2] allow_session (default)"),
+        diff_screen.contains("▶ [2] Allow for this session (default)"),
         "{diff_screen}"
     );
     assert!(diff_screen.contains("src/lib.rs"), "{diff_screen}");
@@ -237,7 +237,10 @@ fn confirmation_keys_swallow_printable_and_support_navigation_digits_and_in_flig
         settled_screen.contains("✓ Allowed for session · bash: cargo test -p alan-terminal-ui"),
         "{settled_screen}"
     );
-    assert!(!settled_screen.contains("[1] approve"), "{settled_screen}");
+    assert!(
+        !settled_screen.contains("[1] Allow once"),
+        "{settled_screen}"
+    );
     assert!(
         !settled_screen.contains("Waiting for input"),
         "{settled_screen}"
@@ -373,7 +376,7 @@ fn confirmation_dumb_theme_and_external_close_without_submit() {
     app.theme = crate::theme::Theme::dumb();
     app.set_pending_yield(bash_confirmation());
     let dumb_screen = render_lines(&app, 80, 16).join("\n");
-    assert!(dumb_screen.contains("> [1] approve"), "{dumb_screen}");
+    assert!(dumb_screen.contains("> [1] Allow once"), "{dumb_screen}");
     assert!(!dumb_screen.contains("▶"), "{dumb_screen}");
 
     // External close emits concise closed receipt without duplicate PendingYield.
@@ -383,7 +386,7 @@ fn confirmation_dumb_theme_and_external_close_without_submit() {
         settled.contains("Approval closed · bash: cargo test -p alan-terminal-ui"),
         "{settled}"
     );
-    assert!(!settled.contains("[1] approve"), "{settled}");
+    assert!(!settled.contains("[1] Allow once"), "{settled}");
 }
 
 #[test]
@@ -426,7 +429,7 @@ fn queued_preview_single_primary_state_and_context_footer() {
     assert!(wide.contains("  ↳ Queued: queued input"), "{wide}");
     assert!(wide.contains("  +1 more queued"), "{wide}");
     assert!(
-        wide.contains("Enter queue · ^S steer · Esc stop · ^T status"),
+        wide.contains("Enter queue · ^S steer · ^T status"),
         "{wide}"
     );
 
@@ -533,7 +536,7 @@ fn confirmation_overflow_scrolls_to_top_preview_and_snaps_back_on_selection() {
 
     let initial = render_lines(&app, 80, 10).join("\n");
     assert!(initial.contains("PgUp/PgDn scroll"), "{initial}");
-    assert!(initial.contains("[1] approve (default)"), "{initial}");
+    assert!(initial.contains("[1] Allow once (default)"), "{initial}");
     assert!(
         !initial.contains("$ head-line-one"),
         "top preview is initially clipped on 80x10: {initial}"
@@ -570,7 +573,10 @@ fn confirmation_overflow_scrolls_to_top_preview_and_snaps_back_on_selection() {
     );
     assert_eq!(app.confirmation.as_ref().unwrap().scroll_from_bottom, 0);
     let snapped = render_lines(&app, 80, 10).join("\n");
-    assert!(snapped.contains("▶ [2] allow_session"), "{snapped}");
+    assert!(
+        snapped.contains("▶ [2] Allow for this session"),
+        "{snapped}"
+    );
     assert!(snapped.contains("PgUp/PgDn scroll"), "{snapped}");
 }
 
@@ -697,7 +703,7 @@ fn confirmation_supports_allow_persistent_display_submit_and_receipt() {
         .iter()
         .find(|line| line.to_string().contains("[3]"))
         .expect("option [3] rendered");
-    assert_eq!(persistent_line.to_string(), "  [3] allow & remember");
+    assert_eq!(persistent_line.to_string(), "  [3] Always allow (remember)");
     assert_eq!(persistent_line.spans[2].style, app.theme.accent_bold());
 
     // Digit 3 submits the exact wire key `allow_persistent` and settles to `Approved & remembered`.
@@ -734,4 +740,32 @@ fn confirmation_supports_allow_persistent_display_submit_and_receipt() {
         crate::history::ConfirmationOutcome::AllowedPersistently.label("allow_persistent"),
         "Approved & remembered"
     );
+}
+
+#[test]
+fn fresh_confirmation_swallows_enter_and_digits_until_armed() {
+    let mut app = FileBackedApp::new("/agent/root".into());
+    app.set_pending_yield(bash_confirmation());
+    // Simulate a card that just appeared: still inside the arming window.
+    app.confirmation.as_mut().unwrap().armed_at_ms = u64::MAX;
+    for code in [KeyCode::Enter, KeyCode::Char('1'), KeyCode::Char('3')] {
+        assert!(app.handle_key(key(code, KeyModifiers::NONE)).is_none());
+        assert!(
+            app.confirmation.is_some(),
+            "typeahead must not resolve the card"
+        );
+        assert!(app.staged_confirmation_outcome.is_none());
+    }
+    // Navigation stays live while arming; nothing leaks into the composer.
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.confirmation.as_ref().unwrap().selected, 1);
+    assert!(app.composer.text().is_empty());
+
+    app.confirmation.as_mut().unwrap().armed_at_ms = 0;
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let Some(FileBackedAction::Resume { response, .. }) = action else {
+        panic!("armed Enter should resume, got {action:?}");
+    };
+    let val: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(val, serde_json::json!({ "choice": "allow_session" }));
 }

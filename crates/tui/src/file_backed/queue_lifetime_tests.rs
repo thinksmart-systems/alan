@@ -221,7 +221,8 @@ fn lifetime_queue_admission_and_execution_remain_visible_in_narrow_headers() {
                 deferred: true,
                 ..Default::default()
             }),
-            &["deferred", "def"],
+            // Housekeeping is not an attention cue; status row 2 carries it.
+            &[],
         ),
         (
             Some(UiQueueSnapshot {

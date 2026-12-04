@@ -311,7 +311,7 @@ fn one_enter_executes_a_selected_slash_command_and_idle_ctrl_c_clears_the_draft(
             .is_none()
     );
     assert!(app.composer.text().is_empty());
-    assert_eq!(app.notice.as_deref(), Some("draft cleared"));
+    assert_eq!(app.notice.as_deref(), Some("Draft cleared"));
 }
 
 #[test]

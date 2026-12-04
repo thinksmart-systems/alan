@@ -232,11 +232,7 @@ fn paused_status_regression() {
     app.activity = UiActivitySnapshot::running(1);
     let (lines, _) = live_region_lines_at(&app, 120, 5_001);
     assert!(!lines[2].to_string().contains("Paused"));
-    assert!(
-        lines[2]
-            .to_string()
-            .contains("Working · 5s · Esc interrupt")
-    );
+    assert!(lines[2].to_string().contains("Working · 5s · Esc stop"));
 }
 
 #[test]
@@ -507,7 +503,8 @@ fn compact_execution_keeps_actions_with_every_queue_cue_in_real_buffer() {
 #[test]
 fn queue_attention_action_opens_observed_details_without_submitting_work() {
     use alan_agent_protocol::UiQueueSnapshot;
-    for state in ["uncertain", "deferred", "unavailable"] {
+    // `deferred` is housekeeping with no attention action (status row 2 only).
+    for state in ["uncertain", "unavailable"] {
         for width in [16, 120] {
             let mut app = FileBackedApp::new("/agent/1".into());
             let mut queue = UiQueueSnapshot {

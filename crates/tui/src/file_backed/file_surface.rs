@@ -14,6 +14,7 @@ use super::app::{FileBackedApp, FileBackedEvent};
 use super::tail::tail_with_history;
 mod action_projection;
 mod attachment;
+mod tool_tail;
 pub(in crate::file_backed) use action_projection::{
     ActionSnapshot, RequestSnapshot, TapeRecordV1, action_snapshot_to_history_cell, action_title,
     normalize_project_mount_paths,
@@ -865,8 +866,6 @@ pub(super) fn sync_action_snapshot(app: &mut FileBackedApp, snapshot: ActionSnap
     }
 }
 
-const LIVE_TOOL_TAIL_LINES: usize = 4;
-
 fn running_tool(snapshot: &ActionSnapshot) -> Option<RunningTool> {
     if !action_status_is_running(&snapshot.status) {
         return None;
@@ -883,7 +882,7 @@ fn running_tool(snapshot: &ActionSnapshot) -> Option<RunningTool> {
                 .unwrap_or_else(|| action_title(snapshot))
         }),
     );
-    let tail_lines = extract_running_tool_tail(metadata.as_ref(), &snapshot.output);
+    let tail_lines = tool_tail::extract_running_tool_tail(metadata.as_ref(), &snapshot.output);
     Some(RunningTool {
         id: snapshot.id.clone(),
         title,
@@ -915,48 +914,6 @@ fn format_running_subagent_title(
         (_, Some(state)) => format!("{role} · {state}"),
         _ => role,
     })
-}
-
-fn extract_running_tool_tail(metadata: Option<&Value>, output: &str) -> Vec<String> {
-    let raw = metadata
-        .and_then(|v| v.get("presentation"))
-        .and_then(|v| serde_json::from_value::<ToolResultPresentation>(v.clone()).ok())
-        .and_then(|pres| match pres {
-            ToolResultPresentation::Command { stdout, stderr, .. } => {
-                let mut combined = String::new();
-                if !stdout.is_empty() {
-                    combined.push_str(&stdout);
-                }
-                if !stderr.is_empty() {
-                    if !combined.is_empty() && !combined.ends_with('\n') {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&stderr);
-                }
-                (!combined.is_empty()).then_some(combined)
-            }
-            ToolResultPresentation::PlainText { body } if !body.is_empty() => Some(body),
-            _ => None,
-        })
-        .or_else(|| {
-            metadata
-                .and_then(|v| v.get("result_preview"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| (!output.trim().is_empty()).then(|| output.to_string()));
-
-    let Some(raw) = raw else {
-        return Vec::new();
-    };
-    let non_empty: Vec<String> = raw
-        .lines()
-        .map(crate::history::clean_text)
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    let start = non_empty.len().saturating_sub(LIVE_TOOL_TAIL_LINES);
-    non_empty[start..].to_vec()
 }
 
 pub(super) fn action_ids_from_events(pending: &mut Vec<u8>) -> Vec<String> {

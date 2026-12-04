@@ -220,20 +220,21 @@ fn esc_interrupts_during_turn_even_with_completion_open() {
 }
 
 #[test]
-fn ctrl_c_interrupts_during_turn_even_with_completion_open() {
+fn ctrl_c_during_turn_clears_completion_draft_then_interrupts() {
     let mut app = FileBackedApp::new("/agent/root".to_string());
     app.apply_ui_activity_snapshot(UiActivitySnapshot::running(1));
     press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
     press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
     assert!(app.completion.is_some());
 
+    // Readline semantics: the first Ctrl+C clears the draft and its menu.
     let action = press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(action.is_none());
+    assert!(app.composer.text().is_empty());
+    assert!(app.completion.is_none());
 
+    let action = press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert!(matches!(action, Some(FileBackedAction::Interrupt)));
-    assert!(
-        app.completion.is_some(),
-        "interrupt should not dismiss popup first"
-    );
 }
 
 #[test]

@@ -6,12 +6,12 @@
 - [x] 1.3 Scaffold standalone macOS pure-Rust `apps/alan-gui/` preview (`Cargo.toml`, `Cargo.lock`, `nsh.json`, `README.md`, `src/{main,lib,navigation,canvas,inspector,palette,projection,components}.rs`) with illustrative fixtures only, keeping root `Cargo.toml`, `Cargo.lock`, and `crates/` unmodified.
 - [x] 1.4 Verify offline compilation and gates: `cargo check --offline --locked`, `cargo test --offline --locked`, `CARGO_NET_OFFLINE=true nsh check`, `openspec validate --changes --strict`, `scripts/check-openspec-current-surfaces.sh`, and root Rust source/architecture/host-boundary scripts.
 
-## 2. Phase 1 — Live `aP` Client Wiring & HITE Workbench (Future)
-- [ ] 2.1 Verify `AgentActorView::Client` bounds, `ProcessReference { boot_id, pid }`, and per-instance attach runtime-dir exposure in `crates/os-host`.
-- [ ] 2.2 Implement `ap_client`, `projection` reducer, and bounded `ProjectionFrame` / `UiIntent` worker bridge inside `apps/alan-gui/` backed exclusively by owner `aP` files.
-- [ ] 2.3 Wire `Needs You`, `Inbox`, `Projects`, Root + Workstreams receipts/plans, Diff/Action cards, Host Mount grant confirmation, and external `alan attach --runtime-dir <dir> --agent <path>`.
-- [ ] 2.4 Validate dual-project fixture isolation, concurrent GUI + TUI resolution, and close-window detach vs App quit shutdown semantics.
+## 2. Phase 1 — App-First Lifecycle, Tactile Continuity & Live `aP` Workbench
+- [x] 2.1 Verify `AgentActorView::Client` bounds (writes limited to `io/input`, `machine/ctl`, `requests/<id>/response`; `/proc` read-only) and per-instance runtime-dir exposure: every foreground `alan` serves `<runtime-dir>/Alan OS/namespace.ap.sock` + `host.json`; no registry exists, so the GUI lists validated `alan-*` runtime dirs and attaches only on explicit selection.
+- [x] 2.2 Implement the aP client (`client.rs`: `attach_client` handshake + boot-id check), pure projections (`model.rs`), explicit discovery (`discovery.rs`) and a worker↔UI bridge (`worker.rs`: Tokio thread, `Intent`/`Update`, events-as-hints with coalesced bounded re-reads) inside `apps/alan-gui/`, depending only on `alan-ap`, `alan-shell`, `alan-agent-protocol`.
+- [x] 2.3 Implement Milestone 1: bundled `alan host serve --cwd <dir>` multi-project runner (`host_runner.rs`), Resume/Fresh + Posture sheet, macOS `keep_alive_on_close` + Quit confirmation (`⌘Q`), `tactile.rs` mechanical click sound + haptics + continuity motion (`M1–M7`), and M3-style `scripts/assemble-macos-app.sh` + `scripts/install-app.sh`.
+- [x] 2.4 Verified live: GUI write path, concurrent request resolution, app-hosted project launch/stop, and terminal detach behavior. Remaining work delivered in Milestone 2 & 3 below.
 
-## 3. Phase 2 & Phase 3 — `alan9` Extensions & Native macOS Release Gate (Future)
-- [ ] 3.1 Wire `memfs` evidence navigation/proposals, Checkpoint branch/fork controls, and Quartermaster `q` / `/mnt/llm` governance surfaces over owner contracts.
-- [ ] 3.2 Execute native macOS window acceptance (keyboard/IME/focus/accessibility, narrow layout, long evidence streams, and standalone bundle verification) before packaging `Alan.app`.
+## 3. Phase 2 & Phase 3 — Alan-Native Views, Settings Hub & Release Gate
+- [x] 3.1 Milestone 2: `alan ns reify` Finder mount command + `Conversation | Tape | Graph` 3-way switcher, collapsible sidebar Process Tree, inline Process Receipt dive-in, and `Namespace` (`Overview | Files`) drawer.
+- [x] 3.2 Milestone 3: Dedicated `Settings & Extensions` Hub (`⌘,`) with `MCP Servers`, `Connections & Routing`, `Skills`, `Memory`, and `General & Sound` backed by the bundled `alan` CLI (`q`, `connection`, `account`, `pool`, `role`, `memory --json`), plus native macOS screenshot verification across all three milestones.

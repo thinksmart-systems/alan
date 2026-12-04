@@ -6,6 +6,28 @@ use unicode_width::UnicodeWidthStr;
 use super::{PendingYieldCell, action_summary, clean_text, metadata_style};
 use crate::theme::Theme;
 
+/// Human label for an approval option id. Ids remain the wire values; this
+/// is the single place approval cards translate them for display.
+pub fn approval_option_label(id: &str) -> String {
+    match id.to_ascii_lowercase().as_str() {
+        "approve" => "Allow once".to_string(),
+        "allow_session" => "Allow for this session".to_string(),
+        "allow_persistent" => "Always allow (remember)".to_string(),
+        "reject" => "Reject".to_string(),
+        _ => clean_text(id),
+    }
+}
+
+/// Style for an approval option, keyed on its id case-insensitively.
+pub fn approval_option_style(id: &str, theme: Theme) -> ratatui::style::Style {
+    match id.to_ascii_lowercase().as_str() {
+        "approve" => theme.bold_if_capable(theme.run_style()),
+        "allow_session" | "allow_persistent" => theme.accent_bold(),
+        "reject" => theme.block_style(),
+        _ => ratatui::style::Style::default(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmationOutcome {
     Approved,

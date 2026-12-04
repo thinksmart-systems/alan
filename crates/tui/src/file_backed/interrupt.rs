@@ -110,6 +110,20 @@ pub(super) fn observe_root_agent_completion(
     }
 }
 
+/// One calm line for a user-requested stop; queued input keeps flowing.
+pub(super) fn stopped_message(app: &FileBackedApp) -> String {
+    let queued = app
+        .queue
+        .snapshot
+        .as_ref()
+        .is_some_and(|q| q.known && !q.pending_submission_ids.is_empty());
+    if queued {
+        "Stopped · queued input continues".to_string()
+    } else {
+        "Stopped".to_string()
+    }
+}
+
 pub(super) fn render_input_completion(event: &UiEvent, app: &mut FileBackedApp) -> Option<String> {
     if let UiEvent::InputCompleted { status, error, .. } = event {
         match status {
@@ -119,7 +133,7 @@ pub(super) fn render_input_completion(event: &UiEvent, app: &mut FileBackedApp) 
                     Some(reason) if !reason.trim().is_empty() => {
                         format!("Input cancelled: {reason}")
                     }
-                    _ => "Input cancelled".to_string(),
+                    _ => stopped_message(app),
                 };
                 app.transcript
                     .push(crate::history::HistoryCell::Rendered(vec![message.clone()]));

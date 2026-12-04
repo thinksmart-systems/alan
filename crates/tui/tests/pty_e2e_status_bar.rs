@@ -353,7 +353,7 @@ fn pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8() -> Result<()> {
                 s.contains("openai-main/gpt-5.4 · high")
                     && s.contains("quota $12.34")
                     && s.contains("ctx 75%")
-                    && s.contains("18m/30m 84/256t 43/64m")
+                    && s.contains("18m/30m · 84/256 tools · 43/64 calls")
                     && s.contains("^T status")
                     && s.contains("Docs: https://example.com/pr2 and crates/tui/src/terminal.rs:42")
             })?;

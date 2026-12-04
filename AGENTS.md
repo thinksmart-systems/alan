@@ -225,9 +225,12 @@ create alternative spec documents elsewhere. Historical files under
 Alan is terminal-first and standard-terminal-native: it runs in any POSIX/VT
 terminal without detecting or requiring a particular host. Keep terminal output
 calm, precise and readable with progressive disclosure and usable scrollback.
-Do not recreate a sidebar, workspace manager or terminal emulator. Verify UI
-behavior with a real Unix PTY plus a terminal-state model, not host-specific
-harnesses.
+In the terminal TUI (`crates/tui`), do not recreate a sidebar, workspace manager
+or terminal emulator. Verify terminal UI behavior with a real Unix PTY plus a
+terminal-state model, not host-specific harnesses.
+The optional macOS companion (`apps/alan-gui`, ADR-0064) may launch isolated
+per-project `alan host serve` child processes only on explicit user action, with
+no ambient daemon, no God Root, and no companion database.
 Read a change's disposition before executing its tasks; parked/cancelled work
 does not authorize implementation.
 

@@ -30,6 +30,13 @@ fn semantic_theme_drives_layout_dots_and_dumb_degrades_cleanly() {
             label: "alan".into(),
             access: ProjectAccess::ReadOnly,
         });
+        // An idle project reads as a muted ring; the run color means a live turn.
+        let idle = app.context_line(80).to_string();
+        assert!(
+            idle.starts_with(if theme.is_dumb { "·" } else { "○" }),
+            "{idle}"
+        );
+        app.activity = alan_agent_protocol::UiActivitySnapshot::running(1);
         let ctx = app.context_line(80);
         let text = ctx.to_string();
         assert!(text.starts_with(expected_dot), "{text}");

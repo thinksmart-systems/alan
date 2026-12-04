@@ -592,6 +592,21 @@ impl FileBackedApp {
     }
 
     pub(in crate::file_backed) fn apply_ui_notice_snapshot(&mut self, snapshot: UiNoticeSnapshot) {
+        if self.quiet_auto_continue_notice && snapshot.message.trim() == "Input queue resumed" {
+            // Our own post-stop auto-continue: the "Stopped" line already says it all.
+            self.quiet_auto_continue_notice = false;
+            return;
+        }
+        if self.auto_continue_on_empty_cancel
+            && snapshot
+                .message
+                .trim_start()
+                .starts_with("Input queue paused")
+        {
+            // A stop with nothing queued resumes by itself once housekeeping
+            // settles; "use /continue" would ask the human for a no-op.
+            return;
+        }
         self.notice = Notice::runtime(snapshot);
     }
 }

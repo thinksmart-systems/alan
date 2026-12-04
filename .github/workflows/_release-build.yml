@@ -220,6 +220,25 @@ jobs:
           export ALAN_REQUIRE_NOTARIZE=1
           ./scripts/assemble-cli-release.sh
 
+          if [ "$RELEASE_TARGET" = "aarch64-apple-darwin" ]; then
+            tar -xzf "dist/alan-${RELEASE_VERSION}-${RELEASE_TARGET}.tar.gz" -C "$work" ./alan
+            mv "$work/alan" "$work/alan-cli"
+            chmod 755 "$work/alan-cli"
+            ALAN_TARGET="$RELEASE_TARGET" \
+            ALAN_APP_VERSION="$RELEASE_VERSION" \
+            ALAN_SKIP_CLI_BUILD=1 \
+            ALAN_CLI_BIN="$work/alan-cli" \
+            ALAN_OUT_DIR="$work/app-out" \
+            ALAN_CODESIGN_IDENTITY="$identity" \
+            ALAN_SIGN_KEYCHAIN="$keychain" \
+            ALAN_NOTARY_KEY="$p8" \
+            ALAN_NOTARY_KEY_ID="$ASC_API_KEY_ID" \
+            ALAN_NOTARY_ISSUER="$ASC_API_ISSUER_ID" \
+            ALAN_APP_NOTARY_JSON_OUT="$PWD/dist/notary-app-${RELEASE_TARGET}.json" \
+            ALAN_PACKAGE_ZIP_OUT="$PWD/dist/Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip" \
+              ./scripts/assemble-macos-app.sh
+          fi
+
       - name: Build and package (unsigned / Linux)
         if: matrix.platform != 'macos' || !inputs.should_sign_macos
         env:
@@ -233,7 +252,23 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
-        run: ./scripts/assemble-cli-release.sh
+        run: |
+          set -euo pipefail
+          ./scripts/assemble-cli-release.sh
+          if [ "${ALAN_TARGET}" = "aarch64-apple-darwin" ]; then
+            app_tmp="$(mktemp -d)"
+            tar -xzf "dist/alan-${ALAN_RELEASE_VERSION}-${ALAN_TARGET}.tar.gz" -C "$app_tmp" ./alan
+            mv "$app_tmp/alan" "$app_tmp/alan-cli"
+            chmod 755 "$app_tmp/alan-cli"
+            ALAN_TARGET="$ALAN_TARGET" \
+            ALAN_APP_VERSION="$ALAN_RELEASE_VERSION" \
+            ALAN_SKIP_CLI_BUILD=1 \
+            ALAN_CLI_BIN="$app_tmp/alan-cli" \
+            ALAN_OUT_DIR="$app_tmp/app-out" \
+            ALAN_PACKAGE_ZIP_OUT="$PWD/dist/Alan-${ALAN_RELEASE_VERSION}-${ALAN_TARGET}.zip" \
+              ./scripts/assemble-macos-app.sh
+            rm -rf "$app_tmp"
+          fi
 
       - name: Verify notarization acceptance (macOS)
         if: matrix.platform == 'macos' && inputs.should_sign_macos
@@ -259,6 +294,22 @@ jobs:
           if data.get("status") != "Accepted":
               sys.exit(1)
           PY
+          if [ "$RELEASE_TARGET" = "aarch64-apple-darwin" ]; then
+            app_notary="dist/notary-app-${RELEASE_TARGET}.json"
+            test -f "$app_notary"
+            python3 - "$app_notary" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          data = json.loads(raw[raw.find("{"):])
+          print("app notary id=" + str(data.get("id")))
+          print("app notary status=" + str(data.get("status")))
+          if data.get("status") != "Accepted":
+              sys.exit(1)
+          PY
+          fi
 
       - name: Verify packaged archive and checksum
         env:
@@ -293,6 +344,17 @@ jobs:
               "$smoke_dir/alan" --version | grep -F -q "beta"
             fi
             rm -rf "$smoke_dir"
+          fi
+          if [ "${RELEASE_TARGET}" = "aarch64-apple-darwin" ]; then
+            app_zip="Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip"
+            test -f "dist/${app_zip}"
+            test -f "dist/${app_zip}.sha256"
+            (cd dist && shasum -a 256 -c "${app_zip}.sha256")
+            app_listing="$(unzip -l "dist/${app_zip}")"
+            echo "$app_listing"
+            printf '%s\n' "$app_listing" | grep -F -q "Alan.app/Contents/MacOS/Alan"
+            printf '%s\n' "$app_listing" | grep -F -q "Alan.app/Contents/Resources/bin/alan"
+            printf '%s\n' "$app_listing" | grep -F -q "Alan.app/Contents/Info.plist"
           fi
 
       - name: Upload target release artifacts
@@ -370,8 +432,11 @@ jobs:
           payload_assets=(
             release-assets/alan-"${VERSION}"-*.tar.gz
             release-assets/alan-"${VERSION}"-*.tar.gz.sha256
+            release-assets/Alan-"${VERSION}"-*.zip
+            release-assets/Alan-"${VERSION}"-*.zip.sha256
             release-assets/signing-proof-*.txt
             release-assets/notary-*.json
+            release-assets/notary-app-*.json
           )
           manifest_assets=(
             release-assets/latest.json
@@ -413,7 +478,7 @@ jobs:
               "aarch64-unknown-linux-gnu",
           )
           asset_re = re.compile(
-              r"^alan-(.+)-(" + "|".join(re.escape(t) for t in targets) + r")\.tar\.gz(?:\.sha256)?$"
+              r"^(?:alan-(.+)-(" + "|".join(re.escape(t) for t in targets) + r")\.tar\.gz|Alan-(.+)-(" + "|".join(re.escape(t) for t in targets) + r")\.zip)(?:\.sha256)?$"
           )
 
           def semver_key(ver: str):
@@ -441,7 +506,8 @@ jobs:
           for name in asset_names:
               match = asset_re.match(name)
               if match:
-                  versions_to_assets.setdefault(match.group(1), []).append(name)
+                  ver = match.group(1) or match.group(3)
+                  versions_to_assets.setdefault(ver, []).append(name)
 
           other_versions = sorted(
               (ver for ver in versions_to_assets if ver != current_version),

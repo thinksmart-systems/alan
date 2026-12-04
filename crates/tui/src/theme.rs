@@ -296,7 +296,7 @@ impl Theme {
         if self.is_dumb { "| " } else { "▎ " }
     }
 
-    /// Semantic status dot glyph (`●` or monochrome ASCII hierarchy under `TERM=dumb`) and style.
+    /// Semantic status dot glyph (`●`, idle `○`, or monochrome ASCII hierarchy under `TERM=dumb`) and style.
     pub fn status_dot(self, state: DotState) -> (&'static str, Style) {
         if self.is_dumb {
             let glyph = match state {
@@ -313,7 +313,13 @@ impl Theme {
             DotState::Block => self.status_block,
             DotState::Muted => self.muted,
         };
-        ("●", Style::default().fg(color))
+        // Idle reads as an open ring so it stays distinct even without color.
+        let glyph = if state == DotState::Muted {
+            "○"
+        } else {
+            "●"
+        };
+        (glyph, Style::default().fg(color))
     }
 
     /// Styles for `(active_prefix, left_column, right_column)` in two-column completion menus.

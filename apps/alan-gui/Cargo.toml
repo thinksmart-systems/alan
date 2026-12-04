@@ -1,17 +1,27 @@
 [package]
 name = "alan-gui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
 
-# Deliberately outside Alan's CLI workspace and dependency graph.
+# Deliberately outside Alan's CLI workspace. The only Alan crates linked are the
+# dependency-light aP protocol, the aP-only Shell client and the shared wire
+# types; runtime, providers and Host internals stay out of the App.
 [workspace]
 resolver = "3"
 
 [dependencies]
+alan-ap = { path = "../../crates/ap" }
+alan-shell = { path = "../../crates/shell" }
+alan-agent-protocol = { path = "../../crates/agent-protocol" }
+anyhow = "1"
+libc = "0.2"
 nsh-core = "=0.8.0"
 nsh-base = "=0.8.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.52", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos = { version = "=0.8.0", default-features = false }

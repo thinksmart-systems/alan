@@ -77,12 +77,16 @@ zero private business database and uses zero side-channel RPC APIs:
   `io/input`, `machine/ctl`, and `requests/<id>/response` per
   [ADR-0063](0063-actor-fileserver-multi-writer-and-event-supervision.md)) and event-driven
   waits (`/proc/<pid>/wait`, `/agent/<pid>/events`).
-- **App-Hosted Multi-Root without a background daemon**: `Alan.app` hosts isolated `alan9`
-  Project instances in-process via `alan-os-host` (`EmbeddedAlan`) on demand when a bound
-  project is opened or triggered. Closing a GUI window only detaches the view
-  ([ADR-0047](0047-closing-an-agent-view-only-detaches.md)); quitting `Alan.app` flushes
-  checkpoints and cleanly stops all hosted instances. No always-on `aland` background daemon
-  is introduced.
+- **App-Hosted Multi-Root without a background daemon**: `Alan.app` bundles the official
+  `alan` CLI alongside `Alan.app/Contents/MacOS/Alan` (`install-app.sh` links `~/.local/bin/alan`
+  to the bundled binary, mirroring M3's one-step install). Opening a project folder in `Alan.app`
+  spawns an isolated `alan host serve --cwd <dir>` child process (keeping its stdin pipe open
+  for graceful checkpoint & shutdown on stop or `⌘Q`, without pulling `alan-os-host` into the
+  App's Cargo graph) and attaches over `aP`. Closing a GUI window (`⌘W` / red button) hides the
+  window while keeping App-hosted projects running (`keep_alive_on_close: true`); quitting (`⌘Q`)
+  prompts if managed runs are active, then flushes checkpoints and closes managed `host serve`
+  pipes cleanly while only detaching externally owned terminal instances. No always-on `aland` or
+  `launchd` background daemon is introduced.
 - **Symmetric terminal attach**: each hosted `alan9` instance exposes its local `aP` Unix
   socket ([ADR-0045](0045-local-hosts-attach-over-ap-unix-sockets.md)) so any ordinary
   terminal can `alan attach` into the exact same live Root or child Agent Process as a
@@ -102,29 +106,35 @@ plus a `⌘K` command palette:
   - `Projects`: explicitly bound domain-isolated Multi-Root list displaying read-only Project
     Ledger badges (active/idle stream counts, unread `inbox/` count) with on-demand instance
     launch, plus a clean `--ephemeral` scratchpad entry.
-- **Center Canvas (Unified Root + Workstreams + Commit-Boundary Review)**:
+- **Center Canvas (Unified Root + Workstreams + Process/Tape/Graph Views)**:
   - Compact Project Ledger strip showing `persistent` and `one_off` workstreams, current
-    Approval Posture, and budget gauge, with single-click Focus switching (`/root` <->
-    `/agent/<child_pid>`).
-  - Single authoritative Project Root conversation (`/agent/root`) emitting calm inline
-    receipts for `routefs`-mediated child workstreams (isolation tier, status, elapsed time,
-    token usage). Selecting a receipt inspects or steers `/agent/<child_pid>` directly; because
-    Root and child workstreams share `/proc`, Project Ledger, `routefs/log`, and `memfs`,
-    there is no chat-vs-task split brain.
+    Approval Posture, and budget gauge, with Process Dive-In breadcrumb (`Root #8 ▸ #42 [CoW]`)
+    and 3-way view switcher **`Conversation | Tape | Graph`** (`⌘T` / `⌘G`) revealing Alan's
+    Turing Machine execution frames (`Tape`), Rollback, and live `routefs` topology (`Graph`).
+  - Single authoritative Project Root conversation (`/agent/root`) emitting calm live inline
+    Process Receipt cards for `routefs`-mediated child workstreams (PID, Tier-1/2/3 CoW badge,
+    status, elapsed time, token budget). Clicking a card or sidebar Process Tree node dives into
+    `/agent/<pid>` directly; because Root and child workstreams share `/proc`, Project Ledger,
+    `routefs/log`, and `memfs`, there is no chat-vs-task split brain.
   - Commit-Boundary Evidence & Diff Review view for Tier-3 CoW / `branchfs` runs: structured
     file diffs, Checkpointed Reasoning provenance (policy decisions, executed commands,
     rollout evidence), and direct actions (`Sync-back / Merge`, `Reject & Steer`, `Rollback`,
     or content-addressed `Checkpoint Fork`).
-- **Right Inspector (Collapsed by Default — `alan9` X-Ray)**:
-  - `Boundaries & Mounts`: live namespace mounts, bound `q` packages, Execution Isolation
-    posture, and `task_budget` caps, including drag-and-drop Host Mount authorization cards
-    (scoped one-off vs project-bound, read-only vs read-write) to eliminate explicit-mount
-    friction without ambient host access.
-  - `Memory`: `memfs` `Project Continuity Summary` search, human-sovereign edit/rollback, and
-    review of child `memory_proposals`.
-  - `Live Process & Trace`: `/proc` process tree, `/mnt/route/log`, `/agent/<pid>/machine/tape`,
-    and retained tool evidence.
+- **Right Inspector (Collapsed by Default — `Namespace` / `alan9` X-Ray)**:
+  - Dual-tab **`Overview | Files`** inspector: live `/proc` process tree, `/mnt/route/log`,
+    `branchfs` CoW branches, `llmfs` quotas, `hostfs` grants (`Boundaries & Mounts`), budget
+    caps, on-demand read-only `aP` tree explorer (`/proc`, `/agent`, `/mnt/*`), and an explicit
+    on-demand `Mount in Finder` action backed by `alan ns reify` (`ReifiedMountHandle`).
   - `Terminal Handoff`: one-click `alan attach` socket handoff to any standard terminal.
+- **Tactile Macintosh Material & Continuity Motion**:
+  - Subtle `1px` keycap bevel travel, Force Touch haptics, synthesized 18ms mechanical click
+    acoustics (soft default ON on explicit clicks/toggles with one-click mute), and
+    compositor-only continuity motion (`cubic-bezier(0.32, 0.72, 0, 1)` + spring `0.84`
+    damping, `reduce_motion()` 150ms fade fallback).
+- **Dedicated `Settings & Extensions` Hub (`⌘,`)**:
+  - Multi-tab workbench sheet (**`MCP Servers` · `Connections & Routing` · `Skills` · `Memory` · `General & Sound`**)
+    delegating configuration, `q` packages, credentials, routing, and `memfs` operations to the
+    bundled `alan` CLI without cluttering the daily sidebar.
 
 ### 4. Coexistence with Vertical Alan Apps
 

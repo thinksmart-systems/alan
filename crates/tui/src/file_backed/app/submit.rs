@@ -107,6 +107,13 @@ impl FileBackedApp {
             self.composer.remember(trimmed);
             return self.handle_command(trimmed);
         }
+        if self.input_intent == InputIntent::Agent
+            && let Some(command) = self.doubled_slash_command(text.trim())
+        {
+            self.notice =
+                Some(format!("Did you mean /{command}? Remove the extra \"/\" to run it.").into());
+            return None;
+        }
         let mut parts = Vec::new();
         let mut seen_hashes = std::collections::BTreeSet::new();
         for part in self.pending_attachments.iter().cloned() {
@@ -237,9 +244,24 @@ impl FileBackedApp {
             && q.uncertain_submission_ids.is_empty()
         {
             self.auto_continue_on_empty_cancel = false;
+            self.quiet_auto_continue_notice = true;
             return true;
         }
         false
+    }
+
+    /// `//help` is almost always a mistyped `/help`; return the known command so
+    /// the draft is kept instead of being sent to the model as a task.
+    fn doubled_slash_command(&self, trimmed: &str) -> Option<String> {
+        let rest = trimmed.strip_prefix("//")?;
+        if rest.starts_with('/') || rest.contains(char::is_whitespace) {
+            return None;
+        }
+        self.completion_sources
+            .commands
+            .iter()
+            .find(|candidate| candidate.value == rest)
+            .map(|candidate| candidate.value.clone())
     }
 
     pub(super) fn exact_slash_command_match(&self) -> Option<&str> {

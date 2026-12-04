@@ -111,6 +111,12 @@ pub enum NsAction {
         #[arg(required = true, num_args = 1.., value_name = "COMMAND")]
         command: Vec<String>,
     },
+    /// Mount the attached live `aP` namespace read-only in macOS Finder until interrupted or stdin closes.
+    Reify {
+        /// Local mount directory path (created if missing; unmounted cleanly on exit).
+        #[arg(long = "mount-dir", value_name = "PATH")]
+        mount_dir: PathBuf,
+    },
 }
 
 /// CLI value enum for `InputMode`.
@@ -352,6 +358,9 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
 pub async fn run(args: NsArgs) -> Result<()> {
     let paths = super::attach::resolve_runtime_paths(args.runtime_dir.as_deref())?;
     let attached = LocalAttachment::new(paths).connect().await?;
+    if let NsAction::Reify { mount_dir } = args.action {
+        return run_reify(attached.root, mount_dir).await;
+    }
     let shell = Shell::new(attached.root);
 
     let stdin_bytes = match &args.action {
@@ -376,6 +385,56 @@ pub async fn run(args: NsArgs) -> Result<()> {
         }
     })
     .await
+}
+
+async fn run_reify(root: alan_ap::InProcessTransport, mount_dir: PathBuf) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (root, mount_dir);
+        anyhow::bail!("`alan ns reify` is only supported on macOS");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::create_dir_all(&mount_dir)
+            .with_context(|| format!("create mount dir `{}`", mount_dir.display()))?;
+        let file_server: std::sync::Arc<dyn alan_ap::FileServer> =
+            std::sync::Arc::new(super::rpc::TransportFileServer(root));
+        let handle = alan_os_host::ReifiedMountHandle::mount_at(mount_dir, file_server).await?;
+        let ready = serde_json::json!({
+            "type": "reify_ready",
+            "mount_point": handle.mount_point().display().to_string(),
+        });
+        println!("{ready}");
+        std::io::stdout().flush()?;
+
+        let (stdin_tx, stdin_rx) = tokio::sync::oneshot::channel::<()>();
+        std::thread::Builder::new()
+            .name("alan-ns-reify-stdin".to_string())
+            .spawn(move || {
+                let mut buf = [0u8; 64];
+                while let Ok(n) = std::io::stdin().read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let _ = stdin_tx.send(());
+            })
+            .ok();
+
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .context("listen for SIGINT")?;
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .context("listen for SIGTERM")?;
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = stdin_rx => {}
+        }
+        handle.unmount().await?;
+        Ok(())
+    }
 }
 
 pub(crate) async fn run_with_shell<W, S>(
@@ -617,6 +676,9 @@ where
                 }
             }
             Ok(())
+        }
+        NsAction::Reify { .. } => {
+            anyhow::bail!("`alan ns reify` must be invoked directly via `alan ns reify`")
         }
     }
 }

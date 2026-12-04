@@ -727,11 +727,12 @@ fn preceding_wrapped_prompt_lines_are_included_in_the_cursor_row() {
     let mut terminal = Terminal::new(TestBackend::new(8, height)).unwrap();
     terminal.draw(|frame| draw(frame, &app)).unwrap();
 
+    // Rows: ": abcdef", "  ghijk", "  x" — wrapped rows keep the gutter.
     assert_eq!(
         terminal.backend().cursor_position(),
-        ratatui::layout::Position::new(3, 5)
+        ratatui::layout::Position::new(3, 4)
     );
-    assert_eq!(height, 8);
+    assert_eq!(height, 7);
 }
 
 #[test]
@@ -744,9 +745,10 @@ fn word_wrapped_current_prompt_positions_cursor_after_the_rendered_word() {
     let mut terminal = Terminal::new(TestBackend::new(width as u16, height)).unwrap();
     terminal.draw(|frame| draw(frame, &app)).unwrap();
 
+    // "longword" wraps to a gutter-aligned second row: "  longword".
     assert_eq!(
         terminal.backend().cursor_position(),
-        ratatui::layout::Position::new(8, 3)
+        ratatui::layout::Position::new(10, 3)
     );
 }
 
@@ -977,7 +979,8 @@ fn narrow_prompt_keeps_model_with_paused_deferred_and_uncertain_queue() {
         assert!(!text.starts_with(" · "), "{width}: {text}");
         assert!(text.contains("gpt-6.1-sol"), "{width}: {text}");
         let attention = app.attention_labels().join(" · ");
-        for cue in ["Paused", "uncertain", "deferred", "1 queued"] {
+        assert!(!attention.contains("deferred"), "{attention}");
+        for cue in ["Paused", "uncertain", "1 queued"] {
             assert!(attention.contains(cue), "{attention}");
         }
     }

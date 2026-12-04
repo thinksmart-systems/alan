@@ -63,10 +63,17 @@ const MODAL_ROWS: &[(&str, &str)] = &[
         "cycle trust posture / expand thinking",
     ),
     ("Ctrl+Z / Ctrl+D", "suspend (fg resumes) / exit if empty"),
-    ("Ctrl+C / Esc", "interrupt, clear draft, or dismiss notice"),
+    (
+        "Ctrl+C / Esc",
+        "clear draft, else stop run / dismiss notice",
+    ),
     (
         "Ctrl+T / Ctrl+O",
-        "Status panel / details modal (a Actions, p Plans, t Tape, s Status, d JSON, ↑↓/jk, Esc)",
+        "status panel / details (↑↓ jk scroll, Esc close)",
+    ),
+    (
+        "In details",
+        "a Actions · p Plans · t Tape · s Status · d JSON",
     ),
 ];
 
@@ -183,7 +190,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn help_wraps_right_column_with_hanging_indentation() {
+    fn help_rows_fit_80_columns_without_wrapping() {
         let text = help_text();
         let lines = try_render_help_lines(&text, Theme::midnight(), 80).expect("help lines");
         assert!(
@@ -197,17 +204,15 @@ mod tests {
                 .any(|line| line.to_string().contains("/accounts /roles /quota"))
         );
         let rendered: Vec<String> = lines.iter().map(ToString::to_string).collect();
-        let ctrl_o_idx = rendered
-            .iter()
-            .position(|l| l.starts_with("  Ctrl+T / Ctrl+O"))
-            .expect("Ctrl+T / Ctrl+O row present");
-        let continuation = rendered
-            .get(ctrl_o_idx + 1)
-            .expect("Ctrl+O wraps onto continuation line at width 80");
-        let expected_indent = " ".repeat(2 + COL_WIDTH + 1);
         assert!(
-            continuation.starts_with(&expected_indent),
-            "wrapped continuation lost hanging indent: {continuation:?}"
+            rendered.iter().any(|l| l.starts_with("  Ctrl+T / Ctrl+O")),
+            "Ctrl+T / Ctrl+O row present: {rendered:?}"
+        );
+        // Every row fits on one 80-column line: no wrapped continuation rows.
+        let indent = " ".repeat(2 + COL_WIDTH + 1);
+        assert!(
+            rendered.iter().all(|l| !l.starts_with(&indent)),
+            "help row wrapped at 80 cols: {rendered:?}"
         );
         assert!(
             rendered.iter().all(|l| l.width() <= 80),

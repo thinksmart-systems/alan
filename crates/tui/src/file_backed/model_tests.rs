@@ -384,7 +384,7 @@ fn quiet_composer_discloses_only_relevant_context_and_attention() {
     app.namespace_cwd = "/mnt/project/src".into();
     assert_eq!(
         app.context_line(80).to_string(),
-        "● alan · read-only · gpt-6.1-sol / high"
+        "○ alan · read-only · gpt-6.1-sol / high"
     );
     assert!(super::layout::attention_line(&app, 0).is_none());
     app.handle_command("/status");
@@ -432,7 +432,7 @@ fn active_binding_difference_is_exceptional_not_idle_clutter() {
     let status = super::layout::attention_line(&app, 8000)
         .unwrap()
         .to_string();
-    assert!(status.contains("Working · 8s · Esc interrupt"), "{status}");
+    assert!(status.contains("Working · 8s · Esc stop"), "{status}");
     assert!(status.contains("1 queued"), "{status}");
     assert!(!status.contains("Paused"), "{status}");
 }

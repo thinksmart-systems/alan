@@ -38,9 +38,10 @@ impl BudgetProjection {
         any.then_some(max_pct)
     }
 
-    /// Compact single-segment budget label (e.g. `18m/30m 84/256t 43/64m`).
+    /// Compact single-segment budget label
+    /// (e.g. `18m/30m · 84/256 tools · 43/64 calls`), joined by `sep`.
     /// Shown while running or when any budget dimension reaches >= 50%.
-    pub fn compact_label(&self, running: bool) -> Option<String> {
+    pub fn compact_label(&self, running: bool, sep: &str) -> Option<String> {
         let b = self.active_snapshot()?;
         if !running && self.max_ratio_pct().is_none_or(|pct| pct < 50.0) {
             return None;
@@ -54,12 +55,12 @@ impl BudgetProjection {
             ));
         }
         if b.max_tool_calls > 0 {
-            parts.push(format!("{}/{}t", b.tool_calls, b.max_tool_calls));
+            parts.push(format!("{}/{} tools", b.tool_calls, b.max_tool_calls));
         }
         if b.max_model_calls > 0 {
-            parts.push(format!("{}/{}m", b.model_calls, b.max_model_calls));
+            parts.push(format!("{}/{} calls", b.model_calls, b.max_model_calls));
         }
-        (!parts.is_empty()).then(|| parts.join(" "))
+        (!parts.is_empty()).then(|| parts.join(sep))
     }
 
     /// Detailed multi-line summary for the Ctrl+T / Ctrl+O(s) status panel.
@@ -110,7 +111,7 @@ pub(super) fn format_compact_secs(secs: u64) -> String {
     }
 }
 
-fn format_detailed_secs(secs: u64) -> String {
+pub(super) fn format_detailed_secs(secs: u64) -> String {
     if secs >= 3600 {
         format!(
             "{}h{:02}m{:02}s",
@@ -158,16 +159,16 @@ mod tests {
     fn compact_label_shows_when_running_or_over_half() {
         let mut proj = BudgetProjection::default();
         proj.apply("/agent/1", Some(sample_budget(10, 2, 1)));
-        assert_eq!(proj.compact_label(false), None);
+        assert_eq!(proj.compact_label(false, " · "), None);
         assert_eq!(
-            proj.compact_label(true).as_deref(),
-            Some("10s/30m 2/256t 1/64m")
+            proj.compact_label(true, " · ").as_deref(),
+            Some("10s/30m · 2/256 tools · 1/64 calls")
         );
 
         proj.apply("/agent/1", Some(sample_budget(1080, 84, 43)));
         assert_eq!(
-            proj.compact_label(false).as_deref(),
-            Some("18m/30m 84/256t 43/64m")
+            proj.compact_label(false, " | ").as_deref(),
+            Some("18m/30m | 84/256 tools | 43/64 calls")
         );
     }
 

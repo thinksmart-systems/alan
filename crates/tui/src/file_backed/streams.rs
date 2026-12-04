@@ -569,7 +569,7 @@ pub(in crate::file_backed) fn footer_status_line(
 
     if running {
         let hint = if width >= 52 {
-            "Enter queue next · Ctrl+S steer now · Esc interrupt"
+            "Enter queue next · Ctrl+S steer now · Esc stop"
         } else if width >= 38 {
             "Enter queue · Ctrl+S steer · Esc stop"
         } else {
