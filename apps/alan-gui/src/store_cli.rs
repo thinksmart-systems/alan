@@ -2,17 +2,21 @@
 //! and Settings & Extensions hubs. Kept separate from `state.rs` so each
 //! module stays concise and focused.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nsh_core::prelude::*;
 
 use crate::cli_bridge::{
-    ack_project_inbox_sync, archive_workstream_sync, create_workstream_sync, disable_package_sync,
-    enable_package_sync, install_mcp_json_sync, list_memory_sync, list_packages_sync,
-    list_project_inbox_sync, list_projects_sync, load_routing_sync, show_memory_sync,
-    uninstall_package_sync,
+    ProjectRecordDto, ack_project_inbox_sync, archive_workstream_sync, create_workstream_sync,
+    disable_package_sync, enable_package_sync, install_mcp_json_sync, list_memory_sync,
+    list_packages_sync, list_project_inbox_sync, list_projects_sync, load_routing_sync,
+    show_memory_sync, uninstall_package_sync,
 };
-use crate::state::Store;
+use crate::state::{Store, same_dir};
+
+fn inbox_matches_project(focused: Option<&ProjectRecordDto>, dir: &Path, report_key: &str) -> bool {
+    focused.is_some_and(|p| p.project_key == report_key && same_dir(&p.canonical_root_path, dir))
+}
 
 impl Store {
     pub fn refresh_projects(&self) {
@@ -67,9 +71,13 @@ impl Store {
         let store = *self;
         Owner::detached().run(move || {
             drop(spawn(async move {
+                let target = dir.clone();
                 let res = blocking(move || list_project_inbox_sync(&dir)).await;
                 if let Ok(Ok(report)) = res {
-                    store.project_inbox.set(Some(report));
+                    let focused = store.focused_project();
+                    if inbox_matches_project(focused.as_ref(), &target, &report.project_key) {
+                        store.project_inbox.set(Some(report));
+                    }
                 }
             }));
         });
@@ -80,12 +88,16 @@ impl Store {
         store.cli_busy.set(true);
         Owner::detached().run(move || {
             drop(spawn(async move {
+                let target = dir.clone();
                 let res = blocking(move || ack_project_inbox_sync(&dir)).await;
                 store.cli_busy.set(false);
                 match res {
                     Ok(Ok(report)) => {
                         let acked = report.acknowledged_count.unwrap_or(0);
-                        store.project_inbox.set(Some(report));
+                        let focused = store.focused_project();
+                        if inbox_matches_project(focused.as_ref(), &target, &report.project_key) {
+                            store.project_inbox.set(Some(report));
+                        }
                         store.refresh_projects();
                         store
                             .toast
@@ -310,5 +322,39 @@ impl Store {
                 }
             }));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli_bridge::ProjectCountsDto;
+
+    #[test]
+    fn stale_inbox_response_for_previous_project_is_rejected() {
+        let focused = ProjectRecordDto {
+            project_key: "proj-b".into(),
+            canonical_root_path: PathBuf::from("/tmp/proj-b"),
+            grant_ref: None,
+            counts: ProjectCountsDto::default(),
+            active_non_archived: 0,
+            unread_inbox_count: 1,
+            streams: Vec::new(),
+        };
+        assert!(!inbox_matches_project(
+            Some(&focused),
+            Path::new("/tmp/proj-a"),
+            "proj-a"
+        ));
+        assert!(inbox_matches_project(
+            Some(&focused),
+            Path::new("/tmp/proj-b"),
+            "proj-b"
+        ));
+        assert!(!inbox_matches_project(
+            None,
+            Path::new("/tmp/proj-b"),
+            "proj-b"
+        ));
     }
 }

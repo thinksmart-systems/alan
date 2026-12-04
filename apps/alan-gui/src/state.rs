@@ -241,8 +241,6 @@ pub struct Store {
     pub project_inbox: Signal<Option<ProjectInboxDto>>,
     /// Inline `+ New Workstream` form disclosure on the sleeping project stage.
     pub workstream_form_open: Signal<bool>,
-    /// Pending prompt queued while waking a sleeping project (`(dir, body, steer)`).
-    pub pending_wake_prompt: Signal<Option<(PathBuf, String, bool)>>,
     /// Sidebar projects/instances whose workstreams & /proc tree is expanded.
     pub expanded_projects: Signal<HashSet<Key>>,
     /// Namespace Files explorer state for the focused instance.
@@ -264,6 +262,8 @@ pub struct Store {
     bridge: Stored<Option<Bridge>>,
     managed_hosts: Stored<HashMap<Key, ManagedHost>>,
     reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
+    pending_wake_prompts: Stored<HashMap<PathBuf, Vec<(String, bool)>>>,
+    waking_projects: Stored<HashSet<PathBuf>>,
 }
 
 impl Store {
@@ -291,7 +291,6 @@ impl Store {
             selected_project: signal(None),
             project_inbox: signal(None),
             workstream_form_open: signal(false),
-            pending_wake_prompt: signal(None),
             expanded_projects: signal(HashSet::new()),
             fs_path: signal("/".to_string()),
             fs_entries: signal(Vec::new()),
@@ -309,6 +308,8 @@ impl Store {
             bridge: stored(None),
             managed_hosts: stored(HashMap::new()),
             reified_mounts: stored(HashMap::new()),
+            pending_wake_prompts: stored(HashMap::new()),
+            waking_projects: stored(HashSet::new()),
         }
     }
 
@@ -453,6 +454,24 @@ impl Store {
 
     /// Launch an isolated `alan host serve` child process for `project_dir`.
     pub fn open_project(&self, project_dir: PathBuf, mode: LaunchMode, posture: Posture) {
+        if let Some(inst) = self.instances.with_untracked(|list| {
+            list.iter()
+                .find(|i| {
+                    i.project_dir
+                        .as_deref()
+                        .is_some_and(|d| same_dir(d, &project_dir))
+                })
+                .cloned()
+        }) {
+            self.focus.set(Some(inst.key().to_string()));
+            return;
+        }
+        let started_new = self
+            .waking_projects
+            .with(|set| mark_waking(set, &project_dir));
+        if !started_new {
+            return;
+        }
         let store = *self;
         let label = crate::host_runner::project_label(&project_dir);
         self.settings_open.set(false);
@@ -465,17 +484,30 @@ impl Store {
                     ManagedHost::spawn(&dir, mode, posture)
                 })
                 .await;
+                store
+                    .waking_projects
+                    .with(|set| clear_waking(set, &project_dir));
                 match booted {
                     Ok(Ok(host)) => {
                         store.attach_managed(host);
                         store.refresh_projects();
                     }
-                    Ok(Err(err)) => store
-                        .toast
-                        .set(Some((format!("Open failed: {err:#}"), false))),
-                    Err(err) => store
-                        .toast
-                        .set(Some((format!("Open failed: {err}"), false))),
+                    Ok(Err(err)) => {
+                        store
+                            .pending_wake_prompts
+                            .with(|map| take_wake_prompts(map, &project_dir));
+                        store
+                            .toast
+                            .set(Some((format!("Open failed: {err:#}"), false)));
+                    }
+                    Err(err) => {
+                        store
+                            .pending_wake_prompts
+                            .with(|map| take_wake_prompts(map, &project_dir));
+                        store
+                            .toast
+                            .set(Some((format!("Open failed: {err}"), false)));
+                    }
                 }
             }));
         });
@@ -647,6 +679,7 @@ impl Store {
     pub fn select_project(&self, project_key: &str) {
         self.settings_open.set(false);
         self.selected_project.set(Some(project_key.to_string()));
+        self.project_inbox.set(None);
         let project = self
             .projects
             .with_untracked(|list| list.iter().find(|p| p.project_key == project_key).cloned());
@@ -663,6 +696,7 @@ impl Store {
     pub fn select_instance(&self, key: &str) {
         self.settings_open.set(false);
         self.focus.set(Some(key.to_string()));
+        self.project_inbox.set(None);
         let dir = self.instances.with_untracked(|list| {
             list.iter()
                 .find(|i| i.key() == key)
@@ -681,7 +715,6 @@ impl Store {
             }
         }
         self.selected_project.set(None);
-        self.project_inbox.set(None);
     }
 
     pub fn wake_selected_project(&self) {
@@ -716,8 +749,9 @@ impl Store {
             return;
         }
         if let Some(project) = self.focused_project() {
-            self.pending_wake_prompt
-                .set(Some((project.canonical_root_path.clone(), body, steer)));
+            let dir = project.canonical_root_path.clone();
+            self.pending_wake_prompts
+                .with(|map| enqueue_wake_prompt(map, &dir, body, steer));
             self.draft.set(String::new());
             self.wake_selected_project();
             return;
@@ -885,23 +919,23 @@ impl Store {
             Update::Live { key, agent, epoch } => {
                 let mut accepted = false;
                 self.edit(&key, |i| accepted = i.apply_live(agent, epoch));
-                if accepted
-                    && let Some((wake_dir, wake_body, steer)) =
-                        self.pending_wake_prompt.get_untracked()
-                {
-                    let matches_wake = self.instances.with_untracked(|list| {
+                if accepted {
+                    let project_dir = self.instances.with_untracked(|list| {
                         list.iter()
                             .find(|i| i.key() == key)
-                            .and_then(|i| i.project_dir.as_deref())
-                            .is_some_and(|dir| same_dir(dir, &wake_dir))
+                            .and_then(|i| i.project_dir.clone())
                     });
-                    if matches_wake {
-                        self.pending_wake_prompt.set(None);
-                        self.send(Intent::Submit {
-                            key: key.clone(),
-                            body: wake_body,
-                            steer,
-                        });
+                    if let Some(dir) = project_dir {
+                        let queued = self
+                            .pending_wake_prompts
+                            .with(|map| take_wake_prompts(map, &dir));
+                        for (wake_body, steer) in queued {
+                            self.send(Intent::Submit {
+                                key: key.clone(),
+                                body: wake_body,
+                                steer,
+                            });
+                        }
                     }
                 }
                 if accepted
@@ -1001,6 +1035,39 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
     }
+}
+
+fn enqueue_wake_prompt(
+    map: &mut HashMap<PathBuf, Vec<(String, bool)>>,
+    dir: &Path,
+    body: String,
+    steer: bool,
+) {
+    if let Some((_, queue)) = map.iter_mut().find(|(k, _)| same_dir(k, dir)) {
+        queue.push((body, steer));
+    } else {
+        map.insert(dir.to_path_buf(), vec![(body, steer)]);
+    }
+}
+
+fn take_wake_prompts(
+    map: &mut HashMap<PathBuf, Vec<(String, bool)>>,
+    dir: &Path,
+) -> Vec<(String, bool)> {
+    let matched_key = map.keys().find(|k| same_dir(k, dir)).cloned();
+    matched_key.and_then(|k| map.remove(&k)).unwrap_or_default()
+}
+
+fn mark_waking(set: &mut HashSet<PathBuf>, dir: &Path) -> bool {
+    if set.iter().any(|p| same_dir(p, dir)) {
+        return false;
+    }
+    set.insert(dir.to_path_buf());
+    true
+}
+
+fn clear_waking(set: &mut HashSet<PathBuf>, dir: &Path) {
+    set.retain(|p| !same_dir(p, dir));
 }
 
 #[cfg(test)]
@@ -1205,5 +1272,32 @@ mod tests {
         assert_eq!(StyleEdition::default(), StyleEdition::Field);
         let dir = std::env::temp_dir();
         assert!(same_dir(&dir, &dir));
+    }
+
+    #[test]
+    fn concurrent_wake_prompts_preserve_per_project_fifo_and_lock() {
+        let mut prompts = HashMap::new();
+        let dir_a = PathBuf::from("/tmp/proj-a");
+        let dir_b = PathBuf::from("/tmp/proj-b");
+        enqueue_wake_prompt(&mut prompts, &dir_a, "first-a".into(), false);
+        enqueue_wake_prompt(&mut prompts, &dir_b, "first-b".into(), true);
+        enqueue_wake_prompt(&mut prompts, &dir_a, "second-a".into(), true);
+
+        assert_eq!(
+            take_wake_prompts(&mut prompts, &dir_a),
+            vec![("first-a".into(), false), ("second-a".into(), true)]
+        );
+        assert!(take_wake_prompts(&mut prompts, &dir_a).is_empty());
+        assert_eq!(
+            take_wake_prompts(&mut prompts, &dir_b),
+            vec![("first-b".into(), true)]
+        );
+
+        let mut waking = HashSet::new();
+        assert!(mark_waking(&mut waking, &dir_a));
+        assert!(!mark_waking(&mut waking, &dir_a));
+        assert!(mark_waking(&mut waking, &dir_b));
+        clear_waking(&mut waking, &dir_a);
+        assert!(mark_waking(&mut waking, &dir_a));
     }
 }

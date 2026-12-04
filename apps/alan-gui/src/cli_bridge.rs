@@ -484,6 +484,17 @@ impl ProjectCountsDto {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct CronStreamPolicyDto {
+    pub workflow_id: String,
+    #[serde(default)]
+    pub max_consecutive_failures: u32,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub compaction_threshold_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct WorkstreamDto {
     pub name: String,
     pub scope: String,
@@ -493,7 +504,7 @@ pub struct WorkstreamDto {
     #[serde(default)]
     pub worktree_ref: Option<String>,
     #[serde(default)]
-    pub cron_binding: Option<String>,
+    pub cron_binding: Option<CronStreamPolicyDto>,
     #[serde(default)]
     pub updated_at: String,
 }
@@ -694,6 +705,13 @@ mod tests {
                     "persistence": "persistent",
                     "state": "idle",
                     "write_mode": "worktree",
+                    "cron_binding": {
+                        "workflow_id": "nightly-audit",
+                        "max_consecutive_failures": 3,
+                        "consecutive_failures": 1,
+                        "compaction_threshold_tokens": 32000,
+                        "per_run_budget_usd": 1.25
+                    },
                     "updated_at": "2026-12-04T00:00:00Z"
                 }]
             }]
@@ -702,6 +720,13 @@ mod tests {
         assert_eq!(list.projects.len(), 1);
         assert_eq!(list.projects[0].display_name(), "alan-work");
         assert_eq!(list.projects[0].streams[0].write_mode, "worktree");
+        assert_eq!(
+            list.projects[0].streams[0]
+                .cron_binding
+                .as_ref()
+                .map(|c| c.workflow_id.as_str()),
+            Some("nightly-audit")
+        );
 
         let inbox_json = r#"{
             "project_key": "proj_abc",
