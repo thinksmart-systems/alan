@@ -64,7 +64,18 @@ fn main() -> std::process::ExitCode {
         Some("--attach") => match args.next() {
             Some(dir) => alan_gui::attach_on_launch(dir.into()),
             None => {
-                eprintln!("usage: alan-gui [--attach <runtime-dir> | --probe [runtime-dir]]");
+                eprintln!(
+                    "usage: alan-gui [--open <project-dir> | --attach <runtime-dir> | --probe [runtime-dir]]"
+                );
+                return std::process::ExitCode::FAILURE;
+            }
+        },
+        Some("--open") => match args.next() {
+            Some(dir) => alan_gui::open_on_launch(dir.into()),
+            None => {
+                eprintln!(
+                    "usage: alan-gui [--open <project-dir> | --attach <runtime-dir> | --probe [runtime-dir]]"
+                );
                 return std::process::ExitCode::FAILURE;
             }
         },
@@ -76,6 +87,7 @@ fn main() -> std::process::ExitCode {
             title: "Alan".to_owned(),
             app_id: alan_gui::APP_ID.to_owned(),
             size: (1280, 820),
+            keep_alive_on_close: true,
             ..Default::default()
         },
     )

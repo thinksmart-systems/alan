@@ -2,11 +2,17 @@
 //! Signals live on the engine thread; the worker reaches them only through
 //! [`Update`] messages applied here.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 
 use crate::client::Snapshot;
 use crate::discovery::{Candidate, attach_command, discover, search_roots};
+use crate::host_runner::{LaunchMode, ManagedHost, Posture};
 use crate::model::{Activity, PendingRequest};
+use crate::tactile;
 use crate::worker::{Bridge, Intent, Key, Update};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +30,10 @@ pub struct Instance {
     pub snap: Snapshot,
     /// Assistant text streamed since the last Tape commit.
     pub live: String,
+    pub managed: bool,
+    pub project_name: Option<String>,
+    pub project_dir: Option<PathBuf>,
+    pub posture: String,
 }
 
 impl Instance {
@@ -32,7 +42,9 @@ impl Instance {
     }
 
     pub fn label(&self) -> String {
-        format!("alan · {}", self.candidate.short_id())
+        self.project_name
+            .clone()
+            .unwrap_or_else(|| format!("alan · {}", self.candidate.short_id()))
     }
 
     pub fn agent_path(&self) -> String {
@@ -76,7 +88,14 @@ pub struct Store {
     /// Progressive disclosure: Action receipts and request evidence.
     pub actions_open: Signal<bool>,
     pub details_open: Signal<Option<String>>,
+    /// Vintage mechanical click sound (default ON, mute toggle in status bar).
+    pub sound_enabled: Signal<bool>,
+    /// Launch options sheet for a picked folder: (dir, mode, posture).
+    pub open_prompt: Signal<Option<(PathBuf, LaunchMode, Posture)>>,
+    /// Quit confirmation modal when managed projects are actively running.
+    pub confirm_quit: Signal<bool>,
     bridge: Stored<Option<Bridge>>,
+    managed_hosts: Stored<HashMap<Key, ManagedHost>>,
 }
 
 impl Store {
@@ -93,13 +112,18 @@ impl Store {
             toast: signal(None),
             actions_open: signal(false),
             details_open: signal(None),
+            sound_enabled: signal(true),
+            open_prompt: signal(None),
+            confirm_quit: signal(false),
             bridge: stored(None),
+            managed_hosts: stored(HashMap::new()),
         }
     }
 
     /// Start the aP worker and pump its updates on the engine thread. Detached
     /// from any view owner so re-renders never cancel the stream.
     pub fn start(self) {
+        tactile::init(self.sound_enabled.get_untracked());
         let (bridge, mut updates) = Bridge::start();
         self.bridge.replace(Some(bridge));
         Owner::detached().run(move || {
@@ -110,6 +134,24 @@ impl Store {
             }));
         });
         self.scan();
+    }
+
+    pub fn toggle_sound(&self) {
+        let next = !self.sound_enabled.get_untracked();
+        self.sound_enabled.set(next);
+        tactile::set_enabled(next);
+        if next {
+            tactile::play(tactile::Click::Toggle);
+        }
+        self.toast.set(Some((
+            if next {
+                "Click sound on"
+            } else {
+                "Sound muted"
+            }
+            .into(),
+            true,
+        )));
     }
 
     fn send(&self, intent: Intent) {
@@ -150,11 +192,88 @@ impl Store {
                     link: Link::Attaching,
                     snap: Snapshot::default(),
                     live: String::new(),
+                    managed: false,
+                    project_name: None,
+                    project_dir: None,
+                    posture: String::new(),
                 });
             }
         });
         self.focus.set(Some(key));
         self.send(Intent::Attach(candidate));
+    }
+
+    /// Pick a project directory via the native macOS folder sheet, then prompt
+    /// for Resume/Fresh & trust posture before spawning `alan host serve`.
+    pub fn pick_project(&self) {
+        let store = *self;
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let mut dialog = OpenDialog::folders();
+                dialog.title = Some("Open project in Alan".into());
+                dialog.button_label = Some("Select".into());
+                if let Ok(Some(mut paths)) = pick_paths(dialog).await
+                    && let Some(dir) = paths.pop()
+                {
+                    store
+                        .open_prompt
+                        .set(Some((dir, LaunchMode::Resume, Posture::Governed)));
+                }
+            }));
+        });
+    }
+
+    /// Launch an isolated `alan host serve` child process for `project_dir`.
+    pub fn open_project(&self, project_dir: PathBuf, mode: LaunchMode, posture: Posture) {
+        let store = *self;
+        let label = crate::host_runner::project_label(&project_dir);
+        self.toast.set(Some((format!("Starting {label}…"), true)));
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let dir = project_dir.clone();
+                let booted = blocking(move || ManagedHost::spawn(&dir, mode, posture)).await;
+                match booted {
+                    Ok(Ok(host)) => store.attach_managed(host),
+                    Ok(Err(err)) => store
+                        .toast
+                        .set(Some((format!("Open failed: {err:#}"), false))),
+                    Err(err) => store
+                        .toast
+                        .set(Some((format!("Open failed: {err}"), false))),
+                }
+            }));
+        });
+    }
+
+    fn attach_managed(&self, host: ManagedHost) {
+        let candidate = host.candidate.clone();
+        let key = candidate.status.boot_id.clone();
+        let name = host.project_name.clone();
+        let dir = host.project_dir.clone();
+        let posture = host.posture.clone();
+        self.managed_hosts.with(|map| {
+            map.insert(key.clone(), host);
+        });
+        self.candidates
+            .update(|list| list.retain(|c| c.status.boot_id != key));
+        self.instances.update(|list| {
+            if !list.iter().any(|i| i.key() == key) {
+                list.push(Instance {
+                    candidate: candidate.clone(),
+                    agent: None,
+                    link: Link::Attaching,
+                    snap: Snapshot::default(),
+                    live: String::new(),
+                    managed: true,
+                    project_name: Some(name.clone()),
+                    project_dir: Some(dir),
+                    posture,
+                });
+            }
+        });
+        self.focus.set(Some(key));
+        self.send(Intent::Attach(candidate));
+        self.toast.set(Some((format!("{name} ready"), true)));
     }
 
     pub fn reattach(&self, key: &str) {
@@ -168,9 +287,13 @@ impl Store {
         }
     }
 
-    /// Detach the view only; the instance keeps running in its terminal.
+    /// Detach an external instance, or gracefully checkpoint & stop a managed one.
     pub fn detach(&self, key: &str) {
         self.send(Intent::Detach(key.to_string()));
+        let managed = self.managed_hosts.with(|map| map.remove(key));
+        if let Some(host) = managed {
+            drop(blocking(move || host.shutdown()));
+        }
         self.instances
             .update(|list| list.retain(|i| i.key() != key));
         if self.focus.get_untracked().as_deref() == Some(key) {
@@ -180,6 +303,50 @@ impl Store {
             self.focus.set(next);
         }
         self.scan();
+    }
+
+    pub fn running_managed_count(&self) -> usize {
+        self.instances.with_untracked(|list| {
+            list.iter()
+                .filter(|i| i.managed && i.snap.activity == Activity::Running)
+                .count()
+        })
+    }
+
+    pub fn request_quit(&self) {
+        if self.running_managed_count() > 0 {
+            self.confirm_quit.set(true);
+        } else {
+            self.quit_now();
+        }
+    }
+
+    pub fn quit_now(&self) {
+        self.confirm_quit.set(false);
+        let keys: Vec<Key> = self
+            .instances
+            .with_untracked(|l| l.iter().map(|i| i.key().to_string()).collect());
+        for k in keys {
+            self.send(Intent::Detach(k));
+        }
+        let hosts: Vec<ManagedHost> = self
+            .managed_hosts
+            .with(|map| map.drain().map(|(_, h)| h).collect());
+        if hosts.is_empty() {
+            nsh_core::element::desktop::quit();
+        } else {
+            Owner::detached().run(move || {
+                drop(spawn(async move {
+                    let _ = blocking(move || {
+                        for host in hosts {
+                            host.shutdown();
+                        }
+                    })
+                    .await;
+                    nsh_core::element::desktop::quit();
+                }));
+            });
+        }
     }
 
     pub fn focused(&self) -> Option<Instance> {
@@ -323,7 +490,19 @@ mod tests {
             link,
             snap,
             live: String::new(),
+            managed: false,
+            project_name: None,
+            project_dir: None,
+            posture: String::new(),
         }
+    }
+
+    #[test]
+    fn managed_instance_uses_project_name_as_label() {
+        let mut i = instance("cccccccc-1", Link::Live, 0);
+        i.managed = true;
+        i.project_name = Some("alan".into());
+        assert_eq!(i.label(), "alan");
     }
 
     #[test]

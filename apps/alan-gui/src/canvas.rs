@@ -14,6 +14,7 @@ use crate::model::{
     plan_glyph,
 };
 use crate::state::{Attention, Link, Store};
+use crate::tactile;
 
 const READING: f32 = 760.0;
 
@@ -84,20 +85,23 @@ fn empty_state(store: Store) -> View {
                 .text_color(ink::klein()),
         )
         .child(
-            body("Attach to an alan you started in a terminal. You'll see what it is doing and what it needs from you.")
+            body("Open a project folder right here, or attach to an alan running in a terminal. Everything stays inspectable over aP.")
                 .text_color(ink::muted())
                 .max_w(px(460.0)),
         )
         .child(
             row()
                 .gap(px(10.0))
-                .child(button("Scan for running alan", Tone::Primary, move || store.scan()))
+                .child(button("Open project folder…", Tone::Primary, move || {
+                    store.pick_project()
+                }))
+                .child(button("Scan terminals", Tone::Plain, move || store.scan()))
                 .child(button("How it works", Tone::Quiet, move || {
                     store.xray_open.update(|open| *open = !*open)
                 })),
         )
         .child(caption(
-            "Read-only by default · writes only to io/input, machine/ctl and request answers · closing detaches",
+            "App-hosted projects checkpoint on Quit · Read-only over aP by default · writes only to io/input, machine/ctl and request answers",
         ))
 }
 
@@ -150,11 +154,21 @@ fn header(store: Store) -> View {
             Tone::Quiet,
             move || store.xray_open.update(|open| *open = !*open),
         ))
-        .child(button("Detach", Tone::Quiet, move || {
-            if let Some(key) = store.focus.get_untracked() {
-                store.detach(&key);
-            }
-        }))
+        .child(button(
+            move || {
+                if store.focused().is_some_and(|i| i.managed) {
+                    "Stop project"
+                } else {
+                    "Detach"
+                }
+            },
+            Tone::Quiet,
+            move || {
+                if let Some(key) = store.focus.get_untracked() {
+                    store.detach(&key);
+                }
+            },
+        ))
 }
 
 fn conversation(store: Store) -> View {
@@ -267,11 +281,14 @@ fn transcript(store: Store) -> View {
 
 fn message_row(message: Message) -> View {
     match message.role {
-        Role::Assistant => view().child(
-            text_view()
-                .markdown(Some(SharedString::from(message.text)))
-                .selectable(true),
-        ),
+        Role::Assistant => {
+            let v = view().child(
+                text_view()
+                    .markdown(Some(SharedString::from(message.text)))
+                    .selectable(true),
+            );
+            tactile::reveal(v, 0.0, 4.0, None, tactile::MESSAGE_MS, false)
+        }
         role => view().flex().flex_row().justify_end().child(
             view()
                 .max_w(px(560.0))
@@ -335,7 +352,7 @@ fn actions(store: Store) -> View {
                 .child(when(
                     move || store.actions_open.get(),
                     move || {
-                        card().p(px(10.0)).gap(px(4.0)).child(each(
+                        let inner = column().gap(px(4.0)).child(each(
                             list,
                             |a: &ActionReceipt| a.id.clone(),
                             |a, _| {
@@ -348,7 +365,11 @@ fn actions(store: Store) -> View {
                                     .child(view().flex_1())
                                     .child(caption(move || a.get().status))
                             },
-                        ))
+                        ));
+                        let box_view = card()
+                            .p(px(10.0))
+                            .child(tactile::stagger_content(inner, 60.0, 120.0));
+                        tactile::reveal(box_view, 0.0, -6.0, None, tactile::EXPAND_MS, true)
                     },
                 ))
         },
@@ -427,20 +448,23 @@ fn decision(store: Store, attention: Attention) -> View {
     let details = when(
         move || store.details_open.get().as_deref() == Some(details_id.as_str()),
         move || {
-            let mut d = column()
-                .gap(px(4.0))
-                .p(px(10.0))
-                .rounded(px(8.0))
-                .bg(ink::well())
-                .shadow(sunken());
+            let mut d = column().gap(px(4.0));
             if let Some(reason) = &reason {
                 d = d.child(small(format!("Why · {reason}")));
             }
             if let Some(capability) = &capability {
                 d = d.child(small(format!("Capability · {capability}")));
             }
-            d.child(small(format!("Kind · {raw_kind}")))
-                .child(path(source.clone()))
+            let inner = d
+                .child(small(format!("Kind · {raw_kind}")))
+                .child(path(source.clone()));
+            let well = column()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(ink::well())
+                .shadow(sunken())
+                .child(tactile::stagger_content(inner, 60.0, 120.0));
+            tactile::reveal(well, 0.0, -6.0, None, tactile::EXPAND_MS, true)
         },
     );
 
@@ -507,7 +531,7 @@ fn decision(store: Store, attention: Attention) -> View {
             }));
     }
 
-    card()
+    let decision_card = card()
         .border_color(hex_klein_line())
         .p(px(16.0))
         .gap(px(12.0))
@@ -532,7 +556,8 @@ fn decision(store: Store, attention: Attention) -> View {
             },
         )))
         .child(details)
-        .child(choices)
+        .child(choices);
+    tactile::reveal(decision_card, 0.0, 10.0, Some(0.98), tactile::CARD_MS, true)
 }
 
 fn hex_klein_line() -> Hsla {

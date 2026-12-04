@@ -14,18 +14,24 @@ pub mod client;
 mod components;
 mod desk;
 pub mod discovery;
+pub mod host_runner;
 mod inspector;
 pub mod model;
 mod palette;
 mod rail;
 mod state;
+pub mod tactile;
 pub mod worker;
 
 use components::{
-    ALAN_THEME_JSON, DISPLAY, MONO, caption, hexa, ink, kbd, pinstripes, row, status,
+    ALAN_THEME_JSON, DISPLAY, MONO, Tone, body, button, caption, card, column, floating, hexa, ink,
+    kbd, path, pinstripes, row, section, small, status,
 };
-use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
-use nsh_core::element::desktop::{title_bar, window};
+use host_runner::{LaunchMode, Posture};
+use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::element::desktop::{
+    MenuItem, cancel_quit_request, on_quit_request, set_application_menu, title_bar, window,
+};
 use nsh_core::prelude::*;
 use state::Store;
 
@@ -35,11 +41,17 @@ pub const APP_ID: &str = "systems.thinksmart.alan";
 const BAR: f32 = 38.0;
 
 static LAUNCH_ATTACH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static LAUNCH_OPEN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Explicit launch-time selection (`alan-gui --attach <runtime-dir>`), the GUI
 /// counterpart of `alan attach --runtime-dir`. Never inferred.
 pub fn attach_on_launch(runtime_dir: std::path::PathBuf) {
     let _ = LAUNCH_ATTACH.set(runtime_dir);
+}
+
+/// Explicit launch-time project open (`alan-gui --open <project-dir>`).
+pub fn open_on_launch(project_dir: std::path::PathBuf) {
+    let _ = LAUNCH_OPEN.set(project_dir);
 }
 
 #[native_module("alan/native")]
@@ -75,6 +87,11 @@ pub fn App() -> impl IntoElement {
             ))),
         }
     }
+    if let Some(dir) = LAUNCH_OPEN.get() {
+        store.open_project(dir.clone(), LaunchMode::Resume, Posture::Governed);
+    }
+    setup_menu(store);
+    on_quit_request(move || store.request_quit());
     shortcuts(store);
     // Receipts fade; they are acknowledgements, not history.
     effect(move || {
@@ -145,6 +162,14 @@ pub fn App() -> impl IntoElement {
                                     )
                                     .child(palette::render(store))
                             },
+                        ))
+                        .child(when(
+                            move || store.open_prompt.get().is_some(),
+                            move || open_prompt_modal(store),
+                        ))
+                        .child(when(
+                            move || store.confirm_quit.get(),
+                            move || confirm_quit_modal(store),
                         )),
                 )
                 .child(status_line(store))
@@ -166,9 +191,240 @@ fn register_fonts() {
     }
 }
 
+fn setup_menu(store: Store) {
+    set_application_menu(vec![
+        MenuItem::submenu(
+            "Alan",
+            [
+                MenuItem::role(MenuRole::About),
+                MenuItem::separator(),
+                MenuItem::role(MenuRole::Hide),
+                MenuItem::role(MenuRole::HideOthers),
+                MenuItem::role(MenuRole::ShowAll),
+                MenuItem::separator(),
+                MenuItem::role(MenuRole::Quit),
+            ],
+        ),
+        MenuItem::submenu(
+            "File",
+            [
+                MenuItem::new("Open Project…")
+                    .shortcut("mod+o")
+                    .on_select(move || store.pick_project()),
+                MenuItem::separator(),
+                MenuItem::role(MenuRole::Close),
+            ],
+        ),
+        MenuItem::submenu(
+            "Edit",
+            [
+                MenuItem::role(MenuRole::Undo),
+                MenuItem::role(MenuRole::Redo),
+                MenuItem::separator(),
+                MenuItem::role(MenuRole::Cut),
+                MenuItem::role(MenuRole::Copy),
+                MenuItem::role(MenuRole::Paste),
+                MenuItem::role(MenuRole::SelectAll),
+            ],
+        ),
+        MenuItem::submenu(
+            "Window",
+            [
+                MenuItem::role(MenuRole::Minimize),
+                MenuItem::role(MenuRole::Zoom),
+                MenuItem::separator(),
+                MenuItem::role(MenuRole::ToggleFullScreen),
+            ],
+        ),
+    ]);
+}
+
+fn open_prompt_modal(store: Store) -> View {
+    let sheet = card()
+        .w(px(460.0))
+        .rounded(px(14.0))
+        .p(px(18.0))
+        .gap(px(14.0))
+        .border_color(ink::line_strong())
+        .shadow(floating())
+        .child(
+            column()
+                .gap(px(4.0))
+                .child(section("Open project in Alan"))
+                .child(body(move || {
+                    store
+                        .open_prompt
+                        .get()
+                        .map(|(dir, _, _)| host_runner::project_label(&dir))
+                        .unwrap_or_default()
+                }))
+                .child(path(move || {
+                    store
+                        .open_prompt
+                        .get()
+                        .map(|(dir, _, _)| dir.display().to_string())
+                        .unwrap_or_default()
+                })),
+        )
+        .child(
+            column().gap(px(6.0)).child(small("Session")).child(
+                row()
+                    .gap(px(8.0))
+                    .child(button("Resume", Tone::Plain, move || {
+                        store.open_prompt.update(|opt| {
+                            if let Some((_, m, _)) = opt {
+                                *m = LaunchMode::Resume;
+                            }
+                        });
+                    }))
+                    .child(button("Fresh", Tone::Plain, move || {
+                        store.open_prompt.update(|opt| {
+                            if let Some((_, m, _)) = opt {
+                                *m = LaunchMode::Fresh;
+                            }
+                        });
+                    }))
+                    .child(view().flex_1())
+                    .child(caption(move || {
+                        store
+                            .open_prompt
+                            .get()
+                            .map(|(_, m, _)| match m {
+                                LaunchMode::Resume => "resume latest checkpoint",
+                                LaunchMode::Fresh => "new clean session",
+                            })
+                            .unwrap_or_default()
+                    })),
+            ),
+        )
+        .child(
+            column().gap(px(6.0)).child(small("Trust posture")).child(
+                row()
+                    .gap(px(8.0))
+                    .child(button("Governed", Tone::Plain, move || {
+                        store.open_prompt.update(|opt| {
+                            if let Some((_, _, p)) = opt {
+                                *p = Posture::Governed;
+                            }
+                        });
+                    }))
+                    .child(button("Smart", Tone::Plain, move || {
+                        store.open_prompt.update(|opt| {
+                            if let Some((_, _, p)) = opt {
+                                *p = Posture::Smart;
+                            }
+                        });
+                    }))
+                    .child(button("Trusted", Tone::Plain, move || {
+                        store.open_prompt.update(|opt| {
+                            if let Some((_, _, p)) = opt {
+                                *p = Posture::Trusted;
+                            }
+                        });
+                    }))
+                    .child(view().flex_1())
+                    .child(caption(move || {
+                        store
+                            .open_prompt
+                            .get()
+                            .map(|(_, _, p)| p.label().to_string())
+                            .unwrap_or_default()
+                    })),
+            ),
+        )
+        .child(
+            row()
+                .gap(px(8.0))
+                .child(view().flex_1())
+                .child(button("Cancel", Tone::Quiet, move || {
+                    store.open_prompt.set(None)
+                }))
+                .child(button("Start Host", Tone::Primary, move || {
+                    if let Some((dir, mode, posture)) = store.open_prompt.get_untracked() {
+                        store.open_prompt.set(None);
+                        store.open_project(dir, mode, posture);
+                    }
+                })),
+        );
+    modal_backdrop(
+        store,
+        tactile::reveal(sheet, 0.0, -6.0, Some(0.97), tactile::PALETTE_MS, false),
+    )
+}
+
+fn confirm_quit_modal(store: Store) -> View {
+    let sheet = card()
+        .w(px(430.0))
+        .rounded(px(14.0))
+        .p(px(18.0))
+        .gap(px(14.0))
+        .border_color(ink::line_strong())
+        .shadow(floating())
+        .child(section("Active projects running"))
+        .child(body(move || {
+            let n = store.running_managed_count();
+            format!(
+                "{n} app-hosted project(s) are currently running. Quitting Alan.app checkpoints and stops managed hosts cleanly; terminal sessions keep running."
+            )
+        }))
+        .child(
+            row()
+                .gap(px(8.0))
+                .child(view().flex_1())
+                .child(button("Keep Running", Tone::Quiet, move || {
+                    store.confirm_quit.set(false);
+                    cancel_quit_request();
+                }))
+                .child(button("Stop & Quit", Tone::Danger, move || {
+                    store.quit_now()
+                })),
+        );
+    modal_backdrop(
+        store,
+        tactile::reveal(sheet, 0.0, -6.0, Some(0.97), tactile::PALETTE_MS, false),
+    )
+}
+
+fn modal_backdrop(store: Store, dialog: View) -> View {
+    view()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .w_full()
+        .h_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(88.0))
+        .child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .w_full()
+                .h_full()
+                .bg(hexa(0x1d1b162e))
+                .on_press(move || {
+                    store.open_prompt.set(None);
+                    if store.confirm_quit.get_untracked() {
+                        store.confirm_quit.set(false);
+                        cancel_quit_request();
+                    }
+                }),
+        )
+        .child(dialog)
+}
+
 fn shortcuts(store: Store) {
     on_key("mod+k", move |_| {
         store.palette_open.update(|open| *open = !*open)
+    });
+    on_key("mod+o", move |_| store.pick_project());
+    on_key("mod+,", move |_| {
+        store.toast.set(Some((
+            "Settings & Extensions Hub arrives in Milestone 3".into(),
+            true,
+        )));
     });
     on_key("mod+i", move |_| {
         store.xray_open.update(|open| *open = !*open)
@@ -192,7 +448,12 @@ fn shortcuts(store: Store) {
         });
     }
     on_key("escape", move |_| {
-        if store.palette_open.get_untracked() {
+        if store.confirm_quit.get_untracked() {
+            store.confirm_quit.set(false);
+            cancel_quit_request();
+        } else if store.open_prompt.get_untracked().is_some() {
+            store.open_prompt.set(None);
+        } else if store.palette_open.get_untracked() {
             store.palette_open.set(false);
             store.palette_query.set(String::new());
         }
@@ -288,9 +549,10 @@ fn status_line(store: Store) -> View {
             .text_size(px(11.0))
             .text_color(ink::muted()),
         )
-        .child(
-            view().flex_1().child(
-                text(move || {
+        .child(view().flex_1().child(when(
+            move || store.toast.get().is_some(),
+            move || {
+                let note = text(move || {
                     store
                         .toast
                         .get()
@@ -299,11 +561,30 @@ fn status_line(store: Store) -> View {
                 })
                 .font_family(MONO)
                 .text_size(px(11.0))
-                .text_color(ink::klein()),
-            ),
-        )
+                .text_color(ink::klein());
+                tactile::reveal(
+                    view().child(note),
+                    0.0,
+                    4.0,
+                    None,
+                    tactile::MESSAGE_MS,
+                    false,
+                )
+            },
+        )))
+        .child(button(
+            move || {
+                if store.sound_enabled.get() {
+                    "Sound on"
+                } else {
+                    "Muted"
+                }
+            },
+            Tone::Quiet,
+            move || store.toggle_sound(),
+        ))
         .child(hint("⌘K", "commands"))
-        .child(hint("⌘J", "next"))
+        .child(hint("⌘O", "open"))
         .child(hint("⌘I", "x-ray"))
         .child(hint("⌘.", "stop"))
 }

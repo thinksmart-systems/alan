@@ -5,6 +5,8 @@
 
 use nsh_core::prelude::*;
 
+use crate::tactile::{Click, play};
+
 pub const MONO: &str = "Go Mono";
 pub const DISPLAY: &str = "League Gothic";
 
@@ -183,17 +185,17 @@ pub enum Tone {
     Danger,
 }
 
-/// Bevelled push button: highlight on top, hairline shadow below.
+/// Bevelled push button: highlight on top, hairline shadow below, 1px physical key travel.
 pub fn button(
     caption: impl IntoReactive<SharedString>,
     tone: Tone,
     action: impl Fn() + 'static,
 ) -> View {
-    let (bg, fg, border) = match tone {
-        Tone::Primary => (ink::klein(), hex(0xffffff), hex(0x00238a)),
-        Tone::Danger => (ink::card(), ink::danger(), ink::line_strong()),
-        Tone::Plain => (ink::card(), ink::text(), ink::line_strong()),
-        Tone::Quiet => (ink::clear(), ink::muted(), ink::clear()),
+    let (bg, fg, border, click) = match tone {
+        Tone::Primary => (ink::klein(), hex(0xffffff), hex(0x00238a), Click::Confirm),
+        Tone::Danger => (ink::card(), ink::danger(), ink::line_strong(), Click::Crisp),
+        Tone::Plain => (ink::card(), ink::text(), ink::line_strong(), Click::Crisp),
+        Tone::Quiet => (ink::clear(), ink::muted(), ink::clear(), Click::Soft),
     };
     let mut b = view()
         .flex()
@@ -206,7 +208,13 @@ pub fn button(
         .border_color(border)
         .bg(bg)
         .cursor_pointer()
-        .on_press(action)
+        .transition_transform()
+        .duration(100.0)
+        .ease_bezier(0.32, 0.72, 0.0, 1.0)
+        .on_press(move || {
+            play(click);
+            action();
+        })
         .child(
             text(caption)
                 .text_size(px(12.5))
@@ -214,20 +222,22 @@ pub fn button(
                 .text_color(fg),
         );
     if tone == Tone::Quiet {
-        b = b.hover(|s| s.bg(ink::hover()));
+        b = b
+            .hover(|s| s.bg(ink::hover()))
+            .active(|s| s.translate_y(px(1.0)).opacity(0.82));
     } else {
         b = b
             .shadow([
                 layer(0.0, 1.0, 0.0, 0.0, 0xffffff40, true),
                 layer(0.0, 1.0, 1.0, 0.0, 0x2a20101f, false),
             ])
-            .hover(|s| s.opacity(0.92))
-            .active(|s| s.opacity(0.8));
+            .hover(|s| s.opacity(0.94))
+            .active(|s| s.translate_y(px(1.0)).shadow(sunken()).opacity(0.98));
     }
     b
 }
 
-/// Sidebar / list row with a quiet selection plate.
+/// Sidebar / list row with a quiet selection plate and smooth color transition.
 pub fn list_row(selected: impl Fn() -> bool + 'static, action: impl Fn() + 'static) -> View {
     view()
         .flex()
@@ -236,6 +246,9 @@ pub fn list_row(selected: impl Fn() -> bool + 'static, action: impl Fn() + 'stat
         .px(px(10.0))
         .py(px(7.0))
         .rounded(px(8.0))
+        .transition_colors()
+        .duration(160.0)
+        .ease_in_out()
         .bg(move || {
             if selected() {
                 ink::select()
@@ -245,7 +258,11 @@ pub fn list_row(selected: impl Fn() -> bool + 'static, action: impl Fn() + 'stat
         })
         .cursor_pointer()
         .hover(|s| s.bg(ink::hover()))
-        .on_press(action)
+        .active(|s| s.scale(0.99))
+        .on_press(move || {
+            play(Click::Toggle);
+            action();
+        })
 }
 
 /// Status dot plus word: never color alone.

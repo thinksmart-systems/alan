@@ -6,13 +6,16 @@ use nsh_core::prelude::*;
 
 use crate::components::{body, caption, card, floating, ink, kbd, list_row, row, small};
 use crate::state::Store;
+use crate::tactile;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    OpenProject,
     Focus(String),
     Attach(String),
     Scan,
     ToggleXRay,
+    ToggleSound,
     CopyAttach,
     Stop,
 }
@@ -25,7 +28,11 @@ pub struct Item {
 }
 
 pub fn items(store: Store) -> Vec<Item> {
-    let mut out = Vec::new();
+    let mut out = vec![Item {
+        label: "Open project folder…".into(),
+        hint: "⌘O".into(),
+        command: Command::OpenProject,
+    }];
     store.instances.with(|list| {
         for i in list {
             out.push(Item {
@@ -53,6 +60,15 @@ pub fn items(store: Store) -> Vec<Item> {
         label: "Toggle alan9 X-Ray".into(),
         hint: "⌘I".into(),
         command: Command::ToggleXRay,
+    });
+    out.push(Item {
+        label: if store.sound_enabled.get_untracked() {
+            "Mute click sound".into()
+        } else {
+            "Enable click sound".into()
+        },
+        hint: "acoustics".into(),
+        command: Command::ToggleSound,
     });
     if store.focused().is_some() {
         out.push(Item {
@@ -83,6 +99,7 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
 
 fn run(store: Store, command: &Command) {
     match command {
+        Command::OpenProject => store.pick_project(),
         Command::Focus(key) => store.focus.set(Some(key.clone())),
         Command::Attach(boot) => {
             let candidate = store
@@ -94,6 +111,7 @@ fn run(store: Store, command: &Command) {
         }
         Command::Scan => store.scan(),
         Command::ToggleXRay => store.xray_open.update(|open| *open = !*open),
+        Command::ToggleSound => store.toggle_sound(),
         Command::CopyAttach => store.copy_attach(),
         Command::Stop => store.interrupt(),
     }
@@ -103,7 +121,7 @@ fn run(store: Store, command: &Command) {
 
 pub fn render(store: Store) -> View {
     let visible = move || filter(items(store), &store.palette_query.get());
-    card()
+    let panel = card()
         .w(px(540.0))
         .rounded(px(14.0))
         .border_color(ink::line_strong())
@@ -167,7 +185,8 @@ pub fn render(store: Store) -> View {
                             .child(caption(move || item.get().hint))
                     },
                 )),
-        )
+        );
+    tactile::reveal(panel, 0.0, -6.0, Some(0.97), tactile::PALETTE_MS, false)
 }
 
 #[cfg(test)]

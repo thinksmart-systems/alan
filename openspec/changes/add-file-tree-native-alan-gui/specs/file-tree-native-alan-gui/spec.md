@@ -6,9 +6,9 @@
 `Alan.app` SHALL operate purely as a native `aP` projection and governed client surface under `AgentActorView::Client`, keeping `/proc/<pid>`, AgentFS, rollouts/checkpoints, and `alan-os-host::EmbeddedAlan` as the sole runtime authorities with no private business database, no embedded PTY, no ambient background daemon, and no direct System Store host-path access.
 
 #### Scenario: Closing window vs quitting host-managed App
-- **WHEN** a user closes the `Alan.app` window for a host-managed project vs explicitly quitting `Alan.app`
-- **THEN** closing the window only detaches the view without stopping running Agent Processes
-- **AND** quitting stops new submissions and invokes Host checkpoint and shutdown (or detaches only for externally owned instances) without claiming persistence if shutdown fails
+- **WHEN** a user closes the `Alan.app` window (`⌘W` or close button) vs explicitly quitting `Alan.app` (`⌘Q`)
+- **THEN** closing the window keeps `Alan.app` and its app-hosted `alan host serve` projects running (`keep_alive_on_close`)
+- **AND** quitting prompts if any managed project is actively running, then closes managed `host serve` stdin pipes for graceful checkpoint/shutdown while only detaching externally owned terminal instances without claiming persistence if shutdown fails
 
 #### Scenario: Terminal attach targets active Focus via host runtime directory
 - **WHEN** the user invokes terminal handoff for the active Focus (`/agent/root` or `/agent/<pid>`)

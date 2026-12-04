@@ -1,6 +1,7 @@
 //! Sidebar: what needs you, your sessions, and what can be attached.
 //! Lists stay short; evidence paths live one level down.
 
+use nsh_core::TransformKind;
 use nsh_core::prelude::*;
 
 use crate::components::{
@@ -10,6 +11,7 @@ use crate::components::{
 use crate::discovery::Candidate;
 use crate::model::Role;
 use crate::state::{Attention, Instance, Store, preview};
+use crate::tactile::CONTINUITY_EASE;
 
 pub fn render(store: Store) -> View {
     column()
@@ -46,6 +48,30 @@ pub fn render(store: Store) -> View {
         .child(sessions(store))
         .child(view().flex_1())
         .child(available(store))
+        .child(settings_trigger(store))
+}
+
+fn settings_trigger(store: Store) -> View {
+    view()
+        .pt(px(8.0))
+        .border_t_1()
+        .border_color(ink::line())
+        .child(
+            list_row(
+                || false,
+                move || {
+                    store.toast.set(Some((
+                        "Settings & Extensions Hub arrives in Milestone 3 (⌘,)".into(),
+                        true,
+                    )));
+                },
+            )
+            .flex_row()
+            .items_center()
+            .child(small("Settings & Extensions"))
+            .child(view().flex_1())
+            .child(kbd("⌘,")),
+        )
 }
 
 fn needs_you(store: Store) -> View {
@@ -95,13 +121,19 @@ fn last_line(instance: &Instance) -> String {
 fn sessions(store: Store) -> View {
     column()
         .gap(px(4.0))
-        .child(view().px(px(6.0)).child(section("Sessions")))
+        .child(
+            row()
+                .px(px(6.0))
+                .child(section("Sessions"))
+                .child(view().flex_1())
+                .child(button("+ Open", Tone::Quiet, move || store.pick_project())),
+        )
         .child(when(
             move || store.instances.with(Vec::is_empty),
             || {
                 view()
                     .px(px(6.0))
-                    .child(small("Attach a running alan below."))
+                    .child(small("Open a project or attach below."))
             },
         ))
         .child(each(
@@ -110,25 +142,54 @@ fn sessions(store: Store) -> View {
             move |item, index| {
                 let key = item.get().key().to_string();
                 let select_key = key.clone();
+                let bar_key = key.clone();
+                let initial_selected =
+                    store.focus.get_untracked().as_deref() == Some(bar_key.as_str());
+                let bar_progress = animated_value(if initial_selected { 1.0 } else { 0.0 });
+                let bar_scale = bar_progress.interpolate(&[0.0, 1.0], &[0.55, 1.0]);
+                effect(move || {
+                    let active = store.focus.get().as_deref() == Some(bar_key.as_str());
+                    let target = if active { 1.0 } else { 0.0 };
+                    let ms = if reduce_motion() { 0.0 } else { 140.0 };
+                    drop(bar_progress.timing(target, ms, CONTINUITY_EASE));
+                });
+                let indicator = view()
+                    .w(px(3.0))
+                    .h(px(30.0))
+                    .rounded(px(2.0))
+                    .bg(ink::klein())
+                    .bind_opacity(&bar_progress)
+                    .bind_transform(TransformKind::Scale, &bar_scale);
                 list_row(
                     move || store.focus.get().as_deref() == Some(key.as_str()),
                     move || store.focus.set(Some(select_key.clone())),
                 )
                 .child(
-                    row()
-                        .child(body(move || item.get().label()).font_weight(FontWeight::MEDIUM))
-                        .child(view().flex_1())
-                        .child(caption(move || {
-                            let n = index.get() + 1;
-                            if n <= 9 {
-                                format!("⌘{n}")
-                            } else {
-                                String::new()
-                            }
-                        })),
+                    row().gap(px(8.0)).items_center().child(indicator).child(
+                        column()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                row()
+                                    .child(
+                                        body(move || item.get().label())
+                                            .font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .child(view().flex_1())
+                                    .child(caption(move || {
+                                        let n = index.get() + 1;
+                                        if n <= 9 {
+                                            format!("⌘{n}")
+                                        } else {
+                                            String::new()
+                                        }
+                                    })),
+                            )
+                            .child(small(move || last_line(&item.get())))
+                            .child(status(move || item.get().state_text())),
+                    ),
                 )
-                .child(small(move || last_line(&item.get())))
-                .child(status(move || item.get().state_text()))
             },
         ))
 }

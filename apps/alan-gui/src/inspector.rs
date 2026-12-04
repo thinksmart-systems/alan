@@ -6,6 +6,7 @@ use nsh_core::prelude::*;
 use crate::components::{Tone, button, card, column, ink, mono, path, row, section, small};
 use crate::model::{compact_secs, compact_tokens};
 use crate::state::Store;
+use crate::tactile;
 
 pub fn render(store: Store) -> View {
     let lines = move || xray_lines(store);
@@ -40,7 +41,7 @@ pub fn render(store: Store) -> View {
                     .child(path(move || line.get().2))
             },
         ));
-    view()
+    let drawer = view()
         .flex()
         .flex_col()
         .w(px(300.0))
@@ -60,7 +61,8 @@ pub fn render(store: Store) -> View {
                     store.xray_open.set(false)
                 })),
         )
-        .child(scroll().flex_1().min_h(px(0.0)).child(body))
+        .child(scroll().flex_1().min_h(px(0.0)).child(body));
+    tactile::reveal(drawer, 20.0, 0.0, None, tactile::DRAWER_MS, false)
 }
 
 /// (title, value, namespace source) rows for the focused instance.
