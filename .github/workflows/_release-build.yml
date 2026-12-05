@@ -464,6 +464,33 @@ jobs:
             cmp "${manifest_assets[1]}" "$readback_dir/checksums.txt"
           }
 
+          verify_payload() {
+            python3 - "$1" "${payload_assets[@]}" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          tag, *paths = sys.argv[1:]
+          response = subprocess.check_output(
+              ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}"],
+              text=True,
+          )
+          assets = {asset["name"]: asset for asset in json.loads(response)["assets"]}
+          archives = [Path(path) for path in paths if path.endswith((".tar.gz", ".zip"))]
+          if not archives:
+              raise SystemExit("No release archive to verify")
+          for archive in archives:
+              with archive.open("rb") as stream:
+                  digest = f"sha256:{hashlib.file_digest(stream, 'sha256').hexdigest()}"
+              remote = assets.get(archive.name, {})
+              if remote.get("state") != "uploaded" or remote.get("digest") != digest:
+                  raise SystemExit(f"Published archive digest mismatch: {archive.name}")
+          PY
+          }
+
           update_beta_tag() {
             git tag -f beta "$TARGET_SHA"
             git push origin refs/tags/beta --force
@@ -472,6 +499,7 @@ jobs:
           if [ "$CHANNEL" = "beta" ]; then
             if gh release view beta >/dev/null 2>&1; then
               gh release upload beta "${payload_assets[@]}" --clobber
+              verify_payload beta
               update_beta_tag
               publish_manifest beta
               gh release edit beta --draft=false --prerelease=true --target "$TARGET_SHA" --title "Alan Beta"
@@ -482,6 +510,7 @@ jobs:
                 --notes "Rolling beta pre-release builds from \`main\`." \
                 --prerelease \
                 --verify-tag
+              verify_payload beta
               publish_manifest beta
             fi
 
@@ -562,6 +591,7 @@ jobs:
             fi
             if gh release view "$TAG" >/dev/null 2>&1; then
               gh release upload "$TAG" "${payload_assets[@]}" --clobber
+              verify_payload "$TAG"
               publish_manifest "$TAG"
               gh release edit "$TAG" --draft=false "${edit_prerelease_flags[@]}"
             else
@@ -572,6 +602,7 @@ jobs:
                 create_flags+=(--target "$TARGET_SHA")
               fi
               gh release create "$TAG" "${payload_assets[@]}" "${create_flags[@]}" "${prerelease_flags[@]}"
+              verify_payload "$TAG"
               publish_manifest "$TAG"
             fi
           fi
