@@ -436,7 +436,6 @@ jobs:
             release-assets/Alan-"${VERSION}"-*.zip.sha256
             release-assets/signing-proof-*.txt
             release-assets/notary-*.json
-            release-assets/notary-app-*.json
           )
           manifest_assets=(
             release-assets/latest.json
@@ -444,6 +443,11 @@ jobs:
           )
           if [ "${#payload_assets[@]}" -eq 0 ] || [ "${#manifest_assets[@]}" -ne 2 ]; then
             echo "Missing release assets to publish" >&2
+            exit 1
+          fi
+
+          if [ "$(printf '%s\n' "${payload_assets[@]}" | LC_ALL=C sort -u | wc -l)" -ne "${#payload_assets[@]}" ]; then
+            echo "Duplicate release payload assets; refusing to publish" >&2
             exit 1
           fi
 
