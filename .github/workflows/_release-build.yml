@@ -441,7 +441,7 @@ jobs:
             release-assets/latest.json
             release-assets/checksums.txt
           )
-          if [ "${#payload_assets[@]}" -eq 0 ] || [ "${#manifest_assets[@]}" -ne 2 ]; then
+          if [ "${#payload_assets[@]}" -eq 0 ] || [ ! -s "${manifest_assets[0]}" ] || [ ! -s "${manifest_assets[1]}" ]; then
             echo "Missing release assets to publish" >&2
             exit 1
           fi
@@ -451,21 +451,80 @@ jobs:
             exit 1
           fi
 
-          if [ "$CHANNEL" = "beta" ]; then
+          readback_dir="$(mktemp -d)"
+          trap 'rm -rf "$readback_dir"' EXIT
+
+          publish_manifest() {
+            local tag="$1"
+            # The installer resolves latest.json; publish it after the payload and checksums.
+            gh release upload "$tag" "${manifest_assets[1]}" --clobber
+            gh release upload "$tag" "${manifest_assets[0]}" --clobber
+            gh release download "$tag" --pattern latest.json --pattern checksums.txt --dir "$readback_dir"
+            cmp "${manifest_assets[0]}" "$readback_dir/latest.json"
+            cmp "${manifest_assets[1]}" "$readback_dir/checksums.txt"
+          }
+
+          release_exists() {
+            local response
+            if response="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$1" 2>&1)"; then
+              return 0
+            fi
+            if grep -Fq '(HTTP 404)' <<< "$response"; then
+              return 1
+            fi
+            printf 'GitHub release lookup failed for %s:\n%s\n' "$1" "$response" >&2
+            return 2
+          }
+
+          verify_payload() {
+            python3 - "$1" "${payload_assets[@]}" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          tag, *paths = sys.argv[1:]
+          response = subprocess.check_output(
+              ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}"],
+              text=True,
+          )
+          assets = {asset["name"]: asset for asset in json.loads(response)["assets"]}
+          archives = [Path(path) for path in paths if path.endswith((".tar.gz", ".zip"))]
+          if not archives:
+              raise SystemExit("No release archive to verify")
+          for archive in archives:
+              with archive.open("rb") as stream:
+                  digest = f"sha256:{hashlib.file_digest(stream, 'sha256').hexdigest()}"
+              remote = assets.get(archive.name, {})
+              if remote.get("state") != "uploaded" or remote.get("digest") != digest:
+                  raise SystemExit(f"Published archive digest mismatch: {archive.name}")
+          PY
+          }
+
+          update_beta_tag() {
             git tag -f beta "$TARGET_SHA"
             git push origin refs/tags/beta --force
+          }
 
-            if gh release view beta >/dev/null 2>&1; then
+          if [ "$CHANNEL" = "beta" ]; then
+            if release_exists beta; then
               gh release upload beta "${payload_assets[@]}" --clobber
-              gh release upload beta "${manifest_assets[@]}" --clobber
+              verify_payload beta
+              update_beta_tag
+              publish_manifest beta
               gh release edit beta --draft=false --prerelease=true --target "$TARGET_SHA" --title "Alan Beta"
             else
+              [ "$?" -eq 1 ] || exit 1
+              update_beta_tag
               gh release create beta "${payload_assets[@]}" \
                 --title "Alan Beta" \
                 --notes "Rolling beta pre-release builds from \`main\`." \
                 --prerelease \
                 --verify-tag
-              gh release upload beta "${manifest_assets[@]}" --clobber
+              verify_payload beta
+              publish_manifest beta
             fi
 
             python3 - <<'PY'
@@ -543,11 +602,13 @@ jobs:
               prerelease_flags+=(--prerelease)
               edit_prerelease_flags=(--prerelease=true)
             fi
-            if gh release view "$TAG" >/dev/null 2>&1; then
+            if release_exists "$TAG"; then
               gh release upload "$TAG" "${payload_assets[@]}" --clobber
-              gh release upload "$TAG" "${manifest_assets[@]}" --clobber
+              verify_payload "$TAG"
+              publish_manifest "$TAG"
               gh release edit "$TAG" --draft=false "${edit_prerelease_flags[@]}"
             else
+              [ "$?" -eq 1 ] || exit 1
               create_flags=(--title "$TAG" --generate-notes)
               if [ "$EVENT_NAME" = "push" ]; then
                 create_flags+=(--verify-tag)
@@ -555,6 +616,7 @@ jobs:
                 create_flags+=(--target "$TARGET_SHA")
               fi
               gh release create "$TAG" "${payload_assets[@]}" "${create_flags[@]}" "${prerelease_flags[@]}"
-              gh release upload "$TAG" "${manifest_assets[@]}" --clobber
+              verify_payload "$TAG"
+              publish_manifest "$TAG"
             fi
           fi
