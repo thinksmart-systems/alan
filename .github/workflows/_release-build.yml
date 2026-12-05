@@ -441,7 +441,7 @@ jobs:
             release-assets/latest.json
             release-assets/checksums.txt
           )
-          if [ "${#payload_assets[@]}" -eq 0 ] || [ "${#manifest_assets[@]}" -ne 2 ]; then
+          if [ "${#payload_assets[@]}" -eq 0 ] || [ ! -s "${manifest_assets[0]}" ] || [ ! -s "${manifest_assets[1]}" ]; then
             echo "Missing release assets to publish" >&2
             exit 1
           fi
@@ -451,21 +451,38 @@ jobs:
             exit 1
           fi
 
-          if [ "$CHANNEL" = "beta" ]; then
+          readback_dir="$(mktemp -d)"
+          trap 'rm -rf "$readback_dir"' EXIT
+
+          publish_manifest() {
+            local tag="$1"
+            # The installer resolves latest.json; publish it after the payload and checksums.
+            gh release upload "$tag" "${manifest_assets[1]}" --clobber
+            gh release upload "$tag" "${manifest_assets[0]}" --clobber
+            gh release download "$tag" --pattern latest.json --pattern checksums.txt --dir "$readback_dir"
+            cmp "${manifest_assets[0]}" "$readback_dir/latest.json"
+            cmp "${manifest_assets[1]}" "$readback_dir/checksums.txt"
+          }
+
+          update_beta_tag() {
             git tag -f beta "$TARGET_SHA"
             git push origin refs/tags/beta --force
+          }
 
+          if [ "$CHANNEL" = "beta" ]; then
             if gh release view beta >/dev/null 2>&1; then
               gh release upload beta "${payload_assets[@]}" --clobber
-              gh release upload beta "${manifest_assets[@]}" --clobber
+              update_beta_tag
+              publish_manifest beta
               gh release edit beta --draft=false --prerelease=true --target "$TARGET_SHA" --title "Alan Beta"
             else
+              update_beta_tag
               gh release create beta "${payload_assets[@]}" \
                 --title "Alan Beta" \
                 --notes "Rolling beta pre-release builds from \`main\`." \
                 --prerelease \
                 --verify-tag
-              gh release upload beta "${manifest_assets[@]}" --clobber
+              publish_manifest beta
             fi
 
             python3 - <<'PY'
@@ -545,7 +562,7 @@ jobs:
             fi
             if gh release view "$TAG" >/dev/null 2>&1; then
               gh release upload "$TAG" "${payload_assets[@]}" --clobber
-              gh release upload "$TAG" "${manifest_assets[@]}" --clobber
+              publish_manifest "$TAG"
               gh release edit "$TAG" --draft=false "${edit_prerelease_flags[@]}"
             else
               create_flags=(--title "$TAG" --generate-notes)
@@ -555,6 +572,6 @@ jobs:
                 create_flags+=(--target "$TARGET_SHA")
               fi
               gh release create "$TAG" "${payload_assets[@]}" "${create_flags[@]}" "${prerelease_flags[@]}"
-              gh release upload "$TAG" "${manifest_assets[@]}" --clobber
+              publish_manifest "$TAG"
             fi
           fi
