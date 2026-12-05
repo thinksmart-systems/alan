@@ -464,6 +464,18 @@ jobs:
             cmp "${manifest_assets[1]}" "$readback_dir/checksums.txt"
           }
 
+          release_exists() {
+            local response
+            if response="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$1" 2>&1)"; then
+              return 0
+            fi
+            if grep -Fq '(HTTP 404)' <<< "$response"; then
+              return 1
+            fi
+            printf 'GitHub release lookup failed for %s:\n%s\n' "$1" "$response" >&2
+            return 2
+          }
+
           verify_payload() {
             python3 - "$1" "${payload_assets[@]}" <<'PY'
           import hashlib
@@ -497,13 +509,14 @@ jobs:
           }
 
           if [ "$CHANNEL" = "beta" ]; then
-            if gh release view beta >/dev/null 2>&1; then
+            if release_exists beta; then
               gh release upload beta "${payload_assets[@]}" --clobber
               verify_payload beta
               update_beta_tag
               publish_manifest beta
               gh release edit beta --draft=false --prerelease=true --target "$TARGET_SHA" --title "Alan Beta"
             else
+              [ "$?" -eq 1 ] || exit 1
               update_beta_tag
               gh release create beta "${payload_assets[@]}" \
                 --title "Alan Beta" \
@@ -589,12 +602,13 @@ jobs:
               prerelease_flags+=(--prerelease)
               edit_prerelease_flags=(--prerelease=true)
             fi
-            if gh release view "$TAG" >/dev/null 2>&1; then
+            if release_exists "$TAG"; then
               gh release upload "$TAG" "${payload_assets[@]}" --clobber
               verify_payload "$TAG"
               publish_manifest "$TAG"
               gh release edit "$TAG" --draft=false "${edit_prerelease_flags[@]}"
             else
+              [ "$?" -eq 1 ] || exit 1
               create_flags=(--title "$TAG" --generate-notes)
               if [ "$EVENT_NAME" = "push" ]; then
                 create_flags+=(--verify-tag)
