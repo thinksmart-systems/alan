@@ -401,7 +401,8 @@ async fn refresh_loop(
                     }
                     other => {
                         let queue_paused = last.as_ref().is_some_and(|s| s.queue_paused);
-                        let update = execute(session, agent, queue_paused, other).await;
+                        let root_agent = last.as_ref().map(|s| s.root_agent.as_str());
+                        let update = execute(session, agent, root_agent, queue_paused, other).await;
                         let _ = updates.send(update);
                     }
                 }
@@ -410,7 +411,33 @@ async fn refresh_loop(
     }
 }
 
-async fn execute(session: &Session, agent: &str, queue_paused: bool, command: Intent) -> Update {
+pub(crate) fn validate_mount_target(
+    agent: &str,
+    root_agent: Option<&str>,
+    mounts: &[MountChip],
+) -> Option<String> {
+    if mounts.is_empty() {
+        return None;
+    }
+    let Some(root) = root_agent.filter(|r| !r.is_empty()) else {
+        return Some("Root Agent unavailable; cannot verify Host Mount target".into());
+    };
+    if agent != root {
+        Some(format!(
+            "Host mounts apply to Root ({root}); switch to Root before mounting"
+        ))
+    } else {
+        None
+    }
+}
+
+async fn execute(
+    session: &Session,
+    agent: &str,
+    root_agent: Option<&str>,
+    queue_paused: bool,
+    command: Intent,
+) -> Update {
     match command {
         Intent::Submit {
             key,
@@ -423,6 +450,20 @@ async fn execute(session: &Session, agent: &str, queue_paused: bool, command: In
             } else {
                 InputMode::FollowUp
             };
+            let resolved_root = if !mounts.is_empty() && root_agent.is_none() {
+                session.root_agent().await.ok()
+            } else {
+                None
+            };
+            let effective_root = root_agent.or(resolved_root.as_deref());
+            if let Some(message) = validate_mount_target(agent, effective_root, &mounts) {
+                return Update::SubmitFailed {
+                    key,
+                    body,
+                    mounts,
+                    message,
+                };
+            }
             let mut resolved_mounts = Vec::with_capacity(mounts.len());
             for chip in &mounts {
                 if let (Some(grant_id), Some(ns_path)) = (&chip.grant_id, &chip.namespace_path)
@@ -593,5 +634,31 @@ async fn output_tail(
         {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn validate_mount_target_restricts_mounts_to_root_agent() {
+        let chips = vec![MountChip::new(PathBuf::from("/tmp/docs"), false)];
+        assert_eq!(
+            validate_mount_target("/agent/1", Some("/agent/1"), &chips),
+            None
+        );
+        assert_eq!(
+            validate_mount_target("/agent/2", Some("/agent/1"), &[]),
+            None
+        );
+        assert_eq!(validate_mount_target("/agent/2", None, &[]), None);
+        let missing_root = validate_mount_target("/agent/2", None, &chips)
+            .expect("missing root must fail closed when mounts exist");
+        assert!(missing_root.contains("Root Agent unavailable"));
+        let msg = validate_mount_target("/agent/2", Some("/agent/1"), &chips)
+            .expect("subagent mount submission must be rejected");
+        assert!(msg.contains("Root (/agent/1)"));
     }
 }

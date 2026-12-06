@@ -527,7 +527,7 @@ fn active_rack_key(store: Store) -> Option<String> {
         return Some(p.project_key);
     }
     store.focused().map(|i| {
-        if i.ephemeral {
+        if i.is_scratchpad() {
             SCRATCHPAD_TRACK_KEY.to_string()
         } else {
             i.key().to_string()
@@ -557,7 +557,7 @@ fn active_rack_key_untracked(store: Store) -> Option<String> {
     {
         return Some(pk);
     }
-    if inst.ephemeral {
+    if inst.is_scratchpad() {
         Some(SCRATCHPAD_TRACK_KEY.to_string())
     } else {
         Some(inst.key().to_string())
@@ -1245,11 +1245,11 @@ fn unbound_tty_blades(store: Store, is_horizontal: bool) -> impl IntoElement {
 
 fn scratchpad_mini_module(store: Store, is_horizontal: bool) -> View {
     let tracker = rack_tracker();
-    let has_ephemeral_focus = move || store.focused().is_some_and(|i| i.ephemeral);
+    let has_ephemeral_focus = move || store.focused().is_some_and(|i| i.is_scratchpad());
     let has_ephemeral_live = move || {
         store
             .instances
-            .with(|list| list.iter().any(|i| i.ephemeral))
+            .with(|list| list.iter().any(Instance::is_scratchpad))
     };
 
     let led = blade_led(
@@ -1663,7 +1663,7 @@ fn bay_summary(store: Store) -> BaySummary {
             .iter()
             .filter(|pr| pr.agent_path != inst.snap.root_agent)
             .count();
-        let name = if inst.ephemeral {
+        let name = if inst.is_scratchpad() {
             "Scratchpad".to_string()
         } else {
             inst.label()

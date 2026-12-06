@@ -1725,14 +1725,21 @@ fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
     }
 }
 
+fn last_whitespace_end(draft: &str) -> usize {
+    draft
+        .rfind(char::is_whitespace)
+        .and_then(|i| draft[i..].chars().next().map(|ch| i + ch.len_utf8()))
+        .unwrap_or(0)
+}
+
 fn active_at_mention(draft: &str) -> Option<&str> {
-    let last_ws = draft.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+    let last_ws = last_whitespace_end(draft);
     let token = &draft[last_ws..];
     token.strip_prefix('@')
 }
 
 fn replace_active_at_mention(draft: &str, replacement: &str) -> String {
-    let last_ws = draft.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+    let last_ws = last_whitespace_end(draft);
     format!("{}@{} ", &draft[..last_ws], replacement)
 }
 
@@ -2303,9 +2310,19 @@ mod tests {
 
         assert_eq!(active_at_mention("check @src/main"), Some("src/main"));
         assert_eq!(active_at_mention("plain text"), None);
+        assert_eq!(active_at_mention("hello\u{3000}world"), None);
+        assert_eq!(active_at_mention("hello\u{00a0}world"), None);
+        assert_eq!(
+            active_at_mention("hello\u{3000}@src/main"),
+            Some("src/main")
+        );
         assert_eq!(
             replace_active_at_mention("check @src", "src/lib.rs"),
             "check @src/lib.rs "
+        );
+        assert_eq!(
+            replace_active_at_mention("hello\u{3000}@src", "src/lib.rs"),
+            "hello\u{3000}@src/lib.rs "
         );
     }
 }

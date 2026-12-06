@@ -106,6 +106,10 @@ impl Instance {
         !self.managed
     }
 
+    pub fn is_scratchpad(&self) -> bool {
+        self.ephemeral && self.project_dir.is_none()
+    }
+
     pub fn label(&self) -> String {
         self.project_name
             .clone()
@@ -541,6 +545,17 @@ impl Store {
         posture: Posture,
         mounts: Vec<MountChip>,
     ) {
+        self.spawn_project_host(project_dir, mode, posture, mounts, false);
+    }
+
+    fn spawn_project_host(
+        &self,
+        project_dir: PathBuf,
+        mode: LaunchMode,
+        posture: Posture,
+        mounts: Vec<MountChip>,
+        scratchpad: bool,
+    ) {
         if mode == LaunchMode::Fresh
             && let Some(inst) = self.instances.with_untracked(|list| {
                 list.iter()
@@ -564,7 +579,7 @@ impl Store {
             return;
         }
         let store = *self;
-        let label = if mode == LaunchMode::Ephemeral {
+        let label = if scratchpad {
             "Scratchpad".to_string()
         } else {
             crate::host_runner::project_label(&project_dir)
@@ -608,10 +623,12 @@ impl Store {
                             });
                             store.refresh_host_grants();
                         }
-                        if mode == LaunchMode::Ephemeral {
-                            store.attach_managed_ephemeral(host);
-                        } else {
-                            store.attach_managed(host);
+                        store.attach_managed_with_options(
+                            host,
+                            mode == LaunchMode::Ephemeral,
+                            scratchpad,
+                        );
+                        if mode != LaunchMode::Ephemeral {
                             store.refresh_projects();
                         }
                     }
@@ -626,7 +643,7 @@ impl Store {
     pub fn open_scratchpad(&self) {
         if let Some(existing) = self
             .instances
-            .with_untracked(|list| list.iter().find(|i| i.ephemeral).cloned())
+            .with_untracked(|list| list.iter().find(|i| i.is_scratchpad()).cloned())
         {
             self.select_instance(existing.key());
             return;
@@ -638,7 +655,13 @@ impl Store {
             return;
         }
         let posture = self.default_posture.get_untracked();
-        self.open_project(scratch_dir, LaunchMode::Ephemeral, posture);
+        self.spawn_project_host(
+            scratch_dir,
+            LaunchMode::Ephemeral,
+            posture,
+            Vec::new(),
+            true,
+        );
     }
 
     fn handle_open_failure(&self, dir: &Path, err: String) {
@@ -677,23 +700,11 @@ impl Store {
             .set(Some((format!("Start failed: {err}"), false)));
     }
 
-    fn attach_managed(&self, host: ManagedHost) {
-        self.attach_managed_with_options(host, false);
-    }
-
-    fn attach_managed_ephemeral(&self, host: ManagedHost) {
-        self.attach_managed_with_options(host, true);
-    }
-
-    fn attach_managed_with_options(&self, host: ManagedHost, ephemeral: bool) {
+    fn attach_managed_with_options(&self, host: ManagedHost, ephemeral: bool, scratchpad: bool) {
         let candidate = host.candidate.clone();
         let key = candidate.status.boot_id.clone();
-        let name = if ephemeral {
-            "Scratchpad".to_string()
-        } else {
-            host.project_name.clone()
-        };
-        let dir = (!ephemeral).then(|| host.project_dir.clone());
+        let (name, dir) =
+            managed_instance_metadata(&host.project_name, &host.project_dir, scratchpad);
         let posture = host.posture.clone();
         self.managed_hosts.with(|map| {
             map.insert(key.clone(), host);
@@ -1090,6 +1101,17 @@ impl Store {
                     "Cannot send while disconnected; draft preserved".into(),
                     false,
                 )));
+                return;
+            }
+            if !mounts.is_empty()
+                && instance.snap_current()
+                && let Some(msg) = crate::worker::validate_mount_target(
+                    &instance.agent_path(),
+                    Some(&instance.snap.root_agent),
+                    &mounts,
+                )
+            {
+                self.toast.set(Some((msg, false)));
                 return;
             }
             let key = instance.key().to_string();
@@ -1520,6 +1542,18 @@ fn matched_project_for_instance_in<'a>(
     projects
         .iter()
         .find(|p| same_dir(&p.canonical_root_path, dir))
+}
+
+fn managed_instance_metadata(
+    project_name: &str,
+    project_dir: &Path,
+    scratchpad: bool,
+) -> (String, Option<PathBuf>) {
+    if scratchpad {
+        ("Scratchpad".to_string(), None)
+    } else {
+        (project_name.to_string(), Some(project_dir.to_path_buf()))
+    }
 }
 
 fn should_sync_instance_for_focus(
@@ -2102,5 +2136,49 @@ mod tests {
         assert!(bay_open);
         assert!(!bay_pinned);
         assert!(!rack_bay_after_agent_focus(bay_open, bay_pinned));
+    }
+
+    #[test]
+    fn ephemeral_project_launch_preserves_directory_and_queued_prompts() {
+        let project_dir = PathBuf::from("/tmp/ephemeral-proj");
+        let (name, dir) = managed_instance_metadata("ephemeral-proj", &project_dir, false);
+        assert_eq!(name, "ephemeral-proj");
+        assert_eq!(dir.as_deref(), Some(project_dir.as_path()));
+
+        let mut proj_ephemeral = instance("eeeeeeee-1", Link::Live, 0);
+        proj_ephemeral.managed = true;
+        proj_ephemeral.ephemeral = true;
+        proj_ephemeral.project_name = Some(name);
+        proj_ephemeral.project_dir = dir;
+        assert!(!proj_ephemeral.is_scratchpad());
+
+        let mut prompts = HashMap::new();
+        enqueue_start_prompt(
+            &mut prompts,
+            &project_dir,
+            "first prompt".into(),
+            false,
+            Vec::new(),
+        );
+        let drained_dir = proj_ephemeral
+            .project_dir
+            .as_deref()
+            .expect("ephemeral project launch retains launch directory");
+        assert_eq!(
+            take_start_prompts(&mut prompts, drained_dir),
+            vec![("first prompt".into(), false, Vec::new())]
+        );
+
+        let (scratch_name, scratch_dir) =
+            managed_instance_metadata("scratch", Path::new("/tmp/alan-scratch-1"), true);
+        assert_eq!(scratch_name, "Scratchpad");
+        assert_eq!(scratch_dir, None);
+
+        let mut scratchpad = instance("ffffffff-1", Link::Live, 0);
+        scratchpad.managed = true;
+        scratchpad.ephemeral = true;
+        scratchpad.project_name = Some(scratch_name);
+        scratchpad.project_dir = scratch_dir;
+        assert!(scratchpad.is_scratchpad());
     }
 }
