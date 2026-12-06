@@ -491,7 +491,9 @@ async fn execute(
             let mut resolved_mounts = Vec::with_capacity(mounts.len());
             for chip in &mounts {
                 if let (Some(grant_id), Some(ns_path)) = (&chip.grant_id, &chip.namespace_path)
-                    && session.has_active_grant(grant_id).await
+                    && session
+                        .has_active_grant(grant_id, ns_path, chip.read_write)
+                        .await
                 {
                     resolved_mounts.push(
                         MountChip::new(chip.path.clone(), chip.read_write)

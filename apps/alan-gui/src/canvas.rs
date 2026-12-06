@@ -20,7 +20,7 @@ use crate::hardware::{self, TransportKind};
 use crate::model::{
     ActionReceipt, Activity, BranchInfo, IsolationBacking, Message, MountChip, PlanStep,
     RequestKind, Role, TurnTelemetry, compact_cost, compact_ms, compact_tokens, content_hash,
-    is_reject, option_label, plan_glyph,
+    is_passing_branch_check, is_reject, option_label, plan_glyph,
 };
 use crate::state::{Attention, DrawerTab, Instance, Link, StageTab, Store, preview};
 use crate::{tactile, tape_view};
@@ -1085,9 +1085,12 @@ fn collect_proof_chips(branches: &[BranchInfo], actions: &[ActionReceipt]) -> Ve
     let mut proofs = Vec::new();
     for b in branches {
         if let Some(checks) = &b.checks_summary {
-            for part in checks.split(['·', ';', ',']) {
+            for part in checks.split(['·', ';', '\n']) {
                 let trimmed = part.trim();
-                if !trimmed.is_empty() && !proofs.iter().any(|p| p == trimmed) {
+                if !trimmed.is_empty()
+                    && is_passing_branch_check(trimmed)
+                    && !proofs.iter().any(|p| p == trimmed)
+                {
                     proofs.push(trimmed.to_string());
                 }
             }
@@ -2466,6 +2469,36 @@ mod tests {
                 "status {later_status} must invalidate earlier pass"
             );
         }
+
+        // 5) Branch checks_summary must only produce proof chips on explicit passing summaries.
+        let mk_branch = |checks: &str| BranchInfo {
+            name: "cand".into(),
+            status: "selected".into(),
+            base: None,
+            backing_kind: None,
+            workspace_ref: None,
+            summary: None,
+            diff_summary: None,
+            checks_summary: Some(checks.into()),
+            changed_files: Vec::new(),
+            diff_lines: Vec::new(),
+        };
+        assert!(collect_proof_chips(&[mk_branch("cargo test: 2 failed")], &[]).is_empty());
+        assert!(
+            collect_proof_chips(&[mk_branch("cargo test: 1 passed, 2 failed")], &[]).is_empty()
+        );
+        assert_eq!(
+            collect_proof_chips(
+                &[mk_branch(
+                    "cargo test ok · cargo clippy: 0 failed, 3 passed"
+                )],
+                &[]
+            ),
+            vec![
+                "cargo test ok".to_string(),
+                "cargo clippy: 0 failed, 3 passed".to_string(),
+            ]
+        );
     }
 
     #[test]

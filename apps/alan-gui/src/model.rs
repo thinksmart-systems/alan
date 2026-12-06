@@ -95,6 +95,78 @@ pub fn parse_submission_intent(raw: &str) -> Result<(InputIntent, String), &'sta
     Ok((intent, body.to_string()))
 }
 
+/// Verify that a live `/mnt/host-mount/grants/<id>/record` JSON payload is active
+/// and matches both the expected namespace path and requested access mode.
+pub fn grant_record_matches(bytes: &[u8], expected_ns_path: &str, read_write: bool) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let expected_access = if read_write {
+        "read_write"
+    } else {
+        "read_only"
+    };
+    v.get("active").and_then(Value::as_bool) == Some(true)
+        && v.get("namespace_path").and_then(Value::as_str) == Some(expected_ns_path)
+        && v.get("access").and_then(Value::as_str) == Some(expected_access)
+}
+
+/// Returns `true` only when a branch check summary fragment explicitly reports a
+/// passing check without any failing/error/pending/cancelled outcome.
+pub fn is_passing_branch_check(summary: &str) -> bool {
+    let tokens: Vec<String> = summary
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '✓' && c != '✔')
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let mut saw_positive = false;
+    for (idx, token) in tokens.iter().enumerate() {
+        let prev = idx
+            .checked_sub(1)
+            .and_then(|i| tokens.get(i))
+            .map(String::as_str);
+        if matches!(
+            token.as_str(),
+            "fail"
+                | "failed"
+                | "failing"
+                | "failure"
+                | "failures"
+                | "error"
+                | "errors"
+                | "errored"
+                | "panic"
+                | "panicked"
+                | "broken"
+                | "cancelled"
+                | "canceled"
+                | "timeout"
+                | "timed_out"
+                | "skipped"
+                | "pending"
+                | "running"
+                | "aborted"
+        ) {
+            if prev != Some("0") {
+                return false;
+            }
+            continue;
+        }
+        if matches!(
+            token.as_str(),
+            "ok" | "pass" | "passed" | "passing" | "succeeded" | "success" | "green" | "✓" | "✔"
+        ) && !matches!(prev, Some("0" | "not" | "no"))
+        {
+            saw_positive = true;
+        }
+    }
+    saw_positive
+}
+
 /// Upper bound on transcript messages kept per instance (tail of the Tape).
 pub const MAX_MESSAGES: usize = 200;
 /// Upper bound on Action receipts kept per instance.
@@ -1570,5 +1642,40 @@ not json
         // Events lagging behind tape fails closed rather than leaking stale turn actions.
         tag_current_turn_actions(&mut actions, &tape, events.as_bytes());
         assert!(actions.iter().all(|a| !a.in_current_turn));
+    }
+
+    #[test]
+    fn grant_record_matches_checks_active_namespace_path_and_access_mode() {
+        let ro_record =
+            br#"{"id":"g1","namespace_path":"/mnt/project-g1","access":"read_only","active":true}"#;
+        assert!(grant_record_matches(ro_record, "/mnt/project-g1", false));
+        assert!(!grant_record_matches(ro_record, "/mnt/project-g1", true));
+        assert!(!grant_record_matches(
+            ro_record,
+            "/mnt/project-other",
+            false
+        ));
+
+        let inactive_rw =
+            br#"{"id":"g1","namespace_path":"/mnt/project-g1","access":"read_write","active":false}"#;
+        assert!(!grant_record_matches(inactive_rw, "/mnt/project-g1", true));
+    }
+
+    #[test]
+    fn passing_branch_check_requires_explicit_success_and_rejects_failures() {
+        assert!(is_passing_branch_check("cargo test ok"));
+        assert!(is_passing_branch_check("cargo test: 8 passed"));
+        assert!(is_passing_branch_check(
+            "cargo test -p alan-branchfs: 12 passed, 0 failed"
+        ));
+        assert!(is_passing_branch_check("all passed"));
+
+        assert!(!is_passing_branch_check("cargo test: 2 failed"));
+        assert!(!is_passing_branch_check("cargo test: 1 passed, 2 failed"));
+        assert!(!is_passing_branch_check("cargo test failed"));
+        assert!(!is_passing_branch_check("cargo test"));
+        assert!(!is_passing_branch_check("cargo test: 0 passed"));
+        assert!(!is_passing_branch_check("not ok"));
+        assert!(!is_passing_branch_check("error running checks"));
     }
 }

@@ -8,7 +8,9 @@ use crate::components::{
     BtnSize, MONO, Tone, body, button_sized, caption, card, column, divider_h, hairline, ink, kbd,
     mono, path, row, section, small, sunken,
 };
-use crate::model::{BranchInfo, ChangedFile, IsolationBacking, content_hash};
+use crate::model::{
+    BranchInfo, ChangedFile, IsolationBacking, content_hash, is_passing_branch_check,
+};
 use crate::state::{StageTab, Store};
 
 pub fn backing_display(backing: Option<IsolationBacking>) -> (&'static str, bool) {
@@ -237,12 +239,17 @@ fn branch_card(branch: BranchInfo) -> View {
             meta = meta.child(mono(diff_summary).text_color(ink::muted()));
         }
         if let Some(checks) = branch.checks_summary.clone() {
-            meta = meta.child(row().gap(px(6.0)).child(pill(
-                format!("✓ {checks}"),
-                ink::run(),
-                ink::run_wash(),
-                ink::run_border(),
-            )));
+            let (label, fg, bg, border) = if is_passing_branch_check(&checks) {
+                (
+                    format!("✓ {checks}"),
+                    ink::run(),
+                    ink::run_wash(),
+                    ink::run_border(),
+                )
+            } else {
+                (checks, ink::muted(), ink::well(), ink::line())
+            };
+            meta = meta.child(row().gap(px(6.0)).child(pill(label, fg, bg, border)));
         }
         out = out.child(hairline()).child(meta);
     }

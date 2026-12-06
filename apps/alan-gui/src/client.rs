@@ -23,9 +23,9 @@ use crate::discovery::{Candidate, HOST_DIR, parse_status};
 use crate::model::{
     ActionReceipt, Activity, BranchInfo, Budget, FsEntry, FsPreview, MAX_ACTIONS, MAX_MESSAGES,
     Message, MountedGrantRef, PendingRequest, PlanStep, ProcessNode, RouteEdge, RuntimeNotice,
-    TapeFrame, TurnTelemetry, Usage, build_turn_telemetry, parse_branch_record, parse_budget,
-    parse_notice, parse_plan, parse_route_log, parse_tape, parse_tape_frames, parse_usage,
-    tag_current_turn_actions,
+    TapeFrame, TurnTelemetry, Usage, build_turn_telemetry, grant_record_matches,
+    parse_branch_record, parse_budget, parse_notice, parse_plan, parse_route_log, parse_tape,
+    parse_tape_frames, parse_usage, tag_current_turn_actions,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -529,15 +529,17 @@ impl Session {
         ids
     }
 
-    pub async fn has_active_grant(&self, grant_id: &str) -> bool {
+    pub async fn has_active_grant(
+        &self,
+        grant_id: &str,
+        namespace_path: &str,
+        read_write: bool,
+    ) -> bool {
         let path = format!("/mnt/host-mount/grants/{grant_id}/record");
         let Ok(bytes) = self.shell.cat(&path).await else {
             return false;
         };
-        serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|v| v.get("active").and_then(Value::as_bool))
-            == Some(true)
+        grant_record_matches(&bytes, namespace_path, read_write)
     }
 
     /// Submit an explicit Host directory mount through Host Mount Service, returning
