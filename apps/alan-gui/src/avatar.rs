@@ -18,7 +18,6 @@ pub enum AvatarRole {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AvatarMood {
-    Sleeping,
     Idle,
     Running,
     NeedsYou,
@@ -30,8 +29,7 @@ pub fn mood_from_state(state: &str) -> AvatarMood {
         "working" | "running" => AvatarMood::Running,
         "needs you" | "paused" => AvatarMood::NeedsYou,
         "disconnected" | "paused_error" | "error" => AvatarMood::Error,
-        "idle" | "active" | "ok" | "ready" | "attaching" => AvatarMood::Idle,
-        _ => AvatarMood::Sleeping,
+        _ => AvatarMood::Idle,
     }
 }
 
@@ -176,12 +174,6 @@ fn paint_root_core(s: f32, mood: AvatarMood, dark: bool) -> Painter {
 
     // Central luminous optical pupil reflecting mood
     match mood {
-        AvatarMood::Sleeping => p
-            .begin_path()
-            .arc(c, c, r_iris, 0.0, TAU)
-            .stroke_color(hexa(0xffffff5c))
-            .line_width((s * 0.05).max(0.9))
-            .stroke(),
         AvatarMood::Idle => p
             .begin_path()
             .arc(c, c, r_iris, 0.0, TAU)
@@ -214,7 +206,6 @@ fn paint_worker_bot(s: f32, spec: PersonaSpec, mood: AvatarMood, dark: bool) -> 
         AvatarMood::NeedsYou => ink::wait(),
         AvatarMood::Error => ink::danger(),
         AvatarMood::Idle => hexa(if dark { 0xffffff32 } else { 0x0000003a }),
-        AvatarMood::Sleeping => hexa(if dark { 0xffffff1c } else { 0x00000024 }),
     };
 
     let cx = s * 0.5;
@@ -290,11 +281,7 @@ fn paint_worker_bot(s: f32, spec: PersonaSpec, mood: AvatarMood, dark: bool) -> 
                 .stroke()
                 .begin_path()
                 .arc(cx, s * 0.08, (s * 0.055).max(1.0), 0.0, TAU)
-                .fill_color(if mood == AvatarMood::Sleeping {
-                    hexa(0xffffff50)
-                } else {
-                    accent
-                })
+                .fill_color(accent)
                 .fill();
             let b = Bounds::new(
                 point(px(body_left), px(body_top)),
@@ -327,7 +314,6 @@ fn paint_worker_bot(s: f32, spec: PersonaSpec, mood: AvatarMood, dark: bool) -> 
 
     // 2. Expressive eyes
     let eye_color = match mood {
-        AvatarMood::Sleeping => hexa(0xf4f4f270),
         AvatarMood::Running => hex(0xffffff),
         AvatarMood::NeedsYou => ink::wait(),
         AvatarMood::Error => ink::danger(),
@@ -336,76 +322,62 @@ fn paint_worker_bot(s: f32, spec: PersonaSpec, mood: AvatarMood, dark: bool) -> 
     let lx = cx - s * 0.145;
     let rx = cx + s * 0.145;
 
-    if mood == AvatarMood::Sleeping {
-        let ew = s * 0.085;
-        p = p
-            .begin_path()
-            .move_to(lx - ew * 0.5, face_cy)
-            .line_to(lx + ew * 0.5, face_cy)
-            .move_to(rx - ew * 0.5, face_cy)
-            .line_to(rx + ew * 0.5, face_cy)
-            .stroke_color(eye_color)
-            .line_width((s * 0.065).max(1.0))
-            .line_cap(LineCap::Round)
-            .stroke();
-    } else {
-        match spec.eyes {
-            EyeStyle::TwinOptics => {
-                let er = (s * 0.07).max(1.1);
-                let ey_h = (s * 0.16).max(2.0);
-                for x in [lx, rx] {
-                    let b = Bounds::new(
-                        point(px(x - er * 0.65), px(face_cy - ey_h * 0.5)),
-                        size(px(er * 1.3), px(ey_h)),
-                    );
-                    p = p
-                        .begin_path()
-                        .round_rect(b, px(er * 0.6))
-                        .fill_color(eye_color)
-                        .fill();
-                }
-            }
-            EyeStyle::VisorSlit => {
-                let vw = s * 0.44;
-                let vh = (s * 0.10).max(1.8);
+    match spec.eyes {
+        EyeStyle::TwinOptics => {
+            let er = (s * 0.07).max(1.1);
+            let ey_h = (s * 0.16).max(2.0);
+            for x in [lx, rx] {
                 let b = Bounds::new(
-                    point(px(cx - vw * 0.5), px(face_cy - vh * 0.5)),
-                    size(px(vw), px(vh)),
+                    point(px(x - er * 0.65), px(face_cy - ey_h * 0.5)),
+                    size(px(er * 1.3), px(ey_h)),
                 );
                 p = p
                     .begin_path()
-                    .round_rect(b, px(vh * 0.5))
-                    .fill_color(if mood == AvatarMood::Running {
-                        accent
-                    } else {
-                        eye_color
-                    })
-                    .fill();
-            }
-            EyeStyle::AsymmetricAperture => {
-                p = p
-                    .begin_path()
-                    .arc(lx, face_cy, (s * 0.085).max(1.3), 0.0, TAU)
-                    .fill_color(accent)
-                    .fill()
-                    .begin_path()
-                    .arc(rx, face_cy, (s * 0.055).max(0.9), 0.0, TAU)
+                    .round_rect(b, px(er * 0.6))
                     .fill_color(eye_color)
                     .fill();
             }
-            EyeStyle::SquareLeds => {
-                let sq = (s * 0.11).max(1.6);
-                for x in [lx, rx] {
-                    let b = Bounds::new(
-                        point(px(x - sq * 0.5), px(face_cy - sq * 0.5)),
-                        size(px(sq), px(sq)),
-                    );
-                    p = p
-                        .begin_path()
-                        .round_rect(b, px(0.6))
-                        .fill_color(eye_color)
-                        .fill();
-                }
+        }
+        EyeStyle::VisorSlit => {
+            let vw = s * 0.44;
+            let vh = (s * 0.10).max(1.8);
+            let b = Bounds::new(
+                point(px(cx - vw * 0.5), px(face_cy - vh * 0.5)),
+                size(px(vw), px(vh)),
+            );
+            p = p
+                .begin_path()
+                .round_rect(b, px(vh * 0.5))
+                .fill_color(if mood == AvatarMood::Running {
+                    accent
+                } else {
+                    eye_color
+                })
+                .fill();
+        }
+        EyeStyle::AsymmetricAperture => {
+            p = p
+                .begin_path()
+                .arc(lx, face_cy, (s * 0.085).max(1.3), 0.0, TAU)
+                .fill_color(accent)
+                .fill()
+                .begin_path()
+                .arc(rx, face_cy, (s * 0.055).max(0.9), 0.0, TAU)
+                .fill_color(eye_color)
+                .fill();
+        }
+        EyeStyle::SquareLeds => {
+            let sq = (s * 0.11).max(1.6);
+            for x in [lx, rx] {
+                let b = Bounds::new(
+                    point(px(x - sq * 0.5), px(face_cy - sq * 0.5)),
+                    size(px(sq), px(sq)),
+                );
+                p = p
+                    .begin_path()
+                    .round_rect(b, px(0.6))
+                    .fill_color(eye_color)
+                    .fill();
             }
         }
     }
@@ -413,7 +385,6 @@ fn paint_worker_bot(s: f32, spec: PersonaSpec, mood: AvatarMood, dark: bool) -> 
     // 3. Lower expression / signal indicator
     let mouth_y = body_top + body_h * 0.75;
     let mouth_color = match mood {
-        AvatarMood::Sleeping => hexa(0xffffff38),
         AvatarMood::Running => ink::klein(),
         AvatarMood::NeedsYou => ink::wait(),
         AvatarMood::Error => ink::danger(),
@@ -495,7 +466,7 @@ mod tests {
         assert_ne!(persona_for("api-refactor"), persona_for("docs-audit"));
         assert_eq!(mood_from_state("working"), AvatarMood::Running);
         assert_eq!(mood_from_state("needs you"), AvatarMood::NeedsYou);
-        assert_eq!(mood_from_state("sleeping"), AvatarMood::Sleeping);
+        assert_eq!(mood_from_state("unknown"), AvatarMood::Idle);
         assert_eq!(mood_from_state("idle"), AvatarMood::Idle);
         assert_eq!(mood_from_state("paused_error"), AvatarMood::Error);
     }

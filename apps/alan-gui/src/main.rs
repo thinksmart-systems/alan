@@ -66,7 +66,7 @@ fn main() -> std::process::ExitCode {
                 Some(dir) => alan_gui::attach_on_launch(dir.into()),
                 None => {
                     eprintln!(
-                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape>] [--drawer <proc|mnt|fs|closed>] [--probe [runtime-dir]]"
+                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|changes>] [--drawer <mnt|fs|closed>] [--rack <top|side>] [--rack-bay <open|closed>] [--probe [runtime-dir]]"
                     );
                     return std::process::ExitCode::FAILURE;
                 }
@@ -75,7 +75,7 @@ fn main() -> std::process::ExitCode {
                 Some(dir) => alan_gui::open_on_launch(dir.into()),
                 None => {
                     eprintln!(
-                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape>] [--drawer <proc|mnt|fs|closed>] [--probe [runtime-dir]]"
+                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|changes>] [--drawer <mnt|fs|closed>] [--rack <top|side>] [--rack-bay <open|closed>] [--probe [runtime-dir]]"
                     );
                     return std::process::ExitCode::FAILURE;
                 }
@@ -86,6 +86,14 @@ fn main() -> std::process::ExitCode {
             },
             "--drawer" => match args.next() {
                 Some(drawer) => alan_gui::drawer_on_launch(&drawer),
+                None => return std::process::ExitCode::FAILURE,
+            },
+            "--rack" => match args.next() {
+                Some(rack) => alan_gui::rack_on_launch(&rack),
+                None => return std::process::ExitCode::FAILURE,
+            },
+            "--rack-bay" => match args.next() {
+                Some(bay) => alan_gui::rack_bay_on_launch(&bay),
                 None => return std::process::ExitCode::FAILURE,
             },
             "--settings" => match args.next() {

@@ -476,3 +476,283 @@ pub fn transport_symbol(kind: TransportKind, color: Hsla, size_px: f32) -> View 
         .justify_center()
         .child(canvas(painter).w(px(size_px)).h(px(size_px)))
 }
+
+/// Tiny CNC-machined Phillips/hex fastener head for `Field` anodized rack rails.
+pub fn rack_screw(diameter: f32) -> View {
+    let painter = move || {
+        let dark = components::is_dark();
+        let d = diameter.max(5.0);
+        let c = d * 0.5;
+        let r_well = d * 0.48;
+        let r_head = d * 0.39;
+        let r_slot = d * 0.22;
+
+        let mut p = Painter::new();
+
+        // 1. Subtle counterbore ring into the anodized chassis.
+        p = p
+            .begin_path()
+            .arc(c, c, r_well, 0.0, TAU)
+            .stroke_color(components::hexa(if dark { 0xffffff16 } else { 0x0000001e }))
+            .line_width(0.65)
+            .stroke();
+
+        // 2. Machined bead-blasted fastener head with gentle top-down falloff.
+        let head_grad = CanvasGradient::linear(point(px(0.0), px(0.0)), point(px(0.0), px(d)))
+            .add_color_stop(
+                Percentage(0.0),
+                components::hex(if dark { 0x2a2a2f } else { 0xe8e8e4 }),
+            )
+            .add_color_stop(
+                Percentage(1.0),
+                components::hex(if dark { 0x18181b } else { 0xd0d0cc }),
+            );
+        let rim = CanvasGradient::linear(point(px(0.0), px(0.0)), point(px(0.0), px(d)))
+            .add_color_stop(
+                Percentage(0.0),
+                components::hexa(if dark { 0xffffff28 } else { 0xffffffb8 }),
+            )
+            .add_color_stop(
+                Percentage(1.0),
+                components::hexa(if dark { 0x00000060 } else { 0x00000028 }),
+            );
+        p = p
+            .begin_path()
+            .arc(c, c, r_head, 0.0, TAU)
+            .fill_style(head_grad)
+            .fill()
+            .begin_path()
+            .arc(c, c, r_head, 0.0, TAU)
+            .stroke_style(rim)
+            .line_width(0.65)
+            .stroke();
+
+        // 3. Recessed diagonal CNC Phillips cross slot.
+        let diag = r_slot * 0.707;
+        let slot_color = components::hexa(if dark { 0x070708e0 } else { 0x3b3b38c8 });
+        let slot_w = (d * 0.105).max(0.75);
+        p.begin_path()
+            .move_to(c - diag, c - diag)
+            .line_to(c + diag, c + diag)
+            .move_to(c + diag, c - diag)
+            .line_to(c - diag, c + diag)
+            .stroke_color(slot_color)
+            .line_width(slot_w)
+            .line_cap(LineCap::Round)
+            .stroke()
+    };
+
+    view()
+        .w(px(diameter))
+        .h(px(diameter))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(canvas(painter).w(px(diameter)).h(px(diameter)))
+}
+
+/// Crisp upward triangular `▲` pointer connecting a horizontal blade bottom to the recessed dark bay.
+pub fn rack_notch_up(width: f32, height: f32, bay_bg: Hsla, rim: Hsla) -> View {
+    let painter = move || {
+        let w = width.max(4.0);
+        let h = height.max(3.0);
+        let mid = w * 0.5;
+        let apex_y = 0.6;
+        Painter::new()
+            .begin_path()
+            .move_to(0.0, h)
+            .line_to(mid, apex_y)
+            .line_to(w, h)
+            .close_path()
+            .fill_color(bay_bg)
+            .fill()
+            .begin_path()
+            .move_to(0.0, h)
+            .line_to(mid, apex_y)
+            .line_to(w, h)
+            .stroke_color(rim)
+            .line_width(1.0)
+            .line_cap(LineCap::Round)
+            .stroke()
+    };
+
+    view()
+        .w(px(width))
+        .h(px(height))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(canvas(painter).w(px(width)).h(px(height)))
+}
+
+/// Crisp leftward triangular `◀` pointer connecting a vertical blade edge to the right pull-out dark bay.
+pub fn rack_notch_left(width: f32, height: f32, bay_bg: Hsla, rim: Hsla) -> View {
+    let painter = move || {
+        let w = width.max(3.0);
+        let h = height.max(4.0);
+        let mid_y = h * 0.5;
+        let apex_x = 0.6;
+        Painter::new()
+            .begin_path()
+            .move_to(w, 0.0)
+            .line_to(apex_x, mid_y)
+            .line_to(w, h)
+            .close_path()
+            .fill_color(bay_bg)
+            .fill()
+            .begin_path()
+            .move_to(w, 0.0)
+            .line_to(apex_x, mid_y)
+            .line_to(w, h)
+            .stroke_color(rim)
+            .line_width(1.0)
+            .line_cap(LineCap::Round)
+            .stroke()
+    };
+
+    view()
+        .w(px(width))
+        .h(px(height))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(canvas(painter).w(px(width)).h(px(height)))
+}
+
+/// Ultra-fine subtle micro-dot grid backplate texture for the `Field` recessed dark Project Bay.
+pub fn bay_perforated_backdrop() -> View {
+    let dims = signal((0.0f32, 0.0f32));
+    let painter = move || {
+        let dark = components::is_dark();
+        let (w, h) = dims.get();
+        let mut p = Painter::new();
+        if w <= 1.0 || h <= 1.0 {
+            return p;
+        }
+        let pitch = 12.0f32;
+        let dot_r = 0.65f32;
+        let dot_color = hsla(0.0, 0.0, 1.0, if dark { 0.045 } else { 0.055 });
+        let cols = ((w / pitch).ceil() as usize).min(220);
+        let rows = ((h / pitch).ceil() as usize).min(140);
+        for r in 0..rows {
+            let cy = pitch * 0.5 + r as f32 * pitch;
+            for c in 0..cols {
+                let cx = pitch * 0.5 + c as f32 * pitch;
+                p = p
+                    .begin_path()
+                    .arc(cx, cy, dot_r, 0.0, TAU)
+                    .fill_color(dot_color)
+                    .fill();
+            }
+        }
+        p
+    };
+
+    view()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .w_full()
+        .h_full()
+        .overflow_hidden()
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            let h = b.size.height.0;
+            let (pw, ph) = dims.get_untracked();
+            if (w - pw).abs() > 1.0 || (h - ph).abs() > 1.0 {
+                dims.set((w, h));
+            }
+        })
+        .child(canvas(painter).w_full().h_full())
+}
+
+/// Recessed machined bezel + glowing or dim LED lens for Rack blades and bays.
+pub fn rack_led(color: Hsla, lit: bool, diameter: f32) -> View {
+    let painter = move || {
+        let dark = components::is_dark();
+        let d = diameter.max(5.0);
+        let c = d * 0.5;
+        let r_bezel = d * 0.46;
+        let r_lens = d * 0.30;
+
+        let mut p = Painter::new();
+
+        // 1. Machined recessed bezel well + hairline top shadow / bottom catchlight.
+        p = p
+            .begin_path()
+            .arc(c, c, r_bezel, 0.0, TAU)
+            .fill_color(components::hex(if dark { 0x070709 } else { 0x20201e }))
+            .fill()
+            .begin_path()
+            .arc(c, c, r_bezel, 0.0, TAU)
+            .stroke_color(components::hexa(if dark { 0xffffff18 } else { 0x00000034 }))
+            .line_width(0.65)
+            .stroke();
+
+        if lit {
+            // 2. Soft phosphor halo inside the bezel well.
+            let halo = CanvasGradient::radial(
+                point(px(c), px(c)),
+                px(r_lens * 0.4),
+                point(px(c), px(c)),
+                px(r_bezel),
+            )
+            .add_color_stop(Percentage(0.0), hsla(color.h, color.s, color.l, 0.42))
+            .add_color_stop(Percentage(1.0), hsla(color.h, color.s, color.l, 0.0));
+            p = p
+                .begin_path()
+                .arc(c, c, r_bezel, 0.0, TAU)
+                .fill_style(halo)
+                .fill();
+
+            // 3. Domed glowing LED lens + crisp specular pinpoint.
+            let core = hsla(color.h, color.s, (color.l + 0.22).min(0.96), 1.0);
+            let lens_grad = CanvasGradient::radial(
+                point(px(c - r_lens * 0.25), px(c - r_lens * 0.25)),
+                px(0.2),
+                point(px(c), px(c)),
+                px(r_lens),
+            )
+            .add_color_stop(Percentage(0.0), core)
+            .add_color_stop(Percentage(1.0), color);
+            p = p
+                .begin_path()
+                .arc(c, c, r_lens, 0.0, TAU)
+                .fill_style(lens_grad)
+                .fill()
+                .begin_path()
+                .arc(
+                    c - r_lens * 0.26,
+                    c - r_lens * 0.26,
+                    (r_lens * 0.24).max(0.55),
+                    0.0,
+                    TAU,
+                )
+                .fill_color(hsla(0.0, 0.0, 1.0, 0.55))
+                .fill();
+        } else {
+            // Unlit smoked glass lens.
+            let dim_lens = hsla(
+                color.h,
+                color.s * 0.25,
+                if dark { 0.20 } else { 0.26 },
+                0.72,
+            );
+            p = p
+                .begin_path()
+                .arc(c, c, r_lens, 0.0, TAU)
+                .fill_color(dim_lens)
+                .fill();
+        }
+
+        p
+    };
+
+    view()
+        .w(px(diameter))
+        .h(px(diameter))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(canvas(painter).w(px(diameter)).h(px(diameter)))
+}

@@ -13,7 +13,10 @@
 use std::time::{Duration, Instant};
 
 use alan_agent_protocol::InputMode;
-use alan_gui::{client, discovery, model::RequestKind};
+use alan_gui::{
+    client, discovery,
+    model::{RequestKind, parse_submission_intent},
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -30,7 +33,11 @@ async fn main() -> anyhow::Result<()> {
     let before = if prompt == "-" {
         before.saturating_sub(2)
     } else {
-        session.submit(&agent, &prompt, InputMode::FollowUp).await?;
+        let (intent, body) =
+            parse_submission_intent(&prompt).map_err(|msg| anyhow::anyhow!(msg))?;
+        session
+            .submit(&agent, intent, &body, InputMode::FollowUp)
+            .await?;
         println!("submitted to {agent}/io/input");
         before
     };

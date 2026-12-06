@@ -9,12 +9,14 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use alan_agent_protocol::InputMode;
+use alan_agent_protocol::{InputIntent, InputMode};
 use tokio::sync::{Notify, mpsc};
 
 use crate::client::{Session, Snapshot, attach};
 use crate::discovery::Candidate;
-use crate::model::{FsEntry, FsPreview, Utf8Carry};
+use crate::model::{
+    FsEntry, FsPreview, MountChip, Utf8Carry, format_prompt_with_mounts, parse_submission_intent,
+};
 
 /// Debounce between an owner event and the re-read it triggers.
 const COALESCE: Duration = Duration::from_millis(120);
@@ -51,6 +53,7 @@ pub enum Intent {
         key: Key,
         body: String,
         steer: bool,
+        mounts: Vec<MountChip>,
     },
     Respond {
         key: Key,
@@ -107,6 +110,7 @@ pub enum Update {
     SubmitFailed {
         key: Key,
         body: String,
+        mounts: Vec<MountChip>,
         message: String,
     },
 }
@@ -174,18 +178,25 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                 };
                 if let Some((tx, _)) = sessions.get(&key) {
                     if let Err(err) = tx.send(other)
-                        && let Intent::Submit { key, body, .. } = err.0
+                        && let Intent::Submit {
+                            key, body, mounts, ..
+                        } = err.0
                     {
                         let _ = updates.send(Update::SubmitFailed {
                             key,
                             body,
+                            mounts,
                             message: "Attachment session ended; draft preserved".into(),
                         });
                     }
-                } else if let Intent::Submit { key, body, .. } = other {
+                } else if let Intent::Submit {
+                    key, body, mounts, ..
+                } = other
+                {
                     let _ = updates.send(Update::SubmitFailed {
                         key,
                         body,
+                        mounts,
                         message: "Instance not attached; draft preserved".into(),
                     });
                 }
@@ -392,7 +403,8 @@ async fn refresh_loop(
                     }
                     other => {
                         let queue_paused = last.as_ref().is_some_and(|s| s.queue_paused);
-                        let update = execute(session, agent, queue_paused, other).await;
+                        let root_agent = last.as_ref().map(|s| s.root_agent.as_str());
+                        let update = execute(session, agent, root_agent, queue_paused, other).await;
                         let _ = updates.send(update);
                     }
                 }
@@ -401,15 +413,122 @@ async fn refresh_loop(
     }
 }
 
-async fn execute(session: &Session, agent: &str, queue_paused: bool, command: Intent) -> Update {
+pub(crate) fn validate_mount_target(
+    agent: &str,
+    root_agent: Option<&str>,
+    mounts: &[MountChip],
+) -> Option<String> {
+    if mounts.is_empty() {
+        return None;
+    }
+    let Some(root) = root_agent.filter(|r| !r.is_empty()) else {
+        return Some("Root Agent unavailable; cannot verify Host Mount target".into());
+    };
+    if agent != root {
+        Some(format!(
+            "Host mounts apply to Root ({root}); switch to Root before mounting"
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn prepare_submission_payload(
+    raw_body: &str,
+    steer: bool,
+    resolved_mounts: &[MountChip],
+) -> Result<(InputIntent, InputMode, String), &'static str> {
+    let (intent, parsed_body) = parse_submission_intent(raw_body)?;
+    let mode = if steer && intent != InputIntent::Command {
+        InputMode::Steer
+    } else {
+        InputMode::FollowUp
+    };
+    let effective_body = if intent == InputIntent::Command {
+        parsed_body
+    } else {
+        format_prompt_with_mounts(&parsed_body, resolved_mounts)
+    };
+    Ok((intent, mode, effective_body))
+}
+
+async fn execute(
+    session: &Session,
+    agent: &str,
+    root_agent: Option<&str>,
+    queue_paused: bool,
+    command: Intent,
+) -> Update {
     match command {
-        Intent::Submit { key, body, steer } => {
-            let mode = if steer {
-                InputMode::Steer
+        Intent::Submit {
+            key,
+            body,
+            steer,
+            mounts,
+        } => {
+            if let Err(msg) = parse_submission_intent(&body) {
+                return Update::SubmitFailed {
+                    key,
+                    body,
+                    mounts,
+                    message: msg.into(),
+                };
+            }
+            let resolved_root = if !mounts.is_empty() && root_agent.is_none() {
+                session.root_agent().await.ok()
             } else {
-                InputMode::FollowUp
+                None
             };
-            match session.submit(agent, &body, mode).await {
+            let effective_root = root_agent.or(resolved_root.as_deref());
+            if let Some(message) = validate_mount_target(agent, effective_root, &mounts) {
+                return Update::SubmitFailed {
+                    key,
+                    body,
+                    mounts,
+                    message,
+                };
+            }
+            let mut resolved_mounts = Vec::with_capacity(mounts.len());
+            for chip in &mounts {
+                if let (Some(grant_id), Some(ns_path)) = (&chip.grant_id, &chip.namespace_path)
+                    && session
+                        .has_active_grant(grant_id, ns_path, chip.read_write)
+                        .await
+                {
+                    resolved_mounts.push(
+                        MountChip::new(chip.path.clone(), chip.read_write)
+                            .with_grant(grant_id.clone(), ns_path.clone()),
+                    );
+                    continue;
+                }
+                match session.mount_host_path(&chip.path, chip.read_write).await {
+                    Ok(grant_ref) => resolved_mounts.push(
+                        MountChip::new(chip.path.clone(), chip.read_write)
+                            .with_grant(grant_ref.grant_id, grant_ref.namespace_path),
+                    ),
+                    Err(err) => {
+                        return Update::SubmitFailed {
+                            key,
+                            body,
+                            mounts,
+                            message: format!("Host mount failed: {err:#}"),
+                        };
+                    }
+                }
+            }
+            let (intent, mode, effective_body) =
+                match prepare_submission_payload(&body, steer, &resolved_mounts) {
+                    Ok(payload) => payload,
+                    Err(msg) => {
+                        return Update::SubmitFailed {
+                            key,
+                            body,
+                            mounts,
+                            message: msg.into(),
+                        };
+                    }
+                };
+            match session.submit(agent, intent, &effective_body, mode).await {
                 Ok(()) => {
                     if queue_paused {
                         let _ = session.continue_queue(agent).await;
@@ -423,6 +542,7 @@ async fn execute(session: &Session, agent: &str, queue_paused: bool, command: In
                 Err(err) => Update::SubmitFailed {
                     key,
                     body,
+                    mounts,
                     message: format!("{err:#}"),
                 },
             }
@@ -551,5 +671,63 @@ async fn output_tail(
         {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn validate_mount_target_restricts_mounts_to_root_agent() {
+        let chips = vec![MountChip::new(PathBuf::from("/tmp/docs"), false)];
+        assert_eq!(
+            validate_mount_target("/agent/1", Some("/agent/1"), &chips),
+            None
+        );
+        assert_eq!(
+            validate_mount_target("/agent/2", Some("/agent/1"), &[]),
+            None
+        );
+        assert_eq!(validate_mount_target("/agent/2", None, &[]), None);
+        let missing_root = validate_mount_target("/agent/2", None, &chips)
+            .expect("missing root must fail closed when mounts exist");
+        assert!(missing_root.contains("Root Agent unavailable"));
+        let msg = validate_mount_target("/agent/2", Some("/agent/1"), &chips)
+            .expect("subagent mount submission must be rejected");
+        assert!(msg.contains("Root (/agent/1)"));
+    }
+
+    #[test]
+    fn prepare_submission_payload_routes_prefixes_and_keeps_commands_clean() {
+        let mounts = vec![
+            MountChip::new(PathBuf::from("/tmp/docs"), false)
+                .with_grant("grant-1".into(), "/mnt/project-request-1".into()),
+        ];
+
+        assert_eq!(
+            prepare_submission_payload("!pwd", false, &[]),
+            Ok((InputIntent::Command, InputMode::FollowUp, "pwd".into()))
+        );
+        // Command submissions never append the natural-language mount footer and stay FollowUp.
+        assert_eq!(
+            prepare_submission_payload("  !pwd", true, &mounts),
+            Ok((InputIntent::Command, InputMode::FollowUp, "pwd".into()))
+        );
+        // ForceAgent strips `:` and includes resolved mount paths.
+        let (intent, mode, body) =
+            prepare_submission_payload(":force", true, &mounts).expect("force agent");
+        assert_eq!(intent, InputIntent::ForceAgent);
+        assert_eq!(mode, InputMode::Steer);
+        assert!(body.starts_with("force\n\n[Mounted namespace paths]\n"));
+        // Normal agent prompt keeps text and attaches mount paths.
+        let (intent, mode, body) =
+            prepare_submission_payload("check repo", false, &mounts).expect("normal agent");
+        assert_eq!(intent, InputIntent::Agent);
+        assert_eq!(mode, InputMode::FollowUp);
+        assert!(body.starts_with("check repo\n\n[Mounted namespace paths]\n"));
+        // Empty command is rejected cleanly.
+        assert!(prepare_submission_payload("! ", false, &mounts).is_err());
     }
 }

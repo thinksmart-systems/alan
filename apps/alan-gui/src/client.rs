@@ -5,34 +5,41 @@
 //! (`io/input`, `machine/ctl`, `requests/<id>/response`). There is no private
 //! RPC, no cache on disk and no direct Host or System Store file access.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use alan_agent_protocol::{InputIntent, InputMode, UserInputRecord};
 use alan_ap::{ErrorCode, FileKind, ImportedFileServer, InProcessTransport};
 use alan_shell::Shell;
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Deserialize;
 use serde_json::Value;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::discovery::{Candidate, HOST_DIR, parse_status};
 use crate::model::{
     ActionReceipt, Activity, BranchInfo, Budget, FsEntry, FsPreview, MAX_ACTIONS, MAX_MESSAGES,
-    Message, PendingRequest, PlanStep, ProcessNode, RouteEdge, RuntimeNotice, TapeFrame, Usage,
+    Message, MountedGrantRef, PendingRequest, PlanStep, ProcessNode, RouteEdge, RuntimeNotice,
+    TapeFrame, TurnTelemetry, Usage, build_turn_telemetry, grant_record_matches,
     parse_branch_record, parse_budget, parse_notice, parse_plan, parse_route_log, parse_tape,
-    parse_tape_frames, parse_usage,
+    parse_tape_frames, parse_usage, tag_current_turn_actions,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ROOT_PID_PATH: &str = "/mnt/service-manager/units/root-agent/pid";
 const MAX_REQUESTS: usize = 32;
+const MAX_LOCAL_RESPONSE_BYTES: usize = 64 * 1024;
+static OP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// A live aP session bound to one Host boot.
 #[derive(Clone)]
 pub struct Session {
     pub shell: Shell,
     pub boot_id: String,
+    pub runtime_dir: PathBuf,
 }
 
 /// Connect with the same handshake and identity checks as the CLI.
@@ -64,10 +71,62 @@ pub async fn attach(candidate: &Candidate) -> Result<Session> {
         Ok(Session {
             shell,
             boot_id: status.boot_id,
+            runtime_dir: candidate.runtime_dir.clone(),
         })
     })
     .await
     .context("timed out attaching")?
+}
+
+fn fresh_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    let read_ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .is_ok();
+    if !read_ok {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = OP_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+        let combined = nanos ^ (seq << 64) ^ (std::process::id() as u128);
+        bytes = combined.to_le_bytes();
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+#[derive(Deserialize)]
+struct LocalMountResponse {
+    operation_id: Option<String>,
+    boot_id: String,
+    grant: Option<HostGrantDto>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HostGrantDto {
+    id: String,
+    namespace_path: String,
 }
 
 async fn text(shell: &Shell, path: &str) -> Result<String> {
@@ -102,6 +161,7 @@ impl Session {
             .await
             .unwrap_or_else(|_| agent.to_string());
         let sh = &self.shell;
+        let events = sh.cat(&format!("{agent}/events")).await.unwrap_or_default();
         let tape = sh
             .cat(&format!("{agent}/machine/tape"))
             .await
@@ -138,23 +198,41 @@ impl Session {
         let routes = self.routes().await;
         let branches = self.branches().await;
         let llm_summary = self.llm_summary().await;
+        let messages = parse_tape(&tape, MAX_MESSAGES);
+        let tape_frames = parse_tape_frames(&tape, MAX_MESSAGES);
+        let mut actions = self.actions(agent).await;
+        tag_current_turn_actions(&mut actions, &tape, &events);
+        let requests = self.pending_requests(agent).await;
+        let plan = parse_plan(&sh.cat(&ui("plan")).await.unwrap_or_default());
+        let usage = parse_usage(&sh.cat(&ui("usage")).await.unwrap_or_default());
+        let budget = parse_budget(&sh.cat(&ui("budget")).await.unwrap_or_default());
+        let grants = self.grants().await;
+        let telemetry = build_turn_telemetry(
+            usage.as_ref(),
+            budget.as_ref(),
+            &tape_frames,
+            &actions,
+            &branches,
+            &grants,
+        );
         Ok(Snapshot {
             root_agent,
             agent: agent.to_string(),
             activity,
             output_offset,
-            messages: parse_tape(&tape, MAX_MESSAGES),
-            tape_frames: parse_tape_frames(&tape, MAX_MESSAGES),
-            actions: self.actions(agent).await,
-            requests: self.pending_requests(agent).await,
-            plan: parse_plan(&sh.cat(&ui("plan")).await.unwrap_or_default()),
-            usage: parse_usage(&sh.cat(&ui("usage")).await.unwrap_or_default()),
-            budget: parse_budget(&sh.cat(&ui("budget")).await.unwrap_or_default()),
+            messages,
+            tape_frames,
+            actions,
+            requests,
+            plan,
+            usage,
+            budget,
+            telemetry,
             queue_pending,
             queue_paused,
             housekeeping,
             notice,
-            grants: self.grants().await,
+            grants,
             processes,
             routes,
             branches,
@@ -232,18 +310,33 @@ impl Session {
     }
 
     async fn branches(&self) -> Vec<BranchInfo> {
-        let Ok(entries) = self.shell.ls("/mnt/branch/branches").await else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
-        for id in entries
-            .iter()
-            .map(|e| e.trim())
-            .filter(|e| !e.is_empty())
-            .take(16)
-        {
-            if let Ok(bytes) = self.shell.cat(&format!("/mnt/branch/branches/{id}")).await {
-                out.push(parse_branch_record(id, &bytes));
+        if let Ok(entries) = self.shell.ls("/mnt/branch/branches").await {
+            for id in entries
+                .iter()
+                .map(|e| e.trim())
+                .filter(|e| !e.is_empty())
+                .take(16)
+            {
+                if let Ok(bytes) = self.shell.cat(&format!("/mnt/branch/branches/{id}")).await {
+                    out.push(parse_branch_record(id, &bytes));
+                }
+            }
+        }
+        if let Ok(selected_bytes) = self.shell.cat("/mnt/branch/selected").await {
+            let selected = parse_branch_record("selected", &selected_bytes);
+            if let Some(existing) = out.iter_mut().find(|b| b.name == selected.name) {
+                if existing.diff_summary.is_none() {
+                    existing.diff_summary = selected.diff_summary;
+                    existing.changed_files = selected.changed_files;
+                    existing.diff_lines = selected.diff_lines;
+                }
+                if existing.checks_summary.is_none() {
+                    existing.checks_summary = selected.checks_summary;
+                }
+                existing.status = "selected".into();
+            } else if selected.status != "unknown" || selected.diff_summary.is_some() {
+                out.push(selected);
             }
         }
         out
@@ -436,9 +529,84 @@ impl Session {
         ids
     }
 
-    /// Submit one prompt exactly as the terminal composer does.
-    pub async fn submit(&self, agent: &str, body: &str, mode: InputMode) -> Result<()> {
-        let record = UserInputRecord::new(InputIntent::Agent, mode, body);
+    pub async fn has_active_grant(
+        &self,
+        grant_id: &str,
+        namespace_path: &str,
+        read_write: bool,
+    ) -> bool {
+        let path = format!("/mnt/host-mount/grants/{grant_id}/record");
+        let Ok(bytes) = self.shell.cat(&path).await else {
+            return false;
+        };
+        grant_record_matches(&bytes, namespace_path, read_write)
+    }
+
+    /// Submit an explicit Host directory mount through Host Mount Service, returning
+    /// only the opaque `/mnt/...` namespace grant reference (never raw Host paths).
+    pub async fn mount_host_path(
+        &self,
+        host_path: &Path,
+        read_write: bool,
+    ) -> Result<MountedGrantRef> {
+        let op_id = fresh_uuid_v4();
+        let req = serde_json::json!({
+            "op": "mount_project",
+            "operation_id": op_id,
+            "expected_boot": self.boot_id,
+            "host_path": host_path,
+            "access": if read_write { "read_write" } else { "read_only" },
+        });
+        let req_bytes = serde_json::to_vec(&req)?;
+        let sock_path = self.runtime_dir.join(HOST_DIR).join("namespace.ap.sock");
+        let resp: LocalMountResponse = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let mut stream = UnixStream::connect(&sock_path)
+                .await
+                .context("connect to Host socket for mount")?;
+            stream.write_u32(req_bytes.len() as u32).await?;
+            stream.write_all(&req_bytes).await?;
+            let len = stream.read_u32().await? as usize;
+            ensure!(
+                len <= MAX_LOCAL_RESPONSE_BYTES,
+                "Host mount response too large"
+            );
+            let mut buf = vec![0u8; len];
+            stream.read_exact(&mut buf).await?;
+            serde_json::from_slice(&buf).context("decode Host mount response")
+        })
+        .await
+        .context("timed out waiting for Host Mount Service")??;
+
+        ensure!(
+            resp.boot_id == self.boot_id && resp.operation_id.as_deref() == Some(op_id.as_str()),
+            "Host mount response belongs to another boot or operation"
+        );
+        if let Some(err) = resp.error {
+            bail!("{err}");
+        }
+        let grant = resp
+            .grant
+            .context("Host Mount Service returned no grant record")?;
+        ensure!(
+            grant.namespace_path.starts_with("/mnt/"),
+            "Host mount returned non-namespace path"
+        );
+        Ok(MountedGrantRef {
+            grant_id: grant.id,
+            namespace_path: grant.namespace_path,
+            read_write,
+        })
+    }
+
+    /// Submit one prompt or explicit command exactly as the terminal composer does.
+    pub async fn submit(
+        &self,
+        agent: &str,
+        intent: InputIntent,
+        body: &str,
+        mode: InputMode,
+    ) -> Result<()> {
+        let record = UserInputRecord::new(intent, mode, body);
         let payload = record.encode_payload()?;
         self.write(&format!("{agent}/io/input"), &payload).await
     }
@@ -494,6 +662,7 @@ pub struct Snapshot {
     pub plan: Vec<PlanStep>,
     pub usage: Option<Usage>,
     pub budget: Option<Budget>,
+    pub telemetry: TurnTelemetry,
     pub queue_pending: usize,
     pub queue_paused: bool,
     pub housekeeping: bool,

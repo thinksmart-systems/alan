@@ -1,22 +1,28 @@
-//! Main pane: one focused session. Reading column in the middle, decisions
-//! inline right above the composer, evidence one click away.
+//! Main pane: Root-First unified stage, quiet Project Bay trigger,
+//! clean narrative with collapsed Action Summaries, Inline Process Receipts,
+//! structured Handoff Receipt Cards with honest telemetry, and keyboard-first Composer.
+
+use std::path::{Path, PathBuf};
 
 use nsh_base::{MarkdownOptions, text_view};
+use nsh_core::element::desktop::cancel_quit_request;
 use nsh_core::element::{ImageSrc, input};
+use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::avatar::{self, AvatarRole};
+use crate::cli_bridge::{InboxDigestDto, WorkstreamDto};
 use crate::components::{
     BtnSize, MONO, Tone, body, button, button_sized, caption, card, column, floating, hairline,
-    ink, mono, path, primary_fg, raised, row, section, segment, segmented_bar, small, status,
-    sunken,
+    ink, kbd, mono, path, primary_fg, raised, row, section, small, status, sunken,
 };
 use crate::hardware::{self, TransportKind};
 use crate::model::{
-    ActionReceipt, Activity, Message, PlanStep, RequestKind, Role, content_hash, is_reject,
-    option_label, plan_glyph,
+    ActionReceipt, Activity, BranchInfo, IsolationBacking, Message, MountChip, PlanStep,
+    RequestKind, Role, TurnTelemetry, compact_cost, compact_ms, compact_tokens, content_hash,
+    is_passing_branch_check, is_reject, option_label, plan_glyph,
 };
-use crate::state::{Attention, Link, StageTab, Store};
+use crate::state::{Attention, DrawerTab, Instance, Link, StageTab, Store, preview};
 use crate::{tactile, tape_view};
 
 const READING: f32 = 880.0;
@@ -24,31 +30,27 @@ const READING: f32 = 880.0;
 pub fn render(store: Store) -> View {
     let has_focus = move || store.focused().is_some();
     let has_project = move || store.focused_project().is_some();
-    let show_dock = move || {
-        (has_focus() && store.stage_tab.get() == StageTab::Conversation)
-            || (!has_focus() && has_project())
-    };
+    let has_target = move || has_focus() || has_project();
+    let show_dock = move || has_target() && store.stage_tab.get() == StageTab::Conversation;
+
     view()
         .flex()
         .flex_col()
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
+        .child(when(move || !has_target(), move || empty_state(store)))
         .child(when(
-            move || !has_focus() && !has_project(),
-            move || empty_state(store),
+            move || has_target() && store.stage_tab.get() == StageTab::Conversation,
+            move || stage_conversation(store),
         ))
         .child(when(
-            move || !has_focus() && has_project(),
-            move || sleeping_project_stage(store),
-        ))
-        .child(when(
-            move || has_focus() && store.stage_tab.get() == StageTab::Conversation,
-            move || conversation(store),
-        ))
-        .child(when(
-            move || has_focus() && store.stage_tab.get() == StageTab::Tape,
+            move || has_target() && store.stage_tab.get() == StageTab::Tape,
             move || tape_view::render(store),
+        ))
+        .child(when(
+            move || has_target() && store.stage_tab.get() == StageTab::Changes,
+            move || crate::changes_view::render(store),
         ))
         .child(when(show_dock, move || dock(store)))
 }
@@ -130,7 +132,7 @@ fn empty_state(store: Store) -> View {
                     store.scan()
                 }))
                 .child(button("How it works", Tone::Quiet, move || {
-                    store.xray_open.update(|open| *open = !*open)
+                    store.toggle_drawer()
                 })),
         )
         .child(caption(
@@ -138,330 +140,7 @@ fn empty_state(store: Store) -> View {
         ))
 }
 
-fn sleeping_project_stage(store: Store) -> View {
-    let ws_name = signal(String::new());
-    let ws_scope = signal(String::new());
-    let ws_persist = signal("persistent");
-    let ws_write_mode = signal("read-only");
-
-    let submit_ws = move || {
-        if store.cli_busy.get_untracked() {
-            return;
-        }
-        let Some(p) = store.focused_project() else {
-            return;
-        };
-        let name = ws_name.get_untracked();
-        let scope = ws_scope.get_untracked();
-        if name.trim().is_empty() || scope.trim().is_empty() {
-            store
-                .toast
-                .set(Some(("Enter workstream name and scope".into(), false)));
-            return;
-        }
-        let submitted_name = name.clone();
-        let submitted_scope = scope.clone();
-        store.create_workstream(
-            p.canonical_root_path,
-            name,
-            scope,
-            ws_persist.get_untracked().to_string(),
-            ws_write_mode.get_untracked().to_string(),
-            move || {
-                if ws_name.get_untracked() == submitted_name {
-                    ws_name.set(String::new());
-                }
-                if ws_scope.get_untracked() == submitted_scope {
-                    ws_scope.set(String::new());
-                }
-            },
-        );
-    };
-
-    let streams_for_project = move || {
-        store
-            .focused_project()
-            .map(|p| {
-                let dir = p.canonical_root_path.clone();
-                p.streams
-                    .into_iter()
-                    .map(|s| (dir.clone(), s))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
-
-    let content = column()
-        .gap(px(14.0))
-        .py(px(26.0))
-        .child(
-            row()
-                .gap(px(12.0))
-                .child(each(
-                    move || {
-                        store
-                            .focused_project()
-                            .map(|p| vec![p.project_key])
-                            .unwrap_or_default()
-                    },
-                    Clone::clone,
-                    move |pk, _| {
-                        let seed = format!("root:{}", pk.get());
-                        avatar::agent_avatar(seed, AvatarRole::Root, || "sleeping".into(), 28.0)
-                    },
-                ))
-                .child(
-                    column()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .gap(px(4.0))
-                        .child(
-                            text(move || {
-                                store
-                                    .focused_project()
-                                    .map(|p| p.display_name())
-                                    .unwrap_or_default()
-                            })
-                            .text_size(px(24.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .letter_spacing(px(-0.45))
-                            .line_height(px(29.0))
-                            .text_color(ink::text()),
-                        )
-                        .child(path(move || {
-                            store
-                                .focused_project()
-                                .map(|p| p.canonical_root_path.display().to_string())
-                                .unwrap_or_default()
-                        })),
-                )
-                .child(
-                    button_sized("Start Project", Tone::Primary, BtnSize::Sm, move || {
-                        store.wake_selected_project()
-                    })
-                    .gap(px(6.0))
-                    .child(hardware::transport_symbol(
-                        TransportKind::Play,
-                        primary_fg(),
-                        9.5,
-                    )),
-                ),
-        )
-        .child(hairline())
-        .child(
-            row()
-                .gap(px(12.0))
-                .child(
-                    caption(move || {
-                        store
-                            .focused_project()
-                            .map(|p| {
-                                let ws = p.streams.len();
-                                let ws_word = if ws == 1 {
-                                    "workstream"
-                                } else {
-                                    "workstreams"
-                                };
-                                format!(
-                                    "{ws} {ws_word} · {} unread — Start Project or send below to wake Root.",
-                                    p.unread_inbox_count
-                                )
-                            })
-                            .unwrap_or_default()
-                    })
-                    .tabular_nums(),
-                )
-                .child(view().flex_1())
-                .child(button_sized(
-                    move || {
-                        if store.workstream_form_open.get() {
-                            "Cancel"
-                        } else {
-                            "+ Workstream"
-                        }
-                    },
-                    Tone::Plain,
-                    BtnSize::Xs,
-                    move || store.workstream_form_open.update(|open| *open = !*open),
-                )),
-        )
-        .child(when(
-            move || store.workstream_form_open.get() && store.focused_project().is_some(),
-            move || {
-                card()
-                    .p(px(12.0))
-                    .gap(px(8.0))
-                    .child(
-                        row()
-                            .gap(px(8.0))
-                            .child(
-                                view()
-                                    .w(px(200.0))
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .border_1()
-                                    .border_color(ink::line())
-                                    .bg(ink::well())
-                                    .child(
-                                        input()
-                                            .placeholder("name (e.g. api-refactor)")
-                                            .caret_color(ink::klein())
-                                            .value(move || ws_name.get())
-                                            .on_change(move |v: &str| ws_name.set(v.to_string())),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .border_1()
-                                    .border_color(ink::line())
-                                    .bg(ink::well())
-                                    .child(
-                                        input()
-                                            .placeholder("goal or scope summary")
-                                            .caret_color(ink::klein())
-                                            .value(move || ws_scope.get())
-                                            .on_change(move |v: &str| ws_scope.set(v.to_string()))
-                                            .on_submit(move |_: &str| submit_ws()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap(px(8.0))
-                            .child(
-                                segmented_bar()
-                                    .child(segment(
-                                        "Persistent",
-                                        move || ws_persist.get() == "persistent",
-                                        move || ws_persist.set("persistent"),
-                                    ))
-                                    .child(segment(
-                                        "One-off",
-                                        move || ws_persist.get() == "one-off",
-                                        move || ws_persist.set("one-off"),
-                                    )),
-                            )
-                            .child(
-                                segmented_bar()
-                                    .child(segment(
-                                        "Read-only",
-                                        move || ws_write_mode.get() == "read-only",
-                                        move || ws_write_mode.set("read-only"),
-                                    ))
-                                    .child(segment(
-                                        "Shared",
-                                        move || ws_write_mode.get() == "shared-queue",
-                                        move || ws_write_mode.set("shared-queue"),
-                                    ))
-                                    .child(segment(
-                                        "Worktree",
-                                        move || ws_write_mode.get() == "worktree",
-                                        move || ws_write_mode.set("worktree"),
-                                    )),
-                            )
-                            .child(view().flex_1())
-                            .child(button_sized(
-                                "Create",
-                                Tone::Primary,
-                                BtnSize::Xs,
-                                submit_ws,
-                            )),
-                    )
-            },
-        ))
-        .child(when(
-            move || {
-                store
-                    .focused_project()
-                    .is_some_and(|p| !p.streams.is_empty())
-            },
-            move || {
-                card()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .gap(px(0.0))
-                    .child(view().pb(px(6.0)).child(section("Workstreams")))
-                    .child(each(
-                        streams_for_project,
-                        |(dir, s)| (dir.clone(), s.name.clone(), s.state.clone(), s.write_mode.clone()),
-                        move |item, idx| {
-                            let (dir, s) = item.get();
-                            let archive_dir = dir.clone();
-                            let archive_name = s.name.clone();
-                            let av_seed = s.name.clone();
-                            let av_state = s.state.clone();
-                            let meta = s.summary_meta();
-                            column()
-                                .gap(px(0.0))
-                                .child(when(move || idx.get() > 0, hairline))
-                                .child(
-                                    row()
-                                        .items_start()
-                                        .gap(px(12.0))
-                                        .py(px(10.0))
-                                        .child(
-                                            view().pt(px(2.0)).child(avatar::agent_avatar(
-                                                av_seed,
-                                                AvatarRole::Worker,
-                                                move || av_state.clone(),
-                                                24.0,
-                                            )),
-                                        )
-                                        .child(
-                                            column()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .gap(px(3.5))
-                                                .child(
-                                                    row()
-                                                        .gap(px(8.0))
-                                                        .child(
-                                                            body(s.name.clone())
-                                                                .font_weight(FontWeight::MEDIUM),
-                                                        )
-                                                        .child(
-                                                            text(meta)
-                                                                .font_family(MONO)
-                                                                .tabular_nums()
-                                                                .text_size(px(10.5))
-                                                                .text_color(ink::faint()),
-                                                        )
-                                                        .child(view().flex_1())
-                                                        .child(status(move || s.state.clone()))
-                                                        .child(button_sized(
-                                                            "Archive",
-                                                            Tone::Quiet,
-                                                            BtnSize::Xs,
-                                                            move || {
-                                                                store.archive_workstream(
-                                                                    archive_dir.clone(),
-                                                                    archive_name.clone(),
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(small(s.scope.clone())),
-                                        ),
-                                )
-                        },
-                    ))
-            },
-        ));
-
-    view()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .child(scroll().flex_1().min_h(px(0.0)).child(reading(content)))
-}
-
-fn conversation(store: Store) -> View {
+fn stage_conversation(store: Store) -> View {
     let end = element_ref();
     let at_bottom = signal(true);
     let last_seen = std::rc::Rc::new(std::cell::RefCell::new(
@@ -494,6 +173,10 @@ fn conversation(store: Store) -> View {
             end.scroll_to_end(false);
         }
     });
+
+    let has_focus = move || store.focused().is_some();
+    let has_project = move || store.focused_project().is_some();
+
     view().flex().flex_col().flex_1().min_h(px(0.0)).child(
         scroll()
             .element_ref(&end)
@@ -508,104 +191,439 @@ fn conversation(store: Store) -> View {
                 column()
                     .gap(px(14.0))
                     .py(px(18.0))
-                    .child(focused_agent_strip(store))
-                    .child(lost_banner(store))
-                    .child(notice_banner(store))
-                    .child(plan(store))
-                    .child(process_receipts(store))
-                    .child(transcript(store)),
+                    .child(stage_header(store))
+                    .child(when(
+                        move || !has_focus() && has_project(),
+                        move || project_brief(store),
+                    ))
+                    .child(when(has_focus, move || {
+                        column()
+                            .gap(px(14.0))
+                            .child(lost_banner(store))
+                            .child(notice_banner(store))
+                            .child(plan(store))
+                            .child(process_receipts(store))
+                            .child(transcript(store))
+                            .child(handoff_receipt(store))
+                    })),
             )),
     )
 }
 
-fn focused_agent_strip(store: Store) -> View {
-    view().child(each(
+fn normalize_isolation_badge(raw: &str) -> String {
+    match IsolationBacking::parse(raw) {
+        Some(IsolationBacking::Cow) => "CoW".into(),
+        Some(IsolationBacking::GitWorktree) => "CoW · git-worktree".into(),
+        Some(IsolationBacking::Shared) => "Shared".into(),
+        Some(IsolationBacking::ReadOnly) => "RO".into(),
+        None => raw.trim().to_string(),
+    }
+}
+
+fn stage_header(store: Store) -> View {
+    let breadcrumb_row = view().child(each(
         move || {
-            store
-                .focused()
-                .map(|i| {
-                    vec![(
-                        i.key().to_string(),
-                        i.agent_path(),
-                        i.snap.root_agent.clone(),
-                    )]
-                })
-                .unwrap_or_default()
+            if let Some(i) = store.focused() {
+                let project_label = store
+                    .focused_project()
+                    .map(|p| p.display_name())
+                    .unwrap_or_else(|| i.label());
+                vec![(
+                    i.key().to_string(),
+                    project_label,
+                    i.agent_path(),
+                    i.snap.root_agent.clone(),
+                    i.is_tty(),
+                    false,
+                )]
+            } else if let Some(p) = store.focused_project() {
+                vec![(
+                    p.project_key.clone(),
+                    p.display_name(),
+                    "/agent/root".to_string(),
+                    "/agent/root".to_string(),
+                    false,
+                    true,
+                )]
+            } else {
+                Vec::new()
+            }
         },
         Clone::clone,
         move |item, _| {
-            let (_, agent_path, root_agent) = item.get();
-            let is_root = root_agent.is_empty() || agent_path == root_agent;
-            let role = if is_root {
-                AvatarRole::Root
-            } else {
+            let (key_or_pk, project_label, agent_path, root_agent, is_tty, is_idle_project) =
+                item.get();
+            let in_child = !is_idle_project && !root_agent.is_empty() && agent_path != root_agent;
+            let role = if in_child {
                 AvatarRole::Worker
-            };
-            let title = if is_root {
-                "Root".to_string()
             } else {
-                store
-                    .focused()
-                    .and_then(|i| {
-                        i.snap
-                            .processes
-                            .into_iter()
-                            .find(|p| p.agent_path == agent_path)
-                            .map(|p| format!("#{} {}", p.pid, p.title))
-                    })
-                    .unwrap_or_else(|| agent_path.clone())
+                AvatarRole::Root
             };
-            let seed = if is_root {
-                format!(
-                    "root:{}",
-                    store.focused().map(|i| i.label()).unwrap_or_default()
-                )
-            } else {
+            let seed = if in_child {
                 agent_path.clone()
+            } else {
+                format!("root:{project_label}")
             };
-            column()
-                .gap(px(10.0))
+            let pid_label = agent_path.rsplit('/').next().unwrap_or("agent").to_string();
+            let child_isolation = if in_child {
+                store.focused().and_then(|i| {
+                    let proc_iso = i
+                        .snap
+                        .processes
+                        .iter()
+                        .find(|p| p.agent_path == agent_path)
+                        .map(|p| p.isolation.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(normalize_isolation_badge);
+                    proc_iso.or_else(|| i.snap.telemetry.isolation.map(|b| b.label().to_string()))
+                })
+            } else {
+                None
+            };
+            let return_key = key_or_pk.clone();
+            let return_root = root_agent.clone();
+            let return_key_btn = key_or_pk.clone();
+            let return_root_btn = root_agent.clone();
+
+            let mut crumb = row()
+                .gap(px(6.0))
+                .child(avatar::agent_avatar(
+                    seed,
+                    role,
+                    move || {
+                        if let Some(i) = store.focused() {
+                            i.state_text()
+                        } else if store.is_starting_selected_project() {
+                            "attaching".into()
+                        } else {
+                            "idle".into()
+                        }
+                    },
+                    24.0,
+                ))
                 .child(
-                    row()
-                        .gap(px(10.0))
-                        .child(avatar::agent_avatar(
-                            seed,
-                            role,
-                            move || {
-                                store
-                                    .focused()
-                                    .map(|i| i.state_text())
-                                    .unwrap_or_else(|| "idle".into())
-                            },
-                            22.0,
-                        ))
-                        .child(body(title).font_weight(FontWeight::MEDIUM))
-                        .child(path(agent_path))
-                        .child(view().flex_1())
-                        .child(status(move || {
-                            store
-                                .focused()
-                                .map(|i| i.state_text())
-                                .unwrap_or_else(|| "idle".into())
-                        })),
+                    text(project_label)
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink::text()),
                 )
-                .child(hairline())
+                .child(caption("/"));
+
+            if in_child {
+                crumb = crumb
+                    .child(button_sized("Root", Tone::Quiet, BtnSize::Xs, move || {
+                        store.focus_agent(&return_key, return_root.clone());
+                    }))
+                    .child(caption("▸"))
+                    .child(mono(match &child_isolation {
+                        Some(iso) if !iso.is_empty() => format!("#{pid_label} · {iso}"),
+                        _ => format!("#{pid_label}"),
+                    }))
+                    .child(button_sized(
+                        "← Root",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || {
+                            store.focus_agent(&return_key_btn, return_root_btn.clone());
+                        },
+                    ));
+            } else {
+                crumb = crumb
+                    .child(body("Root").font_weight(FontWeight::SEMIBOLD))
+                    .child(path(agent_path));
+            }
+
+            if is_tty {
+                crumb = crumb.child(tag_pill("tty", ink::muted(), ink::well()));
+            }
+
+            crumb
+                .child(view().flex_1())
+                .child(when(
+                    move || store.focused_project().is_some(),
+                    move || {
+                        button_sized(
+                            move || {
+                                let n = store
+                                    .focused_project()
+                                    .map(|p| {
+                                        p.streams.iter().filter(|s| s.state != "archived").count()
+                                    })
+                                    .unwrap_or(0);
+                                format!("Bay · {n} WS (⌘E)")
+                            },
+                            Tone::Quiet,
+                            BtnSize::Xs,
+                            move || store.toggle_rack_bay(),
+                        )
+                        .rounded(px(11.0))
+                        .border_color(ink::line())
+                    },
+                ))
+                .child(status(move || {
+                    if let Some(i) = store.focused() {
+                        i.state_text()
+                    } else if store.is_starting_selected_project() {
+                        "starting…".into()
+                    } else {
+                        "idle".into()
+                    }
+                }))
         },
-    ))
+    ));
+
+    column()
+        .gap(px(10.0))
+        .child(breadcrumb_row)
+        .child(hairline())
 }
 
-/// Flush hairline Process Receipts when child Agent Processes exist.
+fn tag_pill(label: impl IntoReactive<SharedString>, fg: Hsla, bg: Hsla) -> View {
+    view()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(ink::line())
+        .bg(bg)
+        .child(
+            text(label)
+                .font_family(MONO)
+                .tabular_nums()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg),
+        )
+}
+
+#[cfg(test)]
+fn workstream_mode_badge(ws: &WorkstreamDto, branches: &[BranchInfo]) -> (&'static str, bool) {
+    match ws.write_mode.as_str() {
+        "worktree" => {
+            let branch_fallback = branches.iter().any(|b| {
+                (b.name == ws.name
+                    || (ws.worktree_ref.is_some() && b.workspace_ref == ws.worktree_ref))
+                    && b.backing_kind == Some(IsolationBacking::GitWorktree)
+            });
+            let ref_fallback = ws.worktree_ref.as_deref().is_some_and(|r| {
+                let lower = r.to_ascii_lowercase();
+                lower.contains("git-worktree") || lower.contains("git_worktree")
+            });
+            ("CoW", branch_fallback || ref_fallback)
+        }
+        "shared_queue" => ("Shared", false),
+        _ => ("RO", false),
+    }
+}
+
+fn project_brief(store: Store) -> View {
+    let unread_entries = move || -> Vec<InboxDigestDto> {
+        store
+            .project_inbox
+            .get()
+            .map(|inbox| {
+                inbox
+                    .entries
+                    .into_iter()
+                    .filter(|e| e.digested_at.is_none())
+                    .take(3)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let last_summary = move || -> Option<(String, String)> {
+        if let Some(inbox) = store.project_inbox.get()
+            && let Some(first) = inbox.entries.first()
+            && !first.summary.trim().is_empty()
+        {
+            let label = first
+                .schedule_name
+                .clone()
+                .unwrap_or_else(|| first.workflow_id.clone());
+            return Some((label, first.summary.clone()));
+        }
+        store.focused_project().and_then(|p| {
+            p.streams
+                .first()
+                .map(|s| (format!("stream: {}", s.name), s.scope.clone()))
+        })
+    };
+
+    let starting_banner = when(
+        move || store.is_starting_selected_project(),
+        move || {
+            card()
+                .p(px(12.0))
+                .border_color(ink::accent_border())
+                .bg(ink::warn_wash())
+                .child(
+                    row()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(ink::wait()),
+                        )
+                        .child(
+                            body("starting… Launching host and mounting /agent/root")
+                                .font_weight(FontWeight::MEDIUM),
+                        )
+                        .child(view().flex_1())
+                        .child(caption("queued prompt will deliver automatically")),
+                )
+        },
+    );
+
+    let brief_card = card()
+        .min_w(px(0.0))
+        .p(px(16.0))
+        .gap(px(10.0))
+        .child(
+            row()
+                .w_full()
+                .min_w(px(0.0))
+                .gap(px(8.0))
+                .child(section("Project Brief").flex_shrink_0())
+                .child(
+                    path(move || {
+                        store
+                            .focused_project()
+                            .map(|p| p.canonical_root_path.display().to_string())
+                            .unwrap_or_default()
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_right()
+                    .truncate(),
+                ),
+        )
+        .child(hairline())
+        .child(when(
+            move || last_summary().is_some(),
+            move || {
+                column()
+                    .gap(px(3.0))
+                    .child(caption(move || {
+                        let (source, _) = last_summary().unwrap_or_default();
+                        format!("Last handoff · {source}")
+                    }))
+                    .child(body(move || {
+                        last_summary()
+                            .map(|(_, summary)| summary)
+                            .unwrap_or_default()
+                    }))
+            },
+        ))
+        .child(when(
+            move || last_summary().is_none(),
+            move || {
+                small("Root is idle and ready. No prior rollout brief recorded yet.")
+            },
+        ))
+        .child(when(
+            move || {
+                store
+                    .focused_project()
+                    .is_some_and(|p| p.unread_inbox_count > 0)
+                    || !unread_entries().is_empty()
+            },
+            move || {
+                column()
+                    .gap(px(8.0))
+                    .pt(px(2.0))
+                    .child(hairline())
+                    .child(
+                        row()
+                            .gap(px(8.0))
+                            .child(section("Unread Cron Inbox"))
+                            .child(tag_pill(
+                                move || {
+                                    let count = store
+                                        .focused_project()
+                                        .map(|p| p.unread_inbox_count)
+                                        .unwrap_or_else(|| unread_entries().len());
+                                    format!("{count} unread")
+                                },
+                                ink::klein(),
+                                ink::klein_wash(),
+                            ))
+                            .child(view().flex_1())
+                            .child(button_sized("Ack all", Tone::Quiet, BtnSize::Xs, move || {
+                                if let Some(project) = store.focused_project() {
+                                    store.ack_project_inbox(project.canonical_root_path);
+                                }
+                            }))
+                            .child(button_sized(
+                                "Mounts & Inbox",
+                                Tone::Plain,
+                                BtnSize::Xs,
+                                move || store.open_drawer(DrawerTab::Mnt),
+                            )),
+                    )
+                    .child(when(
+                        move || unread_entries().is_empty(),
+                        || caption("Loading unread Cron Inbox digests…"),
+                    ))
+                    .child(each(
+                        unread_entries,
+                        |e: &InboxDigestDto| {
+                            (e.run_id.clone(), e.status.clone(), e.summary.clone())
+                        },
+                        move |item, _| {
+                            let d = item.get();
+                            let title = d.schedule_name.unwrap_or(d.workflow_id);
+                            view()
+                                .p(px(10.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(ink::line())
+                                .bg(ink::well())
+                                .child(
+                                    column()
+                                        .gap(px(3.0))
+                                        .child(
+                                            row()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    body(title).font_weight(FontWeight::MEDIUM),
+                                                )
+                                                .child(status(move || d.status.clone()))
+                                                .child(view().flex_1())
+                                                .child(path(d.created_at)),
+                                        )
+                                        .child(small(d.summary)),
+                                )
+                        },
+                    ))
+            },
+        ))
+        .child(hairline())
+        .child(caption(
+            "Idle & ready · Send below to start Root lazily · ! governed command · @ project file · / slash · ⌘⇧M mount",
+        ));
+
+    column()
+        .gap(px(12.0))
+        .child(starting_banner)
+        .child(brief_card)
+}
+
+/// Inline Live Process Receipt Cards when child Agent Processes exist.
 fn process_receipts(store: Store) -> View {
     let children = move || {
         store
             .focused()
             .map(|i| {
                 let fk = i.key().to_string();
+                let active_agent = i.agent_path();
                 i.snap
                     .processes
                     .into_iter()
                     .filter(|p| p.agent_path != i.snap.root_agent)
-                    .map(|p| (fk.clone(), p))
+                    .map(|p| (fk.clone(), active_agent.clone(), p))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
@@ -614,54 +632,80 @@ fn process_receipts(store: Store) -> View {
         move || !children().is_empty(),
         move || {
             column()
-                .gap(px(4.0))
-                .child(hairline())
+                .gap(px(8.0))
                 .child(
                     row()
-                        .pt(px(6.0))
-                        .child(section("Subagents & Processes"))
+                        .child(section("Active Process Receipts"))
                         .child(view().flex_1())
-                        .child(button_sized(
-                            "Inspect /proc",
-                            Tone::Quiet,
-                            BtnSize::Xs,
-                            move || {
-                                store.drawer_tab.set(crate::state::DrawerTab::Proc);
-                                store.xray_open.set(true);
-                            },
-                        )),
+                        .child(caption("Click a card to dive into /agent/<pid>")),
                 )
-                .child(each(children, Clone::clone, move |proc_item, idx| {
-                    let (_, p) = proc_item.get();
-                    let target = p.agent_path.clone();
-                    column()
-                        .gap(px(0.0))
-                        .child(when(move || idx.get() > 0, hairline))
-                        .child(
-                            row()
-                                .gap(px(8.0))
-                                .py(px(6.0))
-                                .px(px(6.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(ink::hover()))
-                                .child(mono(format!("#{}", p.pid)))
-                                .child(body(p.title))
-                                .child(caption(p.isolation))
-                                .child(status(move || p.status.clone()))
-                                .child(view().flex_1())
-                                .child(button_sized(
-                                    "Dive in",
-                                    Tone::Plain,
-                                    BtnSize::Xs,
-                                    move || {
-                                        if let Some(key) = store.focus.get_untracked() {
-                                            store.focus_agent(&key, target.clone());
-                                        }
-                                    },
-                                )),
+                .child(each(
+                    children,
+                    |(fk, cur, p)| {
+                        (
+                            fk.clone(),
+                            cur.clone(),
+                            p.agent_path.clone(),
+                            p.status.clone(),
                         )
-                }))
-                .child(hairline())
+                    },
+                    move |proc_item, _| {
+                        let (fk, cur, p) = proc_item.get();
+                        let target = p.agent_path.clone();
+                        let seed = p.agent_path.clone();
+                        let p_status = p.status.clone();
+                        let p_status_badge = p.status.clone();
+                        let iso = normalize_isolation_badge(&p.isolation);
+                        let active = cur == p.agent_path;
+
+                        card()
+                            .p(px(10.0))
+                            .border_color(if active {
+                                ink::accent_border()
+                            } else {
+                                ink::line()
+                            })
+                            .bg(if active {
+                                ink::klein_wash()
+                            } else {
+                                ink::card()
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(ink::line_strong()))
+                            .on_press(move || {
+                                tactile::play(tactile::Click::Toggle);
+                                store.focus_agent(&fk, target.clone());
+                            })
+                            .child(
+                                row()
+                                    .gap(px(10.0))
+                                    .child(avatar::agent_avatar(
+                                        seed,
+                                        AvatarRole::Worker,
+                                        move || p_status.clone(),
+                                        22.0,
+                                    ))
+                                    .child(mono(format!("#{}", p.pid)))
+                                    .child(body(p.title).font_weight(FontWeight::MEDIUM))
+                                    .child(tag_pill(
+                                        iso.clone(),
+                                        if iso == "CoW" {
+                                            ink::klein()
+                                        } else {
+                                            ink::muted()
+                                        },
+                                        if iso == "CoW" {
+                                            ink::klein_wash()
+                                        } else {
+                                            ink::well()
+                                        },
+                                    ))
+                                    .child(status(move || p_status_badge.clone()))
+                                    .child(view().flex_1())
+                                    .child(caption(if active { "focused" } else { "Dive in ▸" })),
+                            )
+                    },
+                ))
         },
     ))
 }
@@ -792,7 +836,7 @@ fn transcript(store: Store) -> View {
     column()
         .gap(px(18.0))
         .child(when(
-            move || messages().is_empty(),
+            move || messages().is_empty() && store.focused().is_some_and(|i| i.live.is_empty()),
             || small("Nothing here yet. Whatever you send also appears in the terminal."),
         ))
         .child(each(
@@ -851,66 +895,573 @@ fn message_row(message: Message) -> View {
     }
 }
 
-/// Action receipts collapse to one line until asked for.
+fn is_read_only_action(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "read"
+            | "read_file"
+            | "cat"
+            | "ls"
+            | "list"
+            | "list_dir"
+            | "glob"
+            | "grep"
+            | "find"
+            | "search"
+            | "stat"
+            | "inspect"
+            | "view"
+            | "git_status"
+            | "git_diff"
+            | "git_log"
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ActionGroup {
+    id: String,
+    read_only: bool,
+    items: Vec<ActionReceipt>,
+}
+
+fn action_group_key(entry: &(String, ActionGroup)) -> (String, String, u64) {
+    let (scope, g) = entry;
+    (scope.clone(), g.id.clone(), content_hash(g))
+}
+
+fn group_actions(actions: Vec<ActionReceipt>) -> Vec<ActionGroup> {
+    let mut groups: Vec<ActionGroup> = Vec::new();
+    for action in actions {
+        let ro = !action.running() && is_read_only_action(&action.name);
+        if ro
+            && let Some(last) = groups.last_mut()
+            && last.read_only
+        {
+            last.items.push(action);
+            continue;
+        }
+        if !ro
+            && let Some(last) = groups.last_mut()
+            && !last.read_only
+        {
+            last.items.push(action);
+            continue;
+        }
+        groups.push(ActionGroup {
+            id: action.id.clone(),
+            read_only: ro,
+            items: vec![action],
+        });
+    }
+    groups
+}
+
+/// Adjacent read-only tool actions collapse into concise `Action Summary` disclosures.
 fn actions(store: Store) -> View {
-    let list = move || {
+    let expanded_group = signal::<Option<String>>(None);
+    let groups = move || {
         store
             .focused()
             .map(|i| {
+                let scope = format!("{}|{}", i.key(), i.agent_path());
                 let n = i.snap.actions.len();
-                i.snap.actions[n.saturating_sub(12)..].to_vec()
+                let raw = i.snap.actions[n.saturating_sub(16)..].to_vec();
+                group_actions(raw)
+                    .into_iter()
+                    .map(|g| (scope.clone(), g))
+                    .collect::<Vec<_>>()
             })
             .unwrap_or_default()
     };
+
     view().child(when(
-        move || !list().is_empty(),
+        move || !groups().is_empty(),
         move || {
             column()
                 .gap(px(6.0))
+                .child(each(groups, action_group_key, move |item, _| {
+                    let (scope, g) = item.get();
+                    let gid = format!("{scope}|{}", g.id);
+                    let toggle_gid = gid.clone();
+                    let is_ro = g.read_only;
+                    let running = g.items.iter().filter(|a| a.running()).count();
+                    let label = if is_ro {
+                        format!(
+                            "Action Summary · {} read-only {}",
+                            g.items.len(),
+                            if g.items.len() == 1 { "step" } else { "steps" }
+                        )
+                    } else if running > 0 {
+                        format!("{} actions · {running} running", g.items.len())
+                    } else {
+                        format!(
+                            "{} {}",
+                            g.items.len(),
+                            if g.items.len() == 1 {
+                                "action"
+                            } else {
+                                "actions"
+                            }
+                        )
+                    };
+                    let items_for_list = g.items.clone();
+                    let check_gid = gid.clone();
+                    let check_gid_arrow = gid.clone();
+                    let is_open = move || {
+                        expanded_group.get().as_deref() == Some(check_gid.as_str())
+                            || (!is_ro && store.actions_open.get())
+                    };
+
+                    column()
+                        .gap(px(4.0))
+                        .child(
+                            row()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    tactile::play(tactile::Click::Toggle);
+                                    expanded_group.update(|cur| {
+                                        *cur = if cur.as_deref() == Some(toggle_gid.as_str()) {
+                                            None
+                                        } else {
+                                            Some(toggle_gid.clone())
+                                        };
+                                    });
+                                })
+                                .child(caption(move || {
+                                    if expanded_group.get().as_deref()
+                                        == Some(check_gid_arrow.as_str())
+                                        || (!is_ro && store.actions_open.get())
+                                    {
+                                        "▾"
+                                    } else {
+                                        "▸"
+                                    }
+                                }))
+                                .child(small(label)),
+                        )
+                        .child(when(is_open, move || {
+                            let mut inner = column().gap(px(4.0));
+                            for a in &items_for_list {
+                                let glyph = if a.running() { "●" } else { "✓" };
+                                inner = inner.child(
+                                    row()
+                                        .gap(px(8.0))
+                                        .child(mono(format!("{glyph} {}", a.title)))
+                                        .child(view().flex_1())
+                                        .child(caption(a.status.clone())),
+                                );
+                            }
+                            let box_view = card()
+                                .p(px(10.0))
+                                .child(tactile::stagger_content(inner, 60.0, 120.0));
+                            tactile::reveal(box_view, 0.0, -6.0, None, tactile::EXPAND_MS, true)
+                        }))
+                }))
+        },
+    ))
+}
+
+fn has_any_telemetry(t: &TurnTelemetry) -> bool {
+    t.elapsed_ms.is_some()
+        || t.input_tokens.is_some()
+        || t.output_tokens.is_some()
+        || t.cache_tokens.is_some()
+        || t.cost_usd.is_some()
+        || t.turns.is_some()
+        || t.tool_count.is_some()
+        || t.isolation.is_some()
+        || !t.executed_commands.is_empty()
+}
+
+fn is_check_or_test_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("test")
+        || lower.contains("clippy")
+        || lower.contains("check")
+        || lower.contains("fmt")
+        || lower.contains("lint")
+        || lower.contains("pytest")
+        || lower.contains("vitest")
+        || lower.contains("jest")
+}
+
+fn normalize_check_command(cmd: &str) -> String {
+    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn collect_proof_chips(branches: &[BranchInfo], actions: &[ActionReceipt]) -> Vec<String> {
+    let mut proofs = Vec::new();
+    for b in branches {
+        if let Some(checks) = &b.checks_summary {
+            for part in checks.split(['·', ';', '\n']) {
+                let trimmed = part.trim();
+                if !trimmed.is_empty()
+                    && is_passing_branch_check(trimmed)
+                    && !proofs.iter().any(|p| p == trimmed)
+                {
+                    proofs.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    // Track current-turn check outcomes chronologically so a newer non-ok result
+    // invalidates any earlier ok result for the same check command.
+    let mut latest_checks: Vec<(String, String)> = Vec::new();
+    for a in actions.iter().filter(|a| a.in_current_turn) {
+        let Some(cmd) = &a.command else {
+            continue;
+        };
+        if !is_check_or_test_command(cmd) {
+            continue;
+        }
+        let key = normalize_check_command(cmd);
+        latest_checks.retain(|(existing, _)| existing != &key);
+        let ok = matches!(a.status.as_str(), "ok" | "completed" | "succeeded" | "done");
+        if ok {
+            latest_checks.push((key, preview(cmd, 36)));
+        }
+    }
+    for (_, short) in latest_checks {
+        if !proofs.iter().any(|p| p == &short) {
+            proofs.push(short);
+        }
+    }
+    proofs.truncate(4);
+    proofs
+}
+
+fn telemetry_cells(t: &TurnTelemetry) -> Vec<(&'static str, String)> {
+    let mut cells = Vec::new();
+    if let Some(ms) = t.elapsed_ms {
+        cells.push(("elapsed", compact_ms(ms)));
+    }
+    if let Some(in_tok) = t.input_tokens {
+        cells.push(("in", compact_tokens(in_tok)));
+    }
+    if let Some(out_tok) = t.output_tokens {
+        cells.push(("out", compact_tokens(out_tok)));
+    }
+    if let Some(cache_tok) = t.cache_tokens {
+        cells.push(("cache", compact_tokens(cache_tok)));
+    }
+    if let Some(cost) = t.cost_usd {
+        cells.push(("cost", compact_cost(cost)));
+    }
+    if let Some(turns) = t.turns {
+        cells.push(("turns", turns.to_string()));
+    }
+    if let Some(tools) = t.tool_count {
+        cells.push(("tools", tools.to_string()));
+    }
+    if let Some(iso) = t.isolation {
+        cells.push(("isolation", iso.label().to_string()));
+    }
+    cells
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct HandoffReceiptData {
+    source_key: String,
+    agent_path: String,
+    verdict: String,
+    activity: Activity,
+    proofs: Vec<String>,
+    branch: Option<BranchInfo>,
+    cells: Vec<(&'static str, String)>,
+    commands: Vec<String>,
+    can_rollback: bool,
+}
+
+fn build_handoff_receipt(i: &Instance) -> Option<HandoffReceiptData> {
+    if i.snap.activity == Activity::Running || !i.live.is_empty() {
+        return None;
+    }
+    let has_assistant = i.snap.messages.iter().any(|m| m.role == Role::Assistant);
+    let has_telemetry = has_any_telemetry(&i.snap.telemetry);
+    let has_branches = !i.snap.branches.is_empty();
+    if !has_assistant && !has_branches && !has_telemetry {
+        return None;
+    }
+    let primary_branch = i
+        .snap
+        .branches
+        .iter()
+        .find(|b| b.status == "selected")
+        .or_else(|| i.snap.branches.first())
+        .cloned();
+    let verdict = primary_branch
+        .as_ref()
+        .and_then(|b| b.summary.clone())
+        .or_else(|| {
+            i.snap
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant)
+                .map(|m| preview(&m.text, 92))
+        })
+        .unwrap_or_else(|| "Turn completed".into());
+    let proofs = collect_proof_chips(&i.snap.branches, &i.snap.actions);
+    let cells = telemetry_cells(&i.snap.telemetry);
+    let commands = i.snap.telemetry.executed_commands.clone();
+    let can_rollback = i
+        .snap
+        .tape_frames
+        .iter()
+        .any(|f| f.kind == crate::model::TapeKind::Input);
+    Some(HandoffReceiptData {
+        source_key: i.key().to_string(),
+        agent_path: i.agent_path(),
+        verdict,
+        activity: i.snap.activity,
+        proofs,
+        branch: primary_branch,
+        cells,
+        commands,
+        can_rollback,
+    })
+}
+
+fn handoff_receipt_key(data: &HandoffReceiptData) -> (String, String, u64) {
+    (
+        data.source_key.clone(),
+        data.agent_path.clone(),
+        content_hash(data),
+    )
+}
+
+fn handoff_receipt(store: Store) -> View {
+    view().child(each(
+        move || {
+            store
+                .focused()
+                .as_ref()
+                .and_then(build_handoff_receipt)
+                .into_iter()
+                .collect::<Vec<_>>()
+        },
+        handoff_receipt_key,
+        move |item, _| {
+            let HandoffReceiptData {
+                verdict,
+                activity,
+                proofs,
+                branch,
+                cells,
+                commands,
+                can_rollback,
+                ..
+            } = item.get();
+            let commands_open = signal(false);
+            let confirm_rollback = signal(false);
+
+            let status_led_color = match activity {
+                Activity::Paused => ink::wait(),
+                _ => ink::run(),
+            };
+            let status_label = match activity {
+                Activity::Paused => "Paused",
+                _ => "Handoff",
+            };
+
+            let mut receipt = card()
+                .p(px(14.0))
+                .gap(px(10.0))
+                .border_color(ink::line_strong())
                 .child(
                     row()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .on_press(move || store.actions_open.update(|o| *o = !*o))
-                        .child(caption(move || {
-                            if store.actions_open.get() {
-                                "▾"
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(status_led_color),
+                        )
+                        .child(section(status_label))
+                        .child(body(verdict).font_weight(FontWeight::MEDIUM).flex_1()),
+                );
+
+            if !proofs.is_empty() {
+                let mut proof_row = row().gap(px(6.0));
+                for p in proofs {
+                    proof_row = proof_row.child(
+                        view()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(ink::run_border())
+                            .bg(ink::run_wash())
+                            .child(
+                                text(format!("✓ {p}"))
+                                    .font_family(MONO)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ink::run()),
+                            ),
+                    );
+                }
+                receipt = receipt.child(proof_row);
+            }
+
+            // Topology-agnostic Delivery Anchor
+            let anchor = match &branch {
+                Some(b) => {
+                    let mut anchor_row =
+                        row()
+                            .gap(px(8.0))
+                            .child(caption("Delivery"))
+                            .child(tag_pill(
+                                format!("branch: {}", b.name),
+                                ink::text(),
+                                ink::well(),
+                            ));
+                    if let Some(base) = &b.base {
+                        anchor_row = anchor_row.child(caption(format!("base: {base}")));
+                    }
+                    if let Some(ws_ref) = &b.workspace_ref {
+                        anchor_row = anchor_row.child(path(ws_ref.clone()));
+                    }
+                    if let Some(diff_sum) = &b.diff_summary {
+                        anchor_row =
+                            anchor_row.child(mono(diff_sum.clone()).text_color(ink::muted()));
+                    }
+                    if let Some(bk) = b.backing_kind {
+                        let (label, is_fb) = crate::changes_view::backing_display(Some(bk));
+                        anchor_row = anchor_row.child(tag_pill(
+                            label,
+                            if is_fb { ink::wait() } else { ink::klein() },
+                            if is_fb {
+                                ink::warn_wash()
                             } else {
-                                "▸"
-                            }
-                        }))
-                        .child(small(move || {
-                            let items = list();
-                            let running = items.iter().filter(|a| a.running()).count();
-                            match running {
-                                0 => format!("{} actions", items.len()),
-                                n => format!("{} actions · {n} running", items.len()),
-                            }
-                        })),
-                )
-                .child(when(
-                    move || store.actions_open.get(),
-                    move || {
-                        let inner = column().gap(px(4.0)).child(each(
-                            list,
-                            |a: &ActionReceipt| a.id.clone(),
-                            |a, _| {
-                                row()
-                                    .child(mono(move || {
-                                        let a = a.get();
-                                        let glyph = if a.running() { "●" } else { "✓" };
-                                        format!("{glyph} {}", a.title)
-                                    }))
-                                    .child(view().flex_1())
-                                    .child(caption(move || a.get().status))
+                                ink::klein_wash()
                             },
                         ));
-                        let box_view = card()
+                    }
+                    anchor_row
+                }
+                None => row()
+                    .gap(px(8.0))
+                    .child(caption("Delivery"))
+                    .child(small("Direct workspace · changes apply in-place")),
+            };
+            receipt = receipt.child(anchor);
+
+            // Tabular Machine Telemetry Footer Strip
+            if !cells.is_empty() || !commands.is_empty() {
+                let mut strip = row()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(ink::line())
+                    .bg(ink::well())
+                    .gap(px(14.0));
+                for (k, v) in cells {
+                    strip = strip.child(
+                        row()
+                            .gap(px(4.0))
+                            .child(caption(k))
+                            .child(mono(v).font_weight(FontWeight::MEDIUM)),
+                    );
+                }
+                strip = strip.child(view().flex_1());
+                if !commands.is_empty() {
+                    let cmd_count = commands.len();
+                    strip = strip.child(button_sized(
+                        move || {
+                            if commands_open.get() {
+                                format!("Commands ({cmd_count}) ▾")
+                            } else {
+                                format!("Commands ({cmd_count}) ▸")
+                            }
+                        },
+                        Tone::Quiet,
+                        BtnSize::Xs,
+                        move || commands_open.update(|v| *v = !*v),
+                    ));
+                }
+                receipt = receipt.child(strip);
+            }
+
+            if !commands.is_empty() {
+                let cmd_list = commands.clone();
+                receipt = receipt.child(when(
+                    move || commands_open.get(),
+                    move || {
+                        let mut box_col = column()
                             .p(px(10.0))
-                            .child(tactile::stagger_content(inner, 60.0, 120.0));
-                        tactile::reveal(box_view, 0.0, -6.0, None, tactile::EXPAND_MS, true)
+                            .gap(px(4.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(ink::line())
+                            .bg(ink::well())
+                            .shadow(sunken());
+                        for cmd in &cmd_list {
+                            box_col = box_col.child(mono(format!("$ {cmd}")));
+                        }
+                        box_col
                     },
+                ));
+            }
+
+            // Quiet Secondary Actions: Diff | Rewind context | Open ↗
+            let mut actions_row = row().gap(px(6.0)).child(button_sized(
+                "Diff",
+                Tone::Quiet,
+                BtnSize::Xs,
+                move || {
+                    store.stage_tab.set(StageTab::Changes);
+                },
+            ));
+            if can_rollback {
+                actions_row = actions_row
+                    .child(when(
+                        move || !confirm_rollback.get(),
+                        move || {
+                            button_sized("Rewind context", Tone::Quiet, BtnSize::Xs, move || {
+                                confirm_rollback.set(true);
+                            })
+                        },
+                    ))
+                    .child(when(
+                        move || confirm_rollback.get(),
+                        move || {
+                            row()
+                                .gap(px(4.0))
+                                .child(button_sized(
+                                    "Rewind -1 turn (context only)",
+                                    Tone::Danger,
+                                    BtnSize::Xs,
+                                    move || {
+                                        confirm_rollback.set(false);
+                                        store.rollback_to_turns(1);
+                                    },
+                                ))
+                                .child(button_sized(
+                                    "Cancel",
+                                    Tone::Quiet,
+                                    BtnSize::Xs,
+                                    move || {
+                                        confirm_rollback.set(false);
+                                    },
+                                ))
+                        },
+                    ));
+            }
+            actions_row = actions_row
+                .child(button_sized(
+                    "Open ↗",
+                    Tone::Quiet,
+                    BtnSize::Xs,
+                    move || store.open_in_editor(),
                 ))
+                .child(view().flex_1());
+
+            receipt.child(hairline()).child(actions_row)
         },
     ))
 }
@@ -930,6 +1481,9 @@ fn dock(store: Store) -> View {
         column()
             .gap(px(10.0))
             .pb(px(18.0))
+            .on_file_drop(move |ev: &FileDropEvent| {
+                handle_dropped_files(store, &ev.uris);
+            })
             .child(each(
                 move || focused_attention(store),
                 Clone::clone,
@@ -1103,75 +1657,963 @@ fn hex_klein_line() -> Hsla {
     ink::accent_border()
 }
 
+pub fn decode_file_url(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let raw_path = if let Some(rest) = without_query.strip_prefix("file://localhost/") {
+        format!("/{rest}")
+    } else if let Some(rest) = without_query.strip_prefix("file:///") {
+        format!("/{rest}")
+    } else if without_query.starts_with('/') {
+        without_query.to_string()
+    } else {
+        return None;
+    };
+    let mut bytes = Vec::with_capacity(raw_path.len());
+    let raw_bytes = raw_path.as_bytes();
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' && i + 2 < raw_bytes.len() {
+            let hex = std::str::from_utf8(&raw_bytes[i + 1..i + 3]).ok()?;
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                bytes.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw_bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    let trimmed_path = if decoded.len() > 1 {
+        decoded.trim_end_matches('/')
+    } else {
+        decoded.as_str()
+    };
+    Some(PathBuf::from(trimmed_path))
+}
+
+fn handle_dropped_files(store: Store, uris: &[String]) {
+    let mut added = 0usize;
+    for uri in uris {
+        if let Some(path) = decode_file_url(uri) {
+            store.add_mount_chip(path, false);
+            added += 1;
+        }
+    }
+    if added > 0 {
+        tactile::play(tactile::Click::Confirm);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlashCommandHint {
+    command: &'static str,
+    description: &'static str,
+    hint: &'static str,
+}
+
+const SLASH_COMMANDS: &[SlashCommandHint] = &[
+    SlashCommandHint {
+        command: "/mount",
+        description: "Attach host directory as RO mount chip",
+        hint: "⌘⇧M",
+    },
+    SlashCommandHint {
+        command: "/tape",
+        description: "Switch to Execution Tape & checkpoints",
+        hint: "⌘T",
+    },
+    SlashCommandHint {
+        command: "/diff",
+        description: "Switch to full-width Changes diff",
+        hint: "⌘D",
+    },
+    SlashCommandHint {
+        command: "/attach",
+        description: "Copy alan attach command for terminal",
+        hint: "⌘⇧C",
+    },
+    SlashCommandHint {
+        command: "/stop",
+        description: "Stop the active run",
+        hint: "Esc",
+    },
+];
+
+fn matching_slash_commands(draft: &str) -> Vec<&'static SlashCommandHint> {
+    let trimmed = draft.trim_start();
+    if !trimmed.starts_with('/') || trimmed.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .filter(|c| c.command.starts_with(&lower))
+        .collect()
+}
+
+fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
+    match raw_cmd.trim().to_ascii_lowercase().as_str() {
+        "/mount" => {
+            store.draft.set(String::new());
+            store.open_mount_picker();
+            true
+        }
+        "/tape" => {
+            store.draft.set(String::new());
+            store.stage_tab.set(StageTab::Tape);
+            true
+        }
+        "/diff" => {
+            store.draft.set(String::new());
+            store.stage_tab.set(StageTab::Changes);
+            true
+        }
+        "/attach" => {
+            store.draft.set(String::new());
+            store.copy_attach();
+            true
+        }
+        "/stop" => {
+            store.draft.set(String::new());
+            store.interrupt();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn last_whitespace_end(draft: &str) -> usize {
+    draft
+        .rfind(char::is_whitespace)
+        .and_then(|i| draft[i..].chars().next().map(|ch| i + ch.len_utf8()))
+        .unwrap_or(0)
+}
+
+fn active_at_mention(draft: &str) -> Option<&str> {
+    let last_ws = last_whitespace_end(draft);
+    let token = &draft[last_ws..];
+    token.strip_prefix('@')
+}
+
+fn replace_active_at_mention(draft: &str, replacement: &str) -> String {
+    let last_ws = last_whitespace_end(draft);
+    format!("{}@{} ", &draft[..last_ws], replacement)
+}
+
+fn project_mention_candidates(
+    root: Option<&Path>,
+    streams: &[WorkstreamDto],
+    chips: &[MountChip],
+    query: &str,
+) -> Vec<(String, &'static str)> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut push = |label: String, kind: &'static str| {
+        if (q.is_empty() || label.to_ascii_lowercase().contains(&q))
+            && !out.iter().any(|(existing, _)| existing == &label)
+        {
+            out.push((label, kind));
+        }
+    };
+
+    for chip in chips {
+        push(chip.display_name(), chip.mode_label());
+    }
+    for s in streams {
+        push(s.name.clone(), "stream");
+    }
+    if let Some(dir) = root
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        let mut paths = Vec::new();
+        for entry in entries.filter_map(Result::ok).take(48) {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            if p.is_dir() {
+                paths.push((format!("{name}/"), "dir"));
+                if let Ok(sub_entries) = std::fs::read_dir(&p) {
+                    for sub in sub_entries.filter_map(Result::ok).take(16) {
+                        let sub_name = sub.file_name().to_string_lossy().into_owned();
+                        if !sub_name.starts_with('.') {
+                            let suffix = if sub.path().is_dir() { "/" } else { "" };
+                            paths.push((format!("{name}/{sub_name}{suffix}"), "file"));
+                        }
+                    }
+                }
+            } else {
+                paths.push((name, "file"));
+            }
+        }
+        paths.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, kind) in paths {
+            push(rel, kind);
+        }
+    }
+    out.truncate(6);
+    out
+}
+
+fn modal_or_substage_active(store: Store) -> bool {
+    store.confirm_quit.get_untracked()
+        || store.mount_picker_open.get_untracked()
+        || store.open_prompt.get_untracked().is_some()
+        || store.palette_open.get_untracked()
+        || store.settings_open.get_untracked()
+        || store.yield_inspect_open.get_untracked()
+        || store.stage_tab.get_untracked() != StageTab::Conversation
+}
+
 fn composer(store: Store) -> View {
+    let input_ref = element_ref();
+    let active_chip_path = signal::<Option<PathBuf>>(None);
+    let last_target_key = signal::<Option<String>>(None);
+
+    effect(move || {
+        let cur_key = store
+            .focused()
+            .map(|i| i.key().to_string())
+            .or_else(|| store.focused_project().map(|p| p.project_key));
+        let changed = last_target_key.with_untracked(|prev| *prev != cur_key);
+        if changed {
+            last_target_key.set(cur_key);
+            if !modal_or_substage_active(store) {
+                input_ref.focus();
+            }
+        }
+    });
+
     let running = move || {
         store
             .focused()
             .is_some_and(|i| i.snap.activity == Activity::Running)
     };
-    view()
-        .flex()
-        .flex_col()
-        .gap(px(7.0))
-        .px(px(14.0))
-        .py(px(11.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(ink::line_strong())
-        .bg(ink::card())
-        .shadow(floating())
-        .child(
-            input()
-                .multiline(true)
-                .submit_behavior(SubmitBehavior::Submit)
-                .placeholder("Ask, or give the next task…")
-                .caret_color(ink::klein())
-                .value(move || store.draft.get())
-                .on_change(move |v: &str| store.draft.set(v.to_string()))
-                .on_submit(move |_: &str| store.submit(false)),
-        )
-        .child(hairline())
-        .child(
-            row()
-                .child(path(move || {
-                    if let Some(i) = store.focused() {
-                        let mut s = format!("→ {}/io/input", i.agent_path());
-                        if i.snap.queue_pending > 0 {
-                            s.push_str(&format!(" · {} queued", i.snap.queue_pending));
-                        }
-                        s
-                    } else if let Some(p) = store.focused_project() {
-                        format!("→ wake & send to {}", p.display_name())
-                    } else {
-                        String::new()
-                    }
-                }))
-                .child(view().flex_1())
-                .child(
-                    caption(move || {
-                        if running() {
-                            "↩ queue · Steer sends now"
-                        } else {
-                            "↩ send · ⇧↩ newline"
-                        }
-                    })
-                    .tabular_nums(),
-                )
-                .child(when(running, move || {
-                    button_sized("Steer", Tone::Plain, BtnSize::Sm, move || {
-                        store.submit(true)
-                    })
-                }))
-                .child(
-                    button_sized("Send", Tone::Primary, BtnSize::Sm, move || {
-                        store.submit(false)
-                    })
+    let is_cmd = move || store.draft.get().trim_start().starts_with('!');
+
+    on_key_with(
+        "mod+enter",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if modal_or_substage_active(store) {
+                return;
+            }
+            let draft = store.draft.get_untracked();
+            if run_local_slash_command(store, &draft) {
+                return;
+            }
+            let is_running = store
+                .focused()
+                .is_some_and(|i| i.snap.activity == Activity::Running);
+            store.submit(is_running);
+        },
+    );
+
+    on_key_with(
+        "tab",
+        KeyOptions {
+            when: When::Always,
+            pass_through: true,
+            ..Default::default()
+        },
+        move |_| {
+            if modal_or_substage_active(store) {
+                return;
+            }
+            let target = active_chip_path
+                .get_untracked()
+                .filter(|p| {
+                    store
+                        .mount_chips
+                        .with_untracked(|chips| chips.iter().any(|c| c.path == *p))
+                })
+                .or_else(|| {
+                    store
+                        .mount_chips
+                        .with_untracked(|chips| chips.last().map(|c| c.path.clone()))
+                });
+            if let Some(path) = target {
+                store.toggle_mount_chip_rw(&path);
+                tactile::play(tactile::Click::Toggle);
+            }
+        },
+    );
+
+    // Preserve lib.rs's Escape cascade while adding `Stop (Esc)` when running on Chat stage.
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if store.confirm_quit.get_untracked() {
+                store.confirm_quit.set(false);
+                cancel_quit_request();
+            } else if store.mount_picker_open.get_untracked() {
+                store.close_mount_picker();
+            } else if store.open_prompt.get_untracked().is_some() {
+                store.open_prompt.set(None);
+            } else if store.palette_open.get_untracked() {
+                store.palette_open.set(false);
+                store.palette_query.set(String::new());
+            } else if store.settings_open.get_untracked() {
+                store.settings_open.set(false);
+            } else if store.yield_inspect_open.get_untracked() {
+                store.yield_inspect_open.set(false);
+            } else if store.stage_tab.get_untracked() != StageTab::Conversation {
+                store.stage_tab.set(StageTab::Conversation);
+            } else if store
+                .focused()
+                .is_some_and(|i| i.snap.activity == Activity::Running)
+            {
+                store.interrupt();
+            }
+        },
+    );
+
+    let mount_bar = row()
+        .gap(px(6.0))
+        .child(each(
+            move || store.mount_chips.get(),
+            |c: &MountChip| (c.path.clone(), c.read_write),
+            move |item, _| {
+                let chip = item.get();
+                let toggle_path = chip.path.clone();
+                let remove_path = chip.path.clone();
+                let mode_color = if chip.read_write {
+                    ink::wait()
+                } else {
+                    ink::klein()
+                };
+                let mode_bg = if chip.read_write {
+                    ink::warn_wash()
+                } else {
+                    ink::klein_wash()
+                };
+                row()
                     .gap(px(5.0))
-                    .child(hardware::transport_symbol(
-                        TransportKind::Send,
-                        primary_fg(),
-                        9.5,
-                    )),
+                    .pl(px(7.0))
+                    .pr(px(4.0))
+                    .py(px(2.5))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(ink::line())
+                    .bg(ink::well())
+                    .child(
+                        row()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .on_press(move || {
+                                active_chip_path.set(Some(toggle_path.clone()));
+                                store.toggle_mount_chip_rw(&toggle_path);
+                                tactile::play(tactile::Click::Toggle);
+                            })
+                            .child(mono(chip.display_name()))
+                            .child(
+                                view()
+                                    .px(px(4.5))
+                                    .py(px(0.5))
+                                    .rounded(px(3.0))
+                                    .bg(mode_bg)
+                                    .child(
+                                        text(chip.mode_label())
+                                            .font_family(MONO)
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(mode_color),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ink::hover()))
+                            .on_press(move || {
+                                store.remove_mount_chip(&remove_path);
+                            })
+                            .child(caption("×")),
+                    )
+            },
+        ))
+        .child(button_sized(
+            "+ Mount (⌘⇧M)",
+            Tone::Quiet,
+            BtnSize::Xs,
+            move || {
+                store.open_mount_picker();
+            },
+        ))
+        .child(view().flex_1())
+        .child(when(
+            move || !store.mount_chips.with(Vec::is_empty),
+            || caption("click or Tab toggles RO/RW · drop folder"),
+        ));
+
+    let slash_hints = move || matching_slash_commands(&store.draft.get());
+    let slash_popover = when(
+        move || !slash_hints().is_empty(),
+        move || {
+            card().p(px(6.0)).gap(px(2.0)).child(each(
+                slash_hints,
+                |h: &&SlashCommandHint| h.command,
+                move |item, _| {
+                    let h = item.get();
+                    let cmd = h.command;
+                    row()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(ink::hover()))
+                        .on_press(move || {
+                            run_local_slash_command(store, cmd);
+                        })
+                        .child(mono(h.command).text_color(ink::klein()))
+                        .child(small(h.description))
+                        .child(view().flex_1())
+                        .child(kbd(h.hint))
+                },
+            ))
+        },
+    );
+
+    let at_mentions = move || {
+        let draft = store.draft.get();
+        let Some(query) = active_at_mention(&draft) else {
+            return Vec::new();
+        };
+        let root = store
+            .focused()
+            .and_then(|i| i.project_dir)
+            .or_else(|| store.focused_project().map(|p| p.canonical_root_path));
+        let streams = store
+            .focused_project()
+            .map(|p| p.streams)
+            .unwrap_or_default();
+        let chips = store.mount_chips.get();
+        project_mention_candidates(root.as_deref(), &streams, &chips, query)
+    };
+    let mention_popover = when(
+        move || !at_mentions().is_empty(),
+        move || {
+            card().p(px(6.0)).gap(px(2.0)).child(each(
+                at_mentions,
+                |(rel, kind): &(String, &'static str)| (rel.clone(), *kind),
+                move |item, _| {
+                    let (rel, kind) = item.get();
+                    let insert_rel = rel.clone();
+                    row()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(ink::hover()))
+                        .on_press(move || {
+                            store.draft.update(|d| {
+                                *d = replace_active_at_mention(d, &insert_rel);
+                            });
+                            input_ref.focus();
+                        })
+                        .child(mono(format!("@{rel}")))
+                        .child(view().flex_1())
+                        .child(caption(kind))
+                },
+            ))
+        },
+    );
+
+    let submit_action = move || {
+        let draft = store.draft.get_untracked();
+        if run_local_slash_command(store, &draft) {
+            return;
+        }
+        store.submit(false);
+    };
+
+    column()
+        .gap(px(6.0))
+        .child(slash_popover)
+        .child(mention_popover)
+        .child(
+            view()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(ink::line_strong())
+                .bg(ink::card())
+                .shadow(floating())
+                .on_file_drop(move |ev: &FileDropEvent| {
+                    handle_dropped_files(store, &ev.uris);
+                })
+                .child(mount_bar)
+                .child(hairline())
+                .child(
+                    row()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(when(is_cmd, || {
+                            view()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(ink::accent_border())
+                                .bg(ink::klein_wash())
+                                .child(
+                                    text("CMD")
+                                        .font_family(MONO)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ink::klein()),
+                                )
+                        }))
+                        .child(
+                            view().flex_1().min_w(px(0.0)).child(
+                                input()
+                                    .element_ref(&input_ref)
+                                    .auto_focus(true)
+                                    .multiline(true)
+                                    .submit_behavior(SubmitBehavior::Submit)
+                                    .placeholder("Ask Root, ! command, @ file, or / slash…")
+                                    .caret_color(ink::klein())
+                                    .value(move || store.draft.get())
+                                    .on_change(move |v: &str| store.draft.set(v.to_string()))
+                                    .on_submit(move |_: &str| submit_action()),
+                            ),
+                        ),
+                )
+                .child(hairline())
+                .child(
+                    row()
+                        .gap(px(6.0))
+                        .child(path(move || {
+                            if let Some(i) = store.focused() {
+                                let mut s = format!("→ {}/io/input", i.agent_path());
+                                if i.snap.queue_pending > 0 {
+                                    s.push_str(&format!(" · {} queued", i.snap.queue_pending));
+                                }
+                                s
+                            } else if let Some(p) = store.focused_project() {
+                                format!("→ start & send to {}", p.display_name())
+                            } else {
+                                String::new()
+                            }
+                        }))
+                        .child(view().flex_1())
+                        .child(
+                            caption(move || {
+                                if running() {
+                                    "↩ queue · ⌘↩ steer · Esc stop"
+                                } else if is_cmd() {
+                                    "CMD governed shell · ↩ run"
+                                } else {
+                                    "↩ send · ⇧↩ newline"
+                                }
+                            })
+                            .tabular_nums(),
+                        )
+                        .child(when(running, move || {
+                            row()
+                                .gap(px(6.0))
+                                .child(button_sized("Queue", Tone::Plain, BtnSize::Sm, move || {
+                                    submit_action();
+                                }))
+                                .child(
+                                    button_sized("Steer", Tone::Plain, BtnSize::Sm, move || {
+                                        store.submit(true);
+                                    })
+                                    .gap(px(5.0))
+                                    .child(
+                                        hardware::transport_symbol(
+                                            TransportKind::Play,
+                                            ink::klein(),
+                                            8.5,
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    button_sized(
+                                        "Stop (Esc)",
+                                        Tone::Danger,
+                                        BtnSize::Sm,
+                                        move || {
+                                            store.interrupt();
+                                        },
+                                    )
+                                    .gap(px(5.0))
+                                    .child(
+                                        hardware::transport_symbol(
+                                            TransportKind::Stop,
+                                            ink::danger(),
+                                            9.0,
+                                        ),
+                                    ),
+                                )
+                        }))
+                        .child(when(
+                            move || !running(),
+                            move || {
+                                button_sized("Send", Tone::Primary, BtnSize::Sm, move || {
+                                    submit_action();
+                                })
+                                .gap(px(5.0))
+                                .child(
+                                    hardware::transport_symbol(
+                                        TransportKind::Send,
+                                        primary_fg(),
+                                        9.5,
+                                    ),
+                                )
+                            },
+                        )),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_file_url_handles_spaces_utf8_and_localhost() {
+        assert_eq!(
+            decode_file_url("file:///tmp/my%20folder/"),
+            Some(PathBuf::from("/tmp/my folder"))
+        );
+        assert_eq!(
+            decode_file_url("file://localhost/Users/dev/%E4%B8%AD%E6%96%87"),
+            Some(PathBuf::from("/Users/dev/中文"))
+        );
+        assert_eq!(decode_file_url("https://example.com"), None);
+    }
+
+    #[test]
+    fn groups_adjacent_read_only_actions_into_action_summary() {
+        let mk = |id: &str, name: &str, status: &str| ActionReceipt {
+            id: id.into(),
+            name: name.into(),
+            status: status.into(),
+            title: name.into(),
+            command: None,
+            in_current_turn: true,
+        };
+        let grouped = group_actions(vec![
+            mk("a1", "read_file", "ok"),
+            mk("a2", "grep", "ok"),
+            mk("a3", "bash", "running"),
+            mk("a4", "cat", "ok"),
+        ]);
+        assert_eq!(grouped.len(), 3);
+        assert!(grouped[0].read_only);
+        assert_eq!(grouped[0].items.len(), 2);
+        assert!(!grouped[1].read_only);
+        assert_eq!(grouped[1].items.len(), 1);
+        assert!(grouped[2].read_only);
+        assert_eq!(grouped[2].items.len(), 1);
+    }
+
+    #[test]
+    fn workstream_mode_badge_maps_cow_and_detects_git_worktree_fallback() {
+        let cow_ws = WorkstreamDto {
+            name: "feat".into(),
+            scope: "implement".into(),
+            persistence: "persistent".into(),
+            state: "idle".into(),
+            write_mode: "worktree".into(),
+            worktree_ref: Some("cow:feat".into()),
+            cron_binding: None,
+            updated_at: String::new(),
+        };
+        assert_eq!(workstream_mode_badge(&cow_ws, &[]), ("CoW", false));
+
+        let fallback_branch = BranchInfo {
+            name: "feat".into(),
+            status: "selected".into(),
+            base: None,
+            backing_kind: Some(IsolationBacking::GitWorktree),
+            workspace_ref: None,
+            summary: None,
+            diff_summary: None,
+            checks_summary: None,
+            changed_files: Vec::new(),
+            diff_lines: Vec::new(),
+        };
+        assert_eq!(
+            workstream_mode_badge(&cow_ws, &[fallback_branch]),
+            ("CoW", true)
+        );
+    }
+
+    #[test]
+    fn slash_and_at_mention_helpers_match_expected_tokens() {
+        assert_eq!(matching_slash_commands("/m").len(), 1);
+        assert_eq!(matching_slash_commands("/m")[0].command, "/mount");
+        assert!(matching_slash_commands("/mount foo").is_empty());
+
+        assert_eq!(active_at_mention("check @src/main"), Some("src/main"));
+        assert_eq!(active_at_mention("plain text"), None);
+        assert_eq!(active_at_mention("hello\u{3000}world"), None);
+        assert_eq!(active_at_mention("hello\u{00a0}world"), None);
+        assert_eq!(
+            active_at_mention("hello\u{3000}@src/main"),
+            Some("src/main")
+        );
+        assert_eq!(
+            replace_active_at_mention("check @src", "src/lib.rs"),
+            "check @src/lib.rs "
+        );
+        assert_eq!(
+            replace_active_at_mention("hello\u{3000}@src", "src/lib.rs"),
+            "hello\u{3000}@src/lib.rs "
+        );
+    }
+
+    #[test]
+    fn proof_chips_scope_to_current_turn_and_invalidate_superseded_checks() {
+        use crate::model::tag_current_turn_actions;
+
+        let u1 = br#"{"version":1,"kind":"message","role":"user","content":"run tests"}
+"#;
+        let a1 = br#"{"version":1,"kind":"message","role":"assistant","content":"all green"}
+"#;
+        let u2 = br#"{"version":1,"kind":"message","role":"user","content":"update code"}
+"#;
+        let a2 = br#"{"version":1,"kind":"message","role":"assistant","content":"updated"}
+"#;
+
+        // 1) Earlier turn passed `cargo test`, later turn failed `cargo test` -> no green chip.
+        let mut tape = Vec::new();
+        tape.extend_from_slice(u1);
+        tape.extend_from_slice(a1);
+        tape.extend_from_slice(u2);
+        tape.extend_from_slice(a2);
+        let events = format!(
+            "tape:{}\naction:a0\ntape:{}\ntape:{}\naction:a1\ntape:{}\n",
+            u1.len(),
+            a1.len(),
+            u2.len(),
+            a2.len(),
+        );
+        let mut actions = vec![
+            ActionReceipt::from_files("a0", "bash", "completed", r#"{"command":"cargo test"}"#),
+            ActionReceipt::from_files("a1", "bash", "failed", r#"{"command":"cargo test"}"#),
+        ];
+        tag_current_turn_actions(&mut actions, &tape, events.as_bytes());
+        assert!(collect_proof_chips(&[], &actions).is_empty());
+
+        // 2) Earlier turn passed `cargo test`, later turn edited code without re-running -> no stale chip.
+        let mut edited_actions = vec![
+            ActionReceipt::from_files("a0", "bash", "completed", r#"{"command":"cargo test"}"#),
+            ActionReceipt::from_files(
+                "a1",
+                "edit_file",
+                "completed",
+                r#"{"title":"Edit src/lib.rs"}"#,
+            ),
+        ];
+        tag_current_turn_actions(&mut edited_actions, &tape, events.as_bytes());
+        assert!(collect_proof_chips(&[], &edited_actions).is_empty());
+
+        // 3) Current turn had a failed `cargo test` then a later passing `cargo test` -> shows `cargo test`.
+        let mut single_turn_tape = Vec::new();
+        single_turn_tape.extend_from_slice(u1);
+        single_turn_tape.extend_from_slice(a1);
+        let single_turn_events = format!(
+            "tape:{}\naction:a0\naction:a1\naction:a2\ntape:{}\n",
+            u1.len(),
+            a1.len(),
+        );
+        let mut retry_pass = vec![
+            ActionReceipt::from_files("a0", "bash", "failed", r#"{"command":"cargo test"}"#),
+            ActionReceipt::from_files("a1", "edit_file", "completed", "{}"),
+            ActionReceipt::from_files("a2", "bash", "completed", r#"{"command":"cargo test"}"#),
+        ];
+        tag_current_turn_actions(
+            &mut retry_pass,
+            &single_turn_tape,
+            single_turn_events.as_bytes(),
+        );
+        assert_eq!(
+            collect_proof_chips(&[], &retry_pass),
+            vec!["cargo test".to_string()]
+        );
+
+        // 4) Current turn passed `cargo test` then later failed/running/cancelled -> invalidated.
+        for later_status in ["failed", "error", "running", "cancelled"] {
+            let mut invalidated = vec![
+                ActionReceipt::from_files("a0", "bash", "completed", r#"{"command":"cargo test"}"#),
+                ActionReceipt::from_files(
+                    "a1",
+                    "bash",
+                    later_status,
+                    r#"{"command":"cargo test"}"#,
+                ),
+            ];
+            let ev = format!(
+                "tape:{}\naction:a0\naction:a1\ntape:{}\n",
+                u1.len(),
+                a1.len()
+            );
+            tag_current_turn_actions(&mut invalidated, &single_turn_tape, ev.as_bytes());
+            assert!(
+                collect_proof_chips(&[], &invalidated).is_empty(),
+                "status {later_status} must invalidate earlier pass"
+            );
+        }
+
+        // 5) Branch checks_summary must only produce proof chips on explicit passing summaries.
+        let mk_branch = |checks: &str| BranchInfo {
+            name: "cand".into(),
+            status: "selected".into(),
+            base: None,
+            backing_kind: None,
+            workspace_ref: None,
+            summary: None,
+            diff_summary: None,
+            checks_summary: Some(checks.into()),
+            changed_files: Vec::new(),
+            diff_lines: Vec::new(),
+        };
+        assert!(collect_proof_chips(&[mk_branch("cargo test: 2 failed")], &[]).is_empty());
+        assert!(
+            collect_proof_chips(&[mk_branch("cargo test: 1 passed, 2 failed")], &[]).is_empty()
+        );
+        assert_eq!(
+            collect_proof_chips(
+                &[mk_branch(
+                    "cargo test ok · cargo clippy: 0 failed, 3 passed"
+                )],
+                &[]
+            ),
+            vec![
+                "cargo test ok".to_string(),
+                "cargo clippy: 0 failed, 3 passed".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn handoff_receipt_key_invalidates_across_sources_and_updates() {
+        use crate::discovery::{Candidate, HostStatus};
+        use crate::state::Instance;
+
+        let mk_instance = |boot: &str, agent: &str, verdict: &str| {
+            let mut snap = crate::client::Snapshot {
+                agent: agent.into(),
+                activity: Activity::Idle,
+                ..Default::default()
+            };
+            snap.messages.push(Message {
+                role: Role::Assistant,
+                text: verdict.into(),
+            });
+            Instance {
+                candidate: Candidate {
+                    runtime_dir: PathBuf::from(format!("/tmp/{boot}")),
+                    status: HostStatus {
+                        version: 2,
+                        local_attachment_protocol_version: 4,
+                        boot_id: boot.into(),
+                        pid: 1,
+                        readiness: "ready".into(),
+                        socket: PathBuf::from(format!("/tmp/{boot}/Alan OS/namespace.ap.sock")),
+                    },
+                },
+                agent: Some(agent.into()),
+                focus_epoch: 0,
+                link: Link::Live,
+                snap,
+                live: String::new(),
+                output_watermark: 0,
+                managed: false,
+                ephemeral: false,
+                project_name: None,
+                project_dir: None,
+                posture: String::new(),
+            }
+        };
+
+        let a = mk_instance("boot-a", "/agent/1", "Done A");
+        let b = mk_instance("boot-b", "/agent/1", "Done A");
+        let ra = build_handoff_receipt(&a).expect("receipt A");
+        let rb = build_handoff_receipt(&b).expect("receipt B");
+        assert_ne!(handoff_receipt_key(&ra), handoff_receipt_key(&rb));
+
+        let mut same_boot_other_agent = mk_instance("boot-a", "/agent/2", "Done A");
+        let r_other_agent =
+            build_handoff_receipt(&same_boot_other_agent).expect("receipt other agent");
+        assert_ne!(
+            handoff_receipt_key(&ra),
+            handoff_receipt_key(&r_other_agent)
+        );
+
+        same_boot_other_agent
+            .snap
+            .actions
+            .push(ActionReceipt::from_files(
+                "a0",
+                "bash",
+                "completed",
+                r#"{"command":"cargo test"}"#,
+            ));
+        let r_with_proof =
+            build_handoff_receipt(&same_boot_other_agent).expect("receipt with proof");
+        assert_ne!(
+            handoff_receipt_key(&r_other_agent),
+            handoff_receipt_key(&r_with_proof)
+        );
+    }
+
+    #[test]
+    fn action_group_key_invalidates_across_sources_and_action_contents() {
+        let g1 = ActionGroup {
+            id: "a0".into(),
+            read_only: true,
+            items: vec![ActionReceipt::from_files(
+                "a0",
+                "read_file",
+                "completed",
+                r#"{"title":"Read src/a.rs"}"#,
+            )],
+        };
+        let g2 = ActionGroup {
+            id: "a0".into(),
+            read_only: true,
+            items: vec![ActionReceipt::from_files(
+                "a0",
+                "read_file",
+                "completed",
+                r#"{"title":"Read src/b.rs"}"#,
+            )],
+        };
+        // Different Agent Process / instance scopes with identical group IDs/sizes/running counts
+        // must produce distinct keys.
+        assert_ne!(
+            action_group_key(&("boot-a|/agent/1".into(), g1.clone())),
+            action_group_key(&("boot-b|/agent/1".into(), g1.clone())),
+        );
+        // Same scope with different rendered action content must also invalidate.
+        assert_ne!(
+            action_group_key(&("boot-a|/agent/1".into(), g1)),
+            action_group_key(&("boot-a|/agent/1".into(), g2)),
+        );
+    }
 }

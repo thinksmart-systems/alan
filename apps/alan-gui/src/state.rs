@@ -10,12 +10,16 @@ use nsh_core::prelude::*;
 
 use crate::cli_bridge::{
     MemoryListReport, MemoryShowReport, PackageEntry, ProjectInboxDto, ProjectRecordDto,
-    RoutingOverview,
+    RoutingOverview, SavedGrantDto, canonical_grant_id_for_path, save_host_grant_sync,
 };
 use crate::client::Snapshot;
 use crate::discovery::{Candidate, attach_command, discover, search_roots};
 use crate::host_runner::{LaunchMode, ManagedHost, Posture, ReifiedMount};
-use crate::model::{Activity, FsEntry, FsPreview, PendingRequest};
+pub use crate::model::MountChip;
+use crate::model::{
+    Activity, FsEntry, FsPreview, PendingRequest, parse_submission_intent,
+    turns_to_rollback_to_frame,
+};
 use crate::tactile;
 use crate::worker::{Bridge, Intent, Key, Update};
 
@@ -24,12 +28,12 @@ pub enum StageTab {
     #[default]
     Conversation,
     Tape,
+    Changes,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawerTab {
     #[default]
-    Proc,
     Mnt,
     Fs,
 }
@@ -58,6 +62,20 @@ pub enum StyleEdition {
     Swiss,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RackLayout {
+    #[default]
+    Top,
+    Side,
+}
+
+pub fn parse_rack_layout(raw: &str) -> RackLayout {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "side" | "left" | "vertical" => RackLayout::Side,
+        _ => RackLayout::Top,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
     Attaching,
@@ -76,6 +94,7 @@ pub struct Instance {
     pub live: String,
     pub output_watermark: u64,
     pub managed: bool,
+    pub ephemeral: bool,
     pub project_name: Option<String>,
     pub project_dir: Option<PathBuf>,
     pub posture: String,
@@ -86,6 +105,14 @@ impl Instance {
         &self.candidate.status.boot_id
     }
 
+    pub fn is_tty(&self) -> bool {
+        !self.managed
+    }
+
+    pub fn is_scratchpad(&self) -> bool {
+        self.ephemeral && self.project_dir.is_none()
+    }
+
     pub fn label(&self) -> String {
         self.project_name
             .clone()
@@ -94,6 +121,16 @@ impl Instance {
 
     pub fn agent_path(&self) -> String {
         self.agent.clone().unwrap_or_else(|| "/agent/root".into())
+    }
+
+    pub fn pid_badge(&self) -> Option<String> {
+        let path = self.agent_path();
+        if !self.snap.root_agent.is_empty() && path != self.snap.root_agent {
+            let pid = path.rsplit('/').next().unwrap_or(&path);
+            Some(format!("#{pid}"))
+        } else {
+            None
+        }
     }
 
     /// True when `self.snap` belongs to the currently selected Agent Process.
@@ -212,9 +249,17 @@ pub struct Store {
     pub focus: Signal<Option<Key>>,
     pub draft: Signal<String>,
     pub answer_draft: Signal<String>,
-    pub xray_open: Signal<bool>,
+    pub drawer_open: Signal<bool>,
+    pub drawer_pinned: Signal<bool>,
     pub palette_open: Signal<bool>,
     pub palette_query: Signal<String>,
+    pub mount_chips: Signal<Vec<MountChip>>,
+    pub mount_picker_open: Signal<bool>,
+    pub mount_picker_query: Signal<String>,
+    pub recent_mount_grants: Signal<Vec<String>>,
+    pub saved_grants: Signal<Vec<SavedGrantDto>>,
+    pub yield_index: Signal<usize>,
+    pub yield_inspect_open: Signal<bool>,
     pub toast: Signal<Option<(String, bool)>>,
     /// Progressive disclosure: Action receipts and request evidence.
     pub actions_open: Signal<bool>,
@@ -225,21 +270,29 @@ pub struct Store {
     pub theme: Signal<ThemeMode>,
     /// Visual typography & accent edition: `Field` (SF Mono + Signal Orange) or `Swiss` (SF Pro + Klein Blue).
     pub style: Signal<StyleEdition>,
+    /// Micro-skeuomorphic Project Rack orientation (`Top` Form 3 vs `Side` Form 4).
+    pub rack_layout: Signal<RackLayout>,
+    /// Whether the recessed dark Project Bay (workstreams + /proc) is expanded.
+    pub rack_bay_open: Signal<bool>,
+    /// Whether the Project Bay stays pinned open across project/agent switches.
+    pub rack_bay_pinned: Signal<bool>,
+    /// Live root window width in points (used for responsive Side bay collapse/overlay).
+    pub window_width: Signal<f32>,
     /// Launch options sheet for a picked folder: (dir, mode, posture).
     pub open_prompt: Signal<Option<(PathBuf, LaunchMode, Posture)>>,
     /// Quit confirmation modal when managed projects are actively running.
     pub confirm_quit: Signal<bool>,
-    /// Center stage view tab: Conversation | Tape.
+    /// Center stage view tab: Conversation | Tape | Changes.
     pub stage_tab: Signal<StageTab>,
-    /// Right workbench panel tab: `/proc` | `/mnt` | `/fs`.
+    /// Right workbench panel tab: Mounts & Inbox (`Mnt`) | Files (`Fs`).
     pub drawer_tab: Signal<DrawerTab>,
     /// Persistent bound projects from `alan project list`.
     pub projects: Signal<Vec<ProjectRecordDto>>,
-    /// Currently selected `project_key` (persists even when sleeping).
+    /// Currently selected `project_key` (persists across idle projects).
     pub selected_project: Signal<Option<String>>,
     /// Workflow inbox digests for the currently selected project.
     pub project_inbox: Signal<Option<ProjectInboxDto>>,
-    /// Inline `+ New Workstream` form disclosure on the sleeping project stage.
+    /// Inline `+ New Workstream` form disclosure inside the Project Bay.
     pub workstream_form_open: Signal<bool>,
     /// Sidebar projects/instances whose workstreams & /proc tree is expanded.
     pub expanded_projects: Signal<HashSet<Key>>,
@@ -262,8 +315,14 @@ pub struct Store {
     bridge: Stored<Option<Bridge>>,
     managed_hosts: Stored<HashMap<Key, ManagedHost>>,
     reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
-    pending_wake_prompts: Stored<HashMap<PathBuf, Vec<(String, bool)>>>,
-    waking_projects: Stored<HashSet<PathBuf>>,
+    pending_start_prompts: Stored<HashMap<PathBuf, Vec<PendingStartPrompt>>>,
+    waking_projects: Signal<HashSet<PathBuf>>,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Store {
@@ -274,19 +333,31 @@ impl Store {
             focus: signal(None),
             draft: signal(String::new()),
             answer_draft: signal(String::new()),
-            xray_open: signal(true),
+            drawer_open: signal(false),
+            drawer_pinned: signal(false),
             palette_open: signal(false),
             palette_query: signal(String::new()),
+            mount_chips: signal(Vec::new()),
+            mount_picker_open: signal(false),
+            mount_picker_query: signal(String::new()),
+            recent_mount_grants: signal(Vec::new()),
+            saved_grants: signal(Vec::new()),
+            yield_index: signal(0),
+            yield_inspect_open: signal(false),
             toast: signal(None),
             actions_open: signal(false),
             details_open: signal(None),
             sound_enabled: signal(true),
             theme: signal(ThemeMode::Light),
             style: signal(StyleEdition::Field),
+            rack_layout: signal(RackLayout::Top),
+            rack_bay_open: signal(false),
+            rack_bay_pinned: signal(false),
+            window_width: signal(1280.0),
             open_prompt: signal(None),
             confirm_quit: signal(false),
             stage_tab: signal(StageTab::Conversation),
-            drawer_tab: signal(DrawerTab::Proc),
+            drawer_tab: signal(DrawerTab::Mnt),
             projects: signal(Vec::new()),
             selected_project: signal(None),
             project_inbox: signal(None),
@@ -308,8 +379,8 @@ impl Store {
             bridge: stored(None),
             managed_hosts: stored(HashMap::new()),
             reified_mounts: stored(HashMap::new()),
-            pending_wake_prompts: stored(HashMap::new()),
-            waking_projects: stored(HashSet::new()),
+            pending_start_prompts: stored(HashMap::new()),
+            waking_projects: signal(HashSet::new()),
         }
     }
 
@@ -328,6 +399,7 @@ impl Store {
         });
         self.scan_with_feedback(false);
         self.refresh_projects();
+        self.refresh_host_grants();
     }
 
     pub fn toggle_theme(&self) {
@@ -419,6 +491,7 @@ impl Store {
                     live: String::new(),
                     output_watermark: 0,
                     managed: false,
+                    ephemeral: false,
                     project_name: None,
                     project_dir: None,
                     posture: String::new(),
@@ -452,51 +525,146 @@ impl Store {
         });
     }
 
+    pub fn is_starting_project(&self, dir: &Path) -> bool {
+        self.waking_projects
+            .with(|set| set.iter().any(|p| same_dir(p, dir)))
+    }
+
+    pub fn is_starting_selected_project(&self) -> bool {
+        self.focused_project()
+            .is_some_and(|p| self.is_starting_project(&p.canonical_root_path))
+    }
+
     /// Launch an isolated `alan host serve` child process for `project_dir`.
     pub fn open_project(&self, project_dir: PathBuf, mode: LaunchMode, posture: Posture) {
-        if let Some(inst) = self.instances.with_untracked(|list| {
-            list.iter()
-                .find(|i| {
-                    i.project_dir
-                        .as_deref()
-                        .is_some_and(|d| same_dir(d, &project_dir))
-                })
-                .cloned()
-        }) {
+        self.open_project_with_grants(project_dir, mode, posture, Vec::new());
+    }
+
+    /// Launch `alan host serve` with pending `MountChip` grants saved & passed via `--grant <id>`.
+    pub fn open_project_with_grants(
+        &self,
+        project_dir: PathBuf,
+        mode: LaunchMode,
+        posture: Posture,
+        mounts: Vec<MountChip>,
+    ) {
+        self.spawn_project_host(project_dir, mode, posture, mounts, false);
+    }
+
+    fn spawn_project_host(
+        &self,
+        project_dir: PathBuf,
+        mode: LaunchMode,
+        posture: Posture,
+        mounts: Vec<MountChip>,
+        scratchpad: bool,
+    ) {
+        if mode == LaunchMode::Fresh
+            && let Some(inst) = self.instances.with_untracked(|list| {
+                list.iter()
+                    .find(|i| {
+                        !i.ephemeral
+                            && i.project_dir
+                                .as_deref()
+                                .is_some_and(|d| same_dir(d, &project_dir))
+                    })
+                    .cloned()
+            })
+        {
             self.select_instance(inst.key());
             return;
         }
-        let started_new = self
-            .waking_projects
-            .with(|set| mark_waking(set, &project_dir));
+        let mut started_new = false;
+        self.waking_projects.update(|set| {
+            started_new = mark_waking(set, &project_dir);
+        });
         if !started_new {
             return;
         }
         let store = *self;
-        let label = crate::host_runner::project_label(&project_dir);
+        let label = if scratchpad {
+            "Scratchpad".to_string()
+        } else {
+            crate::host_runner::project_label(&project_dir)
+        };
         self.settings_open.set(false);
         self.toast.set(Some((format!("Starting {label}…"), true)));
         Owner::detached().run(move || {
             drop(spawn(async move {
                 let dir = project_dir.clone();
-                let booted = blocking(move || {
-                    let _ = crate::cli_bridge::bind_project_sync(&dir, None);
-                    ManagedHost::spawn(&dir, mode, posture)
+                let booted = blocking(move || -> anyhow::Result<(ManagedHost, Vec<MountChip>)> {
+                    if mode != LaunchMode::Ephemeral {
+                        let _ = crate::cli_bridge::bind_project_sync(&dir, None);
+                    }
+                    let mut resolved_chips = Vec::with_capacity(mounts.len());
+                    let mut grant_ids = Vec::with_capacity(mounts.len());
+                    for mut chip in mounts {
+                        if let (Some(id), Some(_)) = (&chip.grant_id, &chip.namespace_path) {
+                            grant_ids.push(id.clone());
+                            resolved_chips.push(chip);
+                        } else {
+                            let id = canonical_grant_id_for_path(&chip.path);
+                            let saved = save_host_grant_sync(&id, &chip.path, chip.read_write)?;
+                            grant_ids.push(saved.id.clone());
+                            chip.grant_id = Some(saved.id);
+                            chip.namespace_path = Some(saved.namespace_path);
+                            resolved_chips.push(chip);
+                        }
+                    }
+                    let host = ManagedHost::spawn_with_grants(&dir, mode, posture, &grant_ids)?;
+                    Ok((host, resolved_chips))
                 })
                 .await;
-                store
-                    .waking_projects
-                    .with(|set| clear_waking(set, &project_dir));
+                store.waking_projects.update(|set| {
+                    clear_waking(set, &project_dir);
+                });
                 match booted {
-                    Ok(Ok(host)) => {
-                        store.attach_managed(host);
-                        store.refresh_projects();
+                    Ok(Ok((host, resolved_chips))) => {
+                        if !resolved_chips.is_empty() {
+                            store.pending_start_prompts.with(|map| {
+                                update_queued_mount_grants(map, &project_dir, &resolved_chips);
+                            });
+                            store.refresh_host_grants();
+                        }
+                        store.attach_managed_with_options(
+                            host,
+                            mode == LaunchMode::Ephemeral,
+                            scratchpad,
+                        );
+                        if mode != LaunchMode::Ephemeral {
+                            store.refresh_projects();
+                        }
                     }
                     Ok(Err(err)) => store.handle_open_failure(&project_dir, format!("{err:#}")),
                     Err(err) => store.handle_open_failure(&project_dir, format!("{err}")),
                 }
             }));
         });
+    }
+
+    /// Launch an ephemeral (`--ephemeral`) Scratchpad instance.
+    pub fn open_scratchpad(&self) {
+        if let Some(existing) = self
+            .instances
+            .with_untracked(|list| list.iter().find(|i| i.is_scratchpad()).cloned())
+        {
+            self.select_instance(existing.key());
+            return;
+        }
+        let scratch_dir = std::env::temp_dir().join(format!("alan-scratch-{}", std::process::id()));
+        if let Err(err) = std::fs::create_dir_all(&scratch_dir) {
+            self.toast
+                .set(Some((format!("Scratchpad failed: {err}"), false)));
+            return;
+        }
+        let posture = self.default_posture.get_untracked();
+        self.spawn_project_host(
+            scratch_dir,
+            LaunchMode::Ephemeral,
+            posture,
+            Vec::new(),
+            true,
+        );
     }
 
     fn handle_open_failure(&self, dir: &Path, err: String) {
@@ -513,26 +681,33 @@ impl Store {
             .unwrap_or(false);
         if focused_match {
             let drained = self
-                .pending_wake_prompts
-                .with(|map| take_wake_prompts(map, dir));
+                .pending_start_prompts
+                .with(|map| take_start_prompts(map, dir));
             if !drained.is_empty() {
                 let current = self.draft.get_untracked();
                 self.draft.set(merge_restored_draft(&current, &drained));
+                if self.mount_chips.with_untracked(Vec::is_empty)
+                    && let Some((_, _, mounts)) = drained.last()
+                    && !mounts.is_empty()
+                {
+                    self.mount_chips.set(mounts.clone());
+                }
                 self.toast.set(Some((
-                    format!("Open failed (draft restored): {err}"),
+                    format!("Start failed (draft restored): {err}"),
                     false,
                 )));
                 return;
             }
         }
-        self.toast.set(Some((format!("Open failed: {err}"), false)));
+        self.toast
+            .set(Some((format!("Start failed: {err}"), false)));
     }
 
-    fn attach_managed(&self, host: ManagedHost) {
+    fn attach_managed_with_options(&self, host: ManagedHost, ephemeral: bool, scratchpad: bool) {
         let candidate = host.candidate.clone();
         let key = candidate.status.boot_id.clone();
-        let name = host.project_name.clone();
-        let dir = host.project_dir.clone();
+        let (name, dir) =
+            managed_instance_metadata(&host.project_name, &host.project_dir, scratchpad);
         let posture = host.posture.clone();
         self.managed_hosts.with(|map| {
             map.insert(key.clone(), host);
@@ -555,8 +730,9 @@ impl Store {
                     live: String::new(),
                     output_watermark: 0,
                     managed: true,
+                    ephemeral,
                     project_name: Some(name.clone()),
-                    project_dir: Some(dir),
+                    project_dir: dir,
                     posture,
                 });
                 attach_epoch = Some(0);
@@ -735,7 +911,175 @@ impl Store {
         }
     }
 
-    pub fn wake_selected_project(&self) {
+    pub fn open_drawer(&self, tab: DrawerTab) {
+        self.drawer_tab.set(tab);
+        self.drawer_open.set(true);
+        match tab {
+            DrawerTab::Mnt => {
+                if let Some(p) = self.focused_project() {
+                    self.refresh_project_inbox(p.canonical_root_path);
+                }
+            }
+            DrawerTab::Fs => {
+                if self.focused().is_some() && self.fs_entries.with_untracked(Vec::is_empty) {
+                    let p = self.fs_path.get_untracked();
+                    self.browse_fs(p);
+                }
+            }
+        }
+    }
+
+    pub fn toggle_drawer(&self) {
+        let next = !self.drawer_open.get_untracked();
+        if next {
+            let tab = self.drawer_tab.get_untracked();
+            self.open_drawer(tab);
+        } else {
+            self.drawer_open.set(false);
+        }
+    }
+
+    pub fn close_drawer(&self) {
+        self.drawer_open.set(false);
+    }
+
+    pub fn toggle_drawer_pin(&self) {
+        let next = !self.drawer_pinned.get_untracked();
+        self.drawer_pinned.set(next);
+        if next && !self.drawer_open.get_untracked() {
+            let tab = self.drawer_tab.get_untracked();
+            self.open_drawer(tab);
+        }
+    }
+
+    pub fn set_rack_layout(&self, layout: RackLayout) {
+        if self.rack_layout.get_untracked() != layout {
+            self.rack_layout.set(layout);
+            tactile::play(tactile::Click::Toggle);
+        }
+    }
+
+    pub fn toggle_rack_layout(&self) {
+        let next = next_rack_layout(self.rack_layout.get_untracked());
+        self.rack_layout.set(next);
+        tactile::play(tactile::Click::Toggle);
+    }
+
+    pub fn open_rack_bay(&self) {
+        self.rack_bay_open.set(true);
+    }
+
+    pub fn close_rack_bay(&self) {
+        self.rack_bay_open.set(false);
+    }
+
+    pub fn toggle_rack_bay(&self) {
+        let next = !self.rack_bay_open.get_untracked();
+        self.rack_bay_open.set(next);
+        tactile::play(tactile::Click::Toggle);
+    }
+
+    pub fn toggle_rack_bay_pin(&self) {
+        let (next_open, next_pinned) = rack_bay_after_pin_toggle(
+            self.rack_bay_open.get_untracked(),
+            self.rack_bay_pinned.get_untracked(),
+        );
+        self.rack_bay_pinned.set(next_pinned);
+        self.rack_bay_open.set(next_open);
+        tactile::play(tactile::Click::Toggle);
+    }
+
+    pub fn select_project_from_rack(&self, project_key: &str) {
+        let selected = self.selected_project.get_untracked();
+        let (should_select, next_bay_open) = rack_selection_transition(
+            selected.as_deref(),
+            project_key,
+            self.rack_bay_open.get_untracked(),
+            self.rack_bay_pinned.get_untracked(),
+        );
+        if should_select {
+            self.select_project(project_key);
+        } else {
+            tactile::play(tactile::Click::Toggle);
+        }
+        self.rack_bay_open.set(next_bay_open);
+    }
+
+    pub fn focus_agent_from_bay(&self, key: &str, agent: String) {
+        self.focus_agent(key, agent);
+        let next_open = rack_bay_after_agent_focus(
+            self.rack_bay_open.get_untracked(),
+            self.rack_bay_pinned.get_untracked(),
+        );
+        self.rack_bay_open.set(next_open);
+    }
+
+    fn saved_grant_for_path(&self, path: &Path, rw: bool) -> (Option<String>, Option<String>) {
+        self.saved_grants.with_untracked(|grants| {
+            grants
+                .iter()
+                .find(|g| {
+                    !g.revoked && same_dir(&g.canonical_path, path) && g.is_read_write() == rw
+                })
+                .map(|g| (Some(g.id.clone()), Some(g.namespace_path.clone())))
+                .unwrap_or((None, None))
+        })
+    }
+
+    pub fn add_mount_chip(&self, path: PathBuf, rw: bool) {
+        let label = path.display().to_string();
+        let (grant_id, namespace_path) = self.saved_grant_for_path(&path, rw);
+        self.mount_chips.update(|chips| {
+            add_mount_chip_in(chips, path, rw, grant_id, namespace_path);
+        });
+        self.recent_mount_grants
+            .update(|recent| record_recent_mount_in(recent, label));
+    }
+
+    pub fn toggle_mount_chip_rw(&self, path: &Path) {
+        let next_rw = self.mount_chips.with_untracked(|chips| {
+            chips
+                .iter()
+                .find(|c| same_dir(&c.path, path))
+                .map(|c| !c.read_write)
+                .unwrap_or(false)
+        });
+        let (grant_id, namespace_path) = self.saved_grant_for_path(path, next_rw);
+        self.mount_chips.update(|chips| {
+            toggle_mount_chip_rw_in(chips, path, grant_id, namespace_path);
+        });
+    }
+
+    pub fn remove_mount_chip(&self, path: &Path) {
+        self.mount_chips
+            .update(|chips| remove_mount_chip_in(chips, path));
+    }
+
+    pub fn clear_mount_chips(&self) {
+        self.mount_chips.update(Vec::clear);
+    }
+
+    pub fn open_mount_picker(&self) {
+        self.palette_open.set(false);
+        self.mount_picker_query.set(String::new());
+        self.mount_picker_open.set(true);
+        self.refresh_host_grants();
+    }
+
+    pub fn close_mount_picker(&self) {
+        self.mount_picker_open.set(false);
+        self.mount_picker_query.set(String::new());
+    }
+
+    pub fn toggle_mount_picker(&self) {
+        if self.mount_picker_open.get_untracked() {
+            self.close_mount_picker();
+        } else {
+            self.open_mount_picker();
+        }
+    }
+
+    pub fn start_selected_project(&self) {
         let Some(p) = self.focused_project() else {
             return;
         };
@@ -750,9 +1094,15 @@ impl Store {
 
     pub fn submit(&self, steer: bool) {
         let body = self.draft.get_untracked();
-        if body.trim().is_empty() {
-            return;
+        match evaluate_draft_submit(&body) {
+            DraftSubmitGate::IgnoreEmpty => return,
+            DraftSubmitGate::Reject(msg) => {
+                self.toast.set(Some((msg, false)));
+                return;
+            }
+            DraftSubmitGate::Proceed => {}
         }
+        let mounts = self.mount_chips.get_untracked();
         if let Some(instance) = self.focused() {
             if instance.link != Link::Live {
                 self.toast.set(Some((
@@ -761,17 +1111,41 @@ impl Store {
                 )));
                 return;
             }
+            if !mounts.is_empty()
+                && instance.snap_current()
+                && let Some(msg) = crate::worker::validate_mount_target(
+                    &instance.agent_path(),
+                    Some(&instance.snap.root_agent),
+                    &mounts,
+                )
+            {
+                self.toast.set(Some((msg, false)));
+                return;
+            }
             let key = instance.key().to_string();
-            self.send(Intent::Submit { key, body, steer });
+            self.send(Intent::Submit {
+                key,
+                body,
+                steer,
+                mounts,
+            });
             self.draft.set(String::new());
+            self.mount_chips.set(Vec::new());
             return;
         }
         if let Some(project) = self.focused_project() {
             let dir = project.canonical_root_path.clone();
-            self.pending_wake_prompts
-                .with(|map| enqueue_wake_prompt(map, &dir, body, steer));
+            self.pending_start_prompts
+                .with(|map| enqueue_start_prompt(map, &dir, body, steer, mounts.clone()));
             self.draft.set(String::new());
-            self.wake_selected_project();
+            self.mount_chips.set(Vec::new());
+            if let Some(inst) = self.instance_for_project(&project) {
+                self.select_instance(inst.key());
+            } else {
+                let mode = self.default_mode.get_untracked();
+                let posture = self.default_posture.get_untracked();
+                self.open_project_with_grants(dir, mode, posture, mounts);
+            }
             return;
         }
         self.toast.set(Some((
@@ -854,10 +1228,33 @@ impl Store {
     }
 
     pub fn rollback(&self, turns: usize) {
+        self.rollback_to_turns(turns);
+    }
+
+    pub fn rollback_to_turns(&self, turns: usize) {
+        if turns == 0 {
+            self.toast
+                .set(Some(("Already at the latest checkpoint".into(), true)));
+            return;
+        }
         let Some(key) = self.focus.get_untracked() else {
             return;
         };
         self.send(Intent::Rollback { key, turns });
+    }
+
+    pub fn rollback_to_frame(&self, frame_index: usize) {
+        let Some(inst) = self.focused() else {
+            return;
+        };
+        let Some(turns) = turns_to_rollback_to_frame(&inst.snap.tape_frames, frame_index) else {
+            self.toast.set(Some((
+                "No later turns to roll back from this frame".into(),
+                true,
+            )));
+            return;
+        };
+        self.rollback_to_turns(turns);
     }
 
     pub fn open_settings(&self) {
@@ -940,9 +1337,72 @@ impl Store {
         }
     }
 
+    pub fn open_in_editor(&self) {
+        let dir = self
+            .focused()
+            .and_then(|i| i.project_dir)
+            .or_else(|| self.focused_project().map(|p| p.canonical_root_path));
+        let Some(dir) = dir else {
+            self.toast
+                .set(Some(("No project folder selected to open".into(), false)));
+            return;
+        };
+        drop(reveal_path(dir.clone()));
+        self.toast
+            .set(Some((format!("Opened {}", dir.display()), true)));
+    }
+
     /// Pending decisions across attached instances, grouped by instance.
     pub fn attention(&self) -> Vec<Attention> {
         self.instances.with(|list| collect_attention(list))
+    }
+
+    pub fn current_yield(&self) -> Option<(usize, usize, Attention)> {
+        let list = self.attention();
+        let len = list.len();
+        if len == 0 {
+            return None;
+        }
+        let idx = clamped_yield_index(self.yield_index.get(), len);
+        list.into_iter().nth(idx).map(|att| (idx, len, att))
+    }
+
+    pub fn next_yield(&self) {
+        let len = self.attention().len();
+        if len > 0 {
+            self.yield_index.update(|idx| *idx = (*idx + 1) % len);
+        }
+    }
+
+    pub fn prev_yield(&self) {
+        let len = self.attention().len();
+        if len > 0 {
+            self.yield_index.update(|idx| *idx = (*idx + len - 1) % len);
+        }
+    }
+
+    pub fn jump_to_yield(&self, attention: &Attention) {
+        self.settings_open.set(false);
+        self.mount_picker_open.set(false);
+        self.palette_open.set(false);
+        self.focus_agent(&attention.key, attention.agent.clone());
+    }
+
+    pub fn cycle_and_jump_yield(&self) {
+        let list = self.attention();
+        if list.is_empty() {
+            return;
+        }
+        let next_idx = if list.len() > 1 {
+            let cur = clamped_yield_index(self.yield_index.get_untracked(), list.len());
+            (cur + 1) % list.len()
+        } else {
+            0
+        };
+        self.yield_index.set(next_idx);
+        if let Some(att) = list.get(next_idx) {
+            self.jump_to_yield(att);
+        }
     }
 
     fn apply(&self, update: Update) {
@@ -959,20 +1419,21 @@ impl Store {
                     });
                     if let Some(dir) = project_dir {
                         let queued = self
-                            .pending_wake_prompts
-                            .with(|map| take_wake_prompts(map, &dir));
-                        for (wake_body, steer) in queued {
+                            .pending_start_prompts
+                            .with(|map| take_start_prompts(map, &dir));
+                        for (start_body, steer, mounts) in queued {
                             self.send(Intent::Submit {
                                 key: key.clone(),
-                                body: wake_body,
+                                body: start_body,
                                 steer,
+                                mounts,
                             });
                         }
                     }
                 }
                 if accepted
                     && self.drawer_tab.get_untracked() == DrawerTab::Fs
-                    && self.xray_open.get_untracked()
+                    && self.drawer_open.get_untracked()
                     && self.focus.get_untracked().as_deref() == Some(key.as_str())
                 {
                     let path = self.fs_path.get_untracked();
@@ -1003,9 +1464,17 @@ impl Store {
             Update::Lost { key, reason } => self.edit(&key, |i| i.link = Link::Lost(reason)),
             Update::Detached(_) => {}
             Update::Receipt { message, ok, .. } => self.toast.set(Some((message, ok))),
-            Update::SubmitFailed { body, message, .. } => {
+            Update::SubmitFailed {
+                body,
+                mounts,
+                message,
+                ..
+            } => {
                 if self.draft.with_untracked(|d| d.trim().is_empty()) {
                     self.draft.set(body);
+                }
+                if self.mount_chips.with_untracked(Vec::is_empty) && !mounts.is_empty() {
+                    self.mount_chips.set(mounts);
                 }
                 self.toast.set(Some((message, false)));
             }
@@ -1083,6 +1552,18 @@ fn matched_project_for_instance_in<'a>(
         .find(|p| same_dir(&p.canonical_root_path, dir))
 }
 
+fn managed_instance_metadata(
+    project_name: &str,
+    project_dir: &Path,
+    scratchpad: bool,
+) -> (String, Option<PathBuf>) {
+    if scratchpad {
+        ("Scratchpad".to_string(), None)
+    } else {
+        (project_name.to_string(), Some(project_dir.to_path_buf()))
+    }
+}
+
 fn should_sync_instance_for_focus(
     current_focus: Option<&str>,
     selected_project: Option<&str>,
@@ -1092,23 +1573,26 @@ fn should_sync_instance_for_focus(
     current_focus != Some(target_key) || selected_project != expected_project
 }
 
-fn enqueue_wake_prompt(
-    map: &mut HashMap<PathBuf, Vec<(String, bool)>>,
+type PendingStartPrompt = (String, bool, Vec<MountChip>);
+
+fn enqueue_start_prompt(
+    map: &mut HashMap<PathBuf, Vec<PendingStartPrompt>>,
     dir: &Path,
     body: String,
     steer: bool,
+    mounts: Vec<MountChip>,
 ) {
     if let Some((_, queue)) = map.iter_mut().find(|(k, _)| same_dir(k, dir)) {
-        queue.push((body, steer));
+        queue.push((body, steer, mounts));
     } else {
-        map.insert(dir.to_path_buf(), vec![(body, steer)]);
+        map.insert(dir.to_path_buf(), vec![(body, steer, mounts)]);
     }
 }
 
-fn take_wake_prompts(
-    map: &mut HashMap<PathBuf, Vec<(String, bool)>>,
+fn take_start_prompts(
+    map: &mut HashMap<PathBuf, Vec<PendingStartPrompt>>,
     dir: &Path,
-) -> Vec<(String, bool)> {
+) -> Vec<PendingStartPrompt> {
     let matched_key = map.keys().find(|k| same_dir(k, dir)).cloned();
     matched_key.and_then(|k| map.remove(&k)).unwrap_or_default()
 }
@@ -1125,12 +1609,136 @@ fn clear_waking(set: &mut HashSet<PathBuf>, dir: &Path) {
     set.retain(|p| !same_dir(p, dir));
 }
 
-fn merge_restored_draft(current: &str, drained: &[(String, bool)]) -> String {
-    let mut parts: Vec<&str> = drained.iter().map(|(body, _)| body.as_str()).collect();
+fn merge_restored_draft(current: &str, drained: &[PendingStartPrompt]) -> String {
+    let mut parts: Vec<&str> = drained.iter().map(|(body, _, _)| body.as_str()).collect();
     if !current.trim().is_empty() {
         parts.push(current);
     }
     parts.join("\n\n")
+}
+
+fn update_queued_mount_grants(
+    map: &mut HashMap<PathBuf, Vec<PendingStartPrompt>>,
+    dir: &Path,
+    resolved: &[MountChip],
+) {
+    let Some((_, queue)) = map.iter_mut().find(|(k, _)| same_dir(k, dir)) else {
+        return;
+    };
+    for (_, _, mounts) in queue {
+        for chip in mounts {
+            if let Some(found) = resolved
+                .iter()
+                .find(|r| same_dir(&r.path, &chip.path) && r.read_write == chip.read_write)
+            {
+                chip.grant_id = found.grant_id.clone();
+                chip.namespace_path = found.namespace_path.clone();
+            }
+        }
+    }
+}
+
+fn add_mount_chip_in(
+    chips: &mut Vec<MountChip>,
+    path: PathBuf,
+    read_write: bool,
+    grant_id: Option<String>,
+    namespace_path: Option<String>,
+) {
+    if let Some(existing) = chips.iter_mut().find(|c| same_dir(&c.path, &path)) {
+        existing.read_write = read_write;
+        existing.grant_id = grant_id;
+        existing.namespace_path = namespace_path;
+    } else {
+        chips.push(MountChip {
+            path,
+            read_write,
+            grant_id,
+            namespace_path,
+        });
+    }
+}
+
+fn toggle_mount_chip_rw_in(
+    chips: &mut [MountChip],
+    path: &Path,
+    grant_id: Option<String>,
+    namespace_path: Option<String>,
+) {
+    if let Some(existing) = chips.iter_mut().find(|c| same_dir(&c.path, path)) {
+        existing.read_write = !existing.read_write;
+        existing.grant_id = grant_id;
+        existing.namespace_path = namespace_path;
+    }
+}
+
+fn remove_mount_chip_in(chips: &mut Vec<MountChip>, path: &Path) {
+    chips.retain(|c| !same_dir(&c.path, path));
+}
+
+fn record_recent_mount_in(recent: &mut Vec<String>, path: String) {
+    if path.trim().is_empty() {
+        return;
+    }
+    recent.retain(|existing| existing != &path);
+    recent.insert(0, path);
+    if recent.len() > 24 {
+        recent.truncate(24);
+    }
+}
+
+fn clamped_yield_index(index: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { index.min(len - 1) }
+}
+
+fn next_rack_layout(layout: RackLayout) -> RackLayout {
+    match layout {
+        RackLayout::Top => RackLayout::Side,
+        RackLayout::Side => RackLayout::Top,
+    }
+}
+
+fn rack_bay_after_pin_toggle(open: bool, pinned: bool) -> (bool, bool) {
+    let next_pinned = !pinned;
+    let next_open = if next_pinned { true } else { open };
+    (next_open, next_pinned)
+}
+
+/// Returns `(should_select_project, next_bay_open)` for clicking a project blade in the Rack.
+fn rack_selection_transition(
+    selected_project: Option<&str>,
+    target_project: &str,
+    bay_open: bool,
+    bay_pinned: bool,
+) -> (bool, bool) {
+    if selected_project == Some(target_project) {
+        (false, !bay_open)
+    } else if bay_pinned {
+        (true, bay_open)
+    } else {
+        (true, false)
+    }
+}
+
+fn rack_bay_after_agent_focus(bay_open: bool, bay_pinned: bool) -> bool {
+    if bay_pinned { bay_open } else { false }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DraftSubmitGate {
+    IgnoreEmpty,
+    Reject(String),
+    Proceed,
+}
+
+fn evaluate_draft_submit(body: &str) -> DraftSubmitGate {
+    if body.trim().is_empty() {
+        return DraftSubmitGate::IgnoreEmpty;
+    }
+    match parse_submission_intent(body) {
+        Ok(_) => DraftSubmitGate::Proceed,
+        Err(msg) => DraftSubmitGate::Reject(msg.into()),
+    }
 }
 
 #[cfg(test)]
@@ -1170,6 +1778,7 @@ mod tests {
             live: String::new(),
             output_watermark: 0,
             managed: false,
+            ephemeral: false,
             project_name: None,
             project_dir: None,
             posture: String::new(),
@@ -1330,7 +1939,7 @@ mod tests {
     #[test]
     fn v03_workbench_defaults_match_spec() {
         assert_eq!(StageTab::default(), StageTab::Conversation);
-        assert_eq!(DrawerTab::default(), DrawerTab::Proc);
+        assert_eq!(DrawerTab::default(), DrawerTab::Mnt);
         assert_eq!(ThemeMode::default(), ThemeMode::Light);
         assert_eq!(StyleEdition::default(), StyleEdition::Field);
         let dir = std::env::temp_dir();
@@ -1338,22 +1947,77 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_wake_prompts_preserve_per_project_fifo_and_lock() {
+    fn mount_chip_and_instance_badge_helpers_behave_cleanly() {
+        let mut chips = Vec::new();
+        let mut recent = Vec::new();
+        let dir = std::env::temp_dir();
+
+        add_mount_chip_in(
+            &mut chips,
+            dir.clone(),
+            false,
+            Some("g1".into()),
+            Some("/mnt/g1".into()),
+        );
+        record_recent_mount_in(&mut recent, dir.display().to_string());
+        assert_eq!(
+            chips,
+            vec![MountChip {
+                path: dir.clone(),
+                read_write: false,
+                grant_id: Some("g1".into()),
+                namespace_path: Some("/mnt/g1".into()),
+            }]
+        );
+        toggle_mount_chip_rw_in(&mut chips, &dir, None, None);
+        assert!(chips[0].read_write);
+        assert!(chips[0].grant_id.is_none());
+        add_mount_chip_in(&mut chips, dir.clone(), false, None, None);
+        assert_eq!(chips.len(), 1);
+        assert!(!chips[0].read_write);
+        record_recent_mount_in(&mut recent, dir.display().to_string());
+        assert_eq!(recent.len(), 1);
+        remove_mount_chip_in(&mut chips, &dir);
+        assert!(chips.is_empty());
+
+        let mut tty_inst = instance("dddddddd-1", Link::Live, 0);
+        tty_inst.snap.root_agent = "/agent/1".into();
+        tty_inst.agent = Some("/agent/42".into());
+        assert!(tty_inst.is_tty());
+        assert_eq!(tty_inst.pid_badge().as_deref(), Some("#42"));
+        tty_inst.managed = true;
+        tty_inst.agent = Some("/agent/1".into());
+        assert!(!tty_inst.is_tty());
+        assert!(tty_inst.pid_badge().is_none());
+    }
+
+    #[test]
+    fn concurrent_start_prompts_preserve_per_project_fifo_and_lock() {
         let mut prompts = HashMap::new();
         let dir_a = PathBuf::from("/tmp/proj-a");
         let dir_b = PathBuf::from("/tmp/proj-b");
-        enqueue_wake_prompt(&mut prompts, &dir_a, "first-a".into(), false);
-        enqueue_wake_prompt(&mut prompts, &dir_b, "first-b".into(), true);
-        enqueue_wake_prompt(&mut prompts, &dir_a, "second-a".into(), true);
+        let chip = MountChip::new(PathBuf::from("/tmp/notes"), false);
+        enqueue_start_prompt(
+            &mut prompts,
+            &dir_a,
+            "first-a".into(),
+            false,
+            vec![chip.clone()],
+        );
+        enqueue_start_prompt(&mut prompts, &dir_b, "first-b".into(), true, Vec::new());
+        enqueue_start_prompt(&mut prompts, &dir_a, "second-a".into(), true, Vec::new());
 
         assert_eq!(
-            take_wake_prompts(&mut prompts, &dir_a),
-            vec![("first-a".into(), false), ("second-a".into(), true)]
+            take_start_prompts(&mut prompts, &dir_a),
+            vec![
+                ("first-a".into(), false, vec![chip]),
+                ("second-a".into(), true, Vec::new()),
+            ]
         );
-        assert!(take_wake_prompts(&mut prompts, &dir_a).is_empty());
+        assert!(take_start_prompts(&mut prompts, &dir_a).is_empty());
         assert_eq!(
-            take_wake_prompts(&mut prompts, &dir_b),
-            vec![("first-b".into(), true)]
+            take_start_prompts(&mut prompts, &dir_b),
+            vec![("first-b".into(), true, Vec::new())]
         );
 
         let mut waking = HashSet::new();
@@ -1364,13 +2028,22 @@ mod tests {
         assert!(mark_waking(&mut waking, &dir_a));
 
         assert_eq!(
-            merge_restored_draft("", &[("p1".into(), false), ("p2".into(), true)]),
+            merge_restored_draft(
+                "",
+                &[
+                    ("p1".into(), false, Vec::new()),
+                    ("p2".into(), true, Vec::new()),
+                ]
+            ),
             "p1\n\np2"
         );
         assert_eq!(
-            merge_restored_draft("typing", &[("p1".into(), false)]),
+            merge_restored_draft("typing", &[("p1".into(), false, Vec::new())]),
             "p1\n\ntyping"
         );
+
+        assert_eq!(clamped_yield_index(0, 0), 0);
+        assert_eq!(clamped_yield_index(5, 3), 2);
     }
 
     #[test]
@@ -1436,5 +2109,114 @@ mod tests {
             "cccccccc-1",
             None,
         ));
+    }
+
+    #[test]
+    fn rack_layout_and_bay_pin_behavior() {
+        assert_eq!(RackLayout::default(), RackLayout::Top);
+        assert_eq!(parse_rack_layout("top"), RackLayout::Top);
+        assert_eq!(parse_rack_layout("side"), RackLayout::Side);
+        assert_eq!(parse_rack_layout("LEFT"), RackLayout::Side);
+        assert_eq!(parse_rack_layout("vertical"), RackLayout::Side);
+        assert_eq!(parse_rack_layout("unknown"), RackLayout::Top);
+        assert_eq!(next_rack_layout(RackLayout::Top), RackLayout::Side);
+        assert_eq!(next_rack_layout(RackLayout::Side), RackLayout::Top);
+
+        // Selecting a different project closes an unpinned open bay.
+        assert_eq!(
+            rack_selection_transition(Some("proj-a"), "proj-b", true, false),
+            (true, false)
+        );
+        assert_eq!(
+            rack_selection_transition(None, "proj-a", true, false),
+            (true, false)
+        );
+
+        // Clicking the already-selected project toggles the bay open/closed.
+        assert_eq!(
+            rack_selection_transition(Some("proj-a"), "proj-a", false, false),
+            (false, true)
+        );
+        assert_eq!(
+            rack_selection_transition(Some("proj-a"), "proj-a", true, false),
+            (false, false)
+        );
+        assert_eq!(
+            rack_selection_transition(Some("proj-a"), "proj-a", true, true),
+            (false, false)
+        );
+
+        // Pinning opens the bay and keeps it open across project switches and agent focus.
+        let (bay_open, bay_pinned) = rack_bay_after_pin_toggle(false, false);
+        assert!(bay_open);
+        assert!(bay_pinned);
+        assert_eq!(
+            rack_selection_transition(Some("proj-a"), "proj-b", bay_open, bay_pinned),
+            (true, true)
+        );
+        assert!(rack_bay_after_agent_focus(bay_open, bay_pinned));
+
+        // Unpinning leaves the bay in its current open state until a project/agent switch closes it.
+        let (bay_open, bay_pinned) = rack_bay_after_pin_toggle(bay_open, bay_pinned);
+        assert!(bay_open);
+        assert!(!bay_pinned);
+        assert!(!rack_bay_after_agent_focus(bay_open, bay_pinned));
+    }
+
+    #[test]
+    fn ephemeral_project_launch_preserves_directory_and_queued_prompts() {
+        let project_dir = PathBuf::from("/tmp/ephemeral-proj");
+        let (name, dir) = managed_instance_metadata("ephemeral-proj", &project_dir, false);
+        assert_eq!(name, "ephemeral-proj");
+        assert_eq!(dir.as_deref(), Some(project_dir.as_path()));
+
+        let mut proj_ephemeral = instance("eeeeeeee-1", Link::Live, 0);
+        proj_ephemeral.managed = true;
+        proj_ephemeral.ephemeral = true;
+        proj_ephemeral.project_name = Some(name);
+        proj_ephemeral.project_dir = dir;
+        assert!(!proj_ephemeral.is_scratchpad());
+
+        let mut prompts = HashMap::new();
+        enqueue_start_prompt(
+            &mut prompts,
+            &project_dir,
+            "first prompt".into(),
+            false,
+            Vec::new(),
+        );
+        let drained_dir = proj_ephemeral
+            .project_dir
+            .as_deref()
+            .expect("ephemeral project launch retains launch directory");
+        assert_eq!(
+            take_start_prompts(&mut prompts, drained_dir),
+            vec![("first prompt".into(), false, Vec::new())]
+        );
+
+        let (scratch_name, scratch_dir) =
+            managed_instance_metadata("scratch", Path::new("/tmp/alan-scratch-1"), true);
+        assert_eq!(scratch_name, "Scratchpad");
+        assert_eq!(scratch_dir, None);
+
+        let mut scratchpad = instance("ffffffff-1", Link::Live, 0);
+        scratchpad.managed = true;
+        scratchpad.ephemeral = true;
+        scratchpad.project_name = Some(scratch_name);
+        scratchpad.project_dir = scratch_dir;
+        assert!(scratchpad.is_scratchpad());
+    }
+
+    #[test]
+    fn empty_command_prefix_submission_is_rejected_by_draft_gate() {
+        assert_eq!(evaluate_draft_submit("   "), DraftSubmitGate::IgnoreEmpty);
+        for invalid in ["!", "!   ", "   !  "] {
+            assert_eq!(
+                evaluate_draft_submit(invalid),
+                DraftSubmitGate::Reject("Enter a command after !".into())
+            );
+        }
+        assert_eq!(evaluate_draft_submit("!pwd"), DraftSubmitGate::Proceed);
+        assert_eq!(evaluate_draft_submit(":force"), DraftSubmitGate::Proceed);
     }
 }

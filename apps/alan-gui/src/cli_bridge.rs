@@ -598,6 +598,83 @@ pub struct ProjectInboxDto {
     pub entries: Vec<InboxDigestDto>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct SavedGrantDto {
+    pub id: String,
+    pub label: String,
+    pub namespace_path: String,
+    pub canonical_path: PathBuf,
+    pub access: String,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+impl SavedGrantDto {
+    pub fn is_read_write(&self) -> bool {
+        matches!(
+            self.access.trim().to_ascii_lowercase().as_str(),
+            "read_write" | "read-write" | "rw"
+        )
+    }
+}
+
+pub fn canonical_grant_id_for_path(host_path: &Path) -> String {
+    let canonical = std::fs::canonicalize(host_path).unwrap_or_else(|_| host_path.to_path_buf());
+    let base = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mount");
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for c in base.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 32 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "mount" } else { slug };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canonical.to_string_lossy().as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("gui-{slug}-{:08x}", hash as u32)
+}
+
+pub fn list_host_grants_sync() -> Result<Vec<SavedGrantDto>> {
+    let raw = run_alan_sync(&["host", "grant", "list", "--json"])?;
+    let grants: Vec<SavedGrantDto> =
+        serde_json::from_str(&raw).context("parse `alan host grant list --json`")?;
+    Ok(grants.into_iter().filter(|g| !g.revoked).collect())
+}
+
+pub fn save_host_grant_sync(id: &str, host_path: &Path, read_write: bool) -> Result<SavedGrantDto> {
+    let path_str = host_path.to_string_lossy();
+    let access = if read_write {
+        "read-write"
+    } else {
+        "read-only"
+    };
+    let raw = run_alan_sync(&[
+        "host",
+        "grant",
+        "save",
+        id,
+        path_str.as_ref(),
+        "--access",
+        access,
+        "--json",
+    ])?;
+    serde_json::from_str(&raw).context("parse `alan host grant save --json`")
+}
+
 pub fn list_projects_sync() -> Result<Vec<ProjectRecordDto>> {
     let raw = run_alan_sync(&["project", "list", "--json"])?;
     let report: ProjectListDto =
@@ -826,5 +903,28 @@ mod tests {
         .unwrap();
         assert_eq!(mem.entries.len(), 1);
         assert_eq!(mem.entries[0].relative_path, "USER.md");
+    }
+
+    #[test]
+    fn saved_grant_dto_parses_and_canonical_id_is_valid() {
+        let raw = r#"[{
+            "id": "notes-ro",
+            "label": "Notes",
+            "namespace_path": "/mnt/notes-ro",
+            "canonical_path": "/tmp/notes",
+            "access": "read_only",
+            "revoked": false
+        }]"#;
+        let grants: Vec<SavedGrantDto> = serde_json::from_str(raw).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert!(!grants[0].is_read_write());
+        let id = canonical_grant_id_for_path(Path::new("/tmp/My Notes!"));
+        assert!(id.starts_with("gui-my-notes-"));
+        assert!(
+            id.len() <= 64
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
     }
 }
