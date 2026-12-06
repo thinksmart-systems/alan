@@ -457,21 +457,75 @@ fn write_ndjson_line(writer: &Arc<Mutex<UnixStream>>, payload: &impl Serialize) 
 }
 
 #[cfg(unix)]
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
-    let mut buf = Vec::new();
-    let mut limited = reader.take((max_bytes + 1) as u64);
-    if limited.read_until(b'\n', &mut buf)? == 0 {
-        return Ok(None);
+pub(crate) enum LineRead {
+    Line(String),
+    Eof,
+    WouldBlock,
+}
+
+#[cfg(unix)]
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    pending: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<LineRead> {
+    loop {
+        if pending.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("request line exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        let remaining = (max_bytes + 1).saturating_sub(pending.len());
+        let mut limited = reader.take(remaining as u64);
+        match limited.read_until(b'\n', pending) {
+            Ok(0) => {
+                if pending.is_empty() {
+                    return Ok(LineRead::Eof);
+                }
+                if pending.len() > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("request line exceeds maximum size of {max_bytes} bytes"),
+                    ));
+                }
+                let raw = std::mem::take(pending);
+                return String::from_utf8(raw)
+                    .map(LineRead::Line)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+            }
+            Ok(_) => {
+                if pending.len() > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("request line exceeds maximum size of {max_bytes} bytes"),
+                    ));
+                }
+                if pending.ends_with(b"\n") {
+                    let raw = std::mem::take(pending);
+                    return String::from_utf8(raw)
+                        .map(LineRead::Line)
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+                }
+                if pending.len() >= max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("request line exceeds maximum size of {max_bytes} bytes"),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(LineRead::WouldBlock);
+            }
+            Err(err) => return Err(err),
+        }
     }
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("request line exceeds maximum size of {max_bytes} bytes"),
-        ));
-    }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 #[cfg(unix)]
@@ -489,22 +543,15 @@ fn handle_connection(
     };
     let writer = Arc::new(Mutex::new(write_stream));
     let mut reader = BufReader::new(stream);
+    let mut pending_line = Vec::new();
     let mut subscriptions: HashMap<String, ObserveGuard> = HashMap::new();
     let mut next_sub_num: u64 = 1;
 
     while !shutdown.load(Ordering::SeqCst) {
-        let line = match read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES) {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(err)
-                if err.kind() == io::ErrorKind::Interrupted
-                    || matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-            {
-                continue;
-            }
+        let line = match read_bounded_line(&mut reader, &mut pending_line, MAX_REQUEST_LINE_BYTES) {
+            Ok(LineRead::Line(line)) => line,
+            Ok(LineRead::Eof) => break,
+            Ok(LineRead::WouldBlock) => continue,
             Err(_) => break,
         };
         let trimmed = line.trim();

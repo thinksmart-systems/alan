@@ -416,3 +416,53 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
         let _ = fs::remove_dir_all(&dir);
     });
 }
+
+#[test]
+fn partial_ndjson_frames_survive_read_timeouts_with_unix_stream_pair() {
+    use super::unix::{LineRead, read_bounded_line};
+
+    let (mut client, server) = UnixStream::pair().expect("unix stream pair");
+    server
+        .set_read_timeout(Some(Duration::from_millis(30)))
+        .expect("set short read timeout");
+    let mut reader = BufReader::new(server);
+    let mut pending = Vec::new();
+
+    client.write_all(br#"{"id":"p1","#).unwrap();
+    client.flush().unwrap();
+
+    // First read consumes the partial prefix and hits read timeout without losing bytes.
+    assert!(matches!(
+        read_bounded_line(&mut reader, &mut pending, 256).unwrap(),
+        LineRead::WouldBlock
+    ));
+    assert_eq!(pending, br#"{"id":"p1","#);
+
+    client.write_all(b"\"method\":\"ping\"}\n").unwrap();
+    client.flush().unwrap();
+
+    match read_bounded_line(&mut reader, &mut pending, 256).unwrap() {
+        LineRead::Line(line) => {
+            assert_eq!(line, "{\"id\":\"p1\",\"method\":\"ping\"}\n");
+        }
+        other => panic!(
+            "expected assembled line, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+    assert!(pending.is_empty());
+
+    // Enforces line-size limit across split timeout retries.
+    client.write_all(b"123456").unwrap();
+    client.flush().unwrap();
+    assert!(matches!(
+        read_bounded_line(&mut reader, &mut pending, 8).unwrap(),
+        LineRead::WouldBlock
+    ));
+    client.write_all(b"7890\n").unwrap();
+    client.flush().unwrap();
+    let err = read_bounded_line(&mut reader, &mut pending, 8)
+        .err()
+        .expect("oversized split line must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}

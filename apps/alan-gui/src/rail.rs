@@ -707,23 +707,17 @@ pub(crate) fn register_rack_controls(store: Store) {
                     ids::RACK_AGENT_FOCUS,
                     "Focused Agent",
                     Vec::new(),
-                    move || untracked(|| store.focused()).map(|i| i.agent_path()),
+                    move || {
+                        untracked(|| store.focused())
+                            .map(|i| bay_agent_id(i.key(), &i.agent_path()))
+                    },
                     move |raw| {
-                        let inst_key = untracked(|| {
-                            store.instances.with(|list| {
-                                list.iter()
-                                    .find(|i| {
-                                        i.agent_path() == raw
-                                            || i.snap.root_agent == raw
-                                            || i.snap.processes.iter().any(|p| p.agent_path == raw)
-                                    })
-                                    .map(|i| i.key().to_string())
-                            })
-                        });
-                        let Some(key) = inst_key else {
-                            return Err(format!("unknown agent `{raw}`"));
+                        let cartridges = untracked(|| bay_cartridges(store));
+                        let Some((key, agent_path)) = resolve_bay_agent_choice(&cartridges, raw)
+                        else {
+                            return Err(format!("unknown agent `{raw}` in active Project Bay"));
                         };
-                        store.focus_agent_from_bay(&key, raw.to_string());
+                        store.focus_agent_from_bay(&key, agent_path);
                         Ok(())
                     },
                 )
@@ -731,13 +725,21 @@ pub(crate) fn register_rack_controls(store: Store) {
                     untracked(|| bay_cartridges(store))
                         .into_iter()
                         .filter_map(|c| match c.kind {
-                            CartridgeKind::Root { agent_path, .. } => {
-                                Some(AgentItem::new(agent_path, c.title))
+                            CartridgeKind::Root {
+                                live_key: Some(live_key),
+                                agent_path,
+                                ..
                             }
-                            CartridgeKind::Process { agent_path, .. } => {
-                                Some(AgentItem::new(agent_path, c.title))
-                            }
-                            CartridgeKind::Workstream { .. } => None,
+                            | CartridgeKind::Process {
+                                live_key,
+                                agent_path,
+                                ..
+                            } => Some(AgentItem::new(
+                                bay_agent_id(&live_key, &agent_path),
+                                c.title,
+                            )),
+                            CartridgeKind::Root { live_key: None, .. }
+                            | CartridgeKind::Workstream { .. } => None,
                         })
                         .collect()
                 })
@@ -2141,6 +2143,39 @@ struct BayCartridgeItem {
     isolation_tag: Option<String>,
     git_worktree_fallback: bool,
     kind: CartridgeKind,
+}
+
+fn bay_agent_id(live_key: &str, agent_path: &str) -> String {
+    format!("{live_key}::{agent_path}")
+}
+
+fn resolve_bay_agent_choice(
+    cartridges: &[BayCartridgeItem],
+    raw: &str,
+) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    cartridges.iter().find_map(|c| match &c.kind {
+        CartridgeKind::Root {
+            live_key: Some(live_key),
+            agent_path,
+            ..
+        }
+        | CartridgeKind::Process {
+            live_key,
+            agent_path,
+            ..
+        } => {
+            if bay_agent_id(live_key, agent_path) == trimmed || agent_path == trimmed {
+                Some((live_key.clone(), agent_path.clone()))
+            } else {
+                None
+            }
+        }
+        CartridgeKind::Root { live_key: None, .. } | CartridgeKind::Workstream { .. } => None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3694,5 +3729,54 @@ mod tests {
         assert_eq!(cards[2].status_label, "running");
         assert_eq!(cards[2].isolation_tag.as_deref(), Some("CoW"));
         assert!(!cards[2].git_worktree_fallback);
+    }
+
+    #[test]
+    fn resolve_bay_agent_choice_scopes_strictly_to_active_bay_cartridges() {
+        let mut proj_a = test_project(Vec::new());
+        proj_a.project_key = "proj-a".into();
+        let mut inst_a = test_instance(true, false, Activity::Idle, 0);
+        inst_a.candidate.status.boot_id = "boot-a".into();
+        inst_a.snap.root_agent = "/agent/root".into();
+
+        let mut proj_b = test_project(Vec::new());
+        proj_b.project_key = "proj-b".into();
+        let mut inst_b = test_instance(true, false, Activity::Idle, 0);
+        inst_b.candidate.status.boot_id = "boot-b".into();
+        inst_b.snap.root_agent = "/agent/root".into();
+        inst_b.snap.processes.push(ProcessNode {
+            pid: 9,
+            agent_path: "/agent/9".into(),
+            parent_pid: Some(1),
+            status: "working".into(),
+            isolation: "native_cow".into(),
+            title: "worker".into(),
+        });
+
+        let cards_b = build_bay_cartridges_for_project(
+            &proj_b,
+            Some(&inst_b),
+            Some("boot-a"),
+            Some("/agent/root"),
+            false,
+        );
+        // Both scoped and bare `/agent/root` resolve to `boot-b`, never `boot-a`.
+        assert_eq!(
+            resolve_bay_agent_choice(&cards_b, "boot-b::/agent/root"),
+            Some(("boot-b".into(), "/agent/root".into()))
+        );
+        assert_eq!(
+            resolve_bay_agent_choice(&cards_b, "/agent/root"),
+            Some(("boot-b".into(), "/agent/root".into()))
+        );
+        assert_eq!(
+            resolve_bay_agent_choice(&cards_b, "boot-b::/agent/9"),
+            Some(("boot-b".into(), "/agent/9".into()))
+        );
+        // Rejects instance keys belonging to a different project's bay.
+        assert_eq!(
+            resolve_bay_agent_choice(&cards_b, "boot-a::/agent/root"),
+            None
+        );
     }
 }

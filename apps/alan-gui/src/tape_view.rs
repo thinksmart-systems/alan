@@ -113,7 +113,7 @@ fn turn_word(turns: usize) -> &'static str {
 pub fn render(store: Store) -> View {
     let filter_parts = use_part::<TabsParts>(ids::STAGE_TAPE_FILTER);
     let rollback_parts = use_part::<ButtonParts>(ids::STAGE_ROLLBACK);
-    let expanded = signal::<Option<usize>>(None);
+    let expanded = store.viewport_tape_frame;
     let selected_checkpoint = signal::<Option<RollbackPreview>>(None);
     let confirm_undo_last = signal(false);
 
@@ -379,14 +379,23 @@ fn frame_row(
             .get()
             .is_some_and(|p| p.frame_index == idx)
     };
+    let is_selected_frame = move || expanded.get() == Some(idx);
 
     let mut head = row()
         .gap(px(8.0))
         .px(px(8.0))
         .py(px(7.0))
         .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if is_selected_frame() || is_selected_cp() {
+                ink::accent_border()
+            } else {
+                ink::clear()
+            }
+        })
         .bg(move || {
-            if is_selected_cp() {
+            if is_selected_frame() || is_selected_cp() {
                 ink::klein_wash()
             } else {
                 ink::clear()
@@ -552,5 +561,39 @@ mod tests {
         assert_eq!(checkpoint_rollback_turns(&frames, &frames[3]), Some(1));
         assert_eq!(checkpoint_rollback_turns(&frames, &frames[6]), None);
         assert_eq!(checkpoint_rollback_turns(&frames, &frames[1]), None);
+    }
+
+    #[test]
+    fn viewport_tape_frame_signal_controls_frame_expansion() {
+        use nsh_ui_nsh::AgentCoreHarness;
+
+        let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::agent_bridge::install_agent_bridge(store);
+            (render(store), store)
+        });
+        harness.with_agent(move |registry| {
+            let res = crate::control_ipc::dispatch_viewport_ipc_request(
+                registry,
+                &nsh_ui_agent::IpcRequest::new(
+                    "tf-1",
+                    "act",
+                    serde_json::json!({
+                        "steps": [{
+                            "ref": ids::VIEWPORT_TAPE_FRAME,
+                            "action": "setValue",
+                            "args": [4]
+                        }]
+                    }),
+                ),
+            );
+            assert!(res.ok);
+            assert_eq!(store.viewport_tape_frame.get_untracked(), Some(4));
+            assert_eq!(store.stage_tab.get_untracked(), StageTab::Tape);
+            store.viewport_tape_frame.update(|cur| {
+                *cur = if *cur == Some(4) { None } else { Some(4) };
+            });
+            assert_eq!(store.viewport_tape_frame.get_untracked(), None);
+        });
     }
 }
