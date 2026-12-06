@@ -25,6 +25,7 @@ use crate::model::{
     Message, MountedGrantRef, PendingRequest, PlanStep, ProcessNode, RouteEdge, RuntimeNotice,
     TapeFrame, TurnTelemetry, Usage, build_turn_telemetry, parse_branch_record, parse_budget,
     parse_notice, parse_plan, parse_route_log, parse_tape, parse_tape_frames, parse_usage,
+    tag_current_turn_actions,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -160,6 +161,7 @@ impl Session {
             .await
             .unwrap_or_else(|_| agent.to_string());
         let sh = &self.shell;
+        let events = sh.cat(&format!("{agent}/events")).await.unwrap_or_default();
         let tape = sh
             .cat(&format!("{agent}/machine/tape"))
             .await
@@ -198,7 +200,8 @@ impl Session {
         let llm_summary = self.llm_summary().await;
         let messages = parse_tape(&tape, MAX_MESSAGES);
         let tape_frames = parse_tape_frames(&tape, MAX_MESSAGES);
-        let actions = self.actions(agent).await;
+        let mut actions = self.actions(agent).await;
+        tag_current_turn_actions(&mut actions, &tape, &events);
         let requests = self.pending_requests(agent).await;
         let plan = parse_plan(&sh.cat(&ui("plan")).await.unwrap_or_default());
         let usage = parse_usage(&sh.cat(&ui("usage")).await.unwrap_or_default());
@@ -593,9 +596,15 @@ impl Session {
         })
     }
 
-    /// Submit one prompt exactly as the terminal composer does.
-    pub async fn submit(&self, agent: &str, body: &str, mode: InputMode) -> Result<()> {
-        let record = UserInputRecord::new(InputIntent::Agent, mode, body);
+    /// Submit one prompt or explicit command exactly as the terminal composer does.
+    pub async fn submit(
+        &self,
+        agent: &str,
+        intent: InputIntent,
+        body: &str,
+        mode: InputMode,
+    ) -> Result<()> {
+        let record = UserInputRecord::new(intent, mode, body);
         let payload = record.encode_payload()?;
         self.write(&format!("{agent}/io/input"), &payload).await
     }

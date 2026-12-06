@@ -16,7 +16,10 @@ use crate::client::Snapshot;
 use crate::discovery::{Candidate, attach_command, discover, search_roots};
 use crate::host_runner::{LaunchMode, ManagedHost, Posture, ReifiedMount};
 pub use crate::model::MountChip;
-use crate::model::{Activity, FsEntry, FsPreview, PendingRequest, turns_to_rollback_to_frame};
+use crate::model::{
+    Activity, FsEntry, FsPreview, PendingRequest, parse_submission_intent,
+    turns_to_rollback_to_frame,
+};
 use crate::tactile;
 use crate::worker::{Bridge, Intent, Key, Update};
 
@@ -1091,8 +1094,13 @@ impl Store {
 
     pub fn submit(&self, steer: bool) {
         let body = self.draft.get_untracked();
-        if body.trim().is_empty() {
-            return;
+        match evaluate_draft_submit(&body) {
+            DraftSubmitGate::IgnoreEmpty => return,
+            DraftSubmitGate::Reject(msg) => {
+                self.toast.set(Some((msg, false)));
+                return;
+            }
+            DraftSubmitGate::Proceed => {}
         }
         let mounts = self.mount_chips.get_untracked();
         if let Some(instance) = self.focused() {
@@ -1716,6 +1724,23 @@ fn rack_bay_after_agent_focus(bay_open: bool, bay_pinned: bool) -> bool {
     if bay_pinned { bay_open } else { false }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DraftSubmitGate {
+    IgnoreEmpty,
+    Reject(String),
+    Proceed,
+}
+
+fn evaluate_draft_submit(body: &str) -> DraftSubmitGate {
+    if body.trim().is_empty() {
+        return DraftSubmitGate::IgnoreEmpty;
+    }
+    match parse_submission_intent(body) {
+        Ok(_) => DraftSubmitGate::Proceed,
+        Err(msg) => DraftSubmitGate::Reject(msg.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2180,5 +2205,18 @@ mod tests {
         scratchpad.project_name = Some(scratch_name);
         scratchpad.project_dir = scratch_dir;
         assert!(scratchpad.is_scratchpad());
+    }
+
+    #[test]
+    fn empty_command_prefix_submission_is_rejected_by_draft_gate() {
+        assert_eq!(evaluate_draft_submit("   "), DraftSubmitGate::IgnoreEmpty);
+        for invalid in ["!", "!   ", "   !  "] {
+            assert_eq!(
+                evaluate_draft_submit(invalid),
+                DraftSubmitGate::Reject("Enter a command after !".into())
+            );
+        }
+        assert_eq!(evaluate_draft_submit("!pwd"), DraftSubmitGate::Proceed);
+        assert_eq!(evaluate_draft_submit(":force"), DraftSubmitGate::Proceed);
     }
 }

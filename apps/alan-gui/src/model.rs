@@ -1,10 +1,13 @@
 //! Disposable projections of owner files. Nothing here is a source of truth:
 //! every value is re-derived from aP reads and can be dropped at any time.
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 
-use alan_agent_protocol::{UiBudgetSnapshot, UiNoticeKind, UiNoticeSnapshot, UiUsageSnapshot};
+use alan_agent_protocol::{
+    InputIntent, UiBudgetSnapshot, UiNoticeKind, UiNoticeSnapshot, UiUsageSnapshot,
+};
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -79,6 +82,19 @@ pub fn format_prompt_with_mounts(body: &str, mounts: &[MountChip]) -> String {
     format!("{body}\n\n[Mounted namespace paths]\n{}", lines.join("\n"))
 }
 
+/// Parse composer or queued submission prefix (`!cmd` -> `Command`, `:prompt` -> `ForceAgent`).
+pub fn parse_submission_intent(raw: &str) -> Result<(InputIntent, String), &'static str> {
+    let (intent, body) = alan_agent_protocol::parse_input_prefix(raw.trim_start());
+    if body.trim().is_empty() {
+        return Err(match intent {
+            InputIntent::Command => "Enter a command after !",
+            InputIntent::ForceAgent => "Enter a prompt after :",
+            InputIntent::Agent => "Message cannot be empty",
+        });
+    }
+    Ok((intent, body.to_string()))
+}
+
 /// Upper bound on transcript messages kept per instance (tail of the Tape).
 pub const MAX_MESSAGES: usize = 200;
 /// Upper bound on Action receipts kept per instance.
@@ -143,6 +159,7 @@ pub struct ActionReceipt {
     pub status: String,
     pub title: String,
     pub command: Option<String>,
+    pub in_current_turn: bool,
 }
 
 impl ActionReceipt {
@@ -178,11 +195,83 @@ impl ActionReceipt {
             status: status.trim().to_string(),
             title,
             command,
+            in_current_turn: true,
         }
     }
 
     pub fn running(&self) -> bool {
         self.status == "running"
+    }
+}
+
+fn is_tape_user_input_line(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).ok().is_some_and(|v| {
+        v.get("kind").and_then(Value::as_str) == Some("message")
+            && v.get("role").and_then(Value::as_str) == Some("user")
+    })
+}
+
+/// Tag `actions` with whether each action belongs to the current/latest turn
+/// (created since the last `TapeKind::Input` boundary in `{agent}/machine/tape`),
+/// by correlating `tape:<len>` and `action:<id>` records in `{agent}/events`.
+pub fn tag_current_turn_actions(
+    actions: &mut [ActionReceipt],
+    tape_bytes: &[u8],
+    events_bytes: &[u8],
+) {
+    let total_inputs = String::from_utf8_lossy(tape_bytes)
+        .lines()
+        .filter(|line| is_tape_user_input_line(line))
+        .count();
+    if total_inputs == 0 {
+        for action in actions {
+            action.in_current_turn = false;
+        }
+        return;
+    }
+
+    let events_text = String::from_utf8_lossy(events_bytes);
+    let mut tape_cursor = 0usize;
+    let mut seen_inputs = 0usize;
+    let mut saw_tape_event = false;
+    let mut action_turn: HashMap<String, usize> = HashMap::new();
+
+    for line in events_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(len_str) = line.strip_prefix("tape:") {
+            let Ok(len) = len_str.parse::<usize>() else {
+                continue;
+            };
+            saw_tape_event = true;
+            let end = tape_cursor.saturating_add(len);
+            if end > tape_bytes.len() {
+                seen_inputs = total_inputs.saturating_add(1);
+                tape_cursor = tape_bytes.len();
+                continue;
+            }
+            let slice = String::from_utf8_lossy(&tape_bytes[tape_cursor..end]);
+            for tape_line in slice.lines() {
+                if is_tape_user_input_line(tape_line) {
+                    seen_inputs += 1;
+                }
+            }
+            tape_cursor = end;
+        } else if let Some(id) = line.strip_prefix("action:") {
+            let id = id.trim();
+            if !id.is_empty() {
+                action_turn.entry(id.to_string()).or_insert(seen_inputs);
+            }
+        }
+    }
+
+    if !saw_tape_event {
+        for action in actions {
+            action.in_current_turn = false;
+        }
+        return;
+    }
+
+    for action in actions {
+        action.in_current_turn = action_turn.get(&action.id).copied() == Some(total_inputs);
     }
 }
 
@@ -1405,5 +1494,81 @@ not json
         assert!(!prompt.contains("private-repo"));
         assert!(!prompt.contains("unresolved"));
         assert_eq!(format_prompt_with_mounts("Plain", &[]), "Plain");
+    }
+
+    #[test]
+    fn parse_submission_intent_handles_prefixes_and_rejects_empty_command() {
+        assert_eq!(
+            parse_submission_intent("!pwd"),
+            Ok((InputIntent::Command, "pwd".into()))
+        );
+        assert_eq!(
+            parse_submission_intent("   !cargo test"),
+            Ok((InputIntent::Command, "cargo test".into()))
+        );
+        assert_eq!(
+            parse_submission_intent("!!literal"),
+            Ok((InputIntent::Command, "!literal".into()))
+        );
+        assert_eq!(
+            parse_submission_intent(":force"),
+            Ok((InputIntent::ForceAgent, "force".into()))
+        );
+        assert_eq!(
+            parse_submission_intent("  hello agent"),
+            Ok((InputIntent::Agent, "hello agent".into()))
+        );
+        assert!(parse_submission_intent("!").is_err());
+        assert!(parse_submission_intent("!   ").is_err());
+        assert!(parse_submission_intent("   !   ").is_err());
+        assert!(parse_submission_intent(":").is_err());
+        assert!(parse_submission_intent(":   ").is_err());
+        assert!(parse_submission_intent("   ").is_err());
+    }
+
+    #[test]
+    fn tag_current_turn_actions_scopes_to_latest_user_input() {
+        let u1 = br#"{"version":1,"kind":"message","role":"user","content":"run tests"}
+"#;
+        let a1 = br#"{"version":1,"kind":"message","role":"assistant","content":"tests passed"}
+"#;
+        let u2 = br#"{"version":1,"kind":"message","role":"user","content":"edit file"}
+"#;
+        let a2 = br#"{"version":1,"kind":"message","role":"assistant","content":"edited"}
+"#;
+        let mut tape = Vec::new();
+        tape.extend_from_slice(u1);
+        tape.extend_from_slice(a1);
+        tape.extend_from_slice(u2);
+        tape.extend_from_slice(a2);
+
+        let events = format!(
+            "tape:{}\naction:a0\ntape:{}\ntape:{}\naction:a1\naction:a2\ntape:{}\n",
+            u1.len(),
+            a1.len(),
+            u2.len(),
+            a2.len(),
+        );
+        let mut actions = vec![
+            ActionReceipt::from_files("a0", "bash", "completed", r#"{"command":"cargo test"}"#),
+            ActionReceipt::from_files("a1", "edit_file", "completed", "{}"),
+            ActionReceipt::from_files("a2", "bash", "failed", r#"{"command":"cargo test"}"#),
+        ];
+        tag_current_turn_actions(&mut actions, &tape, events.as_bytes());
+        assert!(!actions[0].in_current_turn);
+        assert!(actions[1].in_current_turn);
+        assert!(actions[2].in_current_turn);
+
+        // Turn with no actions in the latest turn excludes earlier turn's check.
+        let u3 = br#"{"version":1,"kind":"message","role":"user","content":"summarize"}
+"#;
+        tape.extend_from_slice(u3);
+        let events_no_new_action = format!("{events}tape:{}\n", u3.len());
+        tag_current_turn_actions(&mut actions, &tape, events_no_new_action.as_bytes());
+        assert!(actions.iter().all(|a| !a.in_current_turn));
+
+        // Events lagging behind tape fails closed rather than leaking stale turn actions.
+        tag_current_turn_actions(&mut actions, &tape, events.as_bytes());
+        assert!(actions.iter().all(|a| !a.in_current_turn));
     }
 }

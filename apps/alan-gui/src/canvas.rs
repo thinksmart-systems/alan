@@ -1077,6 +1077,10 @@ fn is_check_or_test_command(cmd: &str) -> bool {
         || lower.contains("jest")
 }
 
+fn normalize_check_command(cmd: &str) -> String {
+    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn collect_proof_chips(branches: &[BranchInfo], actions: &[ActionReceipt]) -> Vec<String> {
     let mut proofs = Vec::new();
     for b in branches {
@@ -1089,18 +1093,27 @@ fn collect_proof_chips(branches: &[BranchInfo], actions: &[ActionReceipt]) -> Ve
             }
         }
     }
-    for a in actions {
-        let ok = matches!(a.status.as_str(), "ok" | "completed" | "succeeded" | "done");
-        if !ok {
+
+    // Track current-turn check outcomes chronologically so a newer non-ok result
+    // invalidates any earlier ok result for the same check command.
+    let mut latest_checks: Vec<(String, String)> = Vec::new();
+    for a in actions.iter().filter(|a| a.in_current_turn) {
+        let Some(cmd) = &a.command else {
+            continue;
+        };
+        if !is_check_or_test_command(cmd) {
             continue;
         }
-        if let Some(cmd) = &a.command
-            && is_check_or_test_command(cmd)
-        {
-            let short = preview(cmd, 36);
-            if !proofs.iter().any(|p| p == &short) {
-                proofs.push(short);
-            }
+        let key = normalize_check_command(cmd);
+        latest_checks.retain(|(existing, _)| existing != &key);
+        let ok = matches!(a.status.as_str(), "ok" | "completed" | "succeeded" | "done");
+        if ok {
+            latest_checks.push((key, preview(cmd, 36)));
+        }
+    }
+    for (_, short) in latest_checks {
+        if !proofs.iter().any(|p| p == &short) {
+            proofs.push(short);
         }
     }
     proofs.truncate(4);
@@ -2254,6 +2267,7 @@ mod tests {
             status: status.into(),
             title: name.into(),
             command: None,
+            in_current_turn: true,
         };
         let grouped = group_actions(vec![
             mk("a1", "read_file", "ok"),
@@ -2324,5 +2338,99 @@ mod tests {
             replace_active_at_mention("hello\u{3000}@src", "src/lib.rs"),
             "hello\u{3000}@src/lib.rs "
         );
+    }
+
+    #[test]
+    fn proof_chips_scope_to_current_turn_and_invalidate_superseded_checks() {
+        use crate::model::tag_current_turn_actions;
+
+        let u1 = br#"{"version":1,"kind":"message","role":"user","content":"run tests"}
+"#;
+        let a1 = br#"{"version":1,"kind":"message","role":"assistant","content":"all green"}
+"#;
+        let u2 = br#"{"version":1,"kind":"message","role":"user","content":"update code"}
+"#;
+        let a2 = br#"{"version":1,"kind":"message","role":"assistant","content":"updated"}
+"#;
+
+        // 1) Earlier turn passed `cargo test`, later turn failed `cargo test` -> no green chip.
+        let mut tape = Vec::new();
+        tape.extend_from_slice(u1);
+        tape.extend_from_slice(a1);
+        tape.extend_from_slice(u2);
+        tape.extend_from_slice(a2);
+        let events = format!(
+            "tape:{}\naction:a0\ntape:{}\ntape:{}\naction:a1\ntape:{}\n",
+            u1.len(),
+            a1.len(),
+            u2.len(),
+            a2.len(),
+        );
+        let mut actions = vec![
+            ActionReceipt::from_files("a0", "bash", "completed", r#"{"command":"cargo test"}"#),
+            ActionReceipt::from_files("a1", "bash", "failed", r#"{"command":"cargo test"}"#),
+        ];
+        tag_current_turn_actions(&mut actions, &tape, events.as_bytes());
+        assert!(collect_proof_chips(&[], &actions).is_empty());
+
+        // 2) Earlier turn passed `cargo test`, later turn edited code without re-running -> no stale chip.
+        let mut edited_actions = vec![
+            ActionReceipt::from_files("a0", "bash", "completed", r#"{"command":"cargo test"}"#),
+            ActionReceipt::from_files(
+                "a1",
+                "edit_file",
+                "completed",
+                r#"{"title":"Edit src/lib.rs"}"#,
+            ),
+        ];
+        tag_current_turn_actions(&mut edited_actions, &tape, events.as_bytes());
+        assert!(collect_proof_chips(&[], &edited_actions).is_empty());
+
+        // 3) Current turn had a failed `cargo test` then a later passing `cargo test` -> shows `cargo test`.
+        let mut single_turn_tape = Vec::new();
+        single_turn_tape.extend_from_slice(u1);
+        single_turn_tape.extend_from_slice(a1);
+        let single_turn_events = format!(
+            "tape:{}\naction:a0\naction:a1\naction:a2\ntape:{}\n",
+            u1.len(),
+            a1.len(),
+        );
+        let mut retry_pass = vec![
+            ActionReceipt::from_files("a0", "bash", "failed", r#"{"command":"cargo test"}"#),
+            ActionReceipt::from_files("a1", "edit_file", "completed", "{}"),
+            ActionReceipt::from_files("a2", "bash", "completed", r#"{"command":"cargo test"}"#),
+        ];
+        tag_current_turn_actions(
+            &mut retry_pass,
+            &single_turn_tape,
+            single_turn_events.as_bytes(),
+        );
+        assert_eq!(
+            collect_proof_chips(&[], &retry_pass),
+            vec!["cargo test".to_string()]
+        );
+
+        // 4) Current turn passed `cargo test` then later failed/running/cancelled -> invalidated.
+        for later_status in ["failed", "error", "running", "cancelled"] {
+            let mut invalidated = vec![
+                ActionReceipt::from_files("a0", "bash", "completed", r#"{"command":"cargo test"}"#),
+                ActionReceipt::from_files(
+                    "a1",
+                    "bash",
+                    later_status,
+                    r#"{"command":"cargo test"}"#,
+                ),
+            ];
+            let ev = format!(
+                "tape:{}\naction:a0\naction:a1\ntape:{}\n",
+                u1.len(),
+                a1.len()
+            );
+            tag_current_turn_actions(&mut invalidated, &single_turn_tape, ev.as_bytes());
+            assert!(
+                collect_proof_chips(&[], &invalidated).is_empty(),
+                "status {later_status} must invalidate earlier pass"
+            );
+        }
     }
 }
