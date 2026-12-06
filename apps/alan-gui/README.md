@@ -18,6 +18,19 @@ A pure-Rust NSH 0.8.0 macOS workbench (`Alan`) for multi-project Alan9 orchestra
 
 Confirmations answer `{"choice":"<option>"}`; single-question forms answer `{"<id>": <value>}`; free-text yields answer plain text.
 
+## `nsh-ui-sdk` Automation & Dual-Tier IPC (`nsh-agent/0.3`)
+
+`Alan.app` embeds a single `nsh-ui-sdk v0.9.0` `AgentRegistry` (`use_agent_root()`, Headless Parts, `AgentLayerStack`, `RovingFocus`) and binds two isolated `0o600` Unix domain sockets inside a `0o700` per-user runtime directory (`~/Library/Application Support/alan/` on macOS):
+
+- **Channel A (`control.sock` + `app.json`)** — Host-trusted `nsh-agent/0.3` automation surface (`ping`, `snapshot`, `query`, `act`, `observe`/`unobserve`), same-UID peer verification, `alan.session.focus` (`ADR-0066` `runtime_dir` / `agent_path` / `boot_id` / `link_state` discovery), two-phase HMAC `confirmToken` (`fail_closed_confirm_policy()`) on kernel/privilege mutations (`alan.yield.*`, `alan.stage.rollback`, `alan.composer.submit`, `alan.mount.*`, `alan.settings.posture`, `alan.settings.mcp`), and `REDACTED` secret masking.
+- **Channel B (`viewport.sock`)** — Presentation-only choke point (`dispatch_viewport_ipc_request`) strictly allowlisted to read-only `alan.session.focus` and `alan.viewport.*` controls (`AllowDecision::Deny` for all privileged actions; never mounts `control.sock` inside agent sandboxes).
+- **Environment overrides**:
+  - `ALAN_GUI_CONTROL_IPC=0` — disable binding both Channel A and Channel B IPC listeners.
+  - `ALAN_GUI_CONTROL_SOCKET=<path>` — override Channel A `control.sock` path (companion `app.json` is written beside it).
+  - `ALAN_GUI_VIEWPORT_SOCKET=<path>` — override Channel B `viewport.sock` path.
+
+See [Integrate `nsh-ui-sdk v0.9.0` Design](../../openspec/changes/integrate-alan-gui-nsh-ui-sdk/design.md) for the complete architecture, capability matrix, and security invariants.
+
 ## Build, Verify & CLI Flags
 
 From `apps/alan-gui/` (standalone Cargo workspace; links `alan-ap`, `alan-shell`, and `alan-agent-protocol` by path):

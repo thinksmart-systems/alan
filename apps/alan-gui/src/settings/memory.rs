@@ -2,7 +2,9 @@
 
 use nsh_core::element::input;
 use nsh_core::prelude::*;
+use nsh_ui_nsh::{InputParts, use_part};
 
+use crate::agent_bridge::ids;
 use crate::cli_bridge::MemorySearchHit;
 use crate::components::{
     BtnSize, Tone, body, button_sized, caption, column, divider_h, hairline, ink, list_row, mono,
@@ -13,8 +15,9 @@ use crate::state::Store;
 use super::{page_header, page_shell, section_head};
 
 pub fn render(store: Store) -> View {
-    let domain = signal("all".to_string());
-    let query = signal(String::new());
+    let domain = store.memory_domain;
+    let query = store.memory_query;
+    let query_parts = use_part::<InputParts>(ids::SETTINGS_MEMORY_QUERY);
 
     let toolbar = row()
         .gap(px(10.0))
@@ -36,15 +39,19 @@ pub fn render(store: Store) -> View {
                 .border_color(ink::line_strong())
                 .bg(ink::well())
                 .shadow(sunken())
-                .child(
-                    input()
+                .child({
+                    let inp = input()
                         .placeholder("Search memory stores (BM25 + CJK)…")
                         .value(move || query.get())
-                        .on_change(move |v: &str| query.set(v.to_string()))
                         .on_submit(move |v: &str| {
                             store.refresh_memory(domain.get_untracked(), v.to_string())
-                        }),
-                ),
+                        });
+                    if let Some(p) = &query_parts {
+                        p.bind_text_input(inp)
+                    } else {
+                        inp.on_change(move |v: &str| query.set(v.to_string()))
+                    }
+                }),
         )
         .child(button_sized(
             "Search",

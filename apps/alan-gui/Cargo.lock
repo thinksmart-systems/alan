@@ -50,6 +50,9 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-platform-macos",
+ "nsh-ui-agent",
+ "nsh-ui-behaviors",
+ "nsh-ui-nsh",
  "serde",
  "serde_json",
  "tokio",
@@ -1196,6 +1199,35 @@ dependencies = [
  "rustc-hash",
  "serde_json",
  "unicode-bidi",
+]
+
+[[package]]
+name = "nsh-ui-agent"
+version = "0.9.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.9.0#ccc2b6385be1cc1a3c53ccc81bd3a185b03c9844"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nsh-ui-behaviors"
+version = "0.9.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.9.0#ccc2b6385be1cc1a3c53ccc81bd3a185b03c9844"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "nsh-ui-nsh"
+version = "0.9.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.9.0#ccc2b6385be1cc1a3c53ccc81bd3a185b03c9844"
+dependencies = [
+ "nsh-core",
+ "nsh-ui-agent",
+ "nsh-ui-behaviors",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

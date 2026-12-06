@@ -446,19 +446,18 @@ pub fn button(
     button_sized(caption, tone, BtnSize::Sm, action)
 }
 
-/// Flat matte anodized keycap scale (`Xs` 22px, `Sm` 26px, `Md` 32px):
-/// Zero plastic gradients; clean solid machined tones + subtle press travel.
-pub fn button_sized(
+/// Visual-only flat matte anodized keycap scale (`Xs` 22px, `Sm` 26px, `Md` 32px)
+/// without an `.on_press` handler.
+pub fn button_sized_view(
     caption: impl IntoReactive<SharedString>,
     tone: Tone,
     size: BtnSize,
-    action: impl Fn() + 'static,
 ) -> View {
-    let (fg, border, click) = match tone {
-        Tone::Primary => (primary_fg(), primary_border(), Click::Confirm),
-        Tone::Danger => (ink::danger(), ink::line_strong(), Click::Crisp),
-        Tone::Plain => (ink::text(), ink::line_strong(), Click::Crisp),
-        Tone::Quiet => (ink::muted(), ink::clear(), Click::Soft),
+    let (fg, border) = match tone {
+        Tone::Primary => (primary_fg(), primary_border()),
+        Tone::Danger => (ink::danger(), ink::line_strong()),
+        Tone::Plain => (ink::text(), ink::line_strong()),
+        Tone::Quiet => (ink::muted(), ink::clear()),
     };
     let (height, pad_x, radius, font_px, weight) = match size {
         BtnSize::Xs => (22.0, 8.0, 4.0, 11.0, FontWeight::MEDIUM),
@@ -479,10 +478,6 @@ pub fn button_sized(
         .transition_transform()
         .duration(75.0)
         .ease_bezier(0.32, 0.72, 0.0, 1.0)
-        .on_press(move || {
-            play(click);
-            action();
-        })
         .child(
             apply_font(text(caption), chrome_font())
                 .tabular_nums()
@@ -515,6 +510,25 @@ pub fn button_sized(
     b
 }
 
+/// Flat matte anodized keycap scale (`Xs` 22px, `Sm` 26px, `Md` 32px):
+/// Zero plastic gradients; clean solid machined tones + subtle press travel.
+pub fn button_sized(
+    caption: impl IntoReactive<SharedString>,
+    tone: Tone,
+    size: BtnSize,
+    action: impl Fn() + 'static,
+) -> View {
+    let click = match tone {
+        Tone::Primary => Click::Confirm,
+        Tone::Danger | Tone::Plain => Click::Crisp,
+        Tone::Quiet => Click::Soft,
+    };
+    button_sized_view(caption, tone, size).on_press(move || {
+        play(click);
+        action();
+    })
+}
+
 /// Flush matte segmented track (`26px` height, `6px` corners).
 pub fn segmented_bar() -> View {
     view()
@@ -531,11 +545,11 @@ pub fn segmented_bar() -> View {
         .shadow(sunken())
 }
 
-/// Flat matte porcelain/graphite pill inside a `segmented_bar`.
-pub fn segment(
+/// Visual-only flat matte porcelain/graphite pill inside a `segmented_bar`
+/// without an `.on_press` handler, suitable for `TabsParts::bind_trigger` / `SelectParts::bind_option`.
+pub fn segment_view(
     label: impl IntoReactive<SharedString>,
     active: impl Fn() -> bool + 'static,
-    action: impl Fn() + 'static,
 ) -> View {
     let active_bg = std::rc::Rc::new(active);
     let active_text = active_bg.clone();
@@ -550,10 +564,6 @@ pub fn segment(
         .justify_center()
         .cursor_pointer()
         .hover(|s| s.bg(ink::hover()))
-        .on_press(move || {
-            play(Click::Toggle);
-            action();
-        })
         .child(when(
             move || active_bg(),
             move || {
@@ -585,8 +595,20 @@ pub fn segment(
         )
 }
 
+/// Flat matte porcelain/graphite pill inside a `segmented_bar`.
+pub fn segment(
+    label: impl IntoReactive<SharedString>,
+    active: impl Fn() -> bool + 'static,
+    action: impl Fn() + 'static,
+) -> View {
+    segment_view(label, active).on_press(move || {
+        play(Click::Toggle);
+        action();
+    })
+}
+
 /// Compact machined rail / list row.
-pub fn list_row(selected: impl Fn() -> bool + 'static, action: impl Fn() + 'static) -> View {
+pub fn list_row_view(selected: impl Fn() -> bool + 'static) -> View {
     view()
         .flex()
         .flex_col()
@@ -607,10 +629,13 @@ pub fn list_row(selected: impl Fn() -> bool + 'static, action: impl Fn() + 'stat
         .cursor_pointer()
         .hover(|s| s.bg(ink::hover()))
         .active(|s| s.scale(0.99))
-        .on_press(move || {
-            play(Click::Toggle);
-            action();
-        })
+}
+
+pub fn list_row(selected: impl Fn() -> bool + 'static, action: impl Fn() + 'static) -> View {
+    list_row_view(selected).on_press(move || {
+        play(Click::Toggle);
+        action();
+    })
 }
 
 /// Hardware LED color for status strings (Focal accent = active/alert, Green = ready, Dim = sleep).

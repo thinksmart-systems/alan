@@ -2,21 +2,91 @@
 //! indexed frames, kind filtering, payload inspection, and per-Checkpoint rollback.
 
 use nsh_core::prelude::*;
+use nsh_ui_agent::{ActionOutcome, AgentItem, OffPageDescriptor};
+use nsh_ui_nsh::{
+    ButtonParts, ButtonPartsConfig, TabsParts, TabsPartsConfig, use_button_parts, use_part,
+    use_revealed_scope_unit, use_tabs_parts,
+};
+use serde_json::Value;
 
+use crate::agent_bridge::{ids, record_parts_handle};
 use crate::canvas::reading;
 use crate::components::{
     BtnSize, MONO, Tone, body, button_sized, caption, card, column, divider_h, hairline, ink, mono,
-    path, row, section, segment, segmented_bar, small, sunken,
+    path, row, section, segment, segment_view, segmented_bar, small, sunken,
 };
 use crate::model::{TapeFrame, TapeKind, content_hash, turns_to_rollback_to_frame};
-use crate::state::Store;
+use crate::state::{StageTab, Store, TapeFilter};
 use crate::tactile;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Filter {
-    All,
-    Tools,
-    Checkpoints,
+/// Registers Turing Tape semantic controls (`STAGE_ROLLBACK` + revealed `STAGE_TAPE_FILTER`).
+pub(crate) fn register_tape_controls(store: Store) {
+    let rollback = use_button_parts(
+        ButtonPartsConfig::with_args(ids::STAGE_ROLLBACK, "Rollback Stage", move |_ctx, args| {
+            if untracked(|| store.focused()).is_none() {
+                return ActionOutcome::Error("no active agent session".into());
+            }
+            match args.first() {
+                Some(Value::Object(obj)) if obj.get("frame").is_some() => {
+                    let Some(frame) = obj.get("frame").and_then(Value::as_u64) else {
+                        return ActionOutcome::Error("invalid frame index".into());
+                    };
+                    store.rollback_to_frame(frame as usize);
+                }
+                Some(Value::Object(obj)) => store.rollback_to_turns(
+                    obj.get("turns").and_then(Value::as_u64).unwrap_or(1) as usize,
+                ),
+                Some(Value::Number(n)) => {
+                    store.rollback_to_turns(n.as_u64().unwrap_or(1) as usize);
+                }
+                None => store.rollback_to_turns(1),
+                Some(_) => return ActionOutcome::Error("invalid rollback argument".into()),
+            }
+            ActionOutcome::Ok
+        })
+        .section("Stage")
+        .confirm("Roll back the active Alan agent to an earlier checkpoint?")
+        .on_ui_press(move || {
+            store.rollback_to_turns(1);
+            Ok(())
+        }),
+    );
+    record_parts_handle(rollback.handle());
+
+    use_revealed_scope_unit(
+        move || store.stage_tab.get() == StageTab::Tape,
+        move || {
+            let filter = use_tabs_parts(
+                TabsPartsConfig::from_choice(
+                    ids::STAGE_TAPE_FILTER,
+                    "Tape Filter",
+                    store.tape_filter,
+                    move |next| {
+                        store.tape_filter.set(next);
+                        Ok(())
+                    },
+                )
+                .section("Stage")
+                .reveal_by(ids::STAGE_TAB, "tape"),
+            );
+            record_parts_handle(filter.handle());
+        },
+    );
+}
+
+pub(crate) fn tape_filter_off_page() -> OffPageDescriptor {
+    OffPageDescriptor::new("tabs")
+        .id(ids::STAGE_TAPE_FILTER)
+        .label("Tape Filter")
+        .section("Stage")
+        .closed(true)
+        .reveals(true)
+        .items(vec![
+            AgentItem::new("all", "All"),
+            AgentItem::new("tools", "Tools"),
+            AgentItem::new("checkpoints", "Checkpoints"),
+        ])
+        .actions(["setValue"])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +111,8 @@ fn turn_word(turns: usize) -> &'static str {
 }
 
 pub fn render(store: Store) -> View {
-    let filter = signal(Filter::All);
+    let filter_parts = use_part::<TabsParts>(ids::STAGE_TAPE_FILTER);
+    let rollback_parts = use_part::<ButtonParts>(ids::STAGE_ROLLBACK);
     let expanded = signal::<Option<usize>>(None);
     let selected_checkpoint = signal::<Option<RollbackPreview>>(None);
     let confirm_undo_last = signal(false);
@@ -55,13 +126,13 @@ pub fn render(store: Store) -> View {
 
     let frames = move || {
         let all = all_frames();
-        match filter.get() {
-            Filter::All => all,
-            Filter::Tools => all
+        match store.tape_filter.get() {
+            TapeFilter::All => all,
+            TapeFilter::Tools => all
                 .into_iter()
                 .filter(|f| f.kind == TapeKind::Tool)
                 .collect(),
-            Filter::Checkpoints => all
+            TapeFilter::Checkpoints => all
                 .into_iter()
                 .filter(|f| f.kind == TapeKind::Checkpoint)
                 .collect(),
@@ -70,27 +141,58 @@ pub fn render(store: Store) -> View {
 
     let can_undo = move || has_undoable_turn(&all_frames());
 
+    let mut filter_bar = segmented_bar()
+        .child(if let Some(p) = &filter_parts {
+            p.bind_trigger(
+                segment_view("All", move || store.tape_filter.get() == TapeFilter::All),
+                "all",
+                "All",
+            )
+        } else {
+            segment(
+                "All",
+                move || store.tape_filter.get() == TapeFilter::All,
+                move || store.tape_filter.set(TapeFilter::All),
+            )
+        })
+        .child(if let Some(p) = &filter_parts {
+            p.bind_trigger(
+                segment_view("Tools", move || {
+                    store.tape_filter.get() == TapeFilter::Tools
+                }),
+                "tools",
+                "Tools",
+            )
+        } else {
+            segment(
+                "Tools",
+                move || store.tape_filter.get() == TapeFilter::Tools,
+                move || store.tape_filter.set(TapeFilter::Tools),
+            )
+        })
+        .child(if let Some(p) = &filter_parts {
+            p.bind_trigger(
+                segment_view("Checkpoints", move || {
+                    store.tape_filter.get() == TapeFilter::Checkpoints
+                }),
+                "checkpoints",
+                "Checkpoints",
+            )
+        } else {
+            segment(
+                "Checkpoints",
+                move || store.tape_filter.get() == TapeFilter::Checkpoints,
+                move || store.tape_filter.set(TapeFilter::Checkpoints),
+            )
+        });
+    if let Some(p) = &filter_parts {
+        filter_bar = p.bind_list(filter_bar);
+    }
+
     let controls = row()
         .gap(px(10.0))
         .child(section("Execution Tape"))
-        .child(
-            segmented_bar()
-                .child(segment(
-                    "All",
-                    move || filter.get() == Filter::All,
-                    move || filter.set(Filter::All),
-                ))
-                .child(segment(
-                    "Tools",
-                    move || filter.get() == Filter::Tools,
-                    move || filter.set(Filter::Tools),
-                ))
-                .child(segment(
-                    "Checkpoints",
-                    move || filter.get() == Filter::Checkpoints,
-                    move || filter.set(Filter::Checkpoints),
-                )),
-        )
+        .child(filter_bar)
         .child(view().flex_1())
         .child(when(
             move || can_undo() && !confirm_undo_last.get(),
@@ -104,9 +206,19 @@ pub fn render(store: Store) -> View {
         .child(when(
             move || can_undo() && confirm_undo_last.get(),
             move || {
-                row()
-                    .gap(px(6.0))
-                    .child(button_sized(
+                let confirm_btn = if let Some(rb) = &rollback_parts {
+                    let rb = rb.clone();
+                    button_sized(
+                        "Rewind -1 turn (context only)",
+                        Tone::Danger,
+                        BtnSize::Sm,
+                        move || {
+                            confirm_undo_last.set(false);
+                            let _ = rb.press();
+                        },
+                    )
+                } else {
+                    button_sized(
                         "Rewind -1 turn (context only)",
                         Tone::Danger,
                         BtnSize::Sm,
@@ -114,13 +226,14 @@ pub fn render(store: Store) -> View {
                             confirm_undo_last.set(false);
                             store.rollback_to_turns(1);
                         },
-                    ))
-                    .child(button_sized(
-                        "Cancel",
-                        Tone::Quiet,
-                        BtnSize::Sm,
-                        move || confirm_undo_last.set(false),
-                    ))
+                    )
+                };
+                row().gap(px(6.0)).child(confirm_btn).child(button_sized(
+                    "Cancel",
+                    Tone::Quiet,
+                    BtnSize::Sm,
+                    move || confirm_undo_last.set(false),
+                ))
             },
         ));
 

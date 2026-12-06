@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
+use nsh_ui_nsh::{AgentChoice, AgentItem};
 
 use crate::cli_bridge::{
     MemoryListReport, MemoryShowReport, PackageEntry, ProjectInboxDto, ProjectRecordDto,
@@ -31,11 +32,97 @@ pub enum StageTab {
     Changes,
 }
 
+impl AgentChoice for StageTab {
+    fn to_wire(&self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Tape => "tape",
+            Self::Changes => "changes",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "conversation" | "chat" => Some(Self::Conversation),
+            "tape" => Some(Self::Tape),
+            "changes" | "diff" => Some(Self::Changes),
+            _ => None,
+        }
+    }
+
+    fn agent_items() -> Vec<AgentItem> {
+        vec![
+            AgentItem::new("conversation", "Chat"),
+            AgentItem::new("tape", "Tape"),
+            AgentItem::new("changes", "Changes"),
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TapeFilter {
+    #[default]
+    All,
+    Tools,
+    Checkpoints,
+}
+
+impl AgentChoice for TapeFilter {
+    fn to_wire(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Tools => "tools",
+            Self::Checkpoints => "checkpoints",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "tools" | "tool" => Some(Self::Tools),
+            "checkpoints" | "checkpoint" => Some(Self::Checkpoints),
+            _ => None,
+        }
+    }
+
+    fn agent_items() -> Vec<AgentItem> {
+        vec![
+            AgentItem::new("all", "All"),
+            AgentItem::new("tools", "Tools"),
+            AgentItem::new("checkpoints", "Checkpoints"),
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawerTab {
     #[default]
     Mnt,
     Fs,
+}
+
+impl AgentChoice for DrawerTab {
+    fn to_wire(&self) -> &'static str {
+        match self {
+            Self::Mnt => "mnt",
+            Self::Fs => "fs",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mnt" | "mounts" | "context" => Some(Self::Mnt),
+            "fs" | "files" => Some(Self::Fs),
+            _ => None,
+        }
+    }
+
+    fn agent_items() -> Vec<AgentItem> {
+        vec![
+            AgentItem::new("mnt", "Mounts & Inbox"),
+            AgentItem::new("fs", "Files"),
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,6 +133,39 @@ pub enum SettingsTab {
     Skills,
     Memory,
     General,
+}
+
+impl AgentChoice for SettingsTab {
+    fn to_wire(&self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp",
+            Self::Routing => "routing",
+            Self::Skills => "skills",
+            Self::Memory => "memory",
+            Self::General => "general",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mcp" => Some(Self::Mcp),
+            "routing" => Some(Self::Routing),
+            "skills" => Some(Self::Skills),
+            "memory" => Some(Self::Memory),
+            "general" => Some(Self::General),
+            _ => None,
+        }
+    }
+
+    fn agent_items() -> Vec<AgentItem> {
+        vec![
+            AgentItem::new("mcp", "MCP Servers"),
+            AgentItem::new("routing", "Connections & Routing"),
+            AgentItem::new("skills", "Skills"),
+            AgentItem::new("memory", "Memory"),
+            AgentItem::new("general", "General"),
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -62,11 +182,56 @@ pub enum StyleEdition {
     Swiss,
 }
 
+impl AgentChoice for StyleEdition {
+    fn to_wire(&self) -> &'static str {
+        match self {
+            Self::Field => "field",
+            Self::Swiss => "swiss",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "field" => Some(Self::Field),
+            "swiss" => Some(Self::Swiss),
+            _ => None,
+        }
+    }
+
+    fn agent_items() -> Vec<AgentItem> {
+        vec![
+            AgentItem::new("field", "Field"),
+            AgentItem::new("swiss", "Swiss"),
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RackLayout {
     #[default]
     Top,
     Side,
+}
+
+impl AgentChoice for RackLayout {
+    fn to_wire(&self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Side => "side",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top" | "horizontal" => Some(Self::Top),
+            "side" | "left" | "vertical" => Some(Self::Side),
+            _ => None,
+        }
+    }
+
+    fn agent_items() -> Vec<AgentItem> {
+        vec![AgentItem::new("top", "Top"), AgentItem::new("side", "Side")]
+    }
 }
 
 pub fn parse_rack_layout(raw: &str) -> RackLayout {
@@ -280,10 +445,20 @@ pub struct Store {
     pub window_width: Signal<f32>,
     /// Launch options sheet for a picked folder: (dir, mode, posture).
     pub open_prompt: Signal<Option<(PathBuf, LaunchMode, Posture)>>,
+    /// Mirror boolean for `open_prompt.is_some()` used by `AgentLayerStack` / `use_dialog_parts`.
+    pub open_prompt_open: Signal<bool>,
+    /// Mirror boolean for `rack_bay_open && !rack_bay_pinned` used by `AgentLayerStack`.
+    pub rack_bay_unpinned_open: Signal<bool>,
     /// Quit confirmation modal when managed projects are actively running.
     pub confirm_quit: Signal<bool>,
     /// Center stage view tab: Conversation | Tape | Changes.
     pub stage_tab: Signal<StageTab>,
+    /// Turing Tape filter (`All | Tools | Checkpoints`).
+    pub tape_filter: Signal<TapeFilter>,
+    /// Focused diff file path selected for the Changes viewport.
+    pub viewport_diff_file: Signal<Option<String>>,
+    /// Highlighted tape frame index selected for the Tape viewport.
+    pub viewport_tape_frame: Signal<Option<usize>>,
     /// Right workbench panel tab: Mounts & Inbox (`Mnt`) | Files (`Fs`).
     pub drawer_tab: Signal<DrawerTab>,
     /// Persistent bound projects from `alan project list`.
@@ -294,6 +469,14 @@ pub struct Store {
     pub project_inbox: Signal<Option<ProjectInboxDto>>,
     /// Inline `+ New Workstream` form disclosure inside the Project Bay.
     pub workstream_form_open: Signal<bool>,
+    /// Inline `+ New Workstream` name draft.
+    pub workstream_name: Signal<String>,
+    /// Inline `+ New Workstream` scope hint.
+    pub workstream_scope: Signal<String>,
+    /// Inline `+ New Workstream` persistence ("persistent" | "ephemeral").
+    pub workstream_persistence: Signal<&'static str>,
+    /// Inline `+ New Workstream` write mode ("read-only" | "shared-queue" | "worktree").
+    pub workstream_write_mode: Signal<&'static str>,
     /// Sidebar projects/instances whose workstreams & /proc tree is expanded.
     pub expanded_projects: Signal<HashSet<Key>>,
     /// Namespace Files explorer state for the focused instance.
@@ -312,6 +495,10 @@ pub struct Store {
     pub cli_busy: Signal<bool>,
     pub default_mode: Signal<LaunchMode>,
     pub default_posture: Signal<Posture>,
+    pub mcp_json_draft: Signal<String>,
+    pub mcp_allow_net: Signal<bool>,
+    pub memory_domain: Signal<String>,
+    pub memory_query: Signal<String>,
     bridge: Stored<Option<Bridge>>,
     managed_hosts: Stored<HashMap<Key, ManagedHost>>,
     reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
@@ -355,13 +542,22 @@ impl Store {
             rack_bay_pinned: signal(false),
             window_width: signal(1280.0),
             open_prompt: signal(None),
+            open_prompt_open: signal(false),
+            rack_bay_unpinned_open: signal(false),
             confirm_quit: signal(false),
             stage_tab: signal(StageTab::Conversation),
+            tape_filter: signal(TapeFilter::All),
+            viewport_diff_file: signal(None),
+            viewport_tape_frame: signal(None),
             drawer_tab: signal(DrawerTab::Mnt),
             projects: signal(Vec::new()),
             selected_project: signal(None),
             project_inbox: signal(None),
             workstream_form_open: signal(false),
+            workstream_name: signal(String::new()),
+            workstream_scope: signal(String::new()),
+            workstream_persistence: signal("persistent"),
+            workstream_write_mode: signal("read-only"),
             expanded_projects: signal(HashSet::new()),
             fs_path: signal("/".to_string()),
             fs_entries: signal(Vec::new()),
@@ -376,6 +572,10 @@ impl Store {
             cli_busy: signal(false),
             default_mode: signal(LaunchMode::default()),
             default_posture: signal(Posture::Governed),
+            mcp_json_draft: signal(String::new()),
+            mcp_allow_net: signal(false),
+            memory_domain: signal("all".to_string()),
+            memory_query: signal(String::new()),
             bridge: stored(None),
             managed_hosts: stored(HashMap::new()),
             reified_mounts: stored(HashMap::new()),
@@ -519,7 +719,7 @@ impl Store {
                 {
                     let mode = store.default_mode.get_untracked();
                     let posture = store.default_posture.get_untracked();
-                    store.open_prompt.set(Some((dir, mode, posture)));
+                    store.set_open_prompt(Some((dir, mode, posture)));
                 }
             }));
         });
@@ -804,6 +1004,7 @@ impl Store {
 
     pub fn quit_now(&self) {
         self.confirm_quit.set(false);
+        crate::control_ipc::shutdown_control_servers();
         let keys: Vec<Key> = self
             .instances
             .with_untracked(|l| l.iter().map(|i| i.key().to_string()).collect());
@@ -965,17 +1166,33 @@ impl Store {
         tactile::play(tactile::Click::Toggle);
     }
 
+    fn sync_rack_bay_unpinned(&self, open: bool, pinned: bool) {
+        self.rack_bay_unpinned_open.set(open && !pinned);
+    }
+
+    pub fn set_open_prompt(&self, prompt: Option<(PathBuf, LaunchMode, Posture)>) {
+        self.open_prompt_open.set(prompt.is_some());
+        self.open_prompt.set(prompt);
+    }
+
+    pub fn close_open_prompt(&self) {
+        self.set_open_prompt(None);
+    }
+
     pub fn open_rack_bay(&self) {
         self.rack_bay_open.set(true);
+        self.sync_rack_bay_unpinned(true, self.rack_bay_pinned.get_untracked());
     }
 
     pub fn close_rack_bay(&self) {
         self.rack_bay_open.set(false);
+        self.sync_rack_bay_unpinned(false, self.rack_bay_pinned.get_untracked());
     }
 
     pub fn toggle_rack_bay(&self) {
         let next = !self.rack_bay_open.get_untracked();
         self.rack_bay_open.set(next);
+        self.sync_rack_bay_unpinned(next, self.rack_bay_pinned.get_untracked());
         tactile::play(tactile::Click::Toggle);
     }
 
@@ -986,6 +1203,7 @@ impl Store {
         );
         self.rack_bay_pinned.set(next_pinned);
         self.rack_bay_open.set(next_open);
+        self.sync_rack_bay_unpinned(next_open, next_pinned);
         tactile::play(tactile::Click::Toggle);
     }
 
@@ -1003,6 +1221,7 @@ impl Store {
             tactile::play(tactile::Click::Toggle);
         }
         self.rack_bay_open.set(next_bay_open);
+        self.sync_rack_bay_unpinned(next_bay_open, self.rack_bay_pinned.get_untracked());
     }
 
     pub fn focus_agent_from_bay(&self, key: &str, agent: String) {
@@ -1012,6 +1231,7 @@ impl Store {
             self.rack_bay_pinned.get_untracked(),
         );
         self.rack_bay_open.set(next_open);
+        self.sync_rack_bay_unpinned(next_open, self.rack_bay_pinned.get_untracked());
     }
 
     fn saved_grant_for_path(&self, path: &Path, rw: bool) -> (Option<String>, Option<String>) {

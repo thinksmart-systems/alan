@@ -3,10 +3,12 @@
 //! and patch lines without any manual `Apply Back` affordance.
 
 use nsh_core::prelude::*;
+use nsh_ui_nsh::{ButtonParts, TabsParts, use_part};
 
+use crate::agent_bridge::ids;
 use crate::components::{
-    BtnSize, MONO, Tone, body, button_sized, caption, card, column, divider_h, hairline, ink, kbd,
-    mono, path, row, section, small, sunken,
+    BtnSize, MONO, Tone, body, button_sized, button_sized_view, caption, card, column, divider_h,
+    hairline, ink, kbd, mono, path, row, section, small, sunken,
 };
 use crate::model::{
     BranchInfo, ChangedFile, IsolationBacking, content_hash, is_passing_branch_check,
@@ -60,6 +62,8 @@ fn branch_card_key(branch: &BranchInfo) -> (String, u64) {
 }
 
 pub fn render(store: Store) -> View {
+    let stage_tabs = use_part::<TabsParts>(ids::STAGE_TAB);
+    let open_editor = use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR);
     let branches = move || {
         store
             .focused()
@@ -67,15 +71,32 @@ pub fn render(store: Store) -> View {
             .unwrap_or_default()
     };
 
+    let back_btn = if let Some(tabs) = &stage_tabs {
+        tabs.bind_trigger(
+            button_sized_view("← Back to Chat", Tone::Plain, BtnSize::Sm),
+            "conversation",
+            "Chat",
+        )
+    } else {
+        button_sized("← Back to Chat", Tone::Plain, BtnSize::Sm, move || {
+            store.stage_tab.set(StageTab::Conversation);
+        })
+    };
+    let editor_btn = if let Some(ed) = &open_editor {
+        ed.bind_trigger(button_sized_view(
+            "Open in Editor ↗",
+            Tone::Plain,
+            BtnSize::Sm,
+        ))
+    } else {
+        button_sized("Open in Editor ↗", Tone::Plain, BtnSize::Sm, move || {
+            store.open_in_editor()
+        })
+    };
+
     let header = row()
         .gap(px(10.0))
-        .child(
-            button_sized("← Back to Chat", Tone::Plain, BtnSize::Sm, move || {
-                store.stage_tab.set(StageTab::Conversation);
-            })
-            .gap(px(6.0))
-            .child(kbd("Esc")),
-        )
+        .child(back_btn.gap(px(6.0)).child(kbd("Esc")))
         .child(
             column()
                 .gap(px(1.5))
@@ -91,12 +112,7 @@ pub fn render(store: Store) -> View {
                 })),
         )
         .child(view().flex_1())
-        .child(button_sized(
-            "Open in Editor ↗",
-            Tone::Plain,
-            BtnSize::Sm,
-            move || store.open_in_editor(),
-        ));
+        .child(editor_btn);
 
     let body_col = column()
         .w_full()
@@ -123,6 +139,30 @@ pub fn render(store: Store) -> View {
 }
 
 fn empty_changes_card(store: Store) -> View {
+    let stage_tabs = use_part::<TabsParts>(ids::STAGE_TAB);
+    let open_editor = use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR);
+    let tape_btn = if let Some(tabs) = &stage_tabs {
+        tabs.bind_trigger(
+            button_sized_view("Inspect Tape (⌘T)", Tone::Plain, BtnSize::Sm),
+            "tape",
+            "Tape",
+        )
+    } else {
+        button_sized("Inspect Tape (⌘T)", Tone::Plain, BtnSize::Sm, move || {
+            store.stage_tab.set(StageTab::Tape);
+        })
+    };
+    let editor_btn = if let Some(ed) = &open_editor {
+        ed.bind_trigger(button_sized_view(
+            "Open in Editor ↗",
+            Tone::Quiet,
+            BtnSize::Sm,
+        ))
+    } else {
+        button_sized("Open in Editor ↗", Tone::Quiet, BtnSize::Sm, move || {
+            store.open_in_editor()
+        })
+    };
     card()
         .p(px(18.0))
         .gap(px(10.0))
@@ -147,18 +187,8 @@ fn empty_changes_card(store: Store) -> View {
             row()
                 .pt(px(4.0))
                 .gap(px(8.0))
-                .child(button_sized(
-                    "Inspect Tape (⌘T)",
-                    Tone::Plain,
-                    BtnSize::Sm,
-                    move || store.stage_tab.set(StageTab::Tape),
-                ))
-                .child(button_sized(
-                    "Open in Editor ↗",
-                    Tone::Quiet,
-                    BtnSize::Sm,
-                    move || store.open_in_editor(),
-                )),
+                .child(tape_btn)
+                .child(editor_btn),
         )
 }
 

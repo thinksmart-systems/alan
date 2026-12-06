@@ -20,13 +20,12 @@ pub enum TransportKind {
     Send,
 }
 
-/// Precision CNC-machined matte aluminum rotary dial (`TP-7` / `iPod Classic`).
-/// Zero chrome gradients, zero black outer moat, zero drop-shadow blob.
-pub fn rotary_knob(
+/// Visual-only CNC-machined matte aluminum rotary dial without an `.on_press` handler,
+/// suitable for binding with `SwitchParts::bind`.
+pub fn rotary_knob_view(
     diameter: f32,
     angle_deg: impl Fn() -> f32 + 'static,
     accent_tip: bool,
-    action: impl Fn() + 'static,
 ) -> View {
     let painter = move || {
         let dark = components::is_dark();
@@ -137,11 +136,21 @@ pub fn rotary_knob(
         .justify_center()
         .cursor_pointer()
         .active(|s| s.scale(0.95))
-        .on_press(move || {
-            play(Click::Toggle);
-            action();
-        })
         .child(canvas(painter).w(px(diameter)).h(px(diameter)))
+}
+
+/// Precision CNC-machined matte aluminum rotary dial (`TP-7` / `iPod Classic`).
+/// Zero chrome gradients, zero black outer moat, zero drop-shadow blob.
+pub fn rotary_knob(
+    diameter: f32,
+    angle_deg: impl Fn() -> f32 + 'static,
+    accent_tip: bool,
+    action: impl Fn() + 'static,
+) -> View {
+    rotary_knob_view(diameter, angle_deg, accent_tip).on_press(move || {
+        play(Click::Toggle);
+        action();
+    })
 }
 
 /// Frameless laser-drilled acoustic micro-perforations directly on the unibody chassis.

@@ -5,16 +5,23 @@
 use std::path::{Path, PathBuf};
 
 use nsh_base::{MarkdownOptions, text_view};
-use nsh_core::element::desktop::cancel_quit_request;
 use nsh_core::element::{ImageSrc, input};
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
+use nsh_ui_agent::ActionOutcome;
+use nsh_ui_nsh::{
+    ButtonParts, ButtonPartsConfig, InputParts, InputPartsConfig, use_button_parts,
+    use_input_parts, use_part,
+};
+use serde_json::Value;
 
+use crate::agent_bridge::{ids, record_parts_handle};
 use crate::avatar::{self, AvatarRole};
 use crate::cli_bridge::{InboxDigestDto, WorkstreamDto};
 use crate::components::{
-    BtnSize, MONO, Tone, body, button, button_sized, caption, card, column, floating, hairline,
-    ink, kbd, mono, path, primary_fg, raised, row, section, small, status, sunken,
+    BtnSize, MONO, Tone, body, button, button_sized, button_sized_view, caption, card, column,
+    floating, hairline, ink, kbd, mono, path, primary_fg, raised, row, section, small, status,
+    sunken,
 };
 use crate::hardware::{self, TransportKind};
 use crate::model::{
@@ -26,6 +33,182 @@ use crate::state::{Attention, DrawerTab, Instance, Link, StageTab, Store, previe
 use crate::{tactile, tape_view};
 
 const READING: f32 = 880.0;
+
+fn submit_composer_or_slash(store: Store) {
+    let draft = store.draft.get_untracked();
+    if run_local_slash_command(store, &draft) {
+        return;
+    }
+    store.submit(false);
+}
+
+/// Registers Composer, Mount Chip, and Stage Editor semantic controls.
+pub(crate) fn register_canvas_controls(store: Store) {
+    let draft = use_input_parts(
+        InputPartsConfig::new(
+            ids::COMPOSER_DRAFT,
+            "Composer Draft",
+            move || untracked(|| store.draft.try_get()).unwrap_or_default(),
+            move |next| {
+                store.draft.set(next.to_string());
+                Ok(())
+            },
+        )
+        .section("Composer")
+        .on_clear(move || {
+            store.draft.set(String::new());
+            Ok(())
+        }),
+    );
+    record_parts_handle(draft.handle());
+
+    for (id, label, steer, prompt) in [
+        (
+            ids::COMPOSER_SUBMIT,
+            "Submit Prompt",
+            false,
+            "Submit prompt to Alan agent?",
+        ),
+        (
+            ids::COMPOSER_STEER,
+            "Steer Agent",
+            true,
+            "Steer active Alan agent with prompt?",
+        ),
+    ] {
+        let btn = use_button_parts(
+            ButtonPartsConfig::with_args(id, label, move |_ctx, args| {
+                if let Some(prompt_text) = args.first().and_then(Value::as_str) {
+                    store.draft.set(prompt_text.to_string());
+                }
+                if untracked(|| store.draft.try_get())
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    return ActionOutcome::Error("composer draft is empty".into());
+                }
+                if untracked(|| store.focused().is_none() && store.focused_project().is_none()) {
+                    return ActionOutcome::Error(
+                        "select or open a project before submitting".into(),
+                    );
+                }
+                store.submit(steer);
+                ActionOutcome::Ok
+            })
+            .section("Composer")
+            .confirm(prompt)
+            .on_ui_press(move || {
+                if steer {
+                    store.submit(true);
+                } else {
+                    submit_composer_or_slash(store);
+                }
+                Ok(())
+            }),
+        );
+        record_parts_handle(btn.handle());
+    }
+
+    let interrupt = use_button_parts(
+        ButtonPartsConfig::with_args(ids::COMPOSER_INTERRUPT, "Interrupt Agent", move |_, _| {
+            if untracked(|| store.focus.try_get()).flatten().is_none() {
+                return ActionOutcome::Error("no active agent session".into());
+            }
+            store.interrupt();
+            ActionOutcome::Ok
+        })
+        .section("Composer")
+        .on_ui_press(move || {
+            store.interrupt();
+            Ok(())
+        }),
+    );
+    record_parts_handle(interrupt.handle());
+
+    let continue_q = use_button_parts(
+        ButtonPartsConfig::with_args(
+            ids::COMPOSER_CONTINUE_QUEUE,
+            "Continue Queued Input",
+            move |_, _| {
+                if untracked(|| store.focus.try_get()).flatten().is_none() {
+                    return ActionOutcome::Error("no active agent session".into());
+                }
+                store.continue_queue();
+                ActionOutcome::Ok
+            },
+        )
+        .section("Composer")
+        .on_ui_press(move || {
+            store.continue_queue();
+            Ok(())
+        }),
+    );
+    record_parts_handle(continue_q.handle());
+
+    let chip_toggle = use_button_parts(
+        ButtonPartsConfig::with_args(
+            ids::MOUNT_CHIP_TOGGLE,
+            "Toggle Mount Access",
+            move |_, args| {
+                let Some(path) = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        untracked(|| {
+                            store
+                                .mount_chips
+                                .with(|c| c.first().map(|m| m.path.clone()))
+                        })
+                    })
+                else {
+                    return ActionOutcome::Error("no mount chip selected".into());
+                };
+                store.toggle_mount_chip_rw(&path);
+                ActionOutcome::Ok
+            },
+        )
+        .section("Mounts")
+        .confirm("Change host mount access mode (RO/RW)?")
+        .on_ui_press(|| Ok(())),
+    );
+    record_parts_handle(chip_toggle.handle());
+
+    let chip_remove = use_button_parts(
+        ButtonPartsConfig::with_args(
+            ids::MOUNT_CHIP_REMOVE,
+            "Remove Mount Chip",
+            move |_, args| {
+                let Some(path) = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        untracked(|| store.mount_chips.with(|c| c.last().map(|m| m.path.clone())))
+                    })
+                else {
+                    return ActionOutcome::Error("no mount chip to remove".into());
+                };
+                store.remove_mount_chip(&path);
+                ActionOutcome::Ok
+            },
+        )
+        .section("Mounts")
+        .confirm("Remove host mount chip from composer?")
+        .on_ui_press(|| Ok(())),
+    );
+    record_parts_handle(chip_remove.handle());
+
+    let open_editor = use_button_parts(
+        ButtonPartsConfig::new(ids::STAGE_OPEN_EDITOR, "Open in Editor", move || {
+            store.open_in_editor();
+            Ok(())
+        })
+        .section("Stage"),
+    );
+    record_parts_handle(open_editor.handle());
+}
 
 pub fn render(store: Store) -> View {
     let has_focus = move || store.focused().is_some();
@@ -1452,14 +1635,15 @@ fn handoff_receipt(store: Store) -> View {
                         },
                     ));
             }
-            actions_row = actions_row
-                .child(button_sized(
-                    "Open ↗",
-                    Tone::Quiet,
-                    BtnSize::Xs,
-                    move || store.open_in_editor(),
-                ))
-                .child(view().flex_1());
+            let open_editor_btn = if let Some(ed) = use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR)
+            {
+                ed.bind_trigger(button_sized_view("Open ↗", Tone::Quiet, BtnSize::Xs))
+            } else {
+                button_sized("Open ↗", Tone::Quiet, BtnSize::Xs, move || {
+                    store.open_in_editor()
+                })
+            };
+            actions_row = actions_row.child(open_editor_btn).child(view().flex_1());
 
             receipt.child(hairline()).child(actions_row)
         },
@@ -1598,6 +1782,18 @@ fn decision(store: Store, attention: Attention) -> View {
         }
         let submit = attention.clone();
         let send = attention.clone();
+        let answer_parts = use_part::<InputParts>(ids::YIELD_ANSWER_DRAFT);
+        let answer_input = {
+            let inp = input()
+                .placeholder("Or type an answer")
+                .value(move || store.answer_draft.get())
+                .on_submit(move |v: &str| store.respond(&submit, v));
+            if let Some(p) = answer_parts {
+                p.bind_text_input(inp)
+            } else {
+                inp.on_change(move |v: &str| store.answer_draft.set(v.to_string()))
+            }
+        };
         choices = choices
             .child(
                 view()
@@ -1610,13 +1806,7 @@ fn decision(store: Store, attention: Attention) -> View {
                     .border_color(ink::line_strong())
                     .bg(ink::card())
                     .shadow(sunken())
-                    .child(
-                        input()
-                            .placeholder("Or type an answer")
-                            .value(move || store.answer_draft.get())
-                            .on_change(move |v: &str| store.answer_draft.set(v.to_string()))
-                            .on_submit(move |v: &str| store.respond(&submit, v)),
-                    ),
+                    .child(answer_input),
             )
             .child(button("Answer", Tone::Primary, move || {
                 let answer = store.answer_draft.get_untracked();
@@ -1869,7 +2059,13 @@ fn modal_or_substage_active(store: Store) -> bool {
 }
 
 fn composer(store: Store) -> View {
-    let input_ref = element_ref();
+    let draft_parts = use_part::<InputParts>(ids::COMPOSER_DRAFT);
+    let submit_parts = use_part::<ButtonParts>(ids::COMPOSER_SUBMIT);
+    let steer_parts = use_part::<ButtonParts>(ids::COMPOSER_STEER);
+    let interrupt_parts = use_part::<ButtonParts>(ids::COMPOSER_INTERRUPT);
+    let input_ref = draft_parts
+        .as_ref()
+        .map_or_else(element_ref, InputParts::input_ref);
     let active_chip_path = signal::<Option<PathBuf>>(None);
     let last_target_key = signal::<Option<String>>(None);
 
@@ -1946,39 +2142,7 @@ fn composer(store: Store) -> View {
         },
     );
 
-    // Preserve lib.rs's Escape cascade while adding `Stop (Esc)` when running on Chat stage.
-    on_key_with(
-        "escape",
-        KeyOptions {
-            when: When::Always,
-            over_focused: OverFocused::Always,
-            ..Default::default()
-        },
-        move |_| {
-            if store.confirm_quit.get_untracked() {
-                store.confirm_quit.set(false);
-                cancel_quit_request();
-            } else if store.mount_picker_open.get_untracked() {
-                store.close_mount_picker();
-            } else if store.open_prompt.get_untracked().is_some() {
-                store.open_prompt.set(None);
-            } else if store.palette_open.get_untracked() {
-                store.palette_open.set(false);
-                store.palette_query.set(String::new());
-            } else if store.settings_open.get_untracked() {
-                store.settings_open.set(false);
-            } else if store.yield_inspect_open.get_untracked() {
-                store.yield_inspect_open.set(false);
-            } else if store.stage_tab.get_untracked() != StageTab::Conversation {
-                store.stage_tab.set(StageTab::Conversation);
-            } else if store
-                .focused()
-                .is_some_and(|i| i.snap.activity == Activity::Running)
-            {
-                store.interrupt();
-            }
-        },
-    );
+    // Escape cascade is unified globally through `AgentLayerStack` (`crate::handle_escape`).
 
     let mount_bar = row()
         .gap(px(6.0))
@@ -2136,12 +2300,22 @@ fn composer(store: Store) -> View {
         },
     );
 
-    let submit_action = move || {
-        let draft = store.draft.get_untracked();
-        if run_local_slash_command(store, &draft) {
-            return;
+    let submit_action = move || submit_composer_or_slash(store);
+    let draft_input = {
+        let inp = input()
+            .auto_focus(true)
+            .multiline(true)
+            .submit_behavior(SubmitBehavior::Submit)
+            .placeholder("Ask Root, ! command, @ file, or / slash…")
+            .caret_color(ink::klein())
+            .value(move || store.draft.get())
+            .on_submit(move |_: &str| submit_action());
+        if let Some(p) = &draft_parts {
+            p.bind_text_input(inp)
+        } else {
+            inp.element_ref(&input_ref)
+                .on_change(move |v: &str| store.draft.set(v.to_string()))
         }
-        store.submit(false);
     };
 
     column()
@@ -2185,20 +2359,7 @@ fn composer(store: Store) -> View {
                                         .text_color(ink::klein()),
                                 )
                         }))
-                        .child(
-                            view().flex_1().min_w(px(0.0)).child(
-                                input()
-                                    .element_ref(&input_ref)
-                                    .auto_focus(true)
-                                    .multiline(true)
-                                    .submit_behavior(SubmitBehavior::Submit)
-                                    .placeholder("Ask Root, ! command, @ file, or / slash…")
-                                    .caret_color(ink::klein())
-                                    .value(move || store.draft.get())
-                                    .on_change(move |v: &str| store.draft.set(v.to_string()))
-                                    .on_submit(move |_: &str| submit_action()),
-                            ),
-                        ),
+                        .child(view().flex_1().min_w(px(0.0)).child(draft_input)),
                 )
                 .child(hairline())
                 .child(
@@ -2230,26 +2391,40 @@ fn composer(store: Store) -> View {
                             })
                             .tabular_nums(),
                         )
-                        .child(when(running, move || {
-                            row()
-                                .gap(px(6.0))
-                                .child(button_sized("Queue", Tone::Plain, BtnSize::Sm, move || {
-                                    submit_action();
-                                }))
-                                .child(
+                        .child(when(running, {
+                            let submit_parts = submit_parts.clone();
+                            let steer_parts = steer_parts.clone();
+                            let interrupt_parts = interrupt_parts.clone();
+                            move || {
+                                let queue_btn = if let Some(p) = &submit_parts {
+                                    p.bind_trigger(button_sized_view(
+                                        "Queue",
+                                        Tone::Plain,
+                                        BtnSize::Sm,
+                                    ))
+                                } else {
+                                    button_sized("Queue", Tone::Plain, BtnSize::Sm, move || {
+                                        submit_action();
+                                    })
+                                };
+                                let steer_btn = if let Some(p) = &steer_parts {
+                                    p.bind_trigger(button_sized_view(
+                                        "Steer",
+                                        Tone::Plain,
+                                        BtnSize::Sm,
+                                    ))
+                                } else {
                                     button_sized("Steer", Tone::Plain, BtnSize::Sm, move || {
                                         store.submit(true);
                                     })
-                                    .gap(px(5.0))
-                                    .child(
-                                        hardware::transport_symbol(
-                                            TransportKind::Play,
-                                            ink::klein(),
-                                            8.5,
-                                        ),
-                                    ),
-                                )
-                                .child(
+                                };
+                                let stop_btn = if let Some(p) = &interrupt_parts {
+                                    p.bind_trigger(button_sized_view(
+                                        "Stop (Esc)",
+                                        Tone::Danger,
+                                        BtnSize::Sm,
+                                    ))
+                                } else {
                                     button_sized(
                                         "Stop (Esc)",
                                         Tone::Danger,
@@ -2258,32 +2433,45 @@ fn composer(store: Store) -> View {
                                             store.interrupt();
                                         },
                                     )
-                                    .gap(px(5.0))
-                                    .child(
+                                };
+                                row()
+                                    .gap(px(6.0))
+                                    .child(queue_btn)
+                                    .child(steer_btn.gap(px(5.0)).child(
                                         hardware::transport_symbol(
-                                            TransportKind::Stop,
-                                            ink::danger(),
-                                            9.0,
+                                            TransportKind::Play,
+                                            ink::klein(),
+                                            8.5,
                                         ),
-                                    ),
-                                )
+                                    ))
+                                    .child(stop_btn.gap(px(5.0)).child(hardware::transport_symbol(
+                                        TransportKind::Stop,
+                                        ink::danger(),
+                                        9.0,
+                                    )))
+                            }
                         }))
-                        .child(when(
-                            move || !running(),
+                        .child(when(move || !running(), {
+                            let submit_parts = submit_parts.clone();
                             move || {
-                                button_sized("Send", Tone::Primary, BtnSize::Sm, move || {
-                                    submit_action();
-                                })
-                                .gap(px(5.0))
-                                .child(
-                                    hardware::transport_symbol(
-                                        TransportKind::Send,
-                                        primary_fg(),
-                                        9.5,
-                                    ),
-                                )
-                            },
-                        )),
+                                let send_btn = if let Some(p) = &submit_parts {
+                                    p.bind_trigger(button_sized_view(
+                                        "Send",
+                                        Tone::Primary,
+                                        BtnSize::Sm,
+                                    ))
+                                } else {
+                                    button_sized("Send", Tone::Primary, BtnSize::Sm, move || {
+                                        submit_action();
+                                    })
+                                };
+                                send_btn.gap(px(5.0)).child(hardware::transport_symbol(
+                                    TransportKind::Send,
+                                    primary_fg(),
+                                    9.5,
+                                ))
+                            }
+                        })),
                 ),
         )
 }

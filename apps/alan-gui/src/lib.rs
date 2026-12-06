@@ -9,12 +9,14 @@
 //! Macintosh shadows and bevelled controls, with alanworks Klein blue as the
 //! single accent.
 
+pub mod agent_bridge;
 mod avatar;
 mod canvas;
 mod changes_view;
 pub mod cli_bridge;
 pub mod client;
 mod components;
+pub mod control_ipc;
 mod desk;
 pub mod discovery;
 mod hardware;
@@ -30,10 +32,11 @@ pub mod tactile;
 mod tape_view;
 pub mod worker;
 
+use agent_bridge::{base_state, ids, record_parts_handle};
 use components::{
-    BtnSize, MONO, Tone, body, button, button_sized, caption, card, column, divider_h, divider_v,
-    hairline, ink, kbd, modal_chassis, mono, oled, path, row, section, segment, segmented_bar,
-    small, status_led, sunken,
+    BtnSize, MONO, Tone, body, button, button_sized, button_sized_view, caption, card, column,
+    divider_h, divider_v, hairline, ink, kbd, modal_chassis, mono, oled, path, row, section,
+    segment, segment_view, segmented_bar, small, status_led, sunken,
 };
 use host_runner::{LaunchMode, Posture};
 use model::{Activity, RequestKind, is_reject, option_label};
@@ -42,7 +45,17 @@ use nsh_core::element::desktop::{
     MenuItem, cancel_quit_request, on_quit_request, set_application_menu, title_bar, window,
 };
 use nsh_core::element::input;
+use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
+use nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
+use nsh_ui_nsh::{
+    ButtonParts, ButtonPartsConfig, DialogParts, DialogPartsConfig, DisclosureParts,
+    DisclosurePartsConfig, InputParts, InputPartsConfig, LayerDismissReason, SelectParts,
+    StatusParts, StatusPartsConfig, SwitchParts, TabsParts, TabsPartsConfig, use_button_parts,
+    use_dialog_parts, use_disclosure_parts, use_input_parts, use_layer_stack, use_part,
+    use_revealed_scope_unit, use_status_parts, use_tabs_parts,
+};
+use serde_json::{Value, json};
 use state::{DrawerTab, RackLayout, StageTab, Store, StyleEdition, ThemeMode, preview};
 
 /// Bundle identifier shared by the desktop launchers.
@@ -282,6 +295,8 @@ pub fn App() -> impl IntoElement {
     setup_menu(store);
     on_quit_request(move || store.request_quit());
     shortcuts(store);
+    let _agent_registry = agent_bridge::install_agent_bridge(store);
+    control_ipc::start_control_servers(store);
     // Receipts fade; they are acknowledgements, not history.
     effect(move || {
         if store.toast.get().is_some() {
@@ -500,6 +515,18 @@ fn workbench_root(store: Store) -> View {
                 .child(when(
                     move || store.palette_open.get(),
                     move || {
+                        let backdrop = view()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .w_full()
+                            .h_full()
+                            .bg(ink::backdrop());
+                        let backdrop = if let Some(d) = use_part::<DialogParts>(ids::PALETTE_OPEN) {
+                            d.bind_backdrop(backdrop)
+                        } else {
+                            backdrop.on_press(move || store.palette_open.set(false))
+                        };
                         view()
                             .absolute()
                             .top(px(0.0))
@@ -510,22 +537,26 @@ fn workbench_root(store: Store) -> View {
                             .flex_col()
                             .items_center()
                             .pt(px(64.0))
-                            .child(
-                                view()
-                                    .absolute()
-                                    .top(px(0.0))
-                                    .left(px(0.0))
-                                    .w_full()
-                                    .h_full()
-                                    .bg(ink::backdrop())
-                                    .on_press(move || store.palette_open.set(false)),
-                            )
+                            .child(backdrop)
                             .child(palette::render(store))
                     },
                 ))
                 .child(when(
                     move || store.mount_picker_open.get(),
                     move || {
+                        let backdrop = view()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .w_full()
+                            .h_full()
+                            .bg(ink::backdrop());
+                        let backdrop =
+                            if let Some(d) = use_part::<DialogParts>(ids::MOUNT_PICKER_OPEN) {
+                                d.bind_backdrop(backdrop)
+                            } else {
+                                backdrop.on_press(move || store.close_mount_picker())
+                            };
                         view()
                             .absolute()
                             .top(px(0.0))
@@ -536,16 +567,7 @@ fn workbench_root(store: Store) -> View {
                             .flex_col()
                             .items_center()
                             .pt(px(64.0))
-                            .child(
-                                view()
-                                    .absolute()
-                                    .top(px(0.0))
-                                    .left(px(0.0))
-                                    .w_full()
-                                    .h_full()
-                                    .bg(ink::backdrop())
-                                    .on_press(move || store.close_mount_picker()),
-                            )
+                            .child(backdrop)
                             .child(palette::render_mount_picker(store))
                     },
                 ))
@@ -624,7 +646,8 @@ fn setup_menu(store: Store) {
 }
 
 fn open_prompt_modal(store: Store) -> View {
-    let sheet = card()
+    let dialog = use_part::<DialogParts>(ids::OPEN_PROMPT_DIALOG);
+    let mut sheet = card()
         .w(px(460.0))
         .rounded(px(14.0))
         .p(px(20.0))
@@ -773,7 +796,7 @@ fn open_prompt_modal(store: Store) -> View {
                 .gap(px(8.0))
                 .child(view().flex_1())
                 .child(button("Cancel", Tone::Quiet, move || {
-                    store.open_prompt.set(None)
+                    store.close_open_prompt()
                 }))
                 .child(button_sized(
                     "Start Host",
@@ -781,20 +804,25 @@ fn open_prompt_modal(store: Store) -> View {
                     BtnSize::Md,
                     move || {
                         if let Some((dir, mode, posture)) = store.open_prompt.get_untracked() {
-                            store.open_prompt.set(None);
+                            store.close_open_prompt();
                             store.open_project(dir, mode, posture);
                         }
                     },
                 )),
         );
+    if let Some(d) = &dialog {
+        (sheet, _) = d.bind_content(sheet);
+    }
     modal_backdrop(
         store,
+        dialog,
         tactile::reveal(sheet, 0.0, -6.0, Some(0.97), tactile::PALETTE_MS, false),
     )
 }
 
 fn confirm_quit_modal(store: Store) -> View {
-    let sheet = card()
+    let dialog = use_part::<DialogParts>(ids::CONFIRM_QUIT);
+    let mut sheet = card()
         .w(px(430.0))
         .rounded(px(14.0))
         .p(px(20.0))
@@ -821,13 +849,35 @@ fn confirm_quit_modal(store: Store) -> View {
                     store.quit_now()
                 })),
         );
+    if let Some(d) = &dialog {
+        (sheet, _) = d.bind_content(sheet);
+    }
     modal_backdrop(
         store,
+        dialog,
         tactile::reveal(sheet, 0.0, -6.0, Some(0.97), tactile::PALETTE_MS, false),
     )
 }
 
-fn modal_backdrop(store: Store, dialog: View) -> View {
+fn modal_backdrop(store: Store, dialog_parts: Option<DialogParts>, dialog: View) -> View {
+    let backdrop = view()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .w_full()
+        .h_full()
+        .bg(ink::backdrop());
+    let backdrop = if let Some(d) = dialog_parts {
+        d.bind_backdrop(backdrop)
+    } else {
+        backdrop.on_press(move || {
+            store.close_open_prompt();
+            if store.confirm_quit.get_untracked() {
+                store.confirm_quit.set(false);
+                cancel_quit_request();
+            }
+        })
+    };
     view()
         .absolute()
         .top(px(0.0))
@@ -838,23 +888,379 @@ fn modal_backdrop(store: Store, dialog: View) -> View {
         .flex_col()
         .items_center()
         .pt(px(88.0))
-        .child(
-            view()
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .w_full()
-                .h_full()
-                .bg(ink::backdrop())
-                .on_press(move || {
-                    store.open_prompt.set(None);
-                    if store.confirm_quit.get_untracked() {
-                        store.confirm_quit.set(false);
-                        cancel_quit_request();
-                    }
-                }),
-        )
+        .child(backdrop)
         .child(dialog)
+}
+
+/// Unified `Esc` LIFO cascade routed through `AgentLayerStack`:
+/// `confirm_quit` -> `mount_picker` -> `open_prompt` -> `palette` -> `settings` ->
+/// `yield_inspect` -> unpinned `rack_bay` -> `StageTab::Conversation` -> interrupt running agent.
+pub(crate) fn handle_escape(store: Store) {
+    if let Some(layers) = use_layer_stack()
+        && layers.dismiss_top(LayerDismissReason::EscapeKey).is_some()
+    {
+        return;
+    }
+    if store.stage_tab.get_untracked() != state::StageTab::Conversation {
+        store.stage_tab.set(state::StageTab::Conversation);
+    } else if store
+        .focused()
+        .is_some_and(|i| i.snap.activity == Activity::Running)
+    {
+        store.interrupt();
+    }
+}
+
+fn current_oled_text(store: Store) -> String {
+    if store.settings_open.get() {
+        return "CFG · SYS".to_string();
+    }
+    if let Some(i) = store.focused() {
+        let tag = match i.state_text().as_str() {
+            "working" | "running" => "RUN",
+            "needs you" => "REQ",
+            "attaching" => "LNK",
+            "disconnected" => "ERR",
+            _ => "RDY",
+        };
+        return format!("{tag} · {}", i.agent_path());
+    }
+    if store.is_starting_selected_project() {
+        return "BOOT · …".to_string();
+    }
+    if let Some(p) = store.focused_project() {
+        return format!("IDLE · {} WS", p.streams.len());
+    }
+    "IDLE · 0".to_string()
+}
+
+pub(crate) fn register_yield_and_topbar_controls(store: Store) {
+    let yield_inspect = use_disclosure_parts(
+        DisclosurePartsConfig::new(
+            ids::YIELD_INSPECT_OPEN,
+            "Yield Inspect",
+            move || untracked(|| store.yield_inspect_open.try_get()).unwrap_or(false),
+            move |open| {
+                store.yield_inspect_open.set(open);
+                Ok(())
+            },
+        )
+        .section("Yield")
+        .reveals(true)
+        .off_page(vec![
+            OffPageDescriptor::new("status")
+                .id(ids::YIELD_INSPECT_DETAIL)
+                .label("Yield Inspect Detail")
+                .section("Yield"),
+        ]),
+    );
+    record_parts_handle(yield_inspect.handle());
+    if let Some(layers) = use_layer_stack() {
+        layers.register_layer(
+            "alan.yield.inspect_open",
+            store.yield_inspect_open,
+            move |_reason| {
+                store.yield_inspect_open.set(false);
+            },
+        );
+    }
+    use_revealed_scope_unit(
+        move || store.yield_inspect_open.get(),
+        move || {
+            let detail = use_status_parts(
+                StatusPartsConfig::new(
+                    ids::YIELD_INSPECT_DETAIL,
+                    "Yield Inspect Detail",
+                    move || {
+                        untracked(|| {
+                            let mut map = base_state(ids::YIELD_INSPECT_DETAIL);
+                            if let Some((_, _, att)) = store.current_yield() {
+                                map.insert("title".into(), Value::String(att.request.title));
+                                map.insert(
+                                    "detail".into(),
+                                    att.request.detail.map_or(Value::Null, Value::String),
+                                );
+                                map.insert(
+                                    "reason".into(),
+                                    att.request.reason.map_or(Value::Null, Value::String),
+                                );
+                                map.insert(
+                                    "capability".into(),
+                                    att.request.capability.map_or(Value::Null, Value::String),
+                                );
+                            }
+                            map
+                        })
+                    },
+                )
+                .section("Yield")
+                .reveal_by(ids::YIELD_INSPECT_OPEN, true),
+            );
+            record_parts_handle(detail.handle());
+        },
+    );
+
+    let yield_current = use_status_parts(
+        StatusPartsConfig::new(ids::YIELD_CURRENT, "Active Yield Summary", move || {
+            untracked(|| {
+                let mut map = base_state(ids::YIELD_CURRENT);
+                let len = store.attention().len();
+                map.insert("count".into(), json!(len));
+                if let Some((idx, _, att)) = store.current_yield() {
+                    map.insert("index".into(), json!(idx));
+                    map.insert("title".into(), Value::String(att.request.title));
+                    map.insert("instance".into(), Value::String(att.instance_label));
+                    map.insert("agent".into(), Value::String(att.agent));
+                    map.insert(
+                        "kind".into(),
+                        Value::String(
+                            match att.request.kind {
+                                RequestKind::Confirmation => "confirmation",
+                                _ => "input",
+                            }
+                            .to_string(),
+                        ),
+                    );
+                } else {
+                    map.insert("title".into(), Value::Null);
+                }
+                map
+            })
+        })
+        .section("Yield")
+        .text_fn(move || {
+            untracked(|| {
+                store
+                    .current_yield()
+                    .map(|(idx, len, att)| {
+                        vec![format!(
+                            "[{}/{}] {} · {}",
+                            idx + 1,
+                            len,
+                            att.instance_label,
+                            att.request.title
+                        )]
+                    })
+                    .unwrap_or_default()
+            })
+        }),
+    );
+    record_parts_handle(yield_current.handle());
+
+    let yield_next = use_button_parts(
+        ButtonPartsConfig::new(ids::YIELD_NEXT, "Next Yield", move || {
+            store.next_yield();
+            Ok(())
+        })
+        .section("Yield"),
+    );
+    record_parts_handle(yield_next.handle());
+
+    let yield_prev = use_button_parts(
+        ButtonPartsConfig::new(ids::YIELD_PREV, "Previous Yield", move || {
+            store.prev_yield();
+            Ok(())
+        })
+        .section("Yield"),
+    );
+    record_parts_handle(yield_prev.handle());
+
+    let yield_jump = use_button_parts(
+        ButtonPartsConfig::with_args(ids::YIELD_JUMP, "Jump to Yield", move |_, _| {
+            let Some((_, _, att)) = untracked(|| store.current_yield()) else {
+                return ActionOutcome::Error("no active yield request".into());
+            };
+            store.jump_to_yield(&att);
+            ActionOutcome::Ok
+        })
+        .section("Yield")
+        .on_ui_press(move || {
+            if let Some((_, _, att)) = store.current_yield() {
+                store.jump_to_yield(&att);
+            }
+            Ok(())
+        }),
+    );
+    record_parts_handle(yield_jump.handle());
+
+    let yield_answer_draft = use_input_parts(
+        InputPartsConfig::new(
+            ids::YIELD_ANSWER_DRAFT,
+            "Yield Answer Draft",
+            move || untracked(|| store.answer_draft.try_get()).unwrap_or_default(),
+            move |next| {
+                store.answer_draft.set(next.to_string());
+                Ok(())
+            },
+        )
+        .section("Yield")
+        .on_clear(move || {
+            store.answer_draft.set(String::new());
+            Ok(())
+        }),
+    );
+    record_parts_handle(yield_answer_draft.handle());
+
+    let yield_approve = use_button_parts(
+        ButtonPartsConfig::with_args(ids::YIELD_APPROVE, "Approve Yield", move |_, args| {
+            let Some((_, _, att)) = untracked(|| store.current_yield()) else {
+                return ActionOutcome::Error("no active yield request".into());
+            };
+            let choice = args
+                .first()
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_reject(s))
+                .map(ToOwned::to_owned)
+                .or_else(|| att.request.choices().into_iter().find(|c| !is_reject(c)))
+                .unwrap_or_else(|| "approve".into());
+            store.respond(&att, &choice);
+            ActionOutcome::Ok
+        })
+        .section("Yield")
+        .confirm("Approve the active Alan yield request?")
+        .on_ui_press(move || {
+            if let Some((_, _, att)) = store.current_yield() {
+                let choice = att
+                    .request
+                    .choices()
+                    .into_iter()
+                    .find(|c| !is_reject(c))
+                    .unwrap_or_else(|| "approve".into());
+                store.respond(&att, &choice);
+            }
+            Ok(())
+        }),
+    );
+    record_parts_handle(yield_approve.handle());
+
+    let yield_deny = use_button_parts(
+        ButtonPartsConfig::with_args(ids::YIELD_DENY, "Deny Yield", move |_, args| {
+            let Some((_, _, att)) = untracked(|| store.current_yield()) else {
+                return ActionOutcome::Error("no active yield request".into());
+            };
+            let choice = args
+                .first()
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| is_reject(s))
+                .map(ToOwned::to_owned)
+                .or_else(|| att.request.choices().into_iter().find(|c| is_reject(c)))
+                .unwrap_or_else(|| "reject".into());
+            store.respond(&att, &choice);
+            ActionOutcome::Ok
+        })
+        .section("Yield")
+        .confirm("Deny the active Alan yield request?")
+        .on_ui_press(move || {
+            if let Some((_, _, att)) = store.current_yield() {
+                let choice = att
+                    .request
+                    .choices()
+                    .into_iter()
+                    .find(|c| is_reject(c))
+                    .unwrap_or_else(|| "reject".into());
+                store.respond(&att, &choice);
+            }
+            Ok(())
+        }),
+    );
+    record_parts_handle(yield_deny.handle());
+
+    let yield_answer = use_button_parts(
+        ButtonPartsConfig::with_args(ids::YIELD_ANSWER, "Submit Yield Answer", move |_, args| {
+            let Some((_, _, att)) = untracked(|| store.current_yield()) else {
+                return ActionOutcome::Error("no active yield request".into());
+            };
+            let answer = args
+                .first()
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| untracked(|| store.answer_draft.try_get()).unwrap_or_default());
+            if answer.trim().is_empty() {
+                return ActionOutcome::Error("yield answer cannot be empty".into());
+            }
+            store.respond(&att, &answer);
+            ActionOutcome::Ok
+        })
+        .section("Yield")
+        .confirm("Submit answer to the active Alan yield request?")
+        .on_ui_press(move || {
+            if let Some((_, _, att)) = store.current_yield() {
+                let ans = store.answer_draft.get_untracked();
+                if !ans.trim().is_empty() {
+                    store.respond(&att, &ans);
+                }
+            }
+            Ok(())
+        }),
+    );
+    record_parts_handle(yield_answer.handle());
+
+    let topbar_oled = use_status_parts(
+        StatusPartsConfig::new(ids::TOPBAR_OLED, "Topbar OLED Readout", move || {
+            untracked(|| {
+                let mut map = base_state(ids::TOPBAR_OLED);
+                map.insert("readout".into(), Value::String(current_oled_text(store)));
+                map
+            })
+        })
+        .section("Stage")
+        .text_fn(move || vec![untracked(|| current_oled_text(store))]),
+    );
+    record_parts_handle(topbar_oled.handle());
+
+    let stage_tab = use_tabs_parts(
+        TabsPartsConfig::from_choice(ids::STAGE_TAB, "Stage Tab", store.stage_tab, move |next| {
+            store.stage_tab.set(next);
+            Ok(())
+        })
+        .section("Stage")
+        .off_page_for("tape", tape_view::tape_filter_off_page()),
+    );
+    record_parts_handle(stage_tab.handle());
+}
+
+pub(crate) fn register_open_prompt_control(store: Store) {
+    effect(move || {
+        store
+            .open_prompt_open
+            .set(store.open_prompt.with(|opt| opt.is_some()));
+    });
+    let dialog = use_dialog_parts(
+        DialogPartsConfig::new(
+            ids::OPEN_PROMPT_DIALOG,
+            "Open Project Sheet",
+            store.open_prompt_open,
+            move |open| {
+                if !open {
+                    store.close_open_prompt();
+                }
+            },
+        )
+        .section("Project Rack"),
+    );
+    record_parts_handle(dialog.handle());
+}
+
+pub(crate) fn register_confirm_quit_control(store: Store) {
+    let dialog = use_dialog_parts(
+        DialogPartsConfig::new(
+            ids::CONFIRM_QUIT,
+            "Quit Confirmation",
+            store.confirm_quit,
+            move |open| {
+                store.confirm_quit.set(open);
+                if !open {
+                    cancel_quit_request();
+                }
+            },
+        )
+        .section("App"),
+    );
+    record_parts_handle(dialog.handle());
 }
 
 fn shortcuts(store: Store) {
@@ -917,36 +1323,82 @@ fn shortcuts(store: Store) {
             }
         });
     }
-    on_key("escape", move |_| {
-        if store.confirm_quit.get_untracked() {
-            store.confirm_quit.set(false);
-            cancel_quit_request();
-        } else if store.mount_picker_open.get_untracked() {
-            store.close_mount_picker();
-        } else if store.open_prompt.get_untracked().is_some() {
-            store.open_prompt.set(None);
-        } else if store.palette_open.get_untracked() {
-            store.palette_open.set(false);
-            store.palette_query.set(String::new());
-        } else if store.settings_open.get_untracked() {
-            store.settings_open.set(false);
-        } else if store.yield_inspect_open.get_untracked() {
-            store.yield_inspect_open.set(false);
-        } else if store.rack_bay_open.get_untracked() && !store.rack_bay_pinned.get_untracked() {
-            store.close_rack_bay();
-        } else if store.stage_tab.get_untracked() != state::StageTab::Conversation {
-            store.stage_tab.set(state::StageTab::Conversation);
-        }
-    });
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| handle_escape(store),
+    );
 }
 
 /// Global `36px` orange `Needs You` Yield Bar directly below the topbar, shown
 /// only when cross-project or active blocking Yields exist.
 fn yield_bar(store: Store) -> View {
+    let yield_current_parts = use_part::<StatusParts>(ids::YIELD_CURRENT);
+    let yield_prev_parts = use_part::<ButtonParts>(ids::YIELD_PREV);
+    let yield_next_parts = use_part::<ButtonParts>(ids::YIELD_NEXT);
+    let yield_approve_parts = use_part::<ButtonParts>(ids::YIELD_APPROVE);
+    let yield_deny_parts = use_part::<ButtonParts>(ids::YIELD_DENY);
+    let yield_inspect_parts = use_part::<DisclosureParts>(ids::YIELD_INSPECT_OPEN);
+    let yield_jump_parts = use_part::<ButtonParts>(ids::YIELD_JUMP);
+    let yield_answer_draft_parts = use_part::<InputParts>(ids::YIELD_ANSWER_DRAFT);
+
     view().child(when(
         move || !store.settings_open.get() && !store.attention().is_empty(),
         move || {
-            let bar = view()
+            let prev_btn = if let Some(p) = &yield_prev_parts {
+                p.bind_trigger(button_sized_view("‹", Tone::Quiet, BtnSize::Xs))
+            } else {
+                button_sized("‹", Tone::Quiet, BtnSize::Xs, move || store.prev_yield())
+            };
+            let next_btn = if let Some(p) = &yield_next_parts {
+                p.bind_trigger(button_sized_view("›", Tone::Quiet, BtnSize::Xs))
+            } else {
+                button_sized("›", Tone::Quiet, BtnSize::Xs, move || store.next_yield())
+            };
+            let inspect_btn = if let Some(d) = &yield_inspect_parts {
+                d.bind_trigger(
+                    button_sized_view(
+                        move || {
+                            if store.yield_inspect_open.get() {
+                                "Hide"
+                            } else {
+                                "Inspect"
+                            }
+                        },
+                        Tone::Plain,
+                        BtnSize::Xs,
+                    ),
+                    "Inspect Yield",
+                )
+            } else {
+                button_sized(
+                    move || {
+                        if store.yield_inspect_open.get() {
+                            "Hide"
+                        } else {
+                            "Inspect"
+                        }
+                    },
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || store.yield_inspect_open.update(|v| *v = !*v),
+                )
+            };
+            let jump_btn = if let Some(j) = &yield_jump_parts {
+                j.bind_trigger(button_sized_view("Jump ↗", Tone::Plain, BtnSize::Xs))
+            } else {
+                button_sized("Jump ↗", Tone::Plain, BtnSize::Xs, move || {
+                    if let Some((_, _, att)) = store.current_yield() {
+                        store.jump_to_yield(&att);
+                    }
+                })
+            };
+
+            let mut bar = view()
                 .h(px(36.0))
                 .px(px(12.0))
                 .bg(ink::warn_wash())
@@ -968,14 +1420,13 @@ fn yield_bar(store: Store) -> View {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ink::wait()),
                 )
-                .child(when(
-                    move || store.attention().len() > 1,
+                .child(when(move || store.attention().len() > 1, {
+                    let prev_btn = prev_btn.clone();
+                    let next_btn = next_btn.clone();
                     move || {
                         row()
                             .gap(px(2.0))
-                            .child(button_sized("‹", Tone::Quiet, BtnSize::Xs, move || {
-                                store.prev_yield()
-                            }))
+                            .child(prev_btn.clone())
                             .child(
                                 text(move || {
                                     store
@@ -988,11 +1439,9 @@ fn yield_bar(store: Store) -> View {
                                 .text_size(px(10.5))
                                 .text_color(ink::text()),
                             )
-                            .child(button_sized("›", Tone::Quiet, BtnSize::Xs, move || {
-                                store.next_yield()
-                            }))
-                    },
-                ))
+                            .child(next_btn.clone())
+                    }
+                }))
                 .child(when(
                     move || store.attention().len() == 1,
                     || {
@@ -1027,14 +1476,18 @@ fn yield_bar(store: Store) -> View {
                             .current_yield()
                             .is_some_and(|(_, _, a)| a.request.kind == RequestKind::Confirmation)
                     },
-                    move || {
-                        row()
-                            .gap(px(4.0))
-                            .child(button_sized(
-                                "Approve",
-                                Tone::Primary,
-                                BtnSize::Xs,
-                                move || {
+                    {
+                        let yield_approve_parts = yield_approve_parts.clone();
+                        let yield_deny_parts = yield_deny_parts.clone();
+                        move || {
+                            let approve_btn = if let Some(p) = &yield_approve_parts {
+                                p.bind_trigger(button_sized_view(
+                                    "Approve",
+                                    Tone::Primary,
+                                    BtnSize::Xs,
+                                ))
+                            } else {
+                                button_sized("Approve", Tone::Primary, BtnSize::Xs, move || {
                                     if let Some((_, _, att)) = store.current_yield() {
                                         let choice = att
                                             .request
@@ -1044,49 +1497,39 @@ fn yield_bar(store: Store) -> View {
                                             .unwrap_or_else(|| "approve".into());
                                         store.respond(&att, &choice);
                                     }
-                                },
-                            ))
-                            .child(button_sized("Deny", Tone::Danger, BtnSize::Xs, move || {
-                                if let Some((_, _, att)) = store.current_yield() {
-                                    let choice = att
-                                        .request
-                                        .choices()
-                                        .into_iter()
-                                        .find(|c| is_reject(c))
-                                        .unwrap_or_else(|| "reject".into());
-                                    store.respond(&att, &choice);
-                                }
-                            }))
-                    },
-                ))
-                .child(button_sized(
-                    move || {
-                        if store.yield_inspect_open.get() {
-                            "Hide"
-                        } else {
-                            "Inspect"
-                        }
-                    },
-                    Tone::Plain,
-                    BtnSize::Xs,
-                    move || store.yield_inspect_open.update(|v| *v = !*v),
-                ))
-                .child(button_sized(
-                    "Jump ↗",
-                    Tone::Plain,
-                    BtnSize::Xs,
-                    move || {
-                        if let Some((_, _, att)) = store.current_yield() {
-                            store.jump_to_yield(&att);
+                                })
+                            };
+                            let deny_btn = if let Some(p) = &yield_deny_parts {
+                                p.bind_trigger(button_sized_view("Deny", Tone::Danger, BtnSize::Xs))
+                            } else {
+                                button_sized("Deny", Tone::Danger, BtnSize::Xs, move || {
+                                    if let Some((_, _, att)) = store.current_yield() {
+                                        let choice = att
+                                            .request
+                                            .choices()
+                                            .into_iter()
+                                            .find(|c| is_reject(c))
+                                            .unwrap_or_else(|| "reject".into());
+                                        store.respond(&att, &choice);
+                                    }
+                                })
+                            };
+                            row().gap(px(4.0)).child(approve_btn).child(deny_btn)
                         }
                     },
                 ))
+                .child(inspect_btn)
+                .child(jump_btn)
                 .child(kbd("⌘J"));
+            if let Some(st) = &yield_current_parts {
+                bar = st.bind_status(bar);
+            }
 
-            let inspect_panel = when(
-                move || store.yield_inspect_open.get(),
+            let inspect_panel = when(move || store.yield_inspect_open.get(), {
+                let yield_inspect_parts = yield_inspect_parts.clone();
+                let yield_answer_draft_parts = yield_answer_draft_parts.clone();
                 move || {
-                    view().child(each(
+                    let list = view().child(each(
                         move || {
                             store
                                 .current_yield()
@@ -1094,134 +1537,148 @@ fn yield_bar(store: Store) -> View {
                                 .unwrap_or_default()
                         },
                         |att: &state::Attention| att.identity(),
-                        move |item, _| {
-                            let att = item.get();
-                            let att_for_choices = att.clone();
-                            let att_for_quick = att.clone();
-                            let att_for_submit = att.clone();
-                            let att_for_enter = att.clone();
-                            let is_conf = att.request.kind == RequestKind::Confirmation;
-                            let answerable = att.request.answerable_here();
-                            let choices = att.request.choices();
-                            let quick_answers = att.request.quick_answers();
-                            let mut box_col = column()
-                                .px(px(14.0))
-                                .py(px(10.0))
-                                .gap(px(8.0))
-                                .bg(ink::card())
-                                .child(
-                                    row()
-                                        .gap(px(8.0))
-                                        .child(
-                                            body(att.request.title.clone())
-                                                .font_weight(FontWeight::SEMIBOLD),
-                                        )
-                                        .child(view().flex_1())
-                                        .child(path(format!(
-                                            "{} · {}",
-                                            att.instance_label, att.agent
-                                        ))),
-                                );
-                            if let Some(detail) = att.request.detail.clone() {
-                                box_col = box_col.child(small(detail));
-                            }
-                            if let Some(reason) = att.request.reason.clone() {
-                                box_col = box_col.child(caption(format!("Policy: {reason}")));
-                            }
-                            if let Some(cap) = att.request.capability.clone() {
-                                box_col = box_col.child(mono(format!("Capability: {cap}")));
-                            }
-                            if is_conf {
-                                let mut opts = row().gap(px(6.0));
-                                for c in choices {
-                                    let att_btn = att_for_choices.clone();
-                                    let wire = c.clone();
-                                    let tone = if is_reject(&c) {
-                                        Tone::Danger
-                                    } else {
-                                        Tone::Plain
-                                    };
-                                    opts = opts.child(button_sized(
-                                        option_label(&c),
-                                        tone,
-                                        BtnSize::Xs,
-                                        move || store.respond(&att_btn, &wire),
-                                    ));
+                        {
+                            let yield_answer_draft_parts = yield_answer_draft_parts.clone();
+                            move |item: ReadSignal<state::Attention>, _| {
+                                let att = item.get();
+                                let att_for_choices = att.clone();
+                                let att_for_quick = att.clone();
+                                let att_for_submit = att.clone();
+                                let att_for_enter = att.clone();
+                                let is_conf = att.request.kind == RequestKind::Confirmation;
+                                let answerable = att.request.answerable_here();
+                                let choices = att.request.choices();
+                                let quick_answers = att.request.quick_answers();
+                                let mut box_col = column()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .gap(px(8.0))
+                                    .bg(ink::card())
+                                    .child(
+                                        row()
+                                            .gap(px(8.0))
+                                            .child(
+                                                body(att.request.title.clone())
+                                                    .font_weight(FontWeight::SEMIBOLD),
+                                            )
+                                            .child(view().flex_1())
+                                            .child(path(format!(
+                                                "{} · {}",
+                                                att.instance_label, att.agent
+                                            ))),
+                                    );
+                                if let Some(detail) = att.request.detail.clone() {
+                                    box_col = box_col.child(small(detail));
                                 }
-                                box_col = box_col.child(opts);
-                            } else if answerable {
-                                if !quick_answers.is_empty() {
-                                    let mut qrow = row().gap(px(6.0));
-                                    for (wire, label) in quick_answers {
-                                        let att_q = att_for_quick.clone();
-                                        qrow = qrow.child(button_sized(
-                                            label,
-                                            Tone::Plain,
+                                if let Some(reason) = att.request.reason.clone() {
+                                    box_col = box_col.child(caption(format!("Policy: {reason}")));
+                                }
+                                if let Some(cap) = att.request.capability.clone() {
+                                    box_col = box_col.child(mono(format!("Capability: {cap}")));
+                                }
+                                if is_conf {
+                                    let mut opts = row().gap(px(6.0));
+                                    for c in choices {
+                                        let att_btn = att_for_choices.clone();
+                                        let wire = c.clone();
+                                        let tone = if is_reject(&c) {
+                                            Tone::Danger
+                                        } else {
+                                            Tone::Plain
+                                        };
+                                        opts = opts.child(button_sized(
+                                            option_label(&c),
+                                            tone,
                                             BtnSize::Xs,
-                                            move || store.respond(&att_q, &wire),
+                                            move || store.respond(&att_btn, &wire),
                                         ));
                                     }
-                                    box_col = box_col.child(qrow);
-                                }
-                                box_col = box_col.child(
-                                    row()
-                                        .gap(px(8.0))
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .px(px(8.0))
-                                                .py(px(4.0))
-                                                .rounded(px(4.0))
-                                                .border_1()
-                                                .border_color(ink::line())
-                                                .bg(ink::well())
-                                                .shadow(sunken())
-                                                .child(
-                                                    input()
-                                                        .placeholder("Type answer and press Enter…")
-                                                        .value(move || store.answer_draft.get())
-                                                        .on_change(move |v: &str| {
-                                                            store.answer_draft.set(v.to_string())
-                                                        })
-                                                        .on_submit(move |_: &str| {
-                                                            let ans =
-                                                                store.answer_draft.get_untracked();
-                                                            if !ans.trim().is_empty() {
-                                                                store.respond(&att_for_enter, &ans);
-                                                            }
-                                                        }),
-                                                ),
-                                        )
-                                        .child(button_sized(
-                                            "Send Answer",
-                                            Tone::Primary,
-                                            BtnSize::Xs,
-                                            move || {
+                                    box_col = box_col.child(opts);
+                                } else if answerable {
+                                    if !quick_answers.is_empty() {
+                                        let mut qrow = row().gap(px(6.0));
+                                        for (wire, label) in quick_answers {
+                                            let att_q = att_for_quick.clone();
+                                            qrow = qrow.child(button_sized(
+                                                label,
+                                                Tone::Plain,
+                                                BtnSize::Xs,
+                                                move || store.respond(&att_q, &wire),
+                                            ));
+                                        }
+                                        box_col = box_col.child(qrow);
+                                    }
+                                    let ans_input = {
+                                        let inp = input()
+                                            .placeholder("Type answer and press Enter…")
+                                            .value(move || store.answer_draft.get())
+                                            .on_submit(move |_: &str| {
                                                 let ans = store.answer_draft.get_untracked();
                                                 if !ans.trim().is_empty() {
-                                                    store.respond(&att_for_submit, &ans);
+                                                    store.respond(&att_for_enter, &ans);
                                                 }
-                                            },
-                                        )),
-                                );
-                            } else {
-                                box_col = box_col.child(
-                                    row()
-                                        .gap(px(8.0))
-                                        .child(small("Multi-question form — continue in Terminal."))
-                                        .child(button_sized(
-                                            "Terminal ↗",
-                                            Tone::Plain,
-                                            BtnSize::Xs,
-                                            move || store.copy_attach(),
-                                        )),
-                                );
+                                            });
+                                        if let Some(p) = &yield_answer_draft_parts {
+                                            p.bind_text_input(inp)
+                                        } else {
+                                            inp.on_change(move |v: &str| {
+                                                store.answer_draft.set(v.to_string())
+                                            })
+                                        }
+                                    };
+                                    box_col = box_col.child(
+                                        row()
+                                            .gap(px(8.0))
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(4.0))
+                                                    .border_1()
+                                                    .border_color(ink::line())
+                                                    .bg(ink::well())
+                                                    .shadow(sunken())
+                                                    .child(ans_input),
+                                            )
+                                            .child(button_sized(
+                                                "Send Answer",
+                                                Tone::Primary,
+                                                BtnSize::Xs,
+                                                move || {
+                                                    let ans = store.answer_draft.get_untracked();
+                                                    if !ans.trim().is_empty() {
+                                                        store.respond(&att_for_submit, &ans);
+                                                    }
+                                                },
+                                            )),
+                                    );
+                                } else {
+                                    box_col = box_col.child(
+                                        row()
+                                            .gap(px(8.0))
+                                            .child(small(
+                                                "Multi-question form — continue in Terminal.",
+                                            ))
+                                            .child(button_sized(
+                                                "Terminal ↗",
+                                                Tone::Plain,
+                                                BtnSize::Xs,
+                                                move || store.copy_attach(),
+                                            )),
+                                    );
+                                }
+                                column().child(hairline()).child(box_col)
                             }
-                            column().child(hairline()).child(box_col)
                         },
-                    ))
-                },
-            );
+                    ));
+                    if let Some(d) = &yield_inspect_parts {
+                        d.bind_content(list)
+                    } else {
+                        list
+                    }
+                }
+            });
 
             column()
                 .gap(px(0.0))
@@ -1235,6 +1692,16 @@ fn yield_bar(store: Store) -> View {
 /// Unified 42px Pro-App topbar: traffic lights clearance, Focus breadcrumb,
 /// Chat/Tape switcher, right telemetry capsules, and Field/Swiss + Light/Dark toggles.
 fn topbar(store: Store) -> View {
+    let oled_parts = use_part::<StatusParts>(ids::TOPBAR_OLED);
+    let stage_tab_parts = use_part::<TabsParts>(ids::STAGE_TAB);
+    let rack_layout_parts = use_part::<SelectParts>(ids::RACK_LAYOUT);
+    let style_parts = use_part::<SelectParts>(ids::SETTINGS_STYLE);
+    let theme_parts = use_part::<SwitchParts>(ids::SETTINGS_THEME);
+    let settings_dialog = use_part::<DialogParts>(ids::SETTINGS_OPEN);
+    let palette_dialog = use_part::<DialogParts>(ids::PALETTE_OPEN);
+    let interrupt_parts = use_part::<ButtonParts>(ids::COMPOSER_INTERRUPT);
+    let continue_parts = use_part::<ButtonParts>(ids::COMPOSER_CONTINUE_QUEUE);
+
     let has_stage_target = move || store.focused().is_some() || store.focused_project().is_some();
     let has_focus = move || store.focused().is_some();
     let is_running = move || {
@@ -1259,28 +1726,7 @@ fn topbar(store: Store) -> View {
         grants + chips
     };
 
-    let oled_text = move || {
-        if store.settings_open.get() {
-            return "CFG · SYS".to_string();
-        }
-        if let Some(i) = store.focused() {
-            let tag = match i.state_text().as_str() {
-                "working" | "running" => "RUN",
-                "needs you" => "REQ",
-                "attaching" => "LNK",
-                "disconnected" => "ERR",
-                _ => "RDY",
-            };
-            return format!("{tag} · {}", i.agent_path());
-        }
-        if store.is_starting_selected_project() {
-            return "BOOT · …".to_string();
-        }
-        if let Some(p) = store.focused_project() {
-            return format!("IDLE · {} WS", p.streams.len());
-        }
-        "IDLE · 0".to_string()
-    };
+    let oled_text = move || current_oled_text(store);
 
     let oled_led = move || {
         if store.settings_open.get() {
@@ -1296,28 +1742,55 @@ fn topbar(store: Store) -> View {
     };
 
     let rack_switch = move || {
-        segmented_bar()
-            .child(segment(
-                "Top",
-                move || store.rack_layout.get() == RackLayout::Top,
-                move || store.set_rack_layout(RackLayout::Top),
-            ))
-            .child(segment(
-                "Side",
-                move || store.rack_layout.get() == RackLayout::Side,
-                move || store.set_rack_layout(RackLayout::Side),
-            ))
+        let mut bar = segmented_bar()
+            .child(if let Some(p) = &rack_layout_parts {
+                p.bind_option(
+                    segment_view("Top", move || store.rack_layout.get() == RackLayout::Top),
+                    "top",
+                    "Top",
+                )
+            } else {
+                segment(
+                    "Top",
+                    move || store.rack_layout.get() == RackLayout::Top,
+                    move || store.set_rack_layout(RackLayout::Top),
+                )
+            })
+            .child(if let Some(p) = &rack_layout_parts {
+                p.bind_option(
+                    segment_view("Side", move || store.rack_layout.get() == RackLayout::Side),
+                    "side",
+                    "Side",
+                )
+            } else {
+                segment(
+                    "Side",
+                    move || store.rack_layout.get() == RackLayout::Side,
+                    move || store.set_rack_layout(RackLayout::Side),
+                )
+            });
+        if let Some(p) = &rack_layout_parts {
+            bar = p.bind_group(bar);
+        }
+        bar
     };
 
     let settings_btn = move || {
-        button_sized("⚙", Tone::Quiet, BtnSize::Xs, move || {
-            if store.settings_open.get_untracked() {
-                store.settings_open.set(false);
-            } else {
-                store.open_settings();
-            }
-        })
-        .border_color(move || {
+        let btn = if let Some(d) = &settings_dialog {
+            d.bind_trigger(
+                button_sized_view("⚙", Tone::Quiet, BtnSize::Xs),
+                "Settings & Extensions",
+            )
+        } else {
+            button_sized("⚙", Tone::Quiet, BtnSize::Xs, move || {
+                if store.settings_open.get_untracked() {
+                    store.settings_open.set(false);
+                } else {
+                    store.open_settings();
+                }
+            })
+        };
+        btn.border_color(move || {
             if store.settings_open.get() {
                 ink::line_strong()
             } else {
@@ -1334,28 +1807,74 @@ fn topbar(store: Store) -> View {
     };
 
     let style_switch = move || {
-        segmented_bar()
-            .child(segment(
-                "Field",
-                move || store.style.get() == StyleEdition::Field,
-                move || {
-                    if store.style.get_untracked() != StyleEdition::Field {
-                        store.toggle_style();
-                    }
-                },
-            ))
-            .child(segment(
-                "Swiss",
-                move || store.style.get() == StyleEdition::Swiss,
-                move || {
-                    if store.style.get_untracked() != StyleEdition::Swiss {
-                        store.toggle_style();
-                    }
-                },
-            ))
+        let mut bar = segmented_bar()
+            .child(if let Some(p) = &style_parts {
+                p.bind_option(
+                    segment_view("Field", move || store.style.get() == StyleEdition::Field),
+                    "field",
+                    "Field",
+                )
+            } else {
+                segment(
+                    "Field",
+                    move || store.style.get() == StyleEdition::Field,
+                    move || {
+                        if store.style.get_untracked() != StyleEdition::Field {
+                            store.toggle_style();
+                        }
+                    },
+                )
+            })
+            .child(if let Some(p) = &style_parts {
+                p.bind_option(
+                    segment_view("Swiss", move || store.style.get() == StyleEdition::Swiss),
+                    "swiss",
+                    "Swiss",
+                )
+            } else {
+                segment(
+                    "Swiss",
+                    move || store.style.get() == StyleEdition::Swiss,
+                    move || {
+                        if store.style.get_untracked() != StyleEdition::Swiss {
+                            store.toggle_style();
+                        }
+                    },
+                )
+            });
+        if let Some(p) = &style_parts {
+            bar = p.bind_group(bar);
+        }
+        bar
     };
 
     let theme_dial = move || {
+        let dial_knob = if let Some(sw) = &theme_parts {
+            sw.bind(hardware::rotary_knob_view(
+                22.0,
+                move || {
+                    if store.theme.get() == ThemeMode::Dark {
+                        42.0
+                    } else {
+                        -42.0
+                    }
+                },
+                true,
+            ))
+        } else {
+            hardware::rotary_knob(
+                22.0,
+                move || {
+                    if store.theme.get() == ThemeMode::Dark {
+                        42.0
+                    } else {
+                        -42.0
+                    }
+                },
+                true,
+                move || store.toggle_theme(),
+            )
+        };
         row()
             .gap(px(4.0))
             .pl(px(4.0))
@@ -1371,18 +1890,7 @@ fn topbar(store: Store) -> View {
                         }
                     }),
             )
-            .child(hardware::rotary_knob(
-                22.0,
-                move || {
-                    if store.theme.get() == ThemeMode::Dark {
-                        42.0
-                    } else {
-                        -42.0
-                    }
-                },
-                true,
-                move || store.toggle_theme(),
-            ))
+            .child(dial_knob)
             .child(
                 components::apply_font(text("Dark"), components::chrome_font())
                     .text_size(px(9.5))
@@ -1500,7 +2008,14 @@ fn topbar(store: Store) -> View {
                     }))
             },
         ))
-        .child(oled(oled_led, oled_text))
+        .child({
+            let o = oled(oled_led, oled_text);
+            if let Some(p) = &oled_parts {
+                p.bind_status(o)
+            } else {
+                o
+            }
+        })
         .child(view().flex_1().min_w(px(24.0)).h_full().window_drag(true))
         .child(when(
             move || store.toast.get().is_some(),
@@ -1542,68 +2057,130 @@ fn topbar(store: Store) -> View {
                 )
             },
         ))
-        .child(when(
-            move || !store.settings_open.get(),
+        .child(when(move || !store.settings_open.get(), {
+            let stage_tab_parts = stage_tab_parts.clone();
+            let interrupt_parts = interrupt_parts.clone();
+            let continue_parts = continue_parts.clone();
+            let palette_dialog = palette_dialog.clone();
+            let rack_switch = rack_switch.clone();
+            let style_switch = style_switch.clone();
+            let theme_dial = theme_dial.clone();
+            let settings_btn = settings_btn.clone();
             move || {
+                let stage_bar = {
+                    let stage_tab_parts = stage_tab_parts.clone();
+                    move || {
+                        let mut tabs_bar = segmented_bar()
+                            .child(if let Some(p) = &stage_tab_parts {
+                                p.bind_trigger(
+                                    segment_view("Chat", move || {
+                                        store.stage_tab.get() == StageTab::Conversation
+                                    }),
+                                    "conversation",
+                                    "Chat",
+                                )
+                            } else {
+                                segment(
+                                    "Chat",
+                                    move || store.stage_tab.get() == StageTab::Conversation,
+                                    move || store.stage_tab.set(StageTab::Conversation),
+                                )
+                            })
+                            .child(if let Some(p) = &stage_tab_parts {
+                                p.bind_trigger(
+                                    segment_view("Tape", move || {
+                                        store.stage_tab.get() == StageTab::Tape
+                                    }),
+                                    "tape",
+                                    "Tape",
+                                )
+                            } else {
+                                segment(
+                                    "Tape",
+                                    move || store.stage_tab.get() == StageTab::Tape,
+                                    move || store.stage_tab.set(StageTab::Tape),
+                                )
+                            });
+                        if let Some(p) = &stage_tab_parts {
+                            tabs_bar = p.bind_list(tabs_bar);
+                        }
+                        let changes_close = if let Some(p) = &stage_tab_parts {
+                            p.bind_trigger(
+                                button_sized_view("Changes ✕", Tone::Plain, BtnSize::Xs),
+                                "conversation",
+                                "Chat",
+                            )
+                        } else {
+                            button_sized("Changes ✕", Tone::Plain, BtnSize::Xs, move || {
+                                store.stage_tab.set(StageTab::Conversation)
+                            })
+                        };
+                        row().gap(px(4.0)).child(tabs_bar).child(when(
+                            move || store.stage_tab.get() == StageTab::Changes,
+                            move || changes_close.clone(),
+                        ))
+                    }
+                };
+                let palette_btn = if let Some(d) = &palette_dialog {
+                    d.bind_trigger(
+                        button_sized_view("⌘K", Tone::Quiet, BtnSize::Xs),
+                        "Command Palette",
+                    )
+                } else {
+                    button_sized("⌘K", Tone::Quiet, BtnSize::Xs, move || {
+                        store.mount_picker_open.set(false);
+                        store.palette_open.update(|open| *open = !*open);
+                    })
+                }
+                .border_color(ink::line());
                 row()
                     .gap(px(4.0))
-                    .child(when(has_stage_target, move || {
-                        row()
-                            .gap(px(4.0))
-                            .child(
-                                segmented_bar()
-                                    .child(segment(
-                                        "Chat",
-                                        move || store.stage_tab.get() == StageTab::Conversation,
-                                        move || store.stage_tab.set(StageTab::Conversation),
-                                    ))
-                                    .child(segment(
-                                        "Tape",
-                                        move || store.stage_tab.get() == StageTab::Tape,
-                                        move || store.stage_tab.set(StageTab::Tape),
-                                    )),
-                            )
-                            .child(when(
-                                move || store.stage_tab.get() == StageTab::Changes,
-                                move || {
-                                    button_sized(
-                                        "Changes ✕",
-                                        Tone::Plain,
-                                        BtnSize::Xs,
-                                        move || store.stage_tab.set(StageTab::Conversation),
-                                    )
-                                },
-                            ))
-                    }))
-                    .child(when(has_focus, move || {
-                        row()
-                            .gap(px(4.0))
-                            .child(when(is_running, move || {
-                                button_sized("Stop", Tone::Danger, BtnSize::Xs, move || {
-                                    store.interrupt()
-                                })
+                    .child(when(has_stage_target, stage_bar))
+                    .child(when(has_focus, {
+                        let interrupt_parts = interrupt_parts.clone();
+                        let continue_parts = continue_parts.clone();
+                        move || {
+                            let interrupt_parts = interrupt_parts.clone();
+                            let continue_parts = continue_parts.clone();
+                            row()
                                 .gap(px(4.0))
-                                .child(
-                                    hardware::transport_symbol(
+                                .child(when(is_running, move || {
+                                    let btn = if let Some(p) = &interrupt_parts {
+                                        p.bind_trigger(button_sized_view(
+                                            "Stop",
+                                            Tone::Danger,
+                                            BtnSize::Xs,
+                                        ))
+                                    } else {
+                                        button_sized("Stop", Tone::Danger, BtnSize::Xs, move || {
+                                            store.interrupt()
+                                        })
+                                    };
+                                    btn.gap(px(4.0)).child(hardware::transport_symbol(
                                         hardware::TransportKind::Stop,
                                         ink::danger(),
                                         8.5,
-                                    ),
-                                )
-                            }))
-                            .child(when(queue_paused, move || {
-                                button_sized("Continue", Tone::Primary, BtnSize::Xs, move || {
-                                    store.continue_queue()
-                                })
-                            }))
+                                    ))
+                                }))
+                                .child(when(queue_paused, move || {
+                                    if let Some(p) = &continue_parts {
+                                        p.bind_trigger(button_sized_view(
+                                            "Continue",
+                                            Tone::Primary,
+                                            BtnSize::Xs,
+                                        ))
+                                    } else {
+                                        button_sized(
+                                            "Continue",
+                                            Tone::Primary,
+                                            BtnSize::Xs,
+                                            move || store.continue_queue(),
+                                        )
+                                    }
+                                }))
+                        }
                     }))
-                    .child(
-                        button_sized("⌘K", Tone::Quiet, BtnSize::Xs, move || {
-                            store.mount_picker_open.set(false);
-                            store.palette_open.update(|open| *open = !*open);
-                        })
-                        .border_color(ink::line()),
-                    )
+                    .child(palette_btn)
                     .child(button_sized(
                         move || format!("Mounts · {}", mount_count()),
                         Tone::Quiet,
@@ -1631,8 +2208,8 @@ fn topbar(store: Store) -> View {
                     .child(style_switch())
                     .child(theme_dial())
                     .child(settings_btn())
-            },
-        ))
+            }
+        }))
         .child(when(
             move || store.settings_open.get(),
             move || {

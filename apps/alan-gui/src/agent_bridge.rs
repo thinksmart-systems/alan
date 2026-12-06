@@ -1,0 +1,289 @@
+//! Thin `nsh-agent/0.3` semantic coordinator for `Alan.app` (`apps/alan-gui`).
+//!
+//! Initializes the single root [`AgentRegistry`] + [`nsh_ui_nsh::AgentLayerStack`] via
+//! [`use_agent_root`], publishes read-only `alan.session.focus` (`ADR-0066` discovery) via
+//! [`use_status_parts`], registers the Channel B `alan.viewport.*` presentation controls and
+//! Phase 1 baseline controls (including `confirm`-gated kernel/Host-Command-Plane operations),
+//! and exposes fail-closed Channel A dispatch via [`dispatch_external_ipc_request`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{OnceLock, RwLock};
+
+use nsh_core::prelude::{cleanup, untracked};
+use nsh_ui_agent::{
+    ActionContext, AgentRegistry, AgentSnapshotOptions, DEFAULT_CONFIRM_TOKEN_TTL, IpcRequest,
+    IpcResponse,
+};
+use nsh_ui_nsh::{
+    AgentControlHandle, StatusPartsConfig, dispatch_ipc_request, fail_closed_confirm_policy,
+    use_agent_root, use_status_parts,
+};
+use serde_json::Value;
+
+use crate::state::{Link, Store};
+
+/// Canonical `nsh-agent/0.3` semantic control identifiers for `Alan.app`.
+pub mod ids {
+    /// Read-only `ADR-0066` session focus status (`project_key`, `runtime_dir`, `agent_path`, `boot_id`, `link_state`).
+    pub const SESSION_FOCUS: &str = "alan.session.focus";
+
+    // Project Rack & Bay
+    pub const RACK_LAYOUT: &str = "alan.rack.layout";
+    pub const RACK_PROJECT: &str = "alan.rack.project";
+    pub const RACK_BAY_OPEN: &str = "alan.rack.bay_open";
+    pub const RACK_BAY_PINNED: &str = "alan.rack.bay_pinned";
+    pub const RACK_AGENT_FOCUS: &str = "alan.rack.agent_focus";
+    pub const RACK_WORKSTREAM_FORM_OPEN: &str = "alan.rack.workstream_form_open";
+    pub const RACK_WORKSTREAM_NAME: &str = "alan.rack.workstream_name";
+    pub const RACK_WORKSTREAM_SCOPE: &str = "alan.rack.workstream_scope";
+    pub const RACK_WORKSTREAM_ISOLATION: &str = "alan.rack.workstream_isolation";
+    pub const RACK_WORKSTREAM_CREATE: &str = "alan.rack.workstream_create";
+    pub const RACK_SCRATCHPAD: &str = "alan.rack.scratchpad";
+    pub const RACK_OPEN_PROJECT: &str = "alan.rack.open_project";
+
+    // Center Stage & Shell
+    pub const TOPBAR_OLED: &str = "alan.topbar.oled";
+    pub const STAGE_TAB: &str = "alan.stage.tab";
+    pub const STAGE_DIFF_FILE: &str = "alan.stage.diff_file";
+    pub const STAGE_TAPE_FILTER: &str = "alan.stage.tape_filter";
+    pub const STAGE_TAPE_FRAME: &str = "alan.stage.tape_frame";
+    pub const STAGE_OPEN_EDITOR: &str = "alan.stage.open_editor";
+    pub const STAGE_HANDOFF: &str = "alan.stage.handoff";
+    pub const STAGE_ROLLBACK: &str = "alan.stage.rollback";
+
+    // Right Inspector
+    pub const INSPECTOR_OPEN: &str = "alan.inspector.open";
+    pub const INSPECTOR_TAB: &str = "alan.inspector.tab";
+    pub const INSPECTOR_PINNED: &str = "alan.inspector.pinned";
+    pub const INSPECTOR_FS_PATH: &str = "alan.inspector.fs_path";
+    pub const INSPECTOR_FINDER_MOUNT: &str = "alan.inspector.finder_mount";
+
+    // Composer & Mounts
+    pub const COMPOSER_DRAFT: &str = "alan.composer.draft";
+    pub const COMPOSER_SUBMIT: &str = "alan.composer.submit";
+    pub const COMPOSER_STEER: &str = "alan.composer.steer";
+    pub const COMPOSER_INTERRUPT: &str = "alan.composer.interrupt";
+    pub const COMPOSER_CONTINUE_QUEUE: &str = "alan.composer.continue_queue";
+    pub const MOUNT_PICKER_OPEN: &str = "alan.mount.picker_open";
+    pub const MOUNT_PICKER_QUERY: &str = "alan.mount.picker_query";
+    pub const MOUNT_CHIP_TOGGLE: &str = "alan.mount.chip_toggle";
+    pub const MOUNT_CHIP_REMOVE: &str = "alan.mount.chip_remove";
+
+    // Yield Triage
+    pub const YIELD_CURRENT: &str = "alan.yield.current";
+    pub const YIELD_NEXT: &str = "alan.yield.next";
+    pub const YIELD_PREV: &str = "alan.yield.prev";
+    pub const YIELD_INSPECT_OPEN: &str = "alan.yield.inspect_open";
+    pub const YIELD_INSPECT_DETAIL: &str = "alan.yield.inspect_detail";
+    pub const YIELD_JUMP: &str = "alan.yield.jump";
+    pub const YIELD_ANSWER_DRAFT: &str = "alan.yield.answer_draft";
+    pub const YIELD_APPROVE: &str = "alan.yield.approve";
+    pub const YIELD_DENY: &str = "alan.yield.deny";
+    pub const YIELD_ANSWER: &str = "alan.yield.answer";
+
+    // Settings & Overlays
+    pub const SETTINGS_OPEN: &str = "alan.settings.open";
+    pub const SETTINGS_TAB: &str = "alan.settings.tab";
+    pub const SETTINGS_THEME: &str = "alan.settings.theme";
+    pub const SETTINGS_STYLE: &str = "alan.settings.style";
+    pub const SETTINGS_SOUND: &str = "alan.settings.sound";
+    pub const SETTINGS_LAUNCH_MODE: &str = "alan.settings.launch_mode";
+    pub const SETTINGS_POSTURE: &str = "alan.settings.posture";
+    pub const SETTINGS_MCP: &str = "alan.settings.mcp";
+    pub const SETTINGS_MCP_JSON: &str = "alan.settings.mcp_json";
+    pub const SETTINGS_MCP_ALLOW_NET: &str = "alan.settings.mcp_allow_net";
+    pub const SETTINGS_MEMORY_QUERY: &str = "alan.settings.memory_query";
+    pub const PALETTE_OPEN: &str = "alan.palette.open";
+    pub const PALETTE_QUERY: &str = "alan.palette.query";
+    pub const OPEN_PROMPT_DIALOG: &str = "alan.open_prompt.open";
+    pub const CONFIRM_QUIT: &str = "alan.app.confirm_quit";
+
+    // Channel B Viewport Presentation Aliases
+    pub const VIEWPORT_STAGE_TAB: &str = "alan.viewport.stage_tab";
+    pub const VIEWPORT_RACK_LAYOUT: &str = "alan.viewport.rack_layout";
+    pub const VIEWPORT_BAY_OPEN: &str = "alan.viewport.bay_open";
+    pub const VIEWPORT_BAY_PINNED: &str = "alan.viewport.bay_pinned";
+    pub const VIEWPORT_INSPECTOR_OPEN: &str = "alan.viewport.inspector_open";
+    pub const VIEWPORT_INSPECTOR_TAB: &str = "alan.viewport.inspector_tab";
+    pub const VIEWPORT_DIFF_FILE: &str = "alan.viewport.diff_file";
+    pub const VIEWPORT_TAPE_FRAME: &str = "alan.viewport.tape_frame";
+    pub const VIEWPORT_COMPOSER_DRAFT: &str = "alan.viewport.composer_draft";
+    pub const VIEWPORT_NOTICE: &str = "alan.viewport.notice";
+}
+
+type ControlIdMap = HashMap<(u64, String), String>;
+
+fn control_id_index() -> &'static RwLock<ControlIdMap> {
+    static INDEX: OnceLock<RwLock<ControlIdMap>> = OnceLock::new();
+    INDEX.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Records `(registry.instance_id(), ref_id) -> control_id` for O(1) policy lookup and cleans it
+/// up when the registering owner disposes.
+pub(crate) fn record_control_handle(handle: &AgentControlHandle) {
+    let instance_id = handle.registry().instance_id();
+    let ref_id = handle.ref_id().to_string();
+    let id = handle.id().to_string();
+    if let Ok(mut guard) = control_id_index().write() {
+        guard.insert((instance_id, ref_id.clone()), id.clone());
+    }
+    cleanup(move || {
+        if let Ok(mut guard) = control_id_index().write()
+            && guard
+                .get(&(instance_id, ref_id.clone()))
+                .map(String::as_str)
+                == Some(id.as_str())
+        {
+            guard.remove(&(instance_id, ref_id));
+        }
+    });
+}
+
+/// Records an optional `AgentControlHandle` returned by a `use_*_parts` hook.
+pub(crate) fn record_parts_handle(handle: Option<&AgentControlHandle>) {
+    if let Some(h) = handle {
+        record_control_handle(h);
+    }
+}
+
+/// Resolves the canonical semantic control ID for a runtime `ref` in `registry`.
+pub(crate) fn resolve_control_id(registry: &AgentRegistry, ref_id: &str) -> Option<String> {
+    let instance_id = registry.instance_id();
+    if let Ok(guard) = control_id_index().read()
+        && let Some(id) = guard.get(&(instance_id, ref_id.to_string()))
+    {
+        return Some(id.clone());
+    }
+    registry
+        .snapshot(&AgentSnapshotOptions {
+            include_off_page: Some(true),
+            limit: Some(0),
+            ..Default::default()
+        })
+        .into_iter()
+        .find(|c| c.r#ref == ref_id)
+        .map(|c| {
+            c.state
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or(&c.r#ref)
+                .to_owned()
+        })
+}
+
+pub(crate) fn base_state(id: &str) -> BTreeMap<String, Value> {
+    let mut map = BTreeMap::new();
+    map.insert("id".to_string(), Value::String(id.to_string()));
+    map
+}
+
+pub(crate) fn emit_change_if_diff(ctx: &ActionContext, key: &str, previous: Value, next: Value) {
+    if previous != next {
+        ctx.emit_change(key, next, previous, "agent-action");
+    }
+}
+
+/// Initializes the root [`AgentRegistry`] + [`nsh_ui_nsh::AgentLayerStack`] via [`use_agent_root`],
+/// publishes `alan.session.focus` (`ADR-0066`), mounts all module `use_*_parts` semantic controls,
+/// installs the unified `AgentLayerStack` LIFO `Esc` cascade, and registers the 10 Channel B
+/// `alan.viewport.*` presentation controls.
+pub fn install_agent_bridge(store: Store) -> AgentRegistry {
+    let registry = use_agent_root();
+    registry.set_two_phase_confirm(true, DEFAULT_CONFIRM_TOKEN_TTL);
+    register_session_focus(store);
+    controls::register_viewport_presentation_controls(&registry, store);
+
+    // Register module-owned `use_*_parts` controls and `AgentLayerStack` overlays in deterministic
+    // lowest-to-highest LIFO priority order:
+    // unpinned_rack_bay -> yield_inspect -> settings -> palette -> open_prompt -> mount_picker -> confirm_quit.
+    crate::rail::register_rack_controls(store);
+    crate::canvas::register_canvas_controls(store);
+    crate::tape_view::register_tape_controls(store);
+    crate::inspector::register_inspector_controls(store);
+    crate::register_yield_and_topbar_controls(store);
+    crate::settings::register_settings_controls(store);
+    crate::palette::register_palette_controls(store);
+    crate::register_open_prompt_control(store);
+    crate::palette::register_mount_picker_controls(store);
+    crate::register_confirm_quit_control(store);
+    registry
+}
+
+/// Dispatches a Channel A external IPC request with fail-closed two-phase `confirmToken`
+/// enforcement on all `confirm`-guarded controls.
+pub fn dispatch_external_ipc_request(registry: &AgentRegistry, req: &IpcRequest) -> IpcResponse {
+    dispatch_ipc_request(registry, req, Some(&fail_closed_confirm_policy()))
+}
+
+fn register_session_focus(store: Store) {
+    let config = StatusPartsConfig::new(ids::SESSION_FOCUS, "Session Focus", move || {
+        untracked(|| {
+            let mut map = base_state(ids::SESSION_FOCUS);
+            let focused = store.focused();
+            let project = store.focused_project();
+            let project_key = project
+                .as_ref()
+                .map(|p| p.project_key.clone())
+                .or_else(|| store.selected_project.get());
+            let runtime_dir = focused
+                .as_ref()
+                .map(|i| i.candidate.runtime_dir.display().to_string());
+            let agent_path = focused.as_ref().map(|i| i.agent_path());
+            let boot_id = focused.as_ref().map(|i| i.candidate.status.boot_id.clone());
+            let link_state = match focused.as_ref().map(|i| &i.link) {
+                Some(Link::Attaching) => "attaching",
+                Some(Link::Live) => "live",
+                Some(Link::Lost(_)) => "lost",
+                None if store.is_starting_selected_project() => "starting",
+                None => "unlaunched",
+            };
+            map.insert(
+                "project_key".into(),
+                project_key.map_or(Value::Null, Value::String),
+            );
+            map.insert(
+                "runtime_dir".into(),
+                runtime_dir.map_or(Value::Null, Value::String),
+            );
+            map.insert(
+                "agent_path".into(),
+                agent_path.map_or(Value::Null, Value::String),
+            );
+            map.insert("boot_id".into(), boot_id.map_or(Value::Null, Value::String));
+            map.insert("link_state".into(), Value::String(link_state.to_string()));
+            map
+        })
+    })
+    .section("Session")
+    .text_fn(move || {
+        untracked(|| {
+            let focused = store.focused();
+            let proj = store
+                .focused_project()
+                .map(|p| p.project_key)
+                .unwrap_or_else(|| "none".into());
+            let link_state = match focused.as_ref().map(|i| &i.link) {
+                Some(Link::Attaching) => "attaching",
+                Some(Link::Live) => "live",
+                Some(Link::Lost(_)) => "lost",
+                None if store.is_starting_selected_project() => "starting",
+                None => "unlaunched",
+            };
+            let agent = focused
+                .map(|i| i.agent_path())
+                .unwrap_or_else(|| "unattached".into());
+            vec![format!("state={link_state} project={proj} agent={agent}")]
+        })
+    });
+    let parts = use_status_parts(config);
+    if let Some(handle) = parts.handle() {
+        record_control_handle(handle);
+    }
+}
+
+#[path = "agent_bridge_controls.rs"]
+mod controls;
+
+#[cfg(test)]
+#[path = "agent_bridge_tests.rs"]
+mod tests;

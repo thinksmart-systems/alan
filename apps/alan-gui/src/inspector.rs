@@ -5,39 +5,206 @@
 //! - `Files` (`/fs`): read-only `aP` namespace tree explorer + `Mount in Finder` (`alan ns reify`).
 
 use nsh_core::prelude::*;
+use nsh_ui_agent::{ActionOutcome, AgentItem, OffPageDescriptor};
+use nsh_ui_nsh::{
+    ButtonParts, ButtonPartsConfig, DisclosureParts, DisclosurePartsConfig, InputPartsConfig,
+    SwitchPartsConfig, TabsParts, TabsPartsConfig, use_button_parts, use_disclosure_parts,
+    use_input_parts, use_part, use_revealed_scope_unit, use_switch_parts, use_tabs_parts,
+};
+use serde_json::Value;
 
+use crate::agent_bridge::{ids, record_parts_handle};
 use crate::components::{
-    BtnSize, MONO, Tone, badge, body, button_sized, caption, card, divider_h, hairline, ink,
-    list_row, mono, path, raised, row, section, segment, segmented_bar, small, status, sunken,
+    BtnSize, MONO, Tone, badge, body, button_sized, button_sized_view, caption, card, divider_h,
+    hairline, ink, list_row, mono, path, raised, row, section, segment, segment_view,
+    segmented_bar, small, status, sunken,
 };
 use crate::model::{IsolationBacking, compact_secs, compact_tokens};
 use crate::state::{DrawerTab, SettingsTab, Store};
 use crate::{desk, hardware, tactile};
 
+/// Registers Right Inspector semantic controls: live `INSPECTOR_PINNED` & `INSPECTOR_OPEN`
+/// (`use_disclosure_parts`) plus `use_revealed_scope_unit`-scoped `INSPECTOR_TAB`,
+/// `INSPECTOR_FS_PATH`, and `INSPECTOR_FINDER_MOUNT`.
+pub(crate) fn register_inspector_controls(store: Store) {
+    let pinned = use_switch_parts(
+        SwitchPartsConfig::new(
+            ids::INSPECTOR_PINNED,
+            "Pin Inspector",
+            move || untracked(|| store.drawer_pinned.try_get()).unwrap_or(false),
+            move |pin| {
+                store.drawer_pinned.set(pin);
+                if pin && !store.drawer_open.get_untracked() {
+                    store.open_drawer(store.drawer_tab.get_untracked());
+                }
+                Ok(())
+            },
+        )
+        .section("Inspector"),
+    );
+    record_parts_handle(pinned.handle());
+
+    let inspector_open = use_disclosure_parts(
+        DisclosurePartsConfig::new(
+            ids::INSPECTOR_OPEN,
+            "Right Inspector",
+            move || untracked(|| store.drawer_open.try_get()).unwrap_or(false),
+            move |open| {
+                if open {
+                    store.open_drawer(store.drawer_tab.get_untracked());
+                } else {
+                    store.close_drawer();
+                }
+                Ok(())
+            },
+        )
+        .section("Inspector")
+        .reveals(true)
+        .off_page(vec![
+            OffPageDescriptor::new("tabs")
+                .id(ids::INSPECTOR_TAB)
+                .label("Inspector Tab")
+                .section("Inspector")
+                .closed(true)
+                .reveals(true)
+                .items(vec![
+                    AgentItem::new("mnt", "Mounts & Inbox"),
+                    AgentItem::new("fs", "Files"),
+                ])
+                .actions(["setValue"]),
+            OffPageDescriptor::new("input")
+                .id(ids::INSPECTOR_FS_PATH)
+                .label("Namespace Filesystem Path")
+                .section("Inspector")
+                .actions(["setValue", "clear"]),
+            OffPageDescriptor::new("button")
+                .id(ids::INSPECTOR_FINDER_MOUNT)
+                .label("Mount Namespace in Finder")
+                .section("Inspector")
+                .confirm("Mount or unmount Alan namespace in Finder?")
+                .actions(["press"]),
+        ]),
+    );
+    record_parts_handle(inspector_open.handle());
+
+    use_revealed_scope_unit(
+        move || store.drawer_open.get(),
+        move || {
+            let tab = use_tabs_parts(
+                TabsPartsConfig::from_choice(
+                    ids::INSPECTOR_TAB,
+                    "Inspector Tab",
+                    store.drawer_tab,
+                    move |next| {
+                        store.open_drawer(next);
+                        Ok(())
+                    },
+                )
+                .section("Inspector")
+                .reveal_by(ids::INSPECTOR_OPEN, true),
+            );
+            record_parts_handle(tab.handle());
+
+            let fs_path = use_input_parts(
+                InputPartsConfig::new(
+                    ids::INSPECTOR_FS_PATH,
+                    "Namespace Filesystem Path",
+                    move || untracked(|| store.fs_path.try_get()).unwrap_or_default(),
+                    move |next| {
+                        let path = if next.trim().is_empty() { "/" } else { next };
+                        store.browse_fs(path.to_string());
+                        Ok(())
+                    },
+                )
+                .section("Inspector")
+                .reveal_by(ids::INSPECTOR_OPEN, true)
+                .on_clear(move || {
+                    store.browse_fs("/".to_string());
+                    Ok(())
+                }),
+            );
+            record_parts_handle(fs_path.handle());
+
+            let finder_mount = use_button_parts(
+                ButtonPartsConfig::with_args(
+                    ids::INSPECTOR_FINDER_MOUNT,
+                    "Mount Namespace in Finder",
+                    move |_ctx, args| {
+                        let Some(key) = args
+                            .first()
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .or_else(|| untracked(|| store.focus.try_get()).flatten())
+                        else {
+                            return ActionOutcome::Error("no active instance selected".into());
+                        };
+                        store.toggle_finder_mount(&key);
+                        ActionOutcome::Ok
+                    },
+                )
+                .section("Inspector")
+                .reveal_by(ids::INSPECTOR_OPEN, true)
+                .confirm("Mount or unmount Alan namespace in Finder?")
+                .on_ui_press(move || {
+                    if let Some(key) = store.focus.get_untracked() {
+                        store.toggle_finder_mount(&key);
+                    }
+                    Ok(())
+                }),
+            );
+            record_parts_handle(finder_mount.handle());
+        },
+    );
+}
+
 pub fn render(store: Store) -> View {
+    let open_parts = use_part::<DisclosureParts>(ids::INSPECTOR_OPEN);
+    let tab_parts = use_part::<TabsParts>(ids::INSPECTOR_TAB);
+
+    let mut tabs_bar = segmented_bar()
+        .child(if let Some(tabs) = &tab_parts {
+            tabs.bind_trigger(
+                segment_view("Mounts & Inbox", move || {
+                    store.drawer_tab.get() == DrawerTab::Mnt
+                }),
+                "mnt",
+                "Mounts & Inbox",
+            )
+        } else {
+            segment(
+                "Mounts & Inbox",
+                move || store.drawer_tab.get() == DrawerTab::Mnt,
+                move || store.open_drawer(DrawerTab::Mnt),
+            )
+        })
+        .child(if let Some(tabs) = &tab_parts {
+            tabs.bind_trigger(
+                segment_view("Files", move || store.drawer_tab.get() == DrawerTab::Fs),
+                "fs",
+                "Files",
+            )
+        } else {
+            segment(
+                "Files",
+                move || store.drawer_tab.get() == DrawerTab::Fs,
+                move || store.open_drawer(DrawerTab::Fs),
+            )
+        });
+    if let Some(tabs) = &tab_parts {
+        tabs_bar = tabs.bind_list(tabs_bar);
+    }
+
     let header = row()
         .h(px(40.0))
         .px(px(10.0))
         .gap(px(6.0))
-        .child(
-            segmented_bar()
-                .child(segment(
-                    "Mounts & Inbox",
-                    move || store.drawer_tab.get() == DrawerTab::Mnt,
-                    move || store.open_drawer(DrawerTab::Mnt),
-                ))
-                .child(segment(
-                    "Files",
-                    move || store.drawer_tab.get() == DrawerTab::Fs,
-                    move || store.open_drawer(DrawerTab::Fs),
-                )),
-        )
+        .child(tabs_bar)
         .child(view().flex_1())
         .child(button_sized("✕", Tone::Quiet, BtnSize::Xs, move || {
             store.close_drawer()
         }));
 
-    let panel = view()
+    let mut panel = view()
         .relative()
         .overflow_hidden()
         .flex()
@@ -56,6 +223,9 @@ pub fn render(store: Store) -> View {
             move || store.drawer_tab.get() == DrawerTab::Fs,
             move || fs_tab(store),
         ));
+    if let Some(open) = &open_parts {
+        panel = open.bind_content(panel);
+    }
 
     tactile::reveal(panel, 10.0, 0.0, None, tactile::DRAWER_MS, false)
 }
@@ -902,22 +1072,41 @@ fn fs_tab(store: Store) -> View {
                             .gap(px(6.0))
                             .child(section("Namespace"))
                             .child(view().flex_1())
-                            .child(button_sized(
-                                move || {
-                                    if mounted().is_some() {
-                                        "Unmount"
-                                    } else {
-                                        "Mount in Finder"
-                                    }
-                                },
-                                Tone::Plain,
-                                BtnSize::Xs,
-                                move || {
-                                    if let Some(key) = store.focus.get_untracked() {
-                                        store.toggle_finder_mount(&key);
-                                    }
-                                },
-                            )),
+                            .child({
+                                let finder_btn_view = button_sized_view(
+                                    move || {
+                                        if mounted().is_some() {
+                                            "Unmount"
+                                        } else {
+                                            "Mount in Finder"
+                                        }
+                                    },
+                                    Tone::Plain,
+                                    BtnSize::Xs,
+                                );
+                                if let Some(parts) =
+                                    use_part::<ButtonParts>(ids::INSPECTOR_FINDER_MOUNT)
+                                {
+                                    parts.bind_trigger(finder_btn_view)
+                                } else {
+                                    button_sized(
+                                        move || {
+                                            if mounted().is_some() {
+                                                "Unmount"
+                                            } else {
+                                                "Mount in Finder"
+                                            }
+                                        },
+                                        Tone::Plain,
+                                        BtnSize::Xs,
+                                        move || {
+                                            if let Some(key) = store.focus.get_untracked() {
+                                                store.toggle_finder_mount(&key);
+                                            }
+                                        },
+                                    )
+                                }
+                            }),
                     )
                     .child(when(
                         move || mounted().is_some(),
