@@ -224,7 +224,7 @@ impl Activity {
 }
 
 /// One Action receipt (`actions/<id>`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ActionReceipt {
     pub id: String,
     pub name: String,

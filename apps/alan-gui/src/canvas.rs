@@ -909,11 +909,16 @@ fn is_read_only_action(name: &str) -> bool {
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ActionGroup {
     id: String,
     read_only: bool,
     items: Vec<ActionReceipt>,
+}
+
+fn action_group_key(entry: &(String, ActionGroup)) -> (String, String, u64) {
+    let (scope, g) = entry;
+    (scope.clone(), g.id.clone(), content_hash(g))
 }
 
 fn group_actions(actions: Vec<ActionReceipt>) -> Vec<ActionGroup> {
@@ -947,28 +952,28 @@ fn group_actions(actions: Vec<ActionReceipt>) -> Vec<ActionGroup> {
 fn actions(store: Store) -> View {
     let expanded_group = signal::<Option<String>>(None);
     let groups = move || {
-        let raw = store
+        store
             .focused()
             .map(|i| {
+                let scope = format!("{}|{}", i.key(), i.agent_path());
                 let n = i.snap.actions.len();
-                i.snap.actions[n.saturating_sub(16)..].to_vec()
+                let raw = i.snap.actions[n.saturating_sub(16)..].to_vec();
+                group_actions(raw)
+                    .into_iter()
+                    .map(|g| (scope.clone(), g))
+                    .collect::<Vec<_>>()
             })
-            .unwrap_or_default();
-        group_actions(raw)
+            .unwrap_or_default()
     };
 
     view().child(when(
         move || !groups().is_empty(),
         move || {
-            column().gap(px(6.0)).child(each(
-                groups,
-                |g: &ActionGroup| {
-                    let running = g.items.iter().filter(|a| a.running()).count();
-                    (g.id.clone(), g.read_only, g.items.len(), running)
-                },
-                move |item, _| {
-                    let g = item.get();
-                    let gid = g.id.clone();
+            column()
+                .gap(px(6.0))
+                .child(each(groups, action_group_key, move |item, _| {
+                    let (scope, g) = item.get();
+                    let gid = format!("{scope}|{}", g.id);
                     let toggle_gid = gid.clone();
                     let is_ro = g.read_only;
                     let running = g.items.iter().filter(|a| a.running()).count();
@@ -1044,8 +1049,7 @@ fn actions(store: Store) -> View {
                                 .child(tactile::stagger_content(inner, 60.0, 120.0));
                             tactile::reveal(box_view, 0.0, -6.0, None, tactile::EXPAND_MS, true)
                         }))
-                },
-            ))
+                }))
         },
     ))
 }
@@ -2567,6 +2571,41 @@ mod tests {
         assert_ne!(
             handoff_receipt_key(&r_other_agent),
             handoff_receipt_key(&r_with_proof)
+        );
+    }
+
+    #[test]
+    fn action_group_key_invalidates_across_sources_and_action_contents() {
+        let g1 = ActionGroup {
+            id: "a0".into(),
+            read_only: true,
+            items: vec![ActionReceipt::from_files(
+                "a0",
+                "read_file",
+                "completed",
+                r#"{"title":"Read src/a.rs"}"#,
+            )],
+        };
+        let g2 = ActionGroup {
+            id: "a0".into(),
+            read_only: true,
+            items: vec![ActionReceipt::from_files(
+                "a0",
+                "read_file",
+                "completed",
+                r#"{"title":"Read src/b.rs"}"#,
+            )],
+        };
+        // Different Agent Process / instance scopes with identical group IDs/sizes/running counts
+        // must produce distinct keys.
+        assert_ne!(
+            action_group_key(&("boot-a|/agent/1".into(), g1.clone())),
+            action_group_key(&("boot-b|/agent/1".into(), g1.clone())),
+        );
+        // Same scope with different rendered action content must also invalidate.
+        assert_ne!(
+            action_group_key(&("boot-a|/agent/1".into(), g1)),
+            action_group_key(&("boot-a|/agent/1".into(), g2)),
         );
     }
 }
