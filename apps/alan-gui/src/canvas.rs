@@ -22,7 +22,7 @@ use crate::model::{
     RequestKind, Role, TurnTelemetry, compact_cost, compact_ms, compact_tokens, content_hash,
     is_reject, option_label, plan_glyph,
 };
-use crate::state::{Attention, DrawerTab, Link, StageTab, Store, preview};
+use crate::state::{Attention, DrawerTab, Instance, Link, StageTab, Store, preview};
 use crate::{tactile, tape_view};
 
 const READING: f32 = 880.0;
@@ -1149,67 +1149,101 @@ fn telemetry_cells(t: &TurnTelemetry) -> Vec<(&'static str, String)> {
     cells
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct HandoffReceiptData {
+    source_key: String,
+    agent_path: String,
+    verdict: String,
+    activity: Activity,
+    proofs: Vec<String>,
+    branch: Option<BranchInfo>,
+    cells: Vec<(&'static str, String)>,
+    commands: Vec<String>,
+    can_rollback: bool,
+}
+
+fn build_handoff_receipt(i: &Instance) -> Option<HandoffReceiptData> {
+    if i.snap.activity == Activity::Running || !i.live.is_empty() {
+        return None;
+    }
+    let has_assistant = i.snap.messages.iter().any(|m| m.role == Role::Assistant);
+    let has_telemetry = has_any_telemetry(&i.snap.telemetry);
+    let has_branches = !i.snap.branches.is_empty();
+    if !has_assistant && !has_branches && !has_telemetry {
+        return None;
+    }
+    let primary_branch = i
+        .snap
+        .branches
+        .iter()
+        .find(|b| b.status == "selected")
+        .or_else(|| i.snap.branches.first())
+        .cloned();
+    let verdict = primary_branch
+        .as_ref()
+        .and_then(|b| b.summary.clone())
+        .or_else(|| {
+            i.snap
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant)
+                .map(|m| preview(&m.text, 92))
+        })
+        .unwrap_or_else(|| "Turn completed".into());
+    let proofs = collect_proof_chips(&i.snap.branches, &i.snap.actions);
+    let cells = telemetry_cells(&i.snap.telemetry);
+    let commands = i.snap.telemetry.executed_commands.clone();
+    let can_rollback = i
+        .snap
+        .tape_frames
+        .iter()
+        .any(|f| f.kind == crate::model::TapeKind::Input);
+    Some(HandoffReceiptData {
+        source_key: i.key().to_string(),
+        agent_path: i.agent_path(),
+        verdict,
+        activity: i.snap.activity,
+        proofs,
+        branch: primary_branch,
+        cells,
+        commands,
+        can_rollback,
+    })
+}
+
+fn handoff_receipt_key(data: &HandoffReceiptData) -> (String, String, u64) {
+    (
+        data.source_key.clone(),
+        data.agent_path.clone(),
+        content_hash(data),
+    )
+}
+
 fn handoff_receipt(store: Store) -> View {
-    let commands_open = signal(false);
-    let confirm_rollback = signal(false);
-
-    let receipt_data = move || {
-        let i = store.focused()?;
-        if i.snap.activity == Activity::Running || !i.live.is_empty() {
-            return None;
-        }
-        let has_assistant = i.snap.messages.iter().any(|m| m.role == Role::Assistant);
-        let has_telemetry = has_any_telemetry(&i.snap.telemetry);
-        let has_branches = !i.snap.branches.is_empty();
-        if !has_assistant && !has_branches && !has_telemetry {
-            return None;
-        }
-        let primary_branch = i
-            .snap
-            .branches
-            .iter()
-            .find(|b| b.status == "selected")
-            .or_else(|| i.snap.branches.first())
-            .cloned();
-        let verdict = primary_branch
-            .as_ref()
-            .and_then(|b| b.summary.clone())
-            .or_else(|| {
-                i.snap
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == Role::Assistant)
-                    .map(|m| preview(&m.text, 92))
-            })
-            .unwrap_or_else(|| "Turn completed".into());
-        let proofs = collect_proof_chips(&i.snap.branches, &i.snap.actions);
-        let cells = telemetry_cells(&i.snap.telemetry);
-        let commands = i.snap.telemetry.executed_commands.clone();
-        let can_rollback = i
-            .snap
-            .tape_frames
-            .iter()
-            .any(|f| f.kind == crate::model::TapeKind::Input);
-        Some((
-            verdict,
-            i.snap.activity,
-            proofs,
-            primary_branch,
-            cells,
-            commands,
-            can_rollback,
-        ))
-    };
-
-    view().child(when(
-        move || receipt_data().is_some(),
+    view().child(each(
         move || {
-            let Some((verdict, activity, proofs, branch, cells, commands, can_rollback)) =
-                receipt_data()
-            else {
-                return view();
-            };
+            store
+                .focused()
+                .as_ref()
+                .and_then(build_handoff_receipt)
+                .into_iter()
+                .collect::<Vec<_>>()
+        },
+        handoff_receipt_key,
+        move |item, _| {
+            let HandoffReceiptData {
+                verdict,
+                activity,
+                proofs,
+                branch,
+                cells,
+                commands,
+                can_rollback,
+                ..
+            } = item.get();
+            let commands_open = signal(false);
+            let confirm_rollback = signal(false);
 
             let status_led_color = match activity {
                 Activity::Paused => ink::wait(),
@@ -2432,5 +2466,77 @@ mod tests {
                 "status {later_status} must invalidate earlier pass"
             );
         }
+    }
+
+    #[test]
+    fn handoff_receipt_key_invalidates_across_sources_and_updates() {
+        use crate::discovery::{Candidate, HostStatus};
+        use crate::state::Instance;
+
+        let mk_instance = |boot: &str, agent: &str, verdict: &str| {
+            let mut snap = crate::client::Snapshot {
+                agent: agent.into(),
+                activity: Activity::Idle,
+                ..Default::default()
+            };
+            snap.messages.push(Message {
+                role: Role::Assistant,
+                text: verdict.into(),
+            });
+            Instance {
+                candidate: Candidate {
+                    runtime_dir: PathBuf::from(format!("/tmp/{boot}")),
+                    status: HostStatus {
+                        version: 2,
+                        local_attachment_protocol_version: 4,
+                        boot_id: boot.into(),
+                        pid: 1,
+                        readiness: "ready".into(),
+                        socket: PathBuf::from(format!("/tmp/{boot}/Alan OS/namespace.ap.sock")),
+                    },
+                },
+                agent: Some(agent.into()),
+                focus_epoch: 0,
+                link: Link::Live,
+                snap,
+                live: String::new(),
+                output_watermark: 0,
+                managed: false,
+                ephemeral: false,
+                project_name: None,
+                project_dir: None,
+                posture: String::new(),
+            }
+        };
+
+        let a = mk_instance("boot-a", "/agent/1", "Done A");
+        let b = mk_instance("boot-b", "/agent/1", "Done A");
+        let ra = build_handoff_receipt(&a).expect("receipt A");
+        let rb = build_handoff_receipt(&b).expect("receipt B");
+        assert_ne!(handoff_receipt_key(&ra), handoff_receipt_key(&rb));
+
+        let mut same_boot_other_agent = mk_instance("boot-a", "/agent/2", "Done A");
+        let r_other_agent =
+            build_handoff_receipt(&same_boot_other_agent).expect("receipt other agent");
+        assert_ne!(
+            handoff_receipt_key(&ra),
+            handoff_receipt_key(&r_other_agent)
+        );
+
+        same_boot_other_agent
+            .snap
+            .actions
+            .push(ActionReceipt::from_files(
+                "a0",
+                "bash",
+                "completed",
+                r#"{"command":"cargo test"}"#,
+            ));
+        let r_with_proof =
+            build_handoff_receipt(&same_boot_other_agent).expect("receipt with proof");
+        assert_ne!(
+            handoff_receipt_key(&r_other_agent),
+            handoff_receipt_key(&r_with_proof)
+        );
     }
 }
