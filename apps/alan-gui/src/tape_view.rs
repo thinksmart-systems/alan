@@ -95,7 +95,7 @@ pub fn render(store: Store) -> View {
         .child(when(
             move || can_undo() && !confirm_undo_last.get(),
             move || {
-                button_sized("Undo last turn", Tone::Plain, BtnSize::Sm, move || {
+                button_sized("Rewind last turn", Tone::Plain, BtnSize::Sm, move || {
                     selected_checkpoint.set(None);
                     confirm_undo_last.set(true);
                 })
@@ -107,7 +107,7 @@ pub fn render(store: Store) -> View {
                 row()
                     .gap(px(6.0))
                     .child(button_sized(
-                        "Confirm undo (-1 turn)",
+                        "Rewind -1 turn (context only)",
                         Tone::Danger,
                         BtnSize::Sm,
                         move || {
@@ -150,7 +150,7 @@ pub fn render(store: Store) -> View {
                                     .font_weight(FontWeight::SEMIBOLD),
                                 )
                                 .child(small(
-                                    "Rewinds later turns cleanly while preserving tape state up to this checkpoint.",
+                                    "Rewinds in-memory conversation context by removing later turns; workspace files are not reverted.",
                                 )),
                         )
                         .child(button_sized(
@@ -395,7 +395,7 @@ fn frame_row(
                     row()
                         .gap(px(8.0))
                         .child(caption(format!(
-                            "{cp_meta}Rolls back {turns} {} to Checkpoint #{idx}",
+                            "{cp_meta}Rewinds {turns} {} of context to Checkpoint #{idx} (files unchanged)",
                             turn_word(turns)
                         )))
                         .child(view().flex_1())

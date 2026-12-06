@@ -525,11 +525,6 @@ fn project_brief(store: Store) -> View {
                     || !unread_entries().is_empty()
             },
             move || {
-                let project_dir = store
-                    .focused_project()
-                    .map(|p| p.canonical_root_path)
-                    .unwrap_or_default();
-                let ack_dir = project_dir.clone();
                 column()
                     .gap(px(8.0))
                     .pt(px(2.0))
@@ -551,7 +546,9 @@ fn project_brief(store: Store) -> View {
                             ))
                             .child(view().flex_1())
                             .child(button_sized("Ack all", Tone::Quiet, BtnSize::Xs, move || {
-                                store.ack_project_inbox(ack_dir.clone());
+                                if let Some(project) = store.focused_project() {
+                                    store.ack_project_inbox(project.canonical_root_path);
+                                }
                             }))
                             .child(button_sized(
                                 "Mounts & Inbox",
@@ -1337,7 +1334,7 @@ fn handoff_receipt(store: Store) -> View {
                 None => row()
                     .gap(px(8.0))
                     .child(caption("Delivery"))
-                    .child(small("Direct workspace · protected by Tape checkpoints")),
+                    .child(small("Direct workspace · changes apply in-place")),
             };
             receipt = receipt.child(anchor);
 
@@ -1399,7 +1396,7 @@ fn handoff_receipt(store: Store) -> View {
                 ));
             }
 
-            // Quiet Secondary Actions: Diff | Rollback | Open ↗
+            // Quiet Secondary Actions: Diff | Rewind context | Open ↗
             let mut actions_row = row().gap(px(6.0)).child(button_sized(
                 "Diff",
                 Tone::Quiet,
@@ -1413,7 +1410,7 @@ fn handoff_receipt(store: Store) -> View {
                     .child(when(
                         move || !confirm_rollback.get(),
                         move || {
-                            button_sized("Rollback", Tone::Quiet, BtnSize::Xs, move || {
+                            button_sized("Rewind context", Tone::Quiet, BtnSize::Xs, move || {
                                 confirm_rollback.set(true);
                             })
                         },
@@ -1424,7 +1421,7 @@ fn handoff_receipt(store: Store) -> View {
                             row()
                                 .gap(px(4.0))
                                 .child(button_sized(
-                                    "Confirm -1 turn",
+                                    "Rewind -1 turn (context only)",
                                     Tone::Danger,
                                     BtnSize::Xs,
                                     move || {

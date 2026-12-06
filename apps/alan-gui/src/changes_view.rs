@@ -139,7 +139,7 @@ fn empty_changes_card(store: Store) -> View {
                 .child(body("No isolated branch diff active").font_weight(FontWeight::SEMIBOLD)),
         )
         .child(small(
-            "Single-writer changes apply directly to your workspace (protected by Tape checkpoints). \
+            "Single-writer changes apply directly to your workspace (in-place edits). \
              When Root delegates parallel Isolated (CoW) workstreams or subagents, clean 3-way merges \
              auto-sync without any manual Apply Back step.",
         ))
