@@ -8,7 +8,7 @@ use crate::components::{
     BtnSize, MONO, Tone, body, button_sized, caption, card, column, divider_h, hairline, ink, kbd,
     mono, path, row, section, small, sunken,
 };
-use crate::model::{BranchInfo, ChangedFile, IsolationBacking};
+use crate::model::{BranchInfo, ChangedFile, IsolationBacking, content_hash};
 use crate::state::{StageTab, Store};
 
 pub fn backing_display(backing: Option<IsolationBacking>) -> (&'static str, bool) {
@@ -51,6 +51,10 @@ fn classify_diff_line(line: &str) -> DiffLineTone {
 fn sorted_branches(mut branches: Vec<BranchInfo>) -> Vec<BranchInfo> {
     branches.sort_by_key(|b| (b.status != "selected", b.name.clone()));
     branches
+}
+
+fn branch_card_key(branch: &BranchInfo) -> (String, u64) {
+    (branch.name.clone(), content_hash(branch))
 }
 
 pub fn render(store: Store) -> View {
@@ -103,20 +107,9 @@ pub fn render(store: Store) -> View {
             move || branches().is_empty(),
             move || empty_changes_card(store),
         ))
-        .child(each(
-            branches,
-            |b: &BranchInfo| {
-                (
-                    b.name.clone(),
-                    b.status.clone(),
-                    b.backing_kind,
-                    b.diff_summary.clone(),
-                    b.changed_files.len(),
-                    b.diff_lines.len(),
-                )
-            },
-            move |item, _| branch_card(item.get()),
-        ));
+        .child(each(branches, branch_card_key, move |item, _| {
+            branch_card(item.get())
+        }));
 
     view()
         .flex()
@@ -379,5 +372,31 @@ mod tests {
         let sorted = sorted_branches(vec![mk("b", "merged"), mk("a", "selected")]);
         assert_eq!(sorted[0].name, "a");
         assert_eq!(sorted[1].name, "b");
+    }
+
+    #[test]
+    fn branch_card_key_invalidates_when_checks_or_summary_change() {
+        let base = BranchInfo {
+            name: "cand-1".into(),
+            status: "active".into(),
+            base: Some("main".into()),
+            backing_kind: Some(IsolationBacking::Cow),
+            workspace_ref: Some("ws-1".into()),
+            summary: Some("Initial verdict".into()),
+            diff_summary: Some("1 file changed".into()),
+            checks_summary: Some("cargo test ok".into()),
+            changed_files: vec![ChangedFile {
+                kind: "M".into(),
+                path: "src/lib.rs".into(),
+            }],
+            diff_lines: vec!["+let a = 1;".into()],
+        };
+        let mut updated_checks = base.clone();
+        updated_checks.checks_summary = Some("cargo test failed".into());
+        assert_ne!(branch_card_key(&base), branch_card_key(&updated_checks));
+
+        let mut updated_summary = base.clone();
+        updated_summary.summary = Some("Updated verdict".into());
+        assert_ne!(branch_card_key(&base), branch_card_key(&updated_summary));
     }
 }

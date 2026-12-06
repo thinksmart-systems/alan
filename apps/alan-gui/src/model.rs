@@ -894,7 +894,7 @@ pub struct ChangedFile {
     pub path: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BranchInfo {
     pub name: String,
     pub status: String,
