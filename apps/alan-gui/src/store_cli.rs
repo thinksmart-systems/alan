@@ -8,9 +8,9 @@ use nsh_core::prelude::*;
 
 use crate::cli_bridge::{
     ProjectRecordDto, ack_project_inbox_sync, archive_workstream_sync, create_workstream_sync,
-    disable_package_sync, enable_package_sync, install_mcp_json_sync, list_memory_sync,
-    list_packages_sync, list_project_inbox_sync, list_projects_sync, load_routing_sync,
-    show_memory_sync, uninstall_package_sync,
+    disable_package_sync, enable_package_sync, install_mcp_json_sync, list_host_grants_sync,
+    list_memory_sync, list_packages_sync, list_project_inbox_sync, list_projects_sync,
+    load_routing_sync, show_memory_sync, uninstall_package_sync,
 };
 use crate::state::{Store, same_dir};
 
@@ -19,6 +19,31 @@ fn inbox_matches_project(focused: Option<&ProjectRecordDto>, dir: &Path, report_
 }
 
 impl Store {
+    pub fn refresh_host_grants(&self) {
+        let store = *self;
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                if let Ok(Ok(grants)) = blocking(list_host_grants_sync).await {
+                    let paths: Vec<String> = grants
+                        .iter()
+                        .map(|g| g.canonical_path.display().to_string())
+                        .collect();
+                    store.saved_grants.set(grants);
+                    store.recent_mount_grants.update(|recent| {
+                        for p in paths {
+                            if !p.trim().is_empty() && !recent.iter().any(|r| r == &p) {
+                                recent.push(p);
+                            }
+                        }
+                        if recent.len() > 24 {
+                            recent.truncate(24);
+                        }
+                    });
+                }
+            }));
+        });
+    }
+
     pub fn refresh_projects(&self) {
         let store = *self;
         Owner::detached().run(move || {

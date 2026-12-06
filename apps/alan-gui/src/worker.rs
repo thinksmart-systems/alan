@@ -14,7 +14,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::client::{Session, Snapshot, attach};
 use crate::discovery::Candidate;
-use crate::model::{FsEntry, FsPreview, Utf8Carry};
+use crate::model::{FsEntry, FsPreview, MountChip, Utf8Carry, format_prompt_with_mounts};
 
 /// Debounce between an owner event and the re-read it triggers.
 const COALESCE: Duration = Duration::from_millis(120);
@@ -51,6 +51,7 @@ pub enum Intent {
         key: Key,
         body: String,
         steer: bool,
+        mounts: Vec<MountChip>,
     },
     Respond {
         key: Key,
@@ -107,6 +108,7 @@ pub enum Update {
     SubmitFailed {
         key: Key,
         body: String,
+        mounts: Vec<MountChip>,
         message: String,
     },
 }
@@ -174,18 +176,25 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                 };
                 if let Some((tx, _)) = sessions.get(&key) {
                     if let Err(err) = tx.send(other)
-                        && let Intent::Submit { key, body, .. } = err.0
+                        && let Intent::Submit {
+                            key, body, mounts, ..
+                        } = err.0
                     {
                         let _ = updates.send(Update::SubmitFailed {
                             key,
                             body,
+                            mounts,
                             message: "Attachment session ended; draft preserved".into(),
                         });
                     }
-                } else if let Intent::Submit { key, body, .. } = other {
+                } else if let Intent::Submit {
+                    key, body, mounts, ..
+                } = other
+                {
                     let _ = updates.send(Update::SubmitFailed {
                         key,
                         body,
+                        mounts,
                         message: "Instance not attached; draft preserved".into(),
                     });
                 }
@@ -403,13 +412,45 @@ async fn refresh_loop(
 
 async fn execute(session: &Session, agent: &str, queue_paused: bool, command: Intent) -> Update {
     match command {
-        Intent::Submit { key, body, steer } => {
+        Intent::Submit {
+            key,
+            body,
+            steer,
+            mounts,
+        } => {
             let mode = if steer {
                 InputMode::Steer
             } else {
                 InputMode::FollowUp
             };
-            match session.submit(agent, &body, mode).await {
+            let mut resolved_mounts = Vec::with_capacity(mounts.len());
+            for chip in &mounts {
+                if let (Some(grant_id), Some(ns_path)) = (&chip.grant_id, &chip.namespace_path)
+                    && session.has_active_grant(grant_id).await
+                {
+                    resolved_mounts.push(
+                        MountChip::new(chip.path.clone(), chip.read_write)
+                            .with_grant(grant_id.clone(), ns_path.clone()),
+                    );
+                    continue;
+                }
+                match session.mount_host_path(&chip.path, chip.read_write).await {
+                    Ok(grant_ref) => resolved_mounts.push(
+                        MountChip::new(chip.path.clone(), chip.read_write)
+                            .with_grant(grant_ref.grant_id, grant_ref.namespace_path),
+                    ),
+                    Err(err) => {
+                        return Update::SubmitFailed {
+                            key,
+                            body,
+                            mounts,
+                            message: format!("Host mount failed: {err:#}"),
+                        };
+                    }
+                }
+            }
+            let effective_body = format_prompt_with_mounts(&body, &resolved_mounts);
+            match session.submit(agent, &effective_body, mode).await {
                 Ok(()) => {
                     if queue_paused {
                         let _ = session.continue_queue(agent).await;
@@ -423,6 +464,7 @@ async fn execute(session: &Session, agent: &str, queue_paused: bool, command: In
                 Err(err) => Update::SubmitFailed {
                     key,
                     body,
+                    mounts,
                     message: format!("{err:#}"),
                 },
             }

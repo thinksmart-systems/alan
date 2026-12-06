@@ -2,9 +2,82 @@
 //! every value is re-derived from aP reads and can be dropped at any time.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 
-use alan_agent_protocol::{UiNoticeKind, UiNoticeSnapshot};
+use alan_agent_protocol::{UiBudgetSnapshot, UiNoticeKind, UiNoticeSnapshot, UiUsageSnapshot};
 use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MountChip {
+    pub path: PathBuf,
+    pub read_write: bool,
+    pub grant_id: Option<String>,
+    pub namespace_path: Option<String>,
+}
+
+impl MountChip {
+    pub fn new(path: PathBuf, read_write: bool) -> Self {
+        Self {
+            path,
+            read_write,
+            grant_id: None,
+            namespace_path: None,
+        }
+    }
+
+    pub fn with_grant(mut self, grant_id: String, namespace_path: String) -> Self {
+        self.grant_id = Some(grant_id);
+        self.namespace_path = Some(namespace_path);
+        self
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        if self.read_write { "RW" } else { "RO" }
+    }
+
+    pub fn display_name(&self) -> String {
+        self.path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MountedGrantRef {
+    pub grant_id: String,
+    pub namespace_path: String,
+    pub read_write: bool,
+}
+
+impl MountedGrantRef {
+    pub fn mode_label(&self) -> &'static str {
+        if self.read_write { "RW" } else { "RO" }
+    }
+}
+
+/// Formats approved Host Mount Service grants for `{agent}/io/input` strictly
+/// using logical `namespace_path` / `grant_id` and mode (never raw Host OS paths).
+pub fn format_prompt_with_mounts(body: &str, mounts: &[MountChip]) -> String {
+    let lines: Vec<String> = mounts
+        .iter()
+        .filter_map(|m| {
+            let mode = m.mode_label();
+            match (&m.namespace_path, &m.grant_id) {
+                (Some(ns), Some(id)) => Some(format!("- {ns} ({mode}, grant: {id})")),
+                (Some(ns), None) => Some(format!("- {ns} ({mode})")),
+                (None, Some(id)) => Some(format!("- grant:{id} ({mode})")),
+                (None, None) => None,
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        return body.to_string();
+    }
+    format!("{body}\n\n[Mounted namespace paths]\n{}", lines.join("\n"))
+}
 
 /// Upper bound on transcript messages kept per instance (tail of the Tape).
 pub const MAX_MESSAGES: usize = 200;
@@ -69,20 +142,42 @@ pub struct ActionReceipt {
     pub name: String,
     pub status: String,
     pub title: String,
+    pub command: Option<String>,
 }
 
 impl ActionReceipt {
     pub fn from_files(id: &str, name: &str, status: &str, result: &str) -> Self {
-        let title = serde_json::from_str::<Value>(result)
-            .ok()
+        let trimmed_name = name.trim().to_string();
+        let parsed = serde_json::from_str::<Value>(result).ok();
+        let title = parsed
+            .as_ref()
             .and_then(|v| v.get("title").and_then(Value::as_str).map(str::to_string))
             .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| name.trim().to_string());
+            .unwrap_or_else(|| trimmed_name.clone());
+        let command = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("command")
+                    .or_else(|| v.get("cmd"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                let is_shell = matches!(
+                    trimmed_name.as_str(),
+                    "bash" | "exec" | "shell" | "command" | "run_command"
+                );
+                (is_shell && title != trimmed_name && !title.trim().is_empty())
+                    .then(|| title.clone())
+            });
         Self {
             id: id.to_string(),
-            name: name.trim().to_string(),
+            name: trimmed_name,
             status: status.trim().to_string(),
             title,
+            command,
         }
     }
 
@@ -319,22 +414,64 @@ pub fn plan_glyph(status: &str) -> &'static str {
 }
 
 /// Consumption figures from `machine/ui/usage`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Usage {
+    pub input_tokens: u64,
+    pub cached_input_tokens: Option<u64>,
+    pub output_tokens: u64,
+    pub reasoning_tokens: Option<u64>,
     pub context_tokens: u64,
     pub context_window: u64,
     pub session_tokens: u64,
+    pub session_input_tokens: u64,
+    pub session_cached_input_tokens: Option<u64>,
+    pub session_output_tokens: u64,
+    pub cost_usd: Option<f64>,
+    pub session_cost_usd: Option<f64>,
 }
 
+impl PartialEq for Usage {
+    fn eq(&self, other: &Self) -> bool {
+        self.input_tokens == other.input_tokens
+            && self.cached_input_tokens == other.cached_input_tokens
+            && self.output_tokens == other.output_tokens
+            && self.reasoning_tokens == other.reasoning_tokens
+            && self.context_tokens == other.context_tokens
+            && self.context_window == other.context_window
+            && self.session_tokens == other.session_tokens
+            && self.session_input_tokens == other.session_input_tokens
+            && self.session_cached_input_tokens == other.session_cached_input_tokens
+            && self.session_output_tokens == other.session_output_tokens
+            && self.cost_usd.map(f64::to_bits) == other.cost_usd.map(f64::to_bits)
+            && self.session_cost_usd.map(f64::to_bits) == other.session_cost_usd.map(f64::to_bits)
+    }
+}
+
+impl Eq for Usage {}
+
 pub fn parse_usage(bytes: &[u8]) -> Option<Usage> {
-    let v = serde_json::from_slice::<Value>(bytes).ok()?;
-    let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let snap = serde_json::from_slice::<UiUsageSnapshot>(bytes).ok()?;
     let usage = Usage {
-        context_tokens: n("context_tokens"),
-        context_window: n("context_window"),
-        session_tokens: n("session_input_tokens") + n("session_output_tokens"),
+        input_tokens: snap.input_tokens,
+        cached_input_tokens: snap.cached_input_tokens,
+        output_tokens: snap.output_tokens,
+        reasoning_tokens: snap.reasoning_tokens,
+        context_tokens: snap.context_tokens,
+        context_window: snap.context_window,
+        session_tokens: snap.session_input_tokens + snap.session_output_tokens,
+        session_input_tokens: snap.session_input_tokens,
+        session_cached_input_tokens: snap.session_cached_input_tokens,
+        session_output_tokens: snap.session_output_tokens,
+        cost_usd: snap.cost_usd,
+        session_cost_usd: snap.session_cost_usd,
     };
-    (usage.context_window > 0 || usage.session_tokens > 0).then_some(usage)
+    (usage.context_window > 0
+        || usage.session_tokens > 0
+        || usage.input_tokens > 0
+        || usage.output_tokens > 0
+        || usage.cost_usd.is_some()
+        || usage.session_cost_usd.is_some())
+    .then_some(usage)
 }
 
 /// Caps from `machine/ui/budget`, kept separate from consumption.
@@ -349,17 +486,203 @@ pub struct Budget {
 }
 
 pub fn parse_budget(bytes: &[u8]) -> Option<Budget> {
-    let v = serde_json::from_slice::<Value>(bytes).ok()?;
-    let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let snap = serde_json::from_slice::<UiBudgetSnapshot>(bytes).ok()?;
     let budget = Budget {
-        elapsed_secs: n("elapsed_secs"),
-        max_secs: n("max_secs"),
-        tool_calls: n("tool_calls"),
-        max_tool_calls: n("max_tool_calls"),
-        model_calls: n("model_calls"),
-        max_model_calls: n("max_model_calls"),
+        elapsed_secs: snap.elapsed_secs,
+        max_secs: snap.max_secs,
+        tool_calls: snap.tool_calls,
+        max_tool_calls: snap.max_tool_calls,
+        model_calls: snap.model_calls,
+        max_model_calls: snap.max_model_calls,
     };
-    (budget.max_secs > 0).then_some(budget)
+    (budget.max_secs > 0
+        || budget.elapsed_secs > 0
+        || budget.tool_calls > 0
+        || budget.max_tool_calls > 0
+        || budget.model_calls > 0
+        || budget.max_model_calls > 0)
+        .then_some(budget)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IsolationBacking {
+    Cow,
+    GitWorktree,
+    Shared,
+    ReadOnly,
+}
+
+impl IsolationBacking {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cow => "CoW",
+            Self::GitWorktree => "git-worktree",
+            Self::Shared => "Shared",
+            Self::ReadOnly => "RO",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "native_cow" | "cow" | "clonefile" | "ficlone" => Some(Self::Cow),
+            "git_worktree" | "git-worktree" | "worktree" => Some(Self::GitWorktree),
+            "shared" | "shared_queue" | "read_write" | "rw" => Some(Self::Shared),
+            "ro" | "read_only" | "read-only" => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Honest per-turn / session telemetry projected strictly from owner files.
+#[derive(Clone, Debug, Default)]
+pub struct TurnTelemetry {
+    pub elapsed_ms: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub turns: Option<u64>,
+    pub tool_count: Option<u64>,
+    pub isolation: Option<IsolationBacking>,
+    pub executed_commands: Vec<String>,
+}
+
+impl PartialEq for TurnTelemetry {
+    fn eq(&self, other: &Self) -> bool {
+        self.elapsed_ms == other.elapsed_ms
+            && self.input_tokens == other.input_tokens
+            && self.output_tokens == other.output_tokens
+            && self.cache_tokens == other.cache_tokens
+            && self.cost_usd.map(f64::to_bits) == other.cost_usd.map(f64::to_bits)
+            && self.turns == other.turns
+            && self.tool_count == other.tool_count
+            && self.isolation == other.isolation
+            && self.executed_commands == other.executed_commands
+    }
+}
+
+impl Eq for TurnTelemetry {}
+
+impl Hash for TurnTelemetry {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.elapsed_ms.hash(state);
+        self.input_tokens.hash(state);
+        self.output_tokens.hash(state);
+        self.cache_tokens.hash(state);
+        self.cost_usd.map(f64::to_bits).hash(state);
+        self.turns.hash(state);
+        self.tool_count.hash(state);
+        self.isolation.hash(state);
+        self.executed_commands.hash(state);
+    }
+}
+
+pub fn build_turn_telemetry(
+    usage: Option<&Usage>,
+    budget: Option<&Budget>,
+    tape_frames: &[TapeFrame],
+    actions: &[ActionReceipt],
+    branches: &[BranchInfo],
+    grants: &[String],
+) -> TurnTelemetry {
+    let elapsed_ms = budget
+        .filter(|b| b.elapsed_secs > 0)
+        .and_then(|b| b.elapsed_secs.checked_mul(1000));
+    let input_tokens = usage.and_then(|u| {
+        if u.input_tokens > 0 {
+            Some(u.input_tokens)
+        } else if u.session_input_tokens > 0 {
+            Some(u.session_input_tokens)
+        } else {
+            None
+        }
+    });
+    let output_tokens = usage.and_then(|u| {
+        if u.output_tokens > 0 {
+            Some(u.output_tokens)
+        } else if u.session_output_tokens > 0 {
+            Some(u.session_output_tokens)
+        } else {
+            None
+        }
+    });
+    let cache_tokens = usage.and_then(|u| {
+        u.cached_input_tokens
+            .or(u.session_cached_input_tokens)
+            .filter(|&n| n > 0)
+    });
+    let cost_usd = usage.and_then(|u| u.cost_usd.or(u.session_cost_usd));
+
+    let turn_count = tape_frames
+        .iter()
+        .filter(|f| f.kind == TapeKind::Input)
+        .count() as u64;
+    let turns = (turn_count > 0).then_some(turn_count);
+
+    let tool_from_budget = budget.map(|b| b.tool_calls).filter(|&n| n > 0);
+    let tool_from_actions = (!actions.is_empty()).then_some(actions.len() as u64);
+    let tool_from_tape = {
+        let count = tape_frames
+            .iter()
+            .filter(|f| f.kind == TapeKind::Tool)
+            .count() as u64;
+        (count > 0).then_some(count)
+    };
+    let tool_count = tool_from_budget.or(tool_from_actions).or(tool_from_tape);
+
+    let isolation = branches
+        .iter()
+        .find(|b| b.status == "selected")
+        .and_then(|b| b.backing_kind)
+        .or_else(|| branches.iter().find_map(|b| b.backing_kind))
+        .or_else(|| {
+            if grants.is_empty() {
+                None
+            } else if grants.iter().any(|g| {
+                g.contains("read_write") || g.contains("ReadWrite") || g.ends_with(" · rw")
+            }) {
+                Some(IsolationBacking::Shared)
+            } else if grants
+                .iter()
+                .any(|g| g.contains("read_only") || g.contains("ReadOnly") || g.ends_with(" · ro"))
+            {
+                Some(IsolationBacking::ReadOnly)
+            } else {
+                None
+            }
+        });
+
+    let mut executed_commands = Vec::new();
+    for frame in tape_frames {
+        if frame.is_command {
+            let cmd = frame.body.trim();
+            if !cmd.is_empty() && !executed_commands.iter().any(|c| c == cmd) {
+                executed_commands.push(cmd.to_string());
+            }
+        }
+    }
+    for action in actions {
+        if let Some(cmd) = &action.command
+            && !executed_commands.iter().any(|c| c == cmd)
+        {
+            executed_commands.push(cmd.clone());
+        }
+    }
+    if executed_commands.len() > 16 {
+        executed_commands.drain(..executed_commands.len() - 16);
+    }
+
+    TurnTelemetry {
+        elapsed_ms,
+        input_tokens,
+        output_tokens,
+        cache_tokens,
+        cost_usd,
+        turns,
+        tool_count,
+        isolation,
+        executed_commands,
+    }
 }
 
 pub fn compact_tokens(n: u64) -> String {
@@ -375,6 +698,22 @@ pub fn compact_secs(secs: u64) -> String {
         0..=59 => format!("{secs}s"),
         60..=3599 => format!("{}m{:02}s", secs / 60, secs % 60),
         _ => format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60),
+    }
+}
+
+pub fn compact_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        compact_secs(ms / 1_000)
+    }
+}
+
+pub fn compact_cost(usd: f64) -> String {
+    if usd < 0.01 {
+        format!("${usd:.4}")
+    } else {
+        format!("${usd:.2}")
     }
 }
 
@@ -456,12 +795,28 @@ pub struct TapeFrame {
     pub summary: String,
     pub body: String,
     pub checkpoint_id: Option<String>,
+    pub is_command: bool,
+    pub rollback_turns: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ChangedFile {
+    pub kind: String,
+    pub path: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchInfo {
     pub name: String,
     pub status: String,
+    pub base: Option<String>,
+    pub backing_kind: Option<IsolationBacking>,
+    pub workspace_ref: Option<String>,
+    pub summary: Option<String>,
+    pub diff_summary: Option<String>,
+    pub checks_summary: Option<String>,
+    pub changed_files: Vec<ChangedFile>,
+    pub diff_lines: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -520,6 +875,9 @@ pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
                 .unwrap_or("record")
                 .to_string();
             let role = v.get("role").and_then(Value::as_str).unwrap_or("");
+            let is_command = raw_kind == "message"
+                && role == "user"
+                && v.get("input_intent").and_then(Value::as_str) == Some("command");
             let kind = match (raw_kind.as_str(), role) {
                 ("message", "user") => TapeKind::Input,
                 ("message", "assistant") => TapeKind::Output,
@@ -528,6 +886,7 @@ pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
                 _ => TapeKind::System,
             };
             let label = match (raw_kind.as_str(), role) {
+                ("message", "user") if is_command => "Command input".to_string(),
                 ("message", "user") => "User input".to_string(),
                 ("message", "assistant") => "Assistant output".to_string(),
                 ("tool_call", _) => v
@@ -564,39 +923,125 @@ pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
                 summary,
                 body,
                 checkpoint_id,
+                is_command,
+                rollback_turns: None,
             }
         })
         .collect();
     if frames.len() > limit {
         frames.drain(..frames.len() - limit);
     }
+    // Compute turns required to roll back to each checkpoint (after) or input (inclusive).
+    let mut input_turns_after = 0usize;
+    for frame in frames.iter_mut().rev() {
+        match frame.kind {
+            TapeKind::Input => {
+                input_turns_after += 1;
+                frame.rollback_turns = Some(input_turns_after);
+            }
+            TapeKind::Checkpoint => {
+                frame.rollback_turns = (input_turns_after > 0).then_some(input_turns_after);
+            }
+            _ => {}
+        }
+    }
     frames
 }
 
-/// Parse one `BranchRecord` file at `/mnt/branch/branches/<id>`.
+pub fn turns_to_rollback_to_frame(frames: &[TapeFrame], frame_index: usize) -> Option<usize> {
+    frames
+        .iter()
+        .find(|f| f.index == frame_index)
+        .and_then(|f| f.rollback_turns)
+}
+
+fn parse_changed_files_from_diff_summary(diff_summary: &str) -> Vec<ChangedFile> {
+    let mut files = Vec::new();
+    let list_part = diff_summary
+        .split_once("): ")
+        .map(|(_, rest)| rest)
+        .unwrap_or(diff_summary);
+    for token in list_part.split(',') {
+        let trimmed = token.trim();
+        if trimmed.is_empty() || trimmed.starts_with("(+") {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, ' ');
+        if let (Some(kind), Some(path)) = (parts.next(), parts.next())
+            && matches!(kind, "A" | "M" | "D" | "R")
+            && !path.trim().is_empty()
+        {
+            files.push(ChangedFile {
+                kind: kind.to_string(),
+                path: path.trim().to_string(),
+            });
+        }
+    }
+    files
+}
+
+fn parse_diff_lines(diff_summary: Option<&str>, patch_text: Option<&str>) -> Vec<String> {
+    if let Some(patch) = patch_text {
+        let lines: Vec<String> = patch.lines().take(200).map(str::to_string).collect();
+        if !lines.is_empty() {
+            return lines;
+        }
+    }
+    diff_summary
+        .map(|d| d.lines().take(200).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Parse one `BranchRecord` file at `/mnt/branch/branches/<id>` (or `/mnt/branch/selected`).
 pub fn parse_branch_record(fallback_id: &str, bytes: &[u8]) -> BranchInfo {
     let fallback = fallback_id.trim();
     let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
         return BranchInfo {
             name: fallback.to_string(),
             status: "unknown".into(),
+            base: None,
+            backing_kind: None,
+            workspace_ref: None,
+            summary: None,
+            diff_summary: None,
+            checks_summary: None,
+            changed_files: Vec::new(),
+            diff_lines: Vec::new(),
         };
     };
-    let name = v
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback)
-        .to_string();
-    let status = v
-        .get("status")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
-        .to_string();
-    BranchInfo { name, status }
+    let opt_str = |key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let name = opt_str("id").unwrap_or_else(|| fallback.to_string());
+    let status = opt_str("status").unwrap_or_else(|| "unknown".into());
+    let base = opt_str("base");
+    let backing_kind = opt_str("backing_kind").and_then(|raw| IsolationBacking::parse(&raw));
+    let workspace_ref = opt_str("workspace_ref");
+    let summary = opt_str("summary");
+    let diff_summary = opt_str("diff_summary");
+    let checks_summary = opt_str("checks_summary");
+    let patch_text = opt_str("patch");
+    let changed_files = diff_summary
+        .as_deref()
+        .map(parse_changed_files_from_diff_summary)
+        .unwrap_or_default();
+    let diff_lines = parse_diff_lines(diff_summary.as_deref(), patch_text.as_deref());
+    BranchInfo {
+        name,
+        status,
+        base,
+        backing_kind,
+        workspace_ref,
+        summary,
+        diff_summary,
+        checks_summary,
+        changed_files,
+        diff_lines,
+    }
 }
 
 /// Recent cross-agent handoff decisions from `/mnt/route/log`.
@@ -838,5 +1283,127 @@ not json
         let invalid = parse_branch_record("cand-3", b"");
         assert_eq!(invalid.name, "cand-3");
         assert_eq!(invalid.status, "unknown");
+    }
+
+    #[test]
+    fn branch_record_extracts_diff_summary_and_changed_files() {
+        let branch = parse_branch_record(
+            "cand-cow",
+            br#"{
+                "version": 1,
+                "id": "cand-cow",
+                "base": "base",
+                "status": "selected",
+                "backing_kind": "native_cow",
+                "workspace_ref": "ws-1",
+                "summary": "Refactored telemetry",
+                "diff_summary": "2 file(s) changed (+1 ~1 -0): A src/changes_view.rs, M src/model.rs",
+                "checks_summary": "cargo test ok"
+            }"#,
+        );
+        assert_eq!(branch.backing_kind, Some(IsolationBacking::Cow));
+        assert_eq!(branch.workspace_ref.as_deref(), Some("ws-1"));
+        assert_eq!(branch.changed_files.len(), 2);
+        assert_eq!(
+            branch.changed_files[0],
+            ChangedFile {
+                kind: "A".into(),
+                path: "src/changes_view.rs".into(),
+            }
+        );
+        assert_eq!(
+            branch.changed_files[1],
+            ChangedFile {
+                kind: "M".into(),
+                path: "src/model.rs".into(),
+            }
+        );
+        assert!(!branch.diff_lines.is_empty());
+    }
+
+    #[test]
+    fn honest_turn_telemetry_projects_real_data_only() {
+        let empty = build_turn_telemetry(None, None, &[], &[], &[], &[]);
+        assert_eq!(empty, TurnTelemetry::default());
+
+        let usage = parse_usage(
+            br#"{
+                "version": 1,
+                "input_tokens": 1200,
+                "cached_input_tokens": 400,
+                "output_tokens": 350,
+                "context_tokens": 1200,
+                "context_window": 200000,
+                "cost_usd": 0.0125
+            }"#,
+        )
+        .unwrap();
+        let budget = parse_budget(
+            br#"{"version": 1, "elapsed_secs": 14, "tool_calls": 3, "model_calls": 2}"#,
+        )
+        .unwrap();
+        let tape = br#"{"version":1,"kind":"message","role":"user","content":"cargo test","input_intent":"command"}
+{"version":1,"kind":"checkpoint","id":"cp-1","content":"pass"}
+{"version":1,"kind":"message","role":"user","content":"summarize"}
+"#;
+        let frames = parse_tape_frames(tape, 10);
+        assert_eq!(frames[0].rollback_turns, Some(2));
+        assert_eq!(frames[1].rollback_turns, Some(1));
+        assert_eq!(frames[2].rollback_turns, Some(1));
+        assert_eq!(turns_to_rollback_to_frame(&frames, 2), Some(1));
+
+        let actions = vec![ActionReceipt::from_files(
+            "a1",
+            "bash",
+            "completed",
+            r#"{"title":"git status -s"}"#,
+        )];
+        let branch = parse_branch_record(
+            "cand-1",
+            br#"{"id":"cand-1","status":"selected","backing_kind":"git_worktree"}"#,
+        );
+        let telemetry = build_turn_telemetry(
+            Some(&usage),
+            Some(&budget),
+            &frames,
+            &actions,
+            &[branch],
+            &["/mnt/project · read_only".into()],
+        );
+        assert_eq!(telemetry.elapsed_ms, Some(14_000));
+        assert_eq!(telemetry.input_tokens, Some(1200));
+        assert_eq!(telemetry.output_tokens, Some(350));
+        assert_eq!(telemetry.cache_tokens, Some(400));
+        assert_eq!(telemetry.cost_usd, Some(0.0125));
+        assert_eq!(telemetry.turns, Some(2));
+        assert_eq!(telemetry.tool_count, Some(3));
+        assert_eq!(telemetry.isolation, Some(IsolationBacking::GitWorktree));
+        assert_eq!(
+            telemetry.executed_commands,
+            vec!["cargo test".to_string(), "git status -s".to_string()]
+        );
+        assert_eq!(compact_ms(450), "450ms");
+        assert_eq!(compact_ms(14_000), "14s");
+        assert_eq!(compact_cost(0.0042), "$0.0042");
+        assert_eq!(compact_cost(0.125), "$0.12");
+    }
+
+    #[test]
+    fn mount_prompt_formatting_never_exposes_host_paths() {
+        let chips = vec![
+            MountChip::new(PathBuf::from("/Users/alice/secret-docs"), false)
+                .with_grant("request-2".into(), "/mnt/project-request-2".into()),
+            MountChip::new(PathBuf::from("/Users/alice/private-repo"), true)
+                .with_grant("request-3".into(), "/mnt/project-request-3".into()),
+            MountChip::new(PathBuf::from("/Users/alice/unresolved"), false),
+        ];
+        let prompt = format_prompt_with_mounts("Review notes", &chips);
+        assert!(prompt.contains("/mnt/project-request-2 (RO, grant: request-2)"));
+        assert!(prompt.contains("/mnt/project-request-3 (RW, grant: request-3)"));
+        assert!(!prompt.contains("/Users/"));
+        assert!(!prompt.contains("secret-docs"));
+        assert!(!prompt.contains("private-repo"));
+        assert!(!prompt.contains("unresolved"));
+        assert_eq!(format_prompt_with_mounts("Plain", &[]), "Plain");
     }
 }

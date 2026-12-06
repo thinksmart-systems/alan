@@ -11,6 +11,7 @@
 
 mod avatar;
 mod canvas;
+mod changes_view;
 pub mod cli_bridge;
 pub mod client;
 mod components;
@@ -21,9 +22,9 @@ pub mod host_runner;
 mod inspector;
 pub mod model;
 mod palette;
-mod rail;
+pub mod rail;
 mod settings;
-mod state;
+pub mod state;
 mod store_cli;
 pub mod tactile;
 mod tape_view;
@@ -31,16 +32,18 @@ pub mod worker;
 
 use components::{
     BtnSize, MONO, Tone, body, button, button_sized, caption, card, column, divider_h, divider_v,
-    ink, modal_chassis, oled, path, row, section, segment, segmented_bar, small, status_led,
+    hairline, ink, kbd, modal_chassis, mono, oled, path, row, section, segment, segmented_bar,
+    small, status_led, sunken,
 };
 use host_runner::{LaunchMode, Posture};
-use model::Activity;
+use model::{Activity, RequestKind, is_reject, option_label};
 use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::{
     MenuItem, cancel_quit_request, on_quit_request, set_application_menu, title_bar, window,
 };
+use nsh_core::element::input;
 use nsh_core::prelude::*;
-use state::{Store, StyleEdition, ThemeMode};
+use state::{DrawerTab, RackLayout, StageTab, Store, StyleEdition, ThemeMode, preview};
 
 /// Bundle identifier shared by the desktop launchers.
 pub const APP_ID: &str = "systems.thinksmart.alan";
@@ -55,6 +58,22 @@ static LAUNCH_DRAWER_CLOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::ne
 static LAUNCH_SETTINGS: std::sync::OnceLock<state::SettingsTab> = std::sync::OnceLock::new();
 static LAUNCH_THEME: std::sync::OnceLock<state::ThemeMode> = std::sync::OnceLock::new();
 static LAUNCH_STYLE: std::sync::OnceLock<state::StyleEdition> = std::sync::OnceLock::new();
+static LAUNCH_RACK: std::sync::OnceLock<state::RackLayout> = std::sync::OnceLock::new();
+static LAUNCH_RACK_BAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Explicit launch-time Project Rack orientation (`--rack top|side`).
+pub fn rack_on_launch(rack: &str) {
+    let _ = LAUNCH_RACK.set(state::parse_rack_layout(rack));
+}
+
+/// Explicit launch-time Project Bay visibility (`--rack-bay open|closed`).
+pub fn rack_bay_on_launch(bay: &str) {
+    let open = matches!(
+        bay.trim().to_ascii_lowercase().as_str(),
+        "open" | "true" | "1"
+    );
+    let _ = LAUNCH_RACK_BAY.set(open);
+}
 
 /// Explicit launch-time theme (`--theme light|dark`).
 pub fn theme_on_launch(theme: &str) {
@@ -93,24 +112,24 @@ pub fn open_on_launch(project_dir: std::path::PathBuf) {
     let _ = LAUNCH_OPEN.set(project_dir);
 }
 
-/// Explicit launch-time stage view (`--stage conversation|tape`).
+/// Explicit launch-time stage view (`--stage conversation|tape|changes`).
 pub fn stage_on_launch(stage: &str) {
     let parsed = match stage.trim().to_ascii_lowercase().as_str() {
         "tape" => state::StageTab::Tape,
+        "changes" | "diff" => state::StageTab::Changes,
         _ => state::StageTab::Conversation,
     };
     let _ = LAUNCH_STAGE.set(parsed);
 }
 
-/// Explicit launch-time panel tab (`--drawer proc|mnt|fs|closed`).
+/// Explicit launch-time panel tab (`--drawer mnt|fs|closed`).
 pub fn drawer_on_launch(drawer: &str) {
     let parsed = match drawer.trim().to_ascii_lowercase().as_str() {
         "mnt" | "context" => Some(state::DrawerTab::Mnt),
         "fs" | "files" => Some(state::DrawerTab::Fs),
-        "closed" => None,
-        _ => Some(state::DrawerTab::Proc),
+        _ => None,
     };
-    let _ = LAUNCH_DRAWER.set(parsed.unwrap_or(state::DrawerTab::Proc));
+    let _ = LAUNCH_DRAWER.set(parsed.unwrap_or(state::DrawerTab::Mnt));
     let _ = LAUNCH_DRAWER_CLOSED.set(parsed.is_none());
 }
 
@@ -159,6 +178,26 @@ pub fn App() -> impl IntoElement {
         .unwrap_or_default();
     store.theme.set(initial_theme);
     store.style.set(initial_style);
+    let initial_rack = LAUNCH_RACK
+        .get()
+        .copied()
+        .or_else(|| {
+            std::env::var("ALAN_GUI_RACK")
+                .ok()
+                .map(|r| state::parse_rack_layout(&r))
+        })
+        .unwrap_or_default();
+    store.rack_layout.set(initial_rack);
+    if let Some(open) = LAUNCH_RACK_BAY.get().copied().or_else(|| {
+        std::env::var("ALAN_GUI_RACK_BAY").ok().map(|b| {
+            matches!(
+                b.trim().to_ascii_lowercase().as_str(),
+                "open" | "true" | "1"
+            )
+        })
+    }) {
+        store.rack_bay_open.set(open);
+    }
     components::set_theme_mode(initial_theme);
     components::set_style_edition(initial_style);
     set_tokens(
@@ -183,6 +222,7 @@ pub fn App() -> impl IntoElement {
             .ok()
             .map(|s| match s.trim().to_ascii_lowercase().as_str() {
                 "tape" => state::StageTab::Tape,
+                "changes" | "diff" => state::StageTab::Changes,
                 _ => state::StageTab::Conversation,
             })
     }) {
@@ -190,26 +230,22 @@ pub fn App() -> impl IntoElement {
     }
     if let Ok(drawer_env) = std::env::var("ALAN_GUI_DRAWER") {
         match drawer_env.trim().to_ascii_lowercase().as_str() {
-            "closed" => store.xray_open.set(false),
             "mnt" | "context" => {
                 store.drawer_tab.set(state::DrawerTab::Mnt);
-                store.xray_open.set(true);
+                store.drawer_open.set(true);
             }
             "fs" | "files" => {
                 store.drawer_tab.set(state::DrawerTab::Fs);
-                store.xray_open.set(true);
+                store.drawer_open.set(true);
             }
-            _ => {
-                store.drawer_tab.set(state::DrawerTab::Proc);
-                store.xray_open.set(true);
-            }
+            _ => store.drawer_open.set(false),
         }
     }
     if let Some(drawer) = LAUNCH_DRAWER.get().copied() {
         store.drawer_tab.set(drawer);
         store
-            .xray_open
-            .set(!LAUNCH_DRAWER_CLOSED.get().copied().unwrap_or(false));
+            .drawer_open
+            .set(!LAUNCH_DRAWER_CLOSED.get().copied().unwrap_or(true));
     }
     if let Some(tab) = LAUNCH_SETTINGS.get().copied().or_else(|| {
         std::env::var("ALAN_GUI_SETTINGS").ok().map(|t| {
@@ -235,7 +271,7 @@ pub fn App() -> impl IntoElement {
             store.fs_path.set("/".into());
         }
         if store.drawer_tab.get() == state::DrawerTab::Fs
-            && store.xray_open.get()
+            && store.drawer_open.get()
             && cur_focus.is_some()
             && (focus_changed || store.fs_entries.with_untracked(Vec::is_empty))
         {
@@ -280,14 +316,121 @@ pub fn App() -> impl IntoElement {
 }
 
 fn workbench_root(store: Store) -> View {
+    let stage_and_inspector = move || {
+        view()
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .child(
+                view()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .child(desk::layer())
+                    .child(canvas::render(store)),
+            )
+            .child(when(
+                move || store.drawer_open.get(),
+                move || {
+                    view()
+                        .flex()
+                        .flex_row()
+                        .h_full()
+                        .child(divider_v())
+                        .child(inspector::render(store))
+                },
+            ))
+            .child(when(
+                move || {
+                    store.rack_layout.get() == RackLayout::Side
+                        && store.rack_bay_open.get()
+                        && store.window_width.get() < 1100.0
+                },
+                move || {
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .w_full()
+                        .h_full()
+                        .flex()
+                        .flex_row()
+                        .child(when(
+                            move || !store.rack_bay_pinned.get(),
+                            move || {
+                                view()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .left(px(0.0))
+                                    .w_full()
+                                    .h_full()
+                                    .bg(ink::backdrop())
+                                    .on_press(move || store.close_rack_bay())
+                            },
+                        ))
+                        .child(
+                            view()
+                                .relative()
+                                .h_full()
+                                .flex()
+                                .flex_row()
+                                .shadow(modal_chassis())
+                                .child(rail::render_side_bay(store))
+                                .child(divider_v()),
+                        )
+                },
+            ))
+    };
+
     view()
         .flex()
         .flex_col()
         .flex_1()
         .bg(ink::window())
         .text_color(ink::text())
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            if w > 0.0 {
+                let prev = store.window_width.get_untracked();
+                if (prev - w).abs() > 1.0 {
+                    store.window_width.set(w);
+                    if prev >= 1100.0
+                        && w < 1100.0
+                        && store.rack_layout.get_untracked() == RackLayout::Side
+                        && store.rack_bay_open.get_untracked()
+                        && !store.rack_bay_pinned.get_untracked()
+                    {
+                        store.close_rack_bay();
+                    }
+                }
+            }
+        })
         .child(topbar(store))
         .child(divider_h())
+        .child(when(
+            move || !store.settings_open.get() && store.rack_layout.get() == RackLayout::Top,
+            move || {
+                column()
+                    .gap(px(0.0))
+                    .child(rail::render_top_rack(store))
+                    .child(divider_h())
+                    .child(when(
+                        move || store.rack_bay_open.get(),
+                        move || {
+                            column()
+                                .gap(px(0.0))
+                                .child(rail::render_top_bay(store))
+                                .child(divider_h())
+                        },
+                    ))
+            },
+        ))
+        .child(yield_bar(store))
         .child(
             view()
                 .flex()
@@ -303,29 +446,32 @@ fn workbench_root(store: Store) -> View {
                             .flex_1()
                             .min_w(px(0.0))
                             .min_h(px(0.0))
-                            .child(rail::render(store))
-                            .child(divider_v())
-                            .child(
-                                view()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .min_h(px(0.0))
-                                    .child(desk::layer())
-                                    .child(canvas::render(store)),
-                            )
                             .child(when(
-                                move || store.xray_open.get(),
+                                move || store.rack_layout.get() == RackLayout::Side,
                                 move || {
                                     view()
                                         .flex()
                                         .flex_row()
                                         .h_full()
+                                        .child(rail::render_side_rack(store))
                                         .child(divider_v())
-                                        .child(inspector::render(store))
+                                        .child(when(
+                                            move || {
+                                                store.rack_bay_open.get()
+                                                    && store.window_width.get() >= 1100.0
+                                            },
+                                            move || {
+                                                view()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .h_full()
+                                                    .child(rail::render_side_bay(store))
+                                                    .child(divider_v())
+                                            },
+                                        ))
                                 },
                             ))
+                            .child(stage_and_inspector())
                     },
                 ))
                 .child(when(
@@ -375,6 +521,32 @@ fn workbench_root(store: Store) -> View {
                                     .on_press(move || store.palette_open.set(false)),
                             )
                             .child(palette::render(store))
+                    },
+                ))
+                .child(when(
+                    move || store.mount_picker_open.get(),
+                    move || {
+                        view()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .w_full()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .pt(px(64.0))
+                            .child(
+                                view()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .left(px(0.0))
+                                    .w_full()
+                                    .h_full()
+                                    .bg(ink::backdrop())
+                                    .on_press(move || store.close_mount_picker()),
+                            )
+                            .child(palette::render_mount_picker(store))
                     },
                 ))
                 .child(when(
@@ -687,8 +859,11 @@ fn modal_backdrop(store: Store, dialog: View) -> View {
 
 fn shortcuts(store: Store) {
     on_key("mod+k", move |_| {
-        store.palette_open.update(|open| *open = !*open)
+        store.mount_picker_open.set(false);
+        store.palette_open.update(|open| *open = !*open);
     });
+    on_key("mod+e", move |_| store.toggle_rack_bay());
+    on_key("mod+shift+m", move |_| store.toggle_mount_picker());
     on_key("mod+o", move |_| store.pick_project());
     on_key("mod+,", move |_| {
         if store.settings_open.get_untracked() {
@@ -697,12 +872,8 @@ fn shortcuts(store: Store) {
             store.open_settings();
         }
     });
-    on_key("mod+\\", move |_| {
-        store.xray_open.update(|open| *open = !*open)
-    });
-    on_key("mod+i", move |_| {
-        store.xray_open.update(|open| *open = !*open)
-    });
+    on_key("mod+\\", move |_| store.toggle_drawer());
+    on_key("mod+i", move |_| store.toggle_drawer());
     on_key("mod+t", move |_| {
         store.stage_tab.update(|tab| {
             *tab = if *tab == state::StageTab::Tape {
@@ -712,12 +883,17 @@ fn shortcuts(store: Store) {
             };
         });
     });
-    on_key("mod+.", move |_| store.interrupt());
-    on_key("mod+j", move |_| {
-        if let Some(first) = store.attention().first() {
-            store.select_instance(&first.key);
-        }
+    on_key("mod+d", move |_| {
+        store.stage_tab.update(|tab| {
+            *tab = if *tab == state::StageTab::Changes {
+                state::StageTab::Conversation
+            } else {
+                state::StageTab::Changes
+            };
+        });
     });
+    on_key("mod+.", move |_| store.interrupt());
+    on_key("mod+j", move |_| store.cycle_and_jump_yield());
     on_key("mod+shift+c", move |_| store.copy_attach());
     on_key("mod+shift+l", move |_| store.toggle_theme());
     on_key("mod+r", move |_| {
@@ -745,20 +921,319 @@ fn shortcuts(store: Store) {
         if store.confirm_quit.get_untracked() {
             store.confirm_quit.set(false);
             cancel_quit_request();
-        } else if store.settings_open.get_untracked() {
-            store.settings_open.set(false);
+        } else if store.mount_picker_open.get_untracked() {
+            store.close_mount_picker();
         } else if store.open_prompt.get_untracked().is_some() {
             store.open_prompt.set(None);
         } else if store.palette_open.get_untracked() {
             store.palette_open.set(false);
             store.palette_query.set(String::new());
+        } else if store.settings_open.get_untracked() {
+            store.settings_open.set(false);
+        } else if store.yield_inspect_open.get_untracked() {
+            store.yield_inspect_open.set(false);
+        } else if store.rack_bay_open.get_untracked() && !store.rack_bay_pinned.get_untracked() {
+            store.close_rack_bay();
+        } else if store.stage_tab.get_untracked() != state::StageTab::Conversation {
+            store.stage_tab.set(state::StageTab::Conversation);
         }
     });
 }
 
-/// Unified 40px Pro-App topbar: traffic lights clearance, workspace breadcrumb,
-/// subtle platinum drag spacer (never wrapping interactive controls), Chat/Tape switcher,
-/// and borderless panel actions.
+/// Global `36px` orange `Needs You` Yield Bar directly below the topbar, shown
+/// only when cross-project or active blocking Yields exist.
+fn yield_bar(store: Store) -> View {
+    view().child(when(
+        move || !store.settings_open.get() && !store.attention().is_empty(),
+        move || {
+            let bar = view()
+                .h(px(36.0))
+                .px(px(12.0))
+                .bg(ink::warn_wash())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(ink::wait()),
+                )
+                .child(
+                    text("NEEDS YOU")
+                        .font_family(MONO)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink::wait()),
+                )
+                .child(when(
+                    move || store.attention().len() > 1,
+                    move || {
+                        row()
+                            .gap(px(2.0))
+                            .child(button_sized("‹", Tone::Quiet, BtnSize::Xs, move || {
+                                store.prev_yield()
+                            }))
+                            .child(
+                                text(move || {
+                                    store
+                                        .current_yield()
+                                        .map(|(idx, len, _)| format!("[{}/{}]", idx + 1, len))
+                                        .unwrap_or_default()
+                                })
+                                .font_family(MONO)
+                                .tabular_nums()
+                                .text_size(px(10.5))
+                                .text_color(ink::text()),
+                            )
+                            .child(button_sized("›", Tone::Quiet, BtnSize::Xs, move || {
+                                store.next_yield()
+                            }))
+                    },
+                ))
+                .child(when(
+                    move || store.attention().len() == 1,
+                    || {
+                        text("[1/1]")
+                            .font_family(MONO)
+                            .tabular_nums()
+                            .text_size(px(10.5))
+                            .text_color(ink::muted())
+                    },
+                ))
+                .child(
+                    text(move || {
+                        store
+                            .current_yield()
+                            .map(|(_, _, att)| {
+                                format!(
+                                    "{} · {}",
+                                    att.instance_label,
+                                    preview(&att.request.title, 64)
+                                )
+                            })
+                            .unwrap_or_default()
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink::text()),
+                )
+                .child(view().flex_1())
+                .child(when(
+                    move || {
+                        store
+                            .current_yield()
+                            .is_some_and(|(_, _, a)| a.request.kind == RequestKind::Confirmation)
+                    },
+                    move || {
+                        row()
+                            .gap(px(4.0))
+                            .child(button_sized(
+                                "Approve",
+                                Tone::Primary,
+                                BtnSize::Xs,
+                                move || {
+                                    if let Some((_, _, att)) = store.current_yield() {
+                                        let choice = att
+                                            .request
+                                            .choices()
+                                            .into_iter()
+                                            .find(|c| !is_reject(c))
+                                            .unwrap_or_else(|| "approve".into());
+                                        store.respond(&att, &choice);
+                                    }
+                                },
+                            ))
+                            .child(button_sized("Deny", Tone::Danger, BtnSize::Xs, move || {
+                                if let Some((_, _, att)) = store.current_yield() {
+                                    let choice = att
+                                        .request
+                                        .choices()
+                                        .into_iter()
+                                        .find(|c| is_reject(c))
+                                        .unwrap_or_else(|| "reject".into());
+                                    store.respond(&att, &choice);
+                                }
+                            }))
+                    },
+                ))
+                .child(button_sized(
+                    move || {
+                        if store.yield_inspect_open.get() {
+                            "Hide"
+                        } else {
+                            "Inspect"
+                        }
+                    },
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || store.yield_inspect_open.update(|v| *v = !*v),
+                ))
+                .child(button_sized(
+                    "Jump ↗",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || {
+                        if let Some((_, _, att)) = store.current_yield() {
+                            store.jump_to_yield(&att);
+                        }
+                    },
+                ))
+                .child(kbd("⌘J"));
+
+            let inspect_panel = when(
+                move || store.yield_inspect_open.get(),
+                move || {
+                    view().child(each(
+                        move || {
+                            store
+                                .current_yield()
+                                .map(|(_, _, att)| vec![att])
+                                .unwrap_or_default()
+                        },
+                        |att: &state::Attention| att.identity(),
+                        move |item, _| {
+                            let att = item.get();
+                            let att_for_choices = att.clone();
+                            let att_for_quick = att.clone();
+                            let att_for_submit = att.clone();
+                            let att_for_enter = att.clone();
+                            let is_conf = att.request.kind == RequestKind::Confirmation;
+                            let answerable = att.request.answerable_here();
+                            let choices = att.request.choices();
+                            let quick_answers = att.request.quick_answers();
+                            let mut box_col = column()
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .gap(px(8.0))
+                                .bg(ink::card())
+                                .child(
+                                    row()
+                                        .gap(px(8.0))
+                                        .child(
+                                            body(att.request.title.clone())
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        )
+                                        .child(view().flex_1())
+                                        .child(path(format!(
+                                            "{} · {}",
+                                            att.instance_label, att.agent
+                                        ))),
+                                );
+                            if let Some(detail) = att.request.detail.clone() {
+                                box_col = box_col.child(small(detail));
+                            }
+                            if let Some(reason) = att.request.reason.clone() {
+                                box_col = box_col.child(caption(format!("Policy: {reason}")));
+                            }
+                            if let Some(cap) = att.request.capability.clone() {
+                                box_col = box_col.child(mono(format!("Capability: {cap}")));
+                            }
+                            if is_conf {
+                                let mut opts = row().gap(px(6.0));
+                                for c in choices {
+                                    let att_btn = att_for_choices.clone();
+                                    let wire = c.clone();
+                                    let tone = if is_reject(&c) {
+                                        Tone::Danger
+                                    } else {
+                                        Tone::Plain
+                                    };
+                                    opts = opts.child(button_sized(
+                                        option_label(&c),
+                                        tone,
+                                        BtnSize::Xs,
+                                        move || store.respond(&att_btn, &wire),
+                                    ));
+                                }
+                                box_col = box_col.child(opts);
+                            } else if answerable {
+                                if !quick_answers.is_empty() {
+                                    let mut qrow = row().gap(px(6.0));
+                                    for (wire, label) in quick_answers {
+                                        let att_q = att_for_quick.clone();
+                                        qrow = qrow.child(button_sized(
+                                            label,
+                                            Tone::Plain,
+                                            BtnSize::Xs,
+                                            move || store.respond(&att_q, &wire),
+                                        ));
+                                    }
+                                    box_col = box_col.child(qrow);
+                                }
+                                box_col = box_col.child(
+                                    row()
+                                        .gap(px(8.0))
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(4.0))
+                                                .border_1()
+                                                .border_color(ink::line())
+                                                .bg(ink::well())
+                                                .shadow(sunken())
+                                                .child(
+                                                    input()
+                                                        .placeholder("Type answer and press Enter…")
+                                                        .value(move || store.answer_draft.get())
+                                                        .on_change(move |v: &str| {
+                                                            store.answer_draft.set(v.to_string())
+                                                        })
+                                                        .on_submit(move |_: &str| {
+                                                            let ans =
+                                                                store.answer_draft.get_untracked();
+                                                            if !ans.trim().is_empty() {
+                                                                store.respond(&att_for_enter, &ans);
+                                                            }
+                                                        }),
+                                                ),
+                                        )
+                                        .child(button_sized(
+                                            "Send Answer",
+                                            Tone::Primary,
+                                            BtnSize::Xs,
+                                            move || {
+                                                let ans = store.answer_draft.get_untracked();
+                                                if !ans.trim().is_empty() {
+                                                    store.respond(&att_for_submit, &ans);
+                                                }
+                                            },
+                                        )),
+                                );
+                            } else {
+                                box_col = box_col.child(
+                                    row()
+                                        .gap(px(8.0))
+                                        .child(small("Multi-question form — continue in Terminal."))
+                                        .child(button_sized(
+                                            "Terminal ↗",
+                                            Tone::Plain,
+                                            BtnSize::Xs,
+                                            move || store.copy_attach(),
+                                        )),
+                                );
+                            }
+                            column().child(hairline()).child(box_col)
+                        },
+                    ))
+                },
+            );
+
+            column()
+                .gap(px(0.0))
+                .child(bar)
+                .child(inspect_panel)
+                .child(divider_h())
+        },
+    ))
+}
+
+/// Unified 42px Pro-App topbar: traffic lights clearance, Focus breadcrumb,
+/// Chat/Tape switcher, right telemetry capsules, and Field/Swiss + Light/Dark toggles.
 fn topbar(store: Store) -> View {
     let has_stage_target = move || store.focused().is_some() || store.focused_project().is_some();
     let has_focus = move || store.focused().is_some();
@@ -777,6 +1252,12 @@ fn topbar(store: Store) -> View {
             .focused()
             .is_some_and(|i| !i.snap.root_agent.is_empty() && i.agent_path() != i.snap.root_agent)
     };
+    let is_tty = move || store.focused().is_some_and(|i| i.is_tty());
+    let mount_count = move || {
+        let grants = store.focused().map(|i| i.snap.grants.len()).unwrap_or(0);
+        let chips = store.mount_chips.with(Vec::len);
+        grants + chips
+    };
 
     let oled_text = move || {
         if store.settings_open.get() {
@@ -792,8 +1273,11 @@ fn topbar(store: Store) -> View {
             };
             return format!("{tag} · {}", i.agent_path());
         }
+        if store.is_starting_selected_project() {
+            return "BOOT · …".to_string();
+        }
         if let Some(p) = store.focused_project() {
-            return format!("SLP · {} WS", p.streams.len());
+            return format!("IDLE · {} WS", p.streams.len());
         }
         "IDLE · 0".to_string()
     };
@@ -805,7 +1289,70 @@ fn topbar(store: Store) -> View {
         if let Some(i) = store.focused() {
             return status_led(&i.state_text());
         }
+        if store.is_starting_selected_project() {
+            return ink::wait();
+        }
         ink::faint()
+    };
+
+    let rack_switch = move || {
+        segmented_bar()
+            .child(segment(
+                "Top",
+                move || store.rack_layout.get() == RackLayout::Top,
+                move || store.set_rack_layout(RackLayout::Top),
+            ))
+            .child(segment(
+                "Side",
+                move || store.rack_layout.get() == RackLayout::Side,
+                move || store.set_rack_layout(RackLayout::Side),
+            ))
+    };
+
+    let settings_btn = move || {
+        button_sized("⚙", Tone::Quiet, BtnSize::Xs, move || {
+            if store.settings_open.get_untracked() {
+                store.settings_open.set(false);
+            } else {
+                store.open_settings();
+            }
+        })
+        .border_color(move || {
+            if store.settings_open.get() {
+                ink::line_strong()
+            } else {
+                ink::clear()
+            }
+        })
+        .bg(move || {
+            if store.settings_open.get() {
+                ink::card()
+            } else {
+                ink::clear()
+            }
+        })
+    };
+
+    let style_switch = move || {
+        segmented_bar()
+            .child(segment(
+                "Field",
+                move || store.style.get() == StyleEdition::Field,
+                move || {
+                    if store.style.get_untracked() != StyleEdition::Field {
+                        store.toggle_style();
+                    }
+                },
+            ))
+            .child(segment(
+                "Swiss",
+                move || store.style.get() == StyleEdition::Swiss,
+                move || {
+                    if store.style.get_untracked() != StyleEdition::Swiss {
+                        store.toggle_style();
+                    }
+                },
+            ))
     };
 
     let theme_dial = move || {
@@ -813,8 +1360,7 @@ fn topbar(store: Store) -> View {
             .gap(px(4.0))
             .pl(px(4.0))
             .child(
-                components::apply_font(text("L"), components::chrome_font())
-                    .tabular_nums()
+                components::apply_font(text("Light"), components::chrome_font())
                     .text_size(px(9.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || {
@@ -838,8 +1384,7 @@ fn topbar(store: Store) -> View {
                 move || store.toggle_theme(),
             ))
             .child(
-                components::apply_font(text("D"), components::chrome_font())
-                    .tabular_nums()
+                components::apply_font(text("Dark"), components::chrome_font())
                     .text_size(px(9.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || {
@@ -903,7 +1448,7 @@ fn topbar(store: Store) -> View {
             move || !store.settings_open.get() && has_stage_target(),
             move || {
                 row()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(caption("/"))
                     .child(
                         text(move || {
@@ -919,13 +1464,39 @@ fn topbar(store: Store) -> View {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ink::text()),
                     )
+                    .child(caption("/"))
+                    .child(button_sized("Root", Tone::Quiet, BtnSize::Xs, move || {
+                        store.stage_tab.set(StageTab::Conversation);
+                        if let Some(i) = store.focused()
+                            && !i.snap.root_agent.is_empty()
+                            && i.agent_path() != i.snap.root_agent
+                        {
+                            let k = i.key().to_string();
+                            store.focus_agent(&k, i.snap.root_agent);
+                        }
+                    }))
                     .child(when(in_subagent, move || {
-                        button_sized("↑ Root", Tone::Quiet, BtnSize::Xs, move || {
-                            if let Some(i) = store.focused() {
-                                let k = i.key().to_string();
-                                store.focus_agent(&k, i.snap.root_agent);
-                            }
-                        })
+                        row().gap(px(4.0)).child(caption("▸")).child(mono(move || {
+                            store
+                                .focused()
+                                .and_then(|i| i.pid_badge())
+                                .unwrap_or_default()
+                        }))
+                    }))
+                    .child(when(is_tty, || {
+                        view()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(ink::line())
+                            .bg(ink::well())
+                            .child(
+                                text("tty")
+                                    .font_family(MONO)
+                                    .text_size(px(9.5))
+                                    .text_color(ink::muted()),
+                            )
                     }))
             },
         ))
@@ -938,11 +1509,15 @@ fn topbar(store: Store) -> View {
                     store
                         .toast
                         .get()
-                        .map(|(m, ok)| if ok { m } else { format!("! {m}") })
+                        .map(|(m, ok)| {
+                            let single = preview(&m, 48);
+                            if ok { single } else { format!("! {single}") }
+                        })
                         .unwrap_or_default()
                 })
                 .font_family(MONO)
                 .text_size(px(10.5))
+                .line_height(px(14.0))
                 .text_color(move || {
                     if store.toast.get().is_some_and(|(_, ok)| ok) {
                         ink::klein()
@@ -951,7 +1526,14 @@ fn topbar(store: Store) -> View {
                     }
                 });
                 tactile::reveal(
-                    view().px(px(6.0)).child(note),
+                    view()
+                        .px(px(6.0))
+                        .max_w(px(340.0))
+                        .max_h(px(20.0))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .child(note),
                     0.0,
                     3.0,
                     None,
@@ -966,27 +1548,36 @@ fn topbar(store: Store) -> View {
                 row()
                     .gap(px(4.0))
                     .child(when(has_stage_target, move || {
-                        segmented_bar()
-                            .child(segment(
-                                "Chat",
-                                move || store.stage_tab.get() == state::StageTab::Conversation,
-                                move || store.stage_tab.set(state::StageTab::Conversation),
-                            ))
-                            .child(segment(
-                                "Tape",
-                                move || store.stage_tab.get() == state::StageTab::Tape,
-                                move || store.stage_tab.set(state::StageTab::Tape),
+                        row()
+                            .gap(px(4.0))
+                            .child(
+                                segmented_bar()
+                                    .child(segment(
+                                        "Chat",
+                                        move || store.stage_tab.get() == StageTab::Conversation,
+                                        move || store.stage_tab.set(StageTab::Conversation),
+                                    ))
+                                    .child(segment(
+                                        "Tape",
+                                        move || store.stage_tab.get() == StageTab::Tape,
+                                        move || store.stage_tab.set(StageTab::Tape),
+                                    )),
+                            )
+                            .child(when(
+                                move || store.stage_tab.get() == StageTab::Changes,
+                                move || {
+                                    button_sized(
+                                        "Changes ✕",
+                                        Tone::Plain,
+                                        BtnSize::Xs,
+                                        move || store.stage_tab.set(StageTab::Conversation),
+                                    )
+                                },
                             ))
                     }))
                     .child(when(has_focus, move || {
                         row()
                             .gap(px(4.0))
-                            .child(button_sized(
-                                "Terminal",
-                                Tone::Quiet,
-                                BtnSize::Xs,
-                                move || store.copy_attach(),
-                            ))
                             .child(when(is_running, move || {
                                 button_sized("Stop", Tone::Danger, BtnSize::Xs, move || {
                                     store.interrupt()
@@ -1006,20 +1597,50 @@ fn topbar(store: Store) -> View {
                                 })
                             }))
                     }))
+                    .child(
+                        button_sized("⌘K", Tone::Quiet, BtnSize::Xs, move || {
+                            store.mount_picker_open.set(false);
+                            store.palette_open.update(|open| *open = !*open);
+                        })
+                        .border_color(ink::line()),
+                    )
                     .child(button_sized(
-                        move || {
-                            if store.xray_open.get() {
-                                "Hide Panel"
-                            } else {
-                                "Panel"
-                            }
-                        },
+                        move || format!("Mounts · {}", mount_count()),
                         Tone::Quiet,
                         BtnSize::Xs,
-                        move || store.xray_open.update(|open| *open = !*open),
+                        move || {
+                            if store.drawer_open.get_untracked()
+                                && store.drawer_tab.get_untracked() == DrawerTab::Mnt
+                            {
+                                store.close_drawer();
+                            } else {
+                                store.open_drawer(DrawerTab::Mnt);
+                            }
+                        },
                     ))
+                    .child(button_sized("Files", Tone::Quiet, BtnSize::Xs, move || {
+                        if store.drawer_open.get_untracked()
+                            && store.drawer_tab.get_untracked() == DrawerTab::Fs
+                        {
+                            store.close_drawer();
+                        } else {
+                            store.open_drawer(DrawerTab::Fs);
+                        }
+                    }))
+                    .child(rack_switch())
+                    .child(style_switch())
                     .child(theme_dial())
+                    .child(settings_btn())
             },
         ))
-        .child(when(move || store.settings_open.get(), theme_dial))
+        .child(when(
+            move || store.settings_open.get(),
+            move || {
+                row()
+                    .gap(px(4.0))
+                    .child(style_switch())
+                    .child(theme_dial())
+                    .child(settings_btn())
+            },
+        ))
 }

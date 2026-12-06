@@ -1,18 +1,17 @@
-//! Right Workbench Panel (`300px`, default open, toggleable via `⌘\` / `⌘I`).
-//! Alan9 OS native views:
-//! - `/proc`: live Process Bus Topology (`Root` -> child `/proc/<pid>` + `branchfs` + `routefs`)
-//! - `/mnt`: Host Mounts + Workflow Inbox + `TX-6` Faders / Leica Shoulder-Screen OLED + `/mnt/llm`
-//! - `/fs`: read-only `aP` namespace browser (`/`, `/proc`, `/agent`, `/mnt`)
+//! Right Workbench Panel (`300px`, collapsed by default, toggleable via `⌘\` / `⌘I`).
+//! Pure 2-Tab Alan9 OS X-Ray:
+//! - `Mounts & Inbox` (`/mnt`): Host Mount grants + Mount Chips preview, isolation policy,
+//!   Memory Stores, Cron Inbox digests, and `TX-6` faders / `/mnt/llm`.
+//! - `Files` (`/fs`): read-only `aP` namespace tree explorer + `Mount in Finder` (`alan ns reify`).
 
 use nsh_core::prelude::*;
 
-use crate::avatar::{self, AvatarRole};
 use crate::components::{
     BtnSize, MONO, Tone, badge, body, button_sized, caption, card, divider_h, hairline, ink,
-    list_row, mono, path, row, section, segment, segmented_bar, small, status, sunken,
+    list_row, mono, path, raised, row, section, segment, segmented_bar, small, status, sunken,
 };
-use crate::model::{compact_secs, compact_tokens};
-use crate::state::{DrawerTab, Store};
+use crate::model::{IsolationBacking, compact_secs, compact_tokens};
+use crate::state::{DrawerTab, SettingsTab, Store};
 use crate::{desk, hardware, tactile};
 
 pub fn render(store: Store) -> View {
@@ -23,37 +22,19 @@ pub fn render(store: Store) -> View {
         .child(
             segmented_bar()
                 .child(segment(
-                    "/proc",
-                    move || store.drawer_tab.get() == DrawerTab::Proc,
-                    move || store.drawer_tab.set(DrawerTab::Proc),
-                ))
-                .child(segment(
-                    "/mnt",
+                    "Mounts & Inbox",
                     move || store.drawer_tab.get() == DrawerTab::Mnt,
-                    move || {
-                        store.drawer_tab.set(DrawerTab::Mnt);
-                        if let Some(p) = store.focused_project() {
-                            store.refresh_project_inbox(p.canonical_root_path);
-                        }
-                    },
+                    move || store.open_drawer(DrawerTab::Mnt),
                 ))
                 .child(segment(
-                    "/fs",
+                    "Files",
                     move || store.drawer_tab.get() == DrawerTab::Fs,
-                    move || {
-                        store.drawer_tab.set(DrawerTab::Fs);
-                        if store.focused().is_some()
-                            && store.fs_entries.with_untracked(Vec::is_empty)
-                        {
-                            let p = store.fs_path.get_untracked();
-                            store.browse_fs(p);
-                        }
-                    },
+                    move || store.open_drawer(DrawerTab::Fs),
                 )),
         )
         .child(view().flex_1())
         .child(button_sized("✕", Tone::Quiet, BtnSize::Xs, move || {
-            store.xray_open.set(false)
+            store.close_drawer()
         }));
 
     let panel = view()
@@ -68,10 +49,6 @@ pub fn render(store: Store) -> View {
         .child(header)
         .child(divider_h())
         .child(when(
-            move || store.drawer_tab.get() == DrawerTab::Proc,
-            move || proc_tab(store),
-        ))
-        .child(when(
             move || store.drawer_tab.get() == DrawerTab::Mnt,
             move || mnt_tab(store),
         ))
@@ -83,403 +60,78 @@ pub fn render(store: Store) -> View {
     tactile::reveal(panel, 10.0, 0.0, None, tactile::DRAWER_MS, false)
 }
 
-fn proc_tab(store: Store) -> View {
-    let body_view = view()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .p(px(12.0))
-        .child(process_topology_section(store))
-        .child(branches_section(store))
-        .child(routes_section(store));
-
-    view()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .child(scroll().flex_1().min_h(px(0.0)).child(body_view))
+fn isolation_policy_labels(backing: IsolationBacking) -> (&'static str, Option<&'static str>) {
+    match backing {
+        IsolationBacking::ReadOnly => ("Read-Only", None),
+        IsolationBacking::Shared => ("Shared", None),
+        IsolationBacking::Cow => ("Isolated (CoW)", None),
+        IsolationBacking::GitWorktree => ("Isolated (CoW)", Some("backing: git-worktree")),
+    }
 }
 
-fn process_topology_section(store: Store) -> View {
-    let has_live = move || store.focused().is_some();
-    let has_project = move || store.focused_project().is_some();
+fn isolation_from_write_mode(raw: &str) -> IsolationBacking {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "git_worktree" | "git-worktree" => IsolationBacking::GitWorktree,
+        "worktree" | "cow" | "native_cow" | "clonefile" | "ficlone" | "isolated_cow"
+        | "isolated" => IsolationBacking::Cow,
+        "shared_queue" | "shared" | "rw" | "read_write" => IsolationBacking::Shared,
+        _ => IsolationBacking::ReadOnly,
+    }
+}
 
-    let children = move || {
-        store
-            .focused()
-            .map(|i| {
-                let fk = i.key().to_string();
-                let cur = i.agent_path();
-                let root = i.snap.root_agent.clone();
-                i.snap
-                    .processes
-                    .into_iter()
-                    .filter(|p| p.agent_path != root)
-                    .map(|p| (fk.clone(), cur.clone(), p))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
+fn active_isolation_policy(store: Store) -> Option<IsolationBacking> {
+    if let Some(inst) = store.focused() {
+        if let Some(backing) = inst.snap.telemetry.isolation {
+            return Some(backing);
+        }
+        if let Some(backing) = inst
+            .snap
+            .branches
+            .iter()
+            .find(|b| b.status == "selected")
+            .and_then(|b| b.backing_kind)
+            .or_else(|| inst.snap.branches.iter().find_map(|b| b.backing_kind))
+        {
+            return Some(backing);
+        }
+    }
+    store.focused_project().and_then(|p| {
+        p.streams
+            .iter()
+            .find(|s| s.state != "archived")
+            .map(|s| isolation_from_write_mode(&s.write_mode))
+    })
+}
 
+fn parse_grant_row(raw: &str) -> (String, String) {
+    if let Some((ns, access)) = raw.rsplit_once(" · ") {
+        let lower = access.trim().to_ascii_lowercase();
+        let mode = match lower.as_str() {
+            "rw" | "read_write" | "read-write" => "RW".to_string(),
+            "ro" | "read_only" | "read-only" => "RO".to_string(),
+            _ => lower,
+        };
+        (ns.trim().to_string(), mode)
+    } else {
+        (raw.trim().to_string(), "RO".to_string())
+    }
+}
+
+fn policy_pill(label: impl IntoReactive<SharedString>) -> View {
     view()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
+        .px(px(5.5))
+        .py(px(1.5))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(ink::line())
+        .bg(ink::well())
         .child(
-            row()
-                .child(section("Process Tree"))
-                .child(view().flex_1())
-                .child(path("/proc")),
+            text(label)
+                .font_family(MONO)
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink::text()),
         )
-        .child(when(
-            move || !has_live() && !has_project(),
-            || caption("Select a project or attach an alan9 host to inspect /proc."),
-        ))
-        .child(when(has_live, move || {
-            let root_seed = store
-                .focused()
-                .map(|i| format!("root:{}", i.label()))
-                .unwrap_or_else(|| "root".into());
-            card()
-                .p(px(12.0))
-                .gap(px(8.0))
-                .child(
-                    list_row(
-                        move || {
-                            store
-                                .focused()
-                                .is_some_and(|i| i.agent_path() == i.snap.root_agent)
-                        },
-                        move || {
-                            if let Some(i) = store.focused() {
-                                let k = i.key().to_string();
-                                store.focus_agent(&k, i.snap.root_agent);
-                            }
-                        },
-                    )
-                    .px(px(6.0))
-                    .py(px(5.0))
-                    .child(
-                        row()
-                            .gap(px(8.0))
-                            .child(avatar::agent_avatar(
-                                root_seed,
-                                AvatarRole::Root,
-                                move || {
-                                    store
-                                        .focused()
-                                        .map(|i| i.state_text())
-                                        .unwrap_or_else(|| "idle".into())
-                                },
-                                24.0,
-                            ))
-                            .child(
-                                view()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(1.0))
-                                    .child(body("Root").font_weight(FontWeight::MEDIUM))
-                                    .child(path(move || {
-                                        store
-                                            .focused()
-                                            .map(|i| i.snap.root_agent)
-                                            .unwrap_or_else(|| "/agent/root".into())
-                                    })),
-                            )
-                            .child(status(move || {
-                                store
-                                    .focused()
-                                    .map(|i| i.state_text())
-                                    .unwrap_or_else(|| "idle".into())
-                            })),
-                    ),
-                )
-                .child(
-                    row()
-                        .pl(px(17.0))
-                        .gap(px(10.0))
-                        .items_stretch()
-                        .child(view().w(px(1.0)).bg(ink::line_strong()))
-                        .child(
-                            view()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap(px(4.0))
-                                .child(when(
-                                    move || children().is_empty(),
-                                    || {
-                                        view().py(px(4.0)).child(caption(
-                                            "No child /proc spawned (Root clones via /proc/clone)",
-                                        ))
-                                    },
-                                ))
-                                .child(each(
-                                    children,
-                                    |(fk, cur, p)| {
-                                        (
-                                            fk.clone(),
-                                            cur.clone(),
-                                            p.agent_path.clone(),
-                                            p.status.clone(),
-                                        )
-                                    },
-                                    move |entry, _| {
-                                        let (fk, cur, p) = entry.get();
-                                        let target = p.agent_path.clone();
-                                        let seed = p.agent_path.clone();
-                                        let p_state = p.status.clone();
-                                        let active = cur == p.agent_path;
-                                        list_row(
-                                            move || active,
-                                            move || store.focus_agent(&fk, target.clone()),
-                                        )
-                                        .px(px(6.0))
-                                        .py(px(5.0))
-                                        .child(
-                                            row()
-                                                .gap(px(7.0))
-                                                .child(avatar::agent_avatar(
-                                                    seed,
-                                                    AvatarRole::Worker,
-                                                    move || p_state.clone(),
-                                                    20.0,
-                                                ))
-                                                .child(
-                                                    view()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .child(
-                                                            row()
-                                                                .gap(px(5.0))
-                                                                .child(mono(format!("#{}", p.pid)))
-                                                                .child(small(p.title).font_weight(
-                                                                    FontWeight::MEDIUM,
-                                                                )),
-                                                        )
-                                                        .child(caption(p.isolation)),
-                                                )
-                                                .child(if active {
-                                                    caption("focused").text_color(ink::klein())
-                                                } else {
-                                                    caption(p.status)
-                                                }),
-                                        )
-                                    },
-                                )),
-                        ),
-                )
-        }))
-        .child(when(
-            move || !has_live() && has_project(),
-            move || {
-                let root_seed = store
-                    .focused_project()
-                    .map(|p| format!("root:{}", p.project_key))
-                    .unwrap_or_else(|| "root".into());
-                let streams = move || {
-                    store
-                        .focused_project()
-                        .map(|p| p.streams)
-                        .unwrap_or_default()
-                };
-                card()
-                    .p(px(12.0))
-                    .gap(px(8.0))
-                    .child(
-                        row()
-                            .gap(px(8.0))
-                            .child(avatar::agent_avatar(
-                                root_seed,
-                                AvatarRole::Root,
-                                || "sleeping".into(),
-                                24.0,
-                            ))
-                            .child(
-                                view()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(1.0))
-                                    .child(body("Root").font_weight(FontWeight::MEDIUM))
-                                    .child(path("/agent/root · host dormant")),
-                            )
-                            .child(status(|| "sleeping".into())),
-                    )
-                    .child(when(
-                        move || !streams().is_empty(),
-                        move || {
-                            row()
-                                .pl(px(12.0))
-                                .gap(px(10.0))
-                                .items_stretch()
-                                .child(view().w(px(1.0)).bg(ink::line()))
-                                .child(
-                                    view()
-                                        .flex()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .gap(px(6.0))
-                                        .child(each(
-                                            streams,
-                                            |s| s.name.clone(),
-                                            move |item, _| {
-                                                let s = item.get();
-                                                let av_seed = s.name.clone();
-                                                let av_state = s.state.clone();
-                                                let mode = s.compact_mode();
-                                                row()
-                                                    .gap(px(7.0))
-                                                    .child(avatar::agent_avatar(
-                                                        av_seed,
-                                                        AvatarRole::Worker,
-                                                        move || av_state.clone(),
-                                                        18.0,
-                                                    ))
-                                                    .child(
-                                                        small(s.name)
-                                                            .font_weight(FontWeight::MEDIUM),
-                                                    )
-                                                    .child(view().flex_1())
-                                                    .child(
-                                                        text(mode)
-                                                            .font_family(MONO)
-                                                            .text_size(px(10.0))
-                                                            .text_color(ink::faint()),
-                                                    )
-                                            },
-                                        )),
-                                )
-                        },
-                    ))
-                    .child(hairline())
-                    .child(
-                        row()
-                            .gap(px(8.0))
-                            .child(caption("Wake host to mount /proc"))
-                            .child(view().flex_1())
-                            .child(button_sized("Wake", Tone::Plain, BtnSize::Xs, move || {
-                                store.wake_selected_project();
-                            })),
-                    )
-            },
-        ))
-}
-
-fn branches_section(store: Store) -> View {
-    let items = move || {
-        store
-            .focused()
-            .map(|i| {
-                let fk = i.key().to_string();
-                i.snap
-                    .branches
-                    .into_iter()
-                    .map(|b| (fk.clone(), b))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
-
-    view().child(when(
-        move || !items().is_empty(),
-        move || {
-            view()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(hairline())
-                .child(
-                    row()
-                        .pt(px(6.0))
-                        .child(section("Branches"))
-                        .child(view().flex_1())
-                        .child(path("/mnt/branch")),
-                )
-                .child(each(
-                    items,
-                    |(fk, b)| (fk.clone(), b.name.clone(), b.status.clone()),
-                    move |entry, idx| {
-                        let (_, b) = entry.get();
-                        view()
-                            .flex()
-                            .flex_col()
-                            .gap(px(0.0))
-                            .child(when(move || idx.get() > 0, hairline))
-                            .child(
-                                row()
-                                    .py(px(5.0))
-                                    .child(mono(b.name))
-                                    .child(view().flex_1())
-                                    .child(caption(b.status)),
-                            )
-                    },
-                ))
-        },
-    ))
-}
-
-fn routes_section(store: Store) -> View {
-    let items = move || {
-        store
-            .focused()
-            .map(|i| {
-                let fk = i.key().to_string();
-                i.snap
-                    .routes
-                    .into_iter()
-                    .map(|r| (fk.clone(), r))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
-
-    view().child(when(
-        move || !items().is_empty(),
-        move || {
-            view()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(hairline())
-                .child(
-                    row()
-                        .pt(px(6.0))
-                        .child(section("Route Log"))
-                        .child(view().flex_1())
-                        .child(path("/mnt/route/log")),
-                )
-                .child(each(
-                    items,
-                    |(fk, r)| (fk.clone(), r.from.clone(), r.to.clone(), r.label.clone()),
-                    move |entry, idx| {
-                        let (_, r) = entry.get();
-                        view()
-                            .flex()
-                            .flex_col()
-                            .gap(px(0.0))
-                            .child(when(move || idx.get() > 0, hairline))
-                            .child(
-                                view()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.5))
-                                    .py(px(5.0))
-                                    .child(mono(format!("{} → {}", r.from, r.to)))
-                                    .child(caption(r.label)),
-                            )
-                    },
-                ))
-        },
-    ))
 }
 
 fn mnt_tab(store: Store) -> View {
@@ -489,6 +141,7 @@ fn mnt_tab(store: Store) -> View {
         .gap(px(12.0))
         .p(px(12.0))
         .child(project_mounts_section(store))
+        .child(memory_section(store))
         .child(inbox_section(store))
         .child(budget_llm_section(store));
 
@@ -501,26 +154,30 @@ fn mnt_tab(store: Store) -> View {
 }
 
 fn project_mounts_section(store: Store) -> View {
-    let mounted = move || {
-        store
-            .focus
-            .get()
-            .and_then(|k| store.mounted_paths.with(|m| m.get(&k).cloned()))
-    };
     let is_managed = move || store.focused().is_some_and(|i| i.managed);
+    let grants = move || store.focused().map(|i| i.snap.grants).unwrap_or_default();
 
     view()
         .flex()
         .flex_col()
-        .gap(px(6.0))
-        .child(section("Project & Mounts"))
+        .gap(px(8.0))
+        .child(
+            row()
+                .child(section("Host Mounts"))
+                .child(view().flex_1())
+                .child(button_sized(
+                    "+ Mount",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || store.open_mount_picker(),
+                )),
+        )
         .child(when(
             move || store.focused_project().is_some(),
             move || {
-                view()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
+                card()
+                    .p(px(10.0))
+                    .gap(px(4.0))
                     .child(path(move || {
                         store
                             .focused_project()
@@ -534,7 +191,98 @@ fn project_mounts_section(store: Store) -> View {
                             .map(|g| format!("grant: {g}"))
                             .unwrap_or_else(|| "grant: workspace default".into())
                     }))
+                    .child(when(
+                        move || active_isolation_policy(store).is_some(),
+                        move || {
+                            let policy = active_isolation_policy(store)
+                                .unwrap_or(IsolationBacking::ReadOnly);
+                            let (label, subtag) = isolation_policy_labels(policy);
+                            row()
+                                .pt(px(2.0))
+                                .gap(px(6.0))
+                                .child(caption("Policy"))
+                                .child(view().flex_1())
+                                .child(policy_pill(label))
+                                .child(when(
+                                    move || subtag.is_some(),
+                                    move || caption(subtag.unwrap_or_default()),
+                                ))
+                        },
+                    ))
             },
+        ))
+        .child(when(
+            move || store.focused_project().is_none() && store.focused().is_some(),
+            move || {
+                row()
+                    .gap(px(6.0))
+                    .child(caption("Isolation"))
+                    .child(view().flex_1())
+                    .child(when(
+                        move || active_isolation_policy(store).is_some(),
+                        move || {
+                            let policy = active_isolation_policy(store)
+                                .unwrap_or(IsolationBacking::ReadOnly);
+                            let (label, subtag) = isolation_policy_labels(policy);
+                            row().gap(px(4.0)).child(policy_pill(label)).child(when(
+                                move || subtag.is_some(),
+                                move || caption(subtag.unwrap_or_default()),
+                            ))
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || !store.mount_chips.with(Vec::is_empty),
+            move || {
+                view()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(caption(
+                        "Pending Mount Chips (RO default · click toggles RW)",
+                    ))
+                    .child(each(
+                        move || store.mount_chips.get(),
+                        |chip| (chip.path.clone(), chip.read_write),
+                        move |entry, _| {
+                            let chip = entry.get();
+                            let toggle_path = chip.path.clone();
+                            let remove_path = chip.path.clone();
+                            let name = chip.display_name();
+                            let full = chip.path.display().to_string();
+                            let mode = chip.mode_label();
+                            let is_rw = chip.read_write;
+                            card()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .gap(px(2.0))
+                                .child(
+                                    row()
+                                        .gap(px(6.0))
+                                        .child(small(name).font_weight(FontWeight::MEDIUM))
+                                        .child(view().flex_1())
+                                        .child(button_sized(
+                                            mode,
+                                            if is_rw { Tone::Primary } else { Tone::Plain },
+                                            BtnSize::Xs,
+                                            move || store.toggle_mount_chip_rw(&toggle_path),
+                                        ))
+                                        .child(button_sized(
+                                            "×",
+                                            Tone::Quiet,
+                                            BtnSize::Xs,
+                                            move || store.remove_mount_chip(&remove_path),
+                                        )),
+                                )
+                                .child(path(full))
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || store.mount_chips.with(Vec::is_empty),
+            || caption("Press ⌘⇧M or /mount to stage RO/RW host folders."),
         ))
         .child(when(
             move || store.focused().is_some(),
@@ -543,44 +291,37 @@ fn project_mounts_section(store: Store) -> View {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(path(move || {
-                        let grants = store.focused().map(|i| i.snap.grants).unwrap_or_default();
-                        if grants.is_empty() {
-                            "no active /mnt/host grants".into()
-                        } else {
-                            grants.join("\n")
-                        }
-                    }))
                     .child(when(
-                        move || mounted().is_some(),
+                        move || grants().is_empty(),
+                        || caption("No active /mnt/host-mount grants."),
+                    ))
+                    .child(when(
+                        move || !grants().is_empty(),
                         move || {
-                            path(move || {
-                                mounted()
-                                    .map(|p| format!("Finder: {}", p.display()))
-                                    .unwrap_or_default()
-                            })
+                            view().flex().flex_col().gap(px(3.0)).child(each(
+                                grants,
+                                Clone::clone,
+                                move |entry, _| {
+                                    let (ns, mode) = parse_grant_row(&entry.get());
+                                    row()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(ink::line())
+                                        .bg(ink::card())
+                                        .gap(px(6.0))
+                                        .child(path(ns))
+                                        .child(view().flex_1())
+                                        .child(policy_pill(mode))
+                                },
+                            ))
                         },
                     ))
                     .child(
                         row()
                             .pt(px(2.0))
                             .gap(px(6.0))
-                            .child(button_sized(
-                                move || {
-                                    if mounted().is_some() {
-                                        "Unmount"
-                                    } else {
-                                        "Mount in Finder"
-                                    }
-                                },
-                                Tone::Plain,
-                                BtnSize::Xs,
-                                move || {
-                                    if let Some(key) = store.focus.get_untracked() {
-                                        store.toggle_finder_mount(&key);
-                                    }
-                                },
-                            ))
                             .child(button_sized(
                                 "Copy attach",
                                 Tone::Plain,
@@ -600,12 +341,118 @@ fn project_mounts_section(store: Store) -> View {
         .child(when(
             move || store.focused().is_none() && store.focused_project().is_some(),
             move || {
-                row().child(button_sized(
-                    "Start Project",
-                    Tone::Primary,
-                    BtnSize::Xs,
-                    move || store.wake_selected_project(),
+                caption(move || {
+                    if store.is_starting_selected_project() {
+                        "Root is starting… queued grants apply once ready.".to_string()
+                    } else {
+                        "Root is idle — submit a prompt to attach live /mnt grants.".to_string()
+                    }
+                })
+            },
+        ))
+}
+
+fn memory_section(store: Store) -> View {
+    let entries = move || store.memory_list.get().entries;
+    let domains = move || store.memory_list.get().domains;
+
+    view()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(hairline())
+        .child(
+            row()
+                .pt(px(4.0))
+                .gap(px(6.0))
+                .child(section("Memory Stores"))
+                .child(when(
+                    move || !entries().is_empty(),
+                    move || policy_pill(move || format!("{}", entries().len())),
                 ))
+                .child(view().flex_1())
+                .child(button_sized(
+                    "Refresh",
+                    Tone::Quiet,
+                    BtnSize::Xs,
+                    move || store.refresh_memory("all".into(), String::new()),
+                ))
+                .child(button_sized("Hub", Tone::Plain, BtnSize::Xs, move || {
+                    store.open_settings_tab(SettingsTab::Memory)
+                })),
+        )
+        .child(when(
+            move || !domains().is_empty(),
+            move || caption(move || format!("domains: {}", domains().join(", "))),
+        ))
+        .child(when(
+            move || entries().is_empty(),
+            || caption("No memory entries loaded — Refresh or open Memory Hub."),
+        ))
+        .child(each(
+            move || entries().into_iter().take(12).collect::<Vec<_>>(),
+            |e| (e.domain.clone(), e.relative_path.clone(), e.bytes),
+            move |item, _| {
+                let e = item.get();
+                let d_click = e.domain.clone();
+                let p_click = e.relative_path.clone();
+                let d_sel = e.domain.clone();
+                let p_sel = e.relative_path.clone();
+                list_row(
+                    move || {
+                        store
+                            .memory_show
+                            .get()
+                            .is_some_and(|s| s.domain == d_sel && s.relative_path == p_sel)
+                    },
+                    move || store.inspect_memory(d_click.clone(), p_click.clone()),
+                )
+                .px(px(6.0))
+                .py(px(4.0))
+                .child(
+                    row()
+                        .gap(px(6.0))
+                        .child(small(e.relative_path).font_weight(FontWeight::MEDIUM))
+                        .child(view().flex_1())
+                        .child(caption(format!("{} · {}B", e.domain, e.bytes))),
+                )
+            },
+        ))
+        .child(when(
+            move || store.memory_show.get().is_some(),
+            move || {
+                view()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(8.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(ink::line())
+                    .bg(ink::well())
+                    .shadow(sunken())
+                    .child(
+                        row()
+                            .gap(px(6.0))
+                            .child(path(move || {
+                                store
+                                    .memory_show
+                                    .get()
+                                    .map(|m| format!("{}/{}", m.domain, m.relative_path))
+                                    .unwrap_or_default()
+                            }))
+                            .child(view().flex_1())
+                            .child(button_sized("✕", Tone::Quiet, BtnSize::Xs, move || {
+                                store.memory_show.set(None)
+                            })),
+                    )
+                    .child(mono(move || {
+                        store
+                            .memory_show
+                            .get()
+                            .map(|m| m.content.chars().take(600).collect::<String>())
+                            .unwrap_or_default()
+                    }))
             },
         ))
 }
@@ -646,12 +493,22 @@ fn inbox_section(store: Store) -> View {
             row()
                 .pt(px(4.0))
                 .gap(px(6.0))
-                .child(section("Workflow Inbox"))
+                .child(section("Cron Inbox"))
                 .child(when(
                     move || unread_count() > 0,
                     move || badge(move || unread_count().to_string()),
                 ))
                 .child(view().flex_1())
+                .child(when(
+                    move || store.focused_project().is_some(),
+                    move || {
+                        button_sized("Refresh", Tone::Quiet, BtnSize::Xs, move || {
+                            if let Some(p) = store.focused_project() {
+                                store.refresh_project_inbox(p.canonical_root_path);
+                            }
+                        })
+                    },
+                ))
                 .child(when(
                     move || unread_count() > 0 && store.focused_project().is_some(),
                     move || {
@@ -665,7 +522,7 @@ fn inbox_section(store: Store) -> View {
         )
         .child(when(
             move || entries().is_empty(),
-            || caption("No workflow digests recorded."),
+            || caption("No cron inbox digests recorded."),
         ))
         .child(each(
             entries,
@@ -673,6 +530,13 @@ fn inbox_section(store: Store) -> View {
             move |entry, idx| {
                 let (_, e) = entry.get();
                 let is_unread = e.digested_at.is_none();
+                let meta = match (&e.schedule_name, e.evidence_ref.trim().is_empty()) {
+                    (Some(sched), false) => format!("{sched} · {}", e.evidence_ref),
+                    (Some(sched), true) => sched.clone(),
+                    (None, false) => e.evidence_ref.clone(),
+                    (None, true) => e.created_at.clone(),
+                };
+                let meta_check = meta.clone();
                 view()
                     .flex()
                     .flex_col()
@@ -682,7 +546,7 @@ fn inbox_section(store: Store) -> View {
                         view()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(2.5))
                             .py(px(6.0))
                             .child(
                                 row()
@@ -696,7 +560,11 @@ fn inbox_section(store: Store) -> View {
                                         caption("digested")
                                     }),
                             )
-                            .child(caption(e.summary)),
+                            .child(caption(e.summary))
+                            .child(when(
+                                move || !meta_check.is_empty(),
+                                move || path(meta.clone()),
+                            )),
                     )
             },
         ))
@@ -860,7 +728,7 @@ fn budget_llm_section(store: Store) -> View {
                     .border_1()
                     .border_color(ink::line())
                     .bg(ink::card())
-                    .shadow(crate::components::raised())
+                    .shadow(raised())
                     .child(hardware::fader_meter("CTX", ctx_ratio, ctx_readout, true))
                     .child(hardware::fader_meter(
                         "TLS",
@@ -968,6 +836,13 @@ fn budget_llm_section(store: Store) -> View {
 }
 
 fn fs_tab(store: Store) -> View {
+    let mounted = move || {
+        store
+            .focus
+            .get()
+            .and_then(|k| store.mounted_paths.with(|m| m.get(&k).cloned()))
+    };
+
     let quick = row()
         .gap(px(4.0))
         .child(button_sized("/", Tone::Plain, BtnSize::Xs, move || {
@@ -991,41 +866,83 @@ fn fs_tab(store: Store) -> View {
             store.browse_fs(parent_ns_path(&cur));
         }));
 
-    let sleeping = move || store.focused().is_none();
+    let is_unlaunched = move || store.focused().is_none();
 
     let tree = view()
         .flex()
         .flex_col()
         .gap(px(8.0))
         .p(px(12.0))
-        .child(when(sleeping, move || {
+        .child(when(is_unlaunched, move || {
             view()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
-                .py(px(8.0))
-                .child(small(
-                    "Project is sleeping — Start Project to inspect live aP files.",
-                ))
-                .child(row().child(button_sized(
-                    "Start Project",
-                    Tone::Primary,
-                    BtnSize::Xs,
-                    move || store.wake_selected_project(),
-                )))
+                .gap(px(6.0))
+                .py(px(6.0))
+                .child(small(move || {
+                    if store.is_starting_selected_project() {
+                        "Root is starting… /fs namespace will mount automatically.".to_string()
+                    } else if store.focused_project().is_some() {
+                        "Project is idle — submit a prompt to inspect the live /fs namespace."
+                            .to_string()
+                    } else {
+                        "Select a project or attach a running Alan instance to browse /fs."
+                            .to_string()
+                    }
+                }))
         }))
-        .child(when(move || !sleeping(), move || quick.clone()))
         .child(when(
-            move || !sleeping(),
+            move || !is_unlaunched(),
+            move || {
+                card()
+                    .p(px(8.0))
+                    .gap(px(5.0))
+                    .child(
+                        row()
+                            .gap(px(6.0))
+                            .child(section("Namespace"))
+                            .child(view().flex_1())
+                            .child(button_sized(
+                                move || {
+                                    if mounted().is_some() {
+                                        "Unmount"
+                                    } else {
+                                        "Mount in Finder"
+                                    }
+                                },
+                                Tone::Plain,
+                                BtnSize::Xs,
+                                move || {
+                                    if let Some(key) = store.focus.get_untracked() {
+                                        store.toggle_finder_mount(&key);
+                                    }
+                                },
+                            )),
+                    )
+                    .child(when(
+                        move || mounted().is_some(),
+                        move || {
+                            path(move || {
+                                mounted()
+                                    .map(|p| format!("Finder: {}", p.display()))
+                                    .unwrap_or_default()
+                            })
+                        },
+                    ))
+            },
+        ))
+        .child(when(move || !is_unlaunched(), move || quick.clone()))
+        .child(when(
+            move || !is_unlaunched(),
             move || path(move || store.fs_path.get()),
         ))
-        .child(when(move || !sleeping(), divider_h))
+        .child(when(move || !is_unlaunched(), divider_h))
         .child(when(
-            move || !sleeping() && store.fs_entries.with(Vec::is_empty),
+            move || !is_unlaunched() && store.fs_entries.with(Vec::is_empty),
             || caption("Select a namespace root above to browse live aP files."),
         ))
         .child(when(
-            move || !sleeping() && !store.fs_entries.with(Vec::is_empty),
+            move || !is_unlaunched() && !store.fs_entries.with(Vec::is_empty),
             move || {
                 view().flex().flex_col().gap(px(1.0)).child(each(
                     move || {
@@ -1133,5 +1050,58 @@ fn parent_ns_path(path: &str) -> String {
     match trimmed.rsplit_once('/') {
         Some(("", _)) | None => "/".into(),
         Some((parent, _)) => parent.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolation_labels_use_mechanism_first_terms_and_fallback_subtag() {
+        assert_eq!(
+            isolation_policy_labels(IsolationBacking::ReadOnly),
+            ("Read-Only", None)
+        );
+        assert_eq!(
+            isolation_policy_labels(IsolationBacking::Shared),
+            ("Shared", None)
+        );
+        assert_eq!(
+            isolation_policy_labels(IsolationBacking::Cow),
+            ("Isolated (CoW)", None)
+        );
+        assert_eq!(
+            isolation_policy_labels(IsolationBacking::GitWorktree),
+            ("Isolated (CoW)", Some("backing: git-worktree"))
+        );
+        assert_eq!(isolation_from_write_mode("worktree"), IsolationBacking::Cow);
+        assert_eq!(
+            isolation_from_write_mode("git-worktree"),
+            IsolationBacking::GitWorktree
+        );
+        assert_eq!(
+            isolation_from_write_mode("shared_queue"),
+            IsolationBacking::Shared
+        );
+        assert_eq!(
+            isolation_from_write_mode("read-only"),
+            IsolationBacking::ReadOnly
+        );
+    }
+
+    #[test]
+    fn grant_row_and_ns_parent_paths_normalize_cleanly() {
+        assert_eq!(
+            parse_grant_row("/mnt/host/notes · read_only"),
+            ("/mnt/host/notes".to_string(), "RO".to_string())
+        );
+        assert_eq!(
+            parse_grant_row("/mnt/host/repo · read_write"),
+            ("/mnt/host/repo".to_string(), "RW".to_string())
+        );
+        assert_eq!(parent_ns_path("/agent/42/machine"), "/agent/42");
+        assert_eq!(parent_ns_path("/agent"), "/");
+        assert_eq!(parent_ns_path("/"), "/");
     }
 }

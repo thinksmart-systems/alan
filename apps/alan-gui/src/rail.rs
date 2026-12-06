@@ -1,166 +1,609 @@
-//! Left navigation rail (`216px` cool brushed platinum): `⌘K` search,
-//! conditional `Needs you`, persistent bound `Projects` + Workstreams + `/proc`
-//! Processes, and quiet `Terminals` & `Settings & Extensions` links.
+//! Dual-orientation 1U Project Rack (`RackLayout::Top` Form 3 + `RackLayout::Side` Form 4)
+//! and iOS 6 split-drawer Recessed Project Bay (`render_top_rack`, `render_top_bay`,
+//! `render_side_rack`, `render_side_bay`) across `Field` and `Swiss` editions.
 
-use nsh_core::TransformKind;
+use std::collections::HashMap;
+
+use nsh_core::element::input;
 use nsh_core::prelude::*;
+use nsh_core::{EllipsizeMode, ScrollbarSetting};
 
 use crate::avatar::{self, AvatarRole};
-use crate::cli_bridge::ProjectRecordDto;
+use crate::cli_bridge::{ProjectRecordDto, WorkstreamDto};
 use crate::components::{
-    BtnSize, MONO, Tone, badge, body, button_sized, caption, column, divider_h_inset, hairline,
-    indicator_accent, ink, kbd, list_row, path, row, section, small, status, sunken,
+    self, BtnSize, MONO, Tone, apply_font, button_sized, caption, chrome_font, column,
+    divider_h_inset, hex, hexa, ink, is_dark, path, row, section, small, style_edition,
 };
 use crate::discovery::Candidate;
-use crate::state::{Instance, Store, preview};
-use crate::tactile::{CONTINUITY_EASE, Click, play};
+use crate::model::{BranchInfo, IsolationBacking};
+use crate::state::{Instance, Store, StyleEdition};
+use crate::tactile::{Click, play};
 use crate::{desk, hardware};
 
-pub fn render(store: Store) -> View {
-    let body_scroll = column()
-        .gap(px(12.0))
-        .pb(px(8.0))
-        .child(needs_you(store))
-        .child(projects_section(store))
-        .child(unbound_sessions(store));
+const TOP_RACK_H: f32 = 46.0;
+const TOP_BLADE_MIN_W: f32 = 175.0;
+const TOP_BLADE_MAX_W: f32 = 228.0;
+const TOP_CARTRIDGE_W: f32 = 220.0;
+const TOP_BAY_GRID_MAX_H: f32 = 230.0;
+const SIDE_RACK_W: f32 = 220.0;
+const SIDE_BAY_W: f32 = 260.0;
+const NOTCH_UP_W: f32 = 16.0;
+const NOTCH_UP_H: f32 = 8.0;
+const NOTCH_LEFT_W: f32 = 8.0;
+const NOTCH_LEFT_H: f32 = 16.0;
+const SCRATCHPAD_TRACK_KEY: &str = "__scratchpad__";
 
-    column()
-        .relative()
-        .overflow_hidden()
-        .w(px(220.0))
-        .flex_shrink(0.0)
-        .gap(px(10.0))
-        .px(px(8.0))
-        .pt(px(10.0))
-        .pb(px(8.0))
-        .bg(ink::sidebar())
-        .child(desk::panel_layer())
-        .child(
-            view()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(8.0))
-                .h(px(28.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(ink::line())
-                .bg(ink::well())
-                .shadow(sunken())
-                .cursor_pointer()
-                .hover(|s| s.border_color(ink::line_strong()))
-                .on_press(move || store.palette_open.update(|open| *open = !*open))
-                .child(caption("Jump or command…"))
-                .child(view().flex_1())
-                .child(kbd("⌘K")),
-        )
-        .child(
-            view()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .child(scroll().flex_1().min_h(px(0.0)).child(body_scroll)),
-        )
-        .child(divider_h_inset())
-        .child(available(store))
-        .child(acoustic_bay(store))
-        .child(settings_trigger(store))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LedKind {
+    Idle,
+    Running,
+    Starting,
+    Yield,
+    Error,
 }
 
-fn acoustic_bay(store: Store) -> View {
-    row()
-        .px(px(6.0))
-        .py(px(2.0))
-        .gap(px(6.0))
-        .child(hardware::speaker_grille(10, 2, 4.5, 0.95, move || {
-            play(Click::Confirm);
-        }))
-        .child(view().flex_1())
-        .child(button_sized(
-            move || {
-                if store.sound_enabled.get() {
-                    "Sound"
-                } else {
-                    "Muted"
-                }
-            },
-            Tone::Quiet,
-            BtnSize::Xs,
-            move || store.toggle_sound(),
-        ))
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlotStatus {
+    label: &'static str,
+    avatar_state: &'static str,
+    led: LedKind,
+    is_yield: bool,
+    is_starting: bool,
+    is_running: bool,
+    is_error: bool,
+    is_tty: bool,
+    pid_badge: Option<String>,
 }
 
-fn settings_trigger(store: Store) -> View {
-    view().child(
-        list_row(|| false, move || store.open_settings())
-            .flex_row()
-            .items_center()
-            .child(small("Settings & Extensions"))
-            .child(view().flex_1())
-            .child(kbd("⌘,")),
-    )
+impl SlotStatus {
+    fn is_lit(&self) -> bool {
+        !matches!(self.led, LedKind::Idle)
+    }
 }
 
-fn needs_you(store: Store) -> View {
-    view().child(when(
-        move || !store.attention().is_empty(),
-        move || {
-            column()
-                .gap(px(3.0))
-                .child(
-                    row()
-                        .px(px(6.0))
-                        .child(section("Needs you"))
-                        .child(badge(move || store.attention().len().to_string())),
-                )
-                .child(each(
-                    move || store.attention(),
-                    Clone::clone,
-                    move |a, _| {
-                        let a = a.get();
-                        let key = a.key.clone();
-                        list_row(|| false, move || store.select_instance(&key))
-                            .bg(ink::klein_wash())
-                            .child(
-                                small(preview(&a.request.title, 26))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ink::klein()),
-                            )
-                            .child(caption(a.instance_label.clone()))
-                    },
-                ))
+fn yield_orange() -> Hsla {
+    hex(if is_dark() { 0xf97316 } else { 0xea580c })
+}
+
+fn led_color_for_kind(kind: LedKind, dark_surface: bool) -> Hsla {
+    match kind {
+        LedKind::Yield => hex(if dark_surface { 0xf97316 } else { 0xea580c }),
+        LedKind::Starting => hex(if dark_surface { 0xf59e0b } else { 0xd97706 }),
+        LedKind::Error => hex(if dark_surface { 0xef4444 } else { 0xdc2626 }),
+        LedKind::Running => hex(if dark_surface { 0x22c55e } else { 0x16a34a }),
+        LedKind::Idle => hex(if dark_surface { 0x686863 } else { 0x8c8c87 }),
+    }
+}
+
+fn slot_led_color(st: &SlotStatus) -> Hsla {
+    led_color_for_kind(st.led, is_dark())
+}
+
+fn slot_text_color(st: &SlotStatus) -> Hsla {
+    if st.is_yield {
+        yield_orange()
+    } else if st.is_starting {
+        ink::wait()
+    } else if st.is_error {
+        ink::danger()
+    } else if st.is_running {
+        ink::run()
+    } else {
+        ink::faint()
+    }
+}
+
+fn slot_status_from_instance(inst: &Instance) -> SlotStatus {
+    let raw = inst.state_text();
+    let is_tty = inst.is_tty();
+    let pid_badge = inst.pid_badge();
+    if !inst.snap.requests.is_empty() || raw == "needs you" {
+        return SlotStatus {
+            label: "yield",
+            avatar_state: "needs you",
+            led: LedKind::Yield,
+            is_yield: true,
+            is_starting: false,
+            is_running: false,
+            is_error: false,
+            is_tty,
+            pid_badge,
+        };
+    }
+    match raw.as_str() {
+        "working" | "running" => SlotStatus {
+            label: "running",
+            avatar_state: "running",
+            led: LedKind::Running,
+            is_yield: false,
+            is_starting: false,
+            is_running: true,
+            is_error: false,
+            is_tty,
+            pid_badge,
         },
-    ))
+        "attaching" | "switching" => SlotStatus {
+            label: "starting…",
+            avatar_state: "attaching",
+            led: LedKind::Starting,
+            is_yield: false,
+            is_starting: true,
+            is_running: false,
+            is_error: false,
+            is_tty,
+            pid_badge,
+        },
+        "disconnected" => SlotStatus {
+            label: "error",
+            avatar_state: "paused_error",
+            led: LedKind::Error,
+            is_yield: false,
+            is_starting: false,
+            is_running: false,
+            is_error: true,
+            is_tty,
+            pid_badge,
+        },
+        _ => SlotStatus {
+            label: "idle",
+            avatar_state: "idle",
+            led: LedKind::Idle,
+            is_yield: false,
+            is_starting: false,
+            is_running: false,
+            is_error: false,
+            is_tty,
+            pid_badge,
+        },
+    }
 }
 
-fn projects_section(store: Store) -> View {
-    column()
-        .gap(px(3.0))
-        .child(
-            row()
-                .px(px(6.0))
-                .child(section("Project Rack"))
-                .child(view().flex_1())
-                .child(button_sized("+", Tone::Quiet, BtnSize::Xs, move || {
-                    store.pick_project()
-                })),
-        )
-        .child(when(
-            move || store.projects.with(Vec::is_empty) && store.instances.with(Vec::is_empty),
-            || {
-                view()
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .child(caption("Bind or open a project folder."))
-            },
-        ))
-        .child(each(
-            move || store.projects.get(),
-            |p: &ProjectRecordDto| p.project_key.clone(),
-            move |item, index| project_row(store, item, index),
-        ))
+fn project_slot_status(store: Store, project: &ProjectRecordDto) -> SlotStatus {
+    if store.is_starting_project(&project.canonical_root_path) {
+        return SlotStatus {
+            label: "starting…",
+            avatar_state: "attaching",
+            led: LedKind::Starting,
+            is_yield: false,
+            is_starting: true,
+            is_running: false,
+            is_error: false,
+            is_tty: false,
+            pid_badge: None,
+        };
+    }
+    if let Some(inst) = store.instance_for_project(project) {
+        return slot_status_from_instance(&inst);
+    }
+    if project.counts.paused_error > 0 {
+        SlotStatus {
+            label: "error",
+            avatar_state: "paused_error",
+            led: LedKind::Error,
+            is_yield: false,
+            is_starting: false,
+            is_running: false,
+            is_error: true,
+            is_tty: false,
+            pid_badge: None,
+        }
+    } else {
+        SlotStatus {
+            label: "idle",
+            avatar_state: "idle",
+            led: LedKind::Idle,
+            is_yield: false,
+            is_starting: false,
+            is_running: false,
+            is_error: false,
+            is_tty: false,
+            pid_badge: None,
+        }
+    }
+}
+
+fn normalize_proc_label(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "needs you" | "paused" | "yield" => "yield",
+        "working" | "running" => "running",
+        "attaching" | "switching" | "starting" => "starting…",
+        "disconnected" | "paused_error" | "error" => "error",
+        _ => "idle",
+    }
+}
+
+fn normalize_avatar_state(raw: &str) -> &'static str {
+    match normalize_proc_label(raw) {
+        "yield" => "needs you",
+        "running" => "running",
+        "starting…" => "attaching",
+        "error" => "paused_error",
+        _ => "idle",
+    }
+}
+
+fn led_kind_from_proc(raw: &str) -> LedKind {
+    match normalize_proc_label(raw) {
+        "yield" => LedKind::Yield,
+        "running" => LedKind::Running,
+        "starting…" => LedKind::Starting,
+        "error" => LedKind::Error,
+        _ => LedKind::Idle,
+    }
+}
+
+fn compact_isolation_tag(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "worktree" | "git_worktree" | "git-worktree" | "cow" | "native_cow" | "clonefile"
+        | "ficlone" | "isolated_cow" | "isolated" => "CoW".into(),
+        "shared_queue" | "shared" | "rw" | "read_write" => "Shared".into(),
+        "read_only" | "read-only" | "ro" | "" => "RO".into(),
+        _ => raw.trim().to_string(),
+    }
+}
+
+fn workstream_isolation_badge(ws: &WorkstreamDto, branches: &[BranchInfo]) -> (String, bool) {
+    let tag = compact_isolation_tag(&ws.write_mode);
+    if tag == "CoW" {
+        let branch_fallback = branches.iter().any(|b| {
+            (b.name == ws.name || (ws.worktree_ref.is_some() && b.workspace_ref == ws.worktree_ref))
+                && b.backing_kind == Some(IsolationBacking::GitWorktree)
+        });
+        let ref_fallback = ws.worktree_ref.as_deref().is_some_and(|r| {
+            let lower = r.to_ascii_lowercase();
+            lower.contains("git-worktree") || lower.contains("git_worktree")
+        });
+        return (tag, branch_fallback || ref_fallback);
+    }
+    (tag, false)
+}
+
+fn process_isolation_badge(raw: &str) -> (String, bool) {
+    let tag = compact_isolation_tag(raw);
+    let lower = raw.trim().to_ascii_lowercase();
+    let fallback = IsolationBacking::parse(raw) == Some(IsolationBacking::GitWorktree)
+        || lower.contains("git-worktree")
+        || lower.contains("git_worktree");
+    (tag, fallback)
+}
+
+fn is_field() -> bool {
+    style_edition() == StyleEdition::Field
+}
+
+fn format_slot_number(index: usize) -> String {
+    let n = index + 1;
+    if n <= 99 {
+        format!("{n:02}")
+    } else {
+        format!("{n}")
+    }
+}
+
+fn format_bay_title(name: &str, slot_index: Option<usize>) -> String {
+    let upper = name.trim().to_ascii_uppercase();
+    match slot_index {
+        Some(idx) => format!("{upper} · BAY {}", format_slot_number(idx)),
+        None => format!("{upper} · BAY"),
+    }
+}
+
+fn clamp_notch_offset(center: f32, container_extent: f32, notch_span: f32) -> f32 {
+    let min_center = notch_span * 0.5 + 12.0;
+    let max_center = (container_extent - notch_span * 0.5 - 12.0).max(min_center);
+    center.clamp(min_center, max_center)
+}
+
+#[derive(Clone, Copy)]
+struct BayPalette {
+    bay_bg: Hsla,
+    card_bg: Hsla,
+    card_hover: Hsla,
+    card_active: Hsla,
+    well_bg: Hsla,
+    line: Hsla,
+    line_strong: Hsla,
+    rim: Hsla,
+    fg: Hsla,
+    fg_muted: Hsla,
+    fg_faint: Hsla,
+    focus_rim: Hsla,
+    root_ring: Hsla,
+    primary_bg: Hsla,
+    primary_fg: Hsla,
+}
+
+fn bay_palette() -> BayPalette {
+    let dark = is_dark();
+    let field = is_field();
+    BayPalette {
+        bay_bg: hex(match (field, dark) {
+            (true, false) => 0x121316,
+            (true, true) => 0x09090b,
+            (false, false) => 0x16171b,
+            (false, true) => 0x0b0c0f,
+        }),
+        card_bg: hex(match (field, dark) {
+            (true, false) => 0x1c1d22,
+            (true, true) => 0x15161a,
+            (false, false) => 0x1e2026,
+            (false, true) => 0x16181d,
+        }),
+        card_hover: hex(match (field, dark) {
+            (true, false) => 0x24262c,
+            (true, true) => 0x1d1f25,
+            (false, false) => 0x262931,
+            (false, true) => 0x1e2128,
+        }),
+        card_active: hex(match (field, dark) {
+            (true, false) => 0x22242a,
+            (true, true) => 0x1b1d23,
+            (false, false) => 0x222530,
+            (false, true) => 0x1a1d27,
+        }),
+        well_bg: hex(if dark { 0x060709 } else { 0x0c0d10 }),
+        line: hexa(0xffffff1a),
+        line_strong: hexa(0xffffff32),
+        rim: hexa(if dark { 0xffffff22 } else { 0xffffff28 }),
+        fg: hex(0xf4f4f2),
+        fg_muted: hex(0xa8a8a3),
+        fg_faint: hex(0x8c8c87),
+        focus_rim: hex(if field { 0xff5722 } else { 0x4d7cfe }),
+        root_ring: hex(0x22c55e),
+        primary_bg: hex(if field { 0xff5722 } else { 0x2557e8 }),
+        primary_fg: hex(0xffffff),
+    }
+}
+
+fn shadow_layer(x: f32, y: f32, blur: f32, spread: f32, color: u32, inset: bool) -> BoxShadow {
+    BoxShadow {
+        offset_x: Points(x),
+        offset_y: Points(y),
+        blur: Points(blur),
+        spread: Points(spread),
+        color: hexa(color).into(),
+        inset,
+    }
+}
+
+fn field_blade_shadow(active: bool) -> Vec<BoxShadow> {
+    if !is_field() {
+        return Vec::new();
+    }
+    let dark = is_dark();
+    if active {
+        vec![
+            shadow_layer(
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                if dark { 0xffffff1c } else { 0xffffffb8 },
+                true,
+            ),
+            shadow_layer(
+                0.0,
+                1.0,
+                3.0,
+                0.0,
+                if dark { 0x0000004c } else { 0x00000016 },
+                false,
+            ),
+        ]
+    } else {
+        vec![shadow_layer(
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            if dark { 0xffffff0e } else { 0xffffff68 },
+            true,
+        )]
+    }
+}
+
+fn bay_recessed_shadow(top_bay: bool) -> Vec<BoxShadow> {
+    if !is_field() {
+        return Vec::new();
+    }
+    if top_bay {
+        vec![
+            shadow_layer(0.0, 5.0, 12.0, -2.0, 0x00000066, true),
+            shadow_layer(0.0, -1.0, 0.0, 0.0, 0xffffff0a, true),
+        ]
+    } else {
+        vec![
+            shadow_layer(5.0, 0.0, 12.0, -2.0, 0x00000066, true),
+            shadow_layer(-1.0, 0.0, 0.0, 0.0, 0xffffff0a, true),
+        ]
+    }
+}
+
+fn bay_card_shadow(focused: bool) -> Vec<BoxShadow> {
+    if !is_field() {
+        return Vec::new();
+    }
+    let top_chamfer = if focused { 0xffffff22 } else { 0xffffff12 };
+    vec![
+        shadow_layer(0.0, 1.0, 0.0, 0.0, top_chamfer, true),
+        shadow_layer(0.0, 1.0, 3.0, 0.0, 0x00000044, false),
+    ]
+}
+
+fn rack_screw_pair(vertical: bool) -> View {
+    if !is_field() {
+        return view();
+    }
+    if vertical {
+        column()
+            .gap(px(14.0))
+            .items_center()
+            .justify_center()
+            .child(hardware::rack_screw(6.0))
+            .child(hardware::rack_screw(6.0))
+    } else {
+        row()
+            .gap(px(5.0))
+            .items_center()
+            .child(hardware::rack_screw(6.0))
+            .child(hardware::rack_screw(6.0))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BladeFrame {
+    origin: f32,
+    extent: f32,
+    scrolled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RackTracker {
+    top_notch_x: Signal<f32>,
+    side_notch_y: Signal<f32>,
+    top_scroll_origin_x: Stored<f32>,
+    top_scroll_offset_x: Stored<f32>,
+    top_rack_width: Stored<f32>,
+    top_blades: Stored<HashMap<String, BladeFrame>>,
+    side_scroll_origin_y: Stored<f32>,
+    side_scroll_offset_y: Stored<f32>,
+    side_rack_height: Stored<f32>,
+    side_blades: Stored<HashMap<String, BladeFrame>>,
+}
+
+thread_local! {
+    static RACK_TRACKER: std::cell::RefCell<Option<RackTracker>> = const { std::cell::RefCell::new(None) };
+    static WORKSTREAM_FORM: std::cell::RefCell<Option<WorkstreamFormState>> = const { std::cell::RefCell::new(None) };
+}
+
+fn rack_tracker() -> RackTracker {
+    RACK_TRACKER.with(|cell| {
+        if let Some(t) = *cell.borrow() {
+            return t;
+        }
+        let t = Owner::detached().run(|| RackTracker {
+            top_notch_x: signal(112.0),
+            side_notch_y: signal(68.0),
+            top_scroll_origin_x: stored(24.0),
+            top_scroll_offset_x: stored(0.0),
+            top_rack_width: stored(960.0),
+            top_blades: stored(HashMap::new()),
+            side_scroll_origin_y: stored(38.0),
+            side_scroll_offset_y: stored(0.0),
+            side_rack_height: stored(640.0),
+            side_blades: stored(HashMap::new()),
+        });
+        *cell.borrow_mut() = Some(t);
+        t
+    })
+}
+
+#[derive(Clone, Copy)]
+struct WorkstreamFormState {
+    name: Signal<String>,
+    scope: Signal<String>,
+    persistence: Signal<&'static str>,
+    write_mode: Signal<&'static str>,
+}
+
+fn workstream_form_state() -> WorkstreamFormState {
+    WORKSTREAM_FORM.with(|cell| {
+        if let Some(s) = *cell.borrow() {
+            return s;
+        }
+        let s = Owner::detached().run(|| WorkstreamFormState {
+            name: signal(String::new()),
+            scope: signal(String::new()),
+            persistence: signal("persistent"),
+            write_mode: signal("read-only"),
+        });
+        *cell.borrow_mut() = Some(s);
+        s
+    })
+}
+
+fn active_rack_key(store: Store) -> Option<String> {
+    if let Some(p) = store.focused_project() {
+        return Some(p.project_key);
+    }
+    store.focused().map(|i| {
+        if i.ephemeral {
+            SCRATCHPAD_TRACK_KEY.to_string()
+        } else {
+            i.key().to_string()
+        }
+    })
+}
+
+fn active_rack_key_untracked(store: Store) -> Option<String> {
+    if let Some(pk) = store.selected_project.get_untracked() {
+        let matched = store
+            .projects
+            .with_untracked(|ps| ps.iter().any(|p| p.project_key == pk));
+        if matched {
+            return Some(pk);
+        }
+    }
+    let focus_key = store.focus.get_untracked()?;
+    let inst = store
+        .instances
+        .with_untracked(|list| list.iter().find(|i| i.key() == focus_key).cloned())?;
+    if let Some(dir) = inst.project_dir.as_deref()
+        && let Some(pk) = store.projects.with_untracked(|ps| {
+            ps.iter()
+                .find(|p| crate::state::same_dir(&p.canonical_root_path, dir))
+                .map(|p| p.project_key.clone())
+        })
+    {
+        return Some(pk);
+    }
+    if inst.ephemeral {
+        Some(SCRATCHPAD_TRACK_KEY.to_string())
+    } else {
+        Some(inst.key().to_string())
+    }
+}
+
+fn recompute_top_notch(tracker: RackTracker, active_key: Option<&str>) {
+    let Some(key) = active_key else {
+        return;
+    };
+    let frame = tracker.top_blades.with(|m| m.get(key).copied());
+    if let Some(f) = frame {
+        let scroll_origin = tracker.top_scroll_origin_x.with(|v| *v);
+        let scroll_off = tracker.top_scroll_offset_x.with(|v| *v);
+        let rack_w = tracker.top_rack_width.with(|v| *v);
+        let raw_center = if f.scrolled {
+            scroll_origin + f.origin + f.extent * 0.5 - scroll_off
+        } else {
+            f.origin + f.extent * 0.5
+        };
+        let clamped = clamp_notch_offset(raw_center, rack_w, NOTCH_UP_W);
+        if (tracker.top_notch_x.get_untracked() - clamped).abs() > 0.5 {
+            tracker.top_notch_x.set(clamped);
+        }
+    }
+}
+
+fn recompute_side_notch(tracker: RackTracker, active_key: Option<&str>) {
+    let Some(key) = active_key else {
+        return;
+    };
+    let frame = tracker.side_blades.with(|m| m.get(key).copied());
+    if let Some(f) = frame {
+        let scroll_origin = tracker.side_scroll_origin_y.with(|v| *v);
+        let scroll_off = tracker.side_scroll_offset_y.with(|v| *v);
+        let rack_h = tracker.side_rack_height.with(|v| *v);
+        let raw_center = if f.scrolled {
+            scroll_origin + f.origin + f.extent * 0.5 - scroll_off
+        } else {
+            f.origin + f.extent * 0.5
+        };
+        let clamped = clamp_notch_offset(raw_center, rack_h, NOTCH_LEFT_H);
+        if (tracker.side_notch_y.get_untracked() - clamped).abs() > 0.5 {
+            tracker.side_notch_y.set(clamped);
+        }
+    }
 }
 
 fn project_is_active(store: Store, pk: &str) -> bool {
@@ -176,601 +619,2428 @@ fn project_is_active(store: Store, pk: &str) -> bool {
     store.selected_project.get().as_deref() == Some(pk)
 }
 
-fn project_row(store: Store, item: ReadSignal<ProjectRecordDto>, index: ReadSignal<usize>) -> View {
-    let project_key = item.get().project_key.clone();
-    let select_pk = project_key.clone();
-    let active_pk = project_key.clone();
-    let border_pk = project_key.clone();
-    let bar_pk = project_key.clone();
-    let tree_pk = project_key.clone();
-    let tree_open_pk = project_key.clone();
-
-    let initial_selected = project_is_active(store, &bar_pk);
-    let bar_progress = animated_value(if initial_selected { 1.0 } else { 0.0 });
-    let bar_scale = bar_progress.interpolate(&[0.0, 1.0], &[0.55, 1.0]);
-    effect(move || {
-        let active = project_is_active(store, &bar_pk);
-        let target = if active { 1.0 } else { 0.0 };
-        let ms = if reduce_motion() { 0.0 } else { 130.0 };
-        drop(bar_progress.timing(target, ms, CONTINUITY_EASE));
-    });
-
-    let indicator = view()
-        .w(px(2.0))
-        .h(px(34.0))
-        .rounded(px(1.0))
-        .bg(indicator_accent())
-        .bind_opacity(&bar_progress)
-        .bind_transform(TransformKind::Scale, &bar_scale);
-
-    let sub_count = move || {
-        let p = item.get();
-        let inst_procs = store
-            .instance_for_project(&p)
-            .map(|i| i.snap.processes.len())
-            .unwrap_or(0);
-        p.streams.len() + inst_procs
-    };
-
-    let root_seed = format!("root:{project_key}");
-    let bay_slots = move || {
-        let p = item.get();
-        if let Some(inst) = store.instance_for_project(&p) {
-            let children: Vec<(String, String)> = inst
-                .snap
-                .processes
-                .iter()
-                .filter(|pr| pr.agent_path != inst.snap.root_agent)
-                .take(4)
-                .map(|pr| (pr.agent_path.clone(), pr.status.clone()))
-                .collect();
-            if !children.is_empty() {
-                return children;
-            }
-        }
-        p.streams
-            .iter()
-            .take(4)
-            .map(|s| (s.name.clone(), s.state.clone()))
-            .collect()
-    };
-    let bay_extra = move || {
-        let p = item.get();
-        let total = if let Some(inst) = store.instance_for_project(&p) {
-            let n = inst
-                .snap
-                .processes
-                .iter()
-                .filter(|pr| pr.agent_path != inst.snap.root_agent)
-                .count();
-            if n > 0 { n } else { p.streams.len() }
-        } else {
-            p.streams.len()
-        };
-        total.saturating_sub(4)
-    };
-
-    column()
-        .gap(px(1.5))
-        .child(
-            list_row(|| false, move || store.select_project(&select_pk))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || {
-                    if project_is_active(store, &border_pk) {
-                        ink::line()
-                    } else {
-                        ink::clear()
-                    }
-                })
-                .bg(move || {
-                    if project_is_active(store, &active_pk) {
-                        ink::card()
-                    } else {
-                        ink::clear()
-                    }
-                })
-                .child(
-                    row().gap(px(6.0)).items_center().child(indicator).child(
-                        column()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(3.5))
-                            .child(
-                                row()
-                                    .gap(px(4.0))
-                                    .child(
-                                        body(move || item.get().display_name())
-                                            .font_weight(FontWeight::MEDIUM),
-                                    )
-                                    .child(when(
-                                        move || item.get().unread_inbox_count > 0,
-                                        move || {
-                                            badge(move || item.get().unread_inbox_count.to_string())
-                                        },
-                                    ))
-                                    .child(view().flex_1())
-                                    .child(
-                                        text(move || {
-                                            let n = index.get() + 1;
-                                            if n <= 99 {
-                                                format!("{n:02}")
-                                            } else {
-                                                String::new()
-                                            }
-                                        })
-                                        .font_family(MONO)
-                                        .tabular_nums()
-                                        .text_size(px(10.0))
-                                        .text_color(ink::faint()),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .gap(px(4.0))
-                                    .child(status(move || {
-                                        let p = item.get();
-                                        if let Some(inst) = store.instance_for_project(&p) {
-                                            inst.state_text()
-                                        } else if p.counts.paused_error > 0 {
-                                            "paused_error".into()
-                                        } else {
-                                            "sleeping".into()
-                                        }
-                                    }))
-                                    .child(view().flex_1())
-                                    .child(when(
-                                        move || sub_count() > 0,
-                                        move || {
-                                            let toggle_key = tree_pk.clone();
-                                            let open_key = tree_pk.clone();
-                                            view()
-                                                .px(px(4.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(ink::hover()))
-                                                .on_press(move || {
-                                                    play(Click::Toggle);
-                                                    store.toggle_project_tree(&toggle_key);
-                                                })
-                                                .child(
-                                                    text(move || {
-                                                        let glyph = if store
-                                                            .expanded_projects
-                                                            .with(|s| s.contains(&open_key))
-                                                        {
-                                                            "▾"
-                                                        } else {
-                                                            "▸"
-                                                        };
-                                                        format!("{glyph} {}", sub_count())
-                                                    })
-                                                    .font_family(MONO)
-                                                    .tabular_nums()
-                                                    .text_size(px(10.0))
-                                                    .text_color(ink::faint()),
-                                                )
-                                        },
-                                    )),
-                            )
-                            .child(
-                                row()
-                                    .pt(px(2.0))
-                                    .gap(px(4.0))
-                                    .child(avatar::agent_avatar(
-                                        root_seed,
-                                        AvatarRole::Root,
-                                        move || {
-                                            let p = item.get();
-                                            if let Some(inst) = store.instance_for_project(&p) {
-                                                inst.state_text()
-                                            } else if p.counts.paused_error > 0 {
-                                                "paused_error".into()
-                                            } else {
-                                                "sleeping".into()
-                                            }
-                                        },
-                                        17.0,
-                                    ))
-                                    .child(when(
-                                        move || !bay_slots().is_empty(),
-                                        || {
-                                            text("›")
-                                                .font_family(MONO)
-                                                .text_size(px(10.0))
-                                                .text_color(ink::faint())
-                                        },
-                                    ))
-                                    .child(each(
-                                        bay_slots,
-                                        |(seed, _)| seed.clone(),
-                                        move |slot, _| {
-                                            let (s, _) = slot.get();
-                                            let s_state = s.clone();
-                                            avatar::agent_avatar(
-                                                s,
-                                                AvatarRole::Worker,
-                                                move || {
-                                                    bay_slots()
-                                                        .into_iter()
-                                                        .find(|(k, _)| k == &s_state)
-                                                        .map(|(_, st)| st)
-                                                        .unwrap_or_else(|| "sleeping".into())
-                                                },
-                                                17.0,
-                                            )
-                                        },
-                                    ))
-                                    .child(when(
-                                        move || bay_extra() > 0,
-                                        move || {
-                                            text(move || format!("+{}", bay_extra()))
-                                                .font_family(MONO)
-                                                .tabular_nums()
-                                                .text_size(px(9.5))
-                                                .text_color(ink::faint())
-                                        },
-                                    )),
-                            ),
-                    ),
-                ),
-        )
-        .child(when(
-            move || store.expanded_projects.with(|s| s.contains(&tree_open_pk)),
-            move || {
-                let p = item.get();
-                let inst_opt = store.instance_for_project(&p);
-                let live_key = inst_opt.as_ref().map(|i| i.key().to_string());
-                let root_agent = inst_opt
-                    .as_ref()
-                    .map(|i| i.snap.root_agent.clone())
-                    .unwrap_or_default();
-                let pk_root = project_key.clone();
-                let root_seed_tree = format!("root:{project_key}");
-
-                let mut tree = column().pl(px(16.0)).gap(px(1.5));
-                if let Some(ref k) = live_key {
-                    let k_click = k.clone();
-                    let k_check = k.clone();
-                    let r_click = root_agent.clone();
-                    let r_check = root_agent.clone();
-                    let r_state = inst_opt
-                        .as_ref()
-                        .map(|i| i.state_text())
-                        .unwrap_or_else(|| "idle".into());
-                    tree = tree.child(
-                        list_row(
-                            move || {
-                                store.focus.get().as_deref() == Some(k_check.as_str())
-                                    && store.focused().is_some_and(|i| i.agent_path() == r_check)
-                            },
-                            move || store.focus_agent(&k_click, r_click.clone()),
-                        )
-                        .child(
-                            row()
-                                .gap(px(6.0))
-                                .child(avatar::agent_avatar(
-                                    root_seed_tree,
-                                    AvatarRole::Root,
-                                    move || r_state.clone(),
-                                    16.0,
-                                ))
-                                .child(small("Root").font_weight(FontWeight::MEDIUM))
-                                .child(view().flex_1())
-                                .child(caption("coordinator")),
-                        ),
-                    );
-                } else {
-                    tree = tree.child(
-                        list_row(|| false, move || store.select_project(&pk_root)).child(
-                            row()
-                                .gap(px(6.0))
-                                .child(avatar::agent_avatar(
-                                    root_seed_tree,
-                                    AvatarRole::Root,
-                                    || "sleeping".to_string(),
-                                    16.0,
-                                ))
-                                .child(small("Root"))
-                                .child(view().flex_1())
-                                .child(caption("sleeping")),
-                        ),
-                    );
-                }
-
-                for stream in p.streams {
-                    let pk_stream = project_key.clone();
-                    let s_name = stream.name.clone();
-                    let s_state = stream.state.clone();
-                    let s_state_av = s_state.clone();
-                    let s_seed = s_name.clone();
-                    let s_mode = stream.compact_mode();
-                    tree = tree.child(
-                        list_row(|| false, move || store.select_project(&pk_stream)).child(
-                            row()
-                                .gap(px(6.0))
-                                .child(avatar::agent_avatar(
-                                    s_seed,
-                                    AvatarRole::Worker,
-                                    move || s_state_av.clone(),
-                                    16.0,
-                                ))
-                                .child(small(s_name))
-                                .child(view().flex_1())
-                                .child(caption(format!("{s_state} · {s_mode}"))),
-                        ),
-                    );
-                }
-
-                if let (Some(inst), Some(k)) = (inst_opt, live_key) {
-                    for proc_item in inst
-                        .snap
-                        .processes
-                        .into_iter()
-                        .filter(|pr| pr.agent_path != root_agent)
-                    {
-                        let p_agent = proc_item.agent_path.clone();
-                        let p_seed = p_agent.clone();
-                        let p_state = proc_item.status.clone();
-                        let p_check = p_agent.clone();
-                        let k_click = k.clone();
-                        let k_check = k.clone();
-                        tree = tree.child(
-                            list_row(
-                                move || {
-                                    store.focus.get().as_deref() == Some(k_check.as_str())
-                                        && store
-                                            .focused()
-                                            .is_some_and(|i| i.agent_path() == p_check)
-                                },
-                                move || store.focus_agent(&k_click, p_agent.clone()),
-                            )
-                            .child(
-                                row()
-                                    .gap(px(6.0))
-                                    .child(avatar::agent_avatar(
-                                        p_seed,
-                                        AvatarRole::Worker,
-                                        move || p_state.clone(),
-                                        16.0,
-                                    ))
-                                    .child(small(format!("#{}", proc_item.pid)))
-                                    .child(caption(proc_item.isolation))
-                                    .child(view().flex_1())
-                                    .child(caption(proc_item.status)),
-                            ),
-                        );
-                    }
-                }
-                tree
-            },
-        ))
+fn project_is_active_untracked(store: Store, pk: &str) -> bool {
+    if let Some(focus_key) = store.focus.get_untracked()
+        && let Some(inst) = store
+            .instances
+            .with_untracked(|list| list.iter().find(|i| i.key() == focus_key).cloned())
+    {
+        return store.projects.with_untracked(|ps| {
+            ps.iter().find(|p| p.project_key == pk).is_some_and(|p| {
+                inst.project_dir
+                    .as_deref()
+                    .is_some_and(|d| crate::state::same_dir(&p.canonical_root_path, d))
+            })
+        });
+    }
+    store.selected_project.get_untracked().as_deref() == Some(pk)
 }
 
-fn unbound_sessions(store: Store) -> View {
-    let extra = move || {
-        let bound_dirs: Vec<_> = store
-            .projects
-            .with(|list| list.iter().map(|p| p.canonical_root_path.clone()).collect());
-        store.instances.with(|list| {
-            list.iter()
-                .filter(|inst| {
-                    !inst.project_dir.as_deref().is_some_and(|dir| {
+fn unbound_tty_instances(store: Store) -> Vec<Instance> {
+    let bound_dirs: Vec<_> = store
+        .projects
+        .with(|list| list.iter().map(|p| p.canonical_root_path.clone()).collect());
+    store.instances.with(|list| {
+        list.iter()
+            .filter(|inst| {
+                !inst.ephemeral
+                    && inst.is_tty()
+                    && !inst.project_dir.as_deref().is_some_and(|dir| {
                         bound_dirs.iter().any(|b| crate::state::same_dir(b, dir))
                     })
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    };
+            })
+            .cloned()
+            .collect()
+    })
+}
 
-    view().child(when(
-        move || !extra().is_empty(),
-        move || {
-            column()
-                .gap(px(3.0))
-                .child(hairline())
-                .child(view().px(px(6.0)).pt(px(4.0)).child(section("Attached")))
-                .child(each(
-                    extra,
-                    |i: &Instance| i.key().to_string(),
-                    move |item, _| {
-                        let key = item.get().key().to_string();
-                        let active_key = key.clone();
-                        let border_key = key.clone();
-                        let bar_key = key.clone();
-                        let select_key = key.clone();
-                        let tree_key = key.clone();
-                        let tree_open_key = key.clone();
-                        column()
-                            .gap(px(1.5))
-                            .child(
-                                list_row(|| false, move || store.select_instance(&select_key))
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(move || {
-                                        if store.focus.get().as_deref() == Some(border_key.as_str()) {
-                                            ink::line()
-                                        } else {
-                                            ink::clear()
-                                        }
-                                    })
-                                    .bg(move || {
-                                        if store.focus.get().as_deref() == Some(active_key.as_str()) {
-                                            ink::card()
-                                        } else {
-                                            ink::clear()
-                                        }
-                                    })
-                                    .child(
-                                        row()
-                                            .gap(px(6.0))
-                                            .items_center()
-                                            .child(
-                                                view()
-                                                    .w(px(2.0))
-                                                    .h(px(20.0))
-                                                    .rounded(px(1.0))
-                                                    .bg(move || {
-                                                        if store.focus.get().as_deref()
-                                                            == Some(bar_key.as_str())
-                                                        {
-                                                            indicator_accent()
-                                                        } else {
-                                                            ink::clear()
-                                                        }
-                                                    }),
-                                            )
-                                            .child(
-                                                column()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .gap(px(3.0))
-                                                    .child(
-                                                        row()
-                                                            .gap(px(6.0))
-                                                            .child(avatar::agent_avatar(
-                                                                format!("root:{}", key),
-                                                                AvatarRole::Root,
-                                                                move || item.get().state_text(),
-                                                                17.0,
-                                                            ))
-                                                            .child(
-                                                                body(move || item.get().label())
-                                                                    .font_weight(
-                                                                        FontWeight::MEDIUM,
-                                                                    ),
-                                                            )
-                                                            .child(view().flex_1())
-                                                            .child(when(
-                                                                move || {
-                                                                    !item
-                                                                        .get()
-                                                                        .snap
-                                                                        .processes
-                                                                        .is_empty()
-                                                                },
-                                                                move || {
-                                                                    let tk = tree_key.clone();
-                                                                    let ok = tree_key.clone();
-                                                                    view()
-                                                                        .px(px(4.0))
-                                                                        .py(px(1.0))
-                                                                        .rounded(px(4.0))
-                                                                        .cursor_pointer()
-                                                                        .hover(|s| s.bg(ink::hover()))
-                                                                        .on_press(move || {
-                                                                            play(Click::Toggle);
-                                                                            store.toggle_project_tree(&tk);
-                                                                        })
-                                                                        .child(
-                                                                            text(move || {
-                                                                                let n = item
-                                                                                    .get()
-                                                                                    .snap
-                                                                                    .processes
-                                                                                    .len();
-                                                                                if store
-                                                                                    .expanded_projects
-                                                                                    .with(|s| s.contains(&ok))
-                                                                                {
-                                                                                    format!("▾ {n}")
-                                                                                } else {
-                                                                                    format!("▸ {n}")
-                                                                                }
-                                                                            })
-                                                                            .font_family(MONO)
-                                                                            .tabular_nums()
-                                                                            .text_size(px(10.0))
-                                                                            .text_color(ink::faint()),
-                                                                        )
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(status(move || item.get().state_text())),
-                                            ),
-                                    ),
-                            )
-                            .child(when(
-                                move || {
-                                    store.expanded_projects.with(|s| s.contains(&tree_open_key))
-                                },
-                                move || {
-                                    let fk = item.get().key().to_string();
-                                    column().pl(px(14.0)).gap(px(1.5)).child(each(
-                                        move || item.get().snap.processes,
-                                        Clone::clone,
-                                        move |proc_item, _| {
-                                            let p = proc_item.get();
-                                            let target = p.agent_path.clone();
-                                            let k = fk.clone();
-                                            list_row(
-                                                || false,
-                                                move || store.focus_agent(&k, target.clone()),
-                                            )
-                                            .child(
-                                                row()
-                                                    .gap(px(5.0))
-                                                    .child(small(format!("#{}", p.pid)))
-                                                    .child(caption(p.isolation))
-                                                    .child(view().flex_1())
-                                                    .child(caption(p.status)),
-                                            )
-                                        },
-                                    ))
-                                },
-                            ))
-                    },
-                ))
-        },
+fn micro_badge(value: impl IntoReactive<SharedString>) -> View {
+    view()
+        .px(px(4.5))
+        .py(px(0.5))
+        .rounded(px(3.5))
+        .border_1()
+        .border_color(ink::line())
+        .bg(ink::well())
+        .flex_shrink_0()
+        .child(
+            text(value)
+                .font_family(MONO)
+                .tabular_nums()
+                .text_size(px(9.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink::muted()),
+        )
+}
+
+fn muted_count_badge(value: impl IntoReactive<SharedString>) -> View {
+    view()
+        .px(px(4.5))
+        .py(px(0.5))
+        .rounded(px(3.5))
+        .border_1()
+        .border_color(ink::line())
+        .bg(ink::well())
+        .flex_shrink_0()
+        .child(
+            text(value)
+                .font_family(MONO)
+                .tabular_nums()
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink::muted()),
+        )
+}
+
+fn bay_micro_tag(bay: BayPalette, value: impl IntoReactive<SharedString>, accent: bool) -> View {
+    view()
+        .px(px(4.5))
+        .py(px(0.5))
+        .rounded(px(3.5))
+        .border_1()
+        .border_color(if accent { bay.focus_rim } else { bay.line })
+        .bg(bay.well_bg)
+        .flex_shrink_0()
+        .child(
+            text(value)
+                .font_family(MONO)
+                .tabular_nums()
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if accent { bay.focus_rim } else { bay.fg_muted }),
+        )
+}
+
+fn blade_led(
+    color: impl Fn() -> Hsla + 'static,
+    lit: impl Fn() -> bool + 'static,
+    state_key: impl Fn() -> (bool, bool, bool, bool) + 'static,
+) -> View {
+    let color_rc = std::rc::Rc::new(color);
+    let lit_rc = std::rc::Rc::new(lit);
+    view().flex_shrink_0().child(each(
+        move || vec![state_key()],
+        |k: &(bool, bool, bool, bool)| *k,
+        move |_, _| hardware::rack_led(color_rc(), lit_rc(), 9.0),
     ))
 }
 
-fn available(store: Store) -> View {
-    column()
-        .gap(px(3.0))
+fn ws_latch_pill(
+    store: Store,
+    project_key: String,
+    active_check: impl Fn() -> bool + 'static,
+    ws_count: impl Fn() -> usize + 'static,
+) -> View {
+    let active_rc = std::rc::Rc::new(active_check);
+    let active_for_text = active_rc.clone();
+    let active_for_bg = active_rc.clone();
+    let active_for_press = project_key.clone();
+
+    view()
+        .px(px(5.0))
+        .py(px(1.5))
+        .rounded(px(4.0))
+        .border_1()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .border_color(move || {
+            if active_rc() && store.rack_bay_open.get() {
+                ink::line_strong()
+            } else {
+                ink::line()
+            }
+        })
+        .bg(move || {
+            if active_for_bg() && store.rack_bay_open.get() {
+                ink::select()
+            } else {
+                ink::well()
+            }
+        })
+        .hover(|s| s.bg(ink::hover()).border_color(ink::line_strong()))
+        .active(|s| s.scale(0.97))
+        .on_press(move || {
+            if project_is_active_untracked(store, &active_for_press) {
+                store.toggle_rack_bay();
+            } else {
+                play(Click::Toggle);
+                store.select_project(&active_for_press);
+                store.open_rack_bay();
+            }
+        })
         .child(
-            row()
-                .px(px(6.0))
-                .child(section("Terminals"))
-                .child(view().flex_1())
-                .child(caption(move || {
-                    let n = store.candidates.with(Vec::len);
-                    if n == 0 {
-                        String::new()
-                    } else {
-                        format!("{n}")
-                    }
-                }))
-                .child(button_sized("Scan", Tone::Quiet, BtnSize::Xs, move || {
-                    store.scan();
-                    store.refresh_projects();
-                })),
+            text(move || {
+                let n = ws_count();
+                let glyph = if active_for_text() && store.rack_bay_open.get() {
+                    "▴"
+                } else {
+                    "▾"
+                };
+                format!("{n} WS {glyph}")
+            })
+            .font_family(MONO)
+            .tabular_nums()
+            .text_size(px(9.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(ink::muted()),
         )
-        .child(when(
-            move || !store.candidates.with(Vec::is_empty),
-            move || {
-                each(
-                    move || store.candidates.get(),
-                    |c: &Candidate| c.status.boot_id.clone(),
-                    move |c, _| {
-                        let candidate = c.get();
-                        let attach = candidate.clone();
-                        list_row(|| false, move || store.attach(attach.clone()))
+}
+
+fn project_blade(
+    store: Store,
+    item: ReadSignal<ProjectRecordDto>,
+    index: ReadSignal<usize>,
+    is_horizontal: bool,
+) -> View {
+    let tracker = rack_tracker();
+    let project_key = item.get().project_key.clone();
+    let select_pk = project_key.clone();
+    let active_bg_pk = project_key.clone();
+    let active_border_pk = project_key.clone();
+    let active_edge_pk = project_key.clone();
+    let active_latch_pk = project_key.clone();
+    let latch_pk = project_key.clone();
+    let layout_pk = project_key.clone();
+
+    let ws_count = move || {
+        item.get()
+            .streams
+            .iter()
+            .filter(|s| s.state != "archived")
+            .count()
+    };
+
+    let led = blade_led(
+        move || slot_led_color(&project_slot_status(store, &item.get())),
+        move || project_slot_status(store, &item.get()).is_lit(),
+        move || {
+            let st = project_slot_status(store, &item.get());
+            (st.is_yield, st.is_starting, st.is_running, st.is_error)
+        },
+    );
+
+    let slot_num = text(move || format_slot_number(index.get()))
+        .font_family(MONO)
+        .tabular_nums()
+        .text_size(px(9.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ink::faint());
+
+    let title = text(move || item.get().display_name())
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(ink::text())
+        .truncate()
+        .flex_1()
+        .min_w(px(0.0));
+
+    let tty_badge = when(
+        move || project_slot_status(store, &item.get()).is_tty,
+        || micro_badge("tty"),
+    );
+
+    let inbox_badge = when(
+        move || item.get().unread_inbox_count > 0,
+        move || muted_count_badge(move || item.get().unread_inbox_count.to_string()),
+    );
+
+    let latch = ws_latch_pill(
+        store,
+        latch_pk,
+        move || project_is_active(store, &active_latch_pk),
+        ws_count,
+    );
+
+    let mut blade = view()
+        .relative()
+        .overflow_hidden()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if project_is_active(store, &active_border_pk) {
+                ink::line_strong()
+            } else {
+                ink::line()
+            }
+        })
+        .bg(move || {
+            if project_is_active(store, &active_bg_pk) {
+                ink::card()
+            } else {
+                ink::panel()
+            }
+        })
+        .shadow(field_blade_shadow(true))
+        .cursor_pointer()
+        .transition_colors()
+        .duration(110.0)
+        .ease_in_out()
+        .hover(|s| s.border_color(ink::line_strong()).bg(ink::card()))
+        .active(|s| s.scale(0.99))
+        .on_press(move || {
+            if !project_is_active_untracked(store, &select_pk) {
+                play(Click::Crisp);
+            }
+            store.select_project_from_rack(&select_pk);
+        })
+        .on_layout(move |b: &Bounds<Points>| {
+            if is_horizontal {
+                let frame = BladeFrame {
+                    origin: b.origin.x.0,
+                    extent: b.size.width.0,
+                    scrolled: true,
+                };
+                tracker.top_blades.with(|m| {
+                    m.insert(layout_pk.clone(), frame);
+                });
+                let active = active_rack_key_untracked(store);
+                recompute_top_notch(tracker, active.as_deref());
+            } else {
+                let frame = BladeFrame {
+                    origin: b.origin.y.0,
+                    extent: b.size.height.0,
+                    scrolled: true,
+                };
+                tracker.side_blades.with(|m| {
+                    m.insert(layout_pk.clone(), frame);
+                });
+                let active = active_rack_key_untracked(store);
+                recompute_side_notch(tracker, active.as_deref());
+            }
+        });
+
+    if is_horizontal {
+        let active_edge = when(
+            move || project_is_active(store, &active_edge_pk),
+            || {
+                view()
+                    .absolute()
+                    .bottom(px(0.0))
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .h(px(2.0))
+                    .rounded(px(1.0))
+                    .bg(if is_field() {
+                        ink::klein()
+                    } else {
+                        components::indicator_accent()
+                    })
+            },
+        );
+        blade = blade
+            .min_w(px(TOP_BLADE_MIN_W))
+            .max_w(px(TOP_BLADE_MAX_W))
+            .h(px(34.0))
+            .px(px(8.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(led)
+            .child(slot_num)
+            .child(title)
+            .child(tty_badge)
+            .child(inbox_badge)
+            .child(latch)
+            .child(active_edge);
+    } else {
+        let active_edge = when(
+            move || project_is_active(store, &active_edge_pk),
+            || {
+                view()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(6.0))
+                    .bottom(px(6.0))
+                    .w(px(2.5))
+                    .rounded(px(1.25))
+                    .bg(if is_field() {
+                        ink::klein()
+                    } else {
+                        components::indicator_accent()
+                    })
+            },
+        );
+        blade = blade
+            .w_full()
+            .h(px(48.0))
+            .flex_shrink_0()
+            .px(px(9.0))
+            .py(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(active_edge)
+            .child(
+                column()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(3.0))
+                    .child(
+                        row()
+                            .gap(px(4.5))
+                            .items_center()
+                            .child(slot_num)
+                            .child(title)
+                            .child(tty_badge)
+                            .child(inbox_badge),
+                    )
+                    .child(
+                        row()
+                            .gap(px(5.0))
+                            .items_center()
+                            .child(led)
+                            .child(
+                                text(move || project_slot_status(store, &item.get()).label)
+                                    .font_family(MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(move || {
+                                        slot_text_color(&project_slot_status(store, &item.get()))
+                                    }),
+                            )
+                            .child(view().flex_1())
+                            .child(latch),
+                    ),
+            );
+    }
+
+    blade
+}
+
+fn unbound_instance_selected(store: Store, k: &str) -> bool {
+    store.focused_project().is_none() && store.focus.get().as_deref() == Some(k)
+}
+
+fn unbound_instance_selected_untracked(store: Store, k: &str) -> bool {
+    store.focus.get_untracked().as_deref() == Some(k) && store.focused_project().is_none()
+}
+
+fn unbound_tty_blades(store: Store, is_horizontal: bool) -> impl IntoElement {
+    let tracker = rack_tracker();
+    when(
+        move || !unbound_tty_instances(store).is_empty() || !store.candidates.with(Vec::is_empty),
+        move || {
+            let attached_tty = each(
+                move || unbound_tty_instances(store),
+                |i: &Instance| i.key().to_string(),
+                move |item, _| {
+                    let key = item.get().key().to_string();
+                    let click_key = key.clone();
+                    let active_bg_key = key.clone();
+                    let active_border_key = key.clone();
+                    let layout_key = key.clone();
+
+                    let led = blade_led(
+                        move || slot_led_color(&slot_status_from_instance(&item.get())),
+                        move || slot_status_from_instance(&item.get()).is_lit(),
+                        move || {
+                            let st = slot_status_from_instance(&item.get());
+                            (st.is_yield, st.is_starting, st.is_running, st.is_error)
+                        },
+                    );
+
+                    let mut blade = view()
+                        .relative()
+                        .overflow_hidden()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(move || {
+                            if unbound_instance_selected(store, &active_border_key) {
+                                ink::line_strong()
+                            } else {
+                                ink::line()
+                            }
+                        })
+                        .bg(move || {
+                            if unbound_instance_selected(store, &active_bg_key) {
+                                ink::card()
+                            } else {
+                                ink::panel()
+                            }
+                        })
+                        .shadow(field_blade_shadow(true))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(ink::line_strong()).bg(ink::card()))
+                        .active(|s| s.scale(0.99))
+                        .on_press(move || {
+                            if unbound_instance_selected_untracked(store, &click_key) {
+                                store.toggle_rack_bay();
+                            } else {
+                                play(Click::Crisp);
+                                store.select_instance(&click_key);
+                                if !store.rack_bay_pinned.get_untracked() {
+                                    store.close_rack_bay();
+                                }
+                            }
+                        })
+                        .on_layout(move |b: &Bounds<Points>| {
+                            let frame = BladeFrame {
+                                origin: if is_horizontal {
+                                    b.origin.x.0
+                                } else {
+                                    b.origin.y.0
+                                },
+                                extent: if is_horizontal {
+                                    b.size.width.0
+                                } else {
+                                    b.size.height.0
+                                },
+                                scrolled: true,
+                            };
+                            if is_horizontal {
+                                tracker.top_blades.with(|m| {
+                                    m.insert(layout_key.clone(), frame);
+                                });
+                            } else {
+                                tracker.side_blades.with(|m| {
+                                    m.insert(layout_key.clone(), frame);
+                                });
+                            }
+                        });
+
+                    if is_horizontal {
+                        blade = blade
+                            .min_w(px(148.0))
+                            .max_w(px(200.0))
+                            .h(px(34.0))
+                            .px(px(8.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(led)
+                            .child(
+                                text(move || item.get().label())
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ink::text())
+                                    .truncate()
+                                    .flex_1()
+                                    .min_w(px(0.0)),
+                            )
+                            .child(micro_badge("tty"));
+                    } else {
+                        blade = blade
+                            .w_full()
+                            .h(px(44.0))
+                            .flex_shrink_0()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(led)
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        row()
+                                            .gap(px(4.5))
+                                            .items_center()
+                                            .child(
+                                                text(move || item.get().label())
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ink::text())
+                                                    .truncate()
+                                                    .flex_1()
+                                                    .min_w(px(0.0)),
+                                            )
+                                            .child(micro_badge("tty")),
+                                    )
+                                    .child(
+                                        text(move || slot_status_from_instance(&item.get()).label)
+                                            .font_family(MONO)
+                                            .text_size(px(9.5))
+                                            .text_color(ink::faint()),
+                                    ),
+                            );
+                    }
+                    blade
+                },
+            );
+
+            let discovered_candidates = each(
+                move || store.candidates.get(),
+                |c: &Candidate| c.status.boot_id.clone(),
+                move |c, _| {
+                    let candidate = c.get();
+                    let attach_target = candidate.clone();
+                    let label = format!("alan · {}", candidate.short_id());
+                    let mut chip = view()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(ink::line())
+                        .bg(ink::panel())
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(ink::line_strong()).bg(ink::card()))
+                        .active(|s| s.scale(0.99))
+                        .on_press(move || {
+                            play(Click::Crisp);
+                            store.attach(attach_target.clone());
+                        });
+
+                    if is_horizontal {
+                        chip = chip
+                            .h(px(34.0))
+                            .px(px(8.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(micro_badge("tty"))
+                            .child(small(label).font_weight(FontWeight::MEDIUM))
+                            .child(
+                                text("Attach")
+                                    .font_family(MONO)
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ink::klein()),
+                            );
+                    } else {
+                        chip = chip
+                            .w_full()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
                             .child(
                                 row()
-                                    .child(small(format!("alan · {}", candidate.short_id())))
+                                    .gap(px(5.0))
+                                    .child(small(label).font_weight(FontWeight::MEDIUM))
+                                    .child(micro_badge("tty"))
                                     .child(view().flex_1())
                                     .child(
-                                        caption("Attach")
-                                            .font_weight(FontWeight::MEDIUM)
+                                        text("Attach")
+                                            .font_family(MONO)
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(ink::klein()),
                                     ),
                             )
-                            .child(path(format!("pid {}", candidate.status.pid)))
-                    },
+                            .child(path(format!("pid {}", candidate.status.pid)));
+                    }
+                    chip
+                },
+            );
+
+            let container = if is_horizontal {
+                row().gap(px(6.0)).items_center()
+            } else {
+                column().gap(px(4.0)).w_full()
+            };
+
+            container.child(attached_tty).child(discovered_candidates)
+        },
+    )
+}
+
+fn scratchpad_mini_module(store: Store, is_horizontal: bool) -> View {
+    let tracker = rack_tracker();
+    let has_ephemeral_focus = move || store.focused().is_some_and(|i| i.ephemeral);
+    let has_ephemeral_live = move || {
+        store
+            .instances
+            .with(|list| list.iter().any(|i| i.ephemeral))
+    };
+
+    let led = blade_led(
+        move || {
+            if has_ephemeral_live() {
+                ink::run()
+            } else {
+                ink::faint()
+            }
+        },
+        has_ephemeral_live,
+        move || {
+            let live = has_ephemeral_live();
+            (false, false, live, false)
+        },
+    );
+
+    let mut module = view()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if has_ephemeral_focus() {
+                ink::line_strong()
+            } else {
+                ink::line()
+            }
+        })
+        .bg(move || {
+            if has_ephemeral_focus() {
+                ink::card()
+            } else {
+                ink::well()
+            }
+        })
+        .shadow(field_blade_shadow(false))
+        .cursor_pointer()
+        .hover(|s| s.border_color(ink::line_strong()).bg(ink::card()))
+        .active(|s| s.scale(0.99))
+        .on_press(move || {
+            play(Click::Crisp);
+            store.open_scratchpad();
+        })
+        .on_layout(move |b: &Bounds<Points>| {
+            let frame = BladeFrame {
+                origin: if is_horizontal {
+                    b.origin.x.0
+                } else {
+                    b.origin.y.0
+                },
+                extent: if is_horizontal {
+                    b.size.width.0
+                } else {
+                    b.size.height.0
+                },
+                scrolled: false,
+            };
+            if is_horizontal {
+                tracker.top_blades.with(|m| {
+                    m.insert(SCRATCHPAD_TRACK_KEY.to_string(), frame);
+                });
+            } else {
+                tracker.side_blades.with(|m| {
+                    m.insert(SCRATCHPAD_TRACK_KEY.to_string(), frame);
+                });
+            }
+        });
+
+    if is_horizontal {
+        module = module
+            .h(px(32.0))
+            .px(px(8.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(led)
+            .child(
+                small("Scratchpad")
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink::text()),
+            )
+            .child(path("--ephemeral"));
+    } else {
+        module = module
+            .w_full()
+            .overflow_hidden()
+            .px(px(7.0))
+            .py(px(5.5))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.5))
+            .child(led)
+            .child(
+                text("Scratchpad")
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink::text())
+                    .truncate()
+                    .flex_1()
+                    .min_w(px(0.0)),
+            )
+            .child(
+                text("--ephemeral")
+                    .font_family(MONO)
+                    .tabular_nums()
+                    .text_size(px(9.0))
+                    .text_color(ink::faint())
+                    .flex_shrink_0(),
+            );
+    }
+
+    module
+}
+
+fn bind_folder_trigger(store: Store) -> View {
+    button_sized("+", Tone::Plain, BtnSize::Xs, move || {
+        store.pick_project();
+    })
+    .w(px(24.0))
+    .px(px(0.0))
+    .flex_shrink_0()
+}
+
+/// Form 3: Horizontal 1U Eurorack Project Rack strip across the top of the workbench.
+pub fn render_top_rack(store: Store) -> View {
+    let tracker = rack_tracker();
+    effect(move || {
+        let key = active_rack_key(store);
+        recompute_top_notch(tracker, key.as_deref());
+    });
+
+    let blades_row = row()
+        .gap(px(6.0))
+        .items_center()
+        .child(when(
+            move || {
+                store.projects.with(Vec::is_empty)
+                    && unbound_tty_instances(store).is_empty()
+                    && store.candidates.with(Vec::is_empty)
+            },
+            || {
+                view()
+                    .px(px(6.0))
+                    .child(caption("Bind or open a project folder."))
+            },
+        ))
+        .child(each(
+            move || store.projects.get(),
+            |p: &ProjectRecordDto| p.project_key.clone(),
+            move |item, index| project_blade(store, item, index, true),
+        ))
+        .child(unbound_tty_blades(store, true));
+
+    let blades_scroll = scroll()
+        .horizontal()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(36.0))
+        .scrollbar(ScrollbarSetting::Hidden)
+        .on_layout(move |b: &Bounds<Points>| {
+            let x = b.origin.x.0;
+            let prev = tracker.top_scroll_origin_x.with(|v| {
+                let p = *v;
+                *v = x;
+                p
+            });
+            if (prev - x).abs() > 0.5 {
+                let active = active_rack_key_untracked(store);
+                recompute_top_notch(tracker, active.as_deref());
+            }
+        })
+        .on_scroll(move |ev: &nsh_core::element::ScrollEvent| {
+            let ox = ev.offset.x.0;
+            tracker.top_scroll_offset_x.with(|v| *v = ox);
+            let active = active_rack_key_untracked(store);
+            recompute_top_notch(tracker, active.as_deref());
+        })
+        .child(blades_row);
+
+    let trailing_controls = row()
+        .gap(px(6.0))
+        .items_center()
+        .flex_shrink_0()
+        .child(view().w(px(1.0)).h(px(20.0)).bg(ink::line()))
+        .child(scratchpad_mini_module(store, true))
+        .child(bind_folder_trigger(store));
+
+    let mut rack = view()
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .h(px(TOP_RACK_H))
+        .px(px(10.0))
+        .bg(ink::sidebar())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            if w > 0.0 {
+                tracker.top_rack_width.with(|v| *v = w);
+                let active = active_rack_key_untracked(store);
+                recompute_top_notch(tracker, active.as_deref());
+            }
+        });
+
+    if is_field() {
+        rack = rack.child(desk::panel_layer()).child(rack_screw_pair(true));
+    }
+
+    rack = rack.child(blades_scroll).child(trailing_controls);
+
+    if is_field() {
+        rack = rack.child(rack_screw_pair(true));
+    }
+
+    rack
+}
+
+/// Form 4: Fixed vertical 1U Project Rack in the Left Rail (`220px` wide; slots never indent or jump).
+pub fn render_side_rack(store: Store) -> View {
+    let tracker = rack_tracker();
+    effect(move || {
+        let key = active_rack_key(store);
+        recompute_side_notch(tracker, key.as_deref());
+    });
+
+    let header = row()
+        .px(px(6.0))
+        .pt(px(2.0))
+        .items_center()
+        .gap(px(6.0))
+        .child(section("Project Rack"))
+        .child(view().flex_1())
+        .child(rack_screw_pair(false))
+        .child(bind_folder_trigger(store));
+
+    let blades_col = column()
+        .gap(px(4.0))
+        .pb(px(6.0))
+        .child(when(
+            move || {
+                store.projects.with(Vec::is_empty)
+                    && unbound_tty_instances(store).is_empty()
+                    && store.candidates.with(Vec::is_empty)
+            },
+            || {
+                view()
+                    .px(px(6.0))
+                    .py(px(6.0))
+                    .child(caption("Bind or open a project folder."))
+            },
+        ))
+        .child(each(
+            move || store.projects.get(),
+            |p: &ProjectRecordDto| p.project_key.clone(),
+            move |item, index| project_blade(store, item, index, false),
+        ))
+        .child(unbound_tty_blades(store, false));
+
+    let blades_scroll = scroll()
+        .flex_1()
+        .min_h(px(0.0))
+        .on_layout(move |b: &Bounds<Points>| {
+            let y = b.origin.y.0;
+            let prev = tracker.side_scroll_origin_y.with(|v| {
+                let p = *v;
+                *v = y;
+                p
+            });
+            if (prev - y).abs() > 0.5 {
+                let active = active_rack_key_untracked(store);
+                recompute_side_notch(tracker, active.as_deref());
+            }
+        })
+        .on_scroll(move |ev: &nsh_core::element::ScrollEvent| {
+            let oy = ev.offset.y.0;
+            tracker.side_scroll_offset_y.with(|v| *v = oy);
+            let active = active_rack_key_untracked(store);
+            recompute_side_notch(tracker, active.as_deref());
+        })
+        .child(blades_col);
+
+    let footer = column()
+        .gap(px(6.0))
+        .child(divider_h_inset())
+        .child(
+            row()
+                .gap(px(6.0))
+                .items_center()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(scratchpad_mini_module(store, false)),
+                )
+                .child(bind_folder_trigger(store)),
+        )
+        .child(when(is_field, move || {
+            row()
+                .px(px(4.0))
+                .child(hardware::rack_screw(6.0))
+                .child(view().flex_1())
+                .child(hardware::rack_screw(6.0))
+        }));
+
+    let mut rail = column()
+        .relative()
+        .overflow_hidden()
+        .w(px(SIDE_RACK_W))
+        .h_full()
+        .flex_shrink(0.0)
+        .gap(px(8.0))
+        .px(px(8.0))
+        .pt(px(10.0))
+        .pb(px(8.0))
+        .bg(ink::sidebar())
+        .on_layout(move |b: &Bounds<Points>| {
+            let h = b.size.height.0;
+            if h > 0.0 {
+                tracker.side_rack_height.with(|v| *v = h);
+                let active = active_rack_key_untracked(store);
+                recompute_side_notch(tracker, active.as_deref());
+            }
+        });
+
+    if is_field() {
+        rail = rail.child(desk::panel_layer());
+    }
+
+    rail.child(header).child(blades_scroll).child(footer)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CartridgeKind {
+    Root {
+        live_key: Option<String>,
+        agent_path: String,
+        project_key: Option<String>,
+    },
+    Workstream {
+        project_key: String,
+        persistence: String,
+        has_cron: bool,
+    },
+    Process {
+        live_key: String,
+        agent_path: String,
+        pid: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BayCartridgeItem {
+    key: String,
+    title: String,
+    avatar_seed: String,
+    avatar_role: AvatarRole,
+    avatar_state: &'static str,
+    status_label: &'static str,
+    led: LedKind,
+    is_focused: bool,
+    isolation_tag: Option<String>,
+    git_worktree_fallback: bool,
+    kind: CartridgeKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BaySummary {
+    header_title: String,
+    led: LedKind,
+    ws_count: usize,
+    proc_count: usize,
+    has_project: bool,
+}
+
+fn bay_summary(store: Store) -> BaySummary {
+    if let Some(p) = store.focused_project() {
+        let slot_idx = store
+            .projects
+            .with(|ps| ps.iter().position(|x| x.project_key == p.project_key));
+        let st = project_slot_status(store, &p);
+        let ws_count = p.streams.iter().filter(|s| s.state != "archived").count();
+        let proc_count = store
+            .instance_for_project(&p)
+            .map(|i| {
+                i.snap
+                    .processes
+                    .iter()
+                    .filter(|pr| pr.agent_path != i.snap.root_agent)
+                    .count()
+            })
+            .unwrap_or(0);
+        return BaySummary {
+            header_title: format_bay_title(&p.display_name(), slot_idx),
+            led: st.led,
+            ws_count,
+            proc_count,
+            has_project: true,
+        };
+    }
+
+    if let Some(inst) = store.focused() {
+        let st = slot_status_from_instance(&inst);
+        let proc_count = inst
+            .snap
+            .processes
+            .iter()
+            .filter(|pr| pr.agent_path != inst.snap.root_agent)
+            .count();
+        let name = if inst.ephemeral {
+            "Scratchpad".to_string()
+        } else {
+            inst.label()
+        };
+        return BaySummary {
+            header_title: format_bay_title(&name, None),
+            led: st.led,
+            ws_count: 0,
+            proc_count,
+            has_project: false,
+        };
+    }
+
+    BaySummary {
+        header_title: "PROJECT · BAY".to_string(),
+        led: LedKind::Idle,
+        ws_count: 0,
+        proc_count: 0,
+        has_project: false,
+    }
+}
+
+fn build_bay_cartridges_for_project(
+    p: &ProjectRecordDto,
+    inst_opt: Option<&Instance>,
+    focused_key: Option<&str>,
+    focused_agent: Option<&str>,
+    is_starting: bool,
+) -> Vec<BayCartridgeItem> {
+    let mut out = Vec::new();
+    let live_key = inst_opt.map(|i| i.key().to_string());
+    let root_agent = inst_opt
+        .map(|i| {
+            if i.snap.root_agent.is_empty() {
+                "/agent/root".to_string()
+            } else {
+                i.snap.root_agent.clone()
+            }
+        })
+        .unwrap_or_else(|| "/agent/root".to_string());
+
+    let root_status = if is_starting {
+        SlotStatus {
+            label: "starting…",
+            avatar_state: "attaching",
+            led: LedKind::Starting,
+            is_yield: false,
+            is_starting: true,
+            is_running: false,
+            is_error: false,
+            is_tty: false,
+            pid_badge: None,
+        }
+    } else if let Some(inst) = inst_opt {
+        slot_status_from_instance(inst)
+    } else if p.counts.paused_error > 0 {
+        SlotStatus {
+            label: "error",
+            avatar_state: "paused_error",
+            led: LedKind::Error,
+            is_yield: false,
+            is_starting: false,
+            is_running: false,
+            is_error: true,
+            is_tty: false,
+            pid_badge: None,
+        }
+    } else {
+        SlotStatus {
+            label: "idle",
+            avatar_state: "idle",
+            led: LedKind::Idle,
+            is_yield: false,
+            is_starting: false,
+            is_running: false,
+            is_error: false,
+            is_tty: false,
+            pid_badge: None,
+        }
+    };
+
+    let root_focused = match (&live_key, focused_key, focused_agent) {
+        (Some(k), Some(fk), Some(fa)) => k == fk && fa == root_agent,
+        (None, _, _) => true,
+        _ => false,
+    };
+
+    out.push(BayCartridgeItem {
+        key: format!("root:{}", p.project_key),
+        title: "Root".to_string(),
+        avatar_seed: format!("root:{}", p.project_key),
+        avatar_role: AvatarRole::Root,
+        avatar_state: root_status.avatar_state,
+        status_label: root_status.label,
+        led: root_status.led,
+        is_focused: root_focused,
+        isolation_tag: None,
+        git_worktree_fallback: false,
+        kind: CartridgeKind::Root {
+            live_key: live_key.clone(),
+            agent_path: root_agent.clone(),
+            project_key: Some(p.project_key.clone()),
+        },
+    });
+
+    let branches = inst_opt.map(|i| i.snap.branches.as_slice()).unwrap_or(&[]);
+    for ws in p.streams.iter().filter(|s| s.state != "archived") {
+        let (iso_tag, git_fallback) = workstream_isolation_badge(ws, branches);
+        let persistence = match ws.persistence.as_str() {
+            "one_off" | "one-off" => "one-off",
+            _ => "persistent",
+        }
+        .to_string();
+        out.push(BayCartridgeItem {
+            key: format!("ws:{}:{}", p.project_key, ws.name),
+            title: ws.name.clone(),
+            avatar_seed: ws.name.clone(),
+            avatar_role: AvatarRole::Worker,
+            avatar_state: normalize_avatar_state(&ws.state),
+            status_label: normalize_proc_label(&ws.state),
+            led: led_kind_from_proc(&ws.state),
+            is_focused: false,
+            isolation_tag: Some(iso_tag),
+            git_worktree_fallback: git_fallback,
+            kind: CartridgeKind::Workstream {
+                project_key: p.project_key.clone(),
+                persistence,
+                has_cron: ws.cron_binding.is_some(),
+            },
+        });
+    }
+
+    if let (Some(inst), Some(k)) = (inst_opt, live_key) {
+        for pr in inst
+            .snap
+            .processes
+            .iter()
+            .filter(|pr| pr.agent_path != root_agent)
+        {
+            let (iso_tag, git_fallback) = process_isolation_badge(&pr.isolation);
+            let proc_focused = focused_key == Some(k.as_str())
+                && focused_agent.is_some_and(|fa| fa == pr.agent_path);
+            let title = if !pr.title.trim().is_empty() {
+                format!("{} · #{}", pr.title.trim(), pr.pid)
+            } else if pr.agent_path.trim().is_empty() {
+                format!("Process #{}", pr.pid)
+            } else {
+                let tail = pr.agent_path.rsplit('/').next().unwrap_or(&pr.agent_path);
+                format!("Proc {tail} · #{}", pr.pid)
+            };
+            out.push(BayCartridgeItem {
+                key: format!("proc:{k}:{}", pr.agent_path),
+                title,
+                avatar_seed: pr.agent_path.clone(),
+                avatar_role: AvatarRole::Worker,
+                avatar_state: normalize_avatar_state(&pr.status),
+                status_label: normalize_proc_label(&pr.status),
+                led: led_kind_from_proc(&pr.status),
+                is_focused: proc_focused,
+                isolation_tag: Some(iso_tag),
+                git_worktree_fallback: git_fallback,
+                kind: CartridgeKind::Process {
+                    live_key: k.clone(),
+                    agent_path: pr.agent_path.clone(),
+                    pid: pr.pid,
+                },
+            });
+        }
+    }
+
+    out
+}
+
+fn bay_cartridges(store: Store) -> Vec<BayCartridgeItem> {
+    let focused_inst = store.focused();
+    let focused_key = focused_inst.as_ref().map(|i| i.key().to_string());
+    let focused_agent = focused_inst.as_ref().map(Instance::agent_path);
+
+    if let Some(p) = store.focused_project() {
+        let inst_opt = store.instance_for_project(&p);
+        let starting = store.is_starting_project(&p.canonical_root_path);
+        return build_bay_cartridges_for_project(
+            &p,
+            inst_opt.as_ref(),
+            focused_key.as_deref(),
+            focused_agent.as_deref(),
+            starting,
+        );
+    }
+
+    if let Some(inst) = focused_inst {
+        let mut out = Vec::new();
+        let k = inst.key().to_string();
+        let root_agent = if inst.snap.root_agent.is_empty() {
+            "/agent/root".to_string()
+        } else {
+            inst.snap.root_agent.clone()
+        };
+        let st = slot_status_from_instance(&inst);
+        let root_focused = inst.agent_path() == root_agent;
+        out.push(BayCartridgeItem {
+            key: format!("root:{k}"),
+            title: "Root".to_string(),
+            avatar_seed: format!("root:{k}"),
+            avatar_role: AvatarRole::Root,
+            avatar_state: st.avatar_state,
+            status_label: st.label,
+            led: st.led,
+            is_focused: root_focused,
+            isolation_tag: None,
+            git_worktree_fallback: false,
+            kind: CartridgeKind::Root {
+                live_key: Some(k.clone()),
+                agent_path: root_agent.clone(),
+                project_key: None,
+            },
+        });
+        for pr in inst
+            .snap
+            .processes
+            .iter()
+            .filter(|pr| pr.agent_path != root_agent)
+        {
+            let (iso_tag, git_fallback) = process_isolation_badge(&pr.isolation);
+            let proc_focused = inst.agent_path() == pr.agent_path;
+            let title = if !pr.title.trim().is_empty() {
+                format!("{} · #{}", pr.title.trim(), pr.pid)
+            } else {
+                let tail = pr.agent_path.rsplit('/').next().unwrap_or(&pr.agent_path);
+                format!("Proc {tail} · #{}", pr.pid)
+            };
+            out.push(BayCartridgeItem {
+                key: format!("proc:{k}:{}", pr.agent_path),
+                title,
+                avatar_seed: pr.agent_path.clone(),
+                avatar_role: AvatarRole::Worker,
+                avatar_state: normalize_avatar_state(&pr.status),
+                status_label: normalize_proc_label(&pr.status),
+                led: led_kind_from_proc(&pr.status),
+                is_focused: proc_focused,
+                isolation_tag: Some(iso_tag),
+                git_worktree_fallback: git_fallback,
+                kind: CartridgeKind::Process {
+                    live_key: k.clone(),
+                    agent_path: pr.agent_path.clone(),
+                    pid: pr.pid,
+                },
+            });
+        }
+        return out;
+    }
+
+    Vec::new()
+}
+
+fn bay_header(store: Store, bay: BayPalette, compact_subline: bool) -> View {
+    let summary = move || bay_summary(store);
+    let led = view().flex_shrink_0().child(each(
+        move || vec![summary().led],
+        |k: &LedKind| *k as u8,
+        move |k_sig, _| {
+            let k = k_sig.get();
+            hardware::rack_led(led_color_for_kind(k, true), k != LedKind::Idle, 8.5)
+        },
+    ));
+
+    let pin_btn = view()
+        .h(px(21.0))
+        .px(px(7.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(move || {
+            if store.rack_bay_pinned.get() {
+                bay.focus_rim
+            } else {
+                bay.line
+            }
+        })
+        .bg(move || {
+            if store.rack_bay_pinned.get() {
+                bay.card_active
+            } else {
+                bay.well_bg
+            }
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(|s| s.border_color(bay.line_strong).bg(bay.card_hover))
+        .active(|s| s.scale(0.97))
+        .on_press(move || store.toggle_rack_bay_pin())
+        .child(
+            apply_font(
+                text(move || {
+                    if store.rack_bay_pinned.get() {
+                        "Pinned"
+                    } else {
+                        "Pin"
+                    }
+                }),
+                chrome_font(),
+            )
+            .text_size(px(10.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || {
+                if store.rack_bay_pinned.get() {
+                    bay.focus_rim
+                } else {
+                    bay.fg_muted
+                }
+            }),
+        );
+
+    let close_btn = view()
+        .w(px(21.0))
+        .h(px(21.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(bay.line)
+        .bg(bay.well_bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(|s| s.border_color(bay.line_strong).bg(bay.card_hover))
+        .active(|s| s.scale(0.96))
+        .on_press(move || {
+            play(Click::Soft);
+            store.close_rack_bay();
+        })
+        .child(
+            text("×")
+                .font_family(MONO)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(bay.fg_muted),
+        );
+
+    let counts_text = move || {
+        let s = summary();
+        format!("{} WS · {} PROC", s.ws_count, s.proc_count)
+    };
+
+    let title_text = apply_font(text(move || summary().header_title), chrome_font())
+        .tabular_nums()
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .letter_spacing(px(0.6))
+        .text_color(bay.fg)
+        .truncate()
+        .flex_1()
+        .min_w(px(0.0));
+
+    let counts_label = text(counts_text)
+        .font_family(MONO)
+        .tabular_nums()
+        .text_size(px(9.5))
+        .text_color(bay.fg_faint)
+        .flex_shrink_0();
+
+    if compact_subline {
+        column()
+            .w_full()
+            .gap(px(2.0))
+            .child(
+                row()
+                    .w_full()
+                    .gap(px(6.0))
+                    .items_center()
+                    .child(led)
+                    .child(title_text)
+                    .child(pin_btn)
+                    .child(close_btn),
+            )
+            .child(view().pl(px(14.5)).child(counts_label))
+    } else {
+        row()
+            .w_full()
+            .gap(px(8.0))
+            .items_center()
+            .child(led)
+            .child(title_text)
+            .child(counts_label)
+            .child(pin_btn)
+            .child(close_btn)
+    }
+}
+
+fn bay_cartridge(
+    store: Store,
+    bay: BayPalette,
+    item: ReadSignal<BayCartridgeItem>,
+    card_width: Option<f32>,
+) -> View {
+    let initial = item.get();
+    let is_root = matches!(initial.kind, CartridgeKind::Root { .. });
+    let av_seed = initial.avatar_seed.clone();
+    let av_role = initial.avatar_role;
+
+    let avatar_view = avatar::agent_avatar(
+        av_seed,
+        av_role,
+        move || item.get().avatar_state.to_string(),
+        22.0,
+    );
+
+    let avatar_slot = if is_root {
+        view()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(move || {
+                if item.get().is_focused {
+                    bay.focus_rim
+                } else {
+                    bay.root_ring
+                }
+            })
+            .bg(bay.well_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(avatar_view)
+    } else {
+        view()
+            .w(px(26.0))
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(avatar_view)
+    };
+
+    let led = view().flex_shrink_0().child(each(
+        move || vec![item.get().led],
+        |k: &LedKind| *k as u8,
+        move |k_sig, _| {
+            let k = k_sig.get();
+            hardware::rack_led(led_color_for_kind(k, true), k != LedKind::Idle, 8.0)
+        },
+    ));
+
+    let line1 = row()
+        .gap(px(5.0))
+        .items_start()
+        .child(
+            text(move || item.get().title)
+                .text_size(px(12.0))
+                .line_height(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(bay.fg)
+                .number_of_lines(2u32)
+                .text_overflow(EllipsizeMode::Tail)
+                .flex_1()
+                .min_w(px(0.0)),
+        )
+        .child(when(
+            move || matches!(item.get().kind, CartridgeKind::Root { .. }),
+            move || bay_micro_tag(bay, "CTRL", true),
+        ))
+        .child(view().pt(px(2.5)).child(led));
+
+    let line2 = row()
+        .gap(px(5.0))
+        .items_center()
+        .child(
+            text(move || item.get().status_label)
+                .font_family(MONO)
+                .text_size(px(10.0))
+                .text_color(move || {
+                    let st = item.get();
+                    match st.led {
+                        LedKind::Idle => bay.fg_muted,
+                        other => led_color_for_kind(other, true),
+                    }
+                }),
+        )
+        .child(when(
+            move || matches!(item.get().kind, CartridgeKind::Root { .. }),
+            move || {
+                text(move || match item.get().kind {
+                    CartridgeKind::Root {
+                        live_key: Some(_), ..
+                    } => "/agent/root",
+                    _ => "lazy-boot",
+                })
+                .font_family(MONO)
+                .text_size(px(9.5))
+                .text_color(bay.fg_faint)
+            },
+        ))
+        .child(when(
+            move || matches!(item.get().kind, CartridgeKind::Workstream { .. }),
+            move || {
+                text(move || match item.get().kind {
+                    CartridgeKind::Workstream { persistence, .. } => persistence,
+                    _ => String::new(),
+                })
+                .font_family(MONO)
+                .text_size(px(9.5))
+                .text_color(bay.fg_faint)
+            },
+        ))
+        .child(when(
+            move || {
+                matches!(
+                    item.get().kind,
+                    CartridgeKind::Workstream { has_cron: true, .. }
+                )
+            },
+            move || bay_micro_tag(bay, "cron", false),
+        ))
+        .child(when(
+            move || matches!(item.get().kind, CartridgeKind::Process { .. }),
+            move || {
+                text(move || match item.get().kind {
+                    CartridgeKind::Process { pid, .. } => format!("#{pid}"),
+                    _ => String::new(),
+                })
+                .font_family(MONO)
+                .tabular_nums()
+                .text_size(px(9.5))
+                .text_color(bay.fg_faint)
+            },
+        ))
+        .child(view().flex_1())
+        .child(when(
+            move || item.get().isolation_tag.is_some(),
+            move || {
+                bay_micro_tag(
+                    bay,
+                    move || item.get().isolation_tag.unwrap_or_default(),
+                    false,
                 )
             },
         ))
+        .child(when(
+            move || item.get().git_worktree_fallback,
+            move || bay_micro_tag(bay, "git-worktree", false),
+        ));
+
+    let mut card_view = view()
+        .min_h(px(54.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if item.get().is_focused {
+                bay.focus_rim
+            } else {
+                bay.line
+            }
+        })
+        .bg(move || {
+            if item.get().is_focused {
+                bay.card_active
+            } else {
+                bay.card_bg
+            }
+        })
+        .shadow(bay_card_shadow(false))
+        .cursor_pointer()
+        .transition_colors()
+        .duration(100.0)
+        .ease_in_out()
+        .hover(move |s| s.border_color(bay.line_strong).bg(bay.card_hover))
+        .active(|s| s.scale(0.99))
+        .on_press(move || {
+            play(Click::Crisp);
+            match item.get().kind {
+                CartridgeKind::Root {
+                    live_key: Some(k),
+                    agent_path,
+                    ..
+                } => {
+                    store.focus_agent_from_bay(&k, agent_path);
+                }
+                CartridgeKind::Root {
+                    live_key: None,
+                    project_key: Some(pk),
+                    ..
+                } => {
+                    store.select_project(&pk);
+                    if !store.rack_bay_pinned.get_untracked() {
+                        store.close_rack_bay();
+                    }
+                }
+                CartridgeKind::Workstream { project_key, .. } => {
+                    store.select_project(&project_key);
+                    if !store.rack_bay_pinned.get_untracked() {
+                        store.close_rack_bay();
+                    }
+                }
+                CartridgeKind::Process {
+                    live_key,
+                    agent_path,
+                    ..
+                } => {
+                    store.focus_agent_from_bay(&live_key, agent_path);
+                }
+                CartridgeKind::Root {
+                    live_key: None,
+                    project_key: None,
+                    ..
+                } => {}
+            }
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(avatar_slot)
+        .child(
+            column()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(4.0))
+                .child(line1)
+                .child(line2),
+        );
+
+    if let Some(w) = card_width {
+        card_view = card_view.w(px(w)).flex_shrink_0();
+    } else {
+        card_view = card_view.w_full();
+    }
+
+    card_view
+}
+
+fn new_workstream_cartridge(store: Store, bay: BayPalette, card_width: Option<f32>) -> View {
+    let mut trigger = view()
+        .min_h(px(54.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_dashed()
+        .border_color(move || {
+            if store.workstream_form_open.get() {
+                bay.focus_rim
+            } else {
+                bay.line_strong
+            }
+        })
+        .bg(move || {
+            if store.workstream_form_open.get() {
+                bay.card_active
+            } else {
+                ink::clear()
+            }
+        })
+        .cursor_pointer()
+        .hover(move |s| s.border_color(bay.fg_muted).bg(bay.card_hover))
+        .active(|s| s.scale(0.99))
+        .on_press(move || {
+            play(Click::Toggle);
+            store.workstream_form_open.update(|open| *open = !*open);
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            view()
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(bay.line_strong)
+                .bg(bay.well_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    text("+")
+                        .font_family(MONO)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(bay.fg),
+                ),
+        )
+        .child(
+            column()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    text("+ New")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(bay.fg),
+                )
+                .child(
+                    text("Add workstream")
+                        .font_family(MONO)
+                        .text_size(px(9.5))
+                        .text_color(bay.fg_faint),
+                ),
+        );
+
+    if let Some(w) = card_width {
+        trigger = trigger.w(px(w)).flex_shrink_0();
+    } else {
+        trigger = trigger.w_full();
+    }
+
+    trigger
+}
+
+fn bay_segment_bar(bay: BayPalette) -> View {
+    view()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .h(px(25.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(bay.line)
+        .bg(bay.well_bg)
+}
+
+fn bay_segment(
+    bay: BayPalette,
+    label: &'static str,
+    active: impl Fn() -> bool + 'static,
+    action: impl Fn() + 'static,
+    compact: bool,
+) -> View {
+    let active_bg = std::rc::Rc::new(active);
+    let active_text = active_bg.clone();
+    view()
+        .h(px(19.0))
+        .px(px(if compact { 6.5 } else { 8.0 }))
+        .rounded(px(3.5))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(move || {
+            if active_bg() {
+                bay.card_hover
+            } else {
+                ink::clear()
+            }
+        })
+        .hover(move |s| s.bg(bay.card_bg))
+        .on_press(move || {
+            play(Click::Toggle);
+            action();
+        })
+        .child(
+            apply_font(text(label), chrome_font())
+                .text_size(px(if compact { 9.5 } else { 10.5 }))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || if active_text() { bay.fg } else { bay.fg_muted }),
+        )
+}
+
+fn bay_input_box(
+    bay: BayPalette,
+    placeholder: &'static str,
+    value: Signal<String>,
+    on_submit: impl Fn() + 'static,
+    on_escape: impl Fn() + 'static,
+) -> View {
+    view()
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(bay.line)
+        .bg(bay.well_bg)
+        .flex()
+        .items_center()
+        .child(
+            input()
+                .w_full()
+                .text_size(px(11.5))
+                .text_color(bay.fg)
+                .placeholder(placeholder)
+                .placeholder_color(bay.fg_faint)
+                .caret_color(bay.focus_rim)
+                .value(move || value.get())
+                .on_change(move |v: &str| value.set(v.to_string()))
+                .on_key_press(move |key: &str| {
+                    if key == "Escape" {
+                        on_escape();
+                    }
+                })
+                .on_submit(move |_: &str| on_submit()),
+        )
+}
+
+fn workstream_creation_form(store: Store, bay: BayPalette, single_row: bool) -> View {
+    let form = workstream_form_state();
+
+    let submit_ws = move || {
+        if store.cli_busy.get_untracked() {
+            return;
+        }
+        let Some(p) = store.focused_project() else {
+            return;
+        };
+        let name = form.name.get_untracked();
+        let scope = form.scope.get_untracked();
+        if name.trim().is_empty() || scope.trim().is_empty() {
+            store
+                .toast
+                .set(Some(("Enter workstream name and scope".into(), false)));
+            return;
+        }
+        play(Click::Confirm);
+        let submitted_name = name.clone();
+        let submitted_scope = scope.clone();
+        store.create_workstream(
+            p.canonical_root_path,
+            name,
+            scope,
+            form.persistence.get_untracked().to_string(),
+            form.write_mode.get_untracked().to_string(),
+            move || {
+                if form.name.get_untracked() == submitted_name {
+                    form.name.set(String::new());
+                }
+                if form.scope.get_untracked() == submitted_scope {
+                    form.scope.set(String::new());
+                }
+            },
+        );
+    };
+
+    let close_form = move || store.workstream_form_open.set(false);
+
+    let persist_bar = bay_segment_bar(bay)
+        .child(bay_segment(
+            bay,
+            "Persistent",
+            move || form.persistence.get() == "persistent",
+            move || form.persistence.set("persistent"),
+            !single_row,
+        ))
+        .child(bay_segment(
+            bay,
+            "One-off",
+            move || form.persistence.get() == "one-off",
+            move || form.persistence.set("one-off"),
+            !single_row,
+        ));
+
+    let isolation_bar = bay_segment_bar(bay)
+        .child(bay_segment(
+            bay,
+            "Read-Only",
+            move || form.write_mode.get() == "read-only",
+            move || form.write_mode.set("read-only"),
+            !single_row,
+        ))
+        .child(bay_segment(
+            bay,
+            "Shared",
+            move || form.write_mode.get() == "shared-queue",
+            move || form.write_mode.set("shared-queue"),
+            !single_row,
+        ))
+        .child(bay_segment(
+            bay,
+            "Isolated (CoW)",
+            move || form.write_mode.get() == "worktree",
+            move || form.write_mode.set("worktree"),
+            !single_row,
+        ));
+
+    let create_btn = view()
+        .h(px(25.0))
+        .px(px(10.0))
+        .rounded(px(4.5))
+        .bg(bay.primary_bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.92))
+        .active(|s| s.scale(0.97))
+        .on_press(submit_ws)
+        .child(
+            apply_font(text("Create"), chrome_font())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(bay.primary_fg),
+        );
+
+    let cancel_btn = view()
+        .h(px(25.0))
+        .px(px(7.0))
+        .rounded(px(4.5))
+        .border_1()
+        .border_color(bay.line)
+        .bg(bay.well_bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.border_color(bay.line_strong).bg(bay.card_hover))
+        .active(|s| s.scale(0.97))
+        .on_press(move || {
+            play(Click::Soft);
+            close_form();
+        })
+        .child(
+            text("×")
+                .font_family(MONO)
+                .text_size(px(11.5))
+                .text_color(bay.fg_muted),
+        );
+
+    let name_box = bay_input_box(
+        bay,
+        "name (e.g. api-refactor)",
+        form.name,
+        submit_ws,
+        close_form,
+    );
+    let scope_box = bay_input_box(
+        bay,
+        "scope or goal summary",
+        form.scope,
+        submit_ws,
+        close_form,
+    );
+
+    if single_row {
+        view()
+            .w_full()
+            .pt(px(8.0))
+            .border_t_1()
+            .border_t_color(bay.line)
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(name_box.w(px(155.0)))
+            .child(scope_box.flex_1().min_w(px(170.0)))
+            .child(persist_bar)
+            .child(isolation_bar)
+            .child(create_btn)
+            .child(cancel_btn)
+    } else {
+        column()
+            .w_full()
+            .pt(px(8.0))
+            .border_t_1()
+            .border_t_color(bay.line)
+            .gap(px(6.0))
+            .child(name_box.w_full())
+            .child(scope_box.w_full())
+            .child(row().gap(px(6.0)).child(persist_bar))
+            .child(isolation_bar)
+            .child(
+                row()
+                    .gap(px(6.0))
+                    .child(view().flex_1())
+                    .child(cancel_btn)
+                    .child(create_btn),
+            )
+    }
+}
+
+/// Form 3: Full-width split-drawer recessed bay beneath `render_top_rack`.
+pub fn render_top_bay(store: Store) -> View {
+    let tracker = rack_tracker();
+    let bay = bay_palette();
+
+    let notch = when(
+        move || active_rack_key(store).is_some(),
+        move || {
+            view()
+                .absolute()
+                .top(px(-NOTCH_UP_H + 1.0))
+                .left(move || px((tracker.top_notch_x.get() - NOTCH_UP_W * 0.5).max(12.0)))
+                .child(hardware::rack_notch_up(
+                    NOTCH_UP_W, NOTCH_UP_H, bay.bay_bg, bay.rim,
+                ))
+        },
+    );
+
+    let cards_scroll_section = when(
+        move || store.focused_project().is_some() || store.focused().is_some(),
+        move || {
+            let cards_grid = view()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(each(
+                    move || bay_cartridges(store),
+                    |c: &BayCartridgeItem| c.key.clone(),
+                    move |item, _| bay_cartridge(store, bay, item, Some(TOP_CARTRIDGE_W)),
+                ))
+                .child(when(
+                    move || store.focused_project().is_some(),
+                    move || new_workstream_cartridge(store, bay, Some(TOP_CARTRIDGE_W)),
+                ));
+
+            scroll()
+                .w_full()
+                .max_h(px(TOP_BAY_GRID_MAX_H))
+                .child(cards_grid)
+        },
+    );
+
+    let empty_hint = when(
+        move || store.focused_project().is_none() && store.focused().is_none(),
+        move || {
+            view().py(px(8.0)).child(
+                text("Select a project blade to inspect Root, Workstreams, and Processes.")
+                    .text_size(px(11.5))
+                    .text_color(bay.fg_muted),
+            )
+        },
+    );
+
+    let form_row = when(
+        move || store.workstream_form_open.get() && store.focused_project().is_some(),
+        move || workstream_creation_form(store, bay, true),
+    );
+
+    let mut inner_surface = view()
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .bg(bay.bay_bg)
+        .shadow(bay_recessed_shadow(true));
+
+    if is_field() {
+        inner_surface = inner_surface.child(hardware::bay_perforated_backdrop());
+    }
+
+    inner_surface = inner_surface.child(
+        column()
+            .relative()
+            .w_full()
+            .px(px(16.0))
+            .py(px(10.0))
+            .gap(px(10.0))
+            .child(bay_header(store, bay, false))
+            .child(empty_hint)
+            .child(cards_scroll_section)
+            .child(form_row),
+    );
+
+    view().relative().w_full().child(inner_surface).child(notch)
+}
+
+/// Form 4: Rightward pull-out tall vertical recessed chassis bay beside `render_side_rack`.
+pub fn render_side_bay(store: Store) -> View {
+    let tracker = rack_tracker();
+    let bay = bay_palette();
+
+    let notch = when(
+        move || active_rack_key(store).is_some(),
+        move || {
+            view()
+                .absolute()
+                .left(px(-NOTCH_LEFT_W + 1.0))
+                .top(move || px((tracker.side_notch_y.get() - NOTCH_LEFT_H * 0.5).max(12.0)))
+                .child(hardware::rack_notch_left(
+                    NOTCH_LEFT_W,
+                    NOTCH_LEFT_H,
+                    bay.bay_bg,
+                    bay.rim,
+                ))
+        },
+    );
+
+    let cards_scroll_section = when(
+        move || store.focused_project().is_some() || store.focused().is_some(),
+        move || {
+            let cards_list = column()
+                .w_full()
+                .gap(px(6.0))
+                .pb(px(4.0))
+                .child(each(
+                    move || bay_cartridges(store),
+                    |c: &BayCartridgeItem| c.key.clone(),
+                    move |item, _| bay_cartridge(store, bay, item, None),
+                ))
+                .child(when(
+                    move || store.focused_project().is_some(),
+                    move || new_workstream_cartridge(store, bay, None),
+                ));
+
+            scroll().flex_1().min_h(px(0.0)).child(cards_list)
+        },
+    );
+
+    let empty_hint = when(
+        move || store.focused_project().is_none() && store.focused().is_none(),
+        move || {
+            view().py(px(8.0)).child(
+                text("Select a project blade to inspect Root, Workstreams, and Processes.")
+                    .text_size(px(11.5))
+                    .text_color(bay.fg_muted),
+            )
+        },
+    );
+
+    let form_footer = when(
+        move || store.workstream_form_open.get() && store.focused_project().is_some(),
+        move || workstream_creation_form(store, bay, false),
+    );
+
+    let mut inner_surface = view()
+        .relative()
+        .overflow_hidden()
+        .w_full()
+        .h_full()
+        .bg(bay.bay_bg)
+        .shadow(bay_recessed_shadow(false));
+
+    if is_field() {
+        inner_surface = inner_surface.child(hardware::bay_perforated_backdrop());
+    }
+
+    inner_surface = inner_surface.child(
+        column()
+            .relative()
+            .w_full()
+            .h_full()
+            .p(px(12.0))
+            .gap(px(10.0))
+            .child(bay_header(store, bay, true))
+            .child(empty_hint)
+            .child(cards_scroll_section)
+            .child(form_footer),
+    );
+
+    view()
+        .relative()
+        .w(px(SIDE_BAY_W))
+        .h_full()
+        .flex_shrink(0.0)
+        .child(inner_surface)
+        .child(notch)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::cli_bridge::{CronStreamPolicyDto, ProjectCountsDto};
+    use crate::client::Snapshot;
+    use crate::discovery::HostStatus;
+    use crate::model::{Activity, PendingRequest, ProcessNode};
+    use crate::state::Link;
+
+    fn test_instance(
+        managed: bool,
+        ephemeral: bool,
+        activity: Activity,
+        requests: usize,
+    ) -> Instance {
+        let mut snap = Snapshot {
+            root_agent: "/agent/1".into(),
+            agent: "/agent/1".into(),
+            activity,
+            ..Snapshot::default()
+        };
+        for n in 0..requests {
+            snap.requests.push(PendingRequest::from_files(
+                &format!("r{n}"),
+                "confirmation",
+                "Allow?",
+                "{}",
+            ));
+        }
+        Instance {
+            candidate: Candidate {
+                runtime_dir: "/tmp/alan-test".into(),
+                status: HostStatus {
+                    version: 2,
+                    local_attachment_protocol_version: 4,
+                    boot_id: "boot-1".into(),
+                    pid: 1,
+                    readiness: "ready".into(),
+                    socket: "/tmp/alan-test/Alan OS/namespace.ap.sock".into(),
+                },
+            },
+            agent: Some("/agent/1".into()),
+            focus_epoch: 0,
+            link: Link::Live,
+            snap,
+            live: String::new(),
+            output_watermark: 0,
+            managed,
+            ephemeral,
+            project_name: Some("alan".into()),
+            project_dir: None,
+            posture: String::new(),
+        }
+    }
+
+    fn test_project(streams: Vec<WorkstreamDto>) -> ProjectRecordDto {
+        ProjectRecordDto {
+            project_key: "proj_alan".into(),
+            canonical_root_path: PathBuf::from("/tmp/alan"),
+            grant_ref: Some("alan".into()),
+            counts: ProjectCountsDto::default(),
+            active_non_archived: streams.len(),
+            unread_inbox_count: 2,
+            streams,
+        }
+    }
+
+    #[test]
+    fn slot_status_unifies_idle_and_flags_yield_and_tty() {
+        let idle_managed = test_instance(true, false, Activity::Idle, 0);
+        let st = slot_status_from_instance(&idle_managed);
+        assert_eq!(st.label, "idle");
+        assert!(!st.is_tty);
+        assert!(!st.is_yield);
+        assert!(!st.is_lit());
+
+        let tty_running = test_instance(false, false, Activity::Running, 0);
+        let st = slot_status_from_instance(&tty_running);
+        assert_eq!(st.label, "running");
+        assert!(st.is_tty);
+        assert!(st.is_running);
+        assert!(st.is_lit());
+
+        let yielded = test_instance(false, false, Activity::Paused, 1);
+        let st = slot_status_from_instance(&yielded);
+        assert_eq!(st.label, "yield");
+        assert!(st.is_yield);
+        assert!(st.is_tty);
+        assert!(st.is_lit());
+    }
+
+    #[test]
+    fn isolation_tags_and_process_labels_avoid_worktree_and_sleeping_jargon() {
+        assert_eq!(compact_isolation_tag("worktree"), "CoW");
+        assert_eq!(compact_isolation_tag("native_cow"), "CoW");
+        assert_eq!(compact_isolation_tag("shared_queue"), "Shared");
+        assert_eq!(compact_isolation_tag("read_only"), "RO");
+        assert_eq!(normalize_proc_label("sleeping"), "idle");
+        assert_eq!(normalize_proc_label("working"), "running");
+        assert_eq!(normalize_proc_label("needs you"), "yield");
+
+        let ws_cow = WorkstreamDto {
+            name: "cow-stream".into(),
+            scope: "Parallel edits".into(),
+            persistence: "persistent".into(),
+            state: "idle".into(),
+            write_mode: "worktree".into(),
+            worktree_ref: Some("apfs-clone://ws".into()),
+            cron_binding: None,
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            workstream_isolation_badge(&ws_cow, &[]),
+            ("CoW".to_string(), false)
+        );
+
+        let ws_fallback = WorkstreamDto {
+            name: "fallback-stream".into(),
+            scope: "Fallback branch".into(),
+            persistence: "one_off".into(),
+            state: "running".into(),
+            write_mode: "worktree".into(),
+            worktree_ref: Some("git-worktree://ws-1".into()),
+            cron_binding: None,
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            workstream_isolation_badge(&ws_fallback, &[]),
+            ("CoW".to_string(), true)
+        );
+
+        assert_eq!(
+            process_isolation_badge("git_worktree"),
+            ("CoW".to_string(), true)
+        );
+        assert_eq!(
+            process_isolation_badge("shared_queue"),
+            ("Shared".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn bay_header_slot_numbers_and_notch_clamping_format_cleanly() {
+        assert_eq!(format_slot_number(0), "01");
+        assert_eq!(format_slot_number(8), "09");
+        assert_eq!(format_slot_number(11), "12");
+        assert_eq!(format_bay_title("alan", Some(0)), "ALAN · BAY 01");
+        assert_eq!(format_bay_title("Scratchpad", None), "SCRATCHPAD · BAY");
+        assert_eq!(clamp_notch_offset(2.0, 800.0, 16.0), 20.0);
+        assert_eq!(clamp_notch_offset(950.0, 800.0, 16.0), 780.0);
+        assert_eq!(clamp_notch_offset(240.0, 800.0, 16.0), 240.0);
+    }
+
+    #[test]
+    fn long_name_cartridges_preserve_root_first_and_clean_badges() {
+        let long_ws_name =
+            "multi-tenant-authentication-and-permission-boundary-refactor-workstream".to_string();
+        let archived_ws = WorkstreamDto {
+            name: "old-archived".into(),
+            scope: "Done".into(),
+            persistence: "persistent".into(),
+            state: "archived".into(),
+            write_mode: "read_only".into(),
+            worktree_ref: None,
+            cron_binding: None,
+            updated_at: String::new(),
+        };
+        let active_ws = WorkstreamDto {
+            name: long_ws_name.clone(),
+            scope: "Refactor".into(),
+            persistence: "persistent".into(),
+            state: "sleeping".into(),
+            write_mode: "worktree".into(),
+            worktree_ref: Some("git-worktree://ws-long".into()),
+            cron_binding: Some(CronStreamPolicyDto {
+                workflow_id: "nightly".into(),
+                max_consecutive_failures: 3,
+                consecutive_failures: 0,
+                compaction_threshold_tokens: None,
+            }),
+            updated_at: String::new(),
+        };
+        let project = test_project(vec![archived_ws, active_ws]);
+
+        let mut inst = test_instance(true, false, Activity::Running, 0);
+        inst.snap.processes.push(ProcessNode {
+            pid: 42,
+            agent_path: "/agent/42".into(),
+            parent_pid: Some(1),
+            status: "working".into(),
+            isolation: "native_cow".into(),
+            title: String::new(),
+        });
+
+        let cards = build_bay_cartridges_for_project(
+            &project,
+            Some(&inst),
+            Some("boot-1"),
+            Some("/agent/1"),
+            false,
+        );
+
+        assert_eq!(cards.len(), 3);
+        assert_eq!(cards[0].title, "Root");
+        assert_eq!(cards[0].avatar_role, AvatarRole::Root);
+        assert!(cards[0].is_focused);
+        assert_eq!(cards[0].status_label, "running");
+
+        assert_eq!(cards[1].title, long_ws_name);
+        assert_eq!(cards[1].avatar_role, AvatarRole::Worker);
+        assert_eq!(cards[1].status_label, "idle");
+        assert_eq!(cards[1].isolation_tag.as_deref(), Some("CoW"));
+        assert!(cards[1].git_worktree_fallback);
+
+        assert_eq!(cards[2].title, "Proc 42 · #42");
+        assert_eq!(cards[2].status_label, "running");
+        assert_eq!(cards[2].isolation_tag.as_deref(), Some("CoW"));
+        assert!(!cards[2].git_worktree_fallback);
+    }
 }

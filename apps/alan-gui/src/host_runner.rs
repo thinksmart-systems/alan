@@ -114,6 +114,15 @@ pub fn build_host_serve_args(
     mode: LaunchMode,
     posture: Posture,
 ) -> Vec<String> {
+    build_host_serve_args_with_grants(project_dir, mode, posture, &[])
+}
+
+pub fn build_host_serve_args_with_grants(
+    project_dir: &Path,
+    mode: LaunchMode,
+    posture: Posture,
+    grants: &[String],
+) -> Vec<String> {
     let mut args = vec![
         "host".to_string(),
         "serve".to_string(),
@@ -126,6 +135,13 @@ pub fn build_host_serve_args(
     }
     if let Some(flag) = posture.cli_flag() {
         args.push(flag.to_string());
+    }
+    for grant in grants {
+        let trimmed = grant.trim();
+        if !trimmed.is_empty() {
+            args.push("--grant".to_string());
+            args.push(trimmed.to_string());
+        }
     }
     args
 }
@@ -171,10 +187,20 @@ pub struct ManagedHost {
 impl ManagedHost {
     /// Spawn `alan host serve` for `project_dir` and wait for `instance_ready`.
     pub fn spawn(project_dir: &Path, mode: LaunchMode, posture: Posture) -> Result<Self> {
+        Self::spawn_with_grants(project_dir, mode, posture, &[])
+    }
+
+    /// Spawn `alan host serve` for `project_dir` with explicit `--grant <id>` flags.
+    pub fn spawn_with_grants(
+        project_dir: &Path,
+        mode: LaunchMode,
+        posture: Posture,
+        grants: &[String],
+    ) -> Result<Self> {
         let bin = resolve_alan_bin().ok_or_else(|| {
             anyhow!("could not find `alan` binary beside Alan.app, in ALAN_BIN, or on PATH")
         })?;
-        let args = build_host_serve_args(project_dir, mode, posture);
+        let args = build_host_serve_args_with_grants(project_dir, mode, posture, grants);
         let mut child = Command::new(&bin)
             .args(&args)
             .stdin(Stdio::piped())
@@ -416,6 +442,24 @@ mod tests {
                 "/tmp/my-repo",
                 "--ephemeral",
                 "--smart"
+            ]
+        );
+        assert_eq!(
+            build_host_serve_args_with_grants(
+                dir,
+                LaunchMode::Fresh,
+                Posture::Governed,
+                &["notes-ro".into(), "docs-rw".into()]
+            ),
+            vec![
+                "host",
+                "serve",
+                "--cwd",
+                "/tmp/my-repo",
+                "--grant",
+                "notes-ro",
+                "--grant",
+                "docs-rw"
             ]
         );
     }
