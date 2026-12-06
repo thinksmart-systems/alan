@@ -1008,6 +1008,9 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
                 map.insert("count".into(), json!(len));
                 if let Some((idx, _, att)) = store.current_yield() {
                     map.insert("index".into(), json!(idx));
+                    map.insert("instance_key".into(), Value::String(att.key));
+                    map.insert("request_id".into(), Value::String(att.request.id));
+                    map.insert("source".into(), Value::String(att.source));
                     map.insert("title".into(), Value::String(att.request.title));
                     map.insert("instance".into(), Value::String(att.instance_label));
                     map.insert("agent".into(), Value::String(att.agent));
@@ -1103,22 +1106,21 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
 
     let yield_approve = use_button_parts(
         ButtonPartsConfig::with_args(ids::YIELD_APPROVE, "Approve Yield", move |_, args| {
-            let Some((_, _, att)) = untracked(|| store.current_yield()) else {
-                return ActionOutcome::Error("no active yield request".into());
+            let pending = untracked(|| store.attention());
+            let (att, choice_override) = match resolve_confirmed_yield_target(&pending, args) {
+                Ok(target) => target,
+                Err(msg) => return ActionOutcome::Error(msg),
             };
-            let choice = args
-                .first()
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !is_reject(s))
+            let choice = choice_override
+                .filter(|s| !is_reject(s))
                 .map(ToOwned::to_owned)
                 .or_else(|| att.request.choices().into_iter().find(|c| !is_reject(c)))
                 .unwrap_or_else(|| "approve".into());
-            store.respond(&att, &choice);
+            store.respond(att, &choice);
             ActionOutcome::Ok
         })
         .section("Yield")
-        .confirm("Approve the active Alan yield request?")
+        .confirm("Approve the referenced Alan yield request?")
         .on_ui_press(move || {
             if let Some((_, _, att)) = store.current_yield() {
                 let choice = att
@@ -1136,22 +1138,21 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
 
     let yield_deny = use_button_parts(
         ButtonPartsConfig::with_args(ids::YIELD_DENY, "Deny Yield", move |_, args| {
-            let Some((_, _, att)) = untracked(|| store.current_yield()) else {
-                return ActionOutcome::Error("no active yield request".into());
+            let pending = untracked(|| store.attention());
+            let (att, choice_override) = match resolve_confirmed_yield_target(&pending, args) {
+                Ok(target) => target,
+                Err(msg) => return ActionOutcome::Error(msg),
             };
-            let choice = args
-                .first()
-                .and_then(Value::as_str)
-                .map(str::trim)
+            let choice = choice_override
                 .filter(|s| is_reject(s))
                 .map(ToOwned::to_owned)
                 .or_else(|| att.request.choices().into_iter().find(|c| is_reject(c)))
                 .unwrap_or_else(|| "reject".into());
-            store.respond(&att, &choice);
+            store.respond(att, &choice);
             ActionOutcome::Ok
         })
         .section("Yield")
-        .confirm("Deny the active Alan yield request?")
+        .confirm("Deny the referenced Alan yield request?")
         .on_ui_press(move || {
             if let Some((_, _, att)) = store.current_yield() {
                 let choice = att
@@ -1169,24 +1170,22 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
 
     let yield_answer = use_button_parts(
         ButtonPartsConfig::with_args(ids::YIELD_ANSWER, "Submit Yield Answer", move |_, args| {
-            let Some((_, _, att)) = untracked(|| store.current_yield()) else {
-                return ActionOutcome::Error("no active yield request".into());
+            let pending = untracked(|| store.attention());
+            let (att, answer_override) = match resolve_confirmed_yield_target(&pending, args) {
+                Ok(target) => target,
+                Err(msg) => return ActionOutcome::Error(msg),
             };
-            let answer = args
-                .first()
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let answer = answer_override
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| untracked(|| store.answer_draft.try_get()).unwrap_or_default());
             if answer.trim().is_empty() {
                 return ActionOutcome::Error("yield answer cannot be empty".into());
             }
-            store.respond(&att, &answer);
+            store.respond(att, &answer);
             ActionOutcome::Ok
         })
         .section("Yield")
-        .confirm("Submit answer to the active Alan yield request?")
+        .confirm("Submit answer to the referenced Alan yield request?")
         .on_ui_press(move || {
             if let Some((_, _, att)) = store.current_yield() {
                 let ans = store.answer_draft.get_untracked();
@@ -1221,6 +1220,48 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
         .off_page_for("tape", tape_view::tape_filter_off_page()),
     );
     record_parts_handle(stage_tab.handle());
+}
+
+pub(crate) fn resolve_confirmed_yield_target<'a, 'b>(
+    pending: &'a [state::Attention],
+    args: &'b [Value],
+) -> Result<(&'a state::Attention, Option<&'b str>), String> {
+    let Some(obj) = args.first().and_then(Value::as_object) else {
+        return Err(
+            "yield confirmation requires target identity object {\"instance_key\", \"agent\", \"request_id\"}"
+                .to_string(),
+        );
+    };
+    let req_field = |primary: &str, alias: Option<&str>| -> Option<&str> {
+        obj.get(primary)
+            .or_else(|| alias.and_then(|k| obj.get(k)))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let Some(instance_key) = req_field("instance_key", Some("key")) else {
+        return Err("yield confirmation requires non-empty `instance_key`".to_string());
+    };
+    let Some(agent) = req_field("agent", None) else {
+        return Err("yield confirmation requires non-empty `agent`".to_string());
+    };
+    let Some(request_id) = req_field("request_id", Some("requestId")) else {
+        return Err("yield confirmation requires non-empty `request_id`".to_string());
+    };
+    let att = pending
+        .iter()
+        .find(|a| a.key == instance_key && a.agent == agent && a.request.id == request_id)
+        .ok_or_else(|| {
+            format!("stale or unknown yield target ({instance_key} · {agent} · {request_id})")
+        })?;
+    let value_override = obj
+        .get("choice")
+        .or_else(|| obj.get("answer"))
+        .and_then(Value::as_str)
+        .or_else(|| args.get(1).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Ok((att, value_override))
 }
 
 pub(crate) fn register_open_prompt_control(store: Store) {

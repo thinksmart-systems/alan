@@ -466,3 +466,77 @@ fn partial_ndjson_frames_survive_read_timeouts_with_unix_stream_pair() {
         .expect("oversized split line must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }
+
+#[test]
+fn slow_observer_overflow_disconnects_without_blocking_engine_thread() {
+    with_core_bridge(|registry, _| {
+        let (dir, paths) = temp_ipc_paths("slow-observer");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ControlEnvelope>();
+        let mut handle =
+            start_control_servers_for_paths(&paths, registry.clone(), tx).expect("servers bind");
+
+        // Connect as an observer, subscribe, then deliberately stop reading from the socket.
+        let mut observer = UnixStream::connect(&paths.viewport_socket).expect("connect viewport");
+        observer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let sub_req = serde_json::to_string(&IpcRequest::new("obs-slow", "observe", json!({})))
+            .expect("serialize");
+        writeln!(observer, "{sub_req}").expect("write subscribe");
+        observer.flush().expect("flush");
+
+        let mut ack_reader = BufReader::new(observer.try_clone().expect("clone observer"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let reg_ref = registry;
+        // Pump the engine loop briefly until subscribe request is dispatched and acked.
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let ack_handle = thread::spawn(move || {
+            let mut line = String::new();
+            ack_reader.read_line(&mut line).expect("read subscribe ack");
+            let _ = ack_tx.send(line);
+            ack_reader
+        });
+        let mut ack_line = None;
+        while std::time::Instant::now() < deadline {
+            if let Ok(line) = ack_rx.try_recv() {
+                ack_line = Some(line);
+                break;
+            }
+            if let Ok(env) = rx.try_recv() {
+                let resp = dispatch_for_channel(reg_ref, env.channel, &env.request);
+                let _ = env.reply_tx.send(resp);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let ack_line = ack_line.expect("subscribe ack received");
+        let ack_resp: IpcResponse = serde_json::from_str(ack_line.trim()).expect("parse ack");
+        assert!(ack_resp.ok);
+        let _kept_reader = ack_handle.join().expect("ack reader joined");
+
+        // Shrink OS receive buffer on test observer where allowed and blast > MAX_OUTBOUND_QUEUE
+        // + kernel socket buffer worth of padded events without draining `observer`.
+        let emit_start = std::time::Instant::now();
+        let large_value = "x".repeat(4096);
+        for seq in 0..(MAX_OUTBOUND_QUEUE * 4 + 32) {
+            reg_ref.emit_change(
+                ids::VIEWPORT_COMPOSER_DRAFT,
+                "value",
+                json!(seq),
+                json!(&large_value),
+                "test",
+                nsh_ui_agent::ChangeSource::Agent,
+            );
+        }
+        let emit_elapsed = emit_start.elapsed();
+        assert!(
+            emit_elapsed < Duration::from_secs(1),
+            "emit_change burst stalled engine thread for {:?}",
+            emit_elapsed
+        );
+
+        drop(observer);
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    });
+}

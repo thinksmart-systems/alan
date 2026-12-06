@@ -447,13 +447,27 @@ fn run_listener_loop(
 }
 
 #[cfg(unix)]
-fn write_ndjson_line(writer: &Arc<Mutex<UnixStream>>, payload: &impl Serialize) -> io::Result<()> {
-    let mut out = serde_json::to_vec(payload)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+fn enqueue_ndjson_line(
+    outbound_tx: &SyncSender<Vec<u8>>,
+    conn_closed: &AtomicBool,
+    shutdown_stream: &UnixStream,
+    payload: &impl Serialize,
+) -> bool {
+    if conn_closed.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(mut out) = serde_json::to_vec(payload) else {
+        return true;
+    };
     out.push(b'\n');
-    let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
-    stream.write_all(&out)?;
-    stream.flush()
+    match outbound_tx.try_send(out) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            conn_closed.store(true, Ordering::Release);
+            let _ = shutdown_stream.shutdown(Shutdown::Both);
+            false
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -537,17 +551,40 @@ fn handle_connection(
     shutdown: &AtomicBool,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let Ok(write_stream) = stream.try_clone() else {
+    let Ok(mut write_stream) = stream.try_clone() else {
         return;
     };
-    let writer = Arc::new(Mutex::new(write_stream));
+    let Ok(shutdown_stream) = stream.try_clone() else {
+        return;
+    };
+    let (out_tx, out_rx) = sync_channel::<Vec<u8>>(MAX_OUTBOUND_QUEUE);
+    let conn_closed = Arc::new(AtomicBool::new(false));
+    let writer_closed = Arc::clone(&conn_closed);
+    let writer_shut = match shutdown_stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let writer_thread = thread::Builder::new()
+        .name("alan-ipc-writer".into())
+        .spawn(move || {
+            let _ = write_stream.set_write_timeout(Some(Duration::from_secs(10)));
+            while let Ok(frame) = out_rx.recv() {
+                if writer_closed.load(Ordering::Acquire) {
+                    break;
+                }
+                if write_stream.write_all(&frame).is_err() || write_stream.flush().is_err() {
+                    writer_closed.store(true, Ordering::Release);
+                    let _ = writer_shut.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
+        });
     let mut reader = BufReader::new(stream);
     let mut pending_line = Vec::new();
     let mut subscriptions: HashMap<String, ObserveGuard> = HashMap::new();
     let mut next_sub_num: u64 = 1;
 
-    while !shutdown.load(Ordering::SeqCst) {
+    while !shutdown.load(Ordering::SeqCst) && !conn_closed.load(Ordering::Acquire) {
         let line = match read_bounded_line(&mut reader, &mut pending_line, MAX_REQUEST_LINE_BYTES) {
             Ok(LineRead::Line(line)) => line,
             Ok(LineRead::Eof) => break,
@@ -561,16 +598,16 @@ fn handle_connection(
         let raw_val: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(err) => {
-                if write_ndjson_line(
-                    &writer,
+                if !enqueue_ndjson_line(
+                    &out_tx,
+                    &conn_closed,
+                    &shutdown_stream,
                     &IpcResponse::err(
                         IpcId::Null,
                         "invalid-request",
                         format!("Invalid JSON line: {err}"),
                     ),
-                )
-                .is_err()
-                {
+                ) {
                     break;
                 }
                 continue;
@@ -586,7 +623,12 @@ fn handle_connection(
                     Ok(opts) => {
                         let sub_id = format!("sub-{next_sub_num}");
                         next_sub_num += 1;
-                        let (writer_c, event_sub_id) = (Arc::clone(&writer), sub_id.clone());
+                        let obs_tx = out_tx.clone();
+                        let obs_closed = Arc::clone(&conn_closed);
+                        let Ok(obs_shut) = shutdown_stream.try_clone() else {
+                            break;
+                        };
+                        let event_sub_id = sub_id.clone();
                         let guard = registry.observe(
                             move |change| {
                                 if channel == ControlChannel::Viewport
@@ -594,8 +636,10 @@ fn handle_connection(
                                 {
                                     return;
                                 }
-                                let _ = write_ndjson_line(
-                                    &writer_c,
+                                let _ = enqueue_ndjson_line(
+                                    &obs_tx,
+                                    &obs_closed,
+                                    &obs_shut,
                                     &IpcEvent::change(&event_sub_id, change.clone()),
                                 );
                             },
@@ -666,8 +710,13 @@ fn handle_connection(
                 format!("Invalid nsh-agent/0.3 request envelope: {err}"),
             ),
         };
-        if write_ndjson_line(&writer, &response).is_err() {
+        if !enqueue_ndjson_line(&out_tx, &conn_closed, &shutdown_stream, &response) {
             break;
         }
+    }
+    drop(subscriptions);
+    drop(out_tx);
+    if let Ok(jh) = writer_thread {
+        let _ = jh.join();
     }
 }

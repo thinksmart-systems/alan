@@ -705,3 +705,176 @@ fn phase2_roving_focus_mounts_rack_and_bay_and_preserves_click_cadence() {
         let _ = RovingStep::First;
     });
 }
+
+#[test]
+fn yield_confirm_token_rejects_stale_or_missing_request_identity() {
+    use crate::model::{PendingRequest, RequestKind};
+
+    with_core_bridge(|registry, store| {
+        let mk_req = |id: &str, title: &str| PendingRequest {
+            id: id.to_string(),
+            raw_kind: "confirmation".to_string(),
+            kind: RequestKind::Confirmation,
+            title: title.to_string(),
+            detail: None,
+            reason: None,
+            capability: None,
+            options: vec!["approve".into(), "reject".into()],
+            default_option: Some("approve".into()),
+            has_questions: false,
+            question: None,
+        };
+        let mut snap = crate::client::Snapshot {
+            agent: "/agent/root".to_string(),
+            root_agent: "/agent/root".to_string(),
+            requests: vec![mk_req("r1", "Confirm first request")],
+            ..Default::default()
+        };
+        snap.agent = "/agent/root".to_string();
+
+        let cand = crate::discovery::Candidate {
+            runtime_dir: PathBuf::from("/tmp/alan-yield-test"),
+            status: crate::discovery::HostStatus {
+                version: 2,
+                local_attachment_protocol_version: 4,
+                boot_id: "boot-y1".to_string(),
+                pid: 4242,
+                readiness: "ready".to_string(),
+                socket: PathBuf::from("/tmp/alan-yield-test/Alan OS/namespace.ap.sock"),
+            },
+        };
+        store.instances.set(vec![crate::state::Instance {
+            candidate: cand,
+            agent: Some("/agent/root".to_string()),
+            focus_epoch: 1,
+            link: Link::Live,
+            snap,
+            live: String::new(),
+            output_watermark: 0,
+            managed: true,
+            ephemeral: false,
+            project_name: Some("alan".to_string()),
+            project_dir: Some(PathBuf::from("/tmp/alan-yield-proj")),
+            posture: "governed".to_string(),
+        }]);
+        store.focus.set(Some("boot-y1".to_string()));
+
+        // Verify YIELD_CURRENT exposes concrete identity fields.
+        let snap_controls = registry.snapshot(&AgentSnapshotOptions {
+            include_off_page: Some(true),
+            limit: Some(0),
+            ..Default::default()
+        });
+        let cur = snap_controls
+            .iter()
+            .find(|c| c.state.get("id").and_then(Value::as_str) == Some(ids::YIELD_CURRENT))
+            .expect("alan.yield.current");
+        assert_eq!(cur.state.get("instance_key"), Some(&json!("boot-y1")));
+        assert_eq!(cur.state.get("request_id"), Some(&json!("r1")));
+        assert_eq!(
+            cur.state.get("source"),
+            Some(&json!("/agent/root/requests/r1"))
+        );
+
+        // Phase 1: mint confirmToken bound strictly to request `r1`.
+        let r1_target = json!({
+            "instance_key": "boot-y1",
+            "agent": "/agent/root",
+            "request_id": "r1"
+        });
+        let challenge = dispatch_external_ipc_request(
+            registry,
+            &IpcRequest::new(
+                "yc-1",
+                "act",
+                json!({
+                    "steps": [{
+                        "ref": ids::YIELD_APPROVE,
+                        "action": "press",
+                        "args": [r1_target.clone()]
+                    }]
+                }),
+            ),
+        );
+        let token_r1 = challenge.result.unwrap()["results"][0]["confirmToken"]
+            .as_str()
+            .expect("confirmToken for r1")
+            .to_string();
+
+        // Replace `r1` with a different pending yield `r2` before step 2 executes.
+        store.instances.update(|list| {
+            list[0].snap.requests = vec![mk_req("r2", "Confirm replacement request")];
+        });
+
+        let stale_replay = dispatch_external_ipc_request(
+            registry,
+            &IpcRequest::new(
+                "yc-3",
+                "act",
+                json!({
+                    "steps": [{
+                        "ref": ids::YIELD_APPROVE,
+                        "action": "press",
+                        "args": [{
+                            "instance_key": "boot-y1",
+                            "agent": "/agent/root",
+                            "request_id": "r1"
+                        }],
+                        "confirmToken": token_r1
+                    }]
+                }),
+            ),
+        );
+        let res = stale_replay.result.unwrap();
+        assert_eq!(res["ok"], json!(false));
+        let err = res["results"][0]["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("stale or unknown yield target"),
+            "unexpected error for stale r1 replay: {err}"
+        );
+
+        // Calling YIELD_DENY / YIELD_ANSWER without concrete identity also fails even after confirmToken.
+        for (id, action, args) in [
+            (ids::YIELD_DENY, "press", vec![]),
+            (ids::YIELD_ANSWER, "press", vec![json!("yes")]),
+        ] {
+            let chal = dispatch_external_ipc_request(
+                registry,
+                &IpcRequest::new(
+                    "ym-1",
+                    "act",
+                    json!({ "steps": [{ "ref": id, "action": action, "args": args.clone() }] }),
+                ),
+            );
+            let tok = chal.result.unwrap()["results"][0]["confirmToken"]
+                .as_str()
+                .expect("confirmToken")
+                .to_string();
+            let exec = dispatch_external_ipc_request(
+                registry,
+                &IpcRequest::new(
+                    "ym-2",
+                    "act",
+                    json!({
+                        "steps": [{
+                            "ref": id,
+                            "action": action,
+                            "args": args,
+                            "confirmToken": tok
+                        }]
+                    }),
+                ),
+            );
+            let exec_res = exec.result.unwrap();
+            assert_eq!(exec_res["ok"], json!(false));
+            assert!(
+                exec_res["results"][0]["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("target identity"),
+                "expected target identity error for {id}: {:?}",
+                exec_res
+            );
+        }
+    });
+}

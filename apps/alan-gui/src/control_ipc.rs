@@ -14,9 +14,10 @@
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,6 +52,8 @@ use crate::state::Store;
 const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
 /// Maximum concurrent accepted connections per listener.
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+/// Bounded per-connection outbound queue so stalled observers never block the engine thread.
+pub(crate) const MAX_OUTBOUND_QUEUE: usize = 64;
 /// Dispatch timeout waiting on the NSH engine thread.
 const ENGINE_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
 
