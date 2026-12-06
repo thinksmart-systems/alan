@@ -504,11 +504,17 @@ fn project_brief(store: Store) -> View {
         .child(when(
             move || last_summary().is_some(),
             move || {
-                let (source, summary) = last_summary().unwrap_or_default();
                 column()
                     .gap(px(3.0))
-                    .child(caption(format!("Last handoff · {source}")))
-                    .child(body(summary))
+                    .child(caption(move || {
+                        let (source, _) = last_summary().unwrap_or_default();
+                        format!("Last handoff · {source}")
+                    }))
+                    .child(body(move || {
+                        last_summary()
+                            .map(|(_, summary)| summary)
+                            .unwrap_or_default()
+                    }))
             },
         ))
         .child(when(
@@ -563,7 +569,9 @@ fn project_brief(store: Store) -> View {
                     ))
                     .child(each(
                         unread_entries,
-                        |e: &InboxDigestDto| e.run_id.clone(),
+                        |e: &InboxDigestDto| {
+                            (e.run_id.clone(), e.status.clone(), e.summary.clone())
+                        },
                         move |item, _| {
                             let d = item.get();
                             let title = d.schedule_name.unwrap_or(d.workflow_id);
