@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 SCRIPT_PATH = SCRIPTS_DIR / "generate-release-manifest.py"
@@ -60,6 +61,24 @@ def make_tarball(
             info.mode = 0o755
             tar.addfile(info, io.BytesIO(data))
 
+    raw_bytes = dest.read_bytes()
+    return hashlib.sha256(raw_bytes).hexdigest(), len(raw_bytes)
+
+
+def make_app_zip(
+    dest: Path,
+    *,
+    entries: dict[str, bytes] | None = None,
+) -> tuple[str, int]:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    payload = entries if entries is not None else {
+        "Alan.app/Contents/MacOS/Alan": b"gui-binary\n",
+        "Alan.app/Contents/Resources/bin/alan": b"cli-binary\n",
+        "Alan.app/Contents/Info.plist": b"<plist/>\n",
+    }
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in payload.items():
+            zf.writestr(name, data)
     raw_bytes = dest.read_bytes()
     return hashlib.sha256(raw_bytes).hexdigest(), len(raw_bytes)
 
@@ -538,6 +557,73 @@ class ReleaseManifestTests(unittest.TestCase):
                 version="0.1.6",
                 tag="beta",
                 channel="beta",
+            )
+
+    def test_includes_macos_app_zip_in_manifest_and_checksums(self) -> None:
+        version = "0.1.12-beta.20261207.74"
+        self.populate_all_targets(version=version, nested=True)
+        app_dir = self.assets_dir / "artifact-aarch64-apple-darwin"
+        app_asset = f"Alan-{version}-aarch64-apple-darwin.zip"
+        app_digest, app_size = make_app_zip(app_dir / app_asset)
+        (app_dir / f"{app_asset}.sha256").write_text(
+            f"{app_digest}  {app_asset}\n", encoding="utf-8"
+        )
+        (app_dir / "signing-proof-app-aarch64-apple-darwin.txt").write_text(
+            "app=Alan.app\nsigned=true\nnotarized=true\nnotary_status=Accepted\n",
+            encoding="utf-8",
+        )
+        (app_dir / "notary-app-aarch64-apple-darwin.json").write_text(
+            json.dumps({"id": "app-notary-1", "status": "Accepted"}) + "\n",
+            encoding="utf-8",
+        )
+
+        manifest, checksums = manifest_mod.build_release_manifest(
+            assets_dir=self.assets_dir,
+            version=version,
+            tag="beta",
+            channel="beta",
+            require_apple_notarized=True,
+            verify_archives=True,
+        )
+        self.assertIn("apps", manifest)
+        app_entry = manifest["apps"]["aarch64-apple-darwin"]
+        self.assertEqual(app_entry["asset"], app_asset)
+        self.assertEqual(
+            app_entry["url"],
+            f"https://github.com/thinksmart-systems/alan/releases/download/beta/{app_asset}",
+        )
+        self.assertEqual(app_entry["sha256"], app_digest)
+        self.assertEqual(app_entry["size"], app_size)
+        self.assertTrue(app_entry["signed"])
+        self.assertTrue(app_entry["notarized"])
+        self.assertIn(f"{app_digest}  {app_asset}\n", checksums)
+
+    def test_macos_app_zip_requires_app_notary_and_valid_bundle_entries(self) -> None:
+        version = "0.1.12"
+        self.populate_all_targets(version=version, nested=True)
+        app_dir = self.assets_dir / "artifact-aarch64-apple-darwin"
+        app_asset = f"Alan-{version}-aarch64-apple-darwin.zip"
+        make_app_zip(app_dir / app_asset)
+
+        # Missing notary-app / signing-proof-app must fail when notarization is required.
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "Alan-0.1.12-aarch64-apple-darwin.zip"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                require_apple_notarized=True,
+                verify_archives=True,
+            )
+
+        # Missing required bundle file inside zip must fail archive verification.
+        make_app_zip(
+            app_dir / app_asset,
+            entries={"Alan.app/Contents/Info.plist": b"<plist/>\n"},
+        )
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "missing required bundle entry"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                verify_archives=True,
             )
 
 

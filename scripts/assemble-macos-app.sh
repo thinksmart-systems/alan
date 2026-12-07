@@ -15,6 +15,8 @@ ALAN_SKIP_BUILD="${ALAN_SKIP_BUILD:-0}"
 ALAN_SKIP_CLI_BUILD="${ALAN_SKIP_CLI_BUILD:-0}"
 ALAN_SKIP_GUI_BUILD="${ALAN_SKIP_GUI_BUILD:-0}"
 ALAN_OUT_DIR="${ALAN_OUT_DIR:-$GUI_DIR/dist}"
+ALAN_REQUIRE_NOTARIZE="${ALAN_REQUIRE_NOTARIZE:-0}"
+ALAN_APP_SIGN_PROOF_OUT="${ALAN_APP_SIGN_PROOF_OUT:-}"
 
 VERSION="${ALAN_APP_VERSION:-$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["package"]["version"])' "$GUI_DIR/Cargo.toml")}"
 BUNDLE_VERSION="${VERSION%%-*}"
@@ -117,6 +119,15 @@ PY
 SIGN_IDENTITY="${ALAN_CODESIGN_IDENTITY:-${ALAN_SIGN_IDENTITY:-}}"
 SIGN_KEYCHAIN="${ALAN_SIGN_KEYCHAIN:-}"
 
+is_signed=false
+is_notarized=false
+notary_id=""
+notary_status="none"
+verify_out=""
+details_out=""
+stapler_out=""
+spctl_out=""
+
 if [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ]; then
   echo "Signing Alan.app with identity: $SIGN_IDENTITY"
   keychain_args=()
@@ -126,7 +137,10 @@ if [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ]; then
   codesign --force --options runtime --timestamp "${keychain_args[@]}" --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Resources/bin/alan"
   codesign --force --options runtime --timestamp "${keychain_args[@]}" --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/MacOS/Alan"
   codesign --force --options runtime --timestamp "${keychain_args[@]}" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
-  codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+  verify_out="$(codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE" 2>&1)"
+  printf '%s\n' "$verify_out"
+  details_out="$(codesign -dv --verbose=4 "$APP_BUNDLE" 2>&1)"
+  is_signed=true
 
   if [ -n "${ALAN_NOTARY_KEY:-}" ] && [ -n "${ALAN_NOTARY_KEY_ID:-}" ] && [ -n "${ALAN_NOTARY_ISSUER:-}" ]; then
     notary_tmp="$(mktemp -d)"
@@ -141,23 +155,68 @@ if [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ]; then
       --issuer "$ALAN_NOTARY_ISSUER" \
       --wait \
       --output-format json > "$notary_json"
-    python3 - "$notary_json" <<'PY'
+    parsed_notary="$(python3 - "$notary_json" <<'PY'
 import json, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
 start = raw.find("{")
 if start < 0:
     raise SystemExit(f"notary output missing JSON: {raw!r}")
 data = json.loads(raw[start:])
-print("app notary id=" + str(data.get("id")) + " status=" + str(data.get("status")))
-if data.get("status") != "Accepted":
+nid = str(data.get("id", ""))
+status = str(data.get("status", ""))
+print(nid)
+print(status)
+if status != "Accepted":
     raise SystemExit(f"Apple notarization failed for Alan.app: {data!r}")
 PY
+)"
+    notary_id="$(printf '%s\n' "$parsed_notary" | sed -n '1p')"
+    notary_status="$(printf '%s\n' "$parsed_notary" | sed -n '2p')"
+    printf 'app notary id=%s status=%s\n' "$notary_id" "$notary_status"
     xcrun stapler staple "$APP_BUNDLE"
-    xcrun stapler validate "$APP_BUNDLE"
+    stapler_out="$(xcrun stapler validate "$APP_BUNDLE" 2>&1)"
+    printf '%s\n' "$stapler_out"
+    spctl_out="$(spctl --assess --type execute --verbose=4 "$APP_BUNDLE" 2>&1)"
+    printf '%s\n' "$spctl_out"
+    is_notarized=true
     rm -rf "$notary_tmp"
+  elif [ "$ALAN_REQUIRE_NOTARIZE" = "1" ]; then
+    echo "error: ALAN_REQUIRE_NOTARIZE=1 set but App Store Connect notary credentials missing" >&2
+    exit 1
   fi
 else
+  if [ "$ALAN_REQUIRE_NOTARIZE" = "1" ]; then
+    echo "error: ALAN_REQUIRE_NOTARIZE=1 set but ALAN_CODESIGN_IDENTITY missing" >&2
+    exit 1
+  fi
   codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+  verify_out="$(codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE" 2>&1 || true)"
+  details_out="$(codesign -dv --verbose=4 "$APP_BUNDLE" 2>&1 || true)"
+fi
+
+if [ -n "$ALAN_APP_SIGN_PROOF_OUT" ]; then
+  mkdir -p "$(dirname "$ALAN_APP_SIGN_PROOF_OUT")"
+  {
+    printf 'app=Alan.app\n'
+    printf 'bundle_id=systems.thinksmart.alan\n'
+    printf 'version=%s\n' "$VERSION"
+    printf 'target=%s\n' "$ALAN_TARGET"
+    printf 'identity=%s\n' "${SIGN_IDENTITY:--}"
+    printf 'signed=%s\n' "$is_signed"
+    printf 'notarized=%s\n' "$is_notarized"
+    if [ -n "$notary_id" ]; then
+      printf 'notary_id=%s\n' "$notary_id"
+      printf 'notary_status=%s\n' "$notary_status"
+    fi
+    printf 'codesign_verify:\n%s\n' "$verify_out"
+    printf 'codesign_details:\n%s\n' "$details_out"
+    if [ -n "$stapler_out" ]; then
+      printf 'stapler_validate:\n%s\n' "$stapler_out"
+    fi
+    if [ -n "$spctl_out" ]; then
+      printf 'spctl_assess:\n%s\n' "$spctl_out"
+    fi
+  } > "$ALAN_APP_SIGN_PROOF_OUT"
 fi
 
 if [ -n "${ALAN_PACKAGE_ZIP_OUT:-}" ]; then
