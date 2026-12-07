@@ -437,6 +437,62 @@ fn empty_state(store: Store) -> View {
         ))
 }
 
+fn is_empty_live_session(i: &Instance) -> bool {
+    i.link == Link::Live
+        && i.snap.activity != Activity::Running
+        && i.snap.messages.is_empty()
+        && i.live.is_empty()
+        && i.snap.actions.is_empty()
+        && i.snap.branches.is_empty()
+        && i.snap.requests.is_empty()
+}
+
+fn empty_live_session(store: Store) -> View {
+    let seed = store
+        .focused()
+        .map(|i| format!("root:{}", i.label()))
+        .unwrap_or_else(|| "root:quick".to_string());
+
+    column()
+        .items_center()
+        .gap(px(8.0))
+        .pt(px(40.0))
+        .pb(px(16.0))
+        .child(avatar::agent_avatar(
+            seed,
+            AvatarRole::Root,
+            move || "idle".into(),
+            32.0,
+        ))
+        .child(
+            text(move || {
+                store
+                    .focused()
+                    .map(|i| {
+                        if i.is_scratchpad() {
+                            "Quick Chat".to_string()
+                        } else {
+                            i.label()
+                        }
+                    })
+                    .unwrap_or_default()
+            })
+            .text_size(px(20.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ink::text()),
+        )
+        .child(
+            small(move || {
+                if store.focused().is_some_and(|i| i.is_scratchpad()) {
+                    "Ask Alan anything. Ephemeral quick chats stay outside your project list."
+                } else {
+                    "Session is ready. Send a message below to get started."
+                }
+            })
+            .text_color(ink::muted()),
+        )
+}
+
 fn stage_conversation(store: Store) -> View {
     let end = element_ref();
     let at_bottom = signal(true);
@@ -498,6 +554,10 @@ fn stage_conversation(store: Store) -> View {
                             .gap(px(14.0))
                             .child(lost_banner(store))
                             .child(notice_banner(store))
+                            .child(when(
+                                move || store.focused().is_some_and(|i| is_empty_live_session(&i)),
+                                move || empty_live_session(store),
+                            ))
                             .child(plan(store))
                             .child(process_receipts(store))
                             .child(transcript(store))
@@ -1383,15 +1443,13 @@ fn actions(store: Store) -> View {
     ))
 }
 
-fn has_any_telemetry(t: &TurnTelemetry) -> bool {
-    t.elapsed_ms.is_some()
-        || t.input_tokens.is_some()
-        || t.output_tokens.is_some()
-        || t.cache_tokens.is_some()
-        || t.cost_usd.is_some()
-        || t.turns.is_some()
-        || t.tool_count.is_some()
-        || t.isolation.is_some()
+fn has_completed_work(i: &Instance) -> bool {
+    let t = &i.snap.telemetry;
+    i.snap.messages.iter().any(|m| m.role == Role::Assistant)
+        || !i.snap.branches.is_empty()
+        || !i.snap.actions.is_empty()
+        || t.turns.is_some_and(|n| n > 0)
+        || t.tool_count.is_some_and(|n| n > 0)
         || !t.executed_commands.is_empty()
 }
 
@@ -1496,13 +1554,7 @@ struct HandoffReceiptData {
 }
 
 fn build_handoff_receipt(i: &Instance) -> Option<HandoffReceiptData> {
-    if i.snap.activity == Activity::Running || !i.live.is_empty() {
-        return None;
-    }
-    let has_assistant = i.snap.messages.iter().any(|m| m.role == Role::Assistant);
-    let has_telemetry = has_any_telemetry(&i.snap.telemetry);
-    let has_branches = !i.snap.branches.is_empty();
-    if !has_assistant && !has_branches && !has_telemetry {
+    if i.snap.activity == Activity::Running || !i.live.is_empty() || !has_completed_work(i) {
         return None;
     }
     let primary_branch = i
@@ -3004,5 +3056,60 @@ mod tests {
         assert_eq!(active_posture_label("unconfined", false), "Trusted");
         assert_eq!(active_posture_label("", true), "Terminal");
         assert_eq!(active_posture_label("", false), "Active");
+    }
+
+    #[test]
+    fn fresh_idle_session_with_static_metadata_does_not_emit_handoff_receipt() {
+        use crate::discovery::{Candidate, HostStatus};
+        use crate::state::Instance;
+
+        let mut inst = Instance {
+            candidate: Candidate {
+                runtime_dir: PathBuf::from("/tmp/quick"),
+                status: HostStatus {
+                    version: 2,
+                    local_attachment_protocol_version: 4,
+                    boot_id: "boot-quick".into(),
+                    pid: 1,
+                    readiness: "ready".into(),
+                    socket: PathBuf::from("/tmp/quick/Alan OS/namespace.ap.sock"),
+                },
+            },
+            agent: Some("/agent/root".into()),
+            focus_epoch: 0,
+            link: Link::Live,
+            snap: crate::client::Snapshot {
+                agent: "/agent/root".into(),
+                activity: Activity::Idle,
+                telemetry: TurnTelemetry {
+                    elapsed_ms: Some(1000),
+                    cost_usd: Some(0.0),
+                    isolation: Some(IsolationBacking::Shared),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            live: String::new(),
+            output_watermark: 0,
+            managed: true,
+            ephemeral: true,
+            project_name: Some("Quick Chat".into()),
+            project_dir: None,
+            posture: "governed".into(),
+        };
+
+        assert!(is_empty_live_session(&inst));
+        assert_eq!(build_handoff_receipt(&inst), None);
+
+        inst.snap.telemetry.turns = Some(1);
+        assert!(build_handoff_receipt(&inst).is_some());
+
+        inst.snap.telemetry.turns = None;
+        inst.snap.messages.push(Message {
+            role: Role::Assistant,
+            text: "Hello!".into(),
+        });
+        assert!(!is_empty_live_session(&inst));
+        assert!(build_handoff_receipt(&inst).is_some());
     }
 }
