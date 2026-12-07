@@ -3,8 +3,12 @@
 use std::path::PathBuf;
 
 use nsh_core::prelude::*;
+use nsh_ui_nsh::{SelectParts, SwitchParts, use_part};
 
-use crate::components::{column, hairline, hex, path, row, segment, segmented_bar, small};
+use crate::agent_bridge::ids;
+use crate::components::{
+    column, hairline, hex, path, row, segment, segment_view, segmented_bar, small,
+};
 use crate::host_runner::{LaunchMode, Posture, resolve_alan_bin};
 use crate::state::{Store, StyleEdition, ThemeMode};
 use crate::{hardware, tactile};
@@ -12,6 +16,11 @@ use crate::{hardware, tactile};
 use super::{page_header, page_shell, section_head, setting_row, status_pill};
 
 pub fn render(store: Store) -> View {
+    let theme_parts = use_part::<SwitchParts>(ids::SETTINGS_THEME);
+    let style_parts = use_part::<SelectParts>(ids::SETTINGS_STYLE);
+    let sound_parts = use_part::<SwitchParts>(ids::SETTINGS_SOUND);
+    let launch_parts = use_part::<SelectParts>(ids::SETTINGS_LAUNCH_MODE);
+    let posture_parts = use_part::<SelectParts>(ids::SETTINGS_POSTURE);
     let resolved_cli = resolve_alan_bin();
     let resolved_ok = resolved_cli.is_some();
     let resolved_text = resolved_cli
@@ -39,6 +48,92 @@ pub fn render(store: Store) -> View {
 
     let reduced = reduce_motion();
 
+    let style_bar = {
+        let mut bar = segmented_bar()
+            .child(if let Some(p) = &style_parts {
+                p.bind_option(
+                    segment_view("Field", move || store.style.get() == StyleEdition::Field),
+                    "field",
+                    "Field",
+                )
+            } else {
+                segment(
+                    "Field",
+                    move || store.style.get() == StyleEdition::Field,
+                    move || store.style.set(StyleEdition::Field),
+                )
+            })
+            .child(if let Some(p) = &style_parts {
+                p.bind_option(
+                    segment_view("Swiss", move || store.style.get() == StyleEdition::Swiss),
+                    "swiss",
+                    "Swiss",
+                )
+            } else {
+                segment(
+                    "Swiss",
+                    move || store.style.get() == StyleEdition::Swiss,
+                    move || store.style.set(StyleEdition::Swiss),
+                )
+            });
+        if let Some(p) = &style_parts {
+            bar = p.bind_group(bar);
+        }
+        bar
+    };
+
+    let theme_bar = segmented_bar()
+        .child(segment(
+            "Field Silver",
+            move || store.theme.get() == ThemeMode::Light,
+            {
+                let tp = theme_parts.clone();
+                move || {
+                    if let Some(p) = &tp {
+                        let _ = p.set_checked(false);
+                    } else {
+                        store.theme.set(ThemeMode::Light);
+                    }
+                }
+            },
+        ))
+        .child(segment(
+            "Field Black",
+            move || store.theme.get() == ThemeMode::Dark,
+            {
+                let tp = theme_parts.clone();
+                move || {
+                    if let Some(p) = &tp {
+                        let _ = p.set_checked(true);
+                    } else {
+                        store.theme.set(ThemeMode::Dark);
+                    }
+                }
+            },
+        ));
+
+    let sound_bar = segmented_bar()
+        .child(segment("On", move || store.sound_enabled.get(), {
+            let sp = sound_parts.clone();
+            move || {
+                if let Some(p) = &sp {
+                    let _ = p.set_checked(true);
+                } else if !store.sound_enabled.get_untracked() {
+                    store.toggle_sound();
+                }
+            }
+        }))
+        .child(segment("Muted", move || !store.sound_enabled.get(), {
+            let sp = sound_parts.clone();
+            move || {
+                if let Some(p) = &sp {
+                    let _ = p.set_checked(false);
+                } else if store.sound_enabled.get_untracked() {
+                    store.toggle_sound();
+                }
+            }
+        }));
+
     let feedback_group = column()
         .gap(px(0.0))
         .child(section_head("Appearance & Feedback", None))
@@ -61,19 +156,7 @@ pub fn render(store: Store) -> View {
                             move || store.theme.set(ThemeMode::Dark),
                         )),
                 )
-                .child(
-                    segmented_bar()
-                        .child(segment(
-                            "Field Silver",
-                            move || store.theme.get() == ThemeMode::Light,
-                            move || store.theme.set(ThemeMode::Light),
-                        ))
-                        .child(segment(
-                            "Field Black",
-                            move || store.theme.get() == ThemeMode::Dark,
-                            move || store.theme.set(ThemeMode::Dark),
-                        )),
-                ),
+                .child(theme_bar),
         ))
         .child(hairline())
         .child(setting_row(
@@ -95,19 +178,7 @@ pub fn render(store: Store) -> View {
                             move || store.style.set(StyleEdition::Swiss),
                         )),
                 )
-                .child(
-                    segmented_bar()
-                        .child(segment(
-                            "Field",
-                            move || store.style.get() == StyleEdition::Field,
-                            move || store.style.set(StyleEdition::Field),
-                        ))
-                        .child(segment(
-                            "Swiss",
-                            move || store.style.get() == StyleEdition::Swiss,
-                            move || store.style.set(StyleEdition::Swiss),
-                        )),
-                ),
+                .child(style_bar),
         ))
         .child(hairline())
         .child(setting_row(
@@ -118,27 +189,7 @@ pub fn render(store: Store) -> View {
                 .child(hardware::speaker_grille(12, 3, 4.5, 0.95, move || {
                     tactile::play(tactile::Click::Confirm);
                 }))
-                .child(
-                    segmented_bar()
-                        .child(segment(
-                            "On",
-                            move || store.sound_enabled.get(),
-                            move || {
-                                if !store.sound_enabled.get_untracked() {
-                                    store.toggle_sound();
-                                }
-                            },
-                        ))
-                        .child(segment(
-                            "Muted",
-                            move || !store.sound_enabled.get(),
-                            move || {
-                                if store.sound_enabled.get_untracked() {
-                                    store.toggle_sound();
-                                }
-                            },
-                        )),
-                ),
+                .child(sound_bar),
         ))
         .child(hairline())
         .child(setting_row(
@@ -151,44 +202,110 @@ pub fn render(store: Store) -> View {
             status_pill(if reduced { "Reduced" } else { "Active" }, !reduced),
         ));
 
+    let launch_bar = {
+        let mut bar = segmented_bar()
+            .child(if let Some(p) = &launch_parts {
+                p.bind_option(
+                    segment_view("Standard", move || {
+                        store.default_mode.get() == LaunchMode::Fresh
+                    }),
+                    "fresh",
+                    "Standard",
+                )
+            } else {
+                segment(
+                    "Standard",
+                    move || store.default_mode.get() == LaunchMode::Fresh,
+                    move || store.default_mode.set(LaunchMode::Fresh),
+                )
+            })
+            .child(if let Some(p) = &launch_parts {
+                p.bind_option(
+                    segment_view("Ephemeral", move || {
+                        store.default_mode.get() == LaunchMode::Ephemeral
+                    }),
+                    "ephemeral",
+                    "Ephemeral",
+                )
+            } else {
+                segment(
+                    "Ephemeral",
+                    move || store.default_mode.get() == LaunchMode::Ephemeral,
+                    move || store.default_mode.set(LaunchMode::Ephemeral),
+                )
+            });
+        if let Some(p) = &launch_parts {
+            bar = p.bind_group(bar);
+        }
+        bar
+    };
+
+    let posture_bar = {
+        let mut bar = segmented_bar()
+            .child(if let Some(p) = &posture_parts {
+                p.bind_option(
+                    segment_view("Governed", move || {
+                        store.default_posture.get() == Posture::Governed
+                    }),
+                    "governed",
+                    "Governed",
+                )
+            } else {
+                segment(
+                    "Governed",
+                    move || store.default_posture.get() == Posture::Governed,
+                    move || store.default_posture.set(Posture::Governed),
+                )
+            })
+            .child(if let Some(p) = &posture_parts {
+                p.bind_option(
+                    segment_view("Smart", move || {
+                        store.default_posture.get() == Posture::Smart
+                    }),
+                    "smart",
+                    "Smart",
+                )
+            } else {
+                segment(
+                    "Smart",
+                    move || store.default_posture.get() == Posture::Smart,
+                    move || store.default_posture.set(Posture::Smart),
+                )
+            })
+            .child(if let Some(p) = &posture_parts {
+                p.bind_option(
+                    segment_view("Trusted", move || {
+                        store.default_posture.get() == Posture::Trusted
+                    }),
+                    "trusted",
+                    "Trusted",
+                )
+            } else {
+                segment(
+                    "Trusted",
+                    move || store.default_posture.get() == Posture::Trusted,
+                    move || store.default_posture.set(Posture::Trusted),
+                )
+            });
+        if let Some(p) = &posture_parts {
+            bar = p.bind_group(bar);
+        }
+        bar
+    };
+
     let defaults_group = column()
         .gap(px(0.0))
         .child(section_head("Default Project Launch", None))
         .child(setting_row(
             "Session mode",
             "Default launch behavior when opening a project folder",
-            segmented_bar()
-                .child(segment(
-                    "Standard",
-                    move || store.default_mode.get() == LaunchMode::Fresh,
-                    move || store.default_mode.set(LaunchMode::Fresh),
-                ))
-                .child(segment(
-                    "Ephemeral",
-                    move || store.default_mode.get() == LaunchMode::Ephemeral,
-                    move || store.default_mode.set(LaunchMode::Ephemeral),
-                )),
+            launch_bar,
         ))
         .child(hairline())
         .child(setting_row(
             "Trust posture",
             "Governance policy applied to newly opened app-hosted projects",
-            segmented_bar()
-                .child(segment(
-                    "Governed",
-                    move || store.default_posture.get() == Posture::Governed,
-                    move || store.default_posture.set(Posture::Governed),
-                ))
-                .child(segment(
-                    "Smart",
-                    move || store.default_posture.get() == Posture::Smart,
-                    move || store.default_posture.set(Posture::Smart),
-                ))
-                .child(segment(
-                    "Trusted",
-                    move || store.default_posture.get() == Posture::Trusted,
-                    move || store.default_posture.set(Posture::Trusted),
-                )),
+            posture_bar,
         ));
 
     let cli_group = column()

@@ -2,7 +2,9 @@
 
 use nsh_core::element::input;
 use nsh_core::prelude::*;
+use nsh_ui_nsh::{InputParts, SwitchParts, use_part};
 
+use crate::agent_bridge::ids;
 use crate::components::{
     BtnSize, Tone, body, button_sized, caption, column, hairline, ink, path, row, segment,
     segmented_bar, small, sunken,
@@ -12,8 +14,10 @@ use crate::state::Store;
 use super::{package_binding_controls, page_header, page_shell, section_head};
 
 pub fn render(store: Store) -> View {
-    let mcp_json = signal(String::new());
-    let allow_net = signal(false);
+    let mcp_json_parts = use_part::<InputParts>(ids::SETTINGS_MCP_JSON);
+    let allow_net_parts = use_part::<SwitchParts>(ids::SETTINGS_MCP_ALLOW_NET);
+    let mcp_json = store.mcp_json_draft;
+    let allow_net = store.mcp_allow_net;
     let mcps = move || {
         store
             .packages
@@ -77,13 +81,17 @@ pub fn render(store: Store) -> View {
                 .border_color(ink::line_strong())
                 .bg(ink::well())
                 .shadow(sunken())
-                .child(
-                    input()
+                .child({
+                    let inp = input()
                         .multiline(true)
                         .placeholder("{\"mcpServers\": {\"filesystem\": {\"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/tmp\"]}}}")
-                        .value(move || mcp_json.get())
-                        .on_change(move |v: &str| mcp_json.set(v.to_string())),
-                ),
+                        .value(move || mcp_json.get());
+                    if let Some(p) = &mcp_json_parts {
+                        p.bind_text_input(inp)
+                    } else {
+                        inp.on_change(move |v: &str| mcp_json.set(v.to_string()))
+                    }
+                }),
         )
         .child(
             row()
@@ -92,16 +100,26 @@ pub fn render(store: Store) -> View {
                 .child(caption("Stdio network"))
                 .child(
                     segmented_bar()
-                        .child(segment(
-                            "Confined",
-                            move || !allow_net.get(),
-                            move || allow_net.set(false),
-                        ))
-                        .child(segment(
-                            "Allow network",
-                            move || allow_net.get(),
-                            move || allow_net.set(true),
-                        )),
+                        .child(segment("Confined", move || !allow_net.get(), {
+                            let ap = allow_net_parts.clone();
+                            move || {
+                                if let Some(p) = &ap {
+                                    let _ = p.set_checked(false);
+                                } else {
+                                    allow_net.set(false);
+                                }
+                            }
+                        }))
+                        .child(segment("Allow network", move || allow_net.get(), {
+                            let ap = allow_net_parts.clone();
+                            move || {
+                                if let Some(p) = &ap {
+                                    let _ = p.set_checked(true);
+                                } else {
+                                    allow_net.set(true);
+                                }
+                            }
+                        })),
                 )
                 .child(caption("npx / uvx require Allow network"))
                 .child(view().flex_1()),

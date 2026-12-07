@@ -11,6 +11,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use nsh_ui_nsh::{AgentChoice, AgentItem};
 use serde::Deserialize;
 
 use crate::discovery::{Candidate, HostStatus, MIN_CLIENT_PROTOCOL};
@@ -25,12 +26,63 @@ pub enum LaunchMode {
     Ephemeral,
 }
 
+impl AgentChoice for LaunchMode {
+    fn to_wire(&self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Ephemeral => "ephemeral",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fresh" | "standard" => Some(Self::Fresh),
+            "ephemeral" | "scratch" => Some(Self::Ephemeral),
+            _ => None,
+        }
+    }
+
+    fn agent_items() -> Vec<AgentItem> {
+        vec![
+            AgentItem::new("fresh", "Standard"),
+            AgentItem::new("ephemeral", "Ephemeral"),
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Posture {
     #[default]
     Governed,
     Smart,
     Trusted,
+}
+
+impl AgentChoice for Posture {
+    fn to_wire(&self) -> &'static str {
+        match self {
+            Self::Governed => "governed",
+            Self::Smart => "smart",
+            Self::Trusted => "trusted",
+        }
+    }
+
+    fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "governed" => Some(Self::Governed),
+            "smart" => Some(Self::Smart),
+            "trusted" => Some(Self::Trusted),
+            _ => None,
+        }
+    }
+
+    fn agent_items() -> Vec<AgentItem> {
+        vec![
+            AgentItem::new("governed", "Governed"),
+            AgentItem::new("smart", "Smart"),
+            AgentItem::new("trusted", "Trusted"),
+        ]
+    }
 }
 
 impl Posture {

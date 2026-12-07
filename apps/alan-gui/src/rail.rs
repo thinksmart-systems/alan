@@ -5,14 +5,25 @@
 use std::collections::HashMap;
 
 use nsh_core::element::input;
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 use nsh_core::{EllipsizeMode, ScrollbarSetting};
+use nsh_ui_agent::{ActionOutcome, AgentItem, OffPageDescriptor};
+use nsh_ui_nsh::{
+    AgentScope, ButtonParts, ButtonPartsConfig, DisclosureParts, DisclosurePartsConfig, InputParts,
+    InputPartsConfig, RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions,
+    RovingMember, RovingOrientation, SelectParts, SelectPartsConfig, SwitchParts,
+    SwitchPartsConfig, use_button_parts, use_disclosure_parts, use_input_parts, use_layer_stack,
+    use_part, use_revealed_scope_unit, use_select_parts, use_switch_parts, with_agent_scope,
+};
+use serde_json::Value;
 
+use crate::agent_bridge::{ids, record_parts_handle};
 use crate::avatar::{self, AvatarRole};
 use crate::cli_bridge::{ProjectRecordDto, WorkstreamDto};
 use crate::components::{
-    self, BtnSize, MONO, Tone, apply_font, button_sized, caption, chrome_font, column,
-    divider_h_inset, hex, hexa, ink, is_dark, path, row, section, small, style_edition,
+    self, BtnSize, MONO, Tone, apply_font, button_sized, button_sized_view, caption, chrome_font,
+    column, divider_h_inset, hex, hexa, ink, is_dark, path, row, section, small, style_edition,
 };
 use crate::discovery::Candidate;
 use crate::model::{BranchInfo, IsolationBacking};
@@ -473,7 +484,463 @@ struct RackTracker {
 
 thread_local! {
     static RACK_TRACKER: std::cell::RefCell<Option<RackTracker>> = const { std::cell::RefCell::new(None) };
-    static WORKSTREAM_FORM: std::cell::RefCell<Option<WorkstreamFormState>> = const { std::cell::RefCell::new(None) };
+}
+
+fn workstream_form_off_page() -> Vec<OffPageDescriptor> {
+    vec![
+        OffPageDescriptor::new("input")
+            .id(ids::RACK_WORKSTREAM_NAME)
+            .label("Workstream Name")
+            .section("Project Rack")
+            .reveal_by(ids::RACK_BAY_OPEN, true)
+            .reveal_by(ids::RACK_WORKSTREAM_FORM_OPEN, true)
+            .actions(["setValue", "clear"]),
+        OffPageDescriptor::new("input")
+            .id(ids::RACK_WORKSTREAM_SCOPE)
+            .label("Workstream Scope")
+            .section("Project Rack")
+            .reveal_by(ids::RACK_BAY_OPEN, true)
+            .reveal_by(ids::RACK_WORKSTREAM_FORM_OPEN, true)
+            .actions(["setValue", "clear"]),
+        OffPageDescriptor::new("select")
+            .id(ids::RACK_WORKSTREAM_ISOLATION)
+            .label("Workstream Isolation")
+            .section("Project Rack")
+            .reveal_by(ids::RACK_BAY_OPEN, true)
+            .reveal_by(ids::RACK_WORKSTREAM_FORM_OPEN, true)
+            .closed(true)
+            .items(vec![
+                AgentItem::new("read-only", "Read-Only"),
+                AgentItem::new("shared-queue", "Shared"),
+                AgentItem::new("worktree", "Isolated (CoW)"),
+            ])
+            .actions(["setValue"]),
+        OffPageDescriptor::new("button")
+            .id(ids::RACK_WORKSTREAM_CREATE)
+            .label("Create Workstream")
+            .section("Project Rack")
+            .reveal_by(ids::RACK_BAY_OPEN, true)
+            .reveal_by(ids::RACK_WORKSTREAM_FORM_OPEN, true)
+            .confirm("Create a new Alan workstream?")
+            .actions(["press"]),
+    ]
+}
+
+fn submit_workstream_from_store(store: Store) -> Result<(), String> {
+    if store.cli_busy.get_untracked() {
+        return Ok(());
+    }
+    let Some(p) = store.focused_project() else {
+        return Err("no focused project".to_string());
+    };
+    let name = store.workstream_name.get_untracked();
+    let scope = store.workstream_scope.get_untracked();
+    if name.trim().is_empty() || scope.trim().is_empty() {
+        store
+            .toast
+            .set(Some(("Enter workstream name and scope".into(), false)));
+        return Err("workstream name and scope are required".to_string());
+    }
+    play(Click::Confirm);
+    let submitted_name = name.clone();
+    let submitted_scope = scope.clone();
+    store.create_workstream(
+        p.canonical_root_path,
+        name,
+        scope,
+        store.workstream_persistence.get_untracked().to_string(),
+        store.workstream_write_mode.get_untracked().to_string(),
+        move || {
+            if store.workstream_name.get_untracked() == submitted_name {
+                store.workstream_name.set(String::new());
+            }
+            if store.workstream_scope.get_untracked() == submitted_scope {
+                store.workstream_scope.set(String::new());
+            }
+        },
+    );
+    Ok(())
+}
+
+/// Registers Project Rack & Project Bay semantic parts, the unpinned `rack_bay` dismissal
+/// layer on `AgentLayerStack`, and `use_revealed_scope_unit` scopes for Project Bay and `+ New Workstream`.
+pub(crate) fn register_rack_controls(store: Store) {
+    effect(move || {
+        let unpinned = store.rack_bay_open.get() && !store.rack_bay_pinned.get();
+        store.rack_bay_unpinned_open.set(unpinned);
+    });
+    if let Some(layers) = use_layer_stack() {
+        layers.register_layer(
+            "alan.layer.rack_bay_unpinned",
+            store.rack_bay_unpinned_open,
+            move |_reason| {
+                store.close_rack_bay();
+            },
+        );
+    }
+
+    let rack_layout = use_select_parts(
+        SelectPartsConfig::from_choice(
+            ids::RACK_LAYOUT,
+            "Rack Layout",
+            store.rack_layout,
+            move |next| {
+                store.rack_layout.set(next);
+                Ok(())
+            },
+        )
+        .section("Project Rack"),
+    );
+    record_parts_handle(rack_layout.handle());
+
+    let rack_project = use_select_parts(
+        SelectPartsConfig::new(
+            ids::RACK_PROJECT,
+            "Active Project",
+            Vec::new(),
+            move || untracked(|| store.selected_project.try_get()).flatten(),
+            move |raw| {
+                let exists = untracked(|| {
+                    store
+                        .projects
+                        .with(|ps| ps.iter().any(|p| p.project_key == raw))
+                });
+                if !exists {
+                    return Err(format!("unknown project `{raw}`"));
+                }
+                store.select_project(raw);
+                Ok(())
+            },
+        )
+        .items_fn(move || {
+            untracked(|| store.projects.try_get())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| AgentItem::new(p.project_key.clone(), p.display_name()))
+                .collect()
+        })
+        .section("Project Rack"),
+    );
+    record_parts_handle(rack_project.handle());
+
+    let bay_pinned = use_switch_parts(
+        SwitchPartsConfig::new(
+            ids::RACK_BAY_PINNED,
+            "Pin Project Bay",
+            move || untracked(|| store.rack_bay_pinned.try_get()).unwrap_or(false),
+            move |pinned| {
+                store.rack_bay_pinned.set(pinned);
+                if pinned {
+                    store.open_rack_bay();
+                } else {
+                    store
+                        .rack_bay_unpinned_open
+                        .set(store.rack_bay_open.get_untracked());
+                }
+                play(Click::Toggle);
+                Ok(())
+            },
+        )
+        .section("Project Rack"),
+    );
+    record_parts_handle(bay_pinned.handle());
+
+    let scratchpad = use_button_parts(
+        ButtonPartsConfig::new(ids::RACK_SCRATCHPAD, "Open Scratchpad", move || {
+            play(Click::Crisp);
+            store.open_scratchpad();
+            Ok(())
+        })
+        .section("Project Rack"),
+    );
+    record_parts_handle(scratchpad.handle());
+
+    let open_project = use_button_parts(
+        ButtonPartsConfig::new(ids::RACK_OPEN_PROJECT, "Open Project Folder", move || {
+            store.pick_project();
+            Ok(())
+        })
+        .section("Project Rack"),
+    );
+    record_parts_handle(open_project.handle());
+
+    let mut bay_off_page = vec![
+        OffPageDescriptor::new("select")
+            .id(ids::RACK_AGENT_FOCUS)
+            .label("Focused Agent")
+            .section("Project Rack")
+            .actions(["setValue"]),
+        OffPageDescriptor::new("disclosure")
+            .id(ids::RACK_WORKSTREAM_FORM_OPEN)
+            .label("New Workstream Form")
+            .section("Project Rack")
+            .reveals(true)
+            .actions(["setOpen"]),
+    ];
+    bay_off_page.extend(workstream_form_off_page());
+
+    let bay_open = use_disclosure_parts(
+        DisclosurePartsConfig::new(
+            ids::RACK_BAY_OPEN,
+            "Project Bay",
+            move || untracked(|| store.rack_bay_open.try_get()).unwrap_or(false),
+            move |open| {
+                if open {
+                    store.open_rack_bay();
+                } else {
+                    store.close_rack_bay();
+                }
+                Ok(())
+            },
+        )
+        .section("Project Rack")
+        .reveals(true)
+        .off_page(bay_off_page),
+    );
+    record_parts_handle(bay_open.handle());
+
+    use_revealed_scope_unit(
+        move || store.rack_bay_open.get(),
+        move || {
+            let agent_focus = use_select_parts(
+                SelectPartsConfig::new(
+                    ids::RACK_AGENT_FOCUS,
+                    "Focused Agent",
+                    Vec::new(),
+                    move || {
+                        untracked(|| store.focused())
+                            .map(|i| bay_agent_id(i.key(), &i.agent_path()))
+                    },
+                    move |raw| {
+                        let cartridges = untracked(|| bay_cartridges(store));
+                        let Some((key, agent_path)) = resolve_bay_agent_choice(&cartridges, raw)
+                        else {
+                            return Err(format!("unknown agent `{raw}` in active Project Bay"));
+                        };
+                        store.focus_agent_from_bay(&key, agent_path);
+                        Ok(())
+                    },
+                )
+                .items_fn(move || {
+                    untracked(|| bay_cartridges(store))
+                        .into_iter()
+                        .filter_map(|c| match c.kind {
+                            CartridgeKind::Root {
+                                live_key: Some(live_key),
+                                agent_path,
+                                ..
+                            }
+                            | CartridgeKind::Process {
+                                live_key,
+                                agent_path,
+                                ..
+                            } => Some(AgentItem::new(
+                                bay_agent_id(&live_key, &agent_path),
+                                c.title,
+                            )),
+                            CartridgeKind::Root { live_key: None, .. }
+                            | CartridgeKind::Workstream { .. } => None,
+                        })
+                        .collect()
+                })
+                .section("Project Rack")
+                .reveal_by(ids::RACK_BAY_OPEN, true),
+            );
+            record_parts_handle(agent_focus.handle());
+
+            let ws_form_open = use_disclosure_parts(
+                DisclosurePartsConfig::new(
+                    ids::RACK_WORKSTREAM_FORM_OPEN,
+                    "New Workstream Form",
+                    move || untracked(|| store.workstream_form_open.try_get()).unwrap_or(false),
+                    move |open| {
+                        store.workstream_form_open.set(open);
+                        Ok(())
+                    },
+                )
+                .section("Project Rack")
+                .reveal_by(ids::RACK_BAY_OPEN, true)
+                .reveals(true)
+                .off_page(workstream_form_off_page()),
+            );
+            record_parts_handle(ws_form_open.handle());
+
+            use_revealed_scope_unit(
+                move || store.workstream_form_open.get(),
+                move || {
+                    with_agent_scope(
+                        AgentScope::new().reveal_by(ids::RACK_BAY_OPEN, true),
+                        move || {
+                            let ws_name = use_input_parts(
+                                InputPartsConfig::new(
+                                    ids::RACK_WORKSTREAM_NAME,
+                                    "Workstream Name",
+                                    move || {
+                                        untracked(|| store.workstream_name.try_get())
+                                            .unwrap_or_default()
+                                    },
+                                    move |next| {
+                                        store.workstream_name.set(next.to_string());
+                                        Ok(())
+                                    },
+                                )
+                                .section("Project Rack")
+                                .reveal_by(ids::RACK_WORKSTREAM_FORM_OPEN, true)
+                                .on_clear(move || {
+                                    store.workstream_name.set(String::new());
+                                    Ok(())
+                                }),
+                            );
+                            record_parts_handle(ws_name.handle());
+
+                            let ws_scope = use_input_parts(
+                                InputPartsConfig::new(
+                                    ids::RACK_WORKSTREAM_SCOPE,
+                                    "Workstream Scope",
+                                    move || {
+                                        untracked(|| store.workstream_scope.try_get())
+                                            .unwrap_or_default()
+                                    },
+                                    move |next| {
+                                        store.workstream_scope.set(next.to_string());
+                                        Ok(())
+                                    },
+                                )
+                                .section("Project Rack")
+                                .reveal_by(ids::RACK_WORKSTREAM_FORM_OPEN, true)
+                                .on_clear(move || {
+                                    store.workstream_scope.set(String::new());
+                                    Ok(())
+                                }),
+                            );
+                            record_parts_handle(ws_scope.handle());
+
+                            let ws_iso = use_select_parts(
+                                SelectPartsConfig::new(
+                                    ids::RACK_WORKSTREAM_ISOLATION,
+                                    "Workstream Isolation",
+                                    vec![
+                                        AgentItem::new("read-only", "Read-Only"),
+                                        AgentItem::new("shared-queue", "Shared"),
+                                        AgentItem::new("worktree", "Isolated (CoW)"),
+                                    ],
+                                    move || {
+                                        Some(
+                                            untracked(|| store.workstream_write_mode.try_get())
+                                                .unwrap_or("read-only")
+                                                .to_string(),
+                                        )
+                                    },
+                                    move |raw| {
+                                        let next = match raw.trim().to_ascii_lowercase().as_str() {
+                                            "read-only" | "read_only" | "ro" => "read-only",
+                                            "shared-queue" | "shared_queue" | "shared" => {
+                                                "shared-queue"
+                                            }
+                                            "worktree" | "cow" | "isolated" | "isolated-cow" => {
+                                                "worktree"
+                                            }
+                                            _ => {
+                                                return Err(format!(
+                                                    "unknown workstream isolation `{raw}`"
+                                                ));
+                                            }
+                                        };
+                                        store.workstream_write_mode.set(next);
+                                        Ok(())
+                                    },
+                                )
+                                .section("Project Rack")
+                                .reveal_by(ids::RACK_WORKSTREAM_FORM_OPEN, true),
+                            );
+                            record_parts_handle(ws_iso.handle());
+
+                            let ws_create = use_button_parts(
+                                ButtonPartsConfig::with_args(
+                                    ids::RACK_WORKSTREAM_CREATE,
+                                    "Create Workstream",
+                                    move |_ctx, args| {
+                                        let Some(Value::Object(obj)) = args.first() else {
+                                            return ActionOutcome::Error(
+                                                "confirmed workstream creation requires `{ project_key, name, scope, persistence, write_mode }`"
+                                                    .into(),
+                                            );
+                                        };
+                                        let non_empty = |k: &str| {
+                                            obj.get(k)
+                                                .and_then(Value::as_str)
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                        };
+                                        let Some(project_key) = non_empty("project_key") else {
+                                            return ActionOutcome::Error(
+                                                "workstream `project_key` is required".into(),
+                                            );
+                                        };
+                                        let Some(name) = non_empty("name") else {
+                                            return ActionOutcome::Error(
+                                                "workstream `name` is required".into(),
+                                            );
+                                        };
+                                        let Some(scope) = non_empty("scope") else {
+                                            return ActionOutcome::Error(
+                                                "workstream `scope` is required".into(),
+                                            );
+                                        };
+                                        let persistence = match non_empty("persistence") {
+                                            Some(p @ ("persistent" | "ephemeral")) => p,
+                                            _ => {
+                                                return ActionOutcome::Error(
+                                                    "workstream `persistence` must be `persistent` or `ephemeral`"
+                                                        .into(),
+                                                );
+                                            }
+                                        };
+                                        let write_mode = match non_empty("write_mode") {
+                                            Some(
+                                                w @ ("read-only" | "shared-queue" | "worktree"),
+                                            ) => w,
+                                            _ => {
+                                                return ActionOutcome::Error(
+                                                    "workstream `write_mode` must be `read-only`, `shared-queue`, or `worktree`"
+                                                        .into(),
+                                                );
+                                            }
+                                        };
+                                        let Some(project) = untracked(|| {
+                                            store.projects.with(|list| {
+                                                list.iter()
+                                                    .find(|p| p.project_key == project_key)
+                                                    .cloned()
+                                            })
+                                        }) else {
+                                            return ActionOutcome::Error(format!(
+                                                "project `{project_key}` not found"
+                                            ));
+                                        };
+                                        store.create_workstream(
+                                            project.canonical_root_path,
+                                            name.to_string(),
+                                            scope.to_string(),
+                                            persistence.to_string(),
+                                            write_mode.to_string(),
+                                            || {},
+                                        );
+                                        ActionOutcome::Ok
+                                    },
+                                )
+                                .section("Project Rack")
+                                .reveal_by(ids::RACK_WORKSTREAM_FORM_OPEN, true)
+                                .confirm("Create a new Alan workstream?")
+                                .on_ui_press(move || submit_workstream_from_store(store)),
+                            );
+                            record_parts_handle(ws_create.handle());
+                        },
+                    );
+                },
+            );
+        },
+    );
 }
 
 fn rack_tracker() -> RackTracker {
@@ -495,30 +962,6 @@ fn rack_tracker() -> RackTracker {
         });
         *cell.borrow_mut() = Some(t);
         t
-    })
-}
-
-#[derive(Clone, Copy)]
-struct WorkstreamFormState {
-    name: Signal<String>,
-    scope: Signal<String>,
-    persistence: Signal<&'static str>,
-    write_mode: Signal<&'static str>,
-}
-
-fn workstream_form_state() -> WorkstreamFormState {
-    WORKSTREAM_FORM.with(|cell| {
-        if let Some(s) = *cell.borrow() {
-            return s;
-        }
-        let s = Owner::detached().run(|| WorkstreamFormState {
-            name: signal(String::new()),
-            scope: signal(String::new()),
-            persistence: signal("persistent"),
-            write_mode: signal("read-only"),
-        });
-        *cell.borrow_mut() = Some(s);
-        s
     })
 }
 
@@ -786,21 +1229,46 @@ fn ws_latch_pill(
         )
 }
 
+fn bind_roving_member(view: View, member: &RovingMember) -> View {
+    let m_focus = member.clone();
+    effect(move || {
+        if !m_focus.is_focused() || try_os().is_none() {
+            return;
+        }
+        for key in ["enter", "space"] {
+            let m_act = m_focus.clone();
+            on_key_with(
+                key,
+                KeyOptions {
+                    when: When::NotEditing,
+                    for_focus: true,
+                    ..Default::default()
+                },
+                move |_| m_act.activate(),
+            );
+        }
+    });
+    member.bind(view)
+}
+
 fn project_blade(
     store: Store,
     item: ReadSignal<ProjectRecordDto>,
     index: ReadSignal<usize>,
     is_horizontal: bool,
+    roving: Option<RovingFocus>,
 ) -> View {
     let tracker = rack_tracker();
     let project_key = item.get().project_key.clone();
     let select_pk = project_key.clone();
+    let active_pk = project_key.clone();
     let active_bg_pk = project_key.clone();
     let active_border_pk = project_key.clone();
     let active_edge_pk = project_key.clone();
     let active_latch_pk = project_key.clone();
     let latch_pk = project_key.clone();
     let layout_pk = project_key.clone();
+    let roving_key = format!("proj:{project_key}");
 
     let ws_count = move || {
         item.get()
@@ -1006,6 +1474,24 @@ fn project_blade(
             );
     }
 
+    if let Some(rf) = roving {
+        let act_pk = project_key.clone();
+        let cur_pk = active_pk.clone();
+        let member = rf.register(
+            roving_key,
+            element_ref(),
+            RovingItemOptions::new()
+                .current(move || project_is_active(store, &cur_pk))
+                .on_activate(move || {
+                    if !project_is_active_untracked(store, &act_pk) {
+                        play(Click::Crisp);
+                    }
+                    store.select_project_from_rack(&act_pk);
+                }),
+        );
+        blade = bind_roving_member(blade, &member);
+    }
+
     blade
 }
 
@@ -1017,17 +1503,25 @@ fn unbound_instance_selected_untracked(store: Store, k: &str) -> bool {
     store.focus.get_untracked().as_deref() == Some(k) && store.focused_project().is_none()
 }
 
-fn unbound_tty_blades(store: Store, is_horizontal: bool) -> impl IntoElement {
+fn unbound_tty_blades(
+    store: Store,
+    is_horizontal: bool,
+    roving: Option<RovingFocus>,
+) -> impl IntoElement {
     let tracker = rack_tracker();
     when(
         move || !unbound_tty_instances(store).is_empty() || !store.candidates.with(Vec::is_empty),
         move || {
+            let roving = roving.clone();
             let attached_tty = each(
                 move || unbound_tty_instances(store),
                 |i: &Instance| i.key().to_string(),
                 move |item, _| {
                     let key = item.get().key().to_string();
                     let click_key = key.clone();
+                    let act_key = key.clone();
+                    let cur_key = key.clone();
+                    let roving_key = format!("tty:{key}");
                     let active_bg_key = key.clone();
                     let active_border_key = key.clone();
                     let layout_key = key.clone();
@@ -1162,6 +1656,26 @@ fn unbound_tty_blades(store: Store, is_horizontal: bool) -> impl IntoElement {
                                     ),
                             );
                     }
+                    if let Some(rf) = &roving {
+                        let member = rf.register(
+                            roving_key,
+                            element_ref(),
+                            RovingItemOptions::new()
+                                .current(move || unbound_instance_selected(store, &cur_key))
+                                .on_activate(move || {
+                                    if unbound_instance_selected_untracked(store, &act_key) {
+                                        store.toggle_rack_bay();
+                                    } else {
+                                        play(Click::Crisp);
+                                        store.select_instance(&act_key);
+                                        if !store.rack_bay_pinned.get_untracked() {
+                                            store.close_rack_bay();
+                                        }
+                                    }
+                                }),
+                        );
+                        blade = bind_roving_member(blade, &member);
+                    }
                     blade
                 },
             );
@@ -1287,35 +1801,39 @@ fn scratchpad_mini_module(store: Store, is_horizontal: bool) -> View {
         .shadow(field_blade_shadow(false))
         .cursor_pointer()
         .hover(|s| s.border_color(ink::line_strong()).bg(ink::card()))
-        .active(|s| s.scale(0.99))
-        .on_press(move || {
+        .active(|s| s.scale(0.99));
+    module = if let Some(parts) = use_part::<ButtonParts>(ids::RACK_SCRATCHPAD) {
+        parts.bind_trigger(module)
+    } else {
+        module.on_press(move || {
             play(Click::Crisp);
             store.open_scratchpad();
         })
-        .on_layout(move |b: &Bounds<Points>| {
-            let frame = BladeFrame {
-                origin: if is_horizontal {
-                    b.origin.x.0
-                } else {
-                    b.origin.y.0
-                },
-                extent: if is_horizontal {
-                    b.size.width.0
-                } else {
-                    b.size.height.0
-                },
-                scrolled: false,
-            };
-            if is_horizontal {
-                tracker.top_blades.with(|m| {
-                    m.insert(SCRATCHPAD_TRACK_KEY.to_string(), frame);
-                });
+    };
+    module = module.on_layout(move |b: &Bounds<Points>| {
+        let frame = BladeFrame {
+            origin: if is_horizontal {
+                b.origin.x.0
             } else {
-                tracker.side_blades.with(|m| {
-                    m.insert(SCRATCHPAD_TRACK_KEY.to_string(), frame);
-                });
-            }
-        });
+                b.origin.y.0
+            },
+            extent: if is_horizontal {
+                b.size.width.0
+            } else {
+                b.size.height.0
+            },
+            scrolled: false,
+        };
+        if is_horizontal {
+            tracker.top_blades.with(|m| {
+                m.insert(SCRATCHPAD_TRACK_KEY.to_string(), frame);
+            });
+        } else {
+            tracker.side_blades.with(|m| {
+                m.insert(SCRATCHPAD_TRACK_KEY.to_string(), frame);
+            });
+        }
+    });
 
     if is_horizontal {
         module = module
@@ -1367,12 +1885,12 @@ fn scratchpad_mini_module(store: Store, is_horizontal: bool) -> View {
 }
 
 fn bind_folder_trigger(store: Store) -> View {
-    button_sized("+", Tone::Plain, BtnSize::Xs, move || {
-        store.pick_project();
-    })
-    .w(px(24.0))
-    .px(px(0.0))
-    .flex_shrink_0()
+    let btn = if let Some(parts) = use_part::<ButtonParts>(ids::RACK_OPEN_PROJECT) {
+        parts.bind_trigger(button_sized_view("+", Tone::Plain, BtnSize::Xs))
+    } else {
+        button_sized("+", Tone::Plain, BtnSize::Xs, move || store.pick_project())
+    };
+    btn.w(px(24.0)).px(px(0.0)).flex_shrink_0()
 }
 
 /// Form 3: Horizontal 1U Eurorack Project Rack strip across the top of the workbench.
@@ -1382,6 +1900,15 @@ pub fn render_top_rack(store: Store) -> View {
         let key = active_rack_key(store);
         recompute_top_notch(tracker, key.as_deref());
     });
+
+    let roving = RovingFocus::new(
+        RovingFocusOptions::new()
+            .orientation(RovingOrientation::Horizontal)
+            .looping(true)
+            .activation(RovingActivation::Manual),
+    );
+    let roving_blades = roving.clone();
+    let roving_tty = roving.clone();
 
     let blades_row = row()
         .gap(px(6.0))
@@ -1401,9 +1928,9 @@ pub fn render_top_rack(store: Store) -> View {
         .child(each(
             move || store.projects.get(),
             |p: &ProjectRecordDto| p.project_key.clone(),
-            move |item, index| project_blade(store, item, index, true),
+            move |item, index| project_blade(store, item, index, true, Some(roving_blades.clone())),
         ))
-        .child(unbound_tty_blades(store, true));
+        .child(unbound_tty_blades(store, true, Some(roving_tty)));
 
     let blades_scroll = scroll()
         .horizontal()
@@ -1490,6 +2017,15 @@ pub fn render_side_rack(store: Store) -> View {
         .child(rack_screw_pair(false))
         .child(bind_folder_trigger(store));
 
+    let roving = RovingFocus::new(
+        RovingFocusOptions::new()
+            .orientation(RovingOrientation::Vertical)
+            .looping(true)
+            .activation(RovingActivation::Manual),
+    );
+    let roving_blades = roving.clone();
+    let roving_tty = roving.clone();
+
     let blades_col = column()
         .gap(px(4.0))
         .pb(px(6.0))
@@ -1509,9 +2045,11 @@ pub fn render_side_rack(store: Store) -> View {
         .child(each(
             move || store.projects.get(),
             |p: &ProjectRecordDto| p.project_key.clone(),
-            move |item, index| project_blade(store, item, index, false),
+            move |item, index| {
+                project_blade(store, item, index, false, Some(roving_blades.clone()))
+            },
         ))
-        .child(unbound_tty_blades(store, false));
+        .child(unbound_tty_blades(store, false, Some(roving_tty)));
 
     let blades_scroll = scroll()
         .flex_1()
@@ -1618,6 +2156,39 @@ struct BayCartridgeItem {
     isolation_tag: Option<String>,
     git_worktree_fallback: bool,
     kind: CartridgeKind,
+}
+
+fn bay_agent_id(live_key: &str, agent_path: &str) -> String {
+    format!("{live_key}::{agent_path}")
+}
+
+fn resolve_bay_agent_choice(
+    cartridges: &[BayCartridgeItem],
+    raw: &str,
+) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    cartridges.iter().find_map(|c| match &c.kind {
+        CartridgeKind::Root {
+            live_key: Some(live_key),
+            agent_path,
+            ..
+        }
+        | CartridgeKind::Process {
+            live_key,
+            agent_path,
+            ..
+        } => {
+            if bay_agent_id(live_key, agent_path) == trimmed || agent_path == trimmed {
+                Some((live_key.clone(), agent_path.clone()))
+            } else {
+                None
+            }
+        }
+        CartridgeKind::Root { live_key: None, .. } | CartridgeKind::Workstream { .. } => None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1930,7 +2501,7 @@ fn bay_header(store: Store, bay: BayPalette, compact_subline: bool) -> View {
         },
     ));
 
-    let pin_btn = view()
+    let pin_btn_view = view()
         .h(px(21.0))
         .px(px(7.0))
         .rounded(px(4.0))
@@ -1956,7 +2527,6 @@ fn bay_header(store: Store, bay: BayPalette, compact_subline: bool) -> View {
         .cursor_pointer()
         .hover(|s| s.border_color(bay.line_strong).bg(bay.card_hover))
         .active(|s| s.scale(0.97))
-        .on_press(move || store.toggle_rack_bay_pin())
         .child(
             apply_font(
                 text(move || {
@@ -1978,6 +2548,11 @@ fn bay_header(store: Store, bay: BayPalette, compact_subline: bool) -> View {
                 }
             }),
         );
+    let pin_btn = if let Some(pin_parts) = use_part::<SwitchParts>(ids::RACK_BAY_PINNED) {
+        pin_parts.bind(pin_btn_view)
+    } else {
+        pin_btn_view.on_press(move || store.toggle_rack_bay_pin())
+    };
 
     let close_btn = view()
         .w(px(21.0))
@@ -2055,14 +2630,57 @@ fn bay_header(store: Store, bay: BayPalette, compact_subline: bool) -> View {
     }
 }
 
+fn activate_bay_cartridge(store: Store, item: BayCartridgeItem) {
+    play(Click::Crisp);
+    match item.kind {
+        CartridgeKind::Root {
+            live_key: Some(k),
+            agent_path,
+            ..
+        } => {
+            store.focus_agent_from_bay(&k, agent_path);
+        }
+        CartridgeKind::Root {
+            live_key: None,
+            project_key: Some(pk),
+            ..
+        } => {
+            store.select_project(&pk);
+            if !store.rack_bay_pinned.get_untracked() {
+                store.close_rack_bay();
+            }
+        }
+        CartridgeKind::Workstream { project_key, .. } => {
+            store.select_project(&project_key);
+            if !store.rack_bay_pinned.get_untracked() {
+                store.close_rack_bay();
+            }
+        }
+        CartridgeKind::Process {
+            live_key,
+            agent_path,
+            ..
+        } => {
+            store.focus_agent_from_bay(&live_key, agent_path);
+        }
+        CartridgeKind::Root {
+            live_key: None,
+            project_key: None,
+            ..
+        } => {}
+    }
+}
+
 fn bay_cartridge(
     store: Store,
     bay: BayPalette,
     item: ReadSignal<BayCartridgeItem>,
     card_width: Option<f32>,
+    roving: Option<RovingFocus>,
 ) -> View {
     let initial = item.get();
     let is_root = matches!(initial.kind, CartridgeKind::Root { .. });
+    let roving_key = format!("cartridge:{}", initial.key);
     let av_seed = initial.avatar_seed.clone();
     let av_role = initial.avatar_role;
 
@@ -2238,46 +2856,7 @@ fn bay_cartridge(
         .ease_in_out()
         .hover(move |s| s.border_color(bay.line_strong).bg(bay.card_hover))
         .active(|s| s.scale(0.99))
-        .on_press(move || {
-            play(Click::Crisp);
-            match item.get().kind {
-                CartridgeKind::Root {
-                    live_key: Some(k),
-                    agent_path,
-                    ..
-                } => {
-                    store.focus_agent_from_bay(&k, agent_path);
-                }
-                CartridgeKind::Root {
-                    live_key: None,
-                    project_key: Some(pk),
-                    ..
-                } => {
-                    store.select_project(&pk);
-                    if !store.rack_bay_pinned.get_untracked() {
-                        store.close_rack_bay();
-                    }
-                }
-                CartridgeKind::Workstream { project_key, .. } => {
-                    store.select_project(&project_key);
-                    if !store.rack_bay_pinned.get_untracked() {
-                        store.close_rack_bay();
-                    }
-                }
-                CartridgeKind::Process {
-                    live_key,
-                    agent_path,
-                    ..
-                } => {
-                    store.focus_agent_from_bay(&live_key, agent_path);
-                }
-                CartridgeKind::Root {
-                    live_key: None,
-                    project_key: None,
-                    ..
-                } => {}
-            }
-        })
+        .on_press(move || activate_bay_cartridge(store, item.get()))
         .flex()
         .flex_row()
         .items_center()
@@ -2292,6 +2871,17 @@ fn bay_cartridge(
                 .child(line2),
         );
 
+    if let Some(rf) = roving {
+        let member = rf.register(
+            roving_key,
+            element_ref(),
+            RovingItemOptions::new()
+                .current(move || item.get().is_focused)
+                .on_activate(move || activate_bay_cartridge(store, item.get())),
+        );
+        card_view = bind_roving_member(card_view, &member);
+    }
+
     if let Some(w) = card_width {
         card_view = card_view.w(px(w)).flex_shrink_0();
     } else {
@@ -2301,7 +2891,12 @@ fn bay_cartridge(
     card_view
 }
 
-fn new_workstream_cartridge(store: Store, bay: BayPalette, card_width: Option<f32>) -> View {
+fn new_workstream_cartridge(
+    store: Store,
+    bay: BayPalette,
+    card_width: Option<f32>,
+    roving: Option<RovingFocus>,
+) -> View {
     let mut trigger = view()
         .min_h(px(54.0))
         .px(px(10.0))
@@ -2325,11 +2920,29 @@ fn new_workstream_cartridge(store: Store, bay: BayPalette, card_width: Option<f3
         })
         .cursor_pointer()
         .hover(move |s| s.border_color(bay.fg_muted).bg(bay.card_hover))
-        .active(|s| s.scale(0.99))
-        .on_press(move || {
+        .active(|s| s.scale(0.99));
+    trigger = if let Some(parts) = use_part::<DisclosureParts>(ids::RACK_WORKSTREAM_FORM_OPEN) {
+        parts.bind_trigger(trigger, "New Workstream")
+    } else {
+        trigger.on_press(move || {
             play(Click::Toggle);
             store.workstream_form_open.update(|open| *open = !*open);
         })
+    };
+    if let Some(rf) = roving {
+        let member = rf.register(
+            "cartridge:__new_workstream__",
+            element_ref(),
+            RovingItemOptions::new()
+                .current(move || store.workstream_form_open.get())
+                .on_activate(move || {
+                    play(Click::Toggle);
+                    store.workstream_form_open.update(|open| *open = !*open);
+                }),
+        );
+        trigger = bind_roving_member(trigger, &member);
+    }
+    trigger = trigger
         .flex()
         .flex_row()
         .items_center()
@@ -2395,11 +3008,10 @@ fn bay_segment_bar(bay: BayPalette) -> View {
         .bg(bay.well_bg)
 }
 
-fn bay_segment(
+fn bay_segment_view(
     bay: BayPalette,
     label: &'static str,
     active: impl Fn() -> bool + 'static,
-    action: impl Fn() + 'static,
     compact: bool,
 ) -> View {
     let active_bg = std::rc::Rc::new(active);
@@ -2421,10 +3033,6 @@ fn bay_segment(
             }
         })
         .hover(move |s| s.bg(bay.card_bg))
-        .on_press(move || {
-            play(Click::Toggle);
-            action();
-        })
         .child(
             apply_font(text(label), chrome_font())
                 .text_size(px(if compact { 9.5 } else { 10.5 }))
@@ -2433,13 +3041,46 @@ fn bay_segment(
         )
 }
 
+fn bay_segment(
+    bay: BayPalette,
+    label: &'static str,
+    active: impl Fn() -> bool + 'static,
+    action: impl Fn() + 'static,
+    compact: bool,
+) -> View {
+    bay_segment_view(bay, label, active, compact).on_press(move || {
+        play(Click::Toggle);
+        action();
+    })
+}
+
 fn bay_input_box(
     bay: BayPalette,
     placeholder: &'static str,
     value: Signal<String>,
+    parts: Option<InputParts>,
     on_submit: impl Fn() + 'static,
     on_escape: impl Fn() + 'static,
 ) -> View {
+    let mut inp = input()
+        .w_full()
+        .text_size(px(11.5))
+        .text_color(bay.fg)
+        .placeholder(placeholder)
+        .placeholder_color(bay.fg_faint)
+        .caret_color(bay.focus_rim)
+        .value(move || value.get())
+        .on_key_press(move |key: &str| {
+            if key == "Escape" {
+                on_escape();
+            }
+        })
+        .on_submit(move |_: &str| on_submit());
+    inp = if let Some(p) = parts {
+        p.bind_text_input(inp)
+    } else {
+        inp.on_change(move |v: &str| value.set(v.to_string()))
+    };
     view()
         .h(px(26.0))
         .px(px(8.0))
@@ -2449,61 +3090,18 @@ fn bay_input_box(
         .bg(bay.well_bg)
         .flex()
         .items_center()
-        .child(
-            input()
-                .w_full()
-                .text_size(px(11.5))
-                .text_color(bay.fg)
-                .placeholder(placeholder)
-                .placeholder_color(bay.fg_faint)
-                .caret_color(bay.focus_rim)
-                .value(move || value.get())
-                .on_change(move |v: &str| value.set(v.to_string()))
-                .on_key_press(move |key: &str| {
-                    if key == "Escape" {
-                        on_escape();
-                    }
-                })
-                .on_submit(move |_: &str| on_submit()),
-        )
+        .child(inp)
 }
 
 fn workstream_creation_form(store: Store, bay: BayPalette, single_row: bool) -> View {
-    let form = workstream_form_state();
+    let ws_form_parts = use_part::<DisclosureParts>(ids::RACK_WORKSTREAM_FORM_OPEN);
+    let ws_name_parts = use_part::<InputParts>(ids::RACK_WORKSTREAM_NAME);
+    let ws_scope_parts = use_part::<InputParts>(ids::RACK_WORKSTREAM_SCOPE);
+    let ws_iso_parts = use_part::<SelectParts>(ids::RACK_WORKSTREAM_ISOLATION);
+    let ws_create_parts = use_part::<ButtonParts>(ids::RACK_WORKSTREAM_CREATE);
 
     let submit_ws = move || {
-        if store.cli_busy.get_untracked() {
-            return;
-        }
-        let Some(p) = store.focused_project() else {
-            return;
-        };
-        let name = form.name.get_untracked();
-        let scope = form.scope.get_untracked();
-        if name.trim().is_empty() || scope.trim().is_empty() {
-            store
-                .toast
-                .set(Some(("Enter workstream name and scope".into(), false)));
-            return;
-        }
-        play(Click::Confirm);
-        let submitted_name = name.clone();
-        let submitted_scope = scope.clone();
-        store.create_workstream(
-            p.canonical_root_path,
-            name,
-            scope,
-            form.persistence.get_untracked().to_string(),
-            form.write_mode.get_untracked().to_string(),
-            move || {
-                if form.name.get_untracked() == submitted_name {
-                    form.name.set(String::new());
-                }
-                if form.scope.get_untracked() == submitted_scope {
-                    form.scope.set(String::new());
-                }
-            },
-        );
+        let _ = submit_workstream_from_store(store);
     };
 
     let close_form = move || store.workstream_form_open.set(false);
@@ -2512,42 +3110,84 @@ fn workstream_creation_form(store: Store, bay: BayPalette, single_row: bool) -> 
         .child(bay_segment(
             bay,
             "Persistent",
-            move || form.persistence.get() == "persistent",
-            move || form.persistence.set("persistent"),
+            move || store.workstream_persistence.get() == "persistent",
+            move || store.workstream_persistence.set("persistent"),
             !single_row,
         ))
         .child(bay_segment(
             bay,
             "One-off",
-            move || form.persistence.get() == "one-off",
-            move || form.persistence.set("one-off"),
+            move || store.workstream_persistence.get() == "one-off",
+            move || store.workstream_persistence.set("one-off"),
             !single_row,
         ));
 
-    let isolation_bar = bay_segment_bar(bay)
-        .child(bay_segment(
-            bay,
-            "Read-Only",
-            move || form.write_mode.get() == "read-only",
-            move || form.write_mode.set("read-only"),
-            !single_row,
-        ))
-        .child(bay_segment(
-            bay,
-            "Shared",
-            move || form.write_mode.get() == "shared-queue",
-            move || form.write_mode.set("shared-queue"),
-            !single_row,
-        ))
-        .child(bay_segment(
-            bay,
-            "Isolated (CoW)",
-            move || form.write_mode.get() == "worktree",
-            move || form.write_mode.set("worktree"),
-            !single_row,
-        ));
+    let mut isolation_bar = bay_segment_bar(bay)
+        .child(if let Some(iso) = &ws_iso_parts {
+            iso.bind_option(
+                bay_segment_view(
+                    bay,
+                    "Read-Only",
+                    move || store.workstream_write_mode.get() == "read-only",
+                    !single_row,
+                ),
+                "read-only",
+                "Read-Only",
+            )
+        } else {
+            bay_segment(
+                bay,
+                "Read-Only",
+                move || store.workstream_write_mode.get() == "read-only",
+                move || store.workstream_write_mode.set("read-only"),
+                !single_row,
+            )
+        })
+        .child(if let Some(iso) = &ws_iso_parts {
+            iso.bind_option(
+                bay_segment_view(
+                    bay,
+                    "Shared",
+                    move || store.workstream_write_mode.get() == "shared-queue",
+                    !single_row,
+                ),
+                "shared-queue",
+                "Shared",
+            )
+        } else {
+            bay_segment(
+                bay,
+                "Shared",
+                move || store.workstream_write_mode.get() == "shared-queue",
+                move || store.workstream_write_mode.set("shared-queue"),
+                !single_row,
+            )
+        })
+        .child(if let Some(iso) = &ws_iso_parts {
+            iso.bind_option(
+                bay_segment_view(
+                    bay,
+                    "Isolated (CoW)",
+                    move || store.workstream_write_mode.get() == "worktree",
+                    !single_row,
+                ),
+                "worktree",
+                "Isolated (CoW)",
+            )
+        } else {
+            bay_segment(
+                bay,
+                "Isolated (CoW)",
+                move || store.workstream_write_mode.get() == "worktree",
+                move || store.workstream_write_mode.set("worktree"),
+                !single_row,
+            )
+        });
+    if let Some(iso) = &ws_iso_parts {
+        isolation_bar = iso.bind_group(isolation_bar);
+    }
 
-    let create_btn = view()
+    let create_btn_view = view()
         .h(px(25.0))
         .px(px(10.0))
         .rounded(px(4.5))
@@ -2558,13 +3198,17 @@ fn workstream_creation_form(store: Store, bay: BayPalette, single_row: bool) -> 
         .cursor_pointer()
         .hover(|s| s.opacity(0.92))
         .active(|s| s.scale(0.97))
-        .on_press(submit_ws)
         .child(
             apply_font(text("Create"), chrome_font())
                 .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(bay.primary_fg),
         );
+    let create_btn = if let Some(btn) = &ws_create_parts {
+        btn.bind_trigger(create_btn_view)
+    } else {
+        create_btn_view.on_press(submit_ws)
+    };
 
     let cancel_btn = view()
         .h(px(25.0))
@@ -2593,19 +3237,21 @@ fn workstream_creation_form(store: Store, bay: BayPalette, single_row: bool) -> 
     let name_box = bay_input_box(
         bay,
         "name (e.g. api-refactor)",
-        form.name,
+        store.workstream_name,
+        ws_name_parts,
         submit_ws,
         close_form,
     );
     let scope_box = bay_input_box(
         bay,
         "scope or goal summary",
-        form.scope,
+        store.workstream_scope,
+        ws_scope_parts,
         submit_ws,
         close_form,
     );
 
-    if single_row {
+    let form_view = if single_row {
         view()
             .w_full()
             .pt(px(8.0))
@@ -2640,6 +3286,11 @@ fn workstream_creation_form(store: Store, bay: BayPalette, single_row: bool) -> 
                     .child(cancel_btn)
                     .child(create_btn),
             )
+    };
+    if let Some(open) = &ws_form_parts {
+        open.bind_content(form_view)
+    } else {
+        form_view
     }
 }
 
@@ -2647,6 +3298,13 @@ fn workstream_creation_form(store: Store, bay: BayPalette, single_row: bool) -> 
 pub fn render_top_bay(store: Store) -> View {
     let tracker = rack_tracker();
     let bay = bay_palette();
+    let bay_open_parts = use_part::<DisclosureParts>(ids::RACK_BAY_OPEN);
+    let roving = RovingFocus::new(
+        RovingFocusOptions::new()
+            .orientation(RovingOrientation::Both)
+            .looping(true)
+            .activation(RovingActivation::Manual),
+    );
 
     let notch = when(
         move || active_rack_key(store).is_some(),
@@ -2663,27 +3321,47 @@ pub fn render_top_bay(store: Store) -> View {
 
     let cards_scroll_section = when(
         move || store.focused_project().is_some() || store.focused().is_some(),
-        move || {
-            let cards_grid = view()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(each(
-                    move || bay_cartridges(store),
-                    |c: &BayCartridgeItem| c.key.clone(),
-                    move |item, _| bay_cartridge(store, bay, item, Some(TOP_CARTRIDGE_W)),
-                ))
-                .child(when(
-                    move || store.focused_project().is_some(),
-                    move || new_workstream_cartridge(store, bay, Some(TOP_CARTRIDGE_W)),
-                ));
+        {
+            let roving = roving.clone();
+            move || {
+                let roving_cards = roving.clone();
+                let roving_new = roving.clone();
+                let cards_grid = view()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(each(
+                        move || bay_cartridges(store),
+                        |c: &BayCartridgeItem| c.key.clone(),
+                        move |item, _| {
+                            bay_cartridge(
+                                store,
+                                bay,
+                                item,
+                                Some(TOP_CARTRIDGE_W),
+                                Some(roving_cards.clone()),
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || store.focused_project().is_some(),
+                        move || {
+                            new_workstream_cartridge(
+                                store,
+                                bay,
+                                Some(TOP_CARTRIDGE_W),
+                                Some(roving_new.clone()),
+                            )
+                        },
+                    ));
 
-            scroll()
-                .w_full()
-                .max_h(px(TOP_BAY_GRID_MAX_H))
-                .child(cards_grid)
+                scroll()
+                    .w_full()
+                    .max_h(px(TOP_BAY_GRID_MAX_H))
+                    .child(cards_grid)
+            }
         },
     );
 
@@ -2726,6 +3404,9 @@ pub fn render_top_bay(store: Store) -> View {
             .child(cards_scroll_section)
             .child(form_row),
     );
+    if let Some(open) = &bay_open_parts {
+        inner_surface = open.bind_content(inner_surface);
+    }
 
     view().relative().w_full().child(inner_surface).child(notch)
 }
@@ -2734,6 +3415,13 @@ pub fn render_top_bay(store: Store) -> View {
 pub fn render_side_bay(store: Store) -> View {
     let tracker = rack_tracker();
     let bay = bay_palette();
+    let bay_open_parts = use_part::<DisclosureParts>(ids::RACK_BAY_OPEN);
+    let roving = RovingFocus::new(
+        RovingFocusOptions::new()
+            .orientation(RovingOrientation::Vertical)
+            .looping(true)
+            .activation(RovingActivation::Manual),
+    );
 
     let notch = when(
         move || active_rack_key(store).is_some(),
@@ -2753,22 +3441,31 @@ pub fn render_side_bay(store: Store) -> View {
 
     let cards_scroll_section = when(
         move || store.focused_project().is_some() || store.focused().is_some(),
-        move || {
-            let cards_list = column()
-                .w_full()
-                .gap(px(6.0))
-                .pb(px(4.0))
-                .child(each(
-                    move || bay_cartridges(store),
-                    |c: &BayCartridgeItem| c.key.clone(),
-                    move |item, _| bay_cartridge(store, bay, item, None),
-                ))
-                .child(when(
-                    move || store.focused_project().is_some(),
-                    move || new_workstream_cartridge(store, bay, None),
-                ));
+        {
+            let roving = roving.clone();
+            move || {
+                let roving_cards = roving.clone();
+                let roving_new = roving.clone();
+                let cards_list = column()
+                    .w_full()
+                    .gap(px(6.0))
+                    .pb(px(4.0))
+                    .child(each(
+                        move || bay_cartridges(store),
+                        |c: &BayCartridgeItem| c.key.clone(),
+                        move |item, _| {
+                            bay_cartridge(store, bay, item, None, Some(roving_cards.clone()))
+                        },
+                    ))
+                    .child(when(
+                        move || store.focused_project().is_some(),
+                        move || {
+                            new_workstream_cartridge(store, bay, None, Some(roving_new.clone()))
+                        },
+                    ));
 
-            scroll().flex_1().min_h(px(0.0)).child(cards_list)
+                scroll().flex_1().min_h(px(0.0)).child(cards_list)
+            }
         },
     );
 
@@ -2812,6 +3509,9 @@ pub fn render_side_bay(store: Store) -> View {
             .child(cards_scroll_section)
             .child(form_footer),
     );
+    if let Some(open) = &bay_open_parts {
+        inner_surface = open.bind_content(inner_surface);
+    }
 
     view()
         .relative()
@@ -3042,5 +3742,54 @@ mod tests {
         assert_eq!(cards[2].status_label, "running");
         assert_eq!(cards[2].isolation_tag.as_deref(), Some("CoW"));
         assert!(!cards[2].git_worktree_fallback);
+    }
+
+    #[test]
+    fn resolve_bay_agent_choice_scopes_strictly_to_active_bay_cartridges() {
+        let mut proj_a = test_project(Vec::new());
+        proj_a.project_key = "proj-a".into();
+        let mut inst_a = test_instance(true, false, Activity::Idle, 0);
+        inst_a.candidate.status.boot_id = "boot-a".into();
+        inst_a.snap.root_agent = "/agent/root".into();
+
+        let mut proj_b = test_project(Vec::new());
+        proj_b.project_key = "proj-b".into();
+        let mut inst_b = test_instance(true, false, Activity::Idle, 0);
+        inst_b.candidate.status.boot_id = "boot-b".into();
+        inst_b.snap.root_agent = "/agent/root".into();
+        inst_b.snap.processes.push(ProcessNode {
+            pid: 9,
+            agent_path: "/agent/9".into(),
+            parent_pid: Some(1),
+            status: "working".into(),
+            isolation: "native_cow".into(),
+            title: "worker".into(),
+        });
+
+        let cards_b = build_bay_cartridges_for_project(
+            &proj_b,
+            Some(&inst_b),
+            Some("boot-a"),
+            Some("/agent/root"),
+            false,
+        );
+        // Both scoped and bare `/agent/root` resolve to `boot-b`, never `boot-a`.
+        assert_eq!(
+            resolve_bay_agent_choice(&cards_b, "boot-b::/agent/root"),
+            Some(("boot-b".into(), "/agent/root".into()))
+        );
+        assert_eq!(
+            resolve_bay_agent_choice(&cards_b, "/agent/root"),
+            Some(("boot-b".into(), "/agent/root".into()))
+        );
+        assert_eq!(
+            resolve_bay_agent_choice(&cards_b, "boot-b::/agent/9"),
+            Some(("boot-b".into(), "/agent/9".into()))
+        );
+        // Rejects instance keys belonging to a different project's bay.
+        assert_eq!(
+            resolve_bay_agent_choice(&cards_b, "boot-a::/agent/root"),
+            None
+        );
     }
 }

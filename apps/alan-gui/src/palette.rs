@@ -7,13 +7,208 @@ use std::path::{Path, PathBuf};
 
 use nsh_core::element::input;
 use nsh_core::prelude::*;
+use nsh_ui_agent::{AgentItem, ChangeSource, OffPageDescriptor, current_change_source};
+use nsh_ui_nsh::{
+    ComboboxParts, ComboboxPartsConfig, DialogParts, DialogPartsConfig, RovingOrientation,
+    use_combobox_parts, use_dialog_parts, use_part, use_revealed_scope_unit,
+};
 
+use crate::agent_bridge::{ids, record_parts_handle};
 use crate::components::{
-    MONO, body, caption, card, divider_h, ink, kbd, list_row, modal_chassis, path, row, small,
-    sunken,
+    MONO, body, caption, card, divider_h, ink, kbd, list_row, list_row_view, modal_chassis, path,
+    row, small, sunken,
 };
 use crate::state::{DrawerTab, RackLayout, StageTab, Store};
 use crate::tactile;
+
+fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::ToggleMountFinder => Some(ids::INSPECTOR_FINDER_MOUNT),
+        _ => None,
+    }
+}
+
+/// Registers Command Palette (`PALETTE_OPEN` + revealed `PALETTE_QUERY` combobox).
+pub(crate) fn register_palette_controls(store: Store) {
+    let palette_open = use_dialog_parts(
+        DialogPartsConfig::new(
+            ids::PALETTE_OPEN,
+            "Command Palette",
+            store.palette_open,
+            move |open| {
+                if open {
+                    store.mount_picker_open.set(false);
+                    store.palette_open.set(true);
+                } else {
+                    store.palette_open.set(false);
+                    store.palette_query.set(String::new());
+                }
+            },
+        )
+        .section("Palette")
+        .off_page(vec![
+            OffPageDescriptor::new("combobox")
+                .id(ids::PALETTE_QUERY)
+                .label("Command Palette Query")
+                .section("Palette")
+                .actions(["setQuery", "setValue", "select", "clear"]),
+        ]),
+    );
+    record_parts_handle(palette_open.handle());
+
+    use_revealed_scope_unit(
+        move || store.palette_open.get(),
+        move || {
+            let combo = use_combobox_parts(
+                ComboboxPartsConfig::new(
+                    ids::PALETTE_QUERY,
+                    "Command Palette Query",
+                    Vec::new(),
+                    || None,
+                    move |raw| {
+                        let query = untracked(|| store.palette_query.try_get()).unwrap_or_default();
+                        let visible = untracked(|| filter(items(store), &query));
+                        let picked = visible
+                            .into_iter()
+                            .find(|item| format!("{:?}", item.command) == raw)
+                            .or_else(|| {
+                                untracked(|| items(store))
+                                    .into_iter()
+                                    .find(|item| format!("{:?}", item.command) == raw)
+                            });
+                        let Some(item) = picked else {
+                            return Err(format!("unknown command `{raw}`"));
+                        };
+                        if let Some(guarded_id) = guarded_control_for_command(&item.command)
+                            && !matches!(
+                                current_change_source(),
+                                Some(ChangeSource::Pointer | ChangeSource::Keyboard)
+                            )
+                        {
+                            return Err(format!(
+                                "command `{raw}` requires confirmation; invoke guarded control `{guarded_id}` instead"
+                            ));
+                        }
+                        tactile::play(tactile::Click::Toggle);
+                        run(store, &item.command);
+                        Ok(())
+                    },
+                )
+                .items_fn(move || {
+                    let query = untracked(|| store.palette_query.try_get()).unwrap_or_default();
+                    untracked(|| filter(items(store), &query))
+                        .into_iter()
+                        .filter(|item| guarded_control_for_command(&item.command).is_none())
+                        .map(|item| AgentItem::new(format!("{:?}", item.command), item.label))
+                        .collect()
+                })
+                .query_fn(move || untracked(|| store.palette_query.try_get()).unwrap_or_default())
+                .on_query_change(move |q| {
+                    store.palette_query.set(q.to_string());
+                    Ok(())
+                })
+                .open_fn(move || untracked(|| store.palette_open.try_get()).unwrap_or(false))
+                .on_open_change(move |open| {
+                    store.palette_open.set(open);
+                    if !open {
+                        store.palette_query.set(String::new());
+                    }
+                    Ok(())
+                })
+                .orientation(RovingOrientation::Vertical)
+                .section("Palette")
+                .reveal_by(ids::PALETTE_OPEN, true),
+            );
+            record_parts_handle(combo.handle());
+        },
+    );
+}
+
+/// Registers Host Mount Picker (`MOUNT_PICKER_OPEN` + revealed `MOUNT_PICKER_QUERY` combobox).
+pub(crate) fn register_mount_picker_controls(store: Store) {
+    let picker_open = use_dialog_parts(
+        DialogPartsConfig::new(
+            ids::MOUNT_PICKER_OPEN,
+            "Host Mount Picker",
+            store.mount_picker_open,
+            move |open| {
+                if open {
+                    store.open_mount_picker();
+                } else {
+                    store.close_mount_picker();
+                }
+            },
+        )
+        .section("Mounts")
+        .off_page(vec![
+            OffPageDescriptor::new("combobox")
+                .id(ids::MOUNT_PICKER_QUERY)
+                .label("Host Mount Picker Query")
+                .section("Mounts")
+                .actions(["setQuery", "setValue", "select", "clear"]),
+        ]),
+    );
+    record_parts_handle(picker_open.handle());
+
+    use_revealed_scope_unit(
+        move || store.mount_picker_open.get(),
+        move || {
+            let combo = use_combobox_parts(
+                ComboboxPartsConfig::new(
+                    ids::MOUNT_PICKER_QUERY,
+                    "Host Mount Picker Query",
+                    Vec::new(),
+                    || None,
+                    move |raw| {
+                        let query =
+                            untracked(|| store.mount_picker_query.try_get()).unwrap_or_default();
+                        let candidates = untracked(|| mount_candidates(store, &query));
+                        let path = candidates
+                            .into_iter()
+                            .find(|c| c.path.display().to_string() == raw)
+                            .map(|c| c.path)
+                            .unwrap_or_else(|| {
+                                let home = std::env::var_os("HOME").map(PathBuf::from);
+                                expand_tilde(raw, home.as_deref())
+                            });
+                        tactile::play(tactile::Click::Toggle);
+                        store.add_mount_chip(path, false);
+                        store.close_mount_picker();
+                        Ok(())
+                    },
+                )
+                .items_fn(move || {
+                    let query =
+                        untracked(|| store.mount_picker_query.try_get()).unwrap_or_default();
+                    untracked(|| mount_candidates(store, &query))
+                        .into_iter()
+                        .map(|c| AgentItem::new(c.path.display().to_string(), c.label))
+                        .collect()
+                })
+                .query_fn(move || {
+                    untracked(|| store.mount_picker_query.try_get()).unwrap_or_default()
+                })
+                .on_query_change(move |q| {
+                    store.mount_picker_query.set(q.to_string());
+                    Ok(())
+                })
+                .open_fn(move || untracked(|| store.mount_picker_open.try_get()).unwrap_or(false))
+                .on_open_change(move |open| {
+                    if open {
+                        store.open_mount_picker();
+                    } else {
+                        store.close_mount_picker();
+                    }
+                    Ok(())
+                })
+                .orientation(RovingOrientation::Vertical)
+                .section("Mounts")
+                .reveal_by(ids::MOUNT_PICKER_OPEN, true),
+            );
+            record_parts_handle(combo.handle());
+        },
+    );
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -295,8 +490,60 @@ fn run(store: Store, command: &Command) {
 }
 
 pub fn render(store: Store) -> View {
+    let dialog = use_part::<DialogParts>(ids::PALETTE_OPEN);
+    let combo = use_part::<ComboboxParts>(ids::PALETTE_QUERY);
     let visible = move || filter(items(store), &store.palette_query.get());
-    let panel = card()
+
+    let esc_btn = if let Some(d) = &dialog {
+        d.bind_close(kbd("Esc").cursor_pointer(), "Close Command Palette")
+    } else {
+        kbd("Esc").cursor_pointer().on_press(move || {
+            store.palette_open.set(false);
+            store.palette_query.set(String::new());
+        })
+    };
+
+    let mut list_box = view()
+        .flex()
+        .flex_col()
+        .p(px(5.0))
+        .child(when(
+            move || visible().is_empty(),
+            || {
+                view()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .child(small("No matching commands"))
+            },
+        ))
+        .child(each(
+            visible,
+            |item: &Item| format!("{:?}", item.command),
+            {
+                let combo = combo.clone();
+                move |item, index| {
+                    let item_val = item.get();
+                    let command = item_val.command;
+                    let key = format!("{:?}", command);
+                    let row_view = if let Some(cb) = &combo {
+                        cb.bind_option(list_row_view(move || index.get() == 0), key, item_val.label)
+                    } else {
+                        list_row(move || index.get() == 0, move || run(store, &command))
+                    };
+                    row_view
+                        .flex_row()
+                        .items_center()
+                        .child(body(move || item.get().label).text_size(px(13.0)))
+                        .child(view().flex_1())
+                        .child(caption(move || item.get().hint))
+                }
+            },
+        ));
+    if let Some(cb) = &combo {
+        list_box = cb.bind_list(list_box);
+    }
+
+    let mut panel = card()
         .w(px(520.0))
         .rounded(px(4.0))
         .border_color(ink::line_strong())
@@ -335,40 +582,13 @@ pub fn render(store: Store) -> View {
                                 }),
                         ),
                 )
-                .child(kbd("Esc").cursor_pointer().on_press(move || {
-                    store.palette_open.set(false);
-                    store.palette_query.set(String::new());
-                })),
+                .child(esc_btn),
         )
         .child(divider_h())
-        .child(
-            view()
-                .flex()
-                .flex_col()
-                .p(px(5.0))
-                .child(when(
-                    move || visible().is_empty(),
-                    || {
-                        view()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .child(small("No matching commands"))
-                    },
-                ))
-                .child(each(
-                    visible,
-                    |item: &Item| format!("{:?}", item.command),
-                    move |item, index| {
-                        let command = item.get().command;
-                        list_row(move || index.get() == 0, move || run(store, &command))
-                            .flex_row()
-                            .items_center()
-                            .child(body(move || item.get().label).text_size(px(13.0)))
-                            .child(view().flex_1())
-                            .child(caption(move || item.get().hint))
-                    },
-                )),
-        );
+        .child(list_box);
+    if let Some(d) = &dialog {
+        (panel, _) = d.bind_content(panel);
+    }
     tactile::reveal(panel, 0.0, -6.0, Some(0.97), tactile::PALETTE_MS, false)
 }
 
@@ -539,12 +759,75 @@ pub fn mount_candidates(store: Store, query: &str) -> Vec<MountCandidate> {
 }
 
 pub fn render_mount_picker(store: Store) -> View {
+    let dialog = use_part::<DialogParts>(ids::MOUNT_PICKER_OPEN);
+    let combo = use_part::<ComboboxParts>(ids::MOUNT_PICKER_QUERY);
     let visible = move || mount_candidates(store, &store.mount_picker_query.get());
     let attach_candidate = move |cand: MountCandidate| {
         store.add_mount_chip(cand.path, false);
         store.close_mount_picker();
     };
-    let panel = card()
+
+    let esc_btn = if let Some(d) = &dialog {
+        d.bind_close(kbd("Esc").cursor_pointer(), "Close Mount Picker")
+    } else {
+        kbd("Esc").cursor_pointer().on_press(move || {
+            store.close_mount_picker();
+        })
+    };
+
+    let mut list_box = view()
+        .flex()
+        .flex_col()
+        .p(px(5.0))
+        .child(when(
+            move || visible().is_empty(),
+            || {
+                view()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .child(small("No matching directories or saved grants"))
+            },
+        ))
+        .child(each(
+            visible,
+            |c: &MountCandidate| (c.path.clone(), c.source.clone()),
+            {
+                let combo = combo.clone();
+                move |item, index| {
+                    let cand = item.get();
+                    let click_cand = cand.clone();
+                    let key = cand.path.display().to_string();
+                    let row_view = if let Some(cb) = &combo {
+                        cb.bind_option(
+                            list_row_view(move || index.get() == 0),
+                            key,
+                            cand.label.clone(),
+                        )
+                    } else {
+                        list_row(
+                            move || index.get() == 0,
+                            move || {
+                                store.add_mount_chip(click_cand.path.clone(), false);
+                                store.close_mount_picker();
+                            },
+                        )
+                    };
+                    row_view
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(body(cand.label).text_size(px(13.0)))
+                        .child(path(cand.path.display().to_string()))
+                        .child(view().flex_1())
+                        .child(caption(cand.source))
+                }
+            },
+        ));
+    if let Some(cb) = &combo {
+        list_box = cb.bind_list(list_box);
+    }
+
+    let mut panel = card()
         .w(px(540.0))
         .rounded(px(4.0))
         .border_color(ink::line_strong())
@@ -594,48 +877,13 @@ pub fn render_mount_picker(store: Store) -> View {
                                 }),
                         ),
                 )
-                .child(kbd("Esc").cursor_pointer().on_press(move || {
-                    store.close_mount_picker();
-                })),
+                .child(esc_btn),
         )
         .child(divider_h())
-        .child(
-            view()
-                .flex()
-                .flex_col()
-                .p(px(5.0))
-                .child(when(
-                    move || visible().is_empty(),
-                    || {
-                        view()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .child(small("No matching directories or saved grants"))
-                    },
-                ))
-                .child(each(
-                    visible,
-                    |c: &MountCandidate| (c.path.clone(), c.source.clone()),
-                    move |item, index| {
-                        let cand = item.get();
-                        let click_cand = cand.clone();
-                        list_row(
-                            move || index.get() == 0,
-                            move || {
-                                store.add_mount_chip(click_cand.path.clone(), false);
-                                store.close_mount_picker();
-                            },
-                        )
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(body(cand.label).text_size(px(13.0)))
-                        .child(path(cand.path.display().to_string()))
-                        .child(view().flex_1())
-                        .child(caption(cand.source))
-                    },
-                )),
-        );
+        .child(list_box);
+    if let Some(d) = &dialog {
+        (panel, _) = d.bind_content(panel);
+    }
     tactile::reveal(panel, 0.0, -6.0, Some(0.97), tactile::PALETTE_MS, false)
 }
 

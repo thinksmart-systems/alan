@@ -3,10 +3,12 @@
 //! and patch lines without any manual `Apply Back` affordance.
 
 use nsh_core::prelude::*;
+use nsh_ui_nsh::{ButtonParts, TabsParts, use_part};
 
+use crate::agent_bridge::ids;
 use crate::components::{
-    BtnSize, MONO, Tone, body, button_sized, caption, card, column, divider_h, hairline, ink, kbd,
-    mono, path, row, section, small, sunken,
+    BtnSize, MONO, Tone, body, button_sized, button_sized_view, caption, card, column, divider_h,
+    hairline, ink, kbd, mono, path, row, section, small, sunken,
 };
 use crate::model::{
     BranchInfo, ChangedFile, IsolationBacking, content_hash, is_passing_branch_check,
@@ -59,7 +61,56 @@ fn branch_card_key(branch: &BranchInfo) -> (String, u64) {
     (branch.name.clone(), content_hash(branch))
 }
 
+fn diff_file_matches(selected: Option<&str>, file_path: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        s.trim()
+            .trim_start_matches("./")
+            .trim_start_matches("a/")
+            .trim_start_matches("b/")
+    }
+    let Some(target) = selected.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let a = norm(target);
+    let b = norm(file_path);
+    !a.is_empty() && (a == b || b.ends_with(&format!("/{a}")) || a.ends_with(&format!("/{b}")))
+}
+
+fn extract_git_diff_section_path(header_line: &str) -> Option<&str> {
+    let rest = header_line.strip_prefix("diff --git ")?;
+    let mut parts = rest.split_whitespace();
+    let _lhs = parts.next()?;
+    let rhs = parts.next()?;
+    Some(rhs.strip_prefix("b/").unwrap_or(rhs))
+}
+
+fn filter_diff_lines_for_file(lines: &[String], selected: Option<&str>) -> (Vec<String>, bool) {
+    let Some(target) = selected.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (lines.to_vec(), false);
+    };
+    if !lines.iter().any(|l| l.starts_with("diff --git ")) {
+        return (lines.to_vec(), false);
+    }
+    let mut matched = Vec::new();
+    let mut in_section = false;
+    for line in lines {
+        if let Some(section_path) = extract_git_diff_section_path(line) {
+            in_section = diff_file_matches(Some(target), section_path);
+        }
+        if in_section {
+            matched.push(line.clone());
+        }
+    }
+    if matched.is_empty() {
+        (lines.to_vec(), false)
+    } else {
+        (matched, true)
+    }
+}
+
 pub fn render(store: Store) -> View {
+    let stage_tabs = use_part::<TabsParts>(ids::STAGE_TAB);
+    let open_editor = use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR);
     let branches = move || {
         store
             .focused()
@@ -67,15 +118,32 @@ pub fn render(store: Store) -> View {
             .unwrap_or_default()
     };
 
+    let back_btn = if let Some(tabs) = &stage_tabs {
+        tabs.bind_trigger(
+            button_sized_view("← Back to Chat", Tone::Plain, BtnSize::Sm),
+            "conversation",
+            "Chat",
+        )
+    } else {
+        button_sized("← Back to Chat", Tone::Plain, BtnSize::Sm, move || {
+            store.stage_tab.set(StageTab::Conversation);
+        })
+    };
+    let editor_btn = if let Some(ed) = &open_editor {
+        ed.bind_trigger(button_sized_view(
+            "Open in Editor ↗",
+            Tone::Plain,
+            BtnSize::Sm,
+        ))
+    } else {
+        button_sized("Open in Editor ↗", Tone::Plain, BtnSize::Sm, move || {
+            store.open_in_editor()
+        })
+    };
+
     let header = row()
         .gap(px(10.0))
-        .child(
-            button_sized("← Back to Chat", Tone::Plain, BtnSize::Sm, move || {
-                store.stage_tab.set(StageTab::Conversation);
-            })
-            .gap(px(6.0))
-            .child(kbd("Esc")),
-        )
+        .child(back_btn.gap(px(6.0)).child(kbd("Esc")))
         .child(
             column()
                 .gap(px(1.5))
@@ -91,12 +159,7 @@ pub fn render(store: Store) -> View {
                 })),
         )
         .child(view().flex_1())
-        .child(button_sized(
-            "Open in Editor ↗",
-            Tone::Plain,
-            BtnSize::Sm,
-            move || store.open_in_editor(),
-        ));
+        .child(editor_btn);
 
     let body_col = column()
         .w_full()
@@ -110,7 +173,7 @@ pub fn render(store: Store) -> View {
             move || empty_changes_card(store),
         ))
         .child(each(branches, branch_card_key, move |item, _| {
-            branch_card(item.get())
+            branch_card(store, item.get())
         }));
 
     view()
@@ -123,6 +186,30 @@ pub fn render(store: Store) -> View {
 }
 
 fn empty_changes_card(store: Store) -> View {
+    let stage_tabs = use_part::<TabsParts>(ids::STAGE_TAB);
+    let open_editor = use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR);
+    let tape_btn = if let Some(tabs) = &stage_tabs {
+        tabs.bind_trigger(
+            button_sized_view("Inspect Tape (⌘T)", Tone::Plain, BtnSize::Sm),
+            "tape",
+            "Tape",
+        )
+    } else {
+        button_sized("Inspect Tape (⌘T)", Tone::Plain, BtnSize::Sm, move || {
+            store.stage_tab.set(StageTab::Tape);
+        })
+    };
+    let editor_btn = if let Some(ed) = &open_editor {
+        ed.bind_trigger(button_sized_view(
+            "Open in Editor ↗",
+            Tone::Quiet,
+            BtnSize::Sm,
+        ))
+    } else {
+        button_sized("Open in Editor ↗", Tone::Quiet, BtnSize::Sm, move || {
+            store.open_in_editor()
+        })
+    };
     card()
         .p(px(18.0))
         .gap(px(10.0))
@@ -147,18 +234,8 @@ fn empty_changes_card(store: Store) -> View {
             row()
                 .pt(px(4.0))
                 .gap(px(8.0))
-                .child(button_sized(
-                    "Inspect Tape (⌘T)",
-                    Tone::Plain,
-                    BtnSize::Sm,
-                    move || store.stage_tab.set(StageTab::Tape),
-                ))
-                .child(button_sized(
-                    "Open in Editor ↗",
-                    Tone::Quiet,
-                    BtnSize::Sm,
-                    move || store.open_in_editor(),
-                )),
+                .child(tape_btn)
+                .child(editor_btn),
         )
 }
 
@@ -180,7 +257,7 @@ fn pill(label: String, fg: Hsla, bg: Hsla, border: Hsla) -> View {
         )
 }
 
-fn branch_card(branch: BranchInfo) -> View {
+fn branch_card(store: Store, branch: BranchInfo) -> View {
     let (backing_text, is_fallback) = backing_display(branch.backing_kind);
     let backing_pill = if is_fallback {
         pill(
@@ -257,16 +334,54 @@ fn branch_card(branch: BranchInfo) -> View {
     if !branch.changed_files.is_empty() {
         let mut files_col = column().gap(px(4.0)).child(section("Changed Files"));
         for file in branch.changed_files {
-            files_col = files_col.child(changed_file_row(file));
+            files_col = files_col.child(changed_file_row(store, file));
         }
         out = out.child(hairline()).child(files_col);
     }
 
     if !branch.diff_lines.is_empty() {
-        let mut diff_col = column().gap(px(0.0));
-        for line in branch.diff_lines {
-            diff_col = diff_col.child(diff_line_row(line));
-        }
+        let all_diff_lines = branch.diff_lines;
+        let filter_banner = when(
+            {
+                let lines = all_diff_lines.clone();
+                move || {
+                    let sel = store.viewport_diff_file.get();
+                    filter_diff_lines_for_file(&lines, sel.as_deref()).1
+                }
+            },
+            move || {
+                row()
+                    .gap(px(8.0))
+                    .pb(px(4.0))
+                    .child(caption(move || {
+                        format!(
+                            "Focused file: {}",
+                            store.viewport_diff_file.get().unwrap_or_default()
+                        )
+                    }))
+                    .child(view().flex_1())
+                    .child(button_sized(
+                        "Show all",
+                        Tone::Quiet,
+                        BtnSize::Xs,
+                        move || {
+                            store.viewport_diff_file.set(None);
+                        },
+                    ))
+            },
+        );
+        let diff_col = column().gap(px(0.0)).child(filter_banner).child(each(
+            move || {
+                let sel = store.viewport_diff_file.get();
+                filter_diff_lines_for_file(&all_diff_lines, sel.as_deref())
+                    .0
+                    .into_iter()
+                    .enumerate()
+                    .collect::<Vec<_>>()
+            },
+            |(idx, line): &(usize, String)| (*idx, line.clone()),
+            move |item, _| diff_line_row(item.get().1),
+        ));
         out = out.child(hairline()).child(
             view()
                 .w_full()
@@ -283,19 +398,47 @@ fn branch_card(branch: BranchInfo) -> View {
     out
 }
 
-fn changed_file_row(file: ChangedFile) -> View {
+fn changed_file_row(store: Store, file: ChangedFile) -> View {
     let badge_color = match file.kind.as_str() {
         "A" => ink::run(),
         "D" => ink::danger(),
         "M" => ink::klein(),
         _ => ink::muted(),
     };
+    let file_path = file.path.clone();
+    let match_path = file.path.clone();
+    let click_path = file.path.clone();
     row()
         .gap(px(8.0))
         .px(px(6.0))
         .py(px(3.0))
         .rounded(px(4.0))
-        .bg(ink::well())
+        .border_1()
+        .border_color(move || {
+            if diff_file_matches(store.viewport_diff_file.get().as_deref(), &match_path) {
+                ink::accent_border()
+            } else {
+                ink::clear()
+            }
+        })
+        .bg(move || {
+            if diff_file_matches(store.viewport_diff_file.get().as_deref(), &file_path) {
+                ink::klein_wash()
+            } else {
+                ink::well()
+            }
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(ink::hover()))
+        .on_press(move || {
+            store.viewport_diff_file.update(|cur| {
+                if diff_file_matches(cur.as_deref(), &click_path) {
+                    *cur = None;
+                } else {
+                    *cur = Some(click_path.clone());
+                }
+            });
+        })
         .child(
             text(file.kind)
                 .font_family(MONO)
@@ -405,5 +548,31 @@ mod tests {
         let mut updated_summary = base.clone();
         updated_summary.summary = Some("Updated verdict".into());
         assert_ne!(branch_card_key(&base), branch_card_key(&updated_summary));
+    }
+
+    #[test]
+    fn viewport_diff_file_matches_and_filters_diff_sections() {
+        assert!(diff_file_matches(Some("src/lib.rs"), "src/lib.rs"));
+        assert!(diff_file_matches(Some("lib.rs"), "src/lib.rs"));
+        assert!(diff_file_matches(Some("b/src/lib.rs"), "src/lib.rs"));
+        assert!(!diff_file_matches(Some("src/main.rs"), "src/lib.rs"));
+
+        let diff = vec![
+            "diff --git a/src/a.rs b/src/a.rs".into(),
+            "+let a = 1;".into(),
+            "diff --git a/src/b.rs b/src/b.rs".into(),
+            "+let b = 2;".into(),
+        ];
+        let (filtered, is_filtered) = filter_diff_lines_for_file(&diff, Some("src/b.rs"));
+        assert!(is_filtered);
+        assert_eq!(
+            filtered,
+            vec!["diff --git a/src/b.rs b/src/b.rs", "+let b = 2;"]
+        );
+
+        let (fallback, fallback_filtered) =
+            filter_diff_lines_for_file(&diff, Some("src/missing.rs"));
+        assert!(!fallback_filtered);
+        assert_eq!(fallback, diff);
     }
 }
