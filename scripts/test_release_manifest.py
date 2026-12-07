@@ -551,6 +551,7 @@ class ReleaseManifestTests(unittest.TestCase):
         include_gui: bool = True,
         include_cli: bool = True,
         include_plist: bool = True,
+        include_icon: bool = True,
         extra_entry: tuple[str, bytes] | None = None,
         symlink_entry: tuple[str, str] | None = None,
     ) -> tuple[str, int]:
@@ -569,6 +570,8 @@ class ReleaseManifestTests(unittest.TestCase):
                 zf.writestr("Alan.app/Contents/Resources/bin/alan", b"#!/bin/sh\necho cli\n")
             if include_plist:
                 zf.writestr("Alan.app/Contents/Info.plist", plist_bytes)
+            if include_icon:
+                zf.writestr("Alan.app/Contents/Resources/AppIcon.icns", b"icns-stub\n")
             if extra_entry is not None:
                 zf.writestr(extra_entry[0], extra_entry[1])
             if symlink_entry is not None:
@@ -711,9 +714,19 @@ class ReleaseManifestTests(unittest.TestCase):
                 verify_archives=True,
             )
 
-        # Missing required bundle file fails verify_archives.
+        # Missing required bundle file (including AppIcon.icns) fails verify_archives.
         self.make_app_zip(app_path, version=version, include_gui=False)
         with self.assertRaisesRegex(manifest_mod.ManifestError, "missing required entry"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                tag="beta",
+                channel="beta",
+                verify_archives=True,
+            )
+
+        self.make_app_zip(app_path, version=version, include_icon=False)
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "AppIcon\\.icns"):
             manifest_mod.build_release_manifest(
                 assets_dir=self.assets_dir,
                 version=version,

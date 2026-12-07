@@ -1,0 +1,25 @@
+{
+  "fill": {
+    "solid": "srgb:0.96471,0.95686,0.92941,1.00000"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "alan-mascot.png",
+          "name": "alan-mascot",
+          "position": {
+            "scale": 1.0,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}
