@@ -73,6 +73,18 @@ pub(super) fn resolve_app_update_plan(
 
     let target_ver = super::parse_semver(manifest_version)?;
     let app_dir = resolve_app_install_dir(explicit_app_dir, env_app_dir, enclosing_app, home_dir)?;
+    if let Some(enclosing) = enclosing_app
+        && let Some(enclosing_parent) = enclosing.parent()
+    {
+        let canonical_enclosing_parent = canonicalize_with_existing_ancestor(enclosing_parent)?;
+        if app_dir != canonical_enclosing_parent {
+            bail!(
+                "`alan` is running inside `{}` and cannot target a different `--app-dir` (`{}`); omit `--app-dir` (`ALAN_APP_DIR`) to update the running bundle in place or pass `--install-dir <DIR>` for a standalone binary",
+                enclosing.display(),
+                app_dir.display()
+            );
+        }
+    }
     let app_path = app_dir.join("Alan.app");
     let installed = read_installed_app_info(&app_path, force)?;
     let current_version = installed.as_ref().map(|info| info.version.clone());
@@ -919,5 +931,63 @@ mod tests {
             .unwrap();
             assert!(allowed.needs_install);
         }
+    }
+
+    #[test]
+    fn enclosing_bundle_rejects_conflicting_app_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir_a = temp.path().join("AppsA");
+        let dir_b = temp.path().join("AppsB");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let enclosing = create_bundle(&dir_a, ALAN_BUNDLE_ID, "0.2.0");
+        let artifact = super::super::TargetArtifact {
+            asset: "Alan-0.3.0-aarch64-apple-darwin.zip".to_string(),
+            url: "https://example.invalid/Alan.zip".to_string(),
+            sha256: "a".repeat(64),
+            size: 123,
+            signed: false,
+            notarized: false,
+            app: None,
+        };
+        for (exp, env_v) in [(Some(dir_b.as_path()), None), (None, dir_b.to_str())] {
+            let err = resolve_app_update_plan(
+                Some(&artifact),
+                "0.3.0",
+                "aarch64-apple-darwin",
+                false,
+                false,
+                false,
+                exp,
+                env_v,
+                Some(&enclosing),
+                Some(temp.path()),
+                false,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("--app-dir") && err.contains("--install-dir"),
+                "{err}"
+            );
+        }
+        let ok = resolve_app_update_plan(
+            Some(&artifact),
+            "0.3.0",
+            "aarch64-apple-darwin",
+            false,
+            false,
+            false,
+            Some(&dir_a),
+            None,
+            Some(&enclosing),
+            Some(temp.path()),
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.app_dir, std::fs::canonicalize(&dir_a).unwrap());
     }
 }
