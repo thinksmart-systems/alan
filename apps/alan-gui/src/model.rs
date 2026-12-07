@@ -772,7 +772,9 @@ pub fn build_turn_telemetry(
             .or(u.session_cached_input_tokens)
             .filter(|&n| n > 0)
     });
-    let cost_usd = usage.and_then(|u| u.cost_usd.or(u.session_cost_usd));
+    let cost_usd = usage
+        .and_then(|u| u.cost_usd.or(u.session_cost_usd))
+        .filter(|&c| c > 0.0);
 
     let turn_count = tape_frames
         .iter()
@@ -1547,6 +1549,20 @@ not json
         assert_eq!(compact_ms(14_000), "14s");
         assert_eq!(compact_cost(0.0042), "$0.0042");
         assert_eq!(compact_cost(0.125), "$0.12");
+
+        let zero_usage = parse_usage(
+            br#"{
+                "version": 1,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "context_tokens": 0,
+                "context_window": 200000,
+                "cost_usd": 0.0
+            }"#,
+        )
+        .unwrap();
+        let zero_tel = build_turn_telemetry(Some(&zero_usage), None, &[], &[], &[], &[]);
+        assert_eq!(zero_tel.cost_usd, None);
     }
 
     #[test]
