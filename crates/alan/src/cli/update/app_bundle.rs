@@ -57,6 +57,11 @@ pub(super) fn resolve_app_update_plan(
         return Ok(None);
     }
     let Some(artifact) = app_artifact else {
+        if enclosing_app.is_some() {
+            bail!(
+                "`alan` is running inside an `Alan.app` bundle, but the release manifest has no `Alan.app` bundle artifact for target `{target_triple}`; pass `--install-dir <DIR>` to install a standalone binary instead"
+            );
+        }
         if explicit_app {
             bail!(
                 "release manifest has no `Alan.app` bundle artifact for target `{target_triple}`"
@@ -755,5 +760,45 @@ mod tests {
         let app = create_bundle(temp.path(), ALAN_BUNDLE_ID, "0.2.0");
         std::os::unix::fs::symlink("../../../outside", app.join("Contents/MacOS/escape")).unwrap();
         assert!(verify_no_escaping_symlinks(&app, &app).is_err());
+    }
+
+    #[test]
+    fn enclosing_bundle_requires_app_artifact_or_explicit_install_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let enclosing = temp.path().join("Alan.app");
+        let err = resolve_app_update_plan(
+            None,
+            "0.2.0",
+            "aarch64-apple-darwin",
+            false,
+            false,
+            None,
+            None,
+            Some(&enclosing),
+            Some(temp.path()),
+            false,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--install-dir"));
+
+        assert!(
+            resolve_app_update_plan(
+                None,
+                "0.2.0",
+                "aarch64-apple-darwin",
+                false,
+                false,
+                None,
+                None,
+                None,
+                Some(temp.path()),
+                false,
+                false,
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }
