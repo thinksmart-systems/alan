@@ -235,7 +235,7 @@ fn manifest_json_with_app(
     app_spec: Option<(&str, &str, &str, usize)>,
 ) -> Vec<u8> {
     let target = current_target();
-    let mut target_obj = serde_json::json!({
+    let target_obj = serde_json::json!({
         "asset": format!("alan-{version}-{target}.tar.gz"),
         "url": cli_url,
         "sha256": cli_sha,
@@ -243,17 +243,7 @@ fn manifest_json_with_app(
         "signed": false,
         "notarized": false,
     });
-    if let Some((asset, url, sha, size)) = app_spec {
-        target_obj["app"] = serde_json::json!({
-            "asset": asset,
-            "url": url,
-            "sha256": sha,
-            "size": size,
-            "signed": false,
-            "notarized": false,
-        });
-    }
-    serde_json::to_vec(&serde_json::json!({
+    let mut doc = serde_json::json!({
         "schema_version": 1,
         "product": "alan",
         "channel": "stable",
@@ -262,8 +252,20 @@ fn manifest_json_with_app(
         "targets": {
             target: target_obj
         }
-    }))
-    .unwrap()
+    });
+    if let Some((asset, url, sha, size)) = app_spec {
+        doc["apps"] = serde_json::json!({
+            target: {
+                "asset": asset,
+                "url": url,
+                "sha256": sha,
+                "size": size,
+                "signed": false,
+                "notarized": false,
+            }
+        });
+    }
+    serde_json::to_vec(&doc).unwrap()
 }
 
 fn install_owned_cli(bin_dir: &Path, payload: &[u8]) {

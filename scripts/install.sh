@@ -434,7 +434,14 @@ sha256 = entry.get("sha256", "")
 signed = "true" if entry.get("signed") is True else "false"
 notarized = "true" if entry.get("notarized") is True else "false"
 
-app = entry.get("app") if isinstance(entry.get("app"), dict) else {}
+app = None
+apps = data.get("apps")
+if isinstance(apps, dict) and isinstance(apps.get(target), dict):
+    app = apps.get(target)
+elif isinstance(entry.get("app"), dict):
+    app = entry.get("app")
+if not isinstance(app, dict):
+    app = {}
 app_url = app.get("url", "")
 app_sha256 = app.get("sha256", "")
 app_asset = app.get("asset", "")
@@ -458,6 +465,7 @@ PY
     if command -v jq >/dev/null 2>&1; then
         jq -r --arg t "$_pm_target" '
           def clean: if . == null then "" else tostring | gsub("[\r\n]"; "") end;
+          ((.apps[$t] // .targets[$t].app) // {}) as $a |
           (.schema_version | clean),
           (.product | clean),
           (.version | clean),
@@ -467,11 +475,11 @@ PY
           ((.targets[$t].signed == true) | tostring),
           ((.targets[$t].notarized == true) | tostring),
           ((.channel // "stable") | clean),
-          (.targets[$t].app.url | clean),
-          (.targets[$t].app.sha256 | clean),
-          (.targets[$t].app.asset | clean),
-          ((.targets[$t].app.signed == true) | tostring),
-          ((.targets[$t].app.notarized == true) | tostring)
+          ($a.url | clean),
+          ($a.sha256 | clean),
+          ($a.asset | clean),
+          (($a.signed == true) | tostring),
+          (($a.notarized == true) | tostring)
         ' "$_pm_file"
         return $?
     fi
@@ -619,11 +627,12 @@ PY
         print (kv["targets." target ".signed"] == "true" ? "true" : "false")
         print (kv["targets." target ".notarized"] == "true" ? "true" : "false")
         print (kv["channel"] != "" ? kv["channel"] : "stable")
-        print kv["targets." target ".app.url"]
-        print kv["targets." target ".app.sha256"]
-        print kv["targets." target ".app.asset"]
-        print (kv["targets." target ".app.signed"] == "true" ? "true" : "false")
-        print (kv["targets." target ".app.notarized"] == "true" ? "true" : "false")
+        app_pfx = (kv["apps." target ".url"] != "" ? "apps." target : "targets." target ".app")
+        print kv[app_pfx ".url"]
+        print kv[app_pfx ".sha256"]
+        print kv[app_pfx ".asset"]
+        print (kv[app_pfx ".signed"] == "true" ? "true" : "false")
+        print (kv[app_pfx ".notarized"] == "true" ? "true" : "false")
     }
     ' "$_pm_file"
 }

@@ -580,47 +580,62 @@ class ReleaseManifestTests(unittest.TestCase):
         return hashlib.sha256(raw).hexdigest(), len(raw)
 
     def test_app_bundle_manifest_checksums_and_validation(self) -> None:
-        version = "0.2.0"
-        self.populate_all_targets(version=version, with_apple_proofs=True)
+        version = "0.1.12-beta.20261207.74"
+        self.populate_all_targets(version=version, nested=True, with_apple_proofs=True)
+        app_dir = self.assets_dir / "artifact-aarch64-apple-darwin"
         app_asset = f"Alan-{version}-aarch64-apple-darwin.zip"
-        app_path = self.assets_dir / app_asset
+        app_path = app_dir / app_asset
         app_sha, app_size = self.make_app_zip(app_path, version=version)
-        (self.assets_dir / f"{app_asset}.sha256").write_text(
+        (app_dir / f"{app_asset}.sha256").write_text(
             f"{app_sha}  {app_asset}\n", encoding="utf-8"
         )
-        (self.assets_dir / "notary-app-aarch64-apple-darwin.json").write_text(
-            json.dumps({"id": "app-1", "status": "Accepted"}), encoding="utf-8"
+        (app_dir / "signing-proof-app-aarch64-apple-darwin.txt").write_text(
+            "app=Alan.app\nsigned=true\nnotarized=true\nnotary_status=Accepted\n",
+            encoding="utf-8",
+        )
+        (app_dir / "notary-app-aarch64-apple-darwin.json").write_text(
+            json.dumps({"id": "app-1", "status": "Accepted"}) + "\n",
+            encoding="utf-8",
         )
 
         manifest, checksums = manifest_mod.build_release_manifest(
             assets_dir=self.assets_dir,
             version=version,
+            tag="beta",
+            channel="beta",
             require_app_targets=("aarch64-apple-darwin",),
             require_apple_notarized=True,
             verify_archives=True,
         )
-        arm64_app = manifest["targets"]["aarch64-apple-darwin"]["app"]
+        arm64_app = manifest["apps"]["aarch64-apple-darwin"]
         self.assertEqual(arm64_app["asset"], app_asset)
+        self.assertEqual(
+            arm64_app["url"],
+            f"https://github.com/thinksmart-systems/alan/releases/download/beta/{app_asset}",
+        )
         self.assertEqual(arm64_app["sha256"], app_sha)
         self.assertEqual(arm64_app["size"], app_size)
         self.assertTrue(arm64_app["signed"])
         self.assertTrue(arm64_app["notarized"])
-        self.assertNotIn("app", manifest["targets"]["x86_64-apple-darwin"])
+        self.assertNotIn("x86_64-apple-darwin", manifest["apps"])
         self.assertIn(f"{app_sha}  {app_asset}\n", checksums)
 
-        # Missing notary-app proof fails under require_apple_notarized.
-        (self.assets_dir / "notary-app-aarch64-apple-darwin.json").unlink()
+        # Missing notary-app / signing-proof-app fails under require_apple_notarized.
+        (app_dir / "notary-app-aarch64-apple-darwin.json").unlink()
+        (app_dir / "signing-proof-app-aarch64-apple-darwin.txt").unlink()
         with self.assertRaisesRegex(manifest_mod.ManifestError, "must be signed and notarized"):
             manifest_mod.build_release_manifest(
                 assets_dir=self.assets_dir,
                 version=version,
+                tag="beta",
+                channel="beta",
                 require_app_targets=("aarch64-apple-darwin",),
                 require_apple_notarized=True,
                 verify_archives=True,
             )
 
         # Traversal or escaping symlinks fail verify_archives.
-        (self.assets_dir / f"{app_asset}.sha256").unlink()
+        (app_dir / f"{app_asset}.sha256").unlink()
         self.make_app_zip(
             app_path,
             version=version,
@@ -630,6 +645,8 @@ class ReleaseManifestTests(unittest.TestCase):
             manifest_mod.build_release_manifest(
                 assets_dir=self.assets_dir,
                 version=version,
+                tag="beta",
+                channel="beta",
                 verify_archives=True,
             )
 
@@ -642,6 +659,8 @@ class ReleaseManifestTests(unittest.TestCase):
             manifest_mod.build_release_manifest(
                 assets_dir=self.assets_dir,
                 version=version,
+                tag="beta",
+                channel="beta",
                 verify_archives=True,
             )
 
@@ -657,9 +676,11 @@ class ReleaseManifestTests(unittest.TestCase):
         manifest_meta, _ = manifest_mod.build_release_manifest(
             assets_dir=self.assets_dir,
             version=version,
+            tag="beta",
+            channel="beta",
             verify_archives=True,
         )
-        self.assertIn("app", manifest_meta["targets"]["aarch64-apple-darwin"])
+        self.assertIn("aarch64-apple-darwin", manifest_meta["apps"])
 
         # Foreign __MACOSX entries and symlinks under __MACOSX fail verify_archives.
         self.make_app_zip(
@@ -671,6 +692,8 @@ class ReleaseManifestTests(unittest.TestCase):
             manifest_mod.build_release_manifest(
                 assets_dir=self.assets_dir,
                 version=version,
+                tag="beta",
+                channel="beta",
                 verify_archives=True,
             )
 
@@ -683,6 +706,19 @@ class ReleaseManifestTests(unittest.TestCase):
             manifest_mod.build_release_manifest(
                 assets_dir=self.assets_dir,
                 version=version,
+                tag="beta",
+                channel="beta",
+                verify_archives=True,
+            )
+
+        # Missing required bundle file fails verify_archives.
+        self.make_app_zip(app_path, version=version, include_gui=False)
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "missing required entry"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                tag="beta",
+                channel="beta",
                 verify_archives=True,
             )
 
@@ -692,6 +728,8 @@ class ReleaseManifestTests(unittest.TestCase):
             manifest_mod.build_release_manifest(
                 assets_dir=self.assets_dir,
                 version=version,
+                tag="beta",
+                channel="beta",
                 verify_archives=True,
             )
 
@@ -701,9 +739,10 @@ class ReleaseManifestTests(unittest.TestCase):
             manifest_mod.build_release_manifest(
                 assets_dir=self.assets_dir,
                 version=version,
+                tag="beta",
+                channel="beta",
                 require_app_targets=("aarch64-apple-darwin",),
             )
-
 
 if __name__ == "__main__":
     unittest.main()

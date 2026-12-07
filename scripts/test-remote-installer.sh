@@ -602,9 +602,10 @@ python3 - "$BASE_URL" "$HTTP_ROOT/releases/download/v0.2.0" "$HTTP_ROOT/app-asse
 import hashlib, json, os, sys
 base_url, cli_dir, app_dir, out_root = sys.argv[1:]
 targets = {}
-bad_sha_targets = {}
-bad_zip_targets = {}
-bad_macosx_targets = {}
+apps = {}
+bad_sha_apps = {}
+bad_zip_apps = {}
+bad_macosx_apps = {}
 for t in [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
@@ -617,41 +618,41 @@ for t in [
     app_data = open(os.path.join(app_dir, app_name), "rb").read()
     bad_data = open(os.path.join(app_dir, "Alan-0.2.0-badzip.zip"), "rb").read()
     bad_macosx_data = open(os.path.join(app_dir, "Alan-0.2.0-badmacosx.zip"), "rb").read()
-    entry = {
+    targets[t] = {
         "asset": cli_name,
         "url": f"{base_url}/releases/download/v0.2.0/{cli_name}",
         "sha256": hashlib.sha256(cli_data).hexdigest(),
         "size": len(cli_data),
         "signed": False,
         "notarized": False,
-        "app": {
-            "asset": app_name,
-            "url": f"{base_url}/app-assets/{app_name}",
-            "sha256": hashlib.sha256(app_data).hexdigest(),
-            "size": len(app_data),
-            "signed": False,
-            "notarized": False,
-        },
     }
-    targets[t] = entry
-    bad_sha = json.loads(json.dumps(entry))
-    bad_sha["app"]["sha256"] = "0" * 64
-    bad_sha_targets[t] = bad_sha
-    bad_zip = json.loads(json.dumps(entry))
-    bad_zip["app"]["url"] = f"{base_url}/app-assets/Alan-0.2.0-badzip.zip"
-    bad_zip["app"]["sha256"] = hashlib.sha256(bad_data).hexdigest()
-    bad_zip_targets[t] = bad_zip
-    bad_macosx = json.loads(json.dumps(entry))
-    bad_macosx["app"]["url"] = f"{base_url}/app-assets/Alan-0.2.0-badmacosx.zip"
-    bad_macosx["app"]["sha256"] = hashlib.sha256(bad_macosx_data).hexdigest()
-    bad_macosx_targets[t] = bad_macosx
+    app_entry = {
+        "asset": app_name,
+        "url": f"{base_url}/app-assets/{app_name}",
+        "sha256": hashlib.sha256(app_data).hexdigest(),
+        "size": len(app_data),
+        "signed": False,
+        "notarized": False,
+    }
+    apps[t] = app_entry
+    bad_sha = dict(app_entry)
+    bad_sha["sha256"] = "0" * 64
+    bad_sha_apps[t] = bad_sha
+    bad_zip = dict(app_entry)
+    bad_zip["url"] = f"{base_url}/app-assets/Alan-0.2.0-badzip.zip"
+    bad_zip["sha256"] = hashlib.sha256(bad_data).hexdigest()
+    bad_zip_apps[t] = bad_zip
+    bad_macosx = dict(app_entry)
+    bad_macosx["url"] = f"{base_url}/app-assets/Alan-0.2.0-badmacosx.zip"
+    bad_macosx["sha256"] = hashlib.sha256(bad_macosx_data).hexdigest()
+    bad_macosx_apps[t] = bad_macosx
 
-for fname, tgt_map, compact in [
-    ("latest-with-app.json", targets, False),
-    ("latest-with-app-min.json", targets, True),
-    ("latest-app-bad-sha.json", bad_sha_targets, False),
-    ("latest-app-bad-zip.json", bad_zip_targets, False),
-    ("latest-app-bad-macosx.json", bad_macosx_targets, False),
+for fname, app_map, compact in [
+    ("latest-with-app.json", apps, False),
+    ("latest-with-app-min.json", apps, True),
+    ("latest-app-bad-sha.json", bad_sha_apps, False),
+    ("latest-app-bad-zip.json", bad_zip_apps, False),
+    ("latest-app-bad-macosx.json", bad_macosx_apps, False),
 ]:
     payload = {
         "schema_version": 1,
@@ -659,7 +660,8 @@ for fname, tgt_map, compact in [
         "channel": "stable",
         "version": "0.2.0",
         "tag": "v0.2.0",
-        "targets": tgt_map,
+        "targets": targets,
+        "apps": app_map,
     }
     with open(os.path.join(out_root, fname), "w", encoding="utf-8") as f:
         if compact:

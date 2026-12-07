@@ -235,6 +235,8 @@ jobs:
             ALAN_NOTARY_KEY_ID="$ASC_API_KEY_ID" \
             ALAN_NOTARY_ISSUER="$ASC_API_ISSUER_ID" \
             ALAN_APP_NOTARY_JSON_OUT="$PWD/dist/notary-app-${RELEASE_TARGET}.json" \
+            ALAN_APP_SIGN_PROOF_OUT="$PWD/dist/signing-proof-app-${RELEASE_TARGET}.txt" \
+            ALAN_REQUIRE_NOTARIZE=1 \
             ALAN_PACKAGE_ZIP_OUT="$PWD/dist/Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip" \
               ./scripts/assemble-macos-app.sh
           fi
@@ -274,6 +276,7 @@ jobs:
         if: matrix.platform == 'macos' && inputs.should_sign_macos
         env:
           RELEASE_TARGET: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           proof="dist/signing-proof-${RELEASE_TARGET}.txt"
@@ -296,7 +299,14 @@ jobs:
           PY
           if [ "$RELEASE_TARGET" = "aarch64-apple-darwin" ]; then
             app_notary="dist/notary-app-${RELEASE_TARGET}.json"
+            app_proof="dist/signing-proof-app-${RELEASE_TARGET}.txt"
+            app_zip="dist/Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip"
             test -f "$app_notary"
+            test -f "$app_proof"
+            test -f "$app_zip"
+            grep -F -q "signed=true" "$app_proof"
+            grep -F -q "notarized=true" "$app_proof"
+            grep -F -q "source=Notarized Developer ID" "$app_proof"
             python3 - "$app_notary" <<'PY'
           import json
           import pathlib
@@ -309,6 +319,12 @@ jobs:
           if data.get("status") != "Accepted":
               sys.exit(1)
           PY
+            verify_app_dir="$(mktemp -d)"
+            trap 'rm -rf "$verify_app_dir"' EXIT
+            ditto -xk "$app_zip" "$verify_app_dir"
+            codesign --verify --deep --strict --verbose=2 "$verify_app_dir/Alan.app"
+            xcrun stapler validate "$verify_app_dir/Alan.app"
+            spctl --assess --type execute --verbose=4 "$verify_app_dir/Alan.app"
           fi
 
       - name: Verify packaged archive and checksum

@@ -173,6 +173,9 @@ pub struct ReleaseManifest {
     pub installer_url: Option<String>,
     /// Per-target release artifacts keyed by Rust target triple.
     pub targets: BTreeMap<String, TargetArtifact>,
+    /// Optional per-target macOS `Alan.app` desktop bundle archives keyed by target triple.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub apps: BTreeMap<String, TargetArtifact>,
 }
 
 /// One target-specific release archive entry inside `latest.json`.
@@ -592,8 +595,12 @@ pub async fn run_with_options_and_configured_channel(
         .is_none()
         .then(|| detect_enclosing_app_bundle(current_exe))
         .flatten();
+    let manifest_app_artifact = manifest
+        .apps
+        .get(target_triple)
+        .or(target_artifact.app.as_deref());
     let app_plan = resolve_app_update_plan(
-        target_artifact.app.as_deref(),
+        manifest_app_artifact,
         &manifest.version,
         target_triple,
         args.app,
@@ -957,7 +964,7 @@ async fn fetch_and_validate_manifest(
         "release manifest target `{target_triple}` has invalid sha256 digest `{}`",
         artifact.sha256
     );
-    if let Some(app_artifact) = artifact.app.as_deref() {
+    if let Some(app_artifact) = manifest.apps.get(target_triple).or(artifact.app.as_deref()) {
         validate_http_url("target app bundle download URL", &app_artifact.url)?;
         ensure!(
             is_valid_sha256_hex(&app_artifact.sha256),

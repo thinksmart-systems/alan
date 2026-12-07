@@ -180,7 +180,7 @@ DESCRIPTION
   semantic versions against the running `alan` binary, verifies the
   downloaded archive SHA-256 digest before extracting `./alan`, and
   atomically replaces the owned installation while leaving System Store
-  and Host Store data untouched. On macOS, when `targets.<triple>.app` is
+  and Host Store data untouched. On macOS, when `apps.<triple>` is
   published and `--no-app` is not set, also verifies and atomically installs
   or updates `Alan.app` in `/Applications` (or `~/Applications` / `--app-dir`).
 

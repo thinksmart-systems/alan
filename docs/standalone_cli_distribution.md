@@ -45,7 +45,7 @@ Installer flags and environment variables:
 - `--version <VER_OR_TAG>` (`ALAN_VERSION`): install a specific version (`0.1.0` or `v0.1.0`).
 - `--channel <stable|beta>` (`ALAN_CHANNEL`): select release channel (default `stable`; `beta` selects `https://alanworks.app/beta.json`).
 - `--install-dir <DIR>` (`ALAN_INSTALL_DIR`): override destination directory (default `~/.local/bin`).
-- `--app` / `--no-app` (`ALAN_NO_APP=1`): control macOS `Alan.app` installation (`install.sh` / `alan update` install `Alan.app` automatically on macOS when the release manifest publishes `targets.<triple>.app`; pass `--no-app` or `ALAN_NO_APP=1` for CLI-only, or `--app` to require the bundle).
+- `--app` / `--no-app` (`ALAN_NO_APP=1`): control macOS `Alan.app` installation (`install.sh` / `alan update` install `Alan.app` automatically on macOS when the release manifest publishes `apps.<triple>`; pass `--no-app` or `ALAN_NO_APP=1` for CLI-only, or `--app` to require the bundle).
 - `--app-dir <DIR>` (`ALAN_APP_DIR`): override macOS `Alan.app` installation directory (default `/Applications`, falling back to `~/Applications` when `/Applications` is not writable).
 - `--manifest-url <URL>` (`ALAN_MANIFEST_URL`): override release manifest URL (`latest.json` or `beta.json`).
 - `--force` (`ALAN_INSTALL_FORCE=1`): overwrite an existing unowned or modified `$INSTALL_DIR/alan` (or unowned `Alan.app`).
@@ -137,15 +137,17 @@ and per-archive `.sha256` files:
       "sha256": "<64-hex>",
       "size": 12345678,
       "signed": true,
-      "notarized": true,
-      "app": {
-        "asset": "Alan-0.1.0-aarch64-apple-darwin.zip",
-        "url": "https://github.com/thinksmart-systems/alan/releases/download/v0.1.0/Alan-0.1.0-aarch64-apple-darwin.zip",
-        "sha256": "<64-hex>",
-        "size": 23456789,
-        "signed": true,
-        "notarized": true
-      }
+      "notarized": true
+    }
+  },
+  "apps": {
+    "aarch64-apple-darwin": {
+      "asset": "Alan-0.1.0-aarch64-apple-darwin.zip",
+      "url": "https://github.com/thinksmart-systems/alan/releases/download/v0.1.0/Alan-0.1.0-aarch64-apple-darwin.zip",
+      "sha256": "<64-hex>",
+      "size": 23456789,
+      "signed": true,
+      "notarized": true
     }
   }
 }
@@ -154,7 +156,7 @@ and per-archive `.sha256` files:
 Each release tarball `alan-<version>-<target>.tar.gz` contains `./alan` and
 `./manifest.json` (`"binaries": ["alan"]`), with no separate `alan-dev` or
 `alan-os-host` executables. On macOS targets where the GUI bundle is published,
-`targets.<triple>.app` references the signed, notarized `Alan-<version>-<target>.zip`
+`apps.<triple>` references the signed, notarized `Alan-<version>-<target>.zip`
 archive containing `Alan.app`; both `scripts/install.sh` and `alan update` install
 or update `Alan.app` alongside `~/.local/bin/alan` (into `/Applications/Alan.app`
 or `~/Applications/Alan.app`, unless `--no-app` or `ALAN_NO_APP=1` is set).
@@ -269,5 +271,5 @@ upgrade, and CLI-only archive. Each ordinary invocation owns its foreground
 instance; selecting durable work for recovery is explicit and does not happen on
 ordinary startup. Legacy Sparkle, appcast, and Homebrew cask workflows remain
 retired, while the current macOS `Alan.app` companion bundle is distributed via
-`targets.<triple>.app` in `latest.json` / `beta.json`; macOS credentials,
+`apps.<triple>` in `latest.json` / `beta.json`; macOS credentials,
 Host Mounts, and sandboxing remain owned by Rust runtime adapters.

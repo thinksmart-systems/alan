@@ -263,21 +263,6 @@ def verify_app_archive_contents(zip_path: Path, expected_version: str) -> None:
         raise ManifestError(
             f"App archive {zip_path} CFBundleShortVersionString={plist_data.get('CFBundleShortVersionString')!r} != {expected_version!r}"
         )
-
-
-def detect_app_signing_status(
-    assets_dir: Path,
-    target: str,
-    signed_override: bool,
-    notarized_override: bool,
-) -> tuple[bool, bool]:
-    notary_path = find_unique_file(assets_dir, f"notary-app-{target}.json")
-    file_notarized = parse_notary_json(notary_path) if notary_path is not None else False
-    notarized = bool(file_notarized) or notarized_override
-    signed = notarized or signed_override
-    return signed, notarized
-
-
 def parse_notary_json(notary_path: Path) -> bool:
     raw = notary_path.read_text(encoding="utf-8", errors="replace")
     start = raw.find("{")
@@ -325,9 +310,12 @@ def detect_signing_status(
     target: str,
     signed_override: bool,
     notarized_override: bool,
+    *,
+    proof_prefix: str = "signing-proof",
+    notary_prefix: str = "notary",
 ) -> tuple[bool, bool]:
-    proof_path = find_unique_file(assets_dir, f"signing-proof-{target}.txt")
-    notary_path = find_unique_file(assets_dir, f"notary-{target}.json")
+    proof_path = find_unique_file(assets_dir, f"{proof_prefix}-{target}.txt")
+    notary_path = find_unique_file(assets_dir, f"{notary_prefix}-{target}.json")
 
     proof_signed: bool | None = None
     proof_notarized: bool | None = None
@@ -475,6 +463,7 @@ def build_release_manifest(
 
     missing_targets: list[str] = []
     target_records: dict[str, dict] = {}
+    app_records: dict[str, dict] = {}
     checksum_rows: list[tuple[str, str]] = []
 
     for target in target_list:
@@ -512,7 +501,7 @@ def build_release_manifest(
                     f"macOS target {target} must be signed and notarized (signed={signed}, notarized={notarized})"
                 )
 
-        target_record = {
+        target_records[target] = {
             "asset": asset_name,
             "url": f"{resolved_download_base}/{asset_name}",
             "sha256": sha256,
@@ -522,49 +511,50 @@ def build_release_manifest(
         }
         checksum_rows.append((asset_name, sha256))
 
-        app_asset_name = f"Alan-{clean_version}-{target}.zip"
-        app_asset_path = find_unique_file(assets_dir, app_asset_name)
-        if app_asset_path is None:
-            if target in require_app_set:
-                raise ManifestError(
-                    f"Missing required app bundle archive {app_asset_name!r} for target {target}"
-                )
-        else:
-            app_size = app_asset_path.stat().st_size
-            if app_size <= 0:
-                raise ManifestError(f"App archive {app_asset_path} is empty")
-            app_sha256 = compute_sha256(app_asset_path)
-            if not HEX64_RE.match(app_sha256):
-                raise ManifestError(
-                    f"Unexpected digest format for {app_asset_path}: {app_sha256!r}"
-                )
-            app_sidecar = find_unique_file(assets_dir, f"{app_asset_name}.sha256")
-            if app_sidecar is not None:
-                verify_sha256_sidecar(app_sidecar, app_asset_name, app_sha256)
-            if verify_archives:
-                verify_app_archive_contents(app_asset_path, clean_version)
-            app_signed, app_notarized = detect_app_signing_status(
-                assets_dir,
-                target,
-                signed_override=(target in signed_set),
-                notarized_override=(target in notarized_set),
-            )
-            if require_apple_notarized and target.endswith("-apple-darwin"):
-                if not app_signed or not app_notarized:
+        if target.endswith("-apple-darwin") or target in require_app_set:
+            app_asset_name = f"Alan-{clean_version}-{target}.zip"
+            app_path = find_unique_file(assets_dir, app_asset_name)
+            if app_path is None:
+                if target in require_app_set:
                     raise ManifestError(
-                        f"macOS app bundle {app_asset_name} must be signed and notarized (signed={app_signed}, notarized={app_notarized})"
+                        f"Missing required app bundle archive {app_asset_name!r} for target {target}"
                     )
-            target_record["app"] = {
-                "asset": app_asset_name,
-                "url": f"{resolved_download_base}/{app_asset_name}",
-                "sha256": app_sha256,
-                "size": app_size,
-                "signed": app_signed,
-                "notarized": app_notarized,
-            }
-            checksum_rows.append((app_asset_name, app_sha256))
-
-        target_records[target] = target_record
+            else:
+                app_size = app_path.stat().st_size
+                if app_size <= 0:
+                    raise ManifestError(f"App archive {app_path} is empty")
+                app_sha256 = compute_sha256(app_path)
+                if not HEX64_RE.match(app_sha256):
+                    raise ManifestError(
+                        f"Unexpected digest format for {app_path}: {app_sha256!r}"
+                    )
+                app_sidecar = find_unique_file(assets_dir, f"{app_asset_name}.sha256")
+                if app_sidecar is not None:
+                    verify_sha256_sidecar(app_sidecar, app_asset_name, app_sha256)
+                if verify_archives:
+                    verify_app_archive_contents(app_path, clean_version)
+                app_signed, app_notarized = detect_signing_status(
+                    assets_dir,
+                    target,
+                    signed_override=(target in signed_set),
+                    notarized_override=(target in notarized_set),
+                    proof_prefix="signing-proof-app",
+                    notary_prefix="notary-app",
+                )
+                if require_apple_notarized and (not app_signed or not app_notarized):
+                    raise ManifestError(
+                        f"macOS app bundle {app_asset_name} must be signed and notarized "
+                        f"(signed={app_signed}, notarized={app_notarized})"
+                    )
+                app_records[target] = {
+                    "asset": app_asset_name,
+                    "url": f"{resolved_download_base}/{app_asset_name}",
+                    "sha256": app_sha256,
+                    "size": app_size,
+                    "signed": app_signed,
+                    "notarized": app_notarized,
+                }
+                checksum_rows.append((app_asset_name, app_sha256))
 
     if missing_targets:
         raise ManifestError(f"Missing release archives for target(s): {', '.join(missing_targets)}")
@@ -583,6 +573,8 @@ def build_release_manifest(
     if clean_commit is not None:
         manifest["commit"] = clean_commit
     manifest["targets"] = target_records
+    if app_records:
+        manifest["apps"] = app_records
 
     checksum_rows.sort(key=lambda item: item[0])
     checksums_text = "".join(f"{digest}  {asset}\n" for asset, digest in checksum_rows)
