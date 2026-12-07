@@ -44,6 +44,7 @@ pub(crate) fn register_settings_controls(store: Store) {
                 } else {
                     ThemeMode::Light
                 });
+                store.persist_prefs();
                 Ok(())
             },
         )
@@ -58,6 +59,7 @@ pub(crate) fn register_settings_controls(store: Store) {
             store.style,
             move |next| {
                 store.style.set(next);
+                store.persist_prefs();
                 Ok(())
             },
         )
@@ -204,6 +206,7 @@ pub(crate) fn register_settings_controls(store: Store) {
                     store.default_posture,
                     move |next| {
                         store.default_posture.set(next);
+                        store.persist_prefs();
                         Ok(())
                     },
                 )

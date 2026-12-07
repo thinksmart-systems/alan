@@ -17,13 +17,14 @@ use serde_json::Value;
 
 use crate::agent_bridge::{ids, record_parts_handle};
 use crate::avatar::{self, AvatarRole};
-use crate::cli_bridge::{InboxDigestDto, WorkstreamDto};
+use crate::cli_bridge::WorkstreamDto;
 use crate::components::{
     BtnSize, MONO, Tone, body, button, button_sized, button_sized_view, caption, card, column,
     floating, hairline, ink, kbd, mono, path, primary_fg, raised, row, section, small, status,
     sunken,
 };
 use crate::hardware::{self, TransportKind};
+use crate::host_runner::Posture;
 use crate::model::{
     ActionReceipt, Activity, BranchInfo, IsolationBacking, Message, MountChip, PlanStep,
     RequestKind, Role, TurnTelemetry, compact_cost, compact_ms, compact_tokens, content_hash,
@@ -370,32 +371,69 @@ fn empty_state(store: Store) -> View {
                 ),
         )
         .child(
-            text("EVERYTHING IS A FILE. EVEN AN AGENT.")
-                .text_size(px(28.0))
+            text("What are we working on?")
+                .text_size(px(26.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .letter_spacing(px(-0.4))
-                .text_color(ink::klein()),
+                .text_color(ink::text()),
         )
         .child(
-            body("Open a project folder right here, or attach to an alan running in a terminal. Everything stays inspectable over aP.")
+            body("Open any local project folder to work with Alan, or start a quick chat.")
                 .text_color(ink::muted())
-                .max_w(px(460.0)),
+                .max_w(px(440.0)),
         )
         .child(
             row()
                 .gap(px(10.0))
-                .child(button_sized("Open project folder…", Tone::Primary, BtnSize::Md, move || {
-                    store.pick_project()
-                }))
-                .child(button_sized("Scan terminals", Tone::Plain, BtnSize::Md, move || {
-                    store.scan()
-                }))
-                .child(button("How it works", Tone::Quiet, move || {
-                    store.toggle_drawer()
-                })),
+                .child(button_sized(
+                    "Open Project Folder…",
+                    Tone::Primary,
+                    BtnSize::Md,
+                    move || store.pick_project(),
+                ))
+                .child(button_sized(
+                    "Quick Chat",
+                    Tone::Plain,
+                    BtnSize::Md,
+                    move || store.open_scratchpad(),
+                ))
+                .child(button_sized(
+                    "Scan Terminals",
+                    Tone::Quiet,
+                    BtnSize::Md,
+                    move || store.scan(),
+                )),
         )
-        .child(caption(
-            "App-hosted projects checkpoint on Quit · Read-only over aP by default · writes only to io/input, machine/ctl and request answers",
+        .child(when(
+            move || !store.candidates.with(Vec::is_empty),
+            move || {
+                card()
+                    .w_full()
+                    .max_w(px(460.0))
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .child(section("Running terminal sessions"))
+                    .child(each(
+                        move || store.candidates.get(),
+                        |c| c.status.boot_id.clone(),
+                        move |item, _| {
+                            let cand = item.get();
+                            let attach_cand = cand.clone();
+                            row()
+                                .gap(px(8.0))
+                                .items_center()
+                                .child(mono(format!("alan · {}", cand.short_id())))
+                                .child(caption(format!("pid {}", cand.status.pid)))
+                                .child(view().flex_1())
+                                .child(button_sized(
+                                    "Attach",
+                                    Tone::Plain,
+                                    BtnSize::Xs,
+                                    move || store.attach(attach_cand.clone()),
+                                ))
+                        },
+                    ))
+            },
         ))
 }
 
@@ -450,10 +488,10 @@ fn stage_conversation(store: Store) -> View {
                 column()
                     .gap(px(14.0))
                     .py(px(18.0))
-                    .child(stage_header(store))
+                    .child(when(has_focus, move || stage_header(store)))
                     .child(when(
                         move || !has_focus() && has_project(),
-                        move || project_brief(store),
+                        move || project_launchpad(store),
                     ))
                     .child(when(has_focus, move || {
                         column()
@@ -565,12 +603,12 @@ fn stage_header(store: Store) -> View {
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ink::text()),
-                )
-                .child(caption("/"));
+                );
 
             if in_child {
                 crumb = crumb
-                    .child(button_sized("Root", Tone::Quiet, BtnSize::Xs, move || {
+                    .child(caption("/"))
+                    .child(button_sized("Main", Tone::Quiet, BtnSize::Xs, move || {
                         store.focus_agent(&return_key, return_root.clone());
                     }))
                     .child(caption("▸"))
@@ -579,17 +617,13 @@ fn stage_header(store: Store) -> View {
                         _ => format!("#{pid_label}"),
                     }))
                     .child(button_sized(
-                        "← Root",
+                        "← Back",
                         Tone::Plain,
                         BtnSize::Xs,
                         move || {
                             store.focus_agent(&return_key_btn, return_root_btn.clone());
                         },
                     ));
-            } else {
-                crumb = crumb
-                    .child(body("Root").font_weight(FontWeight::SEMIBOLD))
-                    .child(path(agent_path));
             }
 
             if is_tty {
@@ -599,7 +633,11 @@ fn stage_header(store: Store) -> View {
             crumb
                 .child(view().flex_1())
                 .child(when(
-                    move || store.focused_project().is_some(),
+                    move || {
+                        store
+                            .focused_project()
+                            .is_some_and(|p| p.streams.iter().any(|s| s.state != "archived"))
+                    },
                     move || {
                         button_sized(
                             move || {
@@ -609,7 +647,7 @@ fn stage_header(store: Store) -> View {
                                         p.streams.iter().filter(|s| s.state != "archived").count()
                                     })
                                     .unwrap_or(0);
-                                format!("Bay · {n} WS (⌘E)")
+                                format!("{n} workstreams")
                             },
                             Tone::Quiet,
                             BtnSize::Xs,
@@ -675,40 +713,33 @@ fn workstream_mode_badge(ws: &WorkstreamDto, branches: &[BranchInfo]) -> (&'stat
     }
 }
 
-fn project_brief(store: Store) -> View {
-    let unread_entries = move || -> Vec<InboxDigestDto> {
-        store
-            .project_inbox
-            .get()
-            .map(|inbox| {
-                inbox
-                    .entries
-                    .into_iter()
-                    .filter(|e| e.digested_at.is_none())
-                    .take(3)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-
-    let last_summary = move || -> Option<(String, String)> {
-        if let Some(inbox) = store.project_inbox.get()
-            && let Some(first) = inbox.entries.first()
-            && !first.summary.trim().is_empty()
-        {
-            let label = first
-                .schedule_name
-                .clone()
-                .unwrap_or_else(|| first.workflow_id.clone());
-            return Some((label, first.summary.clone()));
-        }
-        store.focused_project().and_then(|p| {
-            p.streams
-                .first()
-                .map(|s| (format!("stream: {}", s.name), s.scope.clone()))
+fn starter_card(
+    store: Store,
+    title: &'static str,
+    summary: &'static str,
+    prompt: &'static str,
+) -> View {
+    card()
+        .flex_1()
+        .min_w(px(0.0))
+        .p(px(12.0))
+        .gap(px(5.0))
+        .cursor_pointer()
+        .hover(|s| s.border_color(ink::line_strong()).bg(ink::well()))
+        .active(|s| s.scale(0.99))
+        .on_press(move || {
+            store.draft.set(prompt.to_string());
+            store.submit(false);
         })
-    };
+        .child(
+            body(title)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink::text()),
+        )
+        .child(small(summary).text_color(ink::muted()))
+}
 
+fn project_launchpad(store: Store) -> View {
     let starting_banner = when(
         move || store.is_starting_selected_project(),
         move || {
@@ -727,147 +758,178 @@ fn project_brief(store: Store) -> View {
                                 .bg(ink::wait()),
                         )
                         .child(
-                            body("starting… Launching host and mounting /agent/root")
+                            body("Starting Alan session for this project…")
                                 .font_weight(FontWeight::MEDIUM),
                         )
                         .child(view().flex_1())
-                        .child(caption("queued prompt will deliver automatically")),
+                        .child(caption("Your prompt will deliver automatically")),
                 )
         },
     );
 
-    let brief_card = card()
-        .min_w(px(0.0))
+    let is_missing = move || store.focused_project().is_some_and(|p| !p.path_exists());
+
+    let active_ws_count = move || {
+        store
+            .focused_project()
+            .map(|p| p.streams.iter().filter(|s| s.state != "archived").count())
+            .unwrap_or(0)
+    };
+
+    let unread_count = move || {
+        store
+            .focused_project()
+            .map(|p| p.unread_inbox_count)
+            .unwrap_or(0)
+    };
+
+    let header = column()
+        .items_center()
+        .gap(px(8.0))
+        .pt(px(28.0))
+        .child(avatar::agent_avatar(
+            store
+                .focused_project()
+                .map(|p| format!("root:{}", p.display_name()))
+                .unwrap_or_else(|| "root:project".to_string()),
+            AvatarRole::Root,
+            move || {
+                if store.is_starting_selected_project() {
+                    "attaching".into()
+                } else {
+                    "idle".into()
+                }
+            },
+            36.0,
+        ))
+        .child(
+            text(move || {
+                store
+                    .focused_project()
+                    .map(|p| p.display_name())
+                    .unwrap_or_default()
+            })
+            .text_size(px(22.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ink::text()),
+        )
+        .child(path(move || {
+            store
+                .focused_project()
+                .map(|p| p.canonical_root_path.display().to_string())
+                .unwrap_or_default()
+        }));
+
+    let missing_card = card()
         .p(px(16.0))
         .gap(px(10.0))
+        .border_color(ink::danger())
+        .child(body("This folder no longer exists on disk.").font_weight(FontWeight::SEMIBOLD))
+        .child(small(
+            "Remove it from your project list, or open another local folder to start working.",
+        ))
+        .child(
+            row()
+                .gap(px(8.0))
+                .child(button_sized(
+                    "Remove Project",
+                    Tone::Danger,
+                    BtnSize::Sm,
+                    move || {
+                        if let Some(p) = store.focused_project() {
+                            let name = p.display_name();
+                            store.unbind_project(p.project_key, name);
+                        }
+                    },
+                ))
+                .child(button_sized(
+                    "Open Another Folder…",
+                    Tone::Plain,
+                    BtnSize::Sm,
+                    move || store.pick_project(),
+                )),
+        );
+
+    let ready_body = column()
+        .gap(px(16.0))
+        .items_center()
+        .child(
+            small("Describe what you want Alan to do in this project, or pick a starting point.")
+                .text_color(ink::muted()),
+        )
         .child(
             row()
                 .w_full()
-                .min_w(px(0.0))
-                .gap(px(8.0))
-                .child(section("Project Brief").flex_shrink_0())
-                .child(
-                    path(move || {
-                        store
-                            .focused_project()
-                            .map(|p| p.canonical_root_path.display().to_string())
-                            .unwrap_or_default()
-                    })
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_right()
-                    .truncate(),
-                ),
+                .gap(px(10.0))
+                .child(starter_card(
+                    store,
+                    "Understand codebase",
+                    "Summarize architecture, key modules, and test setup",
+                    "Explore this repository and summarize its architecture, key modules, and how to run tests.",
+                ))
+                .child(starter_card(
+                    store,
+                    "Review git changes",
+                    "Inspect working tree status and recent commits",
+                    "Check git status and recent changes, and summarize what is currently in progress.",
+                ))
+                .child(starter_card(
+                    store,
+                    "Plan next task",
+                    "Scope out a new feature, refactor, or bug fix",
+                    "Help me plan my next feature or fix in this project. Ask me what I want to build first.",
+                )),
         )
-        .child(hairline())
         .child(when(
-            move || last_summary().is_some(),
+            move || active_ws_count() > 0 || unread_count() > 0,
             move || {
-                column()
-                    .gap(px(3.0))
-                    .child(caption(move || {
-                        let (source, _) = last_summary().unwrap_or_default();
-                        format!("Last handoff · {source}")
-                    }))
-                    .child(body(move || {
-                        last_summary()
-                            .map(|(_, summary)| summary)
-                            .unwrap_or_default()
-                    }))
-            },
-        ))
-        .child(when(
-            move || last_summary().is_none(),
-            move || {
-                small("Root is idle and ready. No prior rollout brief recorded yet.")
-            },
-        ))
-        .child(when(
-            move || {
-                store
-                    .focused_project()
-                    .is_some_and(|p| p.unread_inbox_count > 0)
-                    || !unread_entries().is_empty()
-            },
-            move || {
-                column()
-                    .gap(px(8.0))
-                    .pt(px(2.0))
-                    .child(hairline())
+                card()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .bg(ink::well())
                     .child(
                         row()
                             .gap(px(8.0))
-                            .child(section("Unread Cron Inbox"))
-                            .child(tag_pill(
-                                move || {
-                                    let count = store
-                                        .focused_project()
-                                        .map(|p| p.unread_inbox_count)
-                                        .unwrap_or_else(|| unread_entries().len());
-                                    format!("{count} unread")
-                                },
-                                ink::klein(),
-                                ink::klein_wash(),
-                            ))
-                            .child(view().flex_1())
-                            .child(button_sized("Ack all", Tone::Quiet, BtnSize::Xs, move || {
-                                if let Some(project) = store.focused_project() {
-                                    store.ack_project_inbox(project.canonical_root_path);
+                            .items_center()
+                            .child(small(move || {
+                                let ws = active_ws_count();
+                                let unread = unread_count();
+                                match (ws, unread) {
+                                    (w, u) if w > 0 && u > 0 => {
+                                        format!("{w} workstreams · {u} unread updates")
+                                    }
+                                    (w, 0) => format!("{w} workstreams available"),
+                                    (_, u) => format!("{u} unread inbox updates"),
                                 }
                             }))
-                            .child(button_sized(
-                                "Mounts & Inbox",
-                                Tone::Plain,
-                                BtnSize::Xs,
-                                move || store.open_drawer(DrawerTab::Mnt),
+                            .child(view().flex_1())
+                            .child(when(
+                                move || active_ws_count() > 0,
+                                move || {
+                                    button_sized("Open Bay", Tone::Quiet, BtnSize::Xs, move || {
+                                        store.open_rack_bay();
+                                    })
+                                },
+                            ))
+                            .child(when(
+                                move || unread_count() > 0,
+                                move || {
+                                    button_sized("View Inbox", Tone::Plain, BtnSize::Xs, move || {
+                                        store.open_drawer(DrawerTab::Mnt);
+                                    })
+                                },
                             )),
                     )
-                    .child(when(
-                        move || unread_entries().is_empty(),
-                        || caption("Loading unread Cron Inbox digests…"),
-                    ))
-                    .child(each(
-                        unread_entries,
-                        |e: &InboxDigestDto| {
-                            (e.run_id.clone(), e.status.clone(), e.summary.clone())
-                        },
-                        move |item, _| {
-                            let d = item.get();
-                            let title = d.schedule_name.unwrap_or(d.workflow_id);
-                            view()
-                                .p(px(10.0))
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(ink::line())
-                                .bg(ink::well())
-                                .child(
-                                    column()
-                                        .gap(px(3.0))
-                                        .child(
-                                            row()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    body(title).font_weight(FontWeight::MEDIUM),
-                                                )
-                                                .child(status(move || d.status.clone()))
-                                                .child(view().flex_1())
-                                                .child(path(d.created_at)),
-                                        )
-                                        .child(small(d.summary)),
-                                )
-                        },
-                    ))
             },
-        ))
-        .child(hairline())
-        .child(caption(
-            "Idle & ready · Send below to start Root lazily · ! governed command · @ project file · / slash · ⌘⇧M mount",
         ));
 
     column()
-        .gap(px(12.0))
+        .gap(px(18.0))
         .child(starting_banner)
-        .child(brief_card)
+        .child(header)
+        .child(when(is_missing, move || missing_card.clone()))
+        .child(when(move || !is_missing(), move || ready_body.clone()))
 }
 
 /// Inline Live Process Receipt Cards when child Agent Processes exist.
@@ -2134,6 +2196,22 @@ fn modal_or_substage_active(store: Store) -> bool {
         || store.stage_tab.get_untracked() != StageTab::Conversation
 }
 
+fn active_posture_label(raw: &str, is_tty: bool) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "governed" | "confined" => "Governed".into(),
+        "smart" | "confined-smart" => "Smart".into(),
+        "trusted" | "unconfined" => "Trusted".into(),
+        "" => {
+            if is_tty {
+                "Terminal".into()
+            } else {
+                "Active".into()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 fn composer(store: Store) -> View {
     let draft_parts = use_part::<InputParts>(ids::COMPOSER_DRAFT);
     let submit_parts = use_part::<ButtonParts>(ids::COMPOSER_SUBMIT);
@@ -2382,7 +2460,7 @@ fn composer(store: Store) -> View {
             .auto_focus(true)
             .multiline(true)
             .submit_behavior(SubmitBehavior::Submit)
-            .placeholder("Ask Root, ! command, @ file, or / slash…")
+            .placeholder("Ask Alan about this project… (! command, @ file, / slash)")
             .caret_color(ink::klein())
             .value(move || store.draft.get())
             .on_submit(move |_: &str| submit_action());
@@ -2441,19 +2519,57 @@ fn composer(store: Store) -> View {
                 .child(
                     row()
                         .gap(px(6.0))
-                        .child(path(move || {
-                            if let Some(i) = store.focused() {
-                                let mut s = format!("→ {}/io/input", i.agent_path());
-                                if i.snap.queue_pending > 0 {
-                                    s.push_str(&format!(" · {} queued", i.snap.queue_pending));
-                                }
-                                s
-                            } else if let Some(p) = store.focused_project() {
-                                format!("→ start & send to {}", p.display_name())
-                            } else {
-                                String::new()
-                            }
-                        }))
+                        .items_center()
+                        .child(when(
+                            move || store.focused().is_some(),
+                            move || {
+                                tag_pill(
+                                    move || {
+                                        let Some(i) = store.focused() else {
+                                            return String::new();
+                                        };
+                                        format!(
+                                            "Mode: {}",
+                                            active_posture_label(&i.posture, i.is_tty())
+                                        )
+                                    },
+                                    ink::muted(),
+                                    ink::well(),
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || store.focused().is_none(),
+                            move || {
+                                button_sized(
+                                    move || {
+                                        format!("Mode: {}", store.default_posture.get().label())
+                                    },
+                                    Tone::Quiet,
+                                    BtnSize::Xs,
+                                    move || {
+                                        let next = match store.default_posture.get_untracked() {
+                                            Posture::Governed => Posture::Smart,
+                                            Posture::Smart => Posture::Trusted,
+                                            Posture::Trusted => Posture::Governed,
+                                        };
+                                        store.default_posture.set(next);
+                                        store.persist_prefs();
+                                        tactile::play(tactile::Click::Toggle);
+                                    },
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || store.focused().is_some_and(|i| i.snap.queue_pending > 0),
+                            move || {
+                                caption(move || {
+                                    let q =
+                                        store.focused().map(|i| i.snap.queue_pending).unwrap_or(0);
+                                    format!("· {q} queued")
+                                })
+                            },
+                        ))
                         .child(view().flex_1())
                         .child(
                             caption(move || {
@@ -2879,5 +2995,14 @@ mod tests {
             action_group_key(&("boot-a|/agent/1".into(), g1)),
             action_group_key(&("boot-a|/agent/1".into(), g2)),
         );
+    }
+
+    #[test]
+    fn active_posture_label_maps_known_values_and_tty_fallback() {
+        assert_eq!(active_posture_label("governed", false), "Governed");
+        assert_eq!(active_posture_label("confined-smart", false), "Smart");
+        assert_eq!(active_posture_label("unconfined", false), "Trusted");
+        assert_eq!(active_posture_label("", true), "Terminal");
+        assert_eq!(active_posture_label("", false), "Active");
     }
 }

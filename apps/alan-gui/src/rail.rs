@@ -186,6 +186,19 @@ fn project_slot_status(store: Store, project: &ProjectRecordDto) -> SlotStatus {
     if let Some(inst) = store.instance_for_project(project) {
         return slot_status_from_instance(&inst);
     }
+    if !project.path_exists() {
+        return SlotStatus {
+            label: "missing",
+            avatar_state: "idle",
+            led: LedKind::Starting,
+            is_yield: false,
+            is_starting: false,
+            is_running: false,
+            is_error: false,
+            is_tty: false,
+            pid_badge: None,
+        };
+    }
     if project.counts.paused_error > 0 {
         SlotStatus {
             label: "error",
@@ -586,6 +599,7 @@ pub(crate) fn register_rack_controls(store: Store) {
             store.rack_layout,
             move |next| {
                 store.rack_layout.set(next);
+                store.persist_prefs();
                 Ok(())
             },
         )
@@ -646,7 +660,7 @@ pub(crate) fn register_rack_controls(store: Store) {
     record_parts_handle(bay_pinned.handle());
 
     let scratchpad = use_button_parts(
-        ButtonPartsConfig::new(ids::RACK_SCRATCHPAD, "Open Scratchpad", move || {
+        ButtonPartsConfig::new(ids::RACK_SCRATCHPAD, "New Quick Chat", move || {
             play(Click::Crisp);
             store.open_scratchpad();
             Ok(())
@@ -1319,6 +1333,28 @@ fn project_blade(
         ws_count,
     );
 
+    let remove_pk = project_key.clone();
+    let remove_name = item.get().display_name();
+    let remove_btn = view()
+        .px(px(4.0))
+        .py(px(1.5))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .flex_shrink_0()
+        .hover(|s| s.bg(ink::hover()))
+        .on_press(move || {
+            play(Click::Crisp);
+            store.unbind_project(remove_pk.clone(), remove_name.clone());
+        })
+        .child(
+            text("×")
+                .font_family(MONO)
+                .text_size(px(11.0))
+                .text_color(ink::faint()),
+        );
+
+    let latch_view = when(move || ws_count() > 0, move || latch.clone());
+
     let mut blade = view()
         .relative()
         .overflow_hidden()
@@ -1339,18 +1375,10 @@ fn project_blade(
             }
         })
         .shadow(field_blade_shadow(true))
-        .cursor_pointer()
         .transition_colors()
         .duration(110.0)
         .ease_in_out()
         .hover(|s| s.border_color(ink::line_strong()).bg(ink::card()))
-        .active(|s| s.scale(0.99))
-        .on_press(move || {
-            if !project_is_active_untracked(store, &select_pk) {
-                play(Click::Crisp);
-            }
-            store.select_project_from_rack(&select_pk);
-        })
         .on_layout(move |b: &Bounds<Points>| {
             if is_horizontal {
                 let frame = BladeFrame {
@@ -1395,6 +1423,24 @@ fn project_blade(
                     })
             },
         );
+        let select_hit = row()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .gap(px(5.0))
+            .items_center()
+            .cursor_pointer()
+            .on_press(move || {
+                if !project_is_active_untracked(store, &select_pk) {
+                    play(Click::Crisp);
+                }
+                store.select_project_from_rack(&select_pk);
+            })
+            .child(led)
+            .child(slot_num)
+            .child(title)
+            .child(tty_badge)
+            .child(inbox_badge);
         blade = blade
             .min_w(px(TOP_BLADE_MIN_W))
             .max_w(px(TOP_BLADE_MAX_W))
@@ -1404,13 +1450,10 @@ fn project_blade(
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(5.0))
-            .child(led)
-            .child(slot_num)
-            .child(title)
-            .child(tty_badge)
-            .child(inbox_badge)
-            .child(latch)
+            .gap(px(4.0))
+            .child(select_hit)
+            .child(latch_view)
+            .child(remove_btn)
             .child(active_edge);
     } else {
         let active_edge = when(
@@ -1430,6 +1473,36 @@ fn project_blade(
                     })
             },
         );
+        let select_hit = column()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap(px(3.0))
+            .cursor_pointer()
+            .on_press(move || {
+                if !project_is_active_untracked(store, &select_pk) {
+                    play(Click::Crisp);
+                }
+                store.select_project_from_rack(&select_pk);
+            })
+            .child(
+                row()
+                    .gap(px(4.5))
+                    .items_center()
+                    .child(slot_num)
+                    .child(title)
+                    .child(tty_badge)
+                    .child(inbox_badge),
+            )
+            .child(
+                row().gap(px(5.0)).items_center().child(led).child(
+                    text(move || project_slot_status(store, &item.get()).label)
+                        .font_family(MONO)
+                        .text_size(px(10.0))
+                        .text_color(move || {
+                            slot_text_color(&project_slot_status(store, &item.get()))
+                        }),
+                ),
+            );
         blade = blade
             .w_full()
             .h(px(48.0))
@@ -1439,39 +1512,11 @@ fn project_blade(
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(4.0))
             .child(active_edge)
-            .child(
-                column()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap(px(3.0))
-                    .child(
-                        row()
-                            .gap(px(4.5))
-                            .items_center()
-                            .child(slot_num)
-                            .child(title)
-                            .child(tty_badge)
-                            .child(inbox_badge),
-                    )
-                    .child(
-                        row()
-                            .gap(px(5.0))
-                            .items_center()
-                            .child(led)
-                            .child(
-                                text(move || project_slot_status(store, &item.get()).label)
-                                    .font_family(MONO)
-                                    .text_size(px(10.0))
-                                    .text_color(move || {
-                                        slot_text_color(&project_slot_status(store, &item.get()))
-                                    }),
-                            )
-                            .child(view().flex_1())
-                            .child(latch),
-                    ),
-            );
+            .child(select_hit)
+            .child(latch_view)
+            .child(remove_btn);
     }
 
     if let Some(rf) = roving {
@@ -1838,7 +1883,7 @@ fn scratchpad_mini_module(store: Store, is_horizontal: bool) -> View {
     if is_horizontal {
         module = module
             .h(px(32.0))
-            .px(px(8.0))
+            .px(px(9.0))
             .flex_shrink_0()
             .flex()
             .flex_row()
@@ -1846,25 +1891,24 @@ fn scratchpad_mini_module(store: Store, is_horizontal: bool) -> View {
             .gap(px(5.0))
             .child(led)
             .child(
-                small("Scratchpad")
+                small("Quick Chat")
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink::text()),
-            )
-            .child(path("--ephemeral"));
+            );
     } else {
         module = module
             .w_full()
             .overflow_hidden()
-            .px(px(7.0))
-            .py(px(5.5))
+            .px(px(8.0))
+            .py(px(6.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.5))
+            .gap(px(5.0))
             .child(led)
             .child(
-                text("Scratchpad")
-                    .text_size(px(11.0))
+                text("Quick Chat")
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink::text())
                     .truncate()
@@ -1872,9 +1916,8 @@ fn scratchpad_mini_module(store: Store, is_horizontal: bool) -> View {
                     .min_w(px(0.0)),
             )
             .child(
-                text("--ephemeral")
+                text("ephemeral")
                     .font_family(MONO)
-                    .tabular_nums()
                     .text_size(px(9.0))
                     .text_color(ink::faint())
                     .flex_shrink_0(),
@@ -1884,13 +1927,24 @@ fn scratchpad_mini_module(store: Store, is_horizontal: bool) -> View {
     module
 }
 
-fn bind_folder_trigger(store: Store) -> View {
-    let btn = if let Some(parts) = use_part::<ButtonParts>(ids::RACK_OPEN_PROJECT) {
-        parts.bind_trigger(button_sized_view("+", Tone::Plain, BtnSize::Xs))
+fn bind_folder_trigger(store: Store, full_width: bool) -> View {
+    let tone = if full_width {
+        Tone::Primary
     } else {
-        button_sized("+", Tone::Plain, BtnSize::Xs, move || store.pick_project())
+        Tone::Plain
     };
-    btn.w(px(24.0)).px(px(0.0)).flex_shrink_0()
+    let btn = if let Some(parts) = use_part::<ButtonParts>(ids::RACK_OPEN_PROJECT) {
+        parts.bind_trigger(button_sized_view("+ Open Project", tone, BtnSize::Sm))
+    } else {
+        button_sized("+ Open Project", tone, BtnSize::Sm, move || {
+            store.pick_project()
+        })
+    };
+    if full_width {
+        btn.w_full()
+    } else {
+        btn.flex_shrink_0()
+    }
 }
 
 /// Form 3: Horizontal 1U Eurorack Project Rack strip across the top of the workbench.
@@ -1964,7 +2018,7 @@ pub fn render_top_rack(store: Store) -> View {
         .flex_shrink_0()
         .child(view().w(px(1.0)).h(px(20.0)).bg(ink::line()))
         .child(scratchpad_mini_module(store, true))
-        .child(bind_folder_trigger(store));
+        .child(bind_folder_trigger(store, false));
 
     let mut rack = view()
         .relative()
@@ -2007,15 +2061,19 @@ pub fn render_side_rack(store: Store) -> View {
         recompute_side_notch(tracker, key.as_deref());
     });
 
-    let header = row()
-        .px(px(6.0))
-        .pt(px(2.0))
-        .items_center()
-        .gap(px(6.0))
-        .child(section("Project Rack"))
-        .child(view().flex_1())
-        .child(rack_screw_pair(false))
-        .child(bind_folder_trigger(store));
+    let header = column()
+        .gap(px(8.0))
+        .child(
+            row()
+                .px(px(6.0))
+                .pt(px(2.0))
+                .items_center()
+                .gap(px(6.0))
+                .child(section("Projects"))
+                .child(view().flex_1())
+                .child(rack_screw_pair(false)),
+        )
+        .child(bind_folder_trigger(store, true));
 
     let roving = RovingFocus::new(
         RovingFocusOptions::new()
@@ -2077,18 +2135,7 @@ pub fn render_side_rack(store: Store) -> View {
     let footer = column()
         .gap(px(6.0))
         .child(divider_h_inset())
-        .child(
-            row()
-                .gap(px(6.0))
-                .items_center()
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(scratchpad_mini_module(store, false)),
-                )
-                .child(bind_folder_trigger(store)),
-        )
+        .child(scratchpad_mini_module(store, false))
         .child(when(is_field, move || {
             row()
                 .px(px(4.0))

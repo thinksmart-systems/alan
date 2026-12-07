@@ -249,7 +249,7 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
                 json!({
                     "steps": [
                         { "ref": ids::VIEWPORT_COMPOSER_DRAFT, "action": "setValue", "args": ["draft only"] },
-                        { "ref": ids::VIEWPORT_RACK_LAYOUT, "action": "setValue", "args": ["side"] },
+                        { "ref": ids::VIEWPORT_RACK_LAYOUT, "action": "setValue", "args": ["top"] },
                         { "ref": ids::VIEWPORT_NOTICE, "action": "setValue", "args": ["Hint received"] }
                     ]
                 }),
@@ -258,7 +258,7 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
         assert!(vp_draft.ok);
         assert_eq!(vp_draft.result.unwrap()["ok"], json!(true));
         assert_eq!(store.draft.get_untracked(), "draft only");
-        assert_eq!(store.rack_layout.get_untracked(), RackLayout::Side);
+        assert_eq!(store.rack_layout.get_untracked(), RackLayout::Top);
         assert_eq!(
             store.toast.get_untracked(),
             Some(("Hint received".to_string(), true))

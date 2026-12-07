@@ -249,7 +249,7 @@ pub fn items(store: Store) -> Vec<Item> {
             command: Command::OpenProject,
         },
         Item {
-            label: "New Scratchpad (--ephemeral)".into(),
+            label: "New Quick Chat".into(),
             hint: "ephemeral".into(),
             command: Command::OpenScratchpad,
         },

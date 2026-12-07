@@ -10,7 +10,7 @@ use crate::components::{
     column, hairline, hex, path, row, segment, segment_view, segmented_bar, small,
 };
 use crate::host_runner::{LaunchMode, Posture, resolve_alan_bin};
-use crate::state::{Store, StyleEdition, ThemeMode};
+use crate::state::{RackLayout, Store, StyleEdition, ThemeMode};
 use crate::{hardware, tactile};
 
 use super::{page_header, page_shell, section_head, setting_row, status_pill};
@@ -18,6 +18,7 @@ use super::{page_header, page_shell, section_head, setting_row, status_pill};
 pub fn render(store: Store) -> View {
     let theme_parts = use_part::<SwitchParts>(ids::SETTINGS_THEME);
     let style_parts = use_part::<SelectParts>(ids::SETTINGS_STYLE);
+    let rack_parts = use_part::<SelectParts>(ids::RACK_LAYOUT);
     let sound_parts = use_part::<SwitchParts>(ids::SETTINGS_SOUND);
     let launch_parts = use_part::<SelectParts>(ids::SETTINGS_LAUNCH_MODE);
     let posture_parts = use_part::<SelectParts>(ids::SETTINGS_POSTURE);
@@ -112,6 +113,40 @@ pub fn render(store: Store) -> View {
             },
         ));
 
+    let rack_bar = {
+        let mut bar = segmented_bar()
+            .child(if let Some(p) = &rack_parts {
+                p.bind_option(
+                    segment_view("Side", move || store.rack_layout.get() == RackLayout::Side),
+                    "side",
+                    "Side",
+                )
+            } else {
+                segment(
+                    "Side",
+                    move || store.rack_layout.get() == RackLayout::Side,
+                    move || store.set_rack_layout(RackLayout::Side),
+                )
+            })
+            .child(if let Some(p) = &rack_parts {
+                p.bind_option(
+                    segment_view("Top", move || store.rack_layout.get() == RackLayout::Top),
+                    "top",
+                    "Top",
+                )
+            } else {
+                segment(
+                    "Top",
+                    move || store.rack_layout.get() == RackLayout::Top,
+                    move || store.set_rack_layout(RackLayout::Top),
+                )
+            });
+        if let Some(p) = &rack_parts {
+            bar = p.bind_group(bar);
+        }
+        bar
+    };
+
     let sound_bar = segmented_bar()
         .child(segment("On", move || store.sound_enabled.get(), {
             let sp = sound_parts.clone();
@@ -148,12 +183,18 @@ pub fn render(store: Store) -> View {
                         .child(hardware::finish_swatch(
                             false,
                             move || store.theme.get() == ThemeMode::Light,
-                            move || store.theme.set(ThemeMode::Light),
+                            move || {
+                                store.theme.set(ThemeMode::Light);
+                                store.persist_prefs();
+                            },
                         ))
                         .child(hardware::finish_swatch(
                             true,
                             move || store.theme.get() == ThemeMode::Dark,
-                            move || store.theme.set(ThemeMode::Dark),
+                            move || {
+                                store.theme.set(ThemeMode::Dark);
+                                store.persist_prefs();
+                            },
                         )),
                 )
                 .child(theme_bar),
@@ -170,15 +211,27 @@ pub fn render(store: Store) -> View {
                         .child(hardware::accent_swatch(
                             hex(0xf24e1e),
                             move || store.style.get() == StyleEdition::Field,
-                            move || store.style.set(StyleEdition::Field),
+                            move || {
+                                store.style.set(StyleEdition::Field);
+                                store.persist_prefs();
+                            },
                         ))
                         .child(hardware::accent_swatch(
                             hex(0x002fa7),
                             move || store.style.get() == StyleEdition::Swiss,
-                            move || store.style.set(StyleEdition::Swiss),
+                            move || {
+                                store.style.set(StyleEdition::Swiss);
+                                store.persist_prefs();
+                            },
                         )),
                 )
                 .child(style_bar),
+        ))
+        .child(hairline())
+        .child(setting_row(
+            "Project Sidebar",
+            "Show projects in the left sidebar (Side) or top strip (Top)",
+            rack_bar,
         ))
         .child(hairline())
         .child(setting_row(
