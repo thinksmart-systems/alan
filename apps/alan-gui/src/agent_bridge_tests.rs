@@ -1325,3 +1325,87 @@ fn rollback_frame_rejects_stale_snapshot_during_agent_switch() {
         );
     });
 }
+
+#[test]
+fn mcp_json_input_redacts_credentials_across_snapshot_query_and_observe() {
+    with_core_bridge(|registry, store| {
+        assert_off_page_auto_reveal(
+            registry,
+            ids::SETTINGS_MEMORY_QUERY,
+            "setQuery",
+            &[json!("")],
+        );
+        assert!(store.settings_open.get_untracked());
+
+        let events: Arc<Mutex<Vec<ObservedChange>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let _guard = registry.observe(
+            move |ev| {
+                events_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(ev.clone());
+            },
+            ObserveOptions::default(),
+        );
+
+        let secret_mcp = r#"{
+  "mcpServers": {
+    "remote": {
+      "url": "https://mcp.example.com",
+      "headers": { "Authorization": "Bearer sk-live-secret-token" },
+      "env": { "API_KEY": "sk-env-secret" }
+    }
+  }
+}"#;
+        let parts =
+            use_part::<InputParts>(ids::SETTINGS_MCP_JSON).expect("SETTINGS_MCP_JSON mounted");
+        parts.set_value(secret_mcp).unwrap();
+        assert_eq!(store.mcp_json_draft.get_untracked(), secret_mcp);
+
+        let snap = registry.snapshot(&AgentSnapshotOptions {
+            include_off_page: Some(true),
+            limit: Some(0),
+            ..Default::default()
+        });
+        let comp = snap
+            .iter()
+            .find(|c| {
+                resolve_control_id(registry, &c.r#ref).as_deref() == Some(ids::SETTINGS_MCP_JSON)
+            })
+            .expect("SETTINGS_MCP_JSON component present");
+        assert_eq!(comp.state.get("value"), Some(&json!(REDACTED)));
+        let snap_serialized = serde_json::to_string(&snap).unwrap();
+        assert!(!snap_serialized.contains("sk-live-secret-token"));
+        assert!(!snap_serialized.contains("sk-env-secret"));
+
+        let queried = registry.query(&nsh_ui_agent::AgentQueryOptions {
+            text: Some("Quick Add mcp.json".to_string()),
+            ..Default::default()
+        });
+        let q_comp = queried
+            .components
+            .iter()
+            .find(|c| {
+                resolve_control_id(registry, &c.r#ref).as_deref() == Some(ids::SETTINGS_MCP_JSON)
+            })
+            .expect("SETTINGS_MCP_JSON query result present");
+        assert_eq!(q_comp.state.get("value"), Some(&json!(REDACTED)));
+
+        parts.clear().unwrap();
+        assert_eq!(store.mcp_json_draft.get_untracked(), "");
+
+        let recorded = events.lock().unwrap_or_else(|e| e.into_inner());
+        let recorded_json = serde_json::to_string(&*recorded).unwrap();
+        assert!(!recorded_json.contains("sk-live-secret-token"));
+        assert!(!recorded_json.contains("sk-env-secret"));
+        assert!(
+            recorded.iter().any(|ev| {
+                resolve_control_id(registry, &ev.r#ref).as_deref() == Some(ids::SETTINGS_MCP_JSON)
+                    && ev.value == json!(REDACTED)
+            }),
+            "expected redacted change observation for SETTINGS_MCP_JSON: {:?}",
+            *recorded
+        );
+    });
+}

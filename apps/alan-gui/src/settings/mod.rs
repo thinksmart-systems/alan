@@ -125,6 +125,7 @@ pub(crate) fn register_settings_controls(store: Store) {
             OffPageDescriptor::new("input")
                 .id(ids::SETTINGS_MCP_JSON)
                 .label("Quick Add mcp.json")
+                .secret(true)
                 .section("Settings")
                 .actions(["setValue", "clear"]),
             OffPageDescriptor::new("switch")
@@ -222,6 +223,7 @@ pub(crate) fn register_settings_controls(store: Store) {
                         Ok(())
                     },
                 )
+                .secret(true)
                 .section("Settings")
                 .reveal_by(ids::SETTINGS_OPEN, true)
                 .on_clear(move || {
