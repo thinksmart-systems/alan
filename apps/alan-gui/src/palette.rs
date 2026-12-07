@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use nsh_core::element::input;
 use nsh_core::prelude::*;
-use nsh_ui_agent::{AgentItem, OffPageDescriptor};
+use nsh_ui_agent::{AgentItem, ChangeSource, OffPageDescriptor, current_change_source};
 use nsh_ui_nsh::{
     ComboboxParts, ComboboxPartsConfig, DialogParts, DialogPartsConfig, RovingOrientation,
     use_combobox_parts, use_dialog_parts, use_part, use_revealed_scope_unit,
@@ -20,6 +20,13 @@ use crate::components::{
 };
 use crate::state::{DrawerTab, RackLayout, StageTab, Store};
 use crate::tactile;
+
+fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::ToggleMountFinder => Some(ids::INSPECTOR_FINDER_MOUNT),
+        _ => None,
+    }
+}
 
 /// Registers Command Palette (`PALETTE_OPEN` + revealed `PALETTE_QUERY` combobox).
 pub(crate) fn register_palette_controls(store: Store) {
@@ -72,6 +79,16 @@ pub(crate) fn register_palette_controls(store: Store) {
                         let Some(item) = picked else {
                             return Err(format!("unknown command `{raw}`"));
                         };
+                        if let Some(guarded_id) = guarded_control_for_command(&item.command)
+                            && !matches!(
+                                current_change_source(),
+                                Some(ChangeSource::Pointer | ChangeSource::Keyboard)
+                            )
+                        {
+                            return Err(format!(
+                                "command `{raw}` requires confirmation; invoke guarded control `{guarded_id}` instead"
+                            ));
+                        }
                         tactile::play(tactile::Click::Toggle);
                         run(store, &item.command);
                         Ok(())
@@ -81,6 +98,7 @@ pub(crate) fn register_palette_controls(store: Store) {
                     let query = untracked(|| store.palette_query.try_get()).unwrap_or_default();
                     untracked(|| filter(items(store), &query))
                         .into_iter()
+                        .filter(|item| guarded_control_for_command(&item.command).is_none())
                         .map(|item| AgentItem::new(format!("{:?}", item.command), item.label))
                         .collect()
                 })

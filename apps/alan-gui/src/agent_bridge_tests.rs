@@ -878,3 +878,115 @@ fn yield_confirm_token_rejects_stale_or_missing_request_identity() {
         }
     });
 }
+
+#[test]
+fn palette_query_blocks_guarded_finder_mount_over_agent_ipc() {
+    with_core_bridge(|registry, store| {
+        let cand = crate::discovery::Candidate {
+            runtime_dir: PathBuf::from("/tmp/alan-palette-test"),
+            status: crate::discovery::HostStatus {
+                version: 2,
+                local_attachment_protocol_version: 4,
+                boot_id: "boot-pal-1".to_string(),
+                pid: 4343,
+                readiness: "ready".to_string(),
+                socket: PathBuf::from("/tmp/alan-palette-test/Alan OS/namespace.ap.sock"),
+            },
+        };
+        store.instances.set(vec![crate::state::Instance {
+            candidate: cand,
+            agent: Some("/agent/root".to_string()),
+            focus_epoch: 1,
+            link: Link::Live,
+            snap: crate::client::Snapshot::default(),
+            live: String::new(),
+            output_watermark: 0,
+            managed: true,
+            ephemeral: false,
+            project_name: Some("alan".to_string()),
+            project_dir: Some(PathBuf::from("/tmp/alan-palette-proj")),
+            posture: "governed".to_string(),
+        }]);
+        store.focus.set(Some("boot-pal-1".to_string()));
+
+        let open_res = dispatch_external_ipc_request(
+            registry,
+            &IpcRequest::new(
+                "pal-open",
+                "act",
+                json!({ "steps": [{ "ref": ids::PALETTE_OPEN, "action": "setOpen", "args": [true] }] }),
+            ),
+        );
+        assert_eq!(open_res.result.unwrap()["ok"], json!(true));
+        assert!(store.palette_open.get_untracked());
+
+        // PALETTE_QUERY should not advertise confirmation-guarded aliases over Agent IPC.
+        let snap = registry.snapshot(&AgentSnapshotOptions {
+            include_off_page: Some(true),
+            limit: Some(0),
+            ..Default::default()
+        });
+        let query_ctrl = snap
+            .iter()
+            .find(|c| resolve_control_id(registry, &c.r#ref).as_deref() == Some(ids::PALETTE_QUERY))
+            .expect("alan.palette.query revealed");
+        let items = query_ctrl.items.as_deref().unwrap_or_default();
+        assert!(
+            items.iter().any(|item| item.value == "Stage(Tape)"),
+            "expected live Stage(Tape) command in palette items"
+        );
+        assert!(
+            !items.iter().any(|item| item.value == "ToggleMountFinder"),
+            "guarded ToggleMountFinder must not be advertised in palette items"
+        );
+
+        // Selecting ToggleMountFinder via Agent IPC must fail closed and point to INSPECTOR_FINDER_MOUNT.
+        let blocked = dispatch_external_ipc_request(
+            registry,
+            &IpcRequest::new(
+                "pal-mount",
+                "act",
+                json!({
+                    "steps": [{
+                        "ref": ids::PALETTE_QUERY,
+                        "action": "setValue",
+                        "args": ["ToggleMountFinder"]
+                    }]
+                }),
+            ),
+        );
+        let blocked_res = blocked.result.unwrap();
+        assert_eq!(blocked_res["ok"], json!(false));
+        assert!(
+            blocked_res["results"][0]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains(ids::INSPECTOR_FINDER_MOUNT),
+            "expected guarded control redirect error, got: {:?}",
+            blocked_res
+        );
+        assert!(
+            store.palette_open.get_untracked(),
+            "palette must stay open when blocked command fails closed"
+        );
+
+        // Non-guarded palette commands continue to execute normally over Agent IPC.
+        let allowed = dispatch_external_ipc_request(
+            registry,
+            &IpcRequest::new(
+                "pal-stage",
+                "act",
+                json!({
+                    "steps": [{
+                        "ref": ids::PALETTE_QUERY,
+                        "action": "setValue",
+                        "args": ["Stage(Tape)"]
+                    }]
+                }),
+            ),
+        );
+        assert_eq!(allowed.result.unwrap()["ok"], json!(true));
+        assert_eq!(store.stage_tab.get_untracked(), StageTab::Tape);
+        assert!(!store.palette_open.get_untracked());
+    });
+}
