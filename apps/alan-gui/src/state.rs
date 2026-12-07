@@ -751,20 +751,10 @@ impl Store {
     }
 
     /// Explicitly bind `project_dir` and enter its focused launchpad without a blocking modal.
+    ///
+    /// Always restores the explicit System Store binding first, then reuses any existing live
+    /// instance for that directory instead of returning early without a binding.
     pub fn bind_and_select_project(&self, project_dir: PathBuf) {
-        if let Some(inst) = self.instances.with_untracked(|list| {
-            list.iter()
-                .find(|i| {
-                    !i.ephemeral
-                        && i.project_dir
-                            .as_deref()
-                            .is_some_and(|d| same_dir(d, &project_dir))
-                })
-                .cloned()
-        }) {
-            self.select_instance(inst.key());
-            return;
-        }
         let store = *self;
         self.settings_open.set(false);
         self.stage_tab.set(StageTab::Conversation);
