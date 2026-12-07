@@ -645,6 +645,47 @@ class ReleaseManifestTests(unittest.TestCase):
                 verify_archives=True,
             )
 
+        # Safe AppleDouble metadata produced by `ditto --sequesterRsrc` is accepted.
+        self.make_app_zip(
+            app_path,
+            version=version,
+            extra_entry=("__MACOSX/._Alan.app", b"appledouble"),
+        )
+        with zipfile.ZipFile(app_path, "a") as zf:
+            zf.writestr("__MACOSX/", b"")
+            zf.writestr("__MACOSX/Alan.app/Contents/._Info.plist", b"appledouble")
+        manifest_meta, _ = manifest_mod.build_release_manifest(
+            assets_dir=self.assets_dir,
+            version=version,
+            verify_archives=True,
+        )
+        self.assertIn("app", manifest_meta["targets"]["aarch64-apple-darwin"])
+
+        # Foreign __MACOSX entries and symlinks under __MACOSX fail verify_archives.
+        self.make_app_zip(
+            app_path,
+            version=version,
+            extra_entry=("__MACOSX/Other.app/._foo", b"bad"),
+        )
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "outside Alan.app/"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                verify_archives=True,
+            )
+
+        self.make_app_zip(
+            app_path,
+            version=version,
+            symlink_entry=("__MACOSX/Alan.app/._link", "Alan.app/Contents/Info.plist"),
+        )
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "symlink inside __MACOSX metadata"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                verify_archives=True,
+            )
+
         # Mismatched Info.plist version fails verify_archives.
         self.make_app_zip(app_path, version="9.9.9")
         with self.assertRaisesRegex(manifest_mod.ManifestError, "CFBundleShortVersionString"):

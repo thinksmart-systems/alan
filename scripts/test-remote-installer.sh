@@ -545,6 +545,25 @@ build_stub_app_zip() {
     local version="$1"
     local out_zip="$2"
     local extra_entry="${3:-}"
+    if [[ -z "$extra_entry" && "$(uname -s 2>/dev/null || printf '')" == "Darwin" ]] && command -v ditto >/dev/null 2>&1; then
+        local stub_tmp
+        stub_tmp="$(mktemp -d "${TEST_ROOT}/stub-app.XXXXXX")"
+        mkdir -p "$stub_tmp/Alan.app/Contents/MacOS" "$stub_tmp/Alan.app/Contents/Resources/bin"
+        printf '#!/bin/sh\necho gui\n' >"$stub_tmp/Alan.app/Contents/MacOS/Alan"
+        printf '#!/bin/sh\necho cli\n' >"$stub_tmp/Alan.app/Contents/Resources/bin/alan"
+        chmod +x "$stub_tmp/Alan.app/Contents/MacOS/Alan" "$stub_tmp/Alan.app/Contents/Resources/bin/alan"
+        cat >"$stub_tmp/Alan.app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>systems.thinksmart.alan</string>
+  <key>CFBundleShortVersionString</key><string>${version}</string>
+</dict></plist>
+EOF
+        xattr -w com.example.meta appledouble "$stub_tmp/Alan.app/Contents/Info.plist" 2>/dev/null || true
+        ditto -c -k --sequesterRsrc --keepParent "$stub_tmp/Alan.app" "$out_zip"
+        rm -rf "$stub_tmp"
+        return 0
+    fi
     python3 - "$version" "$out_zip" "$extra_entry" <<'PY'
 import sys, zipfile
 version, out_zip, extra = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -577,6 +596,7 @@ for t in "${TARGETS[@]}"; do
     build_stub_app_zip "0.2.0" "$HTTP_ROOT/app-assets/$APP_ZIP_NAME"
 done
 build_stub_app_zip "0.2.0" "$HTTP_ROOT/app-assets/Alan-0.2.0-badzip.zip" "../escape"
+build_stub_app_zip "0.2.0" "$HTTP_ROOT/app-assets/Alan-0.2.0-badmacosx.zip" "__MACOSX/Evil.app/._x"
 
 python3 - "$BASE_URL" "$HTTP_ROOT/releases/download/v0.2.0" "$HTTP_ROOT/app-assets" "$HTTP_ROOT" <<'PY'
 import hashlib, json, os, sys
@@ -584,6 +604,7 @@ base_url, cli_dir, app_dir, out_root = sys.argv[1:]
 targets = {}
 bad_sha_targets = {}
 bad_zip_targets = {}
+bad_macosx_targets = {}
 for t in [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
@@ -595,6 +616,7 @@ for t in [
     app_name = f"Alan-0.2.0-{t}.zip"
     app_data = open(os.path.join(app_dir, app_name), "rb").read()
     bad_data = open(os.path.join(app_dir, "Alan-0.2.0-badzip.zip"), "rb").read()
+    bad_macosx_data = open(os.path.join(app_dir, "Alan-0.2.0-badmacosx.zip"), "rb").read()
     entry = {
         "asset": cli_name,
         "url": f"{base_url}/releases/download/v0.2.0/{cli_name}",
@@ -619,12 +641,17 @@ for t in [
     bad_zip["app"]["url"] = f"{base_url}/app-assets/Alan-0.2.0-badzip.zip"
     bad_zip["app"]["sha256"] = hashlib.sha256(bad_data).hexdigest()
     bad_zip_targets[t] = bad_zip
+    bad_macosx = json.loads(json.dumps(entry))
+    bad_macosx["app"]["url"] = f"{base_url}/app-assets/Alan-0.2.0-badmacosx.zip"
+    bad_macosx["app"]["sha256"] = hashlib.sha256(bad_macosx_data).hexdigest()
+    bad_macosx_targets[t] = bad_macosx
 
 for fname, tgt_map, compact in [
     ("latest-with-app.json", targets, False),
     ("latest-with-app-min.json", targets, True),
     ("latest-app-bad-sha.json", bad_sha_targets, False),
     ("latest-app-bad-zip.json", bad_zip_targets, False),
+    ("latest-app-bad-macosx.json", bad_macosx_targets, False),
 ]:
     payload = {
         "schema_version": 1,
@@ -683,6 +710,16 @@ if HOME="$FRESH_HOME" "$INSTALLER" \
     fail "installer accepted unsafe app zip traversal"
 fi
 [[ -x "$APP_TEST_DIR/Alan.app/Contents/MacOS/Alan" ]] || fail "bad app zip clobbered Alan.app"
+
+# Foreign __MACOSX entries outside Alan.app are rejected cleanly
+if HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-app-bad-macosx.json" \
+    --install-dir "$APP_BIN_DIR" \
+    --app-dir "$APP_TEST_DIR" \
+    --no-modify-path >/dev/null 2>"$TEST_ROOT/app-badmacosx.err"; then
+    fail "installer accepted foreign __MACOSX zip entry"
+fi
+[[ -x "$APP_TEST_DIR/Alan.app/Contents/MacOS/Alan" ]] || fail "bad __MACOSX zip clobbered Alan.app"
 
 # Pure-POSIX awk JSON fallback installs Alan.app from minified manifest
 for cmd in unzip ditto codesign find readlink; do

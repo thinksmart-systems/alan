@@ -159,6 +159,13 @@ def verify_archive_contents(archive_path: Path, version: str, target: str) -> No
         )
 
 
+def is_allowed_macosx_metadata(norm: str) -> bool:
+    return (
+        norm in ("__MACOSX", "__MACOSX/._Alan.app", "__MACOSX/Alan.app")
+        or norm.startswith("__MACOSX/Alan.app/")
+    )
+
+
 def verify_app_archive_contents(zip_path: Path, expected_version: str) -> None:
     required_files = {
         "Alan.app/Contents/MacOS/Alan": False,
@@ -188,7 +195,11 @@ def verify_app_archive_contents(zip_path: Path, expected_version: str) -> None:
                     continue
                 if ".." in Path(norm).parts or "\\" in norm:
                     raise ManifestError(f"Unsafe archive entry path in {zip_path}: {raw_name!r}")
-                if norm != "Alan.app" and not norm.startswith("Alan.app/"):
+                if (
+                    norm != "Alan.app"
+                    and not norm.startswith("Alan.app/")
+                    and not is_allowed_macosx_metadata(norm)
+                ):
                     raise ManifestError(
                         f"App archive {zip_path} contains entry outside Alan.app/: {raw_name!r}"
                     )
@@ -196,6 +207,10 @@ def verify_app_archive_contents(zip_path: Path, expected_version: str) -> None:
                     continue
                 mode = info.external_attr >> 16
                 if stat.S_ISLNK(mode):
+                    if is_allowed_macosx_metadata(norm):
+                        raise ManifestError(
+                            f"App archive {zip_path} contains symlink inside __MACOSX metadata: {raw_name!r}"
+                        )
                     link_target = zf.read(info).decode("utf-8", errors="replace").strip()
                     if (
                         not link_target

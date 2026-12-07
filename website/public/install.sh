@@ -828,7 +828,7 @@ validate_and_unpack_app_zip() {
         _az_norm="${_az_norm%/}"
         [ -n "$_az_norm" ] || continue
         case "$_az_norm" in
-            Alan.app|Alan.app/*) ;;
+            Alan.app|Alan.app/*|__MACOSX|__MACOSX/._Alan.app|__MACOSX/Alan.app|__MACOSX/Alan.app/*) ;;
             *)
                 set +f; IFS="$_az_old_ifs"
                 fail "refusing entry outside Alan.app/: $_az_entry"

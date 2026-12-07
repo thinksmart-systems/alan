@@ -598,6 +598,7 @@ pub async fn run_with_options_and_configured_channel(
         target_triple,
         args.app,
         no_app,
+        args.version.is_some(),
         args.app_dir.as_deref(),
         env_app_dir.as_deref(),
         enclosing_app.as_deref(),

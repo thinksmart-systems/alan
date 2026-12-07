@@ -41,6 +41,7 @@ pub(super) fn resolve_app_update_plan(
     target_triple: &str,
     explicit_app: bool,
     no_app: bool,
+    explicit_version: bool,
     explicit_app_dir: Option<&Path>,
     env_app_dir: Option<&str>,
     enclosing_app: Option<&Path>,
@@ -70,12 +71,30 @@ pub(super) fn resolve_app_update_plan(
         return Ok(None);
     };
 
+    let target_ver = super::parse_semver(manifest_version)?;
     let app_dir = resolve_app_install_dir(explicit_app_dir, env_app_dir, enclosing_app, home_dir)?;
     let app_path = app_dir.join("Alan.app");
     let installed = read_installed_app_info(&app_path, force)?;
     let current_version = installed.as_ref().map(|info| info.version.clone());
-    let needs_install =
-        force || is_channel_switch || current_version.as_deref() != Some(manifest_version);
+    let needs_install = match current_version
+        .as_deref()
+        .and_then(|v| super::parse_semver(v).ok())
+    {
+        Some(installed_ver) if target_ver < installed_ver => {
+            if is_channel_switch || (explicit_version && force) {
+                true
+            } else if explicit_app || explicit_version || enclosing_app.is_some() {
+                let cur_str = current_version.as_deref().unwrap_or("unknown");
+                bail!(
+                    "refusing to downgrade `Alan.app` from `{cur_str}` to `{manifest_version}` (pass both `--version {manifest_version}` and `--force` to allow downgrade)"
+                );
+            } else {
+                false
+            }
+        }
+        Some(installed_ver) if target_ver == installed_ver => force || is_channel_switch,
+        Some(_) | None => true,
+    };
     let asset = if artifact.asset.trim().is_empty() {
         format!("Alan-{manifest_version}-{target_triple}.zip")
     } else {
@@ -327,6 +346,13 @@ pub fn read_installed_app_info(app_path: &Path, force: bool) -> Result<Option<In
     }))
 }
 
+fn is_allowed_macosx_metadata_entry(norm: &str) -> bool {
+    matches!(
+        norm,
+        "__MACOSX" | "__MACOSX/._Alan.app" | "__MACOSX/Alan.app"
+    ) || norm.starts_with("__MACOSX/Alan.app/")
+}
+
 /// Validate `unzip -Z1` entry paths before extracting an `Alan.app` zip archive.
 pub fn validate_app_zip_listing(listing: &str) -> Result<()> {
     let mut entry_count = 0usize;
@@ -364,7 +390,9 @@ pub fn validate_app_zip_listing(listing: &str) -> Result<()> {
             "refusing path traversal (`..`) in app archive: `{entry}`"
         );
         ensure!(
-            norm == "Alan.app" || norm.starts_with("Alan.app/"),
+            norm == "Alan.app"
+                || norm.starts_with("Alan.app/")
+                || is_allowed_macosx_metadata_entry(norm),
             "refusing archive entry outside `Alan.app/`: `{entry}`"
         );
 
@@ -721,11 +749,15 @@ mod tests {
         let valid = "Alan.app/\nAlan.app/Contents/Info.plist\nAlan.app/Contents/MacOS/Alan\nAlan.app/Contents/Resources/bin/alan\n";
         assert!(validate_app_zip_listing(valid).is_ok());
 
+        let valid_macosx = "__MACOSX/\n__MACOSX/._Alan.app\n__MACOSX/Alan.app/Contents/._Info.plist\nAlan.app/\nAlan.app/Contents/Info.plist\nAlan.app/Contents/MacOS/Alan\nAlan.app/Contents/Resources/bin/alan\n";
+        assert!(validate_app_zip_listing(valid_macosx).is_ok());
+
         for bad in [
             "",
             "/Alan.app/Contents/Info.plist",
             "Alan.app/../../escape",
             "Evil.app/Contents/Info.plist\nAlan.app/Contents/MacOS/Alan\nAlan.app/Contents/Resources/bin/alan\nAlan.app/Contents/Info.plist",
+            "__MACOSX/Other.app/._Info.plist\nAlan.app/Contents/Info.plist\nAlan.app/Contents/MacOS/Alan\nAlan.app/Contents/Resources/bin/alan",
             "Alan.app/Contents/Info.plist\nAlan.app/Contents/MacOS/Alan",
         ] {
             assert!(
@@ -772,6 +804,7 @@ mod tests {
             "aarch64-apple-darwin",
             false,
             false,
+            false,
             None,
             None,
             Some(&enclosing),
@@ -790,6 +823,7 @@ mod tests {
                 "aarch64-apple-darwin",
                 false,
                 false,
+                false,
                 None,
                 None,
                 None,
@@ -800,5 +834,90 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn guards_against_automatic_app_downgrade() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_dir = temp.path().join("Apps");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        create_bundle(&app_dir, ALAN_BUNDLE_ID, "0.3.0");
+
+        let artifact = super::super::TargetArtifact {
+            asset: "Alan-0.2.0-aarch64-apple-darwin.zip".to_string(),
+            url: "https://example.invalid/Alan.zip".to_string(),
+            sha256: "a".repeat(64),
+            size: 123,
+            signed: false,
+            notarized: false,
+            app: None,
+        };
+
+        // Ordinary standalone update leaves newer installed Alan.app untouched.
+        let plan = resolve_app_update_plan(
+            Some(&artifact),
+            "0.2.0",
+            "aarch64-apple-darwin",
+            false,
+            false,
+            false,
+            Some(&app_dir),
+            None,
+            None,
+            Some(temp.path()),
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!plan.needs_install);
+
+        // Explicit --app, explicit --version without --force, or enclosing bundle refuses downgrade.
+        for (explicit_app, explicit_version, enclosing) in [
+            (true, false, None),
+            (false, true, None),
+            (false, false, Some(app_dir.join("Alan.app"))),
+        ] {
+            let err = resolve_app_update_plan(
+                Some(&artifact),
+                "0.2.0",
+                "aarch64-apple-darwin",
+                explicit_app,
+                false,
+                explicit_version,
+                Some(&app_dir),
+                None,
+                enclosing.as_deref(),
+                Some(temp.path()),
+                false,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("refusing to downgrade"), "err was: {err}");
+        }
+
+        // Explicit --version + --force or channel switch permits installing older version.
+        for (explicit_version, force, is_channel_switch) in
+            [(true, true, false), (false, false, true)]
+        {
+            let allowed = resolve_app_update_plan(
+                Some(&artifact),
+                "0.2.0",
+                "aarch64-apple-darwin",
+                false,
+                false,
+                explicit_version,
+                Some(&app_dir),
+                None,
+                None,
+                Some(temp.path()),
+                force,
+                is_channel_switch,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(allowed.needs_install);
+        }
     }
 }
