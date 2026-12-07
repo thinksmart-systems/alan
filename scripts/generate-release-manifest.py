@@ -171,6 +171,7 @@ def verify_app_archive_contents(zip_path: Path, expected_version: str) -> None:
         "Alan.app/Contents/MacOS/Alan": False,
         "Alan.app/Contents/Resources/bin/alan": False,
         "Alan.app/Contents/Info.plist": False,
+        "Alan.app/Contents/Resources/AppIcon.icns": False,
     }
     plist_bytes: bytes | None = None
     entry_count = 0
