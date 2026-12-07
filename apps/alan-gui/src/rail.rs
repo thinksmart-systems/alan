@@ -860,55 +860,68 @@ pub(crate) fn register_rack_controls(store: Store) {
                                     ids::RACK_WORKSTREAM_CREATE,
                                     "Create Workstream",
                                     move |_ctx, args| {
-                                        let Some(project) = untracked(|| store.focused_project())
-                                        else {
+                                        let Some(Value::Object(obj)) = args.first() else {
                                             return ActionOutcome::Error(
-                                                "no focused project".into(),
+                                                "confirmed workstream creation requires `{ project_key, name, scope, persistence, write_mode }`"
+                                                    .into(),
                                             );
                                         };
-                                        let Some(name) = args
-                                            .first()
-                                            .and_then(Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(ToOwned::to_owned)
-                                            .or_else(|| {
-                                                let draft =
-                                                    untracked(|| store.workstream_name.try_get())
-                                                        .unwrap_or_default();
-                                                (!draft.trim().is_empty()).then_some(draft)
+                                        let non_empty = |k: &str| {
+                                            obj.get(k)
+                                                .and_then(Value::as_str)
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                        };
+                                        let Some(project_key) = non_empty("project_key") else {
+                                            return ActionOutcome::Error(
+                                                "workstream `project_key` is required".into(),
+                                            );
+                                        };
+                                        let Some(name) = non_empty("name") else {
+                                            return ActionOutcome::Error(
+                                                "workstream `name` is required".into(),
+                                            );
+                                        };
+                                        let Some(scope) = non_empty("scope") else {
+                                            return ActionOutcome::Error(
+                                                "workstream `scope` is required".into(),
+                                            );
+                                        };
+                                        let persistence = match non_empty("persistence") {
+                                            Some(p @ ("persistent" | "ephemeral")) => p,
+                                            _ => {
+                                                return ActionOutcome::Error(
+                                                    "workstream `persistence` must be `persistent` or `ephemeral`"
+                                                        .into(),
+                                                );
+                                            }
+                                        };
+                                        let write_mode = match non_empty("write_mode") {
+                                            Some(
+                                                w @ ("read-only" | "shared-queue" | "worktree"),
+                                            ) => w,
+                                            _ => {
+                                                return ActionOutcome::Error(
+                                                    "workstream `write_mode` must be `read-only`, `shared-queue`, or `worktree`"
+                                                        .into(),
+                                                );
+                                            }
+                                        };
+                                        let Some(project) = untracked(|| {
+                                            store.projects.with(|list| {
+                                                list.iter()
+                                                    .find(|p| p.project_key == project_key)
+                                                    .cloned()
                                             })
-                                        else {
-                                            return ActionOutcome::Error(
-                                                "workstream name is required".into(),
-                                            );
+                                        }) else {
+                                            return ActionOutcome::Error(format!(
+                                                "project `{project_key}` not found"
+                                            ));
                                         };
-                                        let scope = args
-                                            .get(1)
-                                            .and_then(Value::as_str)
-                                            .map(ToOwned::to_owned)
-                                            .unwrap_or_else(|| {
-                                                untracked(|| store.workstream_scope.try_get())
-                                                    .unwrap_or_default()
-                                            });
-                                        let persistence = args
-                                            .get(2)
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_else(|| {
-                                                untracked(|| store.workstream_persistence.try_get())
-                                                    .unwrap_or("persistent")
-                                            });
-                                        let write_mode = args
-                                            .get(3)
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_else(|| {
-                                                untracked(|| store.workstream_write_mode.try_get())
-                                                    .unwrap_or("worktree")
-                                            });
                                         store.create_workstream(
                                             project.canonical_root_path,
-                                            name,
-                                            scope,
+                                            name.to_string(),
+                                            scope.to_string(),
                                             persistence.to_string(),
                                             write_mode.to_string(),
                                             || {},

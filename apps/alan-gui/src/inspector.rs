@@ -130,14 +130,30 @@ pub(crate) fn register_inspector_controls(store: Store) {
                     ids::INSPECTOR_FINDER_MOUNT,
                     "Mount Namespace in Finder",
                     move |_ctx, args| {
-                        let Some(key) = args
-                            .first()
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
-                            .or_else(|| untracked(|| store.focus.try_get()).flatten())
-                        else {
-                            return ActionOutcome::Error("no active instance selected".into());
+                        let key = match args.first() {
+                            Some(Value::Object(obj)) => obj
+                                .get("instance_key")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            Some(Value::String(s)) => Some(s.trim()).filter(|v| !v.is_empty()),
+                            _ => None,
                         };
+                        let Some(key) = key.map(ToOwned::to_owned) else {
+                            return ActionOutcome::Error(
+                                "confirmed Finder mount requires explicit `instance_key`".into(),
+                            );
+                        };
+                        let active = untracked(|| {
+                            store
+                                .instances
+                                .with(|list| list.iter().any(|i| i.key() == key))
+                        });
+                        if !active {
+                            return ActionOutcome::Error(format!(
+                                "instance `{key}` is no longer active"
+                            ));
+                        }
                         store.toggle_finder_mount(&key);
                         ActionOutcome::Ok
                     },

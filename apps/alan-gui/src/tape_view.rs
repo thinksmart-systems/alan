@@ -23,26 +23,46 @@ use crate::tactile;
 pub(crate) fn register_tape_controls(store: Store) {
     let rollback = use_button_parts(
         ButtonPartsConfig::with_args(ids::STAGE_ROLLBACK, "Rollback Stage", move |_ctx, args| {
-            if untracked(|| store.focused()).is_none() {
-                return ActionOutcome::Error("no active agent session".into());
+            let Some(Value::Object(obj)) = args.first() else {
+                return ActionOutcome::Error(
+                    "confirmed rollback requires `{ instance_key, agent, frame | turns }`".into(),
+                );
+            };
+            let Some(instance_key) = obj
+                .get("instance_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ActionOutcome::Error("confirmed rollback requires `instance_key`".into());
+            };
+            let Some(agent) = obj
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ActionOutcome::Error("confirmed rollback requires `agent`".into());
+            };
+            let res = if let Some(frame_val) = obj.get("frame") {
+                let Some(frame) = frame_val.as_u64() else {
+                    return ActionOutcome::Error("invalid `frame` index".into());
+                };
+                untracked(|| store.rollback_instance_frame(instance_key, agent, frame as usize))
+            } else if let Some(turns_val) = obj.get("turns") {
+                let Some(turns) = turns_val.as_u64().filter(|t| *t >= 1) else {
+                    return ActionOutcome::Error("confirmed rollback `turns` must be >= 1".into());
+                };
+                untracked(|| store.rollback_instance_turns(instance_key, agent, turns as usize))
+            } else {
+                return ActionOutcome::Error(
+                    "confirmed rollback requires explicit `frame` or `turns`".into(),
+                );
+            };
+            match res {
+                Ok(()) => ActionOutcome::Ok,
+                Err(msg) => ActionOutcome::Error(msg),
             }
-            match args.first() {
-                Some(Value::Object(obj)) if obj.get("frame").is_some() => {
-                    let Some(frame) = obj.get("frame").and_then(Value::as_u64) else {
-                        return ActionOutcome::Error("invalid frame index".into());
-                    };
-                    store.rollback_to_frame(frame as usize);
-                }
-                Some(Value::Object(obj)) => store.rollback_to_turns(
-                    obj.get("turns").and_then(Value::as_u64).unwrap_or(1) as usize,
-                ),
-                Some(Value::Number(n)) => {
-                    store.rollback_to_turns(n.as_u64().unwrap_or(1) as usize);
-                }
-                None => store.rollback_to_turns(1),
-                Some(_) => return ActionOutcome::Error("invalid rollback argument".into()),
-            }
-            ActionOutcome::Ok
         })
         .section("Stage")
         .confirm("Roll back the active Alan agent to an earlier checkpoint?")

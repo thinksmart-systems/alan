@@ -29,7 +29,9 @@ use crate::model::{
     RequestKind, Role, TurnTelemetry, compact_cost, compact_ms, compact_tokens, content_hash,
     is_passing_branch_check, is_reject, option_label, plan_glyph,
 };
-use crate::state::{Attention, DrawerTab, Instance, Link, StageTab, Store, preview};
+use crate::state::{
+    Attention, ConfirmedSubmitTarget, DrawerTab, Instance, Link, StageTab, Store, preview,
+};
 use crate::{tactile, tape_view};
 
 const READING: f32 = 880.0;
@@ -62,6 +64,94 @@ pub(crate) fn register_canvas_controls(store: Store) {
     );
     record_parts_handle(draft.handle());
 
+    fn non_empty_str_field<'a>(
+        obj: &'a serde_json::Map<String, Value>,
+        key: &str,
+    ) -> Option<&'a str> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    type ConfirmedSubmitRequest = (ConfirmedSubmitTarget, String, Vec<(PathBuf, bool)>);
+
+    fn parse_confirmed_submit_args(args: &[Value]) -> Result<ConfirmedSubmitRequest, String> {
+        let Some(Value::Object(obj)) = args.first() else {
+            return Err(
+            "confirmed submit requires `{ prompt, instance_key, agent, mounts? }` or `{ prompt, project_key, mounts? }`"
+                .into(),
+        );
+        };
+        let Some(prompt) = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Err("confirmed submit requires non-empty `prompt`".into());
+        };
+        let instance_key = non_empty_str_field(obj, "instance_key");
+        let agent = non_empty_str_field(obj, "agent");
+        let project_key = non_empty_str_field(obj, "project_key");
+        let target = match (instance_key, agent, project_key) {
+            (Some(k), Some(a), None) => ConfirmedSubmitTarget::Instance {
+                instance_key: k.to_string(),
+                agent: a.to_string(),
+            },
+            (None, None, Some(p)) => ConfirmedSubmitTarget::Project {
+                project_key: p.to_string(),
+            },
+            _ => {
+                return Err(
+                "confirmed submit requires either `{ instance_key, agent }` or `{ project_key }`"
+                    .into(),
+            );
+            }
+        };
+        let mut mounts = Vec::new();
+        match obj.get("mounts") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    let Some(mount_obj) = item.as_object() else {
+                        return Err("confirmed submit `mounts` entries must be objects".into());
+                    };
+                    let Some(path) = non_empty_str_field(mount_obj, "path") else {
+                        return Err("confirmed submit mount entry requires non-empty `path`".into());
+                    };
+                    let rw = match mount_obj.get("rw") {
+                        None => false,
+                        Some(Value::Bool(b)) => *b,
+                        Some(_) => return Err("confirmed submit mount `rw` must be boolean".into()),
+                    };
+                    mounts.push((PathBuf::from(path), rw));
+                }
+            }
+            Some(_) => return Err("confirmed submit `mounts` must be an array".into()),
+        }
+        Ok((target, prompt.to_string(), mounts))
+    }
+
+    fn parse_explicit_path_arg(args: &[Value], field: &str) -> Result<PathBuf, String> {
+        let raw = match args.first() {
+            Some(Value::Object(obj)) => non_empty_str_field(obj, field),
+            Some(Value::String(s)) => Some(s.trim()).filter(|v| !v.is_empty()),
+            _ => None,
+        };
+        raw.map(PathBuf::from)
+            .ok_or_else(|| format!("expected non-empty `{field}`"))
+    }
+
+    fn parse_mount_chip_toggle_args(args: &[Value]) -> Result<(PathBuf, bool), String> {
+        let path = parse_explicit_path_arg(args, "path")?;
+        let rw = match args.first() {
+            Some(Value::Object(obj)) => obj.get("rw").and_then(Value::as_bool),
+            _ => args.get(1).and_then(Value::as_bool),
+        }
+        .ok_or_else(|| "expected explicit boolean `rw` target mode".to_string())?;
+        Ok((path, rw))
+    }
+
     for (id, label, steer, prompt) in [
         (
             ids::COMPOSER_SUBMIT,
@@ -78,23 +168,15 @@ pub(crate) fn register_canvas_controls(store: Store) {
     ] {
         let btn = use_button_parts(
             ButtonPartsConfig::with_args(id, label, move |_ctx, args| {
-                if let Some(prompt_text) = args.first().and_then(Value::as_str) {
-                    store.draft.set(prompt_text.to_string());
+                let (target, prompt_text, mount_specs) = match parse_confirmed_submit_args(args) {
+                    Ok(parsed) => parsed,
+                    Err(msg) => return ActionOutcome::Error(msg),
+                };
+                let mounts = untracked(|| store.build_mount_chips(&mount_specs));
+                match untracked(|| store.submit_confirmed(target, prompt_text, steer, mounts)) {
+                    Ok(()) => ActionOutcome::Ok,
+                    Err(msg) => ActionOutcome::Error(msg),
                 }
-                if untracked(|| store.draft.try_get())
-                    .unwrap_or_default()
-                    .trim()
-                    .is_empty()
-                {
-                    return ActionOutcome::Error("composer draft is empty".into());
-                }
-                if untracked(|| store.focused().is_none() && store.focused_project().is_none()) {
-                    return ActionOutcome::Error(
-                        "select or open a project before submitting".into(),
-                    );
-                }
-                store.submit(steer);
-                ActionOutcome::Ok
             })
             .section("Composer")
             .confirm(prompt)
@@ -151,21 +233,16 @@ pub(crate) fn register_canvas_controls(store: Store) {
             ids::MOUNT_CHIP_TOGGLE,
             "Toggle Mount Access",
             move |_, args| {
-                let Some(path) = args
-                    .first()
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        untracked(|| {
-                            store
-                                .mount_chips
-                                .with(|c| c.first().map(|m| m.path.clone()))
-                        })
-                    })
-                else {
-                    return ActionOutcome::Error("no mount chip selected".into());
+                let (path, rw) = match parse_mount_chip_toggle_args(args) {
+                    Ok(parsed) => parsed,
+                    Err(msg) => return ActionOutcome::Error(msg),
                 };
-                store.toggle_mount_chip_rw(&path);
+                if !untracked(|| store.set_mount_chip_rw(&path, rw)) {
+                    return ActionOutcome::Error(format!(
+                        "mount chip `{}` is not attached",
+                        path.display()
+                    ));
+                }
                 ActionOutcome::Ok
             },
         )
@@ -180,17 +257,16 @@ pub(crate) fn register_canvas_controls(store: Store) {
             ids::MOUNT_CHIP_REMOVE,
             "Remove Mount Chip",
             move |_, args| {
-                let Some(path) = args
-                    .first()
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        untracked(|| store.mount_chips.with(|c| c.last().map(|m| m.path.clone())))
-                    })
-                else {
-                    return ActionOutcome::Error("no mount chip to remove".into());
+                let path = match parse_explicit_path_arg(args, "path") {
+                    Ok(p) => p,
+                    Err(msg) => return ActionOutcome::Error(msg),
                 };
-                store.remove_mount_chip(&path);
+                if !untracked(|| store.remove_mount_chip_exact(&path)) {
+                    return ActionOutcome::Error(format!(
+                        "mount chip `{}` is not attached",
+                        path.display()
+                    ));
+                }
                 ActionOutcome::Ok
             },
         )

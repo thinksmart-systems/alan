@@ -990,3 +990,267 @@ fn palette_query_blocks_guarded_finder_mount_over_agent_ipc() {
         assert!(!store.palette_open.get_untracked());
     });
 }
+
+fn dispatch_confirmed_step(
+    registry: &AgentRegistry,
+    id: &str,
+    action: &str,
+    args: Vec<Value>,
+) -> Value {
+    let challenge = dispatch_external_ipc_request(
+        registry,
+        &IpcRequest::new(
+            "conf-chal",
+            "act",
+            json!({ "steps": [{ "ref": id, "action": action, "args": args.clone() }] }),
+        ),
+    );
+    let tok = challenge.result.unwrap()["results"][0]["confirmToken"]
+        .as_str()
+        .expect("confirmToken minted")
+        .to_string();
+    dispatch_external_ipc_request(
+        registry,
+        &IpcRequest::new(
+            "conf-exec",
+            "act",
+            json!({
+                "steps": [{
+                    "ref": id,
+                    "action": action,
+                    "args": args,
+                    "confirmToken": tok
+                }]
+            }),
+        ),
+    )
+    .result
+    .unwrap()
+}
+
+fn mock_live_instance(key: &str, agent: &str, root: &str) -> crate::state::Instance {
+    let cand = crate::discovery::Candidate {
+        runtime_dir: PathBuf::from(format!("/tmp/alan-test-{key}")),
+        status: crate::discovery::HostStatus {
+            version: 2,
+            local_attachment_protocol_version: 4,
+            boot_id: key.to_string(),
+            pid: 4400,
+            readiness: "ready".to_string(),
+            socket: PathBuf::from(format!("/tmp/alan-test-{key}/Alan OS/namespace.ap.sock")),
+        },
+    };
+    let snap = crate::client::Snapshot {
+        agent: agent.to_string(),
+        root_agent: root.to_string(),
+        ..Default::default()
+    };
+    crate::state::Instance {
+        candidate: cand,
+        agent: Some(agent.to_string()),
+        focus_epoch: 1,
+        link: Link::Live,
+        snap,
+        live: String::new(),
+        output_watermark: 0,
+        managed: true,
+        ephemeral: false,
+        project_name: Some("alan".to_string()),
+        project_dir: Some(PathBuf::from(format!("/tmp/alan-proj-{key}"))),
+        posture: "governed".to_string(),
+    }
+}
+
+#[test]
+fn composer_confirm_token_binds_prompt_destination_and_mounts() {
+    with_core_bridge(|registry, store| {
+        store.instances.set(vec![
+            mock_live_instance("boot-a", "/agent/root", "/agent/root"),
+            mock_live_instance("boot-b", "/agent/root", "/agent/root"),
+        ]);
+        store.focus.set(Some("boot-a".to_string()));
+        store.draft.set("decoy ui draft".to_string());
+        store.add_mount_chip(PathBuf::from("/tmp/decoy-chip"), true);
+
+        // Missing object payload or bare prompt string must fail closed even after confirmToken.
+        for id in [ids::COMPOSER_SUBMIT, ids::COMPOSER_STEER] {
+            for args in [vec![], vec![json!("bare prompt")]] {
+                let res = dispatch_confirmed_step(registry, id, "press", args);
+                assert_eq!(
+                    res["ok"],
+                    json!(false),
+                    "expected failure for {id}: {res:?}"
+                );
+            }
+        }
+
+        // Mint confirmToken bound strictly to `{ prompt, instance_key: "boot-a", agent: "/agent/root", mounts: [] }`.
+        let confirmed_payload = json!({
+            "prompt": "confirmed work",
+            "instance_key": "boot-a",
+            "agent": "/agent/root",
+            "mounts": []
+        });
+        let challenge = dispatch_external_ipc_request(
+            registry,
+            &IpcRequest::new(
+                "cmp-chal",
+                "act",
+                json!({
+                    "steps": [{
+                        "ref": ids::COMPOSER_SUBMIT,
+                        "action": "press",
+                        "args": [confirmed_payload.clone()]
+                    }]
+                }),
+            ),
+        );
+        let tok = challenge.result.unwrap()["results"][0]["confirmToken"]
+            .as_str()
+            .expect("confirmToken")
+            .to_string();
+
+        // While confirmation is pending: overwrite draft via Channel B, switch focus to boot-b,
+        // and switch boot-a's active agent to /agent/sub.
+        let vp_res = crate::control_ipc::dispatch_viewport_ipc_request(
+            registry,
+            &IpcRequest::new(
+                "vp-draft",
+                "act",
+                json!({
+                    "steps": [{
+                        "ref": ids::VIEWPORT_COMPOSER_DRAFT,
+                        "action": "setValue",
+                        "args": ["hijacked draft via channel B"]
+                    }]
+                }),
+            ),
+        );
+        assert_eq!(vp_res.result.unwrap()["ok"], json!(true));
+        store.focus.set(Some("boot-b".to_string()));
+        store.instances.update(|list| {
+            if let Some(i) = list.iter_mut().find(|i| i.key() == "boot-a") {
+                i.agent = Some("/agent/sub".to_string());
+            }
+        });
+
+        // Stale agent on boot-a must reject the confirmed execution cleanly.
+        let stale_exec = dispatch_external_ipc_request(
+            registry,
+            &IpcRequest::new(
+                "cmp-stale",
+                "act",
+                json!({
+                    "steps": [{
+                        "ref": ids::COMPOSER_SUBMIT,
+                        "action": "press",
+                        "args": [confirmed_payload],
+                        "confirmToken": tok
+                    }]
+                }),
+            ),
+        );
+        let stale_res = stale_exec.result.unwrap();
+        assert_eq!(stale_res["ok"], json!(false));
+        assert!(
+            stale_res["results"][0]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("active agent changed"),
+            "expected stale agent rejection: {:?}",
+            stale_res
+        );
+
+        // Restore boot-a agent to /agent/root while keeping focus on boot-b and decoy draft/mounts:
+        // fresh confirmed submit succeeds without consuming or touching mutable UI draft/mounts.
+        store.instances.update(|list| {
+            if let Some(i) = list.iter_mut().find(|i| i.key() == "boot-a") {
+                i.agent = Some("/agent/root".to_string());
+            }
+        });
+        let ok_res = dispatch_confirmed_step(
+            registry,
+            ids::COMPOSER_SUBMIT,
+            "press",
+            vec![json!({
+                "prompt": "confirmed work",
+                "instance_key": "boot-a",
+                "agent": "/agent/root",
+                "mounts": []
+            })],
+        );
+        assert_eq!(ok_res["ok"], json!(true), "expected ok submit: {ok_res:?}");
+        assert_eq!(
+            store.draft.get_untracked(),
+            "hijacked draft via channel B",
+            "confirmed submit must not read or clear UI draft"
+        );
+        assert_eq!(
+            store.mount_chips.with_untracked(Vec::len),
+            1,
+            "confirmed submit must not consume unrelated UI mount chips"
+        );
+    });
+}
+
+#[test]
+fn confirmed_guarded_controls_reject_missing_explicit_targets() {
+    use crate::model::{PendingRequest, RequestKind};
+
+    with_core_bridge(|registry, store| {
+        let mut inst = mock_live_instance("boot-g1", "/agent/root", "/agent/root");
+        inst.snap.requests.push(PendingRequest {
+            id: "req-1".to_string(),
+            raw_kind: "input".to_string(),
+            kind: RequestKind::Input,
+            title: "Provide input".to_string(),
+            detail: None,
+            reason: None,
+            capability: None,
+            options: Vec::new(),
+            default_option: None,
+            has_questions: false,
+            question: None,
+        });
+        store.instances.set(vec![inst]);
+        store.focus.set(Some("boot-g1".to_string()));
+        store.answer_draft.set("decoy ui answer".to_string());
+        store.add_mount_chip(PathBuf::from("/tmp/chip-g1"), false);
+
+        // Open inspector & workstream form so revealed guarded controls are mounted.
+        assert_off_page_auto_reveal(registry, ids::INSPECTOR_TAB, "setValue", &[json!("fs")]);
+        assert_off_page_auto_reveal(
+            registry,
+            ids::RACK_WORKSTREAM_NAME,
+            "setValue",
+            &[json!("ws-decoy")],
+        );
+
+        let checks = [
+            (ids::STAGE_ROLLBACK, "press", vec![json!(1)]),
+            (ids::MOUNT_CHIP_TOGGLE, "press", vec![]),
+            (ids::MOUNT_CHIP_TOGGLE, "press", vec![json!("/tmp/chip-g1")]),
+            (ids::MOUNT_CHIP_REMOVE, "press", vec![]),
+            (ids::INSPECTOR_FINDER_MOUNT, "press", vec![]),
+            (ids::RACK_WORKSTREAM_CREATE, "press", vec![json!("ws-only")]),
+            (
+                ids::YIELD_ANSWER,
+                "press",
+                vec![json!({
+                    "instance_key": "boot-g1",
+                    "agent": "/agent/root",
+                    "request_id": "req-1"
+                })],
+            ),
+        ];
+
+        for (id, action, args) in checks {
+            let res = dispatch_confirmed_step(registry, id, action, args);
+            assert_eq!(
+                res["ok"],
+                json!(false),
+                "expected {id} to reject missing explicit target/args after confirm: {res:?}"
+            );
+        }
+    });
+}

@@ -24,6 +24,12 @@ use crate::model::{
 use crate::tactile;
 use crate::worker::{Bridge, Intent, Key, Update};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmedSubmitTarget {
+    Instance { instance_key: String, agent: String },
+    Project { project_key: String },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StageTab {
     #[default]
@@ -1275,6 +1281,50 @@ impl Store {
             .update(|chips| remove_mount_chip_in(chips, path));
     }
 
+    pub fn build_mount_chips(&self, specs: &[(PathBuf, bool)]) -> Vec<MountChip> {
+        specs
+            .iter()
+            .map(|(path, rw)| {
+                let (grant_id, namespace_path) = self.saved_grant_for_path(path, *rw);
+                MountChip {
+                    path: path.clone(),
+                    read_write: *rw,
+                    grant_id,
+                    namespace_path,
+                }
+            })
+            .collect()
+    }
+
+    pub fn set_mount_chip_rw(&self, path: &Path, rw: bool) -> bool {
+        let found = self
+            .mount_chips
+            .with_untracked(|chips| chips.iter().any(|c| same_dir(&c.path, path)));
+        if !found {
+            return false;
+        }
+        let (grant_id, namespace_path) = self.saved_grant_for_path(path, rw);
+        self.mount_chips.update(|chips| {
+            if let Some(existing) = chips.iter_mut().find(|c| same_dir(&c.path, path)) {
+                existing.read_write = rw;
+                existing.grant_id = grant_id;
+                existing.namespace_path = namespace_path;
+            }
+        });
+        true
+    }
+
+    pub fn remove_mount_chip_exact(&self, path: &Path) -> bool {
+        let found = self
+            .mount_chips
+            .with_untracked(|chips| chips.iter().any(|c| same_dir(&c.path, path)));
+        if !found {
+            return false;
+        }
+        self.remove_mount_chip(path);
+        true
+    }
+
     pub fn clear_mount_chips(&self) {
         self.mount_chips.update(Vec::clear);
     }
@@ -1372,6 +1422,83 @@ impl Store {
             "Select or open a project before sending".into(),
             false,
         )));
+    }
+
+    fn live_instance_for_agent(&self, key: &str, agent: &str) -> Result<Instance, String> {
+        let inst = self
+            .instances
+            .with_untracked(|list| list.iter().find(|i| i.key() == key).cloned())
+            .ok_or_else(|| format!("instance `{key}` is no longer active"))?;
+        if inst.link != Link::Live {
+            return Err(format!("instance `{key}` is disconnected"));
+        }
+        if inst.agent_path() != agent {
+            return Err(format!(
+                "active agent changed for `{key}` (expected `{agent}`, active `{}`)",
+                inst.agent_path()
+            ));
+        }
+        Ok(inst)
+    }
+
+    pub fn submit_confirmed(
+        &self,
+        target: ConfirmedSubmitTarget,
+        body: String,
+        steer: bool,
+        mounts: Vec<MountChip>,
+    ) -> Result<(), String> {
+        match evaluate_draft_submit(&body) {
+            DraftSubmitGate::IgnoreEmpty => return Err("composer prompt cannot be empty".into()),
+            DraftSubmitGate::Reject(msg) => return Err(msg),
+            DraftSubmitGate::Proceed => {}
+        }
+        match target {
+            ConfirmedSubmitTarget::Instance {
+                instance_key,
+                agent,
+            } => {
+                let inst = self.live_instance_for_agent(&instance_key, &agent)?;
+                if !mounts.is_empty()
+                    && inst.snap_current()
+                    && let Some(msg) = crate::worker::validate_mount_target(
+                        &inst.agent_path(),
+                        Some(&inst.snap.root_agent),
+                        &mounts,
+                    )
+                {
+                    return Err(msg);
+                }
+                self.send(Intent::Submit {
+                    key: instance_key,
+                    body,
+                    steer,
+                    mounts,
+                });
+                Ok(())
+            }
+            ConfirmedSubmitTarget::Project { project_key } => {
+                let project = self
+                    .projects
+                    .with_untracked(|list| {
+                        list.iter().find(|p| p.project_key == project_key).cloned()
+                    })
+                    .ok_or_else(|| format!("project `{project_key}` not found"))?;
+                if self.instance_for_project(&project).is_some() {
+                    return Err(format!(
+                        "project `{project_key}` already has an active instance; specify `instance_key` and `agent`"
+                    ));
+                }
+                let dir = project.canonical_root_path.clone();
+                self.pending_start_prompts.with(|map| {
+                    enqueue_start_prompt(map, &dir, body, steer, mounts.clone());
+                });
+                let mode = self.default_mode.get_untracked();
+                let posture = self.default_posture.get_untracked();
+                self.open_project_with_grants(dir, mode, posture, mounts);
+                Ok(())
+            }
+        }
     }
 
     pub fn respond(&self, attention: &Attention, answer: &str) {
@@ -1475,6 +1602,39 @@ impl Store {
             return;
         };
         self.rollback_to_turns(turns);
+    }
+
+    pub fn rollback_instance_turns(
+        &self,
+        key: &str,
+        agent: &str,
+        turns: usize,
+    ) -> Result<(), String> {
+        if turns == 0 {
+            return Err("rollback turns must be at least 1".into());
+        }
+        self.live_instance_for_agent(key, agent)?;
+        self.send(Intent::Rollback {
+            key: key.to_string(),
+            turns,
+        });
+        Ok(())
+    }
+
+    pub fn rollback_instance_frame(
+        &self,
+        key: &str,
+        agent: &str,
+        frame_index: usize,
+    ) -> Result<(), String> {
+        let inst = self.live_instance_for_agent(key, agent)?;
+        let turns = turns_to_rollback_to_frame(&inst.snap.tape_frames, frame_index)
+            .ok_or_else(|| format!("no later turns to roll back from frame {frame_index}"))?;
+        self.send(Intent::Rollback {
+            key: key.to_string(),
+            turns,
+        });
+        Ok(())
     }
 
     pub fn open_settings(&self) {

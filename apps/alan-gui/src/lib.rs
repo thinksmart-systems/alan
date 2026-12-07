@@ -1175,13 +1175,12 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
                 Ok(target) => target,
                 Err(msg) => return ActionOutcome::Error(msg),
             };
-            let answer = answer_override
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| untracked(|| store.answer_draft.try_get()).unwrap_or_default());
-            if answer.trim().is_empty() {
-                return ActionOutcome::Error("yield answer cannot be empty".into());
-            }
-            store.respond(att, &answer);
+            let Some(answer) = answer_override.filter(|s| !s.trim().is_empty()) else {
+                return ActionOutcome::Error(
+                    "confirmed yield answer requires explicit non-empty `answer`".into(),
+                );
+            };
+            store.respond(att, answer);
             ActionOutcome::Ok
         })
         .section("Yield")
