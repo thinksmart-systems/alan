@@ -1438,6 +1438,11 @@ impl Store {
                 inst.agent_path()
             ));
         }
+        if !inst.snap_current() {
+            return Err(format!(
+                "snapshot for `{agent}` on `{key}` is stale during agent switch; retry once settled"
+            ));
+        }
         Ok(inst)
     }
 
@@ -1594,6 +1599,13 @@ impl Store {
         let Some(inst) = self.focused() else {
             return;
         };
+        if !inst.snap_current() {
+            self.toast.set(Some((
+                "Waiting for selected agent tape snapshot…".into(),
+                false,
+            )));
+            return;
+        }
         let Some(turns) = turns_to_rollback_to_frame(&inst.snap.tape_frames, frame_index) else {
             self.toast.set(Some((
                 "No later turns to roll back from this frame".into(),

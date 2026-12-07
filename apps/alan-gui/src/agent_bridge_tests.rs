@@ -1254,3 +1254,74 @@ fn confirmed_guarded_controls_reject_missing_explicit_targets() {
         }
     });
 }
+
+#[test]
+fn rollback_frame_rejects_stale_snapshot_during_agent_switch() {
+    use crate::model::{TapeFrame, TapeKind};
+
+    with_core_bridge(|registry, store| {
+        let mut inst = mock_live_instance("boot-rb-1", "/agent/root", "/agent/root");
+        inst.snap.tape_frames = vec![TapeFrame {
+            index: 0,
+            kind: TapeKind::Checkpoint,
+            label: "cp-0".into(),
+            summary: "Root checkpoint".into(),
+            body: String::new(),
+            checkpoint_id: Some("cp-0".into()),
+            is_command: false,
+            rollback_turns: Some(1),
+        }];
+        let _ = inst.select_agent("/agent/sub".to_string());
+        assert_eq!(inst.agent_path(), "/agent/sub");
+        assert!(!inst.snap_current());
+
+        store.instances.set(vec![inst]);
+        store.focus.set(Some("boot-rb-1".to_string()));
+
+        // While snap still belongs to `/agent/root`, rollback by frame for `/agent/sub` must reject stale snapshot.
+        let stale = dispatch_confirmed_step(
+            registry,
+            ids::STAGE_ROLLBACK,
+            "press",
+            vec![json!({
+                "instance_key": "boot-rb-1",
+                "agent": "/agent/sub",
+                "frame": 0
+            })],
+        );
+        assert_eq!(
+            stale["ok"],
+            json!(false),
+            "expected stale rejection: {stale:?}"
+        );
+        assert!(
+            stale["results"][0]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("stale"),
+            "expected stale snapshot error, got: {stale:?}"
+        );
+
+        // Once snapshot catches up to `/agent/sub`, confirmed frame rollback succeeds.
+        store.instances.update(|list| {
+            if let Some(i) = list.iter_mut().find(|i| i.key() == "boot-rb-1") {
+                i.snap.agent = "/agent/sub".to_string();
+            }
+        });
+        let fresh = dispatch_confirmed_step(
+            registry,
+            ids::STAGE_ROLLBACK,
+            "press",
+            vec![json!({
+                "instance_key": "boot-rb-1",
+                "agent": "/agent/sub",
+                "frame": 0
+            })],
+        );
+        assert_eq!(
+            fresh["ok"],
+            json!(true),
+            "expected fresh rollback ok: {fresh:?}"
+        );
+    });
+}
