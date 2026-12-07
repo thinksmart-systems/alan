@@ -126,8 +126,9 @@ pub use project_workstreams::{
     list_project_bindings, list_unread_inbox_digests, load_inbox_digest, load_project_binding,
     load_project_ledger, load_workstream_record, mark_all_inbox_digests_digested,
     mark_inbox_digest_digested, pause_workstream_error, project_dir, resolve_bound_project,
-    resume_workstream, scrub_inbox_summary, stream_path, streams_dir, upsert_workstream,
-    validate_project_key, workstream_counts, write_inbox_digest,
+    resume_workstream, scrub_inbox_summary, stream_path, streams_dir, unbind_project_by_key,
+    unbind_project_dir, upsert_workstream, validate_project_key, workstream_counts,
+    write_inbox_digest,
 };
 pub use shadow_evaluation::EvaluationSurface;
 pub use transition::{

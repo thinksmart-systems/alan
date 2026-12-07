@@ -557,6 +557,10 @@ impl ProjectRecordDto {
             .map(ToString::to_string)
             .unwrap_or_else(|| self.project_key.clone())
     }
+
+    pub fn path_exists(&self) -> bool {
+        self.canonical_root_path.is_dir()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -692,6 +696,12 @@ pub fn bind_project_sync(dir: &Path, grant_ref: Option<&str>) -> Result<ProjectR
     args.push("--json");
     let raw = run_alan_sync(&args)?;
     serde_json::from_str(&raw).context("parse `alan project bind --json`")
+}
+
+pub fn unbind_project_sync(project_key: &str) -> Result<()> {
+    let args = ["project", "unbind", "--key", project_key.trim(), "--json"];
+    let _ = run_alan_sync(&args)?;
+    Ok(())
 }
 
 pub fn create_workstream_sync(

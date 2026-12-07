@@ -69,9 +69,15 @@ impl Store {
                                         .refresh_project_inbox(matched.canonical_root_path.clone());
                                     return;
                                 }
-                            } else if let Some(first) = projects.first() {
-                                store.selected_project.set(Some(first.project_key.clone()));
-                                store.refresh_project_inbox(first.canonical_root_path.clone());
+                            } else if let Some(saved_key) = store.last_saved_project.get_untracked()
+                                && let Some(matched) = projects
+                                    .iter()
+                                    .find(|p| p.project_key == saved_key && p.path_exists())
+                            {
+                                store
+                                    .selected_project
+                                    .set(Some(matched.project_key.clone()));
+                                store.refresh_project_inbox(matched.canonical_root_path.clone());
                                 return;
                             }
                             store.selected_project.set(None);

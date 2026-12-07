@@ -214,8 +214,8 @@ impl AgentChoice for StyleEdition {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RackLayout {
-    #[default]
     Top,
+    #[default]
     Side,
 }
 
@@ -242,8 +242,8 @@ impl AgentChoice for RackLayout {
 
 pub fn parse_rack_layout(raw: &str) -> RackLayout {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "side" | "left" | "vertical" => RackLayout::Side,
-        _ => RackLayout::Top,
+        "top" | "horizontal" => RackLayout::Top,
+        _ => RackLayout::Side,
     }
 }
 
@@ -471,6 +471,8 @@ pub struct Store {
     pub projects: Signal<Vec<ProjectRecordDto>>,
     /// Currently selected `project_key` (persists across idle projects).
     pub selected_project: Signal<Option<String>>,
+    /// Saved last project key loaded on startup so valid projects restore cleanly.
+    pub last_saved_project: Signal<Option<String>>,
     /// Workflow inbox digests for the currently selected project.
     pub project_inbox: Signal<Option<ProjectInboxDto>>,
     /// Inline `+ New Workstream` form disclosure inside the Project Bay.
@@ -543,7 +545,7 @@ impl Store {
             sound_enabled: signal(true),
             theme: signal(ThemeMode::Light),
             style: signal(StyleEdition::Field),
-            rack_layout: signal(RackLayout::Top),
+            rack_layout: signal(RackLayout::Side),
             rack_bay_open: signal(false),
             rack_bay_pinned: signal(false),
             window_width: signal(1280.0),
@@ -558,6 +560,7 @@ impl Store {
             drawer_tab: signal(DrawerTab::Mnt),
             projects: signal(Vec::new()),
             selected_project: signal(None),
+            last_saved_project: signal(None),
             project_inbox: signal(None),
             workstream_form_open: signal(false),
             workstream_name: signal(String::new()),
@@ -608,12 +611,29 @@ impl Store {
         self.refresh_host_grants();
     }
 
+    pub fn persist_prefs(&self) {
+        let selected = self.selected_project.get_untracked();
+        self.last_saved_project.set(selected.clone());
+        let prefs = crate::prefs::GuiPrefs {
+            last_project_key: selected,
+            rack_layout: Some(self.rack_layout.get_untracked().to_wire().to_string()),
+            style: Some(self.style.get_untracked().to_wire().to_string()),
+            theme: Some(match self.theme.get_untracked() {
+                ThemeMode::Dark => "dark".to_string(),
+                ThemeMode::Light => "light".to_string(),
+            }),
+            default_posture: Some(self.default_posture.get_untracked().to_wire().to_string()),
+        };
+        crate::prefs::save(&prefs);
+    }
+
     pub fn toggle_theme(&self) {
         let next = match self.theme.get_untracked() {
             ThemeMode::Light => ThemeMode::Dark,
             ThemeMode::Dark => ThemeMode::Light,
         };
         self.theme.set(next);
+        self.persist_prefs();
         tactile::play(tactile::Click::Toggle);
     }
 
@@ -623,6 +643,7 @@ impl Store {
             StyleEdition::Swiss => StyleEdition::Field,
         };
         self.style.set(next);
+        self.persist_prefs();
         tactile::play(tactile::Click::Toggle);
     }
 
@@ -711,8 +732,8 @@ impl Store {
         }
     }
 
-    /// Pick a project directory via the native macOS folder sheet, then prompt
-    /// for Resume/Fresh & trust posture before spawning `alan host serve`.
+    /// Pick a project directory via the native macOS folder sheet, then bind
+    /// and enter its workspace immediately (launching the host lazily on first prompt).
     pub fn pick_project(&self) {
         let store = *self;
         Owner::detached().run(move || {
@@ -723,12 +744,122 @@ impl Store {
                 if let Ok(Some(mut paths)) = pick_paths(dialog).await
                     && let Some(dir) = paths.pop()
                 {
-                    let mode = store.default_mode.get_untracked();
-                    let posture = store.default_posture.get_untracked();
-                    store.set_open_prompt(Some((dir, mode, posture)));
+                    store.bind_and_select_project(dir);
                 }
             }));
         });
+    }
+
+    /// Explicitly bind `project_dir` and enter its focused launchpad without a blocking modal.
+    pub fn bind_and_select_project(&self, project_dir: PathBuf) {
+        if let Some(inst) = self.instances.with_untracked(|list| {
+            list.iter()
+                .find(|i| {
+                    !i.ephemeral
+                        && i.project_dir
+                            .as_deref()
+                            .is_some_and(|d| same_dir(d, &project_dir))
+                })
+                .cloned()
+        }) {
+            self.select_instance(inst.key());
+            return;
+        }
+        let store = *self;
+        self.settings_open.set(false);
+        self.stage_tab.set(StageTab::Conversation);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let dir = project_dir.clone();
+                let res = blocking(move || crate::cli_bridge::bind_project_sync(&dir, None)).await;
+                match res {
+                    Ok(Ok(record)) => {
+                        let name = record.display_name();
+                        let pk = record.project_key.clone();
+                        let root = record.canonical_root_path.clone();
+                        store.projects.update(|list| {
+                            if let Some(existing) = list.iter_mut().find(|p| p.project_key == pk) {
+                                *existing = record.clone();
+                            } else {
+                                list.push(record.clone());
+                                list.sort_by(|a, b| {
+                                    a.canonical_root_path.cmp(&b.canonical_root_path)
+                                });
+                            }
+                        });
+                        store.selected_project.set(Some(pk));
+                        store.project_inbox.set(None);
+                        if let Some(inst) = store.instance_for_project(&record) {
+                            store.focus.set(Some(inst.key().to_string()));
+                        } else {
+                            store.focus.set(None);
+                        }
+                        store.refresh_project_inbox(root);
+                        store.persist_prefs();
+                        store.toast.set(Some((format!("Opened {name}"), true)));
+                    }
+                    Ok(Err(err)) => {
+                        store.toast.set(Some((format!("{err:#}"), false)));
+                    }
+                    Err(err) => {
+                        store.toast.set(Some((format!("{err}"), false)));
+                    }
+                }
+            }));
+        });
+    }
+
+    /// Remove a bound project from the System Store and sidebar without deleting workspace files.
+    pub fn unbind_project(&self, project_key: String, display_name: String) {
+        let store = *self;
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let pk = project_key.clone();
+                let res = blocking(move || crate::cli_bridge::unbind_project_sync(&pk)).await;
+                match res {
+                    Ok(Ok(())) => {
+                        let removed_dir = store.projects.with_untracked(|list| {
+                            list.iter()
+                                .find(|p| p.project_key == project_key)
+                                .map(|p| p.canonical_root_path.clone())
+                        });
+                        store
+                            .projects
+                            .update(|list| list.retain(|p| p.project_key != project_key));
+                        if store.selected_project.get_untracked().as_deref()
+                            == Some(project_key.as_str())
+                        {
+                            store.selected_project.set(None);
+                            store.project_inbox.set(None);
+                            if let Some(dir) = removed_dir
+                                && store
+                                    .focused()
+                                    .and_then(|i| i.project_dir)
+                                    .is_some_and(|d| same_dir(&d, &dir))
+                            {
+                                store.focus.set(None);
+                            }
+                        }
+                        store.persist_prefs();
+                        store
+                            .toast
+                            .set(Some((format!("Removed {display_name}"), true)));
+                    }
+                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
+                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
+                }
+            }));
+        });
+    }
+
+    /// Return to the Landing view while keeping active background/terminal sessions intact.
+    pub fn go_home(&self) {
+        self.settings_open.set(false);
+        self.selected_project.set(None);
+        self.focus.set(None);
+        self.project_inbox.set(None);
+        self.stage_tab.set(StageTab::Conversation);
+        self.persist_prefs();
     }
 
     pub fn is_starting_project(&self, dir: &Path) -> bool {
@@ -789,7 +920,7 @@ impl Store {
         }
         let store = *self;
         let label = if scratchpad {
-            "Scratchpad".to_string()
+            "Quick Chat".to_string()
         } else {
             crate::host_runner::project_label(&project_dir)
         };
@@ -860,7 +991,7 @@ impl Store {
         let scratch_dir = std::env::temp_dir().join(format!("alan-scratch-{}", std::process::id()));
         if let Err(err) = std::fs::create_dir_all(&scratch_dir) {
             self.toast
-                .set(Some((format!("Scratchpad failed: {err}"), false)));
+                .set(Some((format!("Quick Chat failed: {err}"), false)));
             return;
         }
         let posture = self.default_posture.get_untracked();
@@ -1093,6 +1224,7 @@ impl Store {
             }
             self.refresh_project_inbox(p.canonical_root_path);
         }
+        self.persist_prefs();
     }
 
     fn matched_project_for_instance(
@@ -1162,6 +1294,7 @@ impl Store {
     pub fn set_rack_layout(&self, layout: RackLayout) {
         if self.rack_layout.get_untracked() != layout {
             self.rack_layout.set(layout);
+            self.persist_prefs();
             tactile::play(tactile::Click::Toggle);
         }
     }
@@ -1169,6 +1302,7 @@ impl Store {
     pub fn toggle_rack_layout(&self) {
         let next = next_rack_layout(self.rack_layout.get_untracked());
         self.rack_layout.set(next);
+        self.persist_prefs();
         tactile::play(tactile::Click::Toggle);
     }
 
@@ -1950,7 +2084,7 @@ fn managed_instance_metadata(
     scratchpad: bool,
 ) -> (String, Option<PathBuf>) {
     if scratchpad {
-        ("Scratchpad".to_string(), None)
+        ("Quick Chat".to_string(), None)
     } else {
         (project_name.to_string(), Some(project_dir.to_path_buf()))
     }
@@ -2505,12 +2639,12 @@ mod tests {
 
     #[test]
     fn rack_layout_and_bay_pin_behavior() {
-        assert_eq!(RackLayout::default(), RackLayout::Top);
+        assert_eq!(RackLayout::default(), RackLayout::Side);
         assert_eq!(parse_rack_layout("top"), RackLayout::Top);
         assert_eq!(parse_rack_layout("side"), RackLayout::Side);
         assert_eq!(parse_rack_layout("LEFT"), RackLayout::Side);
         assert_eq!(parse_rack_layout("vertical"), RackLayout::Side);
-        assert_eq!(parse_rack_layout("unknown"), RackLayout::Top);
+        assert_eq!(parse_rack_layout("unknown"), RackLayout::Side);
         assert_eq!(next_rack_layout(RackLayout::Top), RackLayout::Side);
         assert_eq!(next_rack_layout(RackLayout::Side), RackLayout::Top);
 
@@ -2588,7 +2722,7 @@ mod tests {
 
         let (scratch_name, scratch_dir) =
             managed_instance_metadata("scratch", Path::new("/tmp/alan-scratch-1"), true);
-        assert_eq!(scratch_name, "Scratchpad");
+        assert_eq!(scratch_name, "Quick Chat");
         assert_eq!(scratch_dir, None);
 
         let mut scratchpad = instance("ffffffff-1", Link::Live, 0);

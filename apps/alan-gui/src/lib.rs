@@ -24,6 +24,7 @@ pub mod host_runner;
 mod inspector;
 pub mod model;
 mod palette;
+mod prefs;
 pub mod rail;
 mod settings;
 pub mod state;
@@ -49,14 +50,14 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 use nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
 use nsh_ui_nsh::{
-    ButtonParts, ButtonPartsConfig, DialogParts, DialogPartsConfig, DisclosureParts,
-    DisclosurePartsConfig, InputParts, InputPartsConfig, LayerDismissReason, SelectParts,
-    StatusParts, StatusPartsConfig, SwitchParts, TabsParts, TabsPartsConfig, use_button_parts,
-    use_dialog_parts, use_disclosure_parts, use_input_parts, use_layer_stack, use_part,
-    use_revealed_scope_unit, use_status_parts, use_tabs_parts,
+    AgentChoice, ButtonParts, ButtonPartsConfig, DialogParts, DialogPartsConfig, DisclosureParts,
+    DisclosurePartsConfig, InputParts, InputPartsConfig, LayerDismissReason, StatusParts,
+    StatusPartsConfig, SwitchParts, TabsParts, TabsPartsConfig, use_button_parts, use_dialog_parts,
+    use_disclosure_parts, use_input_parts, use_layer_stack, use_part, use_revealed_scope_unit,
+    use_status_parts, use_tabs_parts,
 };
 use serde_json::{Value, json};
-use state::{DrawerTab, RackLayout, StageTab, Store, StyleEdition, ThemeMode, preview};
+use state::{RackLayout, StageTab, Store, StyleEdition, ThemeMode, preview};
 
 /// Bundle identifier shared by the desktop launchers.
 pub const APP_ID: &str = "systems.thinksmart.alan";
@@ -168,6 +169,8 @@ fn window_attributes() -> WindowAttributes {
 pub fn App() -> impl IntoElement {
     register_fonts();
     let store = Store::new();
+    let saved_prefs = prefs::load();
+    store.last_saved_project.set(saved_prefs.last_project_key);
     let initial_theme = LAUNCH_THEME
         .get()
         .copied()
@@ -179,6 +182,15 @@ pub fn App() -> impl IntoElement {
                 }
             })
         })
+        .or_else(|| {
+            saved_prefs
+                .theme
+                .as_deref()
+                .map(|t| match t.trim().to_ascii_lowercase().as_str() {
+                    "dark" | "black" => ThemeMode::Dark,
+                    _ => ThemeMode::Light,
+                })
+        })
         .unwrap_or_default();
     let initial_style = LAUNCH_STYLE
         .get()
@@ -187,6 +199,12 @@ pub fn App() -> impl IntoElement {
             std::env::var("ALAN_GUI_STYLE")
                 .ok()
                 .map(|s| components::parse_style_edition(&s))
+        })
+        .or_else(|| {
+            saved_prefs
+                .style
+                .as_deref()
+                .map(components::parse_style_edition)
         })
         .unwrap_or_default();
     store.theme.set(initial_theme);
@@ -199,8 +217,21 @@ pub fn App() -> impl IntoElement {
                 .ok()
                 .map(|r| state::parse_rack_layout(&r))
         })
+        .or_else(|| {
+            saved_prefs
+                .rack_layout
+                .as_deref()
+                .map(state::parse_rack_layout)
+        })
         .unwrap_or_default();
     store.rack_layout.set(initial_rack);
+    if let Some(posture) = saved_prefs
+        .default_posture
+        .as_deref()
+        .and_then(Posture::from_wire)
+    {
+        store.default_posture.set(posture);
+    }
     if let Some(open) = LAUNCH_RACK_BAY.get().copied().or_else(|| {
         std::env::var("ALAN_GUI_RACK_BAY").ok().map(|b| {
             matches!(
@@ -913,25 +944,24 @@ pub(crate) fn handle_escape(store: Store) {
 
 fn current_oled_text(store: Store) -> String {
     if store.settings_open.get() {
-        return "CFG · SYS".to_string();
+        return "Settings".to_string();
     }
     if let Some(i) = store.focused() {
-        let tag = match i.state_text().as_str() {
-            "working" | "running" => "RUN",
-            "needs you" => "REQ",
-            "attaching" => "LNK",
-            "disconnected" => "ERR",
-            _ => "RDY",
+        return match i.state_text().as_str() {
+            "working" | "running" => "Working".to_string(),
+            "needs you" => "Needs input".to_string(),
+            "attaching" => "Connecting…".to_string(),
+            "disconnected" => "Disconnected".to_string(),
+            _ => "Ready".to_string(),
         };
-        return format!("{tag} · {}", i.agent_path());
     }
     if store.is_starting_selected_project() {
-        return "BOOT · …".to_string();
+        return "Starting…".to_string();
     }
-    if let Some(p) = store.focused_project() {
-        return format!("IDLE · {} WS", p.streams.len());
+    if store.focused_project().is_some() {
+        return "Ready".to_string();
     }
-    "IDLE · 0".to_string()
+    "Home".to_string()
 }
 
 pub(crate) fn register_yield_and_topbar_controls(store: Store) {
@@ -1729,14 +1759,13 @@ fn yield_bar(store: Store) -> View {
     ))
 }
 
-/// Unified 42px Pro-App topbar: traffic lights clearance, Focus breadcrumb,
-/// Chat/Tape switcher, right telemetry capsules, and Field/Swiss + Light/Dark toggles.
+/// Unified 42px Pro-App topbar: traffic lights clearance, Home + Project breadcrumb,
+/// Chat/Tape switcher, Inspector drawer toggle, and Light/Dark + Settings controls.
 fn topbar(store: Store) -> View {
     let oled_parts = use_part::<StatusParts>(ids::TOPBAR_OLED);
     let stage_tab_parts = use_part::<TabsParts>(ids::STAGE_TAB);
-    let rack_layout_parts = use_part::<SelectParts>(ids::RACK_LAYOUT);
-    let style_parts = use_part::<SelectParts>(ids::SETTINGS_STYLE);
     let theme_parts = use_part::<SwitchParts>(ids::SETTINGS_THEME);
+    let inspector_parts = use_part::<DisclosureParts>(ids::INSPECTOR_OPEN);
     let settings_dialog = use_part::<DialogParts>(ids::SETTINGS_OPEN);
     let palette_dialog = use_part::<DialogParts>(ids::PALETTE_OPEN);
     let interrupt_parts = use_part::<ButtonParts>(ids::COMPOSER_INTERRUPT);
@@ -1781,40 +1810,6 @@ fn topbar(store: Store) -> View {
         ink::faint()
     };
 
-    let rack_switch = move || {
-        let mut bar = segmented_bar()
-            .child(if let Some(p) = &rack_layout_parts {
-                p.bind_option(
-                    segment_view("Top", move || store.rack_layout.get() == RackLayout::Top),
-                    "top",
-                    "Top",
-                )
-            } else {
-                segment(
-                    "Top",
-                    move || store.rack_layout.get() == RackLayout::Top,
-                    move || store.set_rack_layout(RackLayout::Top),
-                )
-            })
-            .child(if let Some(p) = &rack_layout_parts {
-                p.bind_option(
-                    segment_view("Side", move || store.rack_layout.get() == RackLayout::Side),
-                    "side",
-                    "Side",
-                )
-            } else {
-                segment(
-                    "Side",
-                    move || store.rack_layout.get() == RackLayout::Side,
-                    move || store.set_rack_layout(RackLayout::Side),
-                )
-            });
-        if let Some(p) = &rack_layout_parts {
-            bar = p.bind_group(bar);
-        }
-        bar
-    };
-
     let settings_btn = move || {
         let btn = if let Some(d) = &settings_dialog {
             d.bind_trigger(
@@ -1844,48 +1839,6 @@ fn topbar(store: Store) -> View {
                 ink::clear()
             }
         })
-    };
-
-    let style_switch = move || {
-        let mut bar = segmented_bar()
-            .child(if let Some(p) = &style_parts {
-                p.bind_option(
-                    segment_view("Field", move || store.style.get() == StyleEdition::Field),
-                    "field",
-                    "Field",
-                )
-            } else {
-                segment(
-                    "Field",
-                    move || store.style.get() == StyleEdition::Field,
-                    move || {
-                        if store.style.get_untracked() != StyleEdition::Field {
-                            store.toggle_style();
-                        }
-                    },
-                )
-            })
-            .child(if let Some(p) = &style_parts {
-                p.bind_option(
-                    segment_view("Swiss", move || store.style.get() == StyleEdition::Swiss),
-                    "swiss",
-                    "Swiss",
-                )
-            } else {
-                segment(
-                    "Swiss",
-                    move || store.style.get() == StyleEdition::Swiss,
-                    move || {
-                        if store.style.get_untracked() != StyleEdition::Swiss {
-                            store.toggle_style();
-                        }
-                    },
-                )
-            });
-        if let Some(p) = &style_parts {
-            bar = p.bind_group(bar);
-        }
-        bar
     };
 
     let theme_dial = move || {
@@ -1960,6 +1913,12 @@ fn topbar(store: Store) -> View {
         .child(
             row()
                 .gap(px(5.0))
+                .px(px(5.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(ink::hover()))
+                .on_press(move || store.go_home())
                 .child(
                     components::apply_font(text("ALAN"), components::chrome_font())
                         .text_size(px(12.5))
@@ -2012,17 +1971,6 @@ fn topbar(store: Store) -> View {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ink::text()),
                     )
-                    .child(caption("/"))
-                    .child(button_sized("Root", Tone::Quiet, BtnSize::Xs, move || {
-                        store.stage_tab.set(StageTab::Conversation);
-                        if let Some(i) = store.focused()
-                            && !i.snap.root_agent.is_empty()
-                            && i.agent_path() != i.snap.root_agent
-                        {
-                            let k = i.key().to_string();
-                            store.focus_agent(&k, i.snap.root_agent);
-                        }
-                    }))
                     .child(when(in_subagent, move || {
                         row().gap(px(4.0)).child(caption("▸")).child(mono(move || {
                             store
@@ -2101,9 +2049,8 @@ fn topbar(store: Store) -> View {
             let stage_tab_parts = stage_tab_parts.clone();
             let interrupt_parts = interrupt_parts.clone();
             let continue_parts = continue_parts.clone();
+            let inspector_parts = inspector_parts.clone();
             let palette_dialog = palette_dialog.clone();
-            let rack_switch = rack_switch.clone();
-            let style_switch = style_switch.clone();
             let theme_dial = theme_dial.clone();
             let settings_btn = settings_btn.clone();
             move || {
@@ -2160,6 +2107,40 @@ fn topbar(store: Store) -> View {
                             move || changes_close.clone(),
                         ))
                     }
+                };
+                let inspector_label = move || {
+                    let n = mount_count();
+                    if n > 0 {
+                        format!("Inspector · {n}")
+                    } else {
+                        "Inspector".to_string()
+                    }
+                };
+                let inspector_btn = {
+                    let btn = if let Some(d) = &inspector_parts {
+                        d.bind_trigger(
+                            button_sized_view(inspector_label, Tone::Quiet, BtnSize::Xs),
+                            "Inspector",
+                        )
+                    } else {
+                        button_sized(inspector_label, Tone::Quiet, BtnSize::Xs, move || {
+                            store.toggle_drawer();
+                        })
+                    };
+                    btn.border_color(move || {
+                        if store.drawer_open.get() {
+                            ink::line_strong()
+                        } else {
+                            ink::clear()
+                        }
+                    })
+                    .bg(move || {
+                        if store.drawer_open.get() {
+                            ink::card()
+                        } else {
+                            ink::clear()
+                        }
+                    })
                 };
                 let palette_btn = if let Some(d) = &palette_dialog {
                     d.bind_trigger(
@@ -2220,44 +2201,14 @@ fn topbar(store: Store) -> View {
                                 }))
                         }
                     }))
+                    .child(inspector_btn)
                     .child(palette_btn)
-                    .child(button_sized(
-                        move || format!("Mounts · {}", mount_count()),
-                        Tone::Quiet,
-                        BtnSize::Xs,
-                        move || {
-                            if store.drawer_open.get_untracked()
-                                && store.drawer_tab.get_untracked() == DrawerTab::Mnt
-                            {
-                                store.close_drawer();
-                            } else {
-                                store.open_drawer(DrawerTab::Mnt);
-                            }
-                        },
-                    ))
-                    .child(button_sized("Files", Tone::Quiet, BtnSize::Xs, move || {
-                        if store.drawer_open.get_untracked()
-                            && store.drawer_tab.get_untracked() == DrawerTab::Fs
-                        {
-                            store.close_drawer();
-                        } else {
-                            store.open_drawer(DrawerTab::Fs);
-                        }
-                    }))
-                    .child(rack_switch())
-                    .child(style_switch())
                     .child(theme_dial())
                     .child(settings_btn())
             }
         }))
         .child(when(
             move || store.settings_open.get(),
-            move || {
-                row()
-                    .gap(px(4.0))
-                    .child(style_switch())
-                    .child(theme_dial())
-                    .child(settings_btn())
-            },
+            move || row().gap(px(4.0)).child(theme_dial()).child(settings_btn()),
         ))
 }

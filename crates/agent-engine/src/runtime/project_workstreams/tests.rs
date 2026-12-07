@@ -347,3 +347,47 @@ fn rejects_path_traversal_and_symlinks_in_store_paths() {
         assert!(load_workstream_record(&projects_root, key, "evil").is_err());
     }
 }
+
+#[test]
+fn unbind_removes_binding_by_key_existing_dir_and_deleted_dir() {
+    let temp = TempDir::new().unwrap();
+    let projects_root = temp.path().join("System Store/services/projects");
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    let repo_c = temp.path().join("repo-c");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&repo_c).unwrap();
+
+    let bind_a = bind_project_dir(&projects_root, &repo_a, None).unwrap();
+    let bind_b = bind_project_dir(&projects_root, &repo_b, None).unwrap();
+    let bind_c = bind_project_dir(&projects_root, &repo_c, None).unwrap();
+    assert_eq!(list_project_bindings(&projects_root).unwrap().len(), 3);
+
+    // 1. Unbind by key (also idempotent on repeat call)
+    let removed_a = unbind_project_by_key(&projects_root, &bind_a.project_key)
+        .unwrap()
+        .expect("should unbind by key");
+    assert_eq!(removed_a.project_key, bind_a.project_key);
+    assert!(
+        unbind_project_by_key(&projects_root, &bind_a.project_key)
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Unbind by existing directory path
+    let removed_b = unbind_project_dir(&projects_root, &repo_b)
+        .unwrap()
+        .expect("should unbind existing directory");
+    assert_eq!(removed_b.project_key, bind_b.project_key);
+
+    // 3. Unbind after directory is deleted from disk
+    let canonical_c = bind_c.canonical_root_path.clone();
+    fs::remove_dir_all(&repo_c).unwrap();
+    let removed_c = unbind_project_dir(&projects_root, &canonical_c)
+        .unwrap()
+        .expect("should unbind deleted directory");
+    assert_eq!(removed_c.project_key, bind_c.project_key);
+
+    assert!(list_project_bindings(&projects_root).unwrap().is_empty());
+}

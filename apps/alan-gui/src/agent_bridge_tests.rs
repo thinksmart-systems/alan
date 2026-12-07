@@ -265,14 +265,14 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
             || {
                 use_part::<SelectParts>(ids::RACK_LAYOUT)
                     .expect("RACK_LAYOUT mounted")
-                    .select("side")
+                    .select("top")
                     .unwrap();
             },
-            json!("side"),
-            AgentStep::new(ids::RACK_LAYOUT, "setValue").with_arg(json!("top")),
             json!("top"),
+            AgentStep::new(ids::RACK_LAYOUT, "setValue").with_arg(json!("side")),
+            json!("side"),
         );
-        assert_eq!(store.rack_layout.get_untracked(), RackLayout::Top);
+        assert_eq!(store.rack_layout.get_untracked(), RackLayout::Side);
 
         assert_parts_parity(
             registry,
@@ -379,7 +379,7 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
             .iter()
             .find(|c| resolve_control_id(registry, &c.r#ref).as_deref() == Some(ids::TOPBAR_OLED))
             .expect("TOPBAR_OLED status part registered");
-        assert_eq!(oled.state.get("readout"), Some(&json!("CFG · SYS")));
+        assert_eq!(oled.state.get("readout"), Some(&json!("Settings")));
 
         use_part::<DialogParts>(ids::SETTINGS_OPEN)
             .expect("SETTINGS_OPEN mounted")
@@ -491,7 +491,7 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
             .iter()
             .find(|c| resolve_control_id(registry, &c.r#ref).as_deref() == Some(ids::TOPBAR_OLED))
             .expect("TOPBAR_OLED status part registered");
-        assert_eq!(oled_idle.state.get("readout"), Some(&json!("IDLE · 0")));
+        assert_eq!(oled_idle.state.get("readout"), Some(&json!("Home")));
     });
 }
 

@@ -197,3 +197,57 @@ fn resolve_bound_canonical_dir(
     }
     Ok(None)
 }
+
+/// Remove the explicit project binding (`binding.json`) for `project_key`.
+///
+/// Historical ledger and inbox records remain intact on disk; `list_project_bindings`
+/// ignores directories without `binding.json`. Returns `Ok(None)` when `project_key`
+/// is not currently bound.
+pub fn unbind_project_by_key(
+    projects_root: &Path,
+    project_key: &str,
+) -> Result<Option<ProjectBinding>> {
+    validate_projects_root(projects_root)?;
+    validate_project_key(project_key)?;
+    let Some(binding) = load_project_binding(projects_root, project_key)? else {
+        return Ok(None);
+    };
+    let path = binding_path(projects_root, project_key)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(Some(binding)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("remove binding {}", path.display())),
+    }
+}
+
+/// Remove the explicit project binding for `dir`.
+///
+/// Works even if `dir` has already been deleted from disk by matching stored
+/// `canonical_root_path` values directly (and `/private`-prefixed paths on macOS).
+pub fn unbind_project_dir(projects_root: &Path, dir: &Path) -> Result<Option<ProjectBinding>> {
+    validate_projects_root(projects_root)?;
+    if let Some(binding) = resolve_bound_project(projects_root, dir)? {
+        return unbind_project_by_key(projects_root, &binding.project_key);
+    }
+
+    let bindings = list_project_bindings(projects_root)?;
+    let mac_private = if cfg!(target_os = "macos")
+        && let Ok(rel) = dir.strip_prefix("/")
+        && (rel.starts_with("tmp") || rel.starts_with("var") || rel.starts_with("etc"))
+    {
+        Some(Path::new("/private").join(rel))
+    } else {
+        None
+    };
+
+    for binding in bindings {
+        if binding.canonical_root_path == dir
+            || mac_private
+                .as_ref()
+                .is_some_and(|p| binding.canonical_root_path == *p)
+        {
+            return unbind_project_by_key(projects_root, &binding.project_key);
+        }
+    }
+    Ok(None)
+}

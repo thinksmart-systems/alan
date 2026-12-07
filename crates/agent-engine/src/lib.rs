@@ -116,8 +116,8 @@ pub use runtime::{
     render_project_startup_context, render_proposals_markdown, resolve_bound_project,
     resolve_domain_store_dir, resume_workstream, rollback_project_summary, scrub_inbox_summary,
     search_memory_domains, search_memory_store, send_handoff_message, send_handoff_message_at,
-    spawn_with_namespace_environment, stream_path, streams_dir, upsert_workstream,
-    validate_domain_slug, validate_isolated_handoff_mounts, validate_project_key,
-    validate_response_schema, workstream_counts, write_inbox_digest,
+    spawn_with_namespace_environment, stream_path, streams_dir, unbind_project_by_key,
+    unbind_project_dir, upsert_workstream, validate_domain_slug, validate_isolated_handoff_mounts,
+    validate_project_key, validate_response_schema, workstream_counts, write_inbox_digest,
 };
 pub use tools::ToolRegistry;

@@ -22,7 +22,8 @@ use serde::Serialize;
 
 pub use binding::{
     PROJECT_BINDING_VERSION, ProjectBinding, bind_project_dir, binding_path, list_project_bindings,
-    load_project_binding, project_dir, resolve_bound_project, validate_project_key,
+    load_project_binding, project_dir, resolve_bound_project, unbind_project_by_key,
+    unbind_project_dir, validate_project_key,
 };
 pub use inbox::{
     INBOX_DIGEST_VERSION, InboxDigestEntry, InboxDigestStatus, MAX_INBOX_SUMMARY_CHARS, inbox_dir,
