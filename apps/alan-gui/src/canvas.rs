@@ -2196,6 +2196,22 @@ fn modal_or_substage_active(store: Store) -> bool {
         || store.stage_tab.get_untracked() != StageTab::Conversation
 }
 
+fn active_posture_label(raw: &str, is_tty: bool) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "governed" | "confined" => "Governed".into(),
+        "smart" | "confined-smart" => "Smart".into(),
+        "trusted" | "unconfined" => "Trusted".into(),
+        "" => {
+            if is_tty {
+                "Terminal".into()
+            } else {
+                "Active".into()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 fn composer(store: Store) -> View {
     let draft_parts = use_part::<InputParts>(ids::COMPOSER_DRAFT);
     let submit_parts = use_part::<ButtonParts>(ids::COMPOSER_SUBMIT);
@@ -2504,19 +2520,44 @@ fn composer(store: Store) -> View {
                     row()
                         .gap(px(6.0))
                         .items_center()
-                        .child(button_sized(
-                            move || format!("Mode: {}", store.default_posture.get().label()),
-                            Tone::Quiet,
-                            BtnSize::Xs,
+                        .child(when(
+                            move || store.focused().is_some(),
                             move || {
-                                let next = match store.default_posture.get_untracked() {
-                                    Posture::Governed => Posture::Smart,
-                                    Posture::Smart => Posture::Trusted,
-                                    Posture::Trusted => Posture::Governed,
-                                };
-                                store.default_posture.set(next);
-                                store.persist_prefs();
-                                tactile::play(tactile::Click::Toggle);
+                                tag_pill(
+                                    move || {
+                                        let Some(i) = store.focused() else {
+                                            return String::new();
+                                        };
+                                        format!(
+                                            "Mode: {}",
+                                            active_posture_label(&i.posture, i.is_tty())
+                                        )
+                                    },
+                                    ink::muted(),
+                                    ink::well(),
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || store.focused().is_none(),
+                            move || {
+                                button_sized(
+                                    move || {
+                                        format!("Mode: {}", store.default_posture.get().label())
+                                    },
+                                    Tone::Quiet,
+                                    BtnSize::Xs,
+                                    move || {
+                                        let next = match store.default_posture.get_untracked() {
+                                            Posture::Governed => Posture::Smart,
+                                            Posture::Smart => Posture::Trusted,
+                                            Posture::Trusted => Posture::Governed,
+                                        };
+                                        store.default_posture.set(next);
+                                        store.persist_prefs();
+                                        tactile::play(tactile::Click::Toggle);
+                                    },
+                                )
                             },
                         ))
                         .child(when(
@@ -2954,5 +2995,14 @@ mod tests {
             action_group_key(&("boot-a|/agent/1".into(), g1)),
             action_group_key(&("boot-a|/agent/1".into(), g2)),
         );
+    }
+
+    #[test]
+    fn active_posture_label_maps_known_values_and_tty_fallback() {
+        assert_eq!(active_posture_label("governed", false), "Governed");
+        assert_eq!(active_posture_label("confined-smart", false), "Smart");
+        assert_eq!(active_posture_label("unconfined", false), "Trusted");
+        assert_eq!(active_posture_label("", true), "Terminal");
+        assert_eq!(active_posture_label("", false), "Active");
     }
 }

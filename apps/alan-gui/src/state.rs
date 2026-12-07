@@ -778,14 +778,7 @@ impl Store {
                         let pk = record.project_key.clone();
                         let root = record.canonical_root_path.clone();
                         store.projects.update(|list| {
-                            if let Some(existing) = list.iter_mut().find(|p| p.project_key == pk) {
-                                *existing = record.clone();
-                            } else {
-                                list.push(record.clone());
-                                list.sort_by(|a, b| {
-                                    a.canonical_root_path.cmp(&b.canonical_root_path)
-                                });
-                            }
+                            upsert_bound_project_in(list, record.clone());
                         });
                         store.selected_project.set(Some(pk));
                         store.project_inbox.set(None);
@@ -795,6 +788,7 @@ impl Store {
                             store.focus.set(None);
                         }
                         store.refresh_project_inbox(root);
+                        store.refresh_projects();
                         store.persist_prefs();
                         store.toast.set(Some((format!("Opened {name}"), true)));
                     }
@@ -2078,6 +2072,18 @@ fn matched_project_for_instance_in<'a>(
         .find(|p| same_dir(&p.canonical_root_path, dir))
 }
 
+fn upsert_bound_project_in(list: &mut Vec<ProjectRecordDto>, bound: ProjectRecordDto) {
+    if let Some(existing) = list.iter_mut().find(|p| p.project_key == bound.project_key) {
+        existing.canonical_root_path = bound.canonical_root_path;
+        if bound.grant_ref.is_some() {
+            existing.grant_ref = bound.grant_ref;
+        }
+    } else {
+        list.push(bound);
+        list.sort_by(|a, b| a.canonical_root_path.cmp(&b.canonical_root_path));
+    }
+}
+
 fn managed_instance_metadata(
     project_name: &str,
     project_dir: &Path,
@@ -2744,5 +2750,51 @@ mod tests {
         }
         assert_eq!(evaluate_draft_submit("!pwd"), DraftSubmitGate::Proceed);
         assert_eq!(evaluate_draft_submit(":force"), DraftSubmitGate::Proceed);
+    }
+
+    #[test]
+    fn rebinding_known_project_preserves_streams_and_counts() {
+        use crate::cli_bridge::{ProjectCountsDto, WorkstreamDto};
+
+        let existing = ProjectRecordDto {
+            project_key: "proj-1".into(),
+            canonical_root_path: PathBuf::from("/tmp/proj-1"),
+            grant_ref: Some("grant-a".into()),
+            counts: ProjectCountsDto {
+                running: 0,
+                idle: 1,
+                paused_error: 0,
+                archived: 0,
+            },
+            active_non_archived: 1,
+            unread_inbox_count: 3,
+            streams: vec![WorkstreamDto {
+                name: "feat-x".into(),
+                scope: "Build feature X".into(),
+                persistence: "persistent".into(),
+                state: "idle".into(),
+                write_mode: "worktree".into(),
+                worktree_ref: None,
+                cron_binding: None,
+                updated_at: String::new(),
+            }],
+        };
+        let mut list = vec![existing];
+        let rebound = ProjectRecordDto {
+            project_key: "proj-1".into(),
+            canonical_root_path: PathBuf::from("/tmp/proj-1"),
+            grant_ref: None,
+            counts: ProjectCountsDto::default(),
+            active_non_archived: 0,
+            unread_inbox_count: 0,
+            streams: Vec::new(),
+        };
+
+        upsert_bound_project_in(&mut list, rebound);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].streams.len(), 1);
+        assert_eq!(list[0].unread_inbox_count, 3);
+        assert_eq!(list[0].active_non_archived, 1);
+        assert_eq!(list[0].grant_ref.as_deref(), Some("grant-a"));
     }
 }
