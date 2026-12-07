@@ -267,6 +267,7 @@ pub(super) fn print_human_report(report: &UpdateReport) {
                 report.channel
             );
         }
+        print_human_app_status(report);
         return;
     }
 
@@ -276,10 +277,18 @@ pub(super) fn print_human_report(report: &UpdateReport) {
             display_tag(&report.current_version),
             report.channel
         );
+        print_human_app_status(report);
         return;
     }
 
-    if let Some(prev) = &report.previous_channel {
+    if report.cli_updated == Some(false) {
+        println!(
+            "alan CLI is already up to date ({}, {} channel) at {}.",
+            display_tag(&report.current_version),
+            report.channel,
+            report.installed_binary
+        );
+    } else if let Some(prev) = &report.previous_channel {
         println!(
             "Updated alan {} -> {} ({}, switched {prev} -> {} channel) at {}.",
             display_tag(&report.current_version),
@@ -302,6 +311,44 @@ pub(super) fn print_human_report(report: &UpdateReport) {
         println!(
             "Retired legacy installation files: {}.",
             report.retired_legacy.join(", ")
+        );
+    }
+    print_human_app_status(report);
+}
+
+fn print_human_app_status(report: &UpdateReport) {
+    let Some(app_path) = report.app_path.as_deref() else {
+        return;
+    };
+    let target_ver = display_tag(&report.target_version);
+    if report.checked_only {
+        if report.app_update_available == Some(true) {
+            if let Some(cur) = report.app_current_version.as_deref() {
+                println!(
+                    "Alan.app update available: {} -> {target_ver} at {app_path}.",
+                    display_tag(cur)
+                );
+            } else {
+                println!("Alan.app {target_ver} available (will install into {app_path}).");
+            }
+        } else {
+            println!("Alan.app is up to date ({target_ver}) at {app_path}.");
+        }
+        return;
+    }
+
+    if report.app_updated == Some(true) {
+        match report.app_current_version.as_deref() {
+            Some(prev) => println!(
+                "Updated Alan.app {} -> {target_ver} at {app_path}.",
+                display_tag(prev)
+            ),
+            None => println!("Installed Alan.app {target_ver} at {app_path}."),
+        }
+    } else if let Some(cur) = report.app_current_version.as_deref() {
+        println!(
+            "Alan.app is up to date ({}) at {app_path}.",
+            display_tag(cur)
         );
     }
 }

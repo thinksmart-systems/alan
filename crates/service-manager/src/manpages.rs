@@ -170,22 +170,30 @@ NAME
   alan update - check for and install standalone alan CLI releases
 
 SYNOPSIS
-  alan update [--check] [--json] [--version <VER_OR_TAG>] [--force]
-              [--install-dir <DIR>] [--manifest-url <URL>] [--quiet]
+  alan update [--check] [--json] [--channel <CHANNEL>]
+              [--version <VER_OR_TAG>] [--force] [--install-dir <DIR>]
+              [--app | --no-app] [--app-dir <DIR>]
+              [--manifest-url <URL>] [--quiet]
 
 DESCRIPTION
-  Fetches signed release metadata (`latest.json`), compares semantic
-  versions against the running `alan` binary, verifies the downloaded
-  archive SHA-256 digest before extracting `./alan`, and atomically
-  replaces the owned installation while leaving System Store and Host
-  Store data untouched.
+  Fetches signed release metadata (`latest.json` or `beta.json`), compares
+  semantic versions against the running `alan` binary, verifies the
+  downloaded archive SHA-256 digest before extracting `./alan`, and
+  atomically replaces the owned installation while leaving System Store
+  and Host Store data untouched. On macOS, when `apps.<triple>` is
+  published and `--no-app` is not set, also verifies and atomically installs
+  or updates `Alan.app` in `/Applications` (or `~/Applications` / `--app-dir`).
 
 OPTIONS
   --check               report update status without installing
   --json                emit structured JSON output
+  --channel <CHANNEL>   override release channel (`stable` or `beta`)
   --version <VER>       target a specific version or `v` tag
-  --force               allow replacing unowned binaries or downgrades
-  --install-dir <DIR>   override target installation directory
+  --force               allow replacing unowned binaries, bundles, or downgrades
+  --install-dir <DIR>   override target CLI installation directory
+  --app                 require installing/updating `Alan.app` on macOS
+  --no-app              skip installing/updating `Alan.app`
+  --app-dir <DIR>       override `Alan.app` installation directory on macOS
   --manifest-url <URL>  override release manifest URL (`latest.json`)
   --quiet               suppress routine status output
 
@@ -204,6 +212,9 @@ OWNERSHIP & PASSIVE CHECK
   `ALAN_NO_UPDATE_CHECK=1`, `CI=1`, `--ephemeral`, or non-TTY stdio.
 
 ENVIRONMENT
+  ALAN_CHANNEL               default release channel override (`stable`/`beta`)
+  ALAN_APP_DIR               override `Alan.app` installation directory on macOS
+  ALAN_NO_APP=1              skip installing/updating `Alan.app`
   ALAN_MANIFEST_URL          override default release manifest URL
   ALAN_RELEASE_MANIFEST_URL  fallback manifest URL override
   ALAN_NO_UPDATE_CHECK=1     disable passive 24h startup check

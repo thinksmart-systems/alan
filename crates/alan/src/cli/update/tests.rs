@@ -578,6 +578,7 @@ fn beta_semver_ordering_and_manifest_validation_work() {
         notes_url: None,
         installer_url: None,
         targets: BTreeMap::new(),
+        apps: BTreeMap::new(),
     };
 
     assert_eq!(

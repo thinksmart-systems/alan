@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tarfile
@@ -61,24 +62,6 @@ def make_tarball(
             info.mode = 0o755
             tar.addfile(info, io.BytesIO(data))
 
-    raw_bytes = dest.read_bytes()
-    return hashlib.sha256(raw_bytes).hexdigest(), len(raw_bytes)
-
-
-def make_app_zip(
-    dest: Path,
-    *,
-    entries: dict[str, bytes] | None = None,
-) -> tuple[str, int]:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    payload = entries if entries is not None else {
-        "Alan.app/Contents/MacOS/Alan": b"gui-binary\n",
-        "Alan.app/Contents/Resources/bin/alan": b"cli-binary\n",
-        "Alan.app/Contents/Info.plist": b"<plist/>\n",
-    }
-    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name, data in payload.items():
-            zf.writestr(name, data)
     raw_bytes = dest.read_bytes()
     return hashlib.sha256(raw_bytes).hexdigest(), len(raw_bytes)
 
@@ -559,21 +542,59 @@ class ReleaseManifestTests(unittest.TestCase):
                 channel="beta",
             )
 
-    def test_includes_macos_app_zip_in_manifest_and_checksums(self) -> None:
+    def make_app_zip(
+        self,
+        dest: Path,
+        *,
+        version: str,
+        bundle_id: str = "systems.thinksmart.alan",
+        include_gui: bool = True,
+        include_cli: bool = True,
+        include_plist: bool = True,
+        extra_entry: tuple[str, bytes] | None = None,
+        symlink_entry: tuple[str, str] | None = None,
+    ) -> tuple[str, int]:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        plist_bytes = plistlib.dumps(
+            {
+                "CFBundleIdentifier": bundle_id,
+                "CFBundleShortVersionString": version,
+                "CFBundleExecutable": "Alan",
+            }
+        )
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if include_gui:
+                zf.writestr("Alan.app/Contents/MacOS/Alan", b"#!/bin/sh\necho gui\n")
+            if include_cli:
+                zf.writestr("Alan.app/Contents/Resources/bin/alan", b"#!/bin/sh\necho cli\n")
+            if include_plist:
+                zf.writestr("Alan.app/Contents/Info.plist", plist_bytes)
+            if extra_entry is not None:
+                zf.writestr(extra_entry[0], extra_entry[1])
+            if symlink_entry is not None:
+                info = zipfile.ZipInfo(symlink_entry[0])
+                info.create_system = 3
+                info.external_attr = (0o120777) << 16
+                zf.writestr(info, symlink_entry[1].encode("utf-8"))
+        raw = dest.read_bytes()
+        return hashlib.sha256(raw).hexdigest(), len(raw)
+
+    def test_app_bundle_manifest_checksums_and_validation(self) -> None:
         version = "0.1.12-beta.20261207.74"
-        self.populate_all_targets(version=version, nested=True)
+        self.populate_all_targets(version=version, nested=True, with_apple_proofs=True)
         app_dir = self.assets_dir / "artifact-aarch64-apple-darwin"
         app_asset = f"Alan-{version}-aarch64-apple-darwin.zip"
-        app_digest, app_size = make_app_zip(app_dir / app_asset)
+        app_path = app_dir / app_asset
+        app_sha, app_size = self.make_app_zip(app_path, version=version)
         (app_dir / f"{app_asset}.sha256").write_text(
-            f"{app_digest}  {app_asset}\n", encoding="utf-8"
+            f"{app_sha}  {app_asset}\n", encoding="utf-8"
         )
         (app_dir / "signing-proof-app-aarch64-apple-darwin.txt").write_text(
             "app=Alan.app\nsigned=true\nnotarized=true\nnotary_status=Accepted\n",
             encoding="utf-8",
         )
         (app_dir / "notary-app-aarch64-apple-darwin.json").write_text(
-            json.dumps({"id": "app-notary-1", "status": "Accepted"}) + "\n",
+            json.dumps({"id": "app-1", "status": "Accepted"}) + "\n",
             encoding="utf-8",
         )
 
@@ -582,50 +603,146 @@ class ReleaseManifestTests(unittest.TestCase):
             version=version,
             tag="beta",
             channel="beta",
+            require_app_targets=("aarch64-apple-darwin",),
             require_apple_notarized=True,
             verify_archives=True,
         )
-        self.assertIn("apps", manifest)
-        app_entry = manifest["apps"]["aarch64-apple-darwin"]
-        self.assertEqual(app_entry["asset"], app_asset)
+        arm64_app = manifest["apps"]["aarch64-apple-darwin"]
+        self.assertEqual(arm64_app["asset"], app_asset)
         self.assertEqual(
-            app_entry["url"],
+            arm64_app["url"],
             f"https://github.com/thinksmart-systems/alan/releases/download/beta/{app_asset}",
         )
-        self.assertEqual(app_entry["sha256"], app_digest)
-        self.assertEqual(app_entry["size"], app_size)
-        self.assertTrue(app_entry["signed"])
-        self.assertTrue(app_entry["notarized"])
-        self.assertIn(f"{app_digest}  {app_asset}\n", checksums)
+        self.assertEqual(arm64_app["sha256"], app_sha)
+        self.assertEqual(arm64_app["size"], app_size)
+        self.assertTrue(arm64_app["signed"])
+        self.assertTrue(arm64_app["notarized"])
+        self.assertNotIn("x86_64-apple-darwin", manifest["apps"])
+        self.assertIn(f"{app_sha}  {app_asset}\n", checksums)
 
-    def test_macos_app_zip_requires_app_notary_and_valid_bundle_entries(self) -> None:
-        version = "0.1.12"
-        self.populate_all_targets(version=version, nested=True)
-        app_dir = self.assets_dir / "artifact-aarch64-apple-darwin"
-        app_asset = f"Alan-{version}-aarch64-apple-darwin.zip"
-        make_app_zip(app_dir / app_asset)
-
-        # Missing notary-app / signing-proof-app must fail when notarization is required.
-        with self.assertRaisesRegex(manifest_mod.ManifestError, "Alan-0.1.12-aarch64-apple-darwin.zip"):
+        # Missing notary-app / signing-proof-app fails under require_apple_notarized.
+        (app_dir / "notary-app-aarch64-apple-darwin.json").unlink()
+        (app_dir / "signing-proof-app-aarch64-apple-darwin.txt").unlink()
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "must be signed and notarized"):
             manifest_mod.build_release_manifest(
                 assets_dir=self.assets_dir,
                 version=version,
+                tag="beta",
+                channel="beta",
+                require_app_targets=("aarch64-apple-darwin",),
                 require_apple_notarized=True,
                 verify_archives=True,
             )
 
-        # Missing required bundle file inside zip must fail archive verification.
-        make_app_zip(
-            app_dir / app_asset,
-            entries={"Alan.app/Contents/Info.plist": b"<plist/>\n"},
+        # Traversal or escaping symlinks fail verify_archives.
+        (app_dir / f"{app_asset}.sha256").unlink()
+        self.make_app_zip(
+            app_path,
+            version=version,
+            extra_entry=("../escape", b"bad"),
         )
-        with self.assertRaisesRegex(manifest_mod.ManifestError, "missing required bundle entry"):
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "Unsafe archive entry"):
             manifest_mod.build_release_manifest(
                 assets_dir=self.assets_dir,
                 version=version,
+                tag="beta",
+                channel="beta",
                 verify_archives=True,
             )
 
+        self.make_app_zip(
+            app_path,
+            version=version,
+            symlink_entry=("Alan.app/Contents/MacOS/link", "../../../etc/passwd"),
+        )
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "escapes Alan.app/"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                tag="beta",
+                channel="beta",
+                verify_archives=True,
+            )
+
+        # Safe AppleDouble metadata produced by `ditto --sequesterRsrc` is accepted.
+        self.make_app_zip(
+            app_path,
+            version=version,
+            extra_entry=("__MACOSX/._Alan.app", b"appledouble"),
+        )
+        with zipfile.ZipFile(app_path, "a") as zf:
+            zf.writestr("__MACOSX/", b"")
+            zf.writestr("__MACOSX/Alan.app/Contents/._Info.plist", b"appledouble")
+        manifest_meta, _ = manifest_mod.build_release_manifest(
+            assets_dir=self.assets_dir,
+            version=version,
+            tag="beta",
+            channel="beta",
+            verify_archives=True,
+        )
+        self.assertIn("aarch64-apple-darwin", manifest_meta["apps"])
+
+        # Foreign __MACOSX entries and symlinks under __MACOSX fail verify_archives.
+        self.make_app_zip(
+            app_path,
+            version=version,
+            extra_entry=("__MACOSX/Other.app/._foo", b"bad"),
+        )
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "outside Alan.app/"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                tag="beta",
+                channel="beta",
+                verify_archives=True,
+            )
+
+        self.make_app_zip(
+            app_path,
+            version=version,
+            symlink_entry=("__MACOSX/Alan.app/._link", "Alan.app/Contents/Info.plist"),
+        )
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "symlink inside __MACOSX metadata"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                tag="beta",
+                channel="beta",
+                verify_archives=True,
+            )
+
+        # Missing required bundle file fails verify_archives.
+        self.make_app_zip(app_path, version=version, include_gui=False)
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "missing required entry"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                tag="beta",
+                channel="beta",
+                verify_archives=True,
+            )
+
+        # Mismatched Info.plist version fails verify_archives.
+        self.make_app_zip(app_path, version="9.9.9")
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "CFBundleShortVersionString"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                tag="beta",
+                channel="beta",
+                verify_archives=True,
+            )
+
+        # Missing required app zip fails cleanly.
+        app_path.unlink()
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "Missing required app bundle"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                tag="beta",
+                channel="beta",
+                require_app_targets=("aarch64-apple-darwin",),
+            )
 
 if __name__ == "__main__":
     unittest.main()

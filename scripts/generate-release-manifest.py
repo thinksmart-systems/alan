@@ -8,7 +8,10 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import plistlib
+import posixpath
 import re
+import stat
 import sys
 import tarfile
 from typing import Iterable
@@ -156,38 +159,110 @@ def verify_archive_contents(archive_path: Path, version: str, target: str) -> No
         )
 
 
-def verify_app_zip_contents(zip_path: Path) -> None:
-    required_entries = {
-        "Alan.app/Contents/MacOS/Alan": True,
-        "Alan.app/Contents/Resources/bin/alan": True,
-        "Alan.app/Contents/Info.plist": True,
+def is_allowed_macosx_metadata(norm: str) -> bool:
+    return (
+        norm in ("__MACOSX", "__MACOSX/._Alan.app", "__MACOSX/Alan.app")
+        or norm.startswith("__MACOSX/Alan.app/")
+    )
+
+
+def verify_app_archive_contents(zip_path: Path, expected_version: str) -> None:
+    required_files = {
+        "Alan.app/Contents/MacOS/Alan": False,
+        "Alan.app/Contents/Resources/bin/alan": False,
+        "Alan.app/Contents/Info.plist": False,
     }
-    found: set[str] = set()
+    plist_bytes: bytes | None = None
+    entry_count = 0
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
             for info in zf.infolist():
                 raw_name = info.filename
                 if not raw_name or raw_name == ".":
                     continue
-                if raw_name.startswith("/") or ".." in Path(raw_name).parts:
-                    raise ManifestError(f"Unsafe zip entry path in {zip_path}: {raw_name!r}")
-                normalized = raw_name[2:] if raw_name.startswith("./") else raw_name
-                if normalized in required_entries:
-                    if info.is_dir() or info.file_size <= 0:
+                entry_count += 1
+                if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_name):
+                    raise ManifestError(
+                        f"App archive {zip_path} entry contains control characters: {raw_name!r}"
+                    )
+                if raw_name.startswith(("/", "\\")) or (
+                    len(raw_name) >= 2 and raw_name[0].isalpha() and raw_name[1] == ":"
+                ):
+                    raise ManifestError(f"Unsafe archive entry path in {zip_path}: {raw_name!r}")
+                norm = raw_name[2:] if raw_name.startswith("./") else raw_name
+                norm = norm.rstrip("/")
+                if not norm:
+                    continue
+                if ".." in Path(norm).parts or "\\" in norm:
+                    raise ManifestError(f"Unsafe archive entry path in {zip_path}: {raw_name!r}")
+                if (
+                    norm != "Alan.app"
+                    and not norm.startswith("Alan.app/")
+                    and not is_allowed_macosx_metadata(norm)
+                ):
+                    raise ManifestError(
+                        f"App archive {zip_path} contains entry outside Alan.app/: {raw_name!r}"
+                    )
+                if info.is_dir():
+                    continue
+                mode = info.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    if is_allowed_macosx_metadata(norm):
                         raise ManifestError(
-                            f"Zip archive {zip_path} entry {raw_name!r} must be a non-empty file"
+                            f"App archive {zip_path} contains symlink inside __MACOSX metadata: {raw_name!r}"
                         )
-                    found.add(normalized)
+                    link_target = zf.read(info).decode("utf-8", errors="replace").strip()
+                    if (
+                        not link_target
+                        or link_target.startswith(("/", "\\"))
+                        or "\\" in link_target
+                        or (len(link_target) >= 2 and link_target[0].isalpha() and link_target[1] == ":")
+                    ):
+                        raise ManifestError(
+                            f"App archive {zip_path} symlink {raw_name!r} has unsafe target {link_target!r}"
+                        )
+                    resolved = posixpath.normpath(
+                        posixpath.join(posixpath.dirname(norm), link_target)
+                    )
+                    if resolved != "Alan.app" and not resolved.startswith("Alan.app/"):
+                        raise ManifestError(
+                            f"App archive {zip_path} symlink {raw_name!r} escapes Alan.app/: {link_target!r}"
+                        )
+                    continue
+                if norm in required_files:
+                    if info.file_size <= 0:
+                        raise ManifestError(
+                            f"App archive {zip_path} entry {raw_name!r} must be non-empty"
+                        )
+                    required_files[norm] = True
+                    if norm == "Alan.app/Contents/Info.plist":
+                        plist_bytes = zf.read(info)
     except (zipfile.BadZipFile, OSError) as exc:
-        raise ManifestError(f"Invalid app zip archive {zip_path}: {exc}") from exc
+        raise ManifestError(f"Invalid app archive {zip_path}: {exc}") from exc
 
-    missing = sorted(set(required_entries) - found)
+    if entry_count == 0:
+        raise ManifestError(f"App archive {zip_path} is empty")
+    missing = [path for path, ok in required_files.items() if not ok]
     if missing:
         raise ManifestError(
-            f"App zip archive {zip_path} is missing required bundle entry: {', '.join(missing)}"
+            f"App archive {zip_path} is missing required entry: {', '.join(missing)}"
         )
+    assert plist_bytes is not None
+    try:
+        plist_data = plistlib.loads(plist_bytes)
+    except Exception as exc:
+        raise ManifestError(f"Invalid Info.plist in {zip_path}: {exc}") from exc
 
-
+    if not isinstance(plist_data, dict):
+        raise ManifestError(f"Info.plist in {zip_path} must be a dictionary")
+    if plist_data.get("CFBundleIdentifier") != "systems.thinksmart.alan":
+        raise ManifestError(
+            f"App archive {zip_path} CFBundleIdentifier={plist_data.get('CFBundleIdentifier')!r}, expected 'systems.thinksmart.alan'"
+        )
+    if plist_data.get("CFBundleShortVersionString") != expected_version:
+        raise ManifestError(
+            f"App archive {zip_path} CFBundleShortVersionString={plist_data.get('CFBundleShortVersionString')!r} != {expected_version!r}"
+        )
 def parse_notary_json(notary_path: Path) -> bool:
     raw = notary_path.read_text(encoding="utf-8", errors="replace")
     start = raw.find("{")
@@ -348,6 +423,7 @@ def build_release_manifest(
     targets: Iterable[str] = SUPPORTED_TARGETS,
     signed_targets: Iterable[str] = (),
     notarized_targets: Iterable[str] = (),
+    require_app_targets: Iterable[str] = (),
     require_apple_notarized: bool = False,
     verify_archives: bool = False,
 ) -> tuple[dict, str]:
@@ -367,12 +443,18 @@ def build_release_manifest(
     target_set = set(target_list)
     signed_set = set(signed_targets)
     notarized_set = set(notarized_targets)
+    require_app_set = set(require_app_targets)
     unknown_signed = sorted(signed_set - target_set)
     if unknown_signed:
         raise ManifestError(f"Unknown target(s) in signed_targets: {', '.join(unknown_signed)}")
     unknown_notarized = sorted(notarized_set - target_set)
     if unknown_notarized:
         raise ManifestError(f"Unknown target(s) in notarized_targets: {', '.join(unknown_notarized)}")
+    unknown_app = sorted(require_app_set - target_set)
+    if unknown_app:
+        raise ManifestError(
+            f"Unknown target(s) in require_app_targets: {', '.join(unknown_app)}"
+        )
 
     base_repo_url = f"https://github.com/{repo.strip('/')}"
     resolved_release_url = release_url or f"{base_repo_url}/releases/tag/{resolved_tag}"
@@ -429,10 +511,15 @@ def build_release_manifest(
         }
         checksum_rows.append((asset_name, sha256))
 
-        if target.endswith("-apple-darwin"):
+        if target.endswith("-apple-darwin") or target in require_app_set:
             app_asset_name = f"Alan-{clean_version}-{target}.zip"
             app_path = find_unique_file(assets_dir, app_asset_name)
-            if app_path is not None:
+            if app_path is None:
+                if target in require_app_set:
+                    raise ManifestError(
+                        f"Missing required app bundle archive {app_asset_name!r} for target {target}"
+                    )
+            else:
                 app_size = app_path.stat().st_size
                 if app_size <= 0:
                     raise ManifestError(f"App archive {app_path} is empty")
@@ -445,7 +532,7 @@ def build_release_manifest(
                 if app_sidecar is not None:
                     verify_sha256_sidecar(app_sidecar, app_asset_name, app_sha256)
                 if verify_archives:
-                    verify_app_zip_contents(app_path)
+                    verify_app_archive_contents(app_path, clean_version)
                 app_signed, app_notarized = detect_signing_status(
                     assets_dir,
                     target,
@@ -530,6 +617,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--signed-targets", help="Comma-separated targets known to be Developer ID signed")
     parser.add_argument("--notarized-targets", help="Comma-separated targets known to be Apple notarized")
     parser.add_argument(
+        "--require-app-targets",
+        help="Comma-separated targets that must include an Alan-<version>-<target>.zip app archive",
+    )
+    parser.add_argument(
         "--require-apple-notarized",
         action="store_true",
         help="Fail unless all *-apple-darwin targets are both signed and notarized",
@@ -566,6 +657,9 @@ def main(argv: list[str] | None = None) -> int:
     target_set = set(target_list)
     signed_set = parse_csv_targets(args.signed_targets, target_set, "--signed-targets")
     notarized_set = parse_csv_targets(args.notarized_targets, target_set, "--notarized-targets")
+    require_app_set = parse_csv_targets(
+        args.require_app_targets, target_set, "--require-app-targets"
+    )
 
     manifest, checksums_text = build_release_manifest(
         assets_dir=args.assets_dir,
@@ -582,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
         targets=target_list,
         signed_targets=signed_set,
         notarized_targets=notarized_set,
+        require_app_targets=require_app_set,
         require_apple_notarized=args.require_apple_notarized,
         verify_archives=args.verify_archives,
     )

@@ -1,5 +1,6 @@
 //! Self-update CLI (`alan update`) and non-blocking 24h TUI startup update check.
 
+mod app_bundle;
 mod archive;
 pub mod channel;
 mod ownership;
@@ -10,8 +11,13 @@ pub mod semver;
 #[cfg(test)]
 mod tests;
 
+use app_bundle::{
+    AppUpdatePlan, atomic_install_app_bundle, detect_enclosing_app_bundle,
+    inspect_and_extract_app_zip, resolve_app_update_plan,
+};
 use archive::{
-    TempStagingDir, encode_lower_hex, inspect_and_extract_alan, is_valid_sha256_hex, sha256_file,
+    TempStagingDir, download_and_verify_archive, inspect_and_extract_alan, is_valid_sha256_hex,
+    sha256_file,
 };
 use ownership::{InstallLock, atomic_install_binary, preflight_ownership, resolve_install_dir};
 use progress::UpdateProgress;
@@ -20,10 +26,8 @@ use semver::{SemVer, current_target_triple, display_tag, normalize_version_str, 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -41,9 +45,6 @@ pub const DEFAULT_BETA_MANIFEST_URL: &str = "https://alanworks.app/beta.json";
 pub const DEFAULT_RELEASE_BASE_URL: &str =
     "https://github.com/thinksmart-systems/alan/releases/download";
 const MANIFEST_FETCH_TIMEOUT_SECS: u64 = 15;
-const ARCHIVE_CONNECT_TIMEOUT_SECS: u64 = 30;
-const ARCHIVE_CHUNK_IDLE_TIMEOUT_SECS: u64 = 30;
-const ARCHIVE_MAX_TOTAL_TIMEOUT_SECS: u64 = 900;
 
 /// Supported release distribution channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -101,7 +102,7 @@ pub(crate) fn default_channel() -> String {
 }
 
 /// Arguments for `alan update`.
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, Args)]
 pub struct UpdateArgs {
     /// Subcommand for persisted update configuration (such as `channel`)
     #[command(subcommand)]
@@ -127,6 +128,15 @@ pub struct UpdateArgs {
     /// Override the release manifest URL (`latest.json` or `beta.json`)
     #[arg(long, value_name = "URL")]
     pub manifest_url: Option<String>,
+    /// Require installing or updating `Alan.app` alongside the CLI (macOS app bundle targets)
+    #[arg(long, conflicts_with = "no_app")]
+    pub app: bool,
+    /// Skip installing or updating `Alan.app`
+    #[arg(long, conflicts_with = "app")]
+    pub no_app: bool,
+    /// Override the `Alan.app` parent directory (default: `/Applications` or `~/Applications`)
+    #[arg(long, value_name = "DIR")]
+    pub app_dir: Option<PathBuf>,
     /// Suppress routine human-readable status output
     #[arg(short, long)]
     pub quiet: bool,
@@ -163,6 +173,9 @@ pub struct ReleaseManifest {
     pub installer_url: Option<String>,
     /// Per-target release artifacts keyed by Rust target triple.
     pub targets: BTreeMap<String, TargetArtifact>,
+    /// Optional per-target macOS `Alan.app` desktop bundle archives keyed by target triple.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub apps: BTreeMap<String, TargetArtifact>,
 }
 
 /// One target-specific release archive entry inside `latest.json`.
@@ -184,6 +197,9 @@ pub struct TargetArtifact {
     /// Whether the artifact binary is notarized.
     #[serde(default)]
     pub notarized: bool,
+    /// Optional macOS `Alan.app` desktop bundle archive for this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<Box<TargetArtifact>>,
 }
 
 /// Structured status output emitted for `alan update --json` and internal inspection.
@@ -240,6 +256,30 @@ pub struct UpdateReport {
     /// Legacy files retired while replacing an owned installation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_legacy: Vec<String>,
+    /// Whether the standalone CLI executable itself was replaced (`false` when only `Alan.app` changed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_updated: Option<bool>,
+    /// Companion `Alan.app` archive filename when available for this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_asset: Option<String>,
+    /// Companion `Alan.app` download URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_download_url: Option<String>,
+    /// Expected companion `Alan.app` archive SHA-256 digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_sha256: Option<String>,
+    /// Target `Alan.app` bundle path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_path: Option<String>,
+    /// Previously installed `Alan.app` bundle version, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_current_version: Option<String>,
+    /// Whether an `Alan.app` install/update is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_update_available: Option<bool>,
+    /// Whether `Alan.app` was installed or updated during this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_updated: Option<bool>,
 }
 
 /// Execute `alan update`.
@@ -547,8 +587,39 @@ pub async fn run_with_options_and_configured_channel(
         target_artifact.asset.clone()
     };
 
+    let env_app_dir = std::env::var("ALAN_APP_DIR").ok();
+    let env_no_app = std::env::var("ALAN_NO_APP").ok().as_deref() == Some("1");
+    let no_app = args.no_app || (!args.app && env_no_app);
+    let enclosing_app = args
+        .install_dir
+        .is_none()
+        .then(|| detect_enclosing_app_bundle(current_exe))
+        .flatten();
+    let manifest_app_artifact = manifest
+        .apps
+        .get(target_triple)
+        .or(target_artifact.app.as_deref());
+    let app_plan = resolve_app_update_plan(
+        manifest_app_artifact,
+        &manifest.version,
+        target_triple,
+        args.app,
+        no_app,
+        args.version.is_some(),
+        args.app_dir.as_deref(),
+        env_app_dir.as_deref(),
+        enclosing_app.as_deref(),
+        home_dir,
+        args.force,
+        is_channel_switch,
+    )?;
+
+    let cli_needs_update = !is_same || is_channel_switch || args.force;
+    let app_needs_install = app_plan.as_ref().is_some_and(|p| p.needs_install);
+    let any_update_available = is_newer || app_needs_install;
+
     if args.check {
-        let status = if is_newer {
+        let status = if is_newer || (is_same && app_needs_install) {
             "update_available"
         } else if is_channel_switch {
             "channel_switch"
@@ -558,113 +629,220 @@ pub async fn run_with_options_and_configured_channel(
             "downgrade_selected"
         };
         let existing_sha = existing_regular_file_sha256(&installed_binary);
-        return Ok(UpdateReport {
-            status: status.to_string(),
-            channel: manifest_channel.as_str().to_string(),
+        return Ok(build_update_report(
+            status,
+            &manifest_channel,
             previous_channel,
-            current_version: current_version.to_string(),
-            target_version: manifest.version,
-            tag: manifest.tag,
-            target: target_triple.to_string(),
-            update_available: is_newer,
-            updated: false,
-            checked_only: true,
-            install_dir: install_dir.display().to_string(),
-            installed_binary: installed_binary.display().to_string(),
-            manifest_url,
+            current_version,
+            &manifest,
+            target_triple,
+            any_update_available,
+            false,
+            true,
+            &install_dir,
+            &installed_binary,
+            &manifest_url,
             asset,
-            download_url: target_artifact.url.clone(),
+            target_artifact,
             archive_sha256,
-            binary_sha256: existing_sha,
-            release_url: manifest.release_url,
-            notes_url: manifest.notes_url,
-            signed: target_artifact.signed,
-            notarized: target_artifact.notarized,
-            forced: args.force,
-            retired_legacy: Vec::new(),
-        });
+            existing_sha,
+            args.force,
+            Vec::new(),
+            None,
+            app_plan.as_ref(),
+            None,
+        ));
     }
 
-    if is_same && !is_channel_switch && !args.force {
+    if !cli_needs_update && !app_needs_install {
         let existing_sha = existing_regular_file_sha256(&installed_binary);
-        return Ok(UpdateReport {
-            status: "up_to_date".to_string(),
-            channel: manifest_channel.as_str().to_string(),
-            previous_channel: None,
-            current_version: current_version.to_string(),
-            target_version: manifest.version,
-            tag: manifest.tag,
-            target: target_triple.to_string(),
-            update_available: false,
-            updated: false,
-            checked_only: false,
-            install_dir: install_dir.display().to_string(),
-            installed_binary: installed_binary.display().to_string(),
-            manifest_url,
+        return Ok(build_update_report(
+            "up_to_date",
+            &manifest_channel,
+            None,
+            current_version,
+            &manifest,
+            target_triple,
+            false,
+            false,
+            false,
+            &install_dir,
+            &installed_binary,
+            &manifest_url,
             asset,
-            download_url: target_artifact.url.clone(),
+            target_artifact,
             archive_sha256,
-            binary_sha256: existing_sha,
-            release_url: manifest.release_url,
-            notes_url: manifest.notes_url,
-            signed: target_artifact.signed,
-            notarized: target_artifact.notarized,
-            forced: false,
-            retired_legacy: Vec::new(),
-        });
+            existing_sha,
+            false,
+            Vec::new(),
+            None,
+            app_plan.as_ref(),
+            app_plan.as_ref().map(|_| false),
+        ));
     }
-
-    let _lock = InstallLock::acquire(&install_dir)?;
-    let preflight = preflight_ownership(&install_dir, args.force)?;
 
     let staging = TempStagingDir::new()?;
-    let archive_path = staging.path().join(&asset);
-    if let Err(err) = download_and_verify_archive(
-        &client,
-        &target_artifact.url,
-        &asset,
-        &archive_sha256,
-        target_artifact.size,
-        &archive_path,
-        &mut progress,
-    )
-    .await
-    {
-        progress.finish_on_error();
-        return Err(err);
-    }
+    let (new_binary_sha256, retired_legacy, cli_updated) =
+        if cli_needs_update && enclosing_app.is_none() {
+            let _lock = InstallLock::acquire(&install_dir)?;
+            let preflight = preflight_ownership(&install_dir, args.force)?;
+            let archive_path = staging.path().join(&asset);
+            if let Err(err) = download_and_verify_archive(
+                &client,
+                &target_artifact.url,
+                &asset,
+                &archive_sha256,
+                target_artifact.size,
+                &archive_path,
+                &mut progress,
+            )
+            .await
+            {
+                progress.finish_on_error();
+                return Err(err);
+            }
+            progress.stage("Verifying archive and extracting...");
+            let extracted_bin = inspect_and_extract_alan(&archive_path, staging.path())?;
+            progress.stage(&format!("Installing into {}...", install_dir.display()));
+            let (sha, retired) = atomic_install_binary(&install_dir, &extracted_bin, &preflight)?;
+            (Some(sha), retired, true)
+        } else {
+            (
+                existing_regular_file_sha256(&installed_binary),
+                Vec::new(),
+                false,
+            )
+        };
 
-    progress.stage("Verifying archive and extracting...");
-    let extracted_bin = inspect_and_extract_alan(&archive_path, staging.path())?;
-    progress.stage(&format!("Installing into {}...", install_dir.display()));
-    let (new_binary_sha256, retired_legacy) =
-        atomic_install_binary(&install_dir, &extracted_bin, &preflight)?;
+    let app_updated = if let Some(plan) = app_plan.as_ref() {
+        if plan.needs_install {
+            let app_zip_path = staging.path().join(&plan.asset);
+            if let Err(err) = download_and_verify_archive(
+                &client,
+                &plan.download_url,
+                &plan.asset,
+                &plan.sha256,
+                plan.size,
+                &app_zip_path,
+                &mut progress,
+            )
+            .await
+            {
+                progress.finish_on_error();
+                return Err(err);
+            }
+            progress.stage("Verifying Alan.app bundle...");
+            let staged_app = inspect_and_extract_app_zip(
+                &app_zip_path,
+                staging.path(),
+                &manifest.version,
+                plan.verify_codesign,
+            )?;
+            progress.stage(&format!(
+                "Installing Alan.app into {}...",
+                plan.app_dir.display()
+            ));
+            let _ = atomic_install_app_bundle(&plan.app_dir, &staged_app, args.force)?;
+            Some(true)
+        } else {
+            Some(false)
+        }
+    } else {
+        None
+    };
 
-    Ok(UpdateReport {
-        status: "updated".to_string(),
+    let any_updated = cli_updated || app_updated == Some(true);
+    let cli_updated_report = if app_updated == Some(true) {
+        Some(cli_updated || enclosing_app.is_some())
+    } else {
+        None
+    };
+    let final_binary_sha = existing_regular_file_sha256(&installed_binary).or(new_binary_sha256);
+    Ok(build_update_report(
+        "updated",
+        &manifest_channel,
+        previous_channel,
+        current_version,
+        &manifest,
+        target_triple,
+        is_newer || app_needs_install,
+        any_updated,
+        false,
+        &install_dir,
+        &installed_binary,
+        &manifest_url,
+        asset,
+        target_artifact,
+        archive_sha256,
+        final_binary_sha,
+        args.force,
+        retired_legacy,
+        cli_updated_report,
+        app_plan.as_ref(),
+        app_updated,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "centralizes UpdateReport construction across check/up-to-date/update branches"
+)]
+fn build_update_report(
+    status: &str,
+    manifest_channel: &ReleaseChannel,
+    previous_channel: Option<String>,
+    current_version: &str,
+    manifest: &ReleaseManifest,
+    target_triple: &str,
+    update_available: bool,
+    updated: bool,
+    checked_only: bool,
+    install_dir: &Path,
+    installed_binary: &Path,
+    manifest_url: &str,
+    asset: String,
+    target_artifact: &TargetArtifact,
+    archive_sha256: String,
+    binary_sha256: Option<String>,
+    forced: bool,
+    retired_legacy: Vec<String>,
+    cli_updated: Option<bool>,
+    app_plan: Option<&AppUpdatePlan>,
+    app_updated: Option<bool>,
+) -> UpdateReport {
+    UpdateReport {
+        status: status.to_string(),
         channel: manifest_channel.as_str().to_string(),
         previous_channel,
         current_version: current_version.to_string(),
-        target_version: manifest.version,
-        tag: manifest.tag,
+        target_version: manifest.version.clone(),
+        tag: manifest.tag.clone(),
         target: target_triple.to_string(),
-        update_available: is_newer,
-        updated: true,
-        checked_only: false,
+        update_available,
+        updated,
+        checked_only,
         install_dir: install_dir.display().to_string(),
         installed_binary: installed_binary.display().to_string(),
-        manifest_url,
+        manifest_url: manifest_url.to_string(),
         asset,
         download_url: target_artifact.url.clone(),
         archive_sha256,
-        binary_sha256: Some(new_binary_sha256),
-        release_url: manifest.release_url,
-        notes_url: manifest.notes_url,
+        binary_sha256,
+        release_url: manifest.release_url.clone(),
+        notes_url: manifest.notes_url.clone(),
         signed: target_artifact.signed,
         notarized: target_artifact.notarized,
-        forced: args.force,
+        forced,
         retired_legacy,
-    })
+        cli_updated,
+        app_asset: app_plan.map(|p| p.asset.clone()),
+        app_download_url: app_plan.map(|p| p.download_url.clone()),
+        app_sha256: app_plan.map(|p| p.sha256.clone()),
+        app_path: app_plan.map(|p| p.app_path.display().to_string()),
+        app_current_version: app_plan.and_then(|p| p.current_version.clone()),
+        app_update_available: app_plan.map(|p| p.needs_install),
+        app_updated,
+    }
 }
 
 pub(crate) fn validate_manifest_metadata(
@@ -786,109 +964,16 @@ async fn fetch_and_validate_manifest(
         "release manifest target `{target_triple}` has invalid sha256 digest `{}`",
         artifact.sha256
     );
-
-    Ok(manifest)
-}
-
-async fn download_and_verify_archive(
-    client: &reqwest::Client,
-    download_url: &str,
-    asset: &str,
-    expected_sha256: &str,
-    expected_size: u64,
-    archive_path: &Path,
-    progress: &mut UpdateProgress,
-) -> Result<()> {
-    let mut response = tokio::time::timeout(
-        Duration::from_secs(ARCHIVE_CONNECT_TIMEOUT_SECS),
-        client.get(download_url).send(),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "timed out after {ARCHIVE_CONNECT_TIMEOUT_SECS}s connecting to `{download_url}`"
-        )
-    })?
-    .with_context(|| format!("download release archive from `{download_url}`"))?
-    .error_for_status()
-    .with_context(|| format!("release archive download failed for `{download_url}`"))?;
-
-    let total_bytes = if expected_size > 0 {
-        Some(expected_size)
-    } else {
-        response.content_length()
-    };
-    progress.start_download(asset, total_bytes);
-
-    let file = std::fs::File::create(archive_path)
-        .with_context(|| format!("create staging archive `{}`", archive_path.display()))?;
-    let mut writer = BufWriter::new(file);
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(ARCHIVE_MAX_TOTAL_TIMEOUT_SECS);
-    let idle_limit = Duration::from_secs(ARCHIVE_CHUNK_IDLE_TIMEOUT_SECS);
-
-    loop {
-        let now = tokio::time::Instant::now();
-        let Some(remaining) = deadline.checked_duration_since(now) else {
-            bail!(
-                "download of `{download_url}` exceeded {ARCHIVE_MAX_TOTAL_TIMEOUT_SECS}s overall timeout"
-            );
-        };
-        let chunk_timeout = remaining.min(idle_limit);
-        let chunk = match tokio::time::timeout(chunk_timeout, response.chunk()).await {
-            Ok(Ok(Some(chunk))) => chunk,
-            Ok(Ok(None)) => break,
-            Ok(Err(err)) => {
-                return Err(err)
-                    .with_context(|| format!("stream release archive body from `{download_url}`"));
-            }
-            Err(_) => {
-                if remaining <= idle_limit {
-                    bail!(
-                        "download of `{download_url}` exceeded {ARCHIVE_MAX_TOTAL_TIMEOUT_SECS}s overall timeout"
-                    );
-                }
-                bail!(
-                    "download of `{download_url}` stalled (no data received for {ARCHIVE_CHUNK_IDLE_TIMEOUT_SECS}s)"
-                );
-            }
-        };
-
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if expected_size > 0 && downloaded > expected_size {
-            bail!(
-                "downloaded archive size mismatch for `{download_url}` (expected {expected_size} bytes, got more than {downloaded} bytes)"
-            );
-        }
-        writer
-            .write_all(&chunk)
-            .with_context(|| format!("write staged archive `{}`", archive_path.display()))?;
-        hasher.update(&chunk);
-        progress.advance_download(asset, downloaded, total_bytes);
-    }
-
-    writer
-        .flush()
-        .with_context(|| format!("flush staged archive `{}`", archive_path.display()))?;
-    drop(writer);
-    progress.finish_download(asset, downloaded, total_bytes);
-
-    if expected_size > 0 {
+    if let Some(app_artifact) = manifest.apps.get(target_triple).or(artifact.app.as_deref()) {
+        validate_http_url("target app bundle download URL", &app_artifact.url)?;
         ensure!(
-            downloaded == expected_size,
-            "downloaded archive size mismatch for `{download_url}` (expected {expected_size} bytes, got {downloaded} bytes)"
+            is_valid_sha256_hex(&app_artifact.sha256),
+            "release manifest target `{target_triple}` app has invalid sha256 digest `{}`",
+            app_artifact.sha256
         );
     }
 
-    let actual_sha256 = encode_lower_hex(&hasher.finalize());
-    ensure!(
-        actual_sha256 == expected_sha256,
-        "SHA-256 checksum mismatch for `{download_url}` (expected {expected_sha256}, got {actual_sha256})"
-    );
-
-    Ok(())
+    Ok(manifest)
 }
 
 fn existing_regular_file_sha256(path: &Path) -> Option<String> {
