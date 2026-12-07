@@ -8,11 +8,13 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 SCRIPT_PATH = SCRIPTS_DIR / "generate-release-manifest.py"
@@ -538,6 +540,127 @@ class ReleaseManifestTests(unittest.TestCase):
                 version="0.1.6",
                 tag="beta",
                 channel="beta",
+            )
+
+    def make_app_zip(
+        self,
+        dest: Path,
+        *,
+        version: str,
+        bundle_id: str = "systems.thinksmart.alan",
+        include_gui: bool = True,
+        include_cli: bool = True,
+        include_plist: bool = True,
+        extra_entry: tuple[str, bytes] | None = None,
+        symlink_entry: tuple[str, str] | None = None,
+    ) -> tuple[str, int]:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        plist_bytes = plistlib.dumps(
+            {
+                "CFBundleIdentifier": bundle_id,
+                "CFBundleShortVersionString": version,
+                "CFBundleExecutable": "Alan",
+            }
+        )
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            if include_gui:
+                zf.writestr("Alan.app/Contents/MacOS/Alan", b"#!/bin/sh\necho gui\n")
+            if include_cli:
+                zf.writestr("Alan.app/Contents/Resources/bin/alan", b"#!/bin/sh\necho cli\n")
+            if include_plist:
+                zf.writestr("Alan.app/Contents/Info.plist", plist_bytes)
+            if extra_entry is not None:
+                zf.writestr(extra_entry[0], extra_entry[1])
+            if symlink_entry is not None:
+                info = zipfile.ZipInfo(symlink_entry[0])
+                info.create_system = 3
+                info.external_attr = (0o120777) << 16
+                zf.writestr(info, symlink_entry[1].encode("utf-8"))
+        raw = dest.read_bytes()
+        return hashlib.sha256(raw).hexdigest(), len(raw)
+
+    def test_app_bundle_manifest_checksums_and_validation(self) -> None:
+        version = "0.2.0"
+        self.populate_all_targets(version=version, with_apple_proofs=True)
+        app_asset = f"Alan-{version}-aarch64-apple-darwin.zip"
+        app_path = self.assets_dir / app_asset
+        app_sha, app_size = self.make_app_zip(app_path, version=version)
+        (self.assets_dir / f"{app_asset}.sha256").write_text(
+            f"{app_sha}  {app_asset}\n", encoding="utf-8"
+        )
+        (self.assets_dir / "notary-app-aarch64-apple-darwin.json").write_text(
+            json.dumps({"id": "app-1", "status": "Accepted"}), encoding="utf-8"
+        )
+
+        manifest, checksums = manifest_mod.build_release_manifest(
+            assets_dir=self.assets_dir,
+            version=version,
+            require_app_targets=("aarch64-apple-darwin",),
+            require_apple_notarized=True,
+            verify_archives=True,
+        )
+        arm64_app = manifest["targets"]["aarch64-apple-darwin"]["app"]
+        self.assertEqual(arm64_app["asset"], app_asset)
+        self.assertEqual(arm64_app["sha256"], app_sha)
+        self.assertEqual(arm64_app["size"], app_size)
+        self.assertTrue(arm64_app["signed"])
+        self.assertTrue(arm64_app["notarized"])
+        self.assertNotIn("app", manifest["targets"]["x86_64-apple-darwin"])
+        self.assertIn(f"{app_sha}  {app_asset}\n", checksums)
+
+        # Missing notary-app proof fails under require_apple_notarized.
+        (self.assets_dir / "notary-app-aarch64-apple-darwin.json").unlink()
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "must be signed and notarized"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                require_app_targets=("aarch64-apple-darwin",),
+                require_apple_notarized=True,
+                verify_archives=True,
+            )
+
+        # Traversal or escaping symlinks fail verify_archives.
+        (self.assets_dir / f"{app_asset}.sha256").unlink()
+        self.make_app_zip(
+            app_path,
+            version=version,
+            extra_entry=("../escape", b"bad"),
+        )
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "Unsafe archive entry"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                verify_archives=True,
+            )
+
+        self.make_app_zip(
+            app_path,
+            version=version,
+            symlink_entry=("Alan.app/Contents/MacOS/link", "../../../etc/passwd"),
+        )
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "escapes Alan.app/"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                verify_archives=True,
+            )
+
+        # Mismatched Info.plist version fails verify_archives.
+        self.make_app_zip(app_path, version="9.9.9")
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "CFBundleShortVersionString"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                verify_archives=True,
+            )
+
+        # Missing required app zip fails cleanly.
+        app_path.unlink()
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "Missing required app bundle"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                require_app_targets=("aarch64-apple-darwin",),
             )
 
 

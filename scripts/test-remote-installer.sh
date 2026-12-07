@@ -540,4 +540,164 @@ PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
 [[ "$("$AWK_BETA_BIN/alan" --version)" == "alan $BETA_VERSION" ]] \
     || fail "POSIX awk fallback failed on minified beta.json"
 
-printf 'Remote installer checks passed (15 scenarios).\n'
+# 16. Alan.app companion bundle installation, --no-app, bad sha256, traversal, and POSIX awk fallback
+build_stub_app_zip() {
+    local version="$1"
+    local out_zip="$2"
+    local extra_entry="${3:-}"
+    python3 - "$version" "$out_zip" "$extra_entry" <<'PY'
+import sys, zipfile
+version, out_zip, extra = sys.argv[1], sys.argv[2], sys.argv[3]
+plist = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<plist version="1.0"><dict>\n'
+    '  <key>CFBundleIdentifier</key><string>systems.thinksmart.alan</string>\n'
+    f'  <key>CFBundleShortVersionString</key><string>{version}</string>\n'
+    '</dict></plist>\n'
+).encode("utf-8")
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for rel, data, mode in [
+        ("Alan.app/Contents/MacOS/Alan", b"#!/bin/sh\necho gui\n", 0o100755),
+        ("Alan.app/Contents/Resources/bin/alan", b"#!/bin/sh\necho cli\n", 0o100755),
+        ("Alan.app/Contents/Info.plist", plist, 0o100644),
+    ]:
+        info = zipfile.ZipInfo(rel)
+        info.external_attr = mode << 16
+        zf.writestr(info, data)
+    if extra:
+        zf.writestr(extra, b"bad")
+PY
+}
+
+APP_TEST_DIR="$TEST_ROOT/app-dir"
+APP_BIN_DIR="$TEST_ROOT/app-cli-bin"
+mkdir -p "$HTTP_ROOT/app-assets"
+for t in "${TARGETS[@]}"; do
+    APP_ZIP_NAME="Alan-0.2.0-${t}.zip"
+    build_stub_app_zip "0.2.0" "$HTTP_ROOT/app-assets/$APP_ZIP_NAME"
+done
+build_stub_app_zip "0.2.0" "$HTTP_ROOT/app-assets/Alan-0.2.0-badzip.zip" "../escape"
+
+python3 - "$BASE_URL" "$HTTP_ROOT/releases/download/v0.2.0" "$HTTP_ROOT/app-assets" "$HTTP_ROOT" <<'PY'
+import hashlib, json, os, sys
+base_url, cli_dir, app_dir, out_root = sys.argv[1:]
+targets = {}
+bad_sha_targets = {}
+bad_zip_targets = {}
+for t in [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]:
+    cli_name = f"alan-0.2.0-{t}.tar.gz"
+    cli_data = open(os.path.join(cli_dir, cli_name), "rb").read()
+    app_name = f"Alan-0.2.0-{t}.zip"
+    app_data = open(os.path.join(app_dir, app_name), "rb").read()
+    bad_data = open(os.path.join(app_dir, "Alan-0.2.0-badzip.zip"), "rb").read()
+    entry = {
+        "asset": cli_name,
+        "url": f"{base_url}/releases/download/v0.2.0/{cli_name}",
+        "sha256": hashlib.sha256(cli_data).hexdigest(),
+        "size": len(cli_data),
+        "signed": False,
+        "notarized": False,
+        "app": {
+            "asset": app_name,
+            "url": f"{base_url}/app-assets/{app_name}",
+            "sha256": hashlib.sha256(app_data).hexdigest(),
+            "size": len(app_data),
+            "signed": False,
+            "notarized": False,
+        },
+    }
+    targets[t] = entry
+    bad_sha = json.loads(json.dumps(entry))
+    bad_sha["app"]["sha256"] = "0" * 64
+    bad_sha_targets[t] = bad_sha
+    bad_zip = json.loads(json.dumps(entry))
+    bad_zip["app"]["url"] = f"{base_url}/app-assets/Alan-0.2.0-badzip.zip"
+    bad_zip["app"]["sha256"] = hashlib.sha256(bad_data).hexdigest()
+    bad_zip_targets[t] = bad_zip
+
+for fname, tgt_map, compact in [
+    ("latest-with-app.json", targets, False),
+    ("latest-with-app-min.json", targets, True),
+    ("latest-app-bad-sha.json", bad_sha_targets, False),
+    ("latest-app-bad-zip.json", bad_zip_targets, False),
+]:
+    payload = {
+        "schema_version": 1,
+        "product": "alan",
+        "channel": "stable",
+        "version": "0.2.0",
+        "tag": "v0.2.0",
+        "targets": tgt_map,
+    }
+    with open(os.path.join(out_root, fname), "w", encoding="utf-8") as f:
+        if compact:
+            json.dump(payload, f, separators=(",", ":"))
+        else:
+            json.dump(payload, f, indent=2)
+PY
+
+# --no-app skips Alan.app even when present
+HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-with-app.json" \
+    --install-dir "$APP_BIN_DIR" \
+    --app-dir "$APP_TEST_DIR" \
+    --no-app \
+    --no-modify-path >/dev/null
+[[ -x "$APP_BIN_DIR/alan" ]] || fail "--no-app did not install CLI"
+[[ ! -e "$APP_TEST_DIR/Alan.app" ]] || fail "--no-app unexpectedly installed Alan.app"
+
+# Default install with app manifest installs BOTH CLI and Alan.app
+HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-with-app.json" \
+    --install-dir "$APP_BIN_DIR" \
+    --app-dir "$APP_TEST_DIR" \
+    --no-modify-path >"$TEST_ROOT/app-install.out"
+[[ -x "$APP_TEST_DIR/Alan.app/Contents/MacOS/Alan" ]] || fail "Alan.app GUI binary missing"
+[[ -x "$APP_TEST_DIR/Alan.app/Contents/Resources/bin/alan" ]] || fail "Alan.app bundled CLI missing"
+grep -Fq "Installed Alan.app 0.2.0" "$TEST_ROOT/app-install.out" \
+    || fail "missing Alan.app install message"
+
+# Bad app SHA-256 fails closed without disturbing existing Alan.app
+if HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-app-bad-sha.json" \
+    --install-dir "$APP_BIN_DIR" \
+    --app-dir "$APP_TEST_DIR" \
+    --no-modify-path >/dev/null 2>"$TEST_ROOT/app-badsha.err"; then
+    fail "installer accepted bad app SHA-256"
+fi
+grep -Fq "SHA-256 checksum mismatch" "$TEST_ROOT/app-badsha.err" \
+    || fail "missing app SHA-256 mismatch error"
+[[ -x "$APP_TEST_DIR/Alan.app/Contents/MacOS/Alan" ]] || fail "bad app SHA clobbered Alan.app"
+
+# Unsafe app zip traversal fails closed without disturbing existing Alan.app
+if HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-app-bad-zip.json" \
+    --install-dir "$APP_BIN_DIR" \
+    --app-dir "$APP_TEST_DIR" \
+    --no-modify-path >/dev/null 2>"$TEST_ROOT/app-badzip.err"; then
+    fail "installer accepted unsafe app zip traversal"
+fi
+[[ -x "$APP_TEST_DIR/Alan.app/Contents/MacOS/Alan" ]] || fail "bad app zip clobbered Alan.app"
+
+# Pure-POSIX awk JSON fallback installs Alan.app from minified manifest
+for cmd in unzip ditto codesign find readlink; do
+    if resolved="$(command -v "$cmd" 2>/dev/null)"; then
+        ln -sf "$resolved" "$POSIX_TOOLS/$cmd"
+    fi
+done
+AWK_APP_DIR="$TEST_ROOT/awk-app-dir"
+AWK_APP_BIN="$TEST_ROOT/awk-app-bin"
+PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-with-app-min.json" \
+    --install-dir "$AWK_APP_BIN" \
+    --app-dir "$AWK_APP_DIR" \
+    --no-modify-path >/dev/null
+[[ -x "$AWK_APP_DIR/Alan.app/Contents/MacOS/Alan" ]] \
+    || fail "POSIX awk fallback failed to install Alan.app"
+
+printf 'Remote installer checks passed (19 scenarios).\n'

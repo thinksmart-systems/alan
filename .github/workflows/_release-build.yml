@@ -404,6 +404,7 @@ jobs:
             --tag "$TAG" \
             --channel "$CHANNEL" \
             --repo "$REPO" \
+            --require-app-targets aarch64-apple-darwin \
             --verify-archives \
             "${extra_flags[@]}"
           (cd release-assets && sha256sum -c checksums.txt)

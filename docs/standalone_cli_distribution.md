@@ -45,8 +45,10 @@ Installer flags and environment variables:
 - `--version <VER_OR_TAG>` (`ALAN_VERSION`): install a specific version (`0.1.0` or `v0.1.0`).
 - `--channel <stable|beta>` (`ALAN_CHANNEL`): select release channel (default `stable`; `beta` selects `https://alanworks.app/beta.json`).
 - `--install-dir <DIR>` (`ALAN_INSTALL_DIR`): override destination directory (default `~/.local/bin`).
+- `--app` / `--no-app` (`ALAN_NO_APP=1`): control macOS `Alan.app` installation (`install.sh` / `alan update` install `Alan.app` automatically on macOS when the release manifest publishes `targets.<triple>.app`; pass `--no-app` or `ALAN_NO_APP=1` for CLI-only, or `--app` to require the bundle).
+- `--app-dir <DIR>` (`ALAN_APP_DIR`): override macOS `Alan.app` installation directory (default `/Applications`, falling back to `~/Applications` when `/Applications` is not writable).
 - `--manifest-url <URL>` (`ALAN_MANIFEST_URL`): override release manifest URL (`latest.json` or `beta.json`).
-- `--force` (`ALAN_INSTALL_FORCE=1`): overwrite an existing unowned or modified `$INSTALL_DIR/alan`.
+- `--force` (`ALAN_INSTALL_FORCE=1`): overwrite an existing unowned or modified `$INSTALL_DIR/alan` (or unowned `Alan.app`).
 - `--dry-run`: validate platform, manifest, and ownership preflight without writing to disk.
 - `--no-modify-path` (`ALAN_NO_MODIFY_PATH=1`): skip adding `$INSTALL_DIR` to shell startup files.
 - `ALAN_RELEASE_BASE_URL`: override release download base URL for `--version` installs.
@@ -66,6 +68,8 @@ alan update channel stable      # save `stable` preference for the next `alan up
 alan update --channel beta      # one-shot override to install rolling beta builds from main
 alan update --channel stable    # one-shot override to switch back from beta to stable releases
 alan update --version 0.1.0     # target a specific release (--force to downgrade)
+alan update --no-app            # skip updating/installing Alan.app on macOS
+alan update --app-dir ~/Applications # override Alan.app install directory on macOS
 ```
 
 Channel and endpoint precedence is:
@@ -133,7 +137,15 @@ and per-archive `.sha256` files:
       "sha256": "<64-hex>",
       "size": 12345678,
       "signed": true,
-      "notarized": true
+      "notarized": true,
+      "app": {
+        "asset": "Alan-0.1.0-aarch64-apple-darwin.zip",
+        "url": "https://github.com/thinksmart-systems/alan/releases/download/v0.1.0/Alan-0.1.0-aarch64-apple-darwin.zip",
+        "sha256": "<64-hex>",
+        "size": 23456789,
+        "signed": true,
+        "notarized": true
+      }
     }
   }
 }
@@ -141,7 +153,11 @@ and per-archive `.sha256` files:
 
 Each release tarball `alan-<version>-<target>.tar.gz` contains `./alan` and
 `./manifest.json` (`"binaries": ["alan"]`), with no separate `alan-dev` or
-`alan-os-host` executables.
+`alan-os-host` executables. On macOS targets where the GUI bundle is published,
+`targets.<triple>.app` references the signed, notarized `Alan-<version>-<target>.zip`
+archive containing `Alan.app`; both `scripts/install.sh` and `alan update` install
+or update `Alan.app` alongside `~/.local/bin/alan` (into `/Applications/Alan.app`
+or `~/Applications/Alan.app`, unless `--no-app` or `ALAN_NO_APP=1` is set).
 
 ## Local source build (developer workflow)
 
@@ -251,6 +267,7 @@ installer (`latest.json`, SHA-256 verification, `.alan-cli-manifest` ownership,
 `--force`, `--dry-run`) and the local source-build installer, safe legacy
 upgrade, and CLI-only archive. Each ordinary invocation owns its foreground
 instance; selecting durable work for recovery is explicit and does not happen on
-ordinary startup. `Alan.app`, Sparkle, appcast, cask, and embedded-CLI workflows
-are retired. Desktop source has been removed; macOS credentials, Host Mounts
-and sandboxing remain owned by Rust runtime adapters.
+ordinary startup. Legacy Sparkle, appcast, and Homebrew cask workflows remain
+retired, while the current macOS `Alan.app` companion bundle is distributed via
+`targets.<triple>.app` in `latest.json` / `beta.json`; macOS credentials,
+Host Mounts, and sandboxing remain owned by Rust runtime adapters.

@@ -214,6 +214,9 @@ fn update_subcommand_parses_all_flags_cleanly() {
         "--manifest-url",
         "http://127.0.0.1:8080/latest.json",
         "--quiet",
+        "--app",
+        "--app-dir",
+        "/tmp/alan-apps",
     ])
     .unwrap();
     match parsed.command {
@@ -230,10 +233,17 @@ fn update_subcommand_parses_all_flags_cleanly() {
                 args.manifest_url.as_deref(),
                 Some("http://127.0.0.1:8080/latest.json")
             );
+            assert!(args.app);
+            assert!(!args.no_app);
+            assert_eq!(
+                args.app_dir.as_deref(),
+                Some(std::path::Path::new("/tmp/alan-apps"))
+            );
             assert!(args.quiet);
         }
         _ => panic!("expected Commands::Update"),
     }
+    assert!(Cli::try_parse_from(["alan", "update", "--app", "--no-app"]).is_err());
     assert!(!parsed.json);
 }
 

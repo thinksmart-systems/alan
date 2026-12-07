@@ -574,6 +574,7 @@ async fn beta_binary_avoids_loop_reinstall_and_allows_explicit_switch_back_to_st
             install_dir: Some(install_dir.clone()),
             manifest_url: Some(manifest_server.url("/beta-same.json")),
             quiet: true,
+            ..Default::default()
         },
         current_beta,
         ReleaseChannel::Beta,
@@ -605,6 +606,7 @@ async fn beta_binary_avoids_loop_reinstall_and_allows_explicit_switch_back_to_st
             install_dir: Some(install_dir.clone()),
             manifest_url: Some(manifest_server.url("/beta-older.json")),
             quiet: true,
+            ..Default::default()
         },
         current_beta,
         ReleaseChannel::Beta,
@@ -634,6 +636,7 @@ async fn beta_binary_avoids_loop_reinstall_and_allows_explicit_switch_back_to_st
             install_dir: Some(install_dir.clone()),
             manifest_url: Some(manifest_server.url("/latest.json")),
             quiet: true,
+            ..Default::default()
         },
         current_beta,
         ReleaseChannel::Beta,
@@ -665,6 +668,7 @@ async fn beta_binary_avoids_loop_reinstall_and_allows_explicit_switch_back_to_st
             install_dir: Some(install_dir.clone()),
             manifest_url: Some(manifest_server.url("/latest.json")),
             quiet: true,
+            ..Default::default()
         },
         current_beta,
         ReleaseChannel::Beta,
@@ -744,6 +748,7 @@ async fn beta_binary_avoids_loop_reinstall_and_allows_explicit_switch_back_to_st
             install_dir: Some(install_dir.clone()),
             manifest_url: Some(manifest_server.url("/latest.json")),
             quiet: true,
+            ..Default::default()
         },
         current_beta,
         ReleaseChannel::Beta,

@@ -26,6 +26,12 @@ fi
 
 REQUESTED_VERSION="${ALAN_VERSION:-}"
 INSTALL_DIR="${ALAN_INSTALL_DIR:-}"
+APP_DIR="${ALAN_APP_DIR:-}"
+FORCE_APP=0
+NO_APP=0
+if [ "${ALAN_NO_APP:-0}" = "1" ]; then
+    NO_APP=1
+fi
 FORCE=0
 if [ "${ALAN_INSTALL_FORCE:-0}" = "1" ]; then
     FORCE=1
@@ -39,6 +45,9 @@ fi
 STAGE_DIR=""
 INSTALL_LOCK=""
 LOCK_ACQUIRED=0
+APP_LOCK=""
+APP_LOCK_ACQUIRED=0
+APP_STAGE_DIR=""
 KEEP_STAGE=0
 NEW_DIGEST=""
 
@@ -64,9 +73,12 @@ Install the standalone Alan CLI (`alan`) from verified release artifacts.
 Options:
   --version <VER_OR_TAG>   Install a specific version (e.g. 0.1.0 or v0.1.0)
   --channel <CHANNEL>      Select release channel: stable or beta (default: stable)
-  --install-dir <DIR>      Target directory (default: ~/.local/bin)
+  --install-dir <DIR>      Target CLI directory (default: ~/.local/bin)
+  --app-dir <DIR>          Target Alan.app directory (default: /Applications or ~/Applications)
+  --app                    Require installing Alan.app when available in manifest
+  --no-app                 Skip installing Alan.app
   --manifest-url <URL>     Override release manifest URL
-  --force                  Overwrite an unowned or modified existing `alan` binary
+  --force                  Overwrite an unowned or modified existing binary or app bundle
   --dry-run                Validate target and manifest without changing the filesystem
   --no-modify-path         Do not add the install directory to shell startup files
   -h, --help               Show this help message
@@ -75,6 +87,8 @@ Environment variables:
   ALAN_VERSION             Same as --version
   ALAN_CHANNEL             Same as --channel (stable or beta; beta uses https://alanworks.app/beta.json)
   ALAN_INSTALL_DIR         Same as --install-dir
+  ALAN_APP_DIR             Same as --app-dir
+  ALAN_NO_APP=1            Same as --no-app
   ALAN_MANIFEST_URL        Same as --manifest-url (default: https://alanworks.app/latest.json)
   ALAN_RELEASE_BASE_URL    Release download base URL for --version lookups
   ALAN_INSTALL_FORCE=1     Same as --force
@@ -121,6 +135,26 @@ parse_args() {
             --install-dir=*)
                 INSTALL_DIR="${1#--install-dir=}"
                 [ -n "$INSTALL_DIR" ] || fail "--install-dir requires a non-empty value"
+                shift
+                ;;
+            --app-dir)
+                [ "$#" -ge 2 ] || fail "--app-dir requires a value"
+                APP_DIR="$2"
+                shift 2
+                ;;
+            --app-dir=*)
+                APP_DIR="${1#--app-dir=}"
+                [ -n "$APP_DIR" ] || fail "--app-dir requires a non-empty value"
+                shift
+                ;;
+            --app)
+                FORCE_APP=1
+                NO_APP=0
+                shift
+                ;;
+            --no-app)
+                NO_APP=1
+                FORCE_APP=0
                 shift
                 ;;
             --manifest-url)
@@ -181,8 +215,14 @@ cleanup() {
     if [ "$KEEP_STAGE" != "1" ] && [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
         rm -rf "$STAGE_DIR"
     fi
+    if [ -n "$APP_STAGE_DIR" ] && [ -d "$APP_STAGE_DIR" ]; then
+        rm -rf "$APP_STAGE_DIR"
+    fi
     if [ "$LOCK_ACQUIRED" = "1" ] && [ -n "$INSTALL_LOCK" ] && [ -d "$INSTALL_LOCK" ]; then
         rmdir "$INSTALL_LOCK" 2>/dev/null || true
+    fi
+    if [ "$APP_LOCK_ACQUIRED" = "1" ] && [ -n "$APP_LOCK" ] && [ -d "$APP_LOCK" ]; then
+        rmdir "$APP_LOCK" 2>/dev/null || true
     fi
 }
 
@@ -361,7 +401,7 @@ normalize_version() {
 }
 
 # Extract fields from latest.json/beta.json using python3, jq, or pure POSIX awk fallback.
-# Prints 9 lines: schema_version, product, version, tag, target_url, target_sha256, signed, notarized, channel.
+# Prints 14 lines: schema_version, product, version, tag, target_url, target_sha256, signed, notarized, channel, app_url, app_sha256, app_asset, app_signed, app_notarized.
 parse_manifest_fields() {
     _pm_file="$1"
     _pm_target="$2"
@@ -394,7 +434,18 @@ sha256 = entry.get("sha256", "")
 signed = "true" if entry.get("signed") is True else "false"
 notarized = "true" if entry.get("notarized") is True else "false"
 
-fields = [str(schema), str(product), str(version), str(tag), str(url), str(sha256), signed, notarized, str(channel)]
+app = entry.get("app") if isinstance(entry.get("app"), dict) else {}
+app_url = app.get("url", "")
+app_sha256 = app.get("sha256", "")
+app_asset = app.get("asset", "")
+app_signed = "true" if app.get("signed") is True else "false"
+app_notarized = "true" if app.get("notarized") is True else "false"
+
+fields = [
+    str(schema), str(product), str(version), str(tag),
+    str(url), str(sha256), signed, notarized, str(channel),
+    str(app_url), str(app_sha256), str(app_asset), app_signed, app_notarized,
+]
 for val in fields:
     if "\n" in val or "\r" in val:
         sys.stderr.write("error: invalid control character in release manifest\n")
@@ -415,7 +466,12 @@ PY
           (.targets[$t].sha256 | clean),
           ((.targets[$t].signed == true) | tostring),
           ((.targets[$t].notarized == true) | tostring),
-          ((.channel // "stable") | clean)
+          ((.channel // "stable") | clean),
+          (.targets[$t].app.url | clean),
+          (.targets[$t].app.sha256 | clean),
+          (.targets[$t].app.asset | clean),
+          ((.targets[$t].app.signed == true) | tostring),
+          ((.targets[$t].app.notarized == true) | tostring)
         ' "$_pm_file"
         return $?
     fi
@@ -563,6 +619,11 @@ PY
         print (kv["targets." target ".signed"] == "true" ? "true" : "false")
         print (kv["targets." target ".notarized"] == "true" ? "true" : "false")
         print (kv["channel"] != "" ? kv["channel"] : "stable")
+        print kv["targets." target ".app.url"]
+        print kv["targets." target ".app.sha256"]
+        print kv["targets." target ".app.asset"]
+        print (kv["targets." target ".app.signed"] == "true" ? "true" : "false")
+        print (kv["targets." target ".app.notarized"] == "true" ? "true" : "false")
     }
     ' "$_pm_file"
 }
@@ -581,6 +642,11 @@ load_manifest_vars() {
     TARGET_SIGNED="$(printf '%s\n' "$_lm_out" | sed -n '7p')"
     TARGET_NOTARIZED="$(printf '%s\n' "$_lm_out" | sed -n '8p')"
     MANIFEST_CHANNEL="$(printf '%s\n' "$_lm_out" | sed -n '9p')"
+    APP_URL="$(printf '%s\n' "$_lm_out" | sed -n '10p')"
+    APP_SHA256="$(printf '%s\n' "$_lm_out" | sed -n '11p' | tr 'A-F' 'a-f')"
+    APP_ASSET="$(printf '%s\n' "$_lm_out" | sed -n '12p')"
+    APP_SIGNED="$(printf '%s\n' "$_lm_out" | sed -n '13p')"
+    APP_NOTARIZED="$(printf '%s\n' "$_lm_out" | sed -n '14p')"
 
     if [ -n "$MANIFEST_SCHEMA" ] && [ "$MANIFEST_SCHEMA" != "1" ]; then
         fail "unsupported release manifest schema_version '$MANIFEST_SCHEMA'"
@@ -675,6 +741,208 @@ resolve_release_artifact() {
     RESOLVED_VERSION="$_req_ver"
     TARGET_SIGNED="false"
     TARGET_NOTARIZED="false"
+    APP_URL=""
+    APP_SHA256=""
+    APP_ASSET=""
+    APP_SIGNED="false"
+    APP_NOTARIZED="false"
+}
+
+resolve_app_dir() {
+    if [ -n "$APP_DIR" ]; then
+        case "$APP_DIR" in
+            /) ;;
+            *) APP_DIR="${APP_DIR%/}" ;;
+        esac
+        return 0
+    fi
+    if [ "$(uname -s 2>/dev/null || printf '')" = "Darwin" ] && [ -d "/Applications" ] && [ -w "/Applications" ]; then
+        APP_DIR="/Applications"
+        return 0
+    fi
+    [ -n "${HOME:-}" ] || fail "HOME is unset; pass --app-dir <DIR>"
+    APP_DIR="${HOME%/}/Applications"
+}
+
+check_extracted_app_symlinks() {
+    _ces_root="$1"
+    _ces_real="$2"
+    _ces_list="$(find "$_ces_root" -type l)"
+    [ -n "$_ces_list" ] || return 0
+    _ces_old_ifs="$IFS"
+    IFS='
+'
+    for _ces_lnk in $_ces_list; do
+        _ces_tgt="$(readlink "$_ces_lnk" 2>/dev/null || printf '')"
+        case "$_ces_tgt" in
+            ""|/*|\\*|*\\*)
+                IFS="$_ces_old_ifs"
+                fail "refusing unsafe symlink in Alan.app: $_ces_lnk -> $_ces_tgt"
+                ;;
+        esac
+        _ces_lnk_dir="${_ces_lnk%/*}"
+        _ces_tgt_dir="${_ces_tgt%/*}"
+        if [ "$_ces_tgt_dir" = "$_ces_tgt" ]; then
+            _ces_tgt_dir="."
+        fi
+        _ces_resolved="$(cd "$_ces_lnk_dir" && cd "$_ces_tgt_dir" 2>/dev/null && pwd -P || printf '')"
+        case "$_ces_resolved" in
+            "$_ces_real"|"$_ces_real"/*) ;;
+            *)
+                IFS="$_ces_old_ifs"
+                fail "refusing escaping symlink in Alan.app: $_ces_lnk -> $_ces_tgt"
+                ;;
+        esac
+    done
+    IFS="$_ces_old_ifs"
+}
+
+validate_and_unpack_app_zip() {
+    _az_zip="$1"
+    _az_unpack="$2"
+
+    command -v unzip >/dev/null 2>&1 || fail "'unzip' is required to inspect Alan.app archive"
+    _az_list="$(unzip -Z1 "$_az_zip")" || fail "failed to inspect Alan.app archive $_az_zip"
+    _az_has_gui=0
+    _az_has_cli=0
+    _az_has_plist=0
+    _az_count=0
+
+    _az_old_ifs="$IFS"
+    IFS='
+'
+    set -f
+    for _az_entry in $_az_list; do
+        _az_count=$((_az_count + 1))
+        case "$_az_entry" in
+            /*|\\*|*\\*)
+                set +f; IFS="$_az_old_ifs"
+                fail "refusing unsafe path in Alan.app archive: $_az_entry"
+                ;;
+            ..|../*|*/../*|*/..)
+                set +f; IFS="$_az_old_ifs"
+                fail "refusing path traversal in Alan.app archive: $_az_entry"
+                ;;
+        esac
+        _az_norm="${_az_entry#./}"
+        _az_norm="${_az_norm%/}"
+        [ -n "$_az_norm" ] || continue
+        case "$_az_norm" in
+            Alan.app|Alan.app/*) ;;
+            *)
+                set +f; IFS="$_az_old_ifs"
+                fail "refusing entry outside Alan.app/: $_az_entry"
+                ;;
+        esac
+        case "$_az_norm" in
+            Alan.app/Contents/MacOS/Alan) _az_has_gui=1 ;;
+            Alan.app/Contents/Resources/bin/alan) _az_has_cli=1 ;;
+            Alan.app/Contents/Info.plist) _az_has_plist=1 ;;
+        esac
+    done
+    set +f
+    IFS="$_az_old_ifs"
+
+    [ "$_az_count" -gt 0 ] || fail "Alan.app archive is empty"
+    if [ "$_az_has_gui" != "1" ] || [ "$_az_has_cli" != "1" ] || [ "$_az_has_plist" != "1" ]; then
+        fail "Alan.app archive missing required bundle contents"
+    fi
+
+    mkdir -p "$_az_unpack"
+    if [ "$(uname -s 2>/dev/null || printf '')" = "Darwin" ] && command -v ditto >/dev/null 2>&1; then
+        ditto -xk "$_az_zip" "$_az_unpack" || fail "ditto failed extracting Alan.app"
+    else
+        unzip -q "$_az_zip" -d "$_az_unpack" || fail "unzip failed extracting Alan.app"
+    fi
+
+    _az_app="$_az_unpack/Alan.app"
+    [ -d "$_az_app" ] && [ ! -L "$_az_app" ] || fail "extracted Alan.app is not a directory"
+    _az_app_real="$(cd "$_az_app" && pwd -P)"
+    check_extracted_app_symlinks "$_az_app" "$_az_app_real"
+    _az_plist_flat="$(tr '\n\r\t' '   ' <"$_az_app/Contents/Info.plist")"
+    case "$_az_plist_flat" in
+        *"<key>CFBundleIdentifier</key>"*"<string>systems.thinksmart.alan</string>"*) ;;
+        *) fail "extracted Alan.app has unexpected CFBundleIdentifier" ;;
+    esac
+    if [ "$(uname -s 2>/dev/null || printf '')" = "Darwin" ] && [ "${APP_SIGNED:-false}" = "true" ]; then
+        command -v codesign >/dev/null 2>&1 || fail "'codesign' is required to verify signed Alan.app"
+        codesign --verify --deep --strict "$_az_app" >/dev/null 2>&1 \
+            || fail "codesign verification failed for extracted Alan.app"
+    fi
+    printf '%s' "$_az_app"
+}
+
+preflight_app_dest() {
+    _pad_dest="$1"
+    [ -e "$_pad_dest" ] || [ -L "$_pad_dest" ] || return 0
+    if [ -L "$_pad_dest" ] || [ ! -d "$_pad_dest" ]; then
+        [ "$FORCE" = "1" ] || fail "refusing to overwrite non-bundle path at $_pad_dest (re-run with --force)"
+        return 0
+    fi
+    if [ ! -f "$_pad_dest/Contents/Info.plist" ]; then
+        [ "$FORCE" = "1" ] || fail "existing $_pad_dest is missing Contents/Info.plist (re-run with --force)"
+        return 0
+    fi
+    _pad_flat="$(tr '\n\r\t' '   ' <"$_pad_dest/Contents/Info.plist")"
+    case "$_pad_flat" in
+        *"<key>CFBundleIdentifier</key>"*"<string>systems.thinksmart.alan</string>"*) ;;
+        *) [ "$FORCE" = "1" ] || fail "existing $_pad_dest is not owned by systems.thinksmart.alan (re-run with --force)" ;;
+    esac
+}
+
+install_app_bundle() {
+    _iab_dl="$1"
+    [ -n "$APP_URL" ] || return 0
+    is_sha256_hex "$APP_SHA256" || fail "release manifest has invalid app sha256"
+
+    resolve_app_dir
+    mkdir -p "$APP_DIR"
+    preflight_app_dest "$APP_DIR/Alan.app"
+
+    APP_LOCK="$APP_DIR/.alan-app-install.lock"
+    mkdir "$APP_LOCK" 2>/dev/null \
+        || fail "app installation lock exists at $APP_LOCK; stop any running installer before recovering"
+    APP_LOCK_ACQUIRED=1
+
+    APP_STAGE_DIR="$(mktemp -d "$APP_DIR/.Alan.app.stage.XXXXXX")"
+    mkdir -p "$APP_STAGE_DIR/dl" "$APP_STAGE_DIR/unpack"
+
+    info "Downloading Alan.app $RESOLVED_VERSION..."
+    _app_zip="$APP_STAGE_DIR/dl/Alan.zip"
+    download_file "$_iab_dl" "$APP_URL" "$_app_zip" \
+        || fail "failed to download Alan.app archive from $APP_URL"
+    _actual_app_sha="$(sha256_file "$_app_zip")"
+    if [ "$_actual_app_sha" != "$APP_SHA256" ]; then
+        fail "SHA-256 checksum mismatch for $_app_zip (expected $APP_SHA256, got $_actual_app_sha)"
+    fi
+    info "Verified Alan.app SHA-256 checksum ($_actual_app_sha)."
+
+    _staged_app="$(validate_and_unpack_app_zip "$_app_zip" "$APP_STAGE_DIR/unpack")"
+    _app_dest="$APP_DIR/Alan.app"
+    _app_pub="$APP_DIR/.Alan.app.staging.$$"
+    _app_bak="$APP_DIR/.Alan.app.backup.$$"
+    rm -rf "$_app_pub" "$_app_bak"
+    if [ "$(uname -s 2>/dev/null || printf '')" = "Darwin" ] && command -v ditto >/dev/null 2>&1; then
+        ditto "$_staged_app" "$_app_pub" || fail "ditto failed staging Alan.app"
+    else
+        cp -R "$_staged_app" "$_app_pub" || fail "failed staging Alan.app"
+    fi
+
+    _had_prior=0
+    if [ -e "$_app_dest" ] || [ -L "$_app_dest" ]; then
+        _had_prior=1
+        mv "$_app_dest" "$_app_bak" || { rm -rf "$_app_pub"; fail "unable to back up existing $_app_dest"; }
+    fi
+    if ! mv "$_app_pub" "$_app_dest"; then
+        [ "$_had_prior" = "0" ] || mv "$_app_bak" "$_app_dest" 2>/dev/null || true
+        rm -rf "$_app_pub"
+        fail "unable to publish $_app_dest"
+    fi
+    rm -rf "$_app_bak" "$APP_STAGE_DIR"
+    APP_STAGE_DIR=""
+    rmdir "$APP_LOCK" 2>/dev/null || true
+    APP_LOCK_ACQUIRED=0
+    INSTALLED_APP_PATH="$_app_dest"
 }
 
 # Match scripts/install-ownership.sh verbatim.
@@ -932,6 +1200,9 @@ main() {
     if [ "$DRY_RUN" = "1" ]; then
         STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/alan-install-dryrun.XXXXXX")"
         resolve_release_artifact "$DOWNLOADER" "$STAGE_DIR" "$TARGET"
+        if [ "$FORCE_APP" = "1" ] && [ -z "$APP_URL" ]; then
+            fail "release manifest has no Alan.app artifact for target $TARGET"
+        fi
         preflight_all_install_paths
         info "[dry-run] Channel:       $CHANNEL"
         info "[dry-run] Target:        $TARGET"
@@ -941,6 +1212,13 @@ main() {
         info "[dry-run] SHA-256:       $ARCHIVE_SHA256"
         info "[dry-run] Install dir:   $INSTALL_DIR"
         info "[dry-run] Manifest file: $INSTALL_DIR/.alan-cli-manifest"
+        if [ "$NO_APP" != "1" ] && [ -n "$APP_URL" ]; then
+            resolve_app_dir
+            preflight_app_dest "$APP_DIR/Alan.app"
+            info "[dry-run] App URL:       $APP_URL"
+            info "[dry-run] App SHA-256:   $APP_SHA256"
+            info "[dry-run] App dir:       $APP_DIR"
+        fi
         if ! path_contains_dir "$INSTALL_DIR" && [ "$NO_MODIFY_PATH" != "1" ]; then
             info "[dry-run] Note: $INSTALL_DIR is not on PATH (would update shell rc unless --no-modify-path)"
         fi
@@ -958,6 +1236,9 @@ main() {
     trap 'handle_signal 143' TERM
 
     resolve_release_artifact "$DOWNLOADER" "$STAGE_DIR/dl" "$TARGET"
+    if [ "$FORCE_APP" = "1" ] && [ -z "$APP_URL" ]; then
+        fail "release manifest has no Alan.app artifact for target $TARGET"
+    fi
 
     info "Downloading Alan $RESOLVED_VERSION ($TARGET)..."
     _archive_path="$STAGE_DIR/dl/alan.tar.gz"
@@ -1011,6 +1292,11 @@ main() {
     mv "$STAGE_DIR/new-manifest" "$INSTALL_DIR/.alan-cli-manifest" \
         || { rollback; fail "unable to publish ownership receipt"; }
 
+    INSTALLED_APP_PATH=""
+    if [ "$NO_APP" != "1" ] && [ -n "$APP_URL" ]; then
+        install_app_bundle "$DOWNLOADER"
+    fi
+
     MODIFIED_RC_FILE=""
     _path_ok=1
     if ! path_contains_dir "$INSTALL_DIR"; then
@@ -1021,6 +1307,9 @@ main() {
 
     info ""
     info "Installed Alan $RESOLVED_VERSION to $INSTALL_DIR/alan."
+    if [ -n "$INSTALLED_APP_PATH" ]; then
+        info "Installed Alan.app $RESOLVED_VERSION to $INSTALLED_APP_PATH."
+    fi
     if [ "${TARGET_SIGNED:-false}" = "true" ] && [ "${TARGET_NOTARIZED:-false}" = "true" ]; then
         info "Release artifact is Apple Developer ID signed and notarized."
     fi

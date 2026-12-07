@@ -101,7 +101,7 @@ pub fn resolve_install_dir(
     canonicalize_with_existing_ancestor(&home.join(".local").join("bin"))
 }
 
-fn canonicalize_with_existing_ancestor(path: &Path) -> Result<PathBuf> {
+pub(super) fn canonicalize_with_existing_ancestor(path: &Path) -> Result<PathBuf> {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return Ok(canonical);
     }
@@ -120,7 +120,7 @@ fn canonicalize_with_existing_ancestor(path: &Path) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-fn ensure_writable_install_dir(install_dir: &Path) -> Result<()> {
+pub(super) fn ensure_writable_install_dir(install_dir: &Path) -> Result<()> {
     match std::fs::metadata(install_dir) {
         Ok(meta) => {
             ensure!(

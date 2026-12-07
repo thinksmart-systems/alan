@@ -1,12 +1,18 @@
 //! Safe SHA-256 verification and `tar` inspection/extraction helpers.
 
+use super::progress::UpdateProgress;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::Read as _;
+use std::io::{BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+
+const ARCHIVE_CONNECT_TIMEOUT_SECS: u64 = 30;
+const ARCHIVE_CHUNK_IDLE_TIMEOUT_SECS: u64 = 30;
+const ARCHIVE_MAX_TOTAL_TIMEOUT_SECS: u64 = 900;
 
 /// RAII temporary directory under `std::env::temp_dir()` removed on drop.
 pub struct TempStagingDir {
@@ -33,7 +39,7 @@ impl Drop for TempStagingDir {
     }
 }
 
-fn create_private_dir(path: &Path) -> Result<()> {
+pub(super) fn create_private_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -204,4 +210,106 @@ pub fn inspect_and_extract_alan(archive_path: &Path, staging_dir: &Path) -> Resu
     }
 
     Ok(extracted_bin)
+}
+
+/// Stream a release archive from `download_url`, verify size and SHA-256, and write to `archive_path`.
+pub(super) async fn download_and_verify_archive(
+    client: &reqwest::Client,
+    download_url: &str,
+    asset: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+    archive_path: &Path,
+    progress: &mut UpdateProgress,
+) -> Result<()> {
+    let mut response = tokio::time::timeout(
+        Duration::from_secs(ARCHIVE_CONNECT_TIMEOUT_SECS),
+        client.get(download_url).send(),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "timed out after {ARCHIVE_CONNECT_TIMEOUT_SECS}s connecting to `{download_url}`"
+        )
+    })?
+    .with_context(|| format!("download release archive from `{download_url}`"))?
+    .error_for_status()
+    .with_context(|| format!("release archive download failed for `{download_url}`"))?;
+
+    let total_bytes = if expected_size > 0 {
+        Some(expected_size)
+    } else {
+        response.content_length()
+    };
+    progress.start_download(asset, total_bytes);
+
+    let file = File::create(archive_path)
+        .with_context(|| format!("create staging archive `{}`", archive_path.display()))?;
+    let mut writer = BufWriter::new(file);
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(ARCHIVE_MAX_TOTAL_TIMEOUT_SECS);
+    let idle_limit = Duration::from_secs(ARCHIVE_CHUNK_IDLE_TIMEOUT_SECS);
+
+    loop {
+        let now = tokio::time::Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
+            bail!(
+                "download of `{download_url}` exceeded {ARCHIVE_MAX_TOTAL_TIMEOUT_SECS}s overall timeout"
+            );
+        };
+        let chunk_timeout = remaining.min(idle_limit);
+        let chunk = match tokio::time::timeout(chunk_timeout, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => {
+                return Err(err)
+                    .with_context(|| format!("stream release archive body from `{download_url}`"));
+            }
+            Err(_) => {
+                if remaining <= idle_limit {
+                    bail!(
+                        "download of `{download_url}` exceeded {ARCHIVE_MAX_TOTAL_TIMEOUT_SECS}s overall timeout"
+                    );
+                }
+                bail!(
+                    "download of `{download_url}` stalled (no data received for {ARCHIVE_CHUNK_IDLE_TIMEOUT_SECS}s)"
+                );
+            }
+        };
+
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if expected_size > 0 && downloaded > expected_size {
+            bail!(
+                "downloaded archive size mismatch for `{download_url}` (expected {expected_size} bytes, got more than {downloaded} bytes)"
+            );
+        }
+        writer
+            .write_all(&chunk)
+            .with_context(|| format!("write staged archive `{}`", archive_path.display()))?;
+        hasher.update(&chunk);
+        progress.advance_download(asset, downloaded, total_bytes);
+    }
+
+    writer
+        .flush()
+        .with_context(|| format!("flush staged archive `{}`", archive_path.display()))?;
+    drop(writer);
+    progress.finish_download(asset, downloaded, total_bytes);
+
+    if expected_size > 0 {
+        ensure!(
+            downloaded == expected_size,
+            "downloaded archive size mismatch for `{download_url}` (expected {expected_size} bytes, got {downloaded} bytes)"
+        );
+    }
+
+    let actual_sha256 = encode_lower_hex(&hasher.finalize());
+    ensure!(
+        actual_sha256 == expected_sha256,
+        "SHA-256 checksum mismatch for `{download_url}` (expected {expected_sha256}, got {actual_sha256})"
+    );
+
+    Ok(())
 }
