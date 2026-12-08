@@ -20,8 +20,9 @@ use archive::{
     sha256_file,
 };
 use ownership::{
-    InstallLock, atomic_install_binary, ensure_writable_install_dir, is_already_linked_to_bundle,
-    is_owned_app_bundle_symlink, link_bundled_cli, preflight_ownership, resolve_install_dir,
+    InstallLock, atomic_install_binary, detect_invoked_cli_symlink, ensure_writable_install_dir,
+    is_already_linked_to_bundle, is_owned_app_bundle_symlink, link_bundled_cli,
+    preflight_ownership, resolve_install_dir,
 };
 use progress::UpdateProgress;
 use semver::{SemVer, current_target_triple, display_tag, normalize_version_str, parse_semver};
@@ -507,7 +508,33 @@ pub async fn run_with_options_and_configured_channel(
         .context("invalid `--version` value")?;
     let parsed_channel_env = parse_channel_env(channel_env)?;
 
-    let install_dir = resolve_install_dir(args.install_dir.as_deref(), current_exe, home_dir)?;
+    let env_app_dir = std::env::var("ALAN_APP_DIR").ok();
+    let env_no_app = std::env::var("ALAN_NO_APP").ok().as_deref() == Some("1");
+    let no_app = args.no_app || (!args.app && env_no_app);
+    let argv0 = std::env::args_os().next();
+    let path_env = std::env::var_os("PATH");
+    let cwd = std::env::current_dir().ok();
+    let invoked_cli_symlink = args
+        .install_dir
+        .is_none()
+        .then(|| {
+            detect_invoked_cli_symlink(
+                current_exe,
+                argv0.as_deref(),
+                path_env.as_deref(),
+                cwd.as_deref(),
+            )
+        })
+        .flatten();
+    let opt_out_symlink_dir = no_app
+        .then(|| invoked_cli_symlink.as_deref().and_then(Path::parent))
+        .flatten();
+
+    let install_dir = resolve_install_dir(
+        args.install_dir.as_deref().or(opt_out_symlink_dir),
+        current_exe,
+        home_dir,
+    )?;
     let installed_binary = install_dir.join("alan");
     let manifest_url = resolve_manifest_url_with_configured(
         args.manifest_url.as_deref(),
@@ -590,12 +617,7 @@ pub async fn run_with_options_and_configured_channel(
         target_artifact.asset.clone()
     };
 
-    let env_app_dir = std::env::var("ALAN_APP_DIR").ok();
-    let env_no_app = std::env::var("ALAN_NO_APP").ok().as_deref() == Some("1");
-    let no_app = args.no_app || (!args.app && env_no_app);
-    let enclosing_app = args
-        .install_dir
-        .is_none()
+    let enclosing_app = (args.install_dir.is_none() && opt_out_symlink_dir.is_none())
         .then(|| detect_enclosing_app_bundle(current_exe))
         .flatten();
     let manifest_app_artifact = manifest
@@ -617,15 +639,16 @@ pub async fn run_with_options_and_configured_channel(
         is_channel_switch,
     )?;
 
-    let cli_needs_update = !is_same || is_channel_switch || args.force;
+    let switching_to_standalone = no_app && is_owned_app_bundle_symlink(&installed_binary);
+    let cli_needs_update = !is_same || is_channel_switch || args.force || switching_to_standalone;
     let app_needs_install = app_plan.as_ref().is_some_and(|p| p.needs_install);
-    let any_update_available = is_newer || app_needs_install;
+    let any_update_available = is_newer || app_needs_install || switching_to_standalone;
     let use_bundled_app_cli = app_plan.as_ref().is_some_and(|plan| {
         plan.needs_install || plan.current_version.as_deref() == Some(manifest.version.as_str())
     });
 
     if args.check {
-        let status = if is_newer || (is_same && app_needs_install) {
+        let status = if is_newer || switching_to_standalone || (is_same && app_needs_install) {
             "update_available"
         } else if is_channel_switch {
             "channel_switch"

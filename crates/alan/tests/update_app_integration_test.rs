@@ -744,3 +744,142 @@ async fn alan_update_single_bundle_upgrade_catch_up_and_foreign_symlink_guards()
     assert_eq!(payload_server.app_hits.load(Ordering::SeqCst), 1);
     assert!(!foreign_apps.join("Alan.app").exists());
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alan_update_no_app_opt_out_works_when_invoked_through_cli_symlink_without_install_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let current_ver = env!("ALAN_VERSION");
+    let exe = env!("CARGO_BIN_EXE_alan");
+    let cli_bytes = build_stub_tar_gz(b"#!/bin/sh\necho standalone-opt-out\n");
+    let cli_asset = format!("alan-{current_ver}-{}.tar.gz", current_target());
+
+    let payload_server = MockHttpServer::start(HashMap::from([(
+        format!("/{cli_asset}"),
+        MockResponse {
+            status: 200,
+            content_type: "application/gzip",
+            body: cli_bytes.clone(),
+        },
+    )]))
+    .await;
+
+    let manifest_server = MockHttpServer::start(HashMap::from([(
+        "/same.json".into(),
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: manifest_json_with_app(
+                current_ver,
+                &payload_server.url(&format!("/{cli_asset}")),
+                &sha256_hex(&cli_bytes),
+                cli_bytes.len(),
+                None,
+            ),
+        },
+    )]))
+    .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let apps_dir = temp.path().join("Apps");
+    let app = apps_dir.join("Alan.app");
+    let bundled_bin_dir = app.join("Contents/Resources/bin");
+    std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    std::fs::create_dir_all(&bundled_bin_dir).unwrap();
+    std::fs::write(app.join("Contents/MacOS/Alan"), b"#!/bin/sh\necho gui\n").unwrap();
+    let bundled_cli = bundled_bin_dir.join("alan");
+    std::fs::copy(exe, &bundled_cli).unwrap();
+    std::fs::set_permissions(&bundled_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>systems.thinksmart.alan</string>\n  <key>CFBundleShortVersionString</key>\n  <string>{current_ver}</string>\n</dict></plist>\n"
+    );
+    std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+
+    let local_bin = temp.path().join("local_bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    let symlink_cli = local_bin.join("alan");
+    std::os::unix::fs::symlink(&bundled_cli, &symlink_cli).unwrap();
+
+    // A. Invoked via the symlink path with `--no-app` (no `--install-dir`).
+    let out_flag = tokio::process::Command::new(&symlink_cli)
+        .args([
+            "update",
+            "--json",
+            "--no-app",
+            "--manifest-url",
+            &manifest_server.url("/same.json"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_flag.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_flag.stderr)
+    );
+    let json_flag: serde_json::Value = serde_json::from_slice(&out_flag.stdout).unwrap();
+    assert_eq!(json_flag["updated"], true);
+    assert_eq!(payload_server.cli_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(payload_server.app_hits.load(Ordering::SeqCst), 0);
+    assert!(
+        !std::fs::symlink_metadata(&symlink_cli)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(local_bin.join(".alan-cli-manifest").exists());
+    assert!(bundled_cli.exists());
+
+    // B. Invoked via bare `alan` on PATH with `ALAN_NO_APP=1` (no `--install-dir`).
+    std::fs::remove_file(&symlink_cli).unwrap();
+    std::fs::remove_file(local_bin.join(".alan-cli-manifest")).unwrap();
+    std::os::unix::fs::symlink(&bundled_cli, &symlink_cli).unwrap();
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_parts = vec![local_bin.clone()];
+    path_parts.extend(std::env::split_paths(&existing_path));
+    let test_path = std::env::join_paths(path_parts).unwrap();
+
+    let out_env = tokio::process::Command::new("alan")
+        .env("PATH", &test_path)
+        .env("ALAN_NO_APP", "1")
+        .args([
+            "update",
+            "--json",
+            "--manifest-url",
+            &manifest_server.url("/same.json"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_env.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_env.stderr)
+    );
+    let json_env: serde_json::Value = serde_json::from_slice(&out_env.stdout).unwrap();
+    assert_eq!(json_env["updated"], true);
+    assert_eq!(payload_server.cli_hits.load(Ordering::SeqCst), 2);
+    assert!(
+        !std::fs::symlink_metadata(&symlink_cli)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(local_bin.join(".alan-cli-manifest").exists());
+
+    // C. Direct bundle execution with `--no-app` and no `--install-dir` still fails closed.
+    let out_direct = tokio::process::Command::new(&bundled_cli)
+        .args([
+            "update",
+            "--no-app",
+            "--manifest-url",
+            &manifest_server.url("/same.json"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!out_direct.status.success());
+    let stderr_direct = String::from_utf8_lossy(&out_direct.stderr);
+    assert!(stderr_direct.contains("--install-dir"), "{stderr_direct}");
+}

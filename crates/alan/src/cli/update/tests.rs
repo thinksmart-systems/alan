@@ -830,3 +830,84 @@ fn app_bundle_symlink_ownership_preflight_and_migration_work() {
     );
     assert!(install_dir.join(".alan-cli-manifest").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn detects_invoked_cli_symlink_via_path_and_direct_invocation_vs_bundle_exec() {
+    use crate::cli::update::ownership::detect_invoked_cli_symlink;
+    use std::ffi::OsStr;
+
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("Apps/Alan.app");
+    let bin_in_app = app.join("Contents/Resources/bin");
+    std::fs::create_dir_all(&bin_in_app).unwrap();
+    let bundled_exe = bin_in_app.join("alan");
+    std::fs::write(&bundled_exe, b"#!/bin/sh\necho bundled\n").unwrap();
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>{}</string>\n  <key>CFBundleShortVersionString</key>\n  <string>0.2.0</string>\n</dict></plist>\n",
+        crate::cli::update::app_bundle::ALAN_BUNDLE_ID
+    );
+    std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+
+    let local_bin = temp.path().join("local_bin");
+    std::fs::create_dir_all(&local_bin).unwrap();
+    let cli_symlink = local_bin.join("alan");
+    std::os::unix::fs::symlink(&bundled_exe, &cli_symlink).unwrap();
+
+    // 1. current_exe itself is the symlink.
+    assert_eq!(
+        detect_invoked_cli_symlink(Some(&cli_symlink), Some(OsStr::new("alan")), None, None),
+        Some(cli_symlink.clone())
+    );
+
+    // 2. current_exe was canonicalized to Alan.app, argv0 is bare "alan" found on PATH.
+    let joined_path = std::env::join_paths([&local_bin]).unwrap();
+    assert_eq!(
+        detect_invoked_cli_symlink(
+            Some(&bundled_exe),
+            Some(OsStr::new("alan")),
+            Some(joined_path.as_os_str()),
+            Some(temp.path()),
+        ),
+        Some(cli_symlink)
+    );
+
+    // 3. current_exe was canonicalized to Alan.app, argv0 is relative path to symlink.
+    assert_eq!(
+        detect_invoked_cli_symlink(
+            Some(&bundled_exe),
+            Some(OsStr::new("local_bin/alan")),
+            None,
+            Some(temp.path()),
+        ),
+        Some(temp.path().join("local_bin/alan"))
+    );
+
+    // 4. Direct bundle execution returns None.
+    assert_eq!(
+        detect_invoked_cli_symlink(
+            Some(&bundled_exe),
+            Some(bundled_exe.as_os_str()),
+            Some(joined_path.as_os_str()),
+            Some(temp.path()),
+        ),
+        None
+    );
+
+    // 5. Foreign symlink pointing to the same executable (outside Alan.app) returns None.
+    let foreign_dir = temp.path().join("foreign_bin");
+    std::fs::create_dir_all(&foreign_dir).unwrap();
+    let other_exe = temp.path().join("other-alan");
+    std::fs::write(&other_exe, b"#!/bin/sh\n").unwrap();
+    let foreign_link = foreign_dir.join("alan");
+    std::os::unix::fs::symlink(&other_exe, &foreign_link).unwrap();
+    assert_eq!(
+        detect_invoked_cli_symlink(
+            Some(&other_exe),
+            Some(foreign_link.as_os_str()),
+            None,
+            Some(temp.path()),
+        ),
+        None
+    );
+}

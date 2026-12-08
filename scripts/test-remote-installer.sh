@@ -731,6 +731,28 @@ HOME="$FRESH_HOME" "$INSTALLER" \
     --app-dir "$APP_TEST_DIR" \
     --no-modify-path >/dev/null
 
+# Pre-publish rollback over an existing symlink must NOT delete the original symlink
+ROLLBACK_MV_DIR="$TEST_ROOT/rollback-mv"
+mkdir -p "$ROLLBACK_MV_DIR"
+cat >"$ROLLBACK_MV_DIR/mv" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "$APP_BIN_DIR/alan" ]; then
+    exit 1
+fi
+exec /bin/mv "\$@"
+EOF
+chmod 0755 "$ROLLBACK_MV_DIR/mv"
+if PATH="$ROLLBACK_MV_DIR:$PATH" HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-with-app.json" \
+    --install-dir "$APP_BIN_DIR" \
+    --app-dir "$APP_TEST_DIR" \
+    --no-modify-path >/dev/null 2>"$TEST_ROOT/symlink-rollback.err"; then
+    fail "installer succeeded despite forced pre-publish mv failure"
+fi
+[[ -L "$APP_BIN_DIR/alan" ]] || fail "pre-publish rollback deleted existing $APP_BIN_DIR/alan symlink"
+[[ "$(readlink "$APP_BIN_DIR/alan")" == "$CANON_APP_DIR/Alan.app/Contents/Resources/bin/alan" ]] \
+    || fail "pre-publish rollback altered existing symlink target"
+
 # Foreign symlink at install_dir/alan is rejected without --force and skips Alan.app install
 FOREIGN_SYM_BIN="$TEST_ROOT/foreign-sym-bin"
 FOREIGN_SYM_APPS="$TEST_ROOT/foreign-sym-apps"

@@ -293,6 +293,64 @@ pub(super) fn is_owned_app_bundle_symlink(path: &Path) -> bool {
     }
 }
 
+/// Detect whether the running `alan` binary was invoked through an Alan-owned `Alan.app`
+/// CLI symlink (such as `~/.local/bin/alan -> /Applications/Alan.app/Contents/Resources/bin/alan`)
+/// rather than by executing the bundled binary directly.
+pub(super) fn detect_invoked_cli_symlink(
+    current_exe: Option<&Path>,
+    argv0: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let exe = current_exe?;
+    let abs_exe = if exe.is_absolute() {
+        exe.to_path_buf()
+    } else {
+        cwd?.join(exe)
+    };
+    if std::fs::symlink_metadata(&abs_exe).is_ok_and(|m| m.file_type().is_symlink())
+        && is_owned_app_bundle_symlink(&abs_exe)
+    {
+        return Some(abs_exe);
+    }
+
+    let raw_argv0 = argv0.filter(|v| !v.is_empty())?;
+    let canonical_exe = std::fs::canonicalize(&abs_exe).ok()?;
+    let raw_path = Path::new(raw_argv0);
+
+    let matches_symlink = |cand: &Path| -> bool {
+        std::fs::symlink_metadata(cand).is_ok_and(|m| m.file_type().is_symlink())
+            && is_owned_app_bundle_symlink(cand)
+            && std::fs::canonicalize(cand).ok().as_deref() == Some(canonical_exe.as_path())
+    };
+
+    if raw_path.is_absolute() || raw_path.components().count() > 1 {
+        let cand = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            cwd?.join(raw_path)
+        };
+        return matches_symlink(&cand).then_some(cand);
+    }
+
+    let path_var = path_env?;
+    for dir in std::env::split_paths(path_var) {
+        let cand = if dir.as_os_str().is_empty() {
+            let Some(c) = cwd else { continue };
+            c.join(raw_path)
+        } else if dir.is_absolute() {
+            dir.join(raw_path)
+        } else {
+            let Some(c) = cwd else { continue };
+            c.join(dir).join(raw_path)
+        };
+        if matches_symlink(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 /// Return `true` when `<install_dir>/alan` already symlinks to `bundle_cli` and no `.alan-cli-manifest*`
 /// receipts remain.
 pub(super) fn is_already_linked_to_bundle(install_dir: &Path, bundle_cli: &Path) -> bool {

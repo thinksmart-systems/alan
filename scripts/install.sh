@@ -230,7 +230,8 @@ cleanup() {
 
 rollback() {
     _rb_failed=0
-    if [ -n "$NEW_SYMLINK_TARGET" ] && [ -L "$INSTALL_DIR/alan" ]; then
+    if [ -n "$NEW_SYMLINK_TARGET" ] && [ -n "$STAGE_DIR" ] \
+        && [ ! -L "$STAGE_DIR/new-cli-link" ] && [ -L "$INSTALL_DIR/alan" ]; then
         _rb_link="$(readlink "$INSTALL_DIR/alan" 2>/dev/null || printf '')"
         if [ "$_rb_link" = "$NEW_SYMLINK_TARGET" ]; then
             rm -f "$INSTALL_DIR/alan" || _rb_failed=1
@@ -1311,11 +1312,12 @@ main() {
     INSTALLED_APP_PATH=""
     if [ "$NO_APP" != "1" ] && [ -n "$APP_URL" ]; then
         install_app_bundle "$DOWNLOADER"
-        NEW_SYMLINK_TARGET="$INSTALLED_APP_PATH/Contents/Resources/bin/alan"
-        [ -x "$NEW_SYMLINK_TARGET" ] \
-            || fail "bundled CLI executable missing at $NEW_SYMLINK_TARGET"
-        ln -s "$NEW_SYMLINK_TARGET" "$STAGE_DIR/new-cli-link" \
+        _staged_symlink_target="$INSTALLED_APP_PATH/Contents/Resources/bin/alan"
+        [ -x "$_staged_symlink_target" ] \
+            || fail "bundled CLI executable missing at $_staged_symlink_target"
+        ln -s "$_staged_symlink_target" "$STAGE_DIR/new-cli-link" \
             || fail "unable to stage CLI symlink"
+        NEW_SYMLINK_TARGET="$_staged_symlink_target"
     else
         info "Downloading Alan $RESOLVED_VERSION ($TARGET)..."
         _archive_path="$STAGE_DIR/dl/alan.tar.gz"
