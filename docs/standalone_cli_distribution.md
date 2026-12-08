@@ -45,7 +45,7 @@ Installer flags and environment variables:
 - `--version <VER_OR_TAG>` (`ALAN_VERSION`): install a specific version (`0.1.0` or `v0.1.0`).
 - `--channel <stable|beta>` (`ALAN_CHANNEL`): select release channel (default `stable`; `beta` selects `https://alanworks.app/beta.json`).
 - `--install-dir <DIR>` (`ALAN_INSTALL_DIR`): override destination directory (default `~/.local/bin`).
-- `--app` / `--no-app` (`ALAN_NO_APP=1`): control macOS `Alan.app` installation (`install.sh` / `alan update` install `Alan.app` automatically on macOS when the release manifest publishes `apps.<triple>`; pass `--no-app` or `ALAN_NO_APP=1` for CLI-only, or `--app` to require the bundle).
+- `--app` / `--no-app` (`ALAN_NO_APP=1`): control macOS `Alan.app` installation (`install.sh` and `alan update` download only `Alan-<version>-<target>.zip` on macOS when the release manifest publishes `apps.<triple>`, install `Alan.app`, and symlink `$INSTALL_DIR/alan` to `<app_dir>/Alan.app/Contents/Resources/bin/alan`, migrating owned standalone installs; pass `--no-app` or `ALAN_NO_APP=1` for CLI-only `.tar.gz`, or `--app` to require the bundle).
 - `--app-dir <DIR>` (`ALAN_APP_DIR`): override macOS `Alan.app` installation directory (default `/Applications`, falling back to `~/Applications` when `/Applications` is not writable).
 - `--manifest-url <URL>` (`ALAN_MANIFEST_URL`): override release manifest URL (`latest.json` or `beta.json`).
 - `--force` (`ALAN_INSTALL_FORCE=1`): overwrite an existing unowned or modified `$INSTALL_DIR/alan` (or unowned `Alan.app`).
@@ -157,9 +157,14 @@ Each release tarball `alan-<version>-<target>.tar.gz` contains `./alan` and
 `./manifest.json` (`"binaries": ["alan"]`), with no separate `alan-dev` or
 `alan-os-host` executables. On macOS targets where the GUI bundle is published,
 `apps.<triple>` references the signed, notarized `Alan-<version>-<target>.zip`
-archive containing `Alan.app`; both `scripts/install.sh` and `alan update` install
-or update `Alan.app` alongside `~/.local/bin/alan` (into `/Applications/Alan.app`
-or `~/Applications/Alan.app`, unless `--no-app` or `ALAN_NO_APP=1` is set).
+archive containing `Alan.app` (which bundles `Contents/Resources/bin/alan`).
+Unless `--no-app` or `ALAN_NO_APP=1` is set, both `scripts/install.sh` and
+`alan update` download only `Alan-<version>-<target>.zip`, install/update
+`Alan.app` into `/Applications/Alan.app` (or `~/Applications/Alan.app`), and
+symlink `~/.local/bin/alan` to the bundled `Contents/Resources/bin/alan`
+executable (cleanly migrating any owned standalone binary and retiring
+`.alan-cli-manifest`). Linux and `--no-app` installs continue using
+`alan-<version>-<target>.tar.gz`.
 
 ## Local source build (developer workflow)
 

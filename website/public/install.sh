@@ -50,6 +50,8 @@ APP_LOCK_ACQUIRED=0
 APP_STAGE_DIR=""
 KEEP_STAGE=0
 NEW_DIGEST=""
+NEW_SYMLINK_TARGET=""
+RETIREMENT_STARTED=0
 
 info() {
     printf '%s\n' "$*"
@@ -228,7 +230,15 @@ cleanup() {
 
 rollback() {
     _rb_failed=0
-    if [ -n "$STAGE_DIR" ] && [ ! -e "$STAGE_DIR/new-cli" ] && [ -e "$INSTALL_DIR/alan" ]; then
+    if [ -n "$NEW_SYMLINK_TARGET" ] && [ -n "$STAGE_DIR" ] \
+        && [ ! -L "$STAGE_DIR/new-cli-link" ] && [ -L "$INSTALL_DIR/alan" ]; then
+        _rb_link="$(readlink "$INSTALL_DIR/alan" 2>/dev/null || printf '')"
+        if [ "$_rb_link" = "$NEW_SYMLINK_TARGET" ]; then
+            rm -f "$INSTALL_DIR/alan" || _rb_failed=1
+        else
+            _rb_failed=1
+        fi
+    elif [ -n "$STAGE_DIR" ] && [ ! -e "$STAGE_DIR/new-cli" ] && [ -e "$INSTALL_DIR/alan" ]; then
         if [ -f "$INSTALL_DIR/alan" ] && [ ! -L "$INSTALL_DIR/alan" ] \
             && [ -n "$NEW_DIGEST" ] \
             && [ "$(sha256_file "$INSTALL_DIR/alan")" = "$NEW_DIGEST" ]; then
@@ -268,7 +278,7 @@ rollback() {
 
 handle_signal() {
     _sig_status="$1"
-    if [ -n "$STAGE_DIR" ] && [ -e "$STAGE_DIR/new-manifest" ]; then
+    if [ "$RETIREMENT_STARTED" = "1" ] || { [ -n "$STAGE_DIR" ] && [ -e "$STAGE_DIR/new-manifest" ]; }; then
         rollback
     fi
     exit "$_sig_status"
@@ -906,14 +916,15 @@ install_app_bundle() {
 
     resolve_app_dir
     mkdir -p "$APP_DIR"
-    preflight_app_dest "$APP_DIR/Alan.app"
+    _canon_app_dir="$(cd "$APP_DIR" && pwd -P)"
+    preflight_app_dest "$_canon_app_dir/Alan.app"
 
-    APP_LOCK="$APP_DIR/.alan-app-install.lock"
+    APP_LOCK="$_canon_app_dir/.alan-app-install.lock"
     mkdir "$APP_LOCK" 2>/dev/null \
         || fail "app installation lock exists at $APP_LOCK; stop any running installer before recovering"
     APP_LOCK_ACQUIRED=1
 
-    APP_STAGE_DIR="$(mktemp -d "$APP_DIR/.Alan.app.stage.XXXXXX")"
+    APP_STAGE_DIR="$(mktemp -d "$_canon_app_dir/.Alan.app.stage.XXXXXX")"
     mkdir -p "$APP_STAGE_DIR/dl" "$APP_STAGE_DIR/unpack"
 
     info "Downloading Alan.app $RESOLVED_VERSION..."
@@ -927,9 +938,9 @@ install_app_bundle() {
     info "Verified Alan.app SHA-256 checksum ($_actual_app_sha)."
 
     _staged_app="$(validate_and_unpack_app_zip "$_app_zip" "$APP_STAGE_DIR/unpack")"
-    _app_dest="$APP_DIR/Alan.app"
-    _app_pub="$APP_DIR/.Alan.app.staging.$$"
-    _app_bak="$APP_DIR/.Alan.app.backup.$$"
+    _app_dest="$_canon_app_dir/Alan.app"
+    _app_pub="$_canon_app_dir/.Alan.app.staging.$$"
+    _app_bak="$_canon_app_dir/.Alan.app.backup.$$"
     rm -rf "$_app_pub" "$_app_bak"
     if [ "$(uname -s 2>/dev/null || printf '')" = "Darwin" ] && command -v ditto >/dev/null 2>&1; then
         ditto "$_staged_app" "$_app_pub" || fail "ditto failed staging Alan.app"
@@ -984,16 +995,62 @@ manifest_digest() {
     printf '%s' "$_md_found"
 }
 
+is_owned_app_symlink() {
+    _os_path="$1"
+    [ -L "$_os_path" ] || return 1
+    command -v readlink >/dev/null 2>&1 || return 1
+    _os_target="$(readlink "$_os_path" 2>/dev/null || printf '')"
+    case "$_os_target" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    case "/$_os_target/" in
+        */../*) return 1 ;;
+    esac
+    case "$_os_target" in
+        */Alan.app/Contents/Resources/bin/alan)
+            _os_app="${_os_target%/Contents/Resources/bin/alan}"
+            ;;
+        */Alan.app/Contents/MacOS/alan)
+            _os_app="${_os_target%/Contents/MacOS/alan}"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    if [ -e "$_os_app" ] || [ -L "$_os_app" ]; then
+        [ -d "$_os_app" ] && [ ! -L "$_os_app" ] || return 1
+        [ -f "$_os_app/Contents/Info.plist" ] || return 1
+        _os_flat="$(tr '\n\r\t' '   ' <"$_os_app/Contents/Info.plist")"
+        case "$_os_flat" in
+            *"<key>CFBundleIdentifier</key>"*"<string>systems.thinksmart.alan</string>"*)
+                _os_after_key="${_os_flat#*<key>CFBundleIdentifier</key>}"
+                _os_trimmed="$(printf '%s' "$_os_after_key" | sed 's/^ *//')"
+                case "$_os_trimmed" in
+                    "<string>systems.thinksmart.alan</string>"*) return 0 ;;
+                    *) return 1 ;;
+                esac
+                ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
 preflight_owned_path() {
     _po_path="$1"
     _po_expected="$2"
     _po_allow_force="${3:-0}"
+    _po_allow_app_symlink="${4:-0}"
 
     [ -e "$_po_path" ] || [ -L "$_po_path" ] || return 0
     if [ -d "$_po_path" ] && [ ! -L "$_po_path" ]; then
         fail "directory exists at $_po_path"
     fi
     if [ "$_po_allow_force" = "1" ]; then
+        return 0
+    fi
+    if [ "$_po_allow_app_symlink" = "1" ] && [ -L "$_po_path" ] && is_owned_app_symlink "$_po_path"; then
         return 0
     fi
     [ -f "$_po_path" ] && [ ! -L "$_po_path" ] || fail "non-regular file at $_po_path"
@@ -1035,11 +1092,11 @@ lookup_expected_digest() {
 
 preflight_all_install_paths() {
     _pf_alan_expected="$(lookup_expected_digest alan)"
-    preflight_owned_path "$INSTALL_DIR/alan" "$_pf_alan_expected" "$FORCE"
+    preflight_owned_path "$INSTALL_DIR/alan" "$_pf_alan_expected" "$FORCE" 1
 
     for _pf_legacy in alan-os-host alan-dev alan-os-host-dev; do
         _pf_legacy_expected="$(lookup_expected_digest "$_pf_legacy")"
-        preflight_owned_path "$INSTALL_DIR/$_pf_legacy" "$_pf_legacy_expected" 0
+        preflight_owned_path "$INSTALL_DIR/$_pf_legacy" "$_pf_legacy_expected" 0 0
     done
 
     DIGEST_ALAN="$_pf_alan_expected"
@@ -1217,16 +1274,19 @@ main() {
         info "[dry-run] Target:        $TARGET"
         info "[dry-run] Version:       $RESOLVED_VERSION"
         info "[dry-run] Manifest URL:  $MANIFEST_URL"
-        info "[dry-run] Archive URL:   $ARCHIVE_URL"
-        info "[dry-run] SHA-256:       $ARCHIVE_SHA256"
-        info "[dry-run] Install dir:   $INSTALL_DIR"
-        info "[dry-run] Manifest file: $INSTALL_DIR/.alan-cli-manifest"
         if [ "$NO_APP" != "1" ] && [ -n "$APP_URL" ]; then
             resolve_app_dir
             preflight_app_dest "$APP_DIR/Alan.app"
             info "[dry-run] App URL:       $APP_URL"
             info "[dry-run] App SHA-256:   $APP_SHA256"
             info "[dry-run] App dir:       $APP_DIR"
+            info "[dry-run] Install dir:   $INSTALL_DIR"
+            info "[dry-run] CLI symlink:   $INSTALL_DIR/alan -> $APP_DIR/Alan.app/Contents/Resources/bin/alan"
+        else
+            info "[dry-run] Archive URL:   $ARCHIVE_URL"
+            info "[dry-run] SHA-256:       $ARCHIVE_SHA256"
+            info "[dry-run] Install dir:   $INSTALL_DIR"
+            info "[dry-run] Manifest file: $INSTALL_DIR/.alan-cli-manifest"
         fi
         if ! path_contains_dir "$INSTALL_DIR" && [ "$NO_MODIFY_PATH" != "1" ]; then
             info "[dry-run] Note: $INSTALL_DIR is not on PATH (would update shell rc unless --no-modify-path)"
@@ -1249,34 +1309,46 @@ main() {
         fail "release manifest has no Alan.app artifact for target $TARGET"
     fi
 
-    info "Downloading Alan $RESOLVED_VERSION ($TARGET)..."
-    _archive_path="$STAGE_DIR/dl/alan.tar.gz"
-    download_file "$DOWNLOADER" "$ARCHIVE_URL" "$_archive_path" \
-        || fail "failed to download release archive from $ARCHIVE_URL"
+    INSTALLED_APP_PATH=""
+    if [ "$NO_APP" != "1" ] && [ -n "$APP_URL" ]; then
+        install_app_bundle "$DOWNLOADER"
+        _staged_symlink_target="$INSTALLED_APP_PATH/Contents/Resources/bin/alan"
+        [ -x "$_staged_symlink_target" ] \
+            || fail "bundled CLI executable missing at $_staged_symlink_target"
+        ln -s "$_staged_symlink_target" "$STAGE_DIR/new-cli-link" \
+            || fail "unable to stage CLI symlink"
+        NEW_SYMLINK_TARGET="$_staged_symlink_target"
+    else
+        info "Downloading Alan $RESOLVED_VERSION ($TARGET)..."
+        _archive_path="$STAGE_DIR/dl/alan.tar.gz"
+        download_file "$DOWNLOADER" "$ARCHIVE_URL" "$_archive_path" \
+            || fail "failed to download release archive from $ARCHIVE_URL"
 
-    _actual_archive_sha="$(sha256_file "$_archive_path")"
-    if [ "$_actual_archive_sha" != "$ARCHIVE_SHA256" ]; then
-        fail "SHA-256 checksum mismatch for $_archive_path (expected $ARCHIVE_SHA256, got $_actual_archive_sha)"
+        _actual_archive_sha="$(sha256_file "$_archive_path")"
+        if [ "$_actual_archive_sha" != "$ARCHIVE_SHA256" ]; then
+            fail "SHA-256 checksum mismatch for $_archive_path (expected $ARCHIVE_SHA256, got $_actual_archive_sha)"
+        fi
+        info "Verified SHA-256 checksum ($_actual_archive_sha)."
+
+        _unpacked_bin="$(validate_and_unpack_archive "$_archive_path" "$STAGE_DIR/unpack")"
+        cp "$_unpacked_bin" "$STAGE_DIR/new-cli"
+        chmod 0755 "$STAGE_DIR/new-cli"
+        NEW_DIGEST="$(sha256_file "$STAGE_DIR/new-cli")"
+        printf 'alan|%s\n' "$NEW_DIGEST" >"$STAGE_DIR/new-manifest"
     fi
-    info "Verified SHA-256 checksum ($_actual_archive_sha)."
-
-    _unpacked_bin="$(validate_and_unpack_archive "$_archive_path" "$STAGE_DIR/unpack")"
-    cp "$_unpacked_bin" "$STAGE_DIR/new-cli"
-    chmod 0755 "$STAGE_DIR/new-cli"
-    NEW_DIGEST="$(sha256_file "$STAGE_DIR/new-cli")"
-    printf 'alan|%s\n' "$NEW_DIGEST" >"$STAGE_DIR/new-manifest"
 
     # Re-verify ownership right before retiring existing paths.
     if ! (
-        preflight_owned_path "$INSTALL_DIR/alan" "$DIGEST_ALAN" "$FORCE"
-        preflight_owned_path "$INSTALL_DIR/alan-os-host" "$DIGEST_LEGACY_HOST" 0
-        preflight_owned_path "$INSTALL_DIR/alan-dev" "$DIGEST_LEGACY_DEV" 0
-        preflight_owned_path "$INSTALL_DIR/alan-os-host-dev" "$DIGEST_LEGACY_DEV_HOST" 0
+        preflight_owned_path "$INSTALL_DIR/alan" "$DIGEST_ALAN" "$FORCE" 1
+        preflight_owned_path "$INSTALL_DIR/alan-os-host" "$DIGEST_LEGACY_HOST" 0 0
+        preflight_owned_path "$INSTALL_DIR/alan-dev" "$DIGEST_LEGACY_DEV" 0 0
+        preflight_owned_path "$INSTALL_DIR/alan-os-host-dev" "$DIGEST_LEGACY_DEV_HOST" 0 0
     ); then
         rollback
         fail "ownership changed before retiring existing binaries"
     fi
 
+    RETIREMENT_STARTED=1
     for _retire_name in alan alan-os-host alan-dev alan-os-host-dev; do
         _retire_path="$INSTALL_DIR/$_retire_name"
         if [ -e "$_retire_path" ] || [ -L "$_retire_path" ]; then
@@ -1296,14 +1368,14 @@ main() {
         fi
     done
 
-    mv "$STAGE_DIR/new-cli" "$INSTALL_DIR/alan" \
-        || { rollback; fail "unable to publish $INSTALL_DIR/alan"; }
-    mv "$STAGE_DIR/new-manifest" "$INSTALL_DIR/.alan-cli-manifest" \
-        || { rollback; fail "unable to publish ownership receipt"; }
-
-    INSTALLED_APP_PATH=""
-    if [ "$NO_APP" != "1" ] && [ -n "$APP_URL" ]; then
-        install_app_bundle "$DOWNLOADER"
+    if [ -n "$NEW_SYMLINK_TARGET" ]; then
+        mv "$STAGE_DIR/new-cli-link" "$INSTALL_DIR/alan" \
+            || { rollback; fail "unable to publish $INSTALL_DIR/alan"; }
+    else
+        mv "$STAGE_DIR/new-cli" "$INSTALL_DIR/alan" \
+            || { rollback; fail "unable to publish $INSTALL_DIR/alan"; }
+        mv "$STAGE_DIR/new-manifest" "$INSTALL_DIR/.alan-cli-manifest" \
+            || { rollback; fail "unable to publish ownership receipt"; }
     fi
 
     MODIFIED_RC_FILE=""
@@ -1315,12 +1387,17 @@ main() {
     fi
 
     info ""
-    info "Installed Alan $RESOLVED_VERSION to $INSTALL_DIR/alan."
     if [ -n "$INSTALLED_APP_PATH" ]; then
         info "Installed Alan.app $RESOLVED_VERSION to $INSTALLED_APP_PATH."
-    fi
-    if [ "${TARGET_SIGNED:-false}" = "true" ] && [ "${TARGET_NOTARIZED:-false}" = "true" ]; then
-        info "Release artifact is Apple Developer ID signed and notarized."
+        info "Linked Alan CLI $INSTALL_DIR/alan -> $NEW_SYMLINK_TARGET."
+        if [ "${APP_SIGNED:-false}" = "true" ] && [ "${APP_NOTARIZED:-false}" = "true" ]; then
+            info "Release artifact is Apple Developer ID signed and notarized."
+        fi
+    else
+        info "Installed Alan $RESOLVED_VERSION to $INSTALL_DIR/alan."
+        if [ "${TARGET_SIGNED:-false}" = "true" ] && [ "${TARGET_NOTARIZED:-false}" = "true" ]; then
+            info "Release artifact is Apple Developer ID signed and notarized."
+        fi
     fi
     if [ -n "$MODIFIED_RC_FILE" ]; then
         info "Added $INSTALL_DIR to PATH in $MODIFIED_RC_FILE (restart your shell or run: export PATH=\"$INSTALL_DIR:\$PATH\")."

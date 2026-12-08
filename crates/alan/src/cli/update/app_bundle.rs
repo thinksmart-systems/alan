@@ -104,7 +104,9 @@ pub(super) fn resolve_app_update_plan(
                 false
             }
         }
-        Some(installed_ver) if target_ver == installed_ver => force || is_channel_switch,
+        Some(installed_ver) if target_ver == installed_ver => {
+            force || is_channel_switch || !app_path.join("Contents/Resources/bin/alan").is_file()
+        }
         Some(_) | None => true,
     };
     let asset = if artifact.asset.trim().is_empty() {

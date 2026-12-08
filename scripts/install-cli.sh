@@ -48,7 +48,9 @@ for name in "${names[@]}"; do
             expected="$digest"
         fi
     done
-    preflight_owned_path "$INSTALL_DIR/$name" "$expected"
+    allow_app_symlink=0
+    [[ "$name" != "alan" ]] || allow_app_symlink=1
+    preflight_owned_path "$INSTALL_DIR/$name" "$expected" "$allow_app_symlink"
     digests+=("$expected")
 done
 
@@ -75,7 +77,7 @@ rollback() {
         fi
     fi
     for saved in "$stage/old/"* "$stage/old/".alan-cli-manifest*; do
-        [[ -e "$saved" ]] || continue
+        [[ -e "$saved" || -L "$saved" ]] || continue
         path="$INSTALL_DIR/${saved##*/}"
         if [[ -e "$path" || -L "$path" ]]; then
             rollback_failed=1
@@ -100,11 +102,13 @@ trap 'handle_signal 143' TERM
 
 for ((index=0; index<${#names[@]}; index++)); do
     path="$INSTALL_DIR/${names[index]}"
-    if ! (preflight_owned_path "$path" "${digests[index]}"); then
+    allow_app_symlink=0
+    [[ "${names[index]}" != "alan" ]] || allow_app_symlink=1
+    if ! (preflight_owned_path "$path" "${digests[index]}" "$allow_app_symlink"); then
         rollback
         fail "ownership changed before retiring $path"
     fi
-    if [[ -e "$path" ]]; then
+    if [[ -e "$path" || -L "$path" ]]; then
         mv "$path" "$stage/old/${names[index]}" || { rollback; fail "unable to retire $path"; }
     fi
 done

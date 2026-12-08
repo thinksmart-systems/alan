@@ -178,11 +178,15 @@ SYNOPSIS
 DESCRIPTION
   Fetches signed release metadata (`latest.json` or `beta.json`), compares
   semantic versions against the running `alan` binary, verifies the
-  downloaded archive SHA-256 digest before extracting `./alan`, and
-  atomically replaces the owned installation while leaving System Store
+  downloaded archive SHA-256 digest before extracting or swapping, and
+  atomically updates the owned installation while leaving System Store
   and Host Store data untouched. On macOS, when `apps.<triple>` is
-  published and `--no-app` is not set, also verifies and atomically installs
-  or updates `Alan.app` in `/Applications` (or `~/Applications` / `--app-dir`).
+  published and `--no-app` is not set, downloads only `Alan-<version>-<target>.zip`,
+  verifies and atomically installs or updates `Alan.app` in `/Applications`
+  (or `~/Applications` / `--app-dir`), and symlinks `<install_dir>/alan`
+  to the bundled `Alan.app/Contents/Resources/bin/alan` executable (migrating
+  owned standalone installs). Linux and `--no-app` runs use the standalone
+  `.tar.gz` archive.
 
 OPTIONS
   --check               report update status without installing

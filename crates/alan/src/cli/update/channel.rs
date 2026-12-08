@@ -1,8 +1,11 @@
 //! Persisted release channel selection (`<system_store>/services/updater/channel.json`)
 //! and `alan update channel` subcommand.
 
+use super::app_bundle::AppUpdatePlan;
 use super::semver::display_tag;
-use super::{ReleaseChannel, UpdateReport, current_binary_channel};
+use super::{
+    ReleaseChannel, ReleaseManifest, TargetArtifact, UpdateReport, current_binary_channel,
+};
 use alan_os_host::SystemStorePaths;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
@@ -350,5 +353,67 @@ fn print_human_app_status(report: &UpdateReport) {
             "Alan.app is up to date ({}) at {app_path}.",
             display_tag(cur)
         );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "centralizes UpdateReport construction across check/up-to-date/update branches"
+)]
+pub(super) fn build_update_report(
+    status: &str,
+    manifest_channel: &ReleaseChannel,
+    previous_channel: Option<String>,
+    current_version: &str,
+    manifest: &ReleaseManifest,
+    target_triple: &str,
+    update_available: bool,
+    updated: bool,
+    checked_only: bool,
+    install_dir: &Path,
+    installed_binary: &Path,
+    manifest_url: &str,
+    asset: String,
+    target_artifact: &TargetArtifact,
+    archive_sha256: String,
+    binary_sha256: Option<String>,
+    forced: bool,
+    retired_legacy: Vec<String>,
+    cli_updated: Option<bool>,
+    app_plan: Option<&AppUpdatePlan>,
+    app_updated: Option<bool>,
+) -> UpdateReport {
+    UpdateReport {
+        status: status.to_string(),
+        channel: manifest_channel.as_str().to_string(),
+        previous_channel,
+        current_version: current_version.to_string(),
+        target_version: manifest.version.clone(),
+        tag: manifest.tag.clone(),
+        target: target_triple.to_string(),
+        update_available,
+        updated,
+        checked_only,
+        install_dir: install_dir.display().to_string(),
+        installed_binary: installed_binary.display().to_string(),
+        manifest_url: manifest_url.to_string(),
+        asset,
+        download_url: target_artifact.url.clone(),
+        archive_sha256,
+        binary_sha256,
+        release_url: manifest.release_url.clone(),
+        notes_url: manifest.notes_url.clone(),
+        signed: target_artifact.signed,
+        notarized: target_artifact.notarized,
+        forced,
+        retired_legacy,
+        cli_updated,
+        app_asset: app_plan.map(|p| p.asset.clone()),
+        app_download_url: app_plan.map(|p| p.download_url.clone()),
+        app_sha256: app_plan.map(|p| p.sha256.clone()),
+        app_path: app_plan.map(|p| p.app_path.display().to_string()),
+        app_current_version: app_plan.and_then(|p| p.current_version.clone()),
+        app_update_available: app_plan.map(|p| p.needs_install),
+        app_updated,
     }
 }
