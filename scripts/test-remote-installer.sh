@@ -680,16 +680,70 @@ HOME="$FRESH_HOME" "$INSTALLER" \
 [[ -x "$APP_BIN_DIR/alan" ]] || fail "--no-app did not install CLI"
 [[ ! -e "$APP_TEST_DIR/Alan.app" ]] || fail "--no-app unexpectedly installed Alan.app"
 
-# Default install with app manifest installs BOTH CLI and Alan.app
+# Default install with app manifest downloads ONLY Alan.app zip, installs Alan.app,
+# migrates owned standalone CLI to a symlink, and retires .alan-cli-manifest.
+TAR_HITS_BEFORE="$(grep -c '\.tar\.gz' "$TEST_ROOT/http.log" || true)"
 HOME="$FRESH_HOME" "$INSTALLER" \
     --manifest-url "$BASE_URL/latest-with-app.json" \
     --install-dir "$APP_BIN_DIR" \
     --app-dir "$APP_TEST_DIR" \
     --no-modify-path >"$TEST_ROOT/app-install.out"
+TAR_HITS_AFTER="$(grep -c '\.tar\.gz' "$TEST_ROOT/http.log" || true)"
+[[ "$TAR_HITS_AFTER" == "$TAR_HITS_BEFORE" ]] \
+    || fail "app-bundle install downloaded .tar.gz ($TAR_HITS_BEFORE -> $TAR_HITS_AFTER)"
 [[ -x "$APP_TEST_DIR/Alan.app/Contents/MacOS/Alan" ]] || fail "Alan.app GUI binary missing"
 [[ -x "$APP_TEST_DIR/Alan.app/Contents/Resources/bin/alan" ]] || fail "Alan.app bundled CLI missing"
+[[ -L "$APP_BIN_DIR/alan" ]] || fail "app-bundle install did not symlink $APP_BIN_DIR/alan"
+CANON_APP_DIR="$(cd "$APP_TEST_DIR" && pwd -P)"
+[[ "$(readlink "$APP_BIN_DIR/alan")" == "$CANON_APP_DIR/Alan.app/Contents/Resources/bin/alan" ]] \
+    || fail "symlink target mismatch: $(readlink "$APP_BIN_DIR/alan")"
+[[ ! -e "$APP_BIN_DIR/.alan-cli-manifest" ]] \
+    || fail "app-bundle install left stale .alan-cli-manifest"
 grep -Fq "Installed Alan.app 0.2.0" "$TEST_ROOT/app-install.out" \
     || fail "missing Alan.app install message"
+grep -Fq "Linked Alan CLI" "$TEST_ROOT/app-install.out" \
+    || fail "missing Alan CLI symlink message"
+
+# Re-installing via install.sh over the owned symlink succeeds without --force
+HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-with-app.json" \
+    --install-dir "$APP_BIN_DIR" \
+    --app-dir "$APP_TEST_DIR" \
+    --no-modify-path >/dev/null
+[[ -L "$APP_BIN_DIR/alan" ]] || fail "reinstall did not keep symlink"
+
+# Switching back via --no-app over the owned symlink succeeds without --force
+HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-with-app.json" \
+    --install-dir "$APP_BIN_DIR" \
+    --app-dir "$APP_TEST_DIR" \
+    --no-app \
+    --no-modify-path >/dev/null
+[[ -f "$APP_BIN_DIR/alan" && ! -L "$APP_BIN_DIR/alan" ]] \
+    || fail "--no-app over owned symlink did not restore regular binary"
+[[ "$(cat "$APP_BIN_DIR/.alan-cli-manifest")" == "alan|$(sha256 "$APP_BIN_DIR/alan")" ]] \
+    || fail "--no-app over owned symlink did not write manifest"
+
+# Re-link for remaining failure tests
+HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-with-app.json" \
+    --install-dir "$APP_BIN_DIR" \
+    --app-dir "$APP_TEST_DIR" \
+    --no-modify-path >/dev/null
+
+# Foreign symlink at install_dir/alan is rejected without --force and skips Alan.app install
+FOREIGN_SYM_BIN="$TEST_ROOT/foreign-sym-bin"
+FOREIGN_SYM_APPS="$TEST_ROOT/foreign-sym-apps"
+mkdir -p "$FOREIGN_SYM_BIN" "$FOREIGN_SYM_APPS"
+ln -s /bin/sh "$FOREIGN_SYM_BIN/alan"
+if HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-with-app.json" \
+    --install-dir "$FOREIGN_SYM_BIN" \
+    --app-dir "$FOREIGN_SYM_APPS" \
+    --no-modify-path >/dev/null 2>"$TEST_ROOT/foreign-sym.err"; then
+    fail "installer overwrote foreign symlink without --force"
+fi
+[[ ! -e "$FOREIGN_SYM_APPS/Alan.app" ]] || fail "foreign symlink still installed Alan.app"
 
 # Bad app SHA-256 fails closed without disturbing existing Alan.app
 if HOME="$FRESH_HOME" "$INSTALLER" \
@@ -723,8 +777,8 @@ if HOME="$FRESH_HOME" "$INSTALLER" \
 fi
 [[ -x "$APP_TEST_DIR/Alan.app/Contents/MacOS/Alan" ]] || fail "bad __MACOSX zip clobbered Alan.app"
 
-# Pure-POSIX awk JSON fallback installs Alan.app from minified manifest
-for cmd in unzip ditto codesign find readlink; do
+# Pure-POSIX awk JSON fallback installs Alan.app and creates symlink from minified manifest
+for cmd in unzip ditto codesign find readlink ln; do
     if resolved="$(command -v "$cmd" 2>/dev/null)"; then
         ln -sf "$resolved" "$POSIX_TOOLS/$cmd"
     fi
@@ -738,5 +792,7 @@ PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
     --no-modify-path >/dev/null
 [[ -x "$AWK_APP_DIR/Alan.app/Contents/MacOS/Alan" ]] \
     || fail "POSIX awk fallback failed to install Alan.app"
+[[ -L "$AWK_APP_BIN/alan" ]] \
+    || fail "POSIX awk fallback failed to create Alan CLI symlink"
 
 printf 'Remote installer checks passed (19 scenarios).\n'

@@ -12,14 +12,17 @@ pub mod semver;
 mod tests;
 
 use app_bundle::{
-    AppUpdatePlan, atomic_install_app_bundle, detect_enclosing_app_bundle,
-    inspect_and_extract_app_zip, resolve_app_update_plan,
+    atomic_install_app_bundle, detect_enclosing_app_bundle, inspect_and_extract_app_zip,
+    resolve_app_update_plan,
 };
 use archive::{
     TempStagingDir, download_and_verify_archive, inspect_and_extract_alan, is_valid_sha256_hex,
     sha256_file,
 };
-use ownership::{InstallLock, atomic_install_binary, preflight_ownership, resolve_install_dir};
+use ownership::{
+    InstallLock, atomic_install_binary, ensure_writable_install_dir, is_already_linked_to_bundle,
+    is_owned_app_bundle_symlink, link_bundled_cli, preflight_ownership, resolve_install_dir,
+};
 use progress::UpdateProgress;
 use semver::{SemVer, current_target_triple, display_tag, normalize_version_str, parse_semver};
 
@@ -617,6 +620,9 @@ pub async fn run_with_options_and_configured_channel(
     let cli_needs_update = !is_same || is_channel_switch || args.force;
     let app_needs_install = app_plan.as_ref().is_some_and(|p| p.needs_install);
     let any_update_available = is_newer || app_needs_install;
+    let use_bundled_app_cli = app_plan.as_ref().is_some_and(|plan| {
+        plan.needs_install || plan.current_version.as_deref() == Some(manifest.version.as_str())
+    });
 
     if args.check {
         let status = if is_newer || (is_same && app_needs_install) {
@@ -629,7 +635,7 @@ pub async fn run_with_options_and_configured_channel(
             "downgrade_selected"
         };
         let existing_sha = existing_regular_file_sha256(&installed_binary);
-        return Ok(build_update_report(
+        return Ok(channel::build_update_report(
             status,
             &manifest_channel,
             previous_channel,
@@ -656,7 +662,7 @@ pub async fn run_with_options_and_configured_channel(
 
     if !cli_needs_update && !app_needs_install {
         let existing_sha = existing_regular_file_sha256(&installed_binary);
-        return Ok(build_update_report(
+        return Ok(channel::build_update_report(
             "up_to_date",
             &manifest_channel,
             None,
@@ -682,83 +688,103 @@ pub async fn run_with_options_and_configured_channel(
     }
 
     let staging = TempStagingDir::new()?;
-    let (new_binary_sha256, retired_legacy, cli_updated) =
-        if cli_needs_update && enclosing_app.is_none() {
-            let _lock = InstallLock::acquire(&install_dir)?;
-            let preflight = preflight_ownership(&install_dir, args.force)?;
-            let archive_path = staging.path().join(&asset);
-            if let Err(err) = download_and_verify_archive(
-                &client,
-                &target_artifact.url,
-                &asset,
-                &archive_sha256,
-                target_artifact.size,
-                &archive_path,
-                &mut progress,
-            )
-            .await
-            {
-                progress.finish_on_error();
-                return Err(err);
+    let (final_binary_sha, retired_legacy, cli_updated_report, app_updated, any_updated) =
+        if use_bundled_app_cli {
+            let plan = app_plan.as_ref().context("missing app update plan")?;
+            let bundle_cli = plan.app_path.join("Contents/Resources/bin/alan");
+            let needs_cli_link =
+                enclosing_app.is_none() && !is_already_linked_to_bundle(&install_dir, &bundle_cli);
+            if needs_cli_link {
+                ensure_writable_install_dir(&install_dir)?;
+                preflight_ownership(&install_dir, args.force)?;
             }
-            progress.stage("Verifying archive and extracting...");
-            let extracted_bin = inspect_and_extract_alan(&archive_path, staging.path())?;
-            progress.stage(&format!("Installing into {}...", install_dir.display()));
-            let (sha, retired) = atomic_install_binary(&install_dir, &extracted_bin, &preflight)?;
-            (Some(sha), retired, true)
-        } else {
+            let app_installed = if plan.needs_install {
+                let app_zip_path = staging.path().join(&plan.asset);
+                if let Err(err) = download_and_verify_archive(
+                    &client,
+                    &plan.download_url,
+                    &plan.asset,
+                    &plan.sha256,
+                    plan.size,
+                    &app_zip_path,
+                    &mut progress,
+                )
+                .await
+                {
+                    progress.finish_on_error();
+                    return Err(err);
+                }
+                progress.stage("Verifying Alan.app bundle...");
+                let staged_app = inspect_and_extract_app_zip(
+                    &app_zip_path,
+                    staging.path(),
+                    &manifest.version,
+                    plan.verify_codesign,
+                )?;
+                progress.stage(&format!(
+                    "Installing Alan.app into {}...",
+                    plan.app_dir.display()
+                ));
+                let _ = atomic_install_app_bundle(&plan.app_dir, &staged_app, args.force)?;
+                true
+            } else {
+                false
+            };
+            let retired = if needs_cli_link {
+                progress.stage(&format!(
+                    "Linking alan CLI into {}...",
+                    install_dir.display()
+                ));
+                link_bundled_cli(&install_dir, &bundle_cli, args.force)?
+            } else {
+                Vec::new()
+            };
+            let cli_rep = Some(cli_needs_update || (!app_installed && needs_cli_link));
+            let any = app_installed || needs_cli_link || cli_needs_update;
             (
-                existing_regular_file_sha256(&installed_binary),
-                Vec::new(),
-                false,
+                sha256_file(&bundle_cli).ok(),
+                retired,
+                cli_rep,
+                Some(app_installed),
+                any,
             )
-        };
-
-    let app_updated = if let Some(plan) = app_plan.as_ref() {
-        if plan.needs_install {
-            let app_zip_path = staging.path().join(&plan.asset);
-            if let Err(err) = download_and_verify_archive(
-                &client,
-                &plan.download_url,
-                &plan.asset,
-                &plan.sha256,
-                plan.size,
-                &app_zip_path,
-                &mut progress,
-            )
-            .await
-            {
-                progress.finish_on_error();
-                return Err(err);
-            }
-            progress.stage("Verifying Alan.app bundle...");
-            let staged_app = inspect_and_extract_app_zip(
-                &app_zip_path,
-                staging.path(),
-                &manifest.version,
-                plan.verify_codesign,
-            )?;
-            progress.stage(&format!(
-                "Installing Alan.app into {}...",
-                plan.app_dir.display()
-            ));
-            let _ = atomic_install_app_bundle(&plan.app_dir, &staged_app, args.force)?;
-            Some(true)
         } else {
-            Some(false)
-        }
-    } else {
-        None
-    };
-
-    let any_updated = cli_updated || app_updated == Some(true);
-    let cli_updated_report = if app_updated == Some(true) {
-        Some(cli_updated || enclosing_app.is_some())
-    } else {
-        None
-    };
-    let final_binary_sha = existing_regular_file_sha256(&installed_binary).or(new_binary_sha256);
-    Ok(build_update_report(
+            let (new_sha, retired, cli_updated) = if cli_needs_update && enclosing_app.is_none() {
+                let _lock = InstallLock::acquire(&install_dir)?;
+                let preflight = preflight_ownership(&install_dir, args.force)?;
+                let archive_path = staging.path().join(&asset);
+                if let Err(err) = download_and_verify_archive(
+                    &client,
+                    &target_artifact.url,
+                    &asset,
+                    &archive_sha256,
+                    target_artifact.size,
+                    &archive_path,
+                    &mut progress,
+                )
+                .await
+                {
+                    progress.finish_on_error();
+                    return Err(err);
+                }
+                progress.stage("Verifying archive and extracting...");
+                let extracted_bin = inspect_and_extract_alan(&archive_path, staging.path())?;
+                progress.stage(&format!("Installing into {}...", install_dir.display()));
+                let (sha, retired) =
+                    atomic_install_binary(&install_dir, &extracted_bin, &preflight)?;
+                (Some(sha), retired, true)
+            } else {
+                (
+                    existing_regular_file_sha256(&installed_binary),
+                    Vec::new(),
+                    false,
+                )
+            };
+            let app_updated = app_plan.as_ref().map(|_| false);
+            let final_sha = existing_regular_file_sha256(&installed_binary).or(new_sha);
+            (final_sha, retired, None, app_updated, cli_updated)
+        };
+    Ok(channel::build_update_report(
         "updated",
         &manifest_channel,
         previous_channel,
@@ -781,68 +807,6 @@ pub async fn run_with_options_and_configured_channel(
         app_plan.as_ref(),
         app_updated,
     ))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "centralizes UpdateReport construction across check/up-to-date/update branches"
-)]
-fn build_update_report(
-    status: &str,
-    manifest_channel: &ReleaseChannel,
-    previous_channel: Option<String>,
-    current_version: &str,
-    manifest: &ReleaseManifest,
-    target_triple: &str,
-    update_available: bool,
-    updated: bool,
-    checked_only: bool,
-    install_dir: &Path,
-    installed_binary: &Path,
-    manifest_url: &str,
-    asset: String,
-    target_artifact: &TargetArtifact,
-    archive_sha256: String,
-    binary_sha256: Option<String>,
-    forced: bool,
-    retired_legacy: Vec<String>,
-    cli_updated: Option<bool>,
-    app_plan: Option<&AppUpdatePlan>,
-    app_updated: Option<bool>,
-) -> UpdateReport {
-    UpdateReport {
-        status: status.to_string(),
-        channel: manifest_channel.as_str().to_string(),
-        previous_channel,
-        current_version: current_version.to_string(),
-        target_version: manifest.version.clone(),
-        tag: manifest.tag.clone(),
-        target: target_triple.to_string(),
-        update_available,
-        updated,
-        checked_only,
-        install_dir: install_dir.display().to_string(),
-        installed_binary: installed_binary.display().to_string(),
-        manifest_url: manifest_url.to_string(),
-        asset,
-        download_url: target_artifact.url.clone(),
-        archive_sha256,
-        binary_sha256,
-        release_url: manifest.release_url.clone(),
-        notes_url: manifest.notes_url.clone(),
-        signed: target_artifact.signed,
-        notarized: target_artifact.notarized,
-        forced,
-        retired_legacy,
-        cli_updated,
-        app_asset: app_plan.map(|p| p.asset.clone()),
-        app_download_url: app_plan.map(|p| p.download_url.clone()),
-        app_sha256: app_plan.map(|p| p.sha256.clone()),
-        app_path: app_plan.map(|p| p.app_path.display().to_string()),
-        app_current_version: app_plan.and_then(|p| p.current_version.clone()),
-        app_update_available: app_plan.map(|p| p.needs_install),
-        app_updated,
-    }
 }
 
 pub(crate) fn validate_manifest_metadata(
@@ -978,7 +942,9 @@ async fn fetch_and_validate_manifest(
 
 fn existing_regular_file_sha256(path: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.is_file() && !meta.file_type().is_symlink() {
+    if (meta.is_file() && !meta.file_type().is_symlink())
+        || (meta.file_type().is_symlink() && is_owned_app_bundle_symlink(path))
+    {
         sha256_file(path).ok()
     } else {
         None

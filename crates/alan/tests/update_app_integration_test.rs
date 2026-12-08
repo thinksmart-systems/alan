@@ -464,6 +464,13 @@ async fn alan_update_installs_and_updates_app_bundle_alongside_cli() {
             .join("Alan.app/Contents/Resources/bin/alan")
             .exists()
     );
+    let link_meta = std::fs::symlink_metadata(bin_dir.join("alan")).unwrap();
+    assert!(link_meta.file_type().is_symlink());
+    assert_eq!(
+        std::fs::canonicalize(std::fs::read_link(bin_dir.join("alan")).unwrap()).unwrap(),
+        std::fs::canonicalize(app_dir.join("Alan.app/Contents/Resources/bin/alan")).unwrap()
+    );
+    assert!(!bin_dir.join(".alan-cli-manifest").exists());
     assert_eq!(payload_server.cli_hits.load(Ordering::SeqCst), 1);
     assert_eq!(payload_server.app_hits.load(Ordering::SeqCst), 1);
 
@@ -487,9 +494,11 @@ async fn alan_update_installs_and_updates_app_bundle_alongside_cli() {
     assert_eq!(json_idle["status"], "up_to_date");
     assert_eq!(json_idle["updated"], false);
     assert_eq!(json_idle["app_updated"], false);
+    assert_eq!(payload_server.cli_hits.load(Ordering::SeqCst), 1);
     assert_eq!(payload_server.app_hits.load(Ordering::SeqCst), 1);
 
-    // 4. Unsafe app zip traversal fails closed (--force forces check of bad zip) without clobbering existing Alan.app.
+    // 4. Unsafe app zip traversal fails closed (--force forces check of bad zip) without clobbering existing Alan.app
+    //    and without downloading the standalone CLI tarball.
     let out_bad = tokio::process::Command::new(exe)
         .args([
             "update",
@@ -508,6 +517,7 @@ async fn alan_update_installs_and_updates_app_bundle_alongside_cli() {
     let plist_after =
         std::fs::read_to_string(app_dir.join("Alan.app/Contents/Info.plist")).unwrap();
     assert!(plist_after.contains(current_ver));
+    assert_eq!(payload_server.cli_hits.load(Ordering::SeqCst), 1);
 
     // 5. `--app` fails clearly when manifest lacks an app bundle for the target.
     let out_missing = tokio::process::Command::new(exe)
@@ -527,4 +537,210 @@ async fn alan_update_installs_and_updates_app_bundle_alongside_cli() {
     assert!(!out_missing.status.success());
     let stderr_missing = String::from_utf8_lossy(&out_missing.stderr);
     assert!(stderr_missing.contains("Alan.app"), "{stderr_missing}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alan_update_single_bundle_upgrade_catch_up_and_foreign_symlink_guards() {
+    let newer_ver = "99.0.0";
+    let next_ver = "100.0.0";
+    let cli_bytes = build_stub_tar_gz(b"#!/bin/sh\necho standalone-cli-100\n");
+    let app_zip = build_app_zip(newer_ver, "systems.thinksmart.alan", None);
+    let cli_asset = format!("alan-{next_ver}-{}.tar.gz", current_target());
+    let app_asset = format!("Alan-{newer_ver}-{}.zip", current_target());
+
+    let payload_server = MockHttpServer::start(HashMap::from([
+        (
+            format!("/{cli_asset}"),
+            MockResponse {
+                status: 200,
+                content_type: "application/gzip",
+                body: cli_bytes.clone(),
+            },
+        ),
+        (
+            format!("/{app_asset}"),
+            MockResponse {
+                status: 200,
+                content_type: "application/zip",
+                body: app_zip.clone(),
+            },
+        ),
+    ]))
+    .await;
+
+    let manifest_server = MockHttpServer::start(HashMap::from([
+        (
+            "/latest.json".into(),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: manifest_json_with_app(
+                    newer_ver,
+                    &payload_server.url(&format!("/{cli_asset}")),
+                    &sha256_hex(&cli_bytes),
+                    cli_bytes.len(),
+                    Some((
+                        &app_asset,
+                        &payload_server.url(&format!("/{app_asset}")),
+                        &sha256_hex(&app_zip),
+                        app_zip.len(),
+                    )),
+                ),
+            },
+        ),
+        (
+            "/next.json".into(),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: manifest_json_with_app(
+                    next_ver,
+                    &payload_server.url(&format!("/{cli_asset}")),
+                    &sha256_hex(&cli_bytes),
+                    cli_bytes.len(),
+                    None,
+                ),
+            },
+        ),
+    ]))
+    .await;
+
+    let exe = env!("CARGO_BIN_EXE_alan");
+
+    // 1. Full upgrade from standalone CLI downloads ONLY .zip and migrates CLI to symlink.
+    let temp = tempfile::tempdir().unwrap();
+    let bin_dir = temp.path().join("bin");
+    let app_dir = temp.path().join("Apps");
+    install_owned_cli(&bin_dir, b"old-alan");
+    std::fs::create_dir_all(&app_dir).unwrap();
+
+    let out_upgrade = tokio::process::Command::new(exe)
+        .args([
+            "update",
+            "--json",
+            "--install-dir",
+            bin_dir.to_str().unwrap(),
+            "--app-dir",
+            app_dir.to_str().unwrap(),
+            "--manifest-url",
+            &manifest_server.url("/latest.json"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_upgrade.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_upgrade.stderr)
+    );
+    let json_upgrade: serde_json::Value = serde_json::from_slice(&out_upgrade.stdout).unwrap();
+    assert_eq!(json_upgrade["updated"], true);
+    assert_eq!(json_upgrade["cli_updated"], true);
+    assert_eq!(json_upgrade["app_updated"], true);
+    assert_eq!(payload_server.cli_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(payload_server.app_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        std::fs::symlink_metadata(bin_dir.join("alan"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!bin_dir.join(".alan-cli-manifest").exists());
+
+    // 2. Switching back via `--no-app` over an Alan-owned symlink succeeds without `--force`
+    //    and writes a regular file + `.alan-cli-manifest`.
+    let out_back = tokio::process::Command::new(exe)
+        .args([
+            "update",
+            "--json",
+            "--no-app",
+            "--install-dir",
+            bin_dir.to_str().unwrap(),
+            "--app-dir",
+            app_dir.to_str().unwrap(),
+            "--manifest-url",
+            &manifest_server.url("/next.json"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_back.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_back.stderr)
+    );
+    let json_back: serde_json::Value = serde_json::from_slice(&out_back.stdout).unwrap();
+    assert_eq!(json_back["updated"], true);
+    assert_eq!(payload_server.cli_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        !std::fs::symlink_metadata(bin_dir.join("alan"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(bin_dir.join(".alan-cli-manifest").exists());
+
+    // 3. Catch-up CLI: Alan.app already at newer_ver, standalone bin_dir/alan at current_ver ->
+    //    downloads ZERO archives and links bin_dir/alan -> Alan.app/Contents/Resources/bin/alan.
+    let catchup_bin = temp.path().join("catchup-bin");
+    install_owned_cli(&catchup_bin, b"old-catchup");
+    let out_catchup = tokio::process::Command::new(exe)
+        .args([
+            "update",
+            "--json",
+            "--install-dir",
+            catchup_bin.to_str().unwrap(),
+            "--app-dir",
+            app_dir.to_str().unwrap(),
+            "--manifest-url",
+            &manifest_server.url("/latest.json"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_catchup.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_catchup.stderr)
+    );
+    let json_catchup: serde_json::Value = serde_json::from_slice(&out_catchup.stdout).unwrap();
+    assert_eq!(json_catchup["updated"], true);
+    assert_eq!(json_catchup["cli_updated"], true);
+    assert_eq!(json_catchup["app_updated"], false);
+    assert_eq!(payload_server.cli_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(payload_server.app_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        std::fs::symlink_metadata(catchup_bin.join("alan"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!catchup_bin.join(".alan-cli-manifest").exists());
+
+    // 4. Foreign symlink at bin_dir/alan is refused BEFORE downloading .zip.
+    let foreign_bin = temp.path().join("foreign-bin");
+    let foreign_apps = temp.path().join("foreign-apps");
+    std::fs::create_dir_all(&foreign_bin).unwrap();
+    std::fs::create_dir_all(&foreign_apps).unwrap();
+    let foreign_target = temp.path().join("some-other-tool");
+    std::fs::write(&foreign_target, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&foreign_target, foreign_bin.join("alan")).unwrap();
+
+    let out_foreign = tokio::process::Command::new(exe)
+        .args([
+            "update",
+            "--install-dir",
+            foreign_bin.to_str().unwrap(),
+            "--app-dir",
+            foreign_apps.to_str().unwrap(),
+            "--manifest-url",
+            &manifest_server.url("/latest.json"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!out_foreign.status.success());
+    assert_eq!(payload_server.app_hits.load(Ordering::SeqCst), 1);
+    assert!(!foreign_apps.join("Alan.app").exists());
 }

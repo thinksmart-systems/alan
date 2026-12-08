@@ -721,3 +721,112 @@ fn persisted_channel_precedence_storage_and_cache_invalidation_work() {
     );
     assert!(!needs_refresh);
 }
+
+#[cfg(unix)]
+#[test]
+fn app_bundle_symlink_ownership_preflight_and_migration_work() {
+    use crate::cli::update::ownership::{
+        atomic_install_cli_symlink, is_already_linked_to_bundle, is_owned_app_bundle_symlink,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let create_app = |root: &Path, bundle_id: &str| {
+        let app = root.join("Alan.app");
+        let bin_dir = app.join("Contents/Resources/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("alan"), b"#!/bin/sh\necho app-cli\n").unwrap();
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>{bundle_id}</string>\n  <key>CFBundleShortVersionString</key>\n  <string>0.2.0</string>\n</dict></plist>\n"
+        );
+        std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        app
+    };
+
+    let owned_root = temp.path().join("owned");
+    let owned_app = create_app(&owned_root, crate::cli::update::app_bundle::ALAN_BUNDLE_ID);
+    let owned_cli = owned_app.join("Contents/Resources/bin/alan");
+    let foreign_root = temp.path().join("foreign");
+    let foreign_app = create_app(&foreign_root, "com.example.other");
+    let foreign_cli = foreign_app.join("Contents/Resources/bin/alan");
+    let non_app_target = temp.path().join("other-bin");
+    std::fs::write(&non_app_target, b"#!/bin/sh\n").unwrap();
+
+    let links = temp.path().join("links");
+    std::fs::create_dir_all(&links).unwrap();
+    let check_link = |name: &str, target: &Path| {
+        let link = links.join(name);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        is_owned_app_bundle_symlink(&link)
+    };
+
+    assert!(check_link("owned", &owned_cli));
+    assert!(check_link(
+        "dangling",
+        &temp
+            .path()
+            .join("missing/Alan.app/Contents/Resources/bin/alan")
+    ));
+    assert!(!check_link("foreign", &foreign_cli));
+    assert!(!check_link("non-app", &non_app_target));
+    assert!(!check_link(
+        "relative",
+        Path::new("../owned/Alan.app/Contents/Resources/bin/alan")
+    ));
+    assert!(!check_link(
+        "traversal",
+        &owned_root.join("../owned/Alan.app/Contents/Resources/bin/alan")
+    ));
+
+    // Foreign symlink fails preflight without --force, while owned/dangling pass.
+    let foreign_dir = temp.path().join("foreign-dir");
+    std::fs::create_dir_all(&foreign_dir).unwrap();
+    std::os::unix::fs::symlink(&foreign_cli, foreign_dir.join("alan")).unwrap();
+    assert!(preflight_ownership(&foreign_dir, false).is_err());
+
+    let owned_link_dir = temp.path().join("owned-link-dir");
+    std::fs::create_dir_all(&owned_link_dir).unwrap();
+    std::os::unix::fs::symlink(&owned_cli, owned_link_dir.join("alan")).unwrap();
+    preflight_ownership(&owned_link_dir, false).unwrap();
+    assert!(is_already_linked_to_bundle(&owned_link_dir, &owned_cli));
+
+    // Migrate standalone owned binary + legacy artifacts to app bundle symlink.
+    let install_dir = temp.path().join("migrate");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    let old_cli = b"standalone-alan-v1";
+    let old_host = b"standalone-host-v1";
+    std::fs::write(install_dir.join("alan"), old_cli).unwrap();
+    std::fs::write(install_dir.join("alan-os-host"), old_host).unwrap();
+    std::fs::write(
+        install_dir.join(".alan-cli-manifest"),
+        format!("alan|{}\n", sha256_bytes(old_cli)),
+    )
+    .unwrap();
+    std::fs::write(
+        install_dir.join(".alan-cli-manifest-stable"),
+        format!("alan-os-host|{}\n", sha256_bytes(old_host)),
+    )
+    .unwrap();
+
+    let preflight = preflight_ownership(&install_dir, false).unwrap();
+    let retired = atomic_install_cli_symlink(&install_dir, &owned_cli, &preflight).unwrap();
+    assert!(retired.contains(&"alan-os-host".to_string()));
+    assert!(retired.contains(&".alan-cli-manifest-stable".to_string()));
+    assert!(!retired.contains(&".alan-cli-manifest".to_string()));
+    assert!(!install_dir.join(".alan-cli-manifest").exists());
+    assert!(!install_dir.join("alan-os-host").exists());
+    assert!(is_already_linked_to_bundle(&install_dir, &owned_cli));
+
+    // Switching back to standalone binary over an Alan-owned symlink works without --force.
+    let new_bin = temp.path().join("new-standalone-alan");
+    std::fs::write(&new_bin, b"new-standalone-v2").unwrap();
+    let back_preflight = preflight_ownership(&install_dir, false).unwrap();
+    let (sha, _) = atomic_install_binary(&install_dir, &new_bin, &back_preflight).unwrap();
+    assert_eq!(sha, sha256_bytes(b"new-standalone-v2"));
+    assert!(
+        !std::fs::symlink_metadata(install_dir.join("alan"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(install_dir.join(".alan-cli-manifest").exists());
+}
