@@ -1,5 +1,8 @@
 import { InstallWindow } from '../components/InstallWindow'
 import { REPO, site } from '../site'
+import rabbit560 from '../assets/plates/rabbit-560.webp'
+import rabbit840 from '../assets/plates/rabbit-840.webp'
+import rabbit1120 from '../assets/plates/rabbit-1120.webp'
 
 export function SiteNav(props: { home?: boolean }) {
   const at = (hash: string) => (props.home ? hash : `/${hash}`)
@@ -63,8 +66,8 @@ export function Hero() {
         <figure class="plate plate--hero">
           <img
             class="plate__img plate__img--screen"
-            src="/plates/rabbit-840.webp"
-            srcset="/plates/rabbit-560.webp 560w, /plates/rabbit-840.webp 840w, /plates/rabbit-1120.webp 1120w"
+            src={rabbit840}
+            srcset={`${rabbit560} 560w, ${rabbit840} 840w, ${rabbit1120} 1120w`}
             sizes="(min-width: 1024px) 500px, (min-width: 640px) 60vw, 86vw"
             width="560"
             height="702"
