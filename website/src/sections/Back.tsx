@@ -3,6 +3,9 @@ import { For } from 'solid-js'
 import { AcmeWindow } from '../components/Plan9'
 import { InstallWindow } from '../components/InstallWindow'
 import { REPO, site } from '../site'
+import bell560 from '../assets/plates/bell-560.webp'
+import bell840 from '../assets/plates/bell-840.webp'
+import bell1120 from '../assets/plates/bell-1120.webp'
 
 export function PlateII() {
   return (
@@ -14,8 +17,8 @@ export function PlateII() {
         <figure class="plate plate--insert">
           <img
             class="plate__img plate__img--multiply"
-            src="/plates/bell-840.webp"
-            srcset="/plates/bell-560.webp 560w, /plates/bell-840.webp 840w, /plates/bell-1120.webp 1120w"
+            src={bell840}
+            srcset={`${bell560} 560w, ${bell840} 840w, ${bell1120} 1120w`}
             sizes="(min-width: 1024px) 460px, 86vw"
             width="560"
             height="708"

@@ -35,7 +35,20 @@ const css = (await fs.readFile(path.join(assetsDir, cssMatch[1].slice(1)), 'utf8
 )
 const template = rawHtml.replace(cssMatch[0], `<style>${css}</style>`)
 
+const ssrAssetsDir = path.join(root, '.ssr/assets')
+try {
+  const ssrAssets = await fs.readdir(ssrAssetsDir)
+  const outAssetsDir = path.join(assetsDir, 'assets')
+  await fs.mkdir(outAssetsDir, { recursive: true })
+  await Promise.all(
+    ssrAssets.map((name) => fs.copyFile(path.join(ssrAssetsDir, name), path.join(outAssetsDir, name))),
+  )
+} catch (err) {
+  if (err?.code !== 'ENOENT') throw err
+}
+
 const pages = renderAll()
+const referencedWebp = new Set()
 for (const page of pages) {
   const url = page.path === '/' ? `${SITE}/` : `${SITE}${page.path}`
   let html = template
@@ -53,10 +66,17 @@ for (const page of pages) {
     // The display face is only above the fold on the home page.
     html = html.replace(/\s*<link rel="preload" href="\/fonts\/LeagueGothic\.woff2"[^>]*>/, '')
   }
+  for (const match of page.html.matchAll(/\/assets\/[^"'\s]+\.webp/g)) {
+    referencedWebp.add(match[0])
+  }
   html = html.replace(ROOT_PLACEHOLDER, `<div id="root">${page.html}</div>`)
   const out = path.join(assetsDir, page.file)
   await fs.mkdir(path.dirname(out), { recursive: true })
   await fs.writeFile(out, html, 'utf8')
+}
+
+for (const assetUrl of referencedWebp) {
+  await fs.access(path.join(assetsDir, assetUrl.slice(1)))
 }
 
 const today = new Date().toISOString().slice(0, 10)

@@ -16,6 +16,7 @@ export default defineConfig({
     emptyOutDir: true,
     target: 'node22',
     copyPublicDir: false,
+    ssrEmitAssets: true,
   },
   ssr: { noExternal: true },
 })
