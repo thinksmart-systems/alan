@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="website/public/alan-riso-mascot.jpg" alt="Alan — Risograph illustration of a rabbit at a retro terminal with Turing paper tape" width="190" />
+  <img src="website/public/alan-mascot.png" alt="Alan — Woodcut illustration of a rabbit with headphones around its neck and Turing paper tape" width="190" />
 </p>
 
 <h1 align="center">Alan</h1>

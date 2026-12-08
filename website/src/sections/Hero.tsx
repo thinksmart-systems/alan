@@ -68,7 +68,7 @@ export function Hero() {
             sizes="(min-width: 1024px) 500px, (min-width: 640px) 60vw, 86vw"
             width="560"
             height="702"
-            alt="Engraving of a rabbit in headphones typing at a teletype while punched paper tape spills onto the floor."
+            alt="Woodcut engraving of a rabbit with headphones around its neck typing at a teletype while punched paper tape spills onto the floor."
             fetchpriority="high"
             decoding="async"
           />
