@@ -52,3 +52,6 @@ alan-agent-engine = { workspace = true, features = ["mock"] }
 async-trait.workspace = true
 tempfile.workspace = true
 vt100.workspace = true
+
+[lints]
+workspace = true

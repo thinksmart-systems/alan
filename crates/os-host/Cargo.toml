@@ -55,3 +55,6 @@ uuid.workspace = true
 alan-llm = { workspace = true, features = ["mock", "all-providers"] }
 alan-agent-engine = { workspace = true, features = ["tree-sitter-sandbox"] }
 tokio-util.workspace = true
+
+[lints]
+workspace = true

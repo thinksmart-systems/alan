@@ -20,3 +20,6 @@ url.workspace = true
 alan-llm = { workspace = true, features = ["mock", "all-providers"] }
 anyhow.workspace = true
 async-trait.workspace = true
+
+[lints]
+workspace = true

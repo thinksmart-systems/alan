@@ -25,11 +25,11 @@ struct RecordingProvider {
 #[async_trait::async_trait]
 impl LlmProvider for RecordingProvider {
     async fn generate(&mut self, _: GenerationRequest) -> anyhow::Result<GenerationResponse> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
 
     async fn chat(&mut self, _: Option<&str>, _: &str) -> anyhow::Result<String> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
 
     async fn generate_stream(
@@ -154,11 +154,11 @@ struct SequencedRecordingProvider {
 #[async_trait::async_trait]
 impl LlmProvider for SequencedRecordingProvider {
     async fn generate(&mut self, _: GenerationRequest) -> anyhow::Result<GenerationResponse> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
 
     async fn chat(&mut self, _: Option<&str>, _: &str) -> anyhow::Result<String> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
 
     async fn generate_stream(

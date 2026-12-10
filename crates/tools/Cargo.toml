@@ -22,3 +22,6 @@ alan-kernel = { path = "../kernel" }
 alan-memfs = { path = "../memfs" }
 async-trait.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true

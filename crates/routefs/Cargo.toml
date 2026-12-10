@@ -16,3 +16,6 @@ serde_json.workspace = true
 alan-kernel = { path = "../kernel" }
 alan-shell = { path = "../shell" }
 tokio = { workspace = true }
+
+[lints]
+workspace = true

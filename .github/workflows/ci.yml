@@ -95,16 +95,24 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
 
       - name: Build
-        run: cargo build --workspace --all-targets
+        run: cargo build --locked --workspace --all-targets
 
       - name: Run tests
-        run: cargo test --workspace --all-targets
+        run: cargo nextest run --locked --workspace --all-targets
+
+      - name: Run mount-table lock discipline tests
+        env:
+          RUSTFLAGS: --cfg tokio_unstable
+        run: cargo test --locked -p alan-kernel --lib mountfs::lock_discipline_tests -- --nocapture
 
       - name: Install migration process probe tools
         if: runner.os == 'Linux'

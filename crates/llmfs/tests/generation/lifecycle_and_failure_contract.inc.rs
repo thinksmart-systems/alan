@@ -688,10 +688,10 @@ struct SlowStartupProvider(Option<Arc<tokio::sync::Notify>>);
 #[async_trait::async_trait]
 impl LlmProvider for SlowStartupProvider {
     async fn generate(&mut self, _: GenerationRequest) -> anyhow::Result<GenerationResponse> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn chat(&mut self, _: Option<&str>, _: &str) -> anyhow::Result<String> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn generate_stream(
         &mut self,
@@ -814,10 +814,10 @@ struct StreamErrorProvider;
 #[async_trait::async_trait]
 impl LlmProvider for StreamErrorProvider {
     async fn generate(&mut self, _: GenerationRequest) -> anyhow::Result<GenerationResponse> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn chat(&mut self, _: Option<&str>, _: &str) -> anyhow::Result<String> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn generate_stream(
         &mut self,

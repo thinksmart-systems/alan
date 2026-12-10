@@ -4,6 +4,12 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
+branch="$(git symbolic-ref --quiet --short HEAD || true)"
+if [[ "$branch" == "main" && "${ALLOW_MAIN_COMMIT:-0}" != "1" ]]; then
+    printf 'error: direct commits to main are blocked; use a branch or set ALLOW_MAIN_COMMIT=1\n' >&2
+    exit 1
+fi
+
 git diff --cached --check
 
 quality_root="$ROOT"
@@ -16,8 +22,13 @@ if ! git diff --quiet || [[ -n "$untracked" ]]; then
     quality_root="$snapshot"
     export ALAN_QUALITY_GIT_DIR
     ALAN_QUALITY_GIT_DIR="$(git rev-parse --absolute-git-dir)"
-    export ALAN_QUALITY_TARGET_DIR="$ROOT/target/quality-gate"
-    export ALAN_BUILD_OWNER="$ROOT"
 fi
 
-"$quality_root/scripts/check-quality.sh"
+(
+    cd "$quality_root"
+    cargo fmt --all -- --check
+    "$quality_root/scripts/check-rust-source-size.sh"
+    "$quality_root/scripts/check-rust-architecture.sh"
+    "$quality_root/scripts/check-host-source-boundaries.sh"
+    bash "$quality_root/scripts/check-openspec-current-surfaces.sh"
+)
