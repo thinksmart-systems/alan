@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Isolate temp git repos from inherited git hook environment variables (e.g. pre-push).
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+# Isolate temp git repos from inherited git hook and CI quality-gate env vars.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR ALAN_QUALITY_BASE_REF ALAN_QUALITY_GIT_DIR
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_root="$(mktemp -d /tmp/alan-governance-tests.XXXXXX)"
