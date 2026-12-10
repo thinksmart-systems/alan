@@ -379,6 +379,7 @@ impl RolloutRecorder {
     }
 
     /// Record an item
+    #[tracing::instrument(level = "debug", skip(self, item), fields(rollout_id = %self.rollout_id))]
     pub fn record_nowait(&self, item: RolloutItem) -> Result<()> {
         if let Err(err) = self.writer.send(RolloutCmd::Record(Box::new(item))) {
             warn!("Rollout channel closed, cannot record item");
@@ -393,10 +394,16 @@ impl RolloutRecorder {
     }
 
     /// Persist a batch of items atomically with a single flush acknowledgement.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, items),
+        fields(rollout_id = %self.rollout_id, item_count = items.len())
+    )]
     pub async fn persist_batch(&self, items: Vec<RolloutItem>) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
+        debug_assert!(!self.rollout_id.is_empty(), "rollout_id must be non-empty");
         let (ack_tx, ack_rx) = oneshot::channel();
         if let Err(err) = self
             .writer

@@ -173,8 +173,13 @@ impl Namespace {
     /// Mount `tree` at absolute path `at` with the given access. A later mount at
     /// the same prefix shadows an earlier one (last wins), which is how a
     /// namespace is re-assembled.
+    #[tracing::instrument(level = "debug", skip(self, tree))]
     pub fn mount(&mut self, at: &str, tree: InProcessTransport, access: Access) {
         let prefix = split_path(at);
+        debug_assert!(
+            prefix.iter().all(|c| !c.is_empty() && !c.contains('/')),
+            "split_path must yield non-empty, slash-free components"
+        );
         let canonical_prefix = self
             .mounts
             .iter()
@@ -195,6 +200,7 @@ impl Namespace {
     /// handles like `/srv/bin` and `/srv/agent-bin`. v1 aliases whole mount
     /// points (the bound prefix must name a mount), preserving each tree's
     /// access.
+    #[tracing::instrument(level = "debug", skip(self))]
     pub fn bind(&mut self, new: &str, existing: &str) {
         let existing_prefix = split_path(existing);
         let new_prefix = split_path(new);
@@ -214,6 +220,7 @@ impl Namespace {
 
     /// Remove every mount at exactly `at`. Restricting one's own view never
     /// affects another namespace.
+    #[tracing::instrument(level = "debug", skip(self))]
     pub fn unmount(&mut self, at: &str) {
         let prefix = split_path(at);
         self.mounts.retain(|m| m.prefix != prefix);
@@ -262,6 +269,7 @@ impl Namespace {
     /// with the same path substitution so a bounded tree such as `/bin` keeps
     /// its installed executables, while requested read-only access narrows the
     /// whole projected tree.
+    #[tracing::instrument(level = "debug", skip(self, declarations))]
     pub fn project_mounts<'a>(
         &self,
         declarations: impl IntoIterator<Item = (&'a str, &'a str, Access)>,
@@ -287,14 +295,19 @@ impl Namespace {
             {
                 let mut prefix = target_prefix.clone();
                 prefix.extend_from_slice(&mount.prefix[source_prefix.len()..]);
+                let projected_access = match requested_access {
+                    Access::ReadOnly => Access::ReadOnly,
+                    Access::ReadWrite => mount.access,
+                };
+                debug_assert!(
+                    satisfies_access(mount.access, projected_access),
+                    "project_mounts must never escalate mount access"
+                );
                 projected.push(Mount {
                     prefix,
                     canonical_prefix: mount.canonical_prefix.clone(),
                     tree: mount.tree.clone(),
-                    access: match requested_access {
-                        Access::ReadOnly => Access::ReadOnly,
-                        Access::ReadWrite => mount.access,
-                    },
+                    access: projected_access,
                 });
             }
         }
@@ -332,6 +345,7 @@ impl Namespace {
     /// Resolve an absolute path to its backing tree and the components to walk
     /// within it. The mount with the longest matching prefix wins; among equal
     /// prefixes, the most recent mount wins. An unmounted path is [`Unreachable`].
+    #[tracing::instrument(level = "debug", skip(self))]
     pub fn resolve(&self, path: &str) -> Result<Resolved, Unreachable> {
         let components = split_path(path);
         let mut best: Option<&Mount> = None;
@@ -347,10 +361,16 @@ impl Namespace {
             }
         }
         let mount = best.ok_or(Unreachable)?;
+        debug_assert!(
+            is_prefix(&mount.prefix, &components),
+            "selected mount prefix must match target components"
+        );
+        let rel = components[mount.prefix.len()..].to_vec();
+        debug_assert_eq!(mount.prefix.len() + rel.len(), components.len());
         Ok(Resolved {
             tree: mount.tree.clone(),
             canonical_prefix: mount.canonical_prefix.clone(),
-            rel: components[mount.prefix.len()..].to_vec(),
+            rel,
             access: mount.access,
         })
     }

@@ -555,6 +555,11 @@ impl AgentMachine {
     }
 
     /// Reset in-memory session state and rotate to a fresh durable rollout when configured.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, rollouts_dir, rollout_cwd),
+        fields(process_path, model)
+    )]
     pub(crate) async fn reset_session(
         &mut self,
         process_path: &str,
@@ -605,6 +610,10 @@ impl AgentMachine {
         .await?;
         self.memory_record_id = next_recorder.rollout_id().to_string();
         self.recorder = Some(next_recorder.clone());
+        debug_assert!(
+            self.tape.messages().is_empty() && !self.has_active_task && self.user_turn_ordinal == 0,
+            "reset_session must leave tape empty and turn state cleared"
+        );
         Ok(Some(next_recorder))
     }
 
@@ -615,6 +624,7 @@ impl AgentMachine {
     ///
     /// A "turn" is approximated as one user message plus any following assistant/tool
     /// messages until the next user message.
+    #[tracing::instrument(level = "debug", skip(self))]
     pub fn rollback_last_turns(&mut self, requested_turns: u32) -> RollbackOutcome {
         if requested_turns == 0 {
             return RollbackOutcome {
@@ -672,6 +682,15 @@ impl AgentMachine {
                 "scope": "in_memory",
                 "warning": ROLLBACK_NON_DURABLE_WARNING
             }),
+        );
+
+        debug_assert!(
+            user_turns_seen <= requested_turns,
+            "rollback must not remove more turns than requested"
+        );
+        debug_assert!(
+            self.tape.messages().len() + removed_messages == remove_from + removed_messages,
+            "retained tape length must equal remove_from after rollback"
         );
 
         RollbackOutcome {

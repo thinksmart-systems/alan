@@ -306,6 +306,10 @@ impl ProcessTable {
 
     fn alloc_pid(&mut self) -> Pid {
         let pid = Pid(self.next);
+        debug_assert!(
+            pid.0 != LISTING_KEY,
+            "allocated pid must never collide with LISTING_KEY"
+        );
         self.next += 1;
         pid
     }
@@ -333,6 +337,7 @@ impl ProcessTable {
         })
     }
 
+    #[tracing::instrument(level = "debug", skip(self, build_namespace))]
     pub fn clone_begin_with_namespace_generation(
         &mut self,
         parent: Option<Pid>,
@@ -359,8 +364,17 @@ impl ProcessTable {
     /// If `exec.link_parent` is `true` and the spawning parent has already
     /// exited before commit, the child commits directly into the cancelled
     /// terminal state so no race window can leave a linked orphan running.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, exec),
+        fields(executable = %exec.executable, link_parent = exec.link_parent)
+    )]
     pub fn commit(&mut self, slot: Pid, exec: ExecSpec) -> Option<Pid> {
         let pending = self.pending.remove(&slot)?;
+        debug_assert!(
+            !self.processes.contains_key(&slot),
+            "pending slot must not already exist in committed process table"
+        );
         let parent_already_exited = exec.link_parent
             && pending
                 .parent
@@ -375,6 +389,11 @@ impl ProcessTable {
         } else {
             (Status::Running, None, None)
         };
+        debug_assert!(
+            (status == Status::Exited) == exit_code.is_some()
+                && (status == Status::Exited) == exit_reason.is_some(),
+            "process terminal status must agree with exit_code and exit_reason"
+        );
         self.processes.insert(
             slot,
             Process {
@@ -395,6 +414,7 @@ impl ProcessTable {
 
     /// Discard a pending slot (spawn aborted/rejected). It was never public, so
     /// nothing leaks and no `/proc` watcher observed it.
+    #[tracing::instrument(level = "debug", skip(self))]
     pub fn discard(&mut self, slot: Pid) {
         self.pending.remove(&slot);
     }
@@ -441,6 +461,7 @@ impl ProcessTable {
     ///
     /// Returns every process that transitioned from `Running` to `Exited` (empty
     /// if `pid` was absent or already exited).
+    #[tracing::instrument(level = "debug", skip(self))]
     pub fn exit_with_reason(
         &mut self,
         pid: Pid,
@@ -496,6 +517,27 @@ impl ProcessTable {
             }
         }
 
+        debug_assert!(
+            exited.iter().all(|item| {
+                self.processes.get(&item.pid).is_some_and(|proc| {
+                    proc.status == Status::Exited
+                        && proc.exit_code == Some(item.exit_code)
+                        && proc.exit_reason == Some(item.reason)
+                })
+            }),
+            "all returned ProcessExit entries must match terminal process table state"
+        );
+        debug_assert!(
+            !self.processes.values().any(|child| {
+                child.status == Status::Running
+                    && child.exec.link_parent
+                    && child
+                        .parent
+                        .is_some_and(|parent| exited.iter().any(|e| e.pid == parent))
+            }),
+            "no link_parent child of an exited process may remain Running"
+        );
+
         exited
     }
 
@@ -507,5 +549,45 @@ impl ProcessTable {
     /// Borrow a committed process by pid.
     pub fn get(&self, pid: Pid) -> Option<&Process> {
         self.processes.get(&pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_with_reason_cascades_to_multiple_linked_children() {
+        let mut table = ProcessTable::new();
+        let make_exec = |link_parent| ExecSpec {
+            executable: "/bin/test".to_string(),
+            args: Vec::new(),
+            namespace: ExecNamespaceManifest::default(),
+            descriptors: BTreeMap::new(),
+            link_parent,
+        };
+
+        let p = table
+            .clone_begin(None, Namespace::new(), Credentials::system())
+            .expect("parent slot");
+        table.commit(p, make_exec(false)).expect("commit parent");
+
+        let c1 = table
+            .clone_begin(Some(p), Namespace::new(), Credentials::system())
+            .expect("c1 slot");
+        table.commit(c1, make_exec(true)).expect("commit c1");
+
+        let c2 = table
+            .clone_begin(Some(p), Namespace::new(), Credentials::system())
+            .expect("c2 slot");
+        table.commit(c2, make_exec(true)).expect("commit c2");
+
+        let exited = table.exit_with_reason(p, 0, ExitReason::Normal);
+        assert_eq!(exited.len(), 3);
+        assert_eq!(exited[0].pid, p);
+        assert_eq!(exited[1].pid, c1);
+        assert_eq!(exited[2].pid, c2);
+        assert_eq!(table.get(c1).unwrap().status, Status::Exited);
+        assert_eq!(table.get(c2).unwrap().status, Status::Exited);
     }
 }
