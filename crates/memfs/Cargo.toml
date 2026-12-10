@@ -11,3 +11,6 @@ alan-ap = { path = "../ap" }
 alan-knowledge.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true }
+
+[lints]
+workspace = true

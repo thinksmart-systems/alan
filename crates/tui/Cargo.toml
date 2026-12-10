@@ -33,3 +33,6 @@ alan-kernel = { path = "../kernel" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 vt100.workspace = true
+
+[lints]
+workspace = true

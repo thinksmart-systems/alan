@@ -460,10 +460,10 @@ struct RecordingProvider {
 #[async_trait::async_trait]
 impl LlmProvider for RecordingProvider {
     async fn generate(&mut self, _: GenerationRequest) -> anyhow::Result<GenerationResponse> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn chat(&mut self, _: Option<&str>, _: &str) -> anyhow::Result<String> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn generate_stream(
         &mut self,
@@ -484,10 +484,10 @@ impl LlmProvider for RecordingProvider {
 #[async_trait::async_trait]
 impl LlmProvider for EarlyCloseProvider {
     async fn generate(&mut self, _: GenerationRequest) -> anyhow::Result<GenerationResponse> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn chat(&mut self, _: Option<&str>, _: &str) -> anyhow::Result<String> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn generate_stream(
         &mut self,
@@ -508,10 +508,10 @@ impl LlmProvider for EarlyCloseProvider {
 #[async_trait::async_trait]
 impl LlmProvider for StartupFailProvider {
     async fn generate(&mut self, _: GenerationRequest) -> anyhow::Result<GenerationResponse> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn chat(&mut self, _: Option<&str>, _: &str) -> anyhow::Result<String> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn generate_stream(
         &mut self,
@@ -527,10 +527,10 @@ impl LlmProvider for StartupFailProvider {
 #[async_trait::async_trait]
 impl LlmProvider for HangingProvider {
     async fn generate(&mut self, _: GenerationRequest) -> anyhow::Result<GenerationResponse> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn chat(&mut self, _: Option<&str>, _: &str) -> anyhow::Result<String> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn generate_stream(
         &mut self,
@@ -552,10 +552,10 @@ impl LlmProvider for HangingProvider {
 #[async_trait::async_trait]
 impl LlmProvider for UsageProvider {
     async fn generate(&mut self, _: GenerationRequest) -> anyhow::Result<GenerationResponse> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn chat(&mut self, _: Option<&str>, _: &str) -> anyhow::Result<String> {
-        unimplemented!()
+        unreachable!("streaming test provider")
     }
     async fn generate_stream(
         &mut self,

@@ -126,9 +126,13 @@ Prefer Just for complete workflows:
 ```bash
 just test
 just check
+just verify
 just quality
 just fmt
 just lint
+just deny
+just unused-deps
+just smoke
 just build
 just install-hooks
 just install
@@ -136,6 +140,7 @@ just standalone-distribution-test
 ```
 
 `just quality` is the canonical non-mutating clean-code and architecture gate.
+After Rust changes, run `just verify` (`quality` + `test` + `smoke`).
 CI is the merge-blocking authority; `just install-hooks` enables the same gate
 as local pre-commit feedback. The hook can be bypassed locally with
 `--no-verify`, but required CI cannot.
@@ -147,6 +152,7 @@ cargo test --workspace
 cargo test -p alan-agent-engine
 cargo test -p alan-agent-protocol
 cargo test -p alan-terminal-ui
+cargo test -p alan-llm --features mock
 cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
@@ -156,10 +162,10 @@ CLI behavior and macOS Rust platform adapters; no Apple UI build is needed.
 
 ## Rust style
 
-- Rust edition 2024, four spaces, 100-column target.
+- Rust edition 2024, four spaces, 100-column target; clippy thresholds in `clippy.toml`.
 - `anyhow` for application errors and `thiserror` for library errors.
 - Tokio for async execution.
-- `tracing` for observability.
+- `tracing` for observability (prefer `tracing` over `println!`).
 - Document public APIs with `///` comments.
 - Keep modules small enough that ownership is legible.
 - Async `select!` discipline: a future pinned across iterations is polled by its
@@ -216,9 +222,29 @@ Store services, never to a Host project directory.
 ## Specification workflow
 
 OpenSpec is the sole normative spec and planning surface. Put proposals,
-designs, task lists, and deltas under `openspec/changes/<change-id>/`. Do not
-create alternative spec documents elsewhere. Historical files under
-`openspec/changes/archive/` are immutable and non-normative.
+designs, task lists, and deltas under `openspec/changes/<change-id>/`; merged
+long-lived contracts live in `openspec/specs/`. Do NOT create spec files under
+`docs/superpowers/specs/`, `docs/spec/`, or `plans/` — this overrides any
+default workflow that writes design docs elsewhere. Completed changes are
+archived to `openspec/changes/archive/YYYY-MM-DD-<change-id>/`; historical
+files under `openspec/changes/archive/` are immutable and non-normative.
+
+## Change Impact Gate
+
+Before opening a PR or merging changes:
+- Branch from `main`; use conventional-style commit messages (for example,
+  `fix(agent-engine): preserve machine state when a turn fails`).
+- Run `just quality` (or `just verify` after Rust changes) and `just deny` when
+  dependencies change; verify `scripts/check-rust-architecture.sh`,
+  `scripts/check-rust-source-size.sh`, `scripts/check-host-source-boundaries.sh`,
+  and `just openspec-check` pass without introducing unapproved debt.
+- Declare `Operated runtime:` in the PR description (for example,
+  `Operated runtime: local macOS workspace (no live provider calls)` or the
+  exact runtime/harness exercised) so reviewers know what was verified live vs.
+  under test doubles.
+
+Note: `CLAUDE.md` is a symlink to this file so all coding agents share one
+canonical guide.
 
 ## Product design context
 

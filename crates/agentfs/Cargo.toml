@@ -17,3 +17,6 @@ tokio = { workspace = true }
 alan-kernel = { path = "../kernel" }
 alan-memfs = { path = "../memfs" }
 alan-shell = { path = "../shell" }
+
+[lints]
+workspace = true

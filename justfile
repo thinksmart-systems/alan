@@ -4,9 +4,15 @@
 default:
     @just --list
 
-# Run tests
+# Run tests (uses cargo-nextest when installed, falls back to cargo test)
 test:
-    python3 scripts/build_artifacts.py run -- cargo test --workspace
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        python3 scripts/build_artifacts.py run -- cargo nextest run --locked --workspace
+    else
+        python3 scripts/build_artifacts.py run -- cargo test --locked --workspace
+    fi
 
 # Mount-table lock discipline tests, with tokio task ids in the output
 lock-discipline:
@@ -46,7 +52,21 @@ quality:
 # Keep the familiar lint entry point aligned with the canonical quality gate
 lint: quality
 
-# Install the versioned pre-commit hook for this checkout
+# Check dependency licenses, advisories, bans, and sources via cargo-deny
+deny:
+    cargo deny check
+
+# Audit unused Rust dependencies via cargo-machete
+unused-deps:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v cargo-machete >/dev/null 2>&1; then
+        printf 'error: cargo-machete is not installed (install via: cargo install cargo-machete)\n' >&2
+        exit 1
+    fi
+    cargo machete
+
+# Install the versioned git hooks (pre-commit and pre-push) for this checkout
 install-hooks:
     git config core.hooksPath .githooks
     @echo "Installed repository hooks from .githooks"

@@ -64,3 +64,6 @@ tokio = { workspace = true, features = ["test-util"] }
 default = ["tree-sitter-sandbox"]
 tree-sitter-sandbox = ["dep:tree-sitter", "dep:tree-sitter-bash"]
 mock = ["alan-llm/mock"]
+
+[lints]
+workspace = true

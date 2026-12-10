@@ -39,3 +39,6 @@ jsonschema.workspace = true
 alan-llm = { workspace = true, features = ["mock", "all-providers"] }
 alan-agent-engine = { workspace = true, features = ["tree-sitter-sandbox"] }
 tempfile.workspace = true
+
+[lints]
+workspace = true
