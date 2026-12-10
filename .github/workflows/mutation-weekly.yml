@@ -1,0 +1,72 @@
+name: Mutation Testing (Weekly)
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      mutate_file:
+        description: "Optional single Rust file to mutate (defaults to crates/hostfs/src/policy.rs and crates/kernel/src/namespace.rs)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    name: Cargo Mutants
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.0
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@cargo-mutants
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+
+      - name: Run cargo mutants
+        env:
+          MUTATE_FILE: ${{ inputs.mutate_file }}
+        run: |
+          set -euo pipefail
+          if [ -n "$MUTATE_FILE" ]; then
+            cargo mutants \
+              --locked \
+              --file "$MUTATE_FILE" \
+              --timeout 120 \
+              --no-shuffle \
+              --output mutants.out
+          else
+            cargo mutants \
+              --locked \
+              --file crates/hostfs/src/policy.rs \
+              --file crates/kernel/src/namespace.rs \
+              --timeout 120 \
+              --no-shuffle \
+              --output mutants.out
+          fi
+
+      - name: Upload mutation testing report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-out
+          path: mutants.out
+          retention-days: 14
+          if-no-files-found: warn

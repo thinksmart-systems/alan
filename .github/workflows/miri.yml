@@ -1,0 +1,50 @@
+name: Miri (Undefined Behavior Check)
+
+on:
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+  pull_request:
+    branches: [main, master]
+    paths:
+      - "crates/ap/**"
+      - "crates/agent-protocol/**"
+      - ".github/workflows/miri.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  MIRIFLAGS: "-Zmiri-disable-isolation"
+
+jobs:
+  miri:
+    name: Miri (alan-ap & alan-agent-protocol)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust nightly with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+
+      - name: Setup Miri sysroot
+        run: cargo +nightly miri setup
+
+      - name: Run Miri on alan-ap unit tests
+        run: cargo +nightly miri test --locked -p alan-ap --lib
+
+      - name: Run Miri on alan-agent-protocol unit tests
+        run: cargo +nightly miri test --locked -p alan-agent-protocol --lib
