@@ -56,6 +56,17 @@ lint: quality
 deny:
     cargo deny check
 
+# Run Quint formal specification typecheck and bounded invariant simulation
+formal-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v quint >/dev/null 2>&1; then
+        printf 'error: quint is not installed (install via: npm install -g @informalsystems/quint)\n' >&2
+        exit 1
+    fi
+    quint typecheck formal/mountfs_lifecycle.qnt
+    quint run --invariant=safetyInv --max-steps=50 formal/mountfs_lifecycle.qnt
+
 # Audit unused Rust dependencies via cargo-machete
 unused-deps:
     #!/usr/bin/env bash

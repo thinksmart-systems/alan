@@ -23,6 +23,7 @@ members = [
     "crates/tui",
     "crates/alan",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.11"
@@ -105,6 +106,7 @@ unicode-width = "0.2"
 vt100 = "0.18"
 
 # Testing
+proptest = "1"
 tempfile = "3"
 
 # Random number generation for jitter

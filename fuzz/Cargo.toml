@@ -1,0 +1,32 @@
+[package]
+name = "alan-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+alan-ap = { path = "../crates/ap" }
+alan-hostfs = { path = "../crates/hostfs" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "io-util"] }
+
+# Standalone workspace so `cargo test --workspace` at the repo root stays unaffected.
+[workspace]
+
+[[bin]]
+name = "ap_wire"
+path = "fuzz_targets/ap_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hostfs_path"
+path = "fuzz_targets/hostfs_path.rs"
+test = false
+doc = false
+bench = false
