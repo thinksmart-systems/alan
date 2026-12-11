@@ -836,13 +836,8 @@ impl Store {
     ) {
         if mode == LaunchMode::Fresh
             && let Some(inst) = self.instances.with_untracked(|list| {
-                list.iter()
-                    .find(|i| {
-                        !i.ephemeral
-                            && i.project_dir
-                                .as_deref()
-                                .is_some_and(|d| same_dir(d, &project_dir))
-                    })
+                primary_instance_for_dir(list, &project_dir)
+                    .filter(|i| !i.ephemeral)
                     .cloned()
             })
         {
@@ -1136,15 +1131,8 @@ impl Store {
     }
 
     pub fn instance_for_project(&self, project: &ProjectRecordDto) -> Option<Instance> {
-        self.instances.with(|list| {
-            list.iter()
-                .find(|i| {
-                    i.project_dir
-                        .as_deref()
-                        .is_some_and(|dir| same_dir(dir, &project.canonical_root_path))
-                })
-                .cloned()
-        })
+        self.instances
+            .with(|list| primary_instance_for_dir(list, &project.canonical_root_path).cloned())
     }
 
     pub fn select_project(&self, project_key: &str) {
