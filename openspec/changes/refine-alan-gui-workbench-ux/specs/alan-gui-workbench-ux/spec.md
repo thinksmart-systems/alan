@@ -28,37 +28,16 @@ Defines the refined Alan9 personal computing workbench UX contract for `Alan.app
 - **THEN** `Scratchpad (--ephemeral)` and the `+` project bind module are accessible there
 - **AND** activating `Scratchpad (--ephemeral)` opens an ephemeral Root session isolated from persistent project Ledgers
 
-### Requirement: Dual-orientation Project Rack, Split-Drawer Recessed Bay, and single-source layout enforce zero cross-pane redundancy
-`Alan.app` SHALL organize the workbench around a dual-orientation 1U Project Rack (`RackLayout::Top` default Form 3 and `RackLayout::Side` Form 4) with an iOS 6 split-drawer recessed bay (`BAY`), a full-width Stage, and a default-collapsed 2-tab Right Inspector—preserving zero cross-pane redundancy and isomorphic structure across `Field` and `Swiss` editions in Light and Dark modes.
+### Requirement: Navigator and single-source layout enforce zero cross-pane redundancy
+`Alan.app` SHALL keep every piece of workbench state in one canonical pane: the left navigator owns projects, Workstreams and child Processes; Stage owns the focused narrative; the Inspector owns context, usage and files. Navigator form and visual design are owned by `polish-alan-gui-pro-workbench`, which supersedes the Project Rack, Recessed Bay and `Field` / `Swiss` requirements.
 
-#### Scenario: Dual interchangeable Rack orientations switch live and via CLI
-- **WHEN** the user runs `Alan.app` in default `Top` mode (`RackLayout::Top`) versus switching to `Side` mode (`RackLayout::Side`) via topbar `Top | Side`, `⌘K`, or `--rack top|side`
-- **THEN** `Top` renders a full-width horizontal 1U Eurorack chassis strip across the top (`~175px` minimum blade width with horizontal scroll beyond 5–6 projects), freeing the full left side for Stage, and splits downward via an upward machined pointer notch (`▲`) into a full-width recessed bay
-- **AND** `Side` renders a fixed vertical 1U Project Rack on the left whose project slots never jump vertically, pulling out a full-height vertical recessed chassis bay (`BAY`) to the right via a leftward machined pointer notch (`◀`) with vertical scroll for 10–20 Workstreams (floating or auto-closing on narrow `<1100px` viewports unless `Pin` is enabled)
-
-#### Scenario: Open and close trigger cadence governs blades, latch pills, and bay cartridges
-- **WHEN** the user interacts with the active project blade, `N WS ▾` latch pill, Stage Header bay trigger (`Bay · N WS (⌘E)`), `⌘E`, or bay cartridges
-- **THEN** re-clicking the active project blade, clicking its `N WS ▾` latch pill, clicking the Stage Header bay trigger, or pressing `⌘E` splits open the recessed bay
-- **AND** clicking any cartridge inside the bay (`Root`, Workstream, or live child Process) activates it on Stage and auto-closes the bay unless `Pin` is enabled inside the bay
-
-#### Scenario: Split-drawer recessed bay is the single authoritative home for Workstreams and Processes
+#### Scenario: Workstreams and Processes have one authoritative home
 - **WHEN** the user inspects or creates Workstreams and child Agent Processes
-- **THEN** the duplicate Stage Header collapsible Workstreams strip is absent, leaving Stage Header with only the clickable focus breadcrumb (`project / Root ▸ #42 · CoW` returning to Root in one click), optional `tty` badge, quiet `Bay · N WS (⌘E)` trigger, and `Chat | Tape` (`⌘T`) switcher
-- **AND** the split-drawer recessed bay serves as the single authoritative home for `Root`, Workstreams, live child Processes (with deterministic geometric or pixel-beacon avatars and zero human personas or `@mention` chat affordances), `Pin` toggle, and an inline `+ New Workstream` creation bar at the bay bottom that inserts a new Workstream cartridge immediately without modal dialogs
-- **AND** `Top` bay arranges cartridges in a multi-row grid (`~220px` cards, 4–5 per row, max `~230px` height with vertical scroll inside the bay), while `Side` bay stacks them vertically full-height
-
-#### Scenario: Topbar controls stay discreet while Right Inspector defaults collapsed with two X-Ray tabs
-- **WHEN** `Alan.app` renders the topbar and attaches to a project
-- **THEN** the topbar right holds discreet `⌘K`, `Mounts · N`, `Files`, `Top | Side`, `Field | Swiss`, `Light | Dark`, and `⚙` (`Settings ⌘,`) controls, while `Sound` configuration remains in `Settings > General & Sound` and `⌘K`
-- **AND** the Right Inspector starts collapsed, toggles via `⌘\` or topbar `Mounts · N` / `Files` capsules (pinnable on wide viewports), and exposes only `Mounts & Inbox` and `Files` (with `Mount in Finder`), omitting any redundant `/proc` tab
-
-#### Scenario: Isomorphic Field and Swiss editions express distinct material craft
-- **WHEN** the user switches between `Field` (`Field Silver` / `Field Black`) and `Swiss` (`Light` / `Dark`) editions
-- **THEN** `Field` renders CNC anodized 1U blades, a top specular chamfer, subtle rail CNC fastener marks, a dark micro-perforated backplate with inner top shadow, a machined `▲`/`◀` pointer notch, and recessed optical micro-LEDs (`idle`, `running`, orange `yield`)
-- **AND** `Swiss` maintains 100% isomorphic split-drawer structure, layout hierarchy, keyboard shortcuts, telemetry fields, and `▲`/`◀` notch using crisp matte architectural planes, 1px hairlines, and Klein Blue / high-contrast accents without screws or perforation dots
+- **THEN** they are listed and created only in the navigator's active-project agent list
+- **AND** Stage carries no duplicate Workstreams strip and the Inspector carries no `/proc` tab
 
 ### Requirement: Global Needs You Yield bar separates blocking decisions from Inbox
-`Alan.app` SHALL render a global `36px` blocking `Needs You` Yield bar above Stage (below the Top Rack/Bay in `Top` layout and below the Topbar in `Side` layout) for cross-project human approvals and escalations, keeping non-blocking Cron Inbox digests out of the blocking bar.
+`Alan.app` SHALL render a global `36px` blocking `Needs You` Yield bar above Stage (directly below the topbar) for cross-project human approvals and escalations, keeping non-blocking Cron Inbox digests out of the blocking bar.
 
 #### Scenario: Yield bar cycles across projects and supports inline triage
 - **WHEN** one or more attached projects have pending human approval or Yield requests
@@ -66,7 +45,7 @@ Defines the refined Alan9 personal computing workbench UX contract for `Alan.app
 
 #### Scenario: Cron Inbox digests remain non-blocking on the Project Rack
 - **WHEN** an autonomous Cron run produces an informational digest without requiring human intervention
-- **THEN** the digest increments the quiet unread indicator on the Project Rack blade and surfaces in Root Inbox summary and `Mounts & Inbox` without triggering the blocking `Needs You` bar
+- **THEN** the digest increments the quiet unread indicator on the navigator project row and surfaces in the Root Inbox summary and the Inspector `Context` tab without triggering the blocking `Needs You` bar
 
 ### Requirement: Stage presents Chat, Tape checkpoints, Changes diff, and Handoff Receipts
 Center Stage SHALL render clean `Chat` narrative with collapsed read-only `Action Summary` disclosures, Inline Live Process Receipt Cards, structured Handoff Receipt Cards, per-Checkpoint `Tape` rollback without a `Graph` view (Checkpoint Fork deferred pending runtime support), full-width `Changes` (`⌘D`), and exact external handoff.
