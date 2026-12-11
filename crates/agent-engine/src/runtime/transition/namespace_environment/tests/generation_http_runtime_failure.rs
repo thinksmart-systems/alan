@@ -307,7 +307,7 @@ async fn local_http_runtime_exact_input(outcome: HttpOutcome) {
     let tape = String::from_utf8(shell.cat("/agent/1/machine/tape").await.unwrap()).unwrap();
     if retries {
         assert!(tape.contains("recovered-http-timeout"));
-        assert_eq!(history.iter().filter(|item| matches!(item, RolloutItem::Message(message) if message.role == "assistant")).count(), 1);
+        assert_eq!(history.iter().filter(|item| matches!(item, RolloutItem::Message(message) if message.role == crate::rollout::RolloutMessageRole::Assistant)).count(), 1);
         assert!(
             !history
                 .iter()
@@ -323,7 +323,7 @@ async fn local_http_runtime_exact_input(outcome: HttpOutcome) {
         );
         assert!(
             !history.iter().any(
-                |item| matches!(item, RolloutItem::Message(message) if message.role == "assistant")
+                |item| matches!(item, RolloutItem::Message(message) if message.role == crate::rollout::RolloutMessageRole::Assistant)
                     || matches!(item, RolloutItem::ToolCall(_))
                     || matches!(item, RolloutItem::Event(event) if event.event_type == "text_delta")
             ),

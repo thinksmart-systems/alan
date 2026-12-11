@@ -22,7 +22,7 @@ impl LlmFs {
         if fid == Fid::ROOT {
             return Ok(Node::Root);
         }
-        let state = self.state.lock().unwrap();
+        let state = crate::lock_unpoisoned(&self.state);
         state
             .fids
             .get(&(self.view_id, fid))
@@ -31,12 +31,12 @@ impl LlmFs {
     }
 
     fn child(&self, node: &Node, name: &str) -> Result<Node, ErrorCode> {
-        let state = self.state.lock().unwrap();
+        let state = crate::lock_unpoisoned(&self.state);
         resolve::child(&state, self, node, name)
     }
 
     fn computed_bytes(&self, node: &Node) -> Result<Vec<u8>, ErrorCode> {
-        let state = self.state.lock().unwrap();
+        let state = crate::lock_unpoisoned(&self.state);
         computed_bytes(
             &state,
             &self.shared,
@@ -88,7 +88,7 @@ impl FileServer for LlmFs {
         for name in names {
             node = self.child(&node, name)?;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::lock_unpoisoned(&self.state);
         let newfid = (self.view_id, newfid);
         if state.fids.contains_key(&newfid) {
             return Err(ErrorCode::BadRequest);
@@ -99,7 +99,7 @@ impl FileServer for LlmFs {
     }
 
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::lock_unpoisoned(&self.state);
         let fid_key = (self.view_id, fid);
         if state.fids.get(&fid_key).is_some_and(|f| f.mode.is_some()) {
             return Err(ErrorCode::BadRequest);
@@ -180,7 +180,7 @@ impl FileServer for LlmFs {
 
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
         let (node, clone_gen, opened_events) = {
-            let state = self.state.lock().unwrap();
+            let state = crate::lock_unpoisoned(&self.state);
             if fid == Fid::ROOT {
                 (Node::Root, None, None)
             } else {
@@ -202,7 +202,7 @@ impl FileServer for LlmFs {
             let events = if let Some(events) = opened_events {
                 events
             } else {
-                let state = self.state.lock().unwrap();
+                let state = crate::lock_unpoisoned(&self.state);
                 state.gens.get(id).ok_or(ErrorCode::NotFound)?.events()
             };
             return Ok(events.read(offset, count).await);
@@ -228,7 +228,7 @@ impl FileServer for LlmFs {
         }
 
         let action = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = crate::lock_unpoisoned(&self.state);
             let fid = (self.view_id, fid);
             let f = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
             if !matches!(f.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
@@ -301,7 +301,7 @@ impl FileServer for LlmFs {
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
         let (qid, len, writable) = {
-            let state = self.state.lock().unwrap();
+            let state = crate::lock_unpoisoned(&self.state);
             let (node, opened_events) = if fid == Fid::ROOT {
                 (Node::Root, None)
             } else {
@@ -370,7 +370,7 @@ impl FileServer for LlmFs {
             return Ok(());
         }
         let commit = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = crate::lock_unpoisoned(&self.state);
             let Some(f) = state.fids.remove(&(self.view_id, fid)) else {
                 return Err(ErrorCode::NotFound);
             };
@@ -397,7 +397,7 @@ impl FileServer for LlmFs {
 
 impl LlmFs {
     fn enqueue(&self, command: RuntimeCommand) -> Result<(), ErrorCode> {
-        if let Some(sender) = self.shared.commands.lock().unwrap().as_ref() {
+        if let Some(sender) = crate::lock_unpoisoned(&self.shared.commands).as_ref() {
             sender.try_send(command).map_err(|_| ErrorCode::Io)?;
         }
         Ok(())

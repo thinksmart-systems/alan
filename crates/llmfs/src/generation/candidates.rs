@@ -120,7 +120,7 @@ impl Attempts {
     pub(super) fn start(&mut self, operation: &Generation, resolved: &ResolvedCandidate) {
         let candidate = &resolved.candidate;
         if matches!(operation.target(), Target::Pool(_)) {
-            *operation.attempt_account.lock().unwrap() = Some(candidate.account.clone());
+            *crate::lock_unpoisoned(&operation.attempt_account) = Some(candidate.account.clone());
         }
         if let Some(previous) = self.0.replace(candidate.clone())
             && previous != *candidate
