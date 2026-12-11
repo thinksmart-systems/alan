@@ -349,14 +349,14 @@ fn unbound_tty_instances(store: Store) -> Vec<Instance> {
         .projects
         .with(|list| list.iter().map(|p| p.canonical_root_path.clone()).collect());
     store.instances.with(|list| {
+        let mut represented = std::collections::HashSet::new();
+        for dir in &bound_dirs {
+            if let Some(primary) = crate::state::primary_instance_for_dir(list, dir) {
+                represented.insert(primary.key().to_string());
+            }
+        }
         list.iter()
-            .filter(|inst| {
-                !inst.ephemeral
-                    && inst.is_tty()
-                    && !inst.project_dir.as_deref().is_some_and(|dir| {
-                        bound_dirs.iter().any(|b| crate::state::same_dir(b, dir))
-                    })
-            })
+            .filter(|inst| !inst.ephemeral && inst.is_tty() && !represented.contains(inst.key()))
             .cloned()
             .collect()
     })

@@ -397,15 +397,13 @@ fn build_activity_rows(
     is_starting: impl Fn(&Path) -> bool,
 ) -> Vec<ActivityRow> {
     let mut rows = Vec::new();
+    let mut represented = std::collections::HashSet::new();
     for p in projects {
-        let inst = instances.iter().find(|i| {
-            i.project_dir
-                .as_deref()
-                .is_some_and(|d| crate::state::same_dir(d, &p.canonical_root_path))
-        });
+        let inst = crate::state::primary_instance_for_dir(instances, &p.canonical_root_path);
         let detail = p.canonical_root_path.display().to_string();
         let target = ActivityTarget::Project(p.project_key.clone());
         if let Some(i) = inst {
+            represented.insert(i.key());
             rows.push(instance_row(i, target, p.display_name(), detail));
             continue;
         }
@@ -442,12 +440,7 @@ fn build_activity_rows(
         });
     }
     for i in instances {
-        let bound = i.project_dir.as_deref().is_some_and(|d| {
-            projects
-                .iter()
-                .any(|p| crate::state::same_dir(d, &p.canonical_root_path))
-        });
-        if bound {
+        if represented.contains(i.key()) {
             continue;
         }
         let (name, detail) = if i.is_scratchpad() {
@@ -3156,5 +3149,49 @@ mod tests {
 
         let summary = activity_summary(&rows);
         assert_eq!(summary, "1 workspace");
+
+        let make_inst = |boot_id: &str, link: Link| {
+            use crate::discovery::{Candidate, HostStatus};
+            Instance {
+                candidate: Candidate {
+                    runtime_dir: PathBuf::from(format!("/tmp/{boot_id}")),
+                    status: HostStatus {
+                        version: 2,
+                        local_attachment_protocol_version: 4,
+                        boot_id: boot_id.into(),
+                        pid: 1,
+                        readiness: "ready".into(),
+                        socket: PathBuf::from(format!("/tmp/{boot_id}/namespace.ap.sock")),
+                    },
+                },
+                agent: Some("/agent/root".into()),
+                focus_epoch: 0,
+                link,
+                snap: crate::client::Snapshot {
+                    agent: "/agent/root".into(),
+                    ..crate::client::Snapshot::default()
+                },
+                live: String::new(),
+                output_watermark: 0,
+                managed: false,
+                ephemeral: false,
+                project_name: None,
+                project_dir: Some(tmp.clone()),
+                posture: "governed".into(),
+            }
+        };
+        let multi = build_activity_rows(
+            std::slice::from_ref(&project),
+            &[
+                make_inst("boot-1", Link::Lost("closed".into())),
+                make_inst("boot-2", Link::Live),
+            ],
+            |_| false,
+        );
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].target, ActivityTarget::Project("p1".into()));
+        assert_eq!(multi[0].status, "idle");
+        assert_eq!(multi[1].target, ActivityTarget::Instance("boot-1".into()));
+        assert_eq!(multi[1].status, "disconnected");
     }
 }

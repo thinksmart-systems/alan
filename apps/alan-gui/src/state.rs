@@ -1954,6 +1954,15 @@ pub fn preview(text: &str, max: usize) -> String {
     }
 }
 
+/// Prefer the first non-disconnected instance bound to `dir`, falling back to any match.
+pub fn primary_instance_for_dir<'a>(instances: &'a [Instance], dir: &Path) -> Option<&'a Instance> {
+    let matches_dir = |i: &&Instance| i.project_dir.as_deref().is_some_and(|d| same_dir(d, dir));
+    instances
+        .iter()
+        .find(|i| matches_dir(i) && !matches!(i.link, Link::Lost(_)))
+        .or_else(|| instances.iter().find(matches_dir))
+}
+
 pub fn same_dir(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
