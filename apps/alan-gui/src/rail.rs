@@ -339,17 +339,7 @@ fn agent_rows(store: Store) -> Vec<AgentRow> {
 }
 
 fn project_is_active(store: Store, pk: &str) -> bool {
-    if let Some(inst) = store.focused() {
-        let project = store
-            .projects
-            .with(|ps| ps.iter().find(|p| p.project_key == pk).cloned());
-        return project.is_some_and(|p| {
-            store
-                .instance_for_project(&p)
-                .is_some_and(|primary| primary.key() == inst.key())
-        });
-    }
-    store.selected_project.get().as_deref() == Some(pk)
+    store.is_project_row_active(pk)
 }
 
 fn unbound_tty_instances(store: Store) -> Vec<Instance> {

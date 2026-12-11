@@ -1243,12 +1243,29 @@ impl Store {
         self.sidebar_open.update(|open| *open = !*open);
     }
 
+    /// Whether `project_key`'s sidebar row is the active selection (unstarted with
+    /// `selected_project == project_key`, or focused on that project's primary instance).
+    pub fn is_project_row_active(&self, project_key: &str) -> bool {
+        if let Some(inst) = self.focused() {
+            let project = self
+                .projects
+                .with(|ps| ps.iter().find(|p| p.project_key == project_key).cloned());
+            return project.is_some_and(|p| {
+                self.instance_for_project(&p)
+                    .is_some_and(|primary| primary.key() == inst.key())
+            });
+        }
+        self.selected_project.get().as_deref() == Some(project_key)
+    }
+
     /// Sidebar project click: selects another project (expanded), or toggles the agent list of
     /// the already-selected one.
     pub fn select_project_from_rack(&self, project_key: &str) {
-        let selected = self.selected_project.get_untracked();
+        let active_key = self
+            .is_project_row_active(project_key)
+            .then_some(project_key);
         let (should_select, next_open) = sidebar_selection_transition(
-            selected.as_deref(),
+            active_key,
             project_key,
             self.rack_bay_open.get_untracked(),
         );
