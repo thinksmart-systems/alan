@@ -164,7 +164,10 @@ impl ProjectOperations {
                     },
                 );
             }
-            let prior = self.0.get(&operation_id).unwrap();
+            let prior = self
+                .0
+                .get(&operation_id)
+                .context("project operation record missing after retention")?;
             let mounted = prior.outcome.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
             let grant = service
                 .grant_record(&mounted.grant.id)

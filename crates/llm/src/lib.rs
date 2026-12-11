@@ -43,6 +43,8 @@
 //! }
 //! ```
 
+#![deny(clippy::unwrap_used)]
+
 pub use alan_agent_protocol::{ReasoningControls, ReasoningEffort};
 
 #[cfg(feature = "provider-anthropic-adapter")]

@@ -96,7 +96,10 @@ pub(super) fn proxy_links_stay_in_directory(source: &Path) -> bool {
     if identity.nlink() == 1 {
         return true;
     }
-    let Ok(entries) = std::fs::read_dir(source.parent().unwrap()) else {
+    let Some(parent) = source.parent() else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
         return false;
     };
     let mut links = 0;
@@ -128,9 +131,11 @@ fn query_provider(
         standard_source(executable, source)
             || *proxy
                 && proxy_links_stay_in_directory(source)
-                && !input.declarations.iter().any(|mount| {
-                    matches!(&mount.source, super::super::ReifiedMountSource::Host(root)
-                        if super::super::plan::paths_overlap(&canonicalize_existing_host_path(root), source.parent().unwrap()))
+                && source.parent().is_some_and(|parent| {
+                    !input.declarations.iter().any(|mount| {
+                        matches!(&mount.source, super::super::ReifiedMountSource::Host(root)
+                            if super::super::plan::paths_overlap(&canonicalize_existing_host_path(root), parent))
+                    })
                 })
     });
     binding.requires_private_proxy_links = trusted

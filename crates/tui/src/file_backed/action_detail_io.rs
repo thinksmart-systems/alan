@@ -98,9 +98,8 @@ pub(super) fn start_pending_at(
             entry
                 .owner
                 .strip_prefix("/agent/")
-                .unwrap()
-                .parse::<u64>()
-                .unwrap(),
+                .and_then(|pid| pid.parse::<u64>().ok())
+                .unwrap_or(u64::MAX),
             super::file_surface::request_sort_key(&entry.id),
         )
     });

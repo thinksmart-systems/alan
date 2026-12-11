@@ -1,5 +1,7 @@
 //! Rust terminal UI for alan.
 
+#![deny(clippy::unwrap_used)]
+
 pub mod completion;
 pub mod composer;
 mod file_backed;

@@ -35,7 +35,7 @@ impl HostMountEventStreams {
         };
         self.by_process
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(pid)
             .or_insert_with(HostMountEventStream::new)
             .clone()
@@ -72,7 +72,7 @@ impl HostMountEventStream {
 
     pub(super) fn append(&self, bytes: &[u8]) {
         let length = {
-            let mut retained = self.inner.bytes.lock().unwrap();
+            let mut retained = self.inner.bytes.lock().unwrap_or_else(|e| e.into_inner());
             retained.extend_from_slice(bytes);
             retained.len() as u64
         };
@@ -80,7 +80,11 @@ impl HostMountEventStream {
     }
 
     pub(super) fn len(&self) -> u64 {
-        self.inner.bytes.lock().unwrap().len() as u64
+        self.inner
+            .bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len() as u64
     }
 
     pub(super) async fn read(&self, offset: Offset, count: u32) -> Vec<u8> {
@@ -90,7 +94,7 @@ impl HostMountEventStream {
         let mut changes = self.inner.length.subscribe();
         loop {
             {
-                let retained = self.inner.bytes.lock().unwrap();
+                let retained = self.inner.bytes.lock().unwrap_or_else(|e| e.into_inner());
                 let start = offset as usize;
                 if start < retained.len() {
                     let end = retained.len().min(start.saturating_add(count as usize));

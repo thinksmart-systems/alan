@@ -359,13 +359,24 @@ impl ToolDefinition {
         description: impl Into<String>,
     ) -> Self {
         let name = name.into();
-        let params = self.parameters.as_object_mut().unwrap();
+        if !self.parameters.is_object() {
+            self.parameters = serde_json::json!({"type": "object"});
+        }
+        let Some(params) = self.parameters.as_object_mut() else {
+            return self;
+        };
 
-        if !params.contains_key("properties") {
+        if !params
+            .get("properties")
+            .is_some_and(serde_json::Value::is_object)
+        {
             params.insert("properties".to_string(), serde_json::json!({}));
         }
 
-        if !params.contains_key("required") {
+        if !params
+            .get("required")
+            .is_some_and(serde_json::Value::is_array)
+        {
             params.insert("required".to_string(), serde_json::json!([]));
         }
 
@@ -374,10 +385,9 @@ impl ToolDefinition {
             "description": description.into()
         });
 
-        params["required"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!(name));
+        if let Some(required) = params["required"].as_array_mut() {
+            required.push(serde_json::json!(name));
+        }
 
         self
     }

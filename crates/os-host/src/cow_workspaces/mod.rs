@@ -164,7 +164,7 @@ impl CowWorkspaceManager {
     /// Re-run dead-PID orphan garbage collection under `System Store/workspaces/`.
     pub fn gc_orphaned_instances(&self) -> Result<GcReport> {
         let (workspaces_root, instance_id) = {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.config.system_store.workspaces()?,
                 guard.config.instance_id.clone(),
@@ -175,19 +175,27 @@ impl CowWorkspaceManager {
 
     /// Current number of active workspaces managed by this instance.
     pub fn active_count(&self) -> usize {
-        self.state.lock().unwrap().workspaces.len()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .workspaces
+            .len()
     }
 
     /// Configured active clone cap for this instance.
     pub fn max_active(&self) -> usize {
-        self.state.lock().unwrap().config.max_active_cow_workspaces
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .max_active_cow_workspaces
     }
 
     /// Return opaque summaries for all active workspaces in this instance.
     pub fn list_workspaces(&self) -> Vec<CowWorkspaceSummary> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .workspaces
             .values()
             .map(WorkspaceRecord::summary)
@@ -198,7 +206,7 @@ impl CowWorkspaceManager {
     pub fn get_workspace(&self, workspace_ref: &WorkspaceRef) -> Option<CowWorkspaceSummary> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .workspaces
             .get(workspace_ref)
             .map(WorkspaceRecord::summary)
@@ -207,7 +215,7 @@ impl CowWorkspaceManager {
     pub(crate) fn workspace_host_root(&self, workspace_ref: &WorkspaceRef) -> Option<PathBuf> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .workspaces
             .get(workspace_ref)
             .map(|record| record.host_root.clone())
@@ -215,7 +223,7 @@ impl CowWorkspaceManager {
 
     pub(crate) fn existing_flushed_patch_name(&self, workspace_ref: &str) -> Option<String> {
         let system_store = {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.config.system_store.clone()
         };
         let evidence_dir = system_store.cow_workspace_evidence().ok()?;
@@ -232,7 +240,7 @@ impl CowWorkspaceManager {
         provenance: &IntentProvenance,
     ) -> std::result::Result<String, CowWorkspaceError> {
         let system_store = {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.config.system_store.clone()
         };
         let report = self.export_patch(workspace_ref, provenance)?;
@@ -254,7 +262,7 @@ impl CowWorkspaceManager {
         options: CreateWorkspaceOptions,
     ) -> std::result::Result<CowWorkspaceSummary, CowWorkspaceError> {
         let (config, instance_dir) = {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard.workspaces.len();
             let max = guard.config.max_active_cow_workspaces;
             if active >= max {
@@ -369,7 +377,7 @@ impl CowWorkspaceManager {
         }
 
         let summary = record.summary();
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.workspaces.len() >= guard.config.max_active_cow_workspaces {
             drop(guard);
             let _ = remove_cloned_tree(
@@ -396,7 +404,7 @@ impl CowWorkspaceManager {
         access: HostMountAccess,
     ) -> Result<Arc<dyn HostMountExport>> {
         let tree_path = {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let record = guard
                 .workspaces
                 .get(workspace_ref)
@@ -448,7 +456,7 @@ impl CowWorkspaceManager {
             git_push_scopes,
         )?;
 
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(record) = guard.workspaces.get_mut(workspace_ref) {
             record.projected_grant_ids.push(grant_id);
             record.latest_namespace_path = Some(namespace_path.to_string());
@@ -463,7 +471,7 @@ impl CowWorkspaceManager {
         workspace_ref: &WorkspaceRef,
     ) -> std::result::Result<DiffSummary, CowWorkspaceError> {
         let (tree_path, excludes, base_manifest) = {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let record = guard
                 .workspaces
                 .get(workspace_ref)
@@ -488,7 +496,7 @@ impl CowWorkspaceManager {
         provenance: &IntentProvenance,
     ) -> std::result::Result<SyncBackReport, CowWorkspaceError> {
         let (backing_kind, base_manifest, tree_path, host_root, excludes, system_store) = {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let record = guard
                 .workspaces
                 .get(workspace_ref)
@@ -514,7 +522,7 @@ impl CowWorkspaceManager {
             provenance,
         )?;
 
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(record) = guard.workspaces.get_mut(workspace_ref) {
             record.applied_to_host = true;
             let _ = write_workspace_metadata(&record.workspace_dir, &record.disk_metadata());
@@ -530,7 +538,7 @@ impl CowWorkspaceManager {
         provenance: &IntentProvenance,
     ) -> std::result::Result<PatchExportReport, CowWorkspaceError> {
         let (backing_kind, base_manifest, base_blob_path, tree_path, host_root, excludes) = {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let record = guard
                 .workspaces
                 .get(workspace_ref)
@@ -565,7 +573,7 @@ impl CowWorkspaceManager {
         provenance: &IntentProvenance,
     ) -> std::result::Result<GitBranchExportReport, CowWorkspaceError> {
         let (base_manifest, tree_path, host_root, excludes) = {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let record = guard
                 .workspaces
                 .get(workspace_ref)
@@ -596,7 +604,7 @@ impl CowWorkspaceManager {
         actor: &str,
     ) -> std::result::Result<(), CowWorkspaceError> {
         let record = {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .workspaces
                 .remove(workspace_ref)
@@ -633,7 +641,7 @@ impl CowWorkspaceManager {
         actor: &str,
     ) -> std::result::Result<Option<FlushedWorkspaceEvidence>, CowWorkspaceError> {
         let (applied, backing_kind, system_store) = {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let record = guard
                 .workspaces
                 .get(workspace_ref)
@@ -731,7 +739,7 @@ impl CowWorkspaceManager {
         }
 
         let remaining: Vec<WorkspaceRef> = {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.workspaces.keys().cloned().collect()
         };
         for ws_ref in remaining {

@@ -240,10 +240,13 @@ impl Snapshot {
             value["fallback_quote"] = serde_json::to_value(&fallback.quote)?;
         }
         let outcome = serde_json::to_value(&self.outcome)?;
-        value
+        let value_obj = value
             .as_object_mut()
-            .unwrap()
-            .extend(outcome.as_object().unwrap().clone());
+            .context("owner work projection root must be a JSON object")?;
+        let outcome_obj = outcome
+            .as_object()
+            .context("owner work outcome must serialize as a JSON object")?;
+        value_obj.extend(outcome_obj.clone());
         if let Outcome::Completed { owner } = &self.outcome {
             value["citations"] = serde_json::json!(self.evidence.iter().filter(|e| &e.owner == owner).map(|e| serde_json::json!({
                 "path":e.source.path,"start_line":e.source.start_line,"end_line":e.source.end_line,"sha256":e.sha256,
@@ -482,7 +485,7 @@ impl super::AgentMachine {
         // Only enqueue after the wait flush acknowledged; missing witness recovers Interrupted.
         self.recorder
             .as_ref()
-            .unwrap()
+            .context("owner wait acknowledgement requires an active rollout recorder")?
             .record_nowait(RolloutItem::Event(EventRecord {
                 event_type: WAIT_ACK_TYPE.into(),
                 payload: serde_json::to_value(ack)?,

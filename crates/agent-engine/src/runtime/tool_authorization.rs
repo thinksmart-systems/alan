@@ -601,11 +601,14 @@ async fn run_generation_review_with_deadline(
         }
     };
 
-    if result.as_ref().is_err_and(|error| {
-        error.is::<crate::agent_machine::task_budget::Exhausted>()
-            || error.is::<super::transition::NamespaceOperationUncertainty>()
-    }) {
-        return Err(result.unwrap_err());
+    if let Err(error) = &result
+        && (error.is::<crate::agent_machine::task_budget::Exhausted>()
+            || error.is::<super::transition::NamespaceOperationUncertainty>())
+    {
+        return match result {
+            Err(error) => Err(error),
+            Ok(_) => unreachable!(),
+        };
     }
 
     Ok(review_generation_result(result))

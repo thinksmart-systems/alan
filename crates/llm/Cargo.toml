@@ -33,10 +33,6 @@ tokio.workspace = true
 tracing.workspace = true
 tokio-tungstenite = { workspace = true, optional = true }
 
-# SSE streaming
-eventsource-stream.workspace = true
-futures-core.workspace = true
-
 [dev-dependencies]
 axum.workspace = true
 base64.workspace = true

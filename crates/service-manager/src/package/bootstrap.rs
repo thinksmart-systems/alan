@@ -109,12 +109,14 @@ impl PackageService {
         store_root: Option<std::path::PathBuf>,
         wait: Arc<BootstrapWait>,
     ) -> Result<Arc<Self>> {
-        let temporary = if store_root.is_none() {
-            Some(crate::temporary_store::TemporaryStore::new("package")?)
-        } else {
-            None
+        let (root, temporary) = match store_root {
+            Some(root) => (root, None),
+            None => {
+                let temporary = crate::temporary_store::TemporaryStore::new("package")?;
+                let root = temporary.path().to_path_buf();
+                (root, Some(temporary))
+            }
         };
-        let root = store_root.unwrap_or_else(|| temporary.as_ref().unwrap().path().to_path_buf());
         Self::open_inner(root, temporary, Some(wait))
     }
 }

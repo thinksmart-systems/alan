@@ -13,7 +13,7 @@ impl FlatFileService for ConnectionService {
 
     async fn read(&self, name: &str) -> Result<Vec<u8>, ErrorCode> {
         self.refresh().await.map_err(|_| ErrorCode::Io)?;
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let text = match name {
             "metadata" => serde_json::to_string(&state.connections),
             "profiles" => serde_json::to_string(&state.connections.profiles),

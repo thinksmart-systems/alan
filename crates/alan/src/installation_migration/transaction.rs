@@ -35,12 +35,16 @@ pub(super) struct Component {
 }
 
 impl Component {
-    fn stage_path(&self, id: uuid::Uuid) -> PathBuf {
-        self.destination
+    fn stage_path(&self, id: uuid::Uuid) -> Result<PathBuf> {
+        let parent = self
+            .destination
             .parent()
-            .unwrap()
-            .join(format!(".installation-{id}"))
-            .join(self.destination.file_name().unwrap())
+            .ok_or_else(|| anyhow::anyhow!("migration destination has no parent directory"))?;
+        let name = self
+            .destination
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("migration destination has no file name"))?;
+        Ok(parent.join(format!(".installation-{id}")).join(name))
     }
 }
 
@@ -229,7 +233,7 @@ async fn migrate_with_checkpoints(
     if journal.state == MigrationState::Preparing {
         prepare_stage_roots(paths, journal.id)?;
         for component in &components {
-            let staged = component.stage_path(journal.id);
+            let staged = component.stage_path(journal.id)?;
             component.snapshot.discard_partial(&staged)?;
             component.snapshot.stage(&component.source, &staged)?;
             checkpoint("staged")?;
@@ -256,7 +260,7 @@ async fn migrate_with_checkpoints(
         );
     }
     for component in &components {
-        let staged = component.stage_path(journal.id);
+        let staged = component.stage_path(journal.id)?;
         let destination = Snapshot::read(&component.destination, false)?;
         if destination.present() {
             ensure!(
@@ -339,7 +343,7 @@ fn rollback(
         component.snapshot.discard_partial(&component.destination)?;
         component
             .snapshot
-            .discard_partial(&component.stage_path(journal.id))?;
+            .discard_partial(&component.stage_path(journal.id)?)?;
         sync_parent(&component.destination)?;
         checkpoint("removed")?;
     }
@@ -378,7 +382,9 @@ fn ensure_destination_shape(
         };
         for entry in entries {
             let path = entry?.path();
-            let name = path.file_name().unwrap();
+            let name = path
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("store entry path has no file name"))?;
             ensure!(
                 name == "stable"
                     || name == "dev"

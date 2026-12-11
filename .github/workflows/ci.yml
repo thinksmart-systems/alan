@@ -37,11 +37,19 @@ jobs:
           sudo apt-get install --yes ripgrep
           npm install --global @fission-ai/openspec@2.2.0
 
+      - name: Install just and cargo-machete
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-machete
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
           workspaces: ". -> target/quality-gate"
+
+      - name: Audit unused Rust dependencies
+        run: just unused-deps
 
       - name: Run canonical quality gate
         run: ./scripts/check-quality.sh
@@ -66,6 +74,44 @@ jobs:
 
       - name: Run macOS Rust quality checks
         run: ./scripts/check-rust-quality.sh
+
+  alan-gui-macos:
+    name: Alan GUI Check (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.0
+
+      - name: Setup NSH
+        uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
+        with:
+          version: "0.9.0"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: "apps/alan-gui -> apps/alan-gui/target"
+
+      - name: Check apps/alan-gui
+        run: cargo check --manifest-path apps/alan-gui/Cargo.toml --locked
+
+  formal-check:
+    name: Quint Formal Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install just
+        uses: taiki-e/install-action@just
+
+      - name: Install Quint
+        run: npm install --global @informalsystems/quint
+
+      - name: Run Quint formal verification
+        run: just formal-check
 
   openspec:
     name: OpenSpec Current Surfaces

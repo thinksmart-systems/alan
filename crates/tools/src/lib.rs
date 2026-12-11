@@ -8,6 +8,8 @@
 //! - Read-only exploration: read_file, grep, glob, list_dir
 //! - All: core + read-only exploration tools
 
+#![deny(clippy::unwrap_used)]
+
 mod bash_classifier;
 mod execution_adapter;
 mod exploration_gitignore;

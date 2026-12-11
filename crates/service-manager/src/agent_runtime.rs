@@ -327,7 +327,10 @@ impl AgentRuntimeService {
         );
         if launch.request.is_none() {
             if let Some(parent) = launch.parent_for_host_mounts {
-                let templates = self.process_templates.lock().unwrap();
+                let templates = self
+                    .process_templates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let parent = templates
                     .get(&parent.0)
                     .context("parent Agent Process has no runtime template")?;
