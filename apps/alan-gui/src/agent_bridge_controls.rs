@@ -7,7 +7,9 @@ use nsh_ui_agent::{ActionOutcome, AgentItem, AgentRegistry, ComponentDescriptor}
 use nsh_ui_nsh::{AgentControlHandle, AgentScope, register_control_in, with_agent_scope};
 use serde_json::{Value, json};
 
-use crate::state::{DrawerTab, RackLayout, StageTab, Store};
+use nsh_ui_nsh::AgentChoice;
+
+use crate::state::{DrawerTab, StageTab, Store};
 
 use super::{base_state, emit_change_if_diff, ids, record_control_handle};
 
@@ -142,36 +144,10 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
         },
     );
 
-    register_choice(
-        registry,
-        ids::VIEWPORT_RACK_LAYOUT,
-        "Viewport Rack Layout",
-        "Viewport",
-        "select",
-        false,
-        vec![AgentItem::new("top", "Top"), AgentItem::new("side", "Side")],
-        move || match untracked(|| store.rack_layout.try_get()).unwrap_or_default() {
-            RackLayout::Top => "top",
-            RackLayout::Side => "side",
-        },
-        move |raw| {
-            let next = match raw.trim().to_ascii_lowercase().as_str() {
-                "top" | "horizontal" => RackLayout::Top,
-                "side" | "left" | "vertical" => RackLayout::Side,
-                _ => return Err(format!("unknown rack layout `{raw}`")),
-            };
-            store.rack_layout.set(next);
-            Ok(match next {
-                RackLayout::Top => "top",
-                RackLayout::Side => "side",
-            })
-        },
-    );
-
     register_bool(
         registry,
         ids::VIEWPORT_BAY_OPEN,
-        "Viewport Project Bay Open",
+        "Viewport Project Agents Expanded",
         "Viewport",
         "disclosure",
         "open",
@@ -183,28 +159,6 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
                 store.open_rack_bay()
             } else {
                 store.close_rack_bay()
-            }
-        },
-    );
-
-    register_bool(
-        registry,
-        ids::VIEWPORT_BAY_PINNED,
-        "Viewport Project Bay Pinned",
-        "Viewport",
-        "switch",
-        "checked",
-        "setChecked",
-        false,
-        move || untracked(|| store.rack_bay_pinned.try_get()).unwrap_or(false),
-        move |pinned| {
-            store.rack_bay_pinned.set(pinned);
-            if pinned {
-                store.open_rack_bay();
-            } else {
-                store
-                    .rack_bay_unpinned_open
-                    .set(store.rack_bay_open.get_untracked());
             }
         },
     );
@@ -235,25 +189,17 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
         "Viewport",
         "tabs",
         true,
-        vec![
-            AgentItem::new("mnt", "Mounts & Inbox"),
-            AgentItem::new("fs", "Files"),
-        ],
-        move || match untracked(|| store.drawer_tab.try_get()).unwrap_or_default() {
-            DrawerTab::Mnt => "mnt",
-            DrawerTab::Fs => "fs",
+        DrawerTab::agent_items(),
+        move || {
+            untracked(|| store.drawer_tab.try_get())
+                .unwrap_or_default()
+                .to_wire()
         },
         move |raw| {
-            let next = match raw.trim().to_ascii_lowercase().as_str() {
-                "mnt" | "mounts" | "context" => DrawerTab::Mnt,
-                "fs" | "files" => DrawerTab::Fs,
-                _ => return Err(format!("unknown inspector tab `{raw}`")),
-            };
+            let next = DrawerTab::from_wire(raw)
+                .ok_or_else(|| format!("unknown inspector tab `{raw}`"))?;
             store.open_drawer(next);
-            Ok(match next {
-                DrawerTab::Mnt => "mnt",
-                DrawerTab::Fs => "fs",
-            })
+            Ok(next.to_wire())
         },
     );
 

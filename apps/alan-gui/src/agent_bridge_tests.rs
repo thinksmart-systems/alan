@@ -1,14 +1,14 @@
 use super::*;
 use crate::cli_bridge::{ProjectCountsDto, ProjectRecordDto, WorkstreamDto};
 use crate::host_runner::Posture;
-use crate::state::{DrawerTab, RackLayout, SettingsTab, StageTab, StyleEdition, ThemeMode};
+use crate::state::{DrawerTab, SettingsTab, StageTab, ThemeMode};
 use nsh_core::element::ParentElement;
 use nsh_core::prelude::{ElementRef, element_ref, signal, view};
 use nsh_ui_agent::{AgentStep, ObserveOptions, ObservedChange, REDACTED};
 use nsh_ui_nsh::{
     AgentCoreHarness, AgentTestHarness, DialogParts, DisclosureParts, InputParts, InputPartsConfig,
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingOrientation,
-    RovingStep, SelectParts, SwitchParts, TabsParts, assert_confirm_token_guardrail,
+    RovingStep, SelectParts, TabsParts, assert_confirm_token_guardrail,
     assert_off_page_auto_reveal, assert_parts_parity, use_input_parts, use_part,
 };
 use serde_json::json;
@@ -260,66 +260,19 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
 
         assert_parts_parity(
             registry,
-            ids::RACK_LAYOUT,
-            "value",
-            || {
-                use_part::<SelectParts>(ids::RACK_LAYOUT)
-                    .expect("RACK_LAYOUT mounted")
-                    .select("top")
-                    .unwrap();
-            },
-            json!("top"),
-            AgentStep::new(ids::RACK_LAYOUT, "setValue").with_arg(json!("side")),
-            json!("side"),
-        );
-        assert_eq!(store.rack_layout.get_untracked(), RackLayout::Side);
-
-        assert_parts_parity(
-            registry,
-            ids::SETTINGS_STYLE,
-            "value",
-            || {
-                use_part::<SelectParts>(ids::SETTINGS_STYLE)
-                    .expect("SETTINGS_STYLE mounted")
-                    .select("swiss")
-                    .unwrap();
-            },
-            json!("swiss"),
-            AgentStep::new(ids::SETTINGS_STYLE, "setValue").with_arg(json!("field")),
-            json!("field"),
-        );
-        assert_eq!(store.style.get_untracked(), StyleEdition::Field);
-
-        assert_parts_parity(
-            registry,
             ids::SETTINGS_THEME,
-            "checked",
+            "value",
             || {
-                use_part::<SwitchParts>(ids::SETTINGS_THEME)
+                use_part::<SelectParts>(ids::SETTINGS_THEME)
                     .expect("SETTINGS_THEME mounted")
-                    .set_checked(true)
+                    .select("dark")
                     .unwrap();
             },
-            json!(true),
-            AgentStep::new(ids::SETTINGS_THEME, "setChecked").with_arg(json!(false)),
-            json!(false),
+            json!("dark"),
+            AgentStep::new(ids::SETTINGS_THEME, "setValue").with_arg(json!("system")),
+            json!("system"),
         );
-        assert_eq!(store.theme.get_untracked(), ThemeMode::Light);
-
-        assert_parts_parity(
-            registry,
-            ids::RACK_BAY_PINNED,
-            "checked",
-            || {
-                use_part::<SwitchParts>(ids::RACK_BAY_PINNED)
-                    .expect("RACK_BAY_PINNED mounted")
-                    .set_checked(true)
-                    .unwrap();
-            },
-            json!(true),
-            AgentStep::new(ids::RACK_BAY_PINNED, "setChecked").with_arg(json!(false)),
-            json!(false),
-        );
+        assert_eq!(store.theme.get_untracked(), ThemeMode::System);
 
         assert_parts_parity(
             registry,
@@ -361,10 +314,10 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
             || {
                 use_part::<TabsParts>(ids::SETTINGS_TAB)
                     .expect("SETTINGS_TAB revealed")
-                    .select("general")
+                    .select("memory")
                     .unwrap();
             },
-            json!("general"),
+            json!("memory"),
             AgentStep::new(ids::SETTINGS_TAB, "setValue").with_arg(json!("mcp")),
             json!("mcp"),
         );
@@ -377,9 +330,9 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
         });
         let oled = snap
             .iter()
-            .find(|c| resolve_control_id(registry, &c.r#ref).as_deref() == Some(ids::TOPBAR_OLED))
-            .expect("TOPBAR_OLED status part registered");
-        assert_eq!(oled.state.get("readout"), Some(&json!("Settings")));
+            .find(|c| resolve_control_id(registry, &c.r#ref).as_deref() == Some(ids::TOPBAR_STATUS))
+            .expect("TOPBAR_STATUS status part registered");
+        assert_eq!(oled.state.get("status"), Some(&json!("")));
 
         use_part::<DialogParts>(ids::SETTINGS_OPEN)
             .expect("SETTINGS_OPEN mounted")
@@ -472,12 +425,12 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
             || {
                 use_part::<TabsParts>(ids::INSPECTOR_TAB)
                     .expect("INSPECTOR_TAB revealed")
-                    .select("fs")
+                    .select("files")
                     .unwrap();
             },
-            json!("fs"),
-            AgentStep::new(ids::INSPECTOR_TAB, "setValue").with_arg(json!("mnt")),
-            json!("mnt"),
+            json!("files"),
+            AgentStep::new(ids::INSPECTOR_TAB, "setValue").with_arg(json!("context")),
+            json!("context"),
         );
         assert_eq!(store.drawer_tab.get_untracked(), DrawerTab::Mnt);
         store.close_drawer();
@@ -489,9 +442,9 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
         });
         let oled_idle = snap_idle
             .iter()
-            .find(|c| resolve_control_id(registry, &c.r#ref).as_deref() == Some(ids::TOPBAR_OLED))
-            .expect("TOPBAR_OLED status part registered");
-        assert_eq!(oled_idle.state.get("readout"), Some(&json!("Home")));
+            .find(|c| resolve_control_id(registry, &c.r#ref).as_deref() == Some(ids::TOPBAR_STATUS))
+            .expect("TOPBAR_STATUS status part registered");
+        assert_eq!(oled_idle.state.get("status"), Some(&json!("")));
     });
 }
 
@@ -531,12 +484,13 @@ fn phase2_off_page_auto_reveal_opens_closed_dialogs_and_disclosures() {
 
         // 4. Right Inspector -> INSPECTOR_TAB & INSPECTOR_FS_PATH
         assert!(!store.drawer_open.get_untracked());
-        assert_off_page_auto_reveal(registry, ids::INSPECTOR_TAB, "setValue", &[json!("fs")]);
+        assert_off_page_auto_reveal(registry, ids::INSPECTOR_TAB, "setValue", &[json!("files")]);
         assert!(store.drawer_open.get_untracked());
         assert_eq!(store.drawer_tab.get_untracked(), DrawerTab::Fs);
         store.close_drawer();
 
-        // 5. Project Bay + nested `+ New Workstream` 2-hop auto-reveal
+        // 5. Collapsed project agent list + nested `New workstream` 2-hop auto-reveal
+        store.close_rack_bay();
         assert!(!store.rack_bay_open.get_untracked());
         assert!(!store.workstream_form_open.get_untracked());
         assert_off_page_auto_reveal(
@@ -605,15 +559,9 @@ fn phase2_agent_layer_stack_dismisses_in_exact_lifo_escape_order() {
 
         crate::handle_escape(store);
         assert!(!store.yield_inspect_open.get_untracked());
-        assert!(store.rack_bay_open.get_untracked());
-
-        crate::handle_escape(store);
-        assert!(!store.rack_bay_open.get_untracked());
         assert_eq!(store.stage_tab.get_untracked(), StageTab::Changes);
 
-        // Pinned rack_bay is NOT dismissed by Escape; StageTab returns to Conversation.
-        store.rack_bay_pinned.set(true);
-        store.open_rack_bay();
+        // The sidebar agent list is not a dismissible layer; Escape returns the stage to Chat.
         crate::handle_escape(store);
         assert!(store.rack_bay_open.get_untracked());
         assert_eq!(store.stage_tab.get_untracked(), StageTab::Conversation);
@@ -650,18 +598,14 @@ fn phase2_roving_focus_mounts_rack_and_bay_and_preserves_click_cadence() {
         ]);
         store.select_project("proj-a");
         store.open_rack_bay();
-        let tree = view()
-            .child(crate::rail::render_top_rack(store))
-            .child(crate::rail::render_top_bay(store))
-            .child(crate::rail::render_side_rack(store))
-            .child(crate::rail::render_side_bay(store));
+        let tree = view().child(crate::rail::render_sidebar(store));
         (tree, store)
     });
     harness.commit();
 
     // Verify mouse click cadence semantics remain intact and test RovingFocus navigation:
-    // clicking unselected project selects it without opening bay if closed;
-    // clicking already selected project toggles bay.
+    // clicking an unselected project selects it and expands its agent list;
+    // clicking the selected project toggles the agent list.
     harness.with_agent(move |_| {
         store.close_rack_bay();
         store.select_project_from_rack("proj-b");
@@ -669,9 +613,9 @@ fn phase2_roving_focus_mounts_rack_and_bay_and_preserves_click_cadence() {
             store.selected_project.get_untracked().as_deref(),
             Some("proj-b")
         );
-        assert!(!store.rack_bay_open.get_untracked());
-        store.select_project_from_rack("proj-b");
         assert!(store.rack_bay_open.get_untracked());
+        store.select_project_from_rack("proj-b");
+        assert!(!store.rack_bay_open.get_untracked());
 
         let rf_top = RovingFocus::new(
             RovingFocusOptions::new()
@@ -1218,7 +1162,7 @@ fn confirmed_guarded_controls_reject_missing_explicit_targets() {
         store.add_mount_chip(PathBuf::from("/tmp/chip-g1"), false);
 
         // Open inspector & workstream form so revealed guarded controls are mounted.
-        assert_off_page_auto_reveal(registry, ids::INSPECTOR_TAB, "setValue", &[json!("fs")]);
+        assert_off_page_auto_reveal(registry, ids::INSPECTOR_TAB, "setValue", &[json!("files")]);
         assert_off_page_auto_reveal(
             registry,
             ids::RACK_WORKSTREAM_NAME,

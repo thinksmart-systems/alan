@@ -1,62 +1,44 @@
-//! Design primitives: Modern CNC Anodized Aluminum & Obsidian (`Field Silver` / `Field Black`)
-//! with two switchable typography & accent editions:
-//! - `StyleEdition::Field` (default): `SF Mono` technical chrome + `SF Pro` copy + TE Signal Orange focal key
-//! - `StyleEdition::Swiss`: `SF Pro` UI + `SF Mono` machine facts + Alanworks Klein Blue jewel + Leica monochrome primary key
+//! Design system for Alan.app.
+//!
+//! One neutral SF Pro–based system that follows macOS appearance, a single
+//! accent, a five-step type scale, a 4px spacing grid and two corner radii.
+//! Monospace is reserved for machine data (paths, PIDs, token counts, costs,
+//! durations, commands and diffs). Views take sizes, radii and colors from
+//! here instead of hard-coding them.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nsh_core::prelude::*;
 
-use crate::state::{StyleEdition, ThemeMode};
-use crate::tactile::{Click, play};
-
 pub const MONO: &str = "monospace";
 
-static DARK_MODE: AtomicBool = AtomicBool::new(false);
-static STYLE_EDITION: AtomicU8 = AtomicU8::new(0);
+/// Five-step type scale (font size in points).
+pub mod ts {
+    pub const CAPTION: f32 = 11.0;
+    pub const SMALL: f32 = 12.0;
+    pub const BODY: f32 = 13.0;
+    pub const TITLE: f32 = 15.0;
+    pub const DISPLAY: f32 = 20.0;
 
-pub fn set_theme_mode(mode: ThemeMode) {
-    DARK_MODE.store(mode == ThemeMode::Dark, Ordering::Relaxed);
+    /// Every size a view may pass to `text_size`.
+    #[cfg(test)]
+    pub const ALL: [f32; 5] = [CAPTION, SMALL, BODY, TITLE, DISPLAY];
+}
+
+/// Corner radius for controls (buttons, segments, chips, inputs).
+pub const R_SM: f32 = 5.0;
+/// Corner radius for surfaces (cards, panels, composer, dialogs).
+pub const R_MD: f32 = 8.0;
+
+static DARK_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Records the resolved appearance the next render reads through [`ink`].
+pub fn set_dark(dark: bool) {
+    DARK_MODE.store(dark, Ordering::Relaxed);
 }
 
 pub fn is_dark() -> bool {
     DARK_MODE.load(Ordering::Relaxed)
-}
-
-pub fn set_style_edition(style: StyleEdition) {
-    let v = match style {
-        StyleEdition::Field => 0,
-        StyleEdition::Swiss => 1,
-    };
-    STYLE_EDITION.store(v, Ordering::Relaxed);
-}
-
-pub fn style_edition() -> StyleEdition {
-    match STYLE_EDITION.load(Ordering::Relaxed) {
-        1 => StyleEdition::Swiss,
-        _ => StyleEdition::Field,
-    }
-}
-
-pub fn parse_style_edition(raw: &str) -> StyleEdition {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "swiss" | "a" | "klein" => StyleEdition::Swiss,
-        _ => StyleEdition::Field,
-    }
-}
-
-pub fn chrome_font() -> Option<&'static str> {
-    match style_edition() {
-        StyleEdition::Field => Some(MONO),
-        StyleEdition::Swiss => None,
-    }
-}
-
-pub fn apply_font(t: Text, family: Option<&'static str>) -> Text {
-    match family {
-        Some(f) => t.font_family(f),
-        None => t,
-    }
 }
 
 pub fn hex(rgb: u32) -> Hsla {
@@ -68,358 +50,215 @@ pub fn hexa(rgba: u32) -> Hsla {
 }
 
 pub mod ink {
-    use super::{Hsla, StyleEdition, hex, hexa, is_dark, style_edition};
+    use super::{Hsla, hex, hexa, is_dark};
+
+    fn pick(light: u32, dark: u32) -> Hsla {
+        hex(if is_dark() { dark } else { light })
+    }
+    fn pick_a(light: u32, dark: u32) -> Hsla {
+        hexa(if is_dark() { dark } else { light })
+    }
 
     pub fn window() -> Hsla {
-        hex(if is_dark() { 0x141416 } else { 0xf1f1ef })
+        pick(0xf7f7f8, 0x161618)
     }
     pub fn sidebar() -> Hsla {
-        hex(if is_dark() { 0x0f0f11 } else { 0xeaeae7 })
+        pick(0xefeff1, 0x1c1c1f)
     }
     pub fn panel() -> Hsla {
-        hex(if is_dark() { 0x101012 } else { 0xeaeae7 })
+        sidebar()
     }
+    /// Raised surface: cards, composer, popovers.
     pub fn card() -> Hsla {
-        hex(if is_dark() { 0x1b1b1e } else { 0xfafaf8 })
+        pick(0xffffff, 0x202023)
     }
+    /// Inset rows, code and readouts.
     pub fn well() -> Hsla {
-        hex(if is_dark() { 0x0a0a0c } else { 0xe3e3df })
-    }
-    pub fn oled_bg() -> Hsla {
-        hex(if is_dark() { 0x060607 } else { 0x0c0c0e })
-    }
-    pub fn oled_fg() -> Hsla {
-        hex(0xf4f4f2)
-    }
-    pub fn oled_dim() -> Hsla {
-        hex(0x8c8c87)
+        pick(0xf1f1f3, 0x18181b)
     }
     pub fn line() -> Hsla {
-        hexa(if is_dark() { 0xffffff13 } else { 0x00000014 })
+        pick_a(0x0000001a, 0xffffff14)
     }
     pub fn line_strong() -> Hsla {
-        hexa(if is_dark() { 0xffffff22 } else { 0x00000022 })
+        pick_a(0x0000002b, 0xffffff24)
     }
     pub fn text() -> Hsla {
-        hex(if is_dark() { 0xf2f2f0 } else { 0x141413 })
+        pick(0x18181b, 0xededf0)
     }
     pub fn muted() -> Hsla {
-        hex(if is_dark() { 0x9a9a95 } else { 0x5f5f5b })
+        pick(0x5c5c66, 0xa1a1aa)
     }
     pub fn faint() -> Hsla {
-        hex(if is_dark() { 0x686863 } else { 0x8c8c87 })
+        pick(0x8e8e98, 0x71717a)
     }
-    /// Edition-aware brand accent: TE Signal Orange (`Field`) or Alan Klein Blue (`Swiss`).
-    pub fn klein() -> Hsla {
-        match (style_edition(), is_dark()) {
-            (StyleEdition::Field, false) => hex(0xf24e1e),
-            (StyleEdition::Field, true) => hex(0xff5722),
-            (StyleEdition::Swiss, false) => hex(0x002fa7),
-            (StyleEdition::Swiss, true) => hex(0x4d7cfe),
-        }
+    /// The single accent: primary action, current selection, "act here".
+    pub fn accent() -> Hsla {
+        pick(0x2f5bea, 0x5b82ff)
     }
-    pub fn klein_wash() -> Hsla {
-        match (style_edition(), is_dark()) {
-            (StyleEdition::Field, false) => hexa(0xf24e1e14),
-            (StyleEdition::Field, true) => hexa(0xff572220),
-            (StyleEdition::Swiss, false) => hexa(0x002fa714),
-            (StyleEdition::Swiss, true) => hexa(0x4d7cfe22),
-        }
+    pub fn accent_wash() -> Hsla {
+        pick_a(0x2f5bea14, 0x5b82ff24)
     }
     pub fn accent_border() -> Hsla {
-        match (style_edition(), is_dark()) {
-            (StyleEdition::Field, false) => hex(0xd84315),
-            (StyleEdition::Field, true) => hex(0xd94314),
-            (StyleEdition::Swiss, false) => hex(0x002482),
-            (StyleEdition::Swiss, true) => hex(0x3664e8),
-        }
+        pick_a(0x2f5bea66, 0x5b82ff73)
     }
     pub fn select() -> Hsla {
-        hexa(if is_dark() { 0xffffff10 } else { 0x0000000c })
+        pick_a(0x0000000f, 0xffffff12)
     }
     pub fn hover() -> Hsla {
-        hexa(if is_dark() { 0xffffff0a } else { 0x00000008 })
+        pick_a(0x00000009, 0xffffff0a)
     }
     pub fn run() -> Hsla {
-        hex(if is_dark() { 0x22c55e } else { 0x16a34a })
+        pick(0x16a34a, 0x22c55e)
     }
     pub fn run_wash() -> Hsla {
-        hexa(if is_dark() { 0x22c55e20 } else { 0x16a34a14 })
+        pick_a(0x16a34a14, 0x22c55e1f)
     }
     pub fn run_border() -> Hsla {
-        hexa(if is_dark() { 0x22c55e44 } else { 0x16a34a3a })
+        pick_a(0x16a34a40, 0x22c55e44)
     }
+    /// Attention: needs you, starting, warnings.
     pub fn wait() -> Hsla {
-        hex(if is_dark() { 0xf59e0b } else { 0xd97706 })
+        pick(0xd97706, 0xf59e0b)
     }
     pub fn warn_wash() -> Hsla {
-        hexa(if is_dark() { 0xf59e0b20 } else { 0xd9770614 })
+        pick_a(0xd9770614, 0xf59e0b1f)
     }
     pub fn danger() -> Hsla {
-        hex(if is_dark() { 0xef4444 } else { 0xdc2626 })
+        pick(0xdc2626, 0xef4444)
     }
     pub fn danger_wash() -> Hsla {
-        hexa(if is_dark() { 0xef444420 } else { 0xdc262614 })
+        pick_a(0xdc262612, 0xef44441f)
     }
     pub fn backdrop() -> Hsla {
-        hexa(if is_dark() { 0x0000007a } else { 0x00000034 })
+        pick_a(0x00000033, 0x00000080)
     }
     pub fn clear() -> Hsla {
         hexa(0x00000000)
     }
 }
 
-/// Primary key surface color (`Field`: Signal Orange focal key; `Swiss`: monochrome obsidian/ivory).
-pub fn primary_bg() -> Hsla {
-    match style_edition() {
-        StyleEdition::Field => ink::klein(),
-        StyleEdition::Swiss => hex(if is_dark() { 0xf2f2f0 } else { 0x141413 }),
-    }
-}
-
-/// Primary key text/glyph foreground.
-pub fn primary_fg() -> Hsla {
-    match style_edition() {
-        StyleEdition::Field => hex(0xffffff),
-        StyleEdition::Swiss => hex(if is_dark() { 0x111112 } else { 0xffffff }),
-    }
-}
-
-/// Primary key border hairline.
-pub fn primary_border() -> Hsla {
-    match style_edition() {
-        StyleEdition::Field => ink::accent_border(),
-        StyleEdition::Swiss => hex(if is_dark() { 0xffffff } else { 0x000000 }),
-    }
-}
-
-/// Selection indicator bar (`Field`: monochrome so focal key owns Signal Orange; `Swiss`: Klein Blue jewel).
-pub fn indicator_accent() -> Hsla {
-    match style_edition() {
-        StyleEdition::Field => ink::text(),
-        StyleEdition::Swiss => ink::klein(),
-    }
-}
-
-fn layer(x: f32, y: f32, blur: f32, spread: f32, color: u32, inset: bool) -> BoxShadow {
+fn layer(x: f32, y: f32, blur: f32, spread: f32, color: u32) -> BoxShadow {
     BoxShadow {
         offset_x: Points(x),
         offset_y: Points(y),
         blur: Points(blur),
         spread: Points(spread),
         color: hexa(color).into(),
-        inset,
+        inset: false,
     }
 }
 
-/// Whisper-subtle top CNC rim highlight + ambient contact shadow.
-pub fn raised() -> [BoxShadow; 2] {
+/// Floating layers (palette, dialogs, popovers): one soft shadow.
+pub fn floating() -> Vec<BoxShadow> {
     if is_dark() {
-        [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffff0e, true),
-            layer(0.0, 1.0, 2.0, 0.0, 0x00000038, false),
-        ]
+        vec![layer(0.0, 8.0, 24.0, -4.0, 0x00000080)]
     } else {
-        [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffff90, true),
-            layer(0.0, 1.0, 2.0, 0.0, 0x0000000e, false),
-        ]
+        vec![layer(0.0, 8.0, 24.0, -4.0, 0x0000001f)]
     }
 }
 
-/// Floating composer / focused surface: calm modern architectural elevation.
-pub fn floating() -> [BoxShadow; 3] {
+/// Composer: barely lifted from the stage.
+pub fn lifted() -> Vec<BoxShadow> {
     if is_dark() {
-        [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffff0c, true),
-            layer(0.0, 2.0, 6.0, -1.0, 0x00000040, false),
-            layer(0.0, 10.0, 24.0, -8.0, 0x00000050, false),
-        ]
+        vec![layer(0.0, 1.0, 3.0, 0.0, 0x00000040)]
     } else {
-        [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffffa8, true),
-            layer(0.0, 2.0, 6.0, -1.0, 0x0000000c, false),
-            layer(0.0, 10.0, 24.0, -8.0, 0x00000012, false),
-        ]
-    }
-}
-
-/// Centered modal / command palette chassis.
-pub fn modal_chassis() -> [BoxShadow; 3] {
-    if is_dark() {
-        [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffff10, true),
-            layer(0.0, 6.0, 16.0, -2.0, 0x00000058, false),
-            layer(0.0, 22.0, 48.0, -10.0, 0x0000006e, false),
-        ]
-    } else {
-        [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffffb8, true),
-            layer(0.0, 6.0, 16.0, -2.0, 0x00000012, false),
-            layer(0.0, 22.0, 48.0, -10.0, 0x0000001e, false),
-        ]
-    }
-}
-
-/// Crisp flat matte hardware key shadow (no plastic 3D skirt).
-pub fn keycap() -> [BoxShadow; 2] {
-    raised()
-}
-
-/// Flat matte primary key shadow.
-pub fn primary_keycap() -> [BoxShadow; 2] {
-    [
-        layer(0.0, 1.0, 0.0, 0.0, 0xffffff2e, true),
-        layer(0.0, 1.0, 2.0, 0.0, 0x00000024, false),
-    ]
-}
-
-/// Ultra-subtle flush recess for inputs & segmented tracks (zero chalky bottom bevel).
-pub fn sunken() -> [BoxShadow; 1] {
-    if is_dark() {
-        [layer(0.0, 1.0, 1.5, 0.0, 0x00000048, true)]
-    } else {
-        [layer(0.0, 1.0, 1.5, 0.0, 0x0000000e, true)]
-    }
-}
-
-/// Active pill inside a `segmented_bar`.
-pub fn segment_pill() -> [BoxShadow; 2] {
-    if is_dark() {
-        [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffff0e, true),
-            layer(0.0, 1.0, 2.0, 0.0, 0x00000036, false),
-        ]
-    } else {
-        [
-            layer(0.0, 1.0, 0.0, 0.0, 0xffffffa0, true),
-            layer(0.0, 1.0, 2.0, 0.0, 0x00000010, false),
-        ]
+        vec![layer(0.0, 1.0, 3.0, 0.0, 0x0000000d)]
     }
 }
 
 pub fn column() -> View {
-    view().flex().flex_col().gap(px(6.0))
+    view().flex().flex_col().gap(px(8.0))
 }
 
 pub fn row() -> View {
-    view().flex().flex_row().items_center().gap(px(6.0))
+    view().flex().flex_row().items_center().gap(px(8.0))
 }
 
-pub fn body(value: impl IntoReactive<SharedString>) -> Text {
+fn styled(value: impl IntoReactive<SharedString>, size: f32, line: f32, color: Hsla) -> Text {
     text(value)
-        .text_size(px(13.0))
-        .line_height(px(18.5))
-        .text_color(ink::text())
-}
-
-pub fn small(value: impl IntoReactive<SharedString>) -> Text {
-    text(value)
-        .text_size(px(11.5))
-        .line_height(px(16.5))
-        .text_color(ink::muted())
-}
-
-pub fn caption(value: impl IntoReactive<SharedString>) -> Text {
-    text(value)
-        .text_size(px(11.0))
-        .line_height(px(15.5))
-        .text_color(ink::faint())
-}
-
-pub fn mono(value: impl IntoReactive<SharedString>) -> Text {
-    text(value)
-        .font_family(MONO)
-        .tabular_nums()
-        .text_size(px(11.0))
-        .line_height(px(16.0))
-        .text_color(ink::text())
-}
-
-pub fn path(value: impl IntoReactive<SharedString>) -> Text {
-    text(value)
-        .font_family(MONO)
-        .tabular_nums()
-        .text_size(px(10.5))
-        .line_height(px(15.0))
-        .text_color(ink::faint())
-}
-
-pub fn section(value: &'static str) -> Text {
-    let (fam, size, spacing) = match style_edition() {
-        StyleEdition::Field => (Some(MONO), 9.5, 1.1),
-        StyleEdition::Swiss => (None, 10.0, 0.85),
-    };
-    apply_font(text(value), fam)
         .text_size(px(size))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(ink::faint())
-        .uppercase()
-        .letter_spacing(px(spacing))
+        .line_height(px(line))
+        .text_color(color)
 }
 
-/// Razor-thin 1px CNC horizontal parting hairline.
+/// 20pt semibold screen titles.
+pub fn display(value: impl IntoReactive<SharedString>) -> Text {
+    styled(value, ts::DISPLAY, 26.0, ink::text()).font_weight(FontWeight::SEMIBOLD)
+}
+
+/// 15pt semibold section and card titles.
+pub fn title(value: impl IntoReactive<SharedString>) -> Text {
+    styled(value, ts::TITLE, 21.0, ink::text()).font_weight(FontWeight::SEMIBOLD)
+}
+
+/// 13pt primary reading text.
+pub fn body(value: impl IntoReactive<SharedString>) -> Text {
+    styled(value, ts::BODY, 19.0, ink::text())
+}
+
+/// 12pt secondary text.
+pub fn small(value: impl IntoReactive<SharedString>) -> Text {
+    styled(value, ts::SMALL, 17.0, ink::muted())
+}
+
+/// 11pt tertiary text and metadata.
+pub fn caption(value: impl IntoReactive<SharedString>) -> Text {
+    styled(value, ts::CAPTION, 15.0, ink::faint())
+}
+
+/// 12pt tabular monospace for machine data.
+pub fn mono(value: impl IntoReactive<SharedString>) -> Text {
+    styled(value, ts::SMALL, 17.0, ink::text())
+        .font_family(MONO)
+        .tabular_nums()
+}
+
+/// 11pt tabular monospace for dense machine data.
+pub fn mono_small(value: impl IntoReactive<SharedString>) -> Text {
+    styled(value, ts::CAPTION, 15.0, ink::muted())
+        .font_family(MONO)
+        .tabular_nums()
+}
+
+/// Host or namespace path.
+pub fn path(value: impl IntoReactive<SharedString>) -> Text {
+    mono_small(value).text_color(ink::faint())
+}
+
+/// Sentence-case group label inside panels and pages.
+pub fn section(value: impl IntoReactive<SharedString>) -> Text {
+    styled(value, ts::CAPTION, 15.0, ink::faint()).font_weight(FontWeight::SEMIBOLD)
+}
+
+/// Uppercase sidebar group heading (the only uppercase chrome in the app).
+pub fn group_label(value: impl IntoReactive<SharedString>) -> Text {
+    styled(value, ts::CAPTION, 15.0, ink::faint())
+        .font_weight(FontWeight::SEMIBOLD)
+        .uppercase()
+        .letter_spacing(px(0.4))
+}
+
 pub fn divider_h() -> View {
     view().w_full().h(px(1.0)).bg(ink::line())
 }
 
-/// Inset horizontal CNC parting hairline for rail groups.
-pub fn divider_h_inset() -> View {
-    view().w_full().px(px(8.0)).child(divider_h())
-}
-
-/// Single-pixel rule for flush unboxed lists.
 pub fn hairline() -> View {
-    view().w_full().h(px(1.0)).bg(ink::line())
+    divider_h()
 }
 
-/// Razor-thin 1px CNC vertical parting hairline between panes.
 pub fn divider_v() -> View {
     view().h_full().w(px(1.0)).bg(ink::line())
 }
 
-/// Crisp machined card chassis (`8px` modern radius).
+/// Surface with a 1px line and no shadow.
 pub fn card() -> View {
     view()
         .flex()
         .flex_col()
-        .rounded(px(8.0))
+        .rounded(px(R_MD))
         .border_1()
         .border_color(ink::line())
         .bg(ink::card())
-        .shadow(raised())
-}
-
-/// Flush sapphire-black OLED readout window (`TP-7` / `TX-6` / Leica shoulder screen)
-/// with precision micro-LED and razor-clean tabular telemetry.
-pub fn oled(led: impl Fn() -> Hsla + 'static, readout: impl IntoReactive<SharedString>) -> View {
-    let led_color = std::rc::Rc::new(led);
-    view()
-        .h(px(22.0))
-        .px(px(8.0))
-        .rounded(px(5.0))
-        .border_1()
-        .border_color(ink::line_strong())
-        .bg(ink::oled_bg())
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(
-            view()
-                .w(px(5.0))
-                .h(px(5.0))
-                .rounded(px(2.5))
-                .bg(move || led_color()),
-        )
-        .child(
-            text(readout)
-                .font_family(MONO)
-                .tabular_nums()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ink::oled_fg()),
-        )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -432,12 +271,15 @@ pub enum Tone {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BtnSize {
+    /// 24px compact.
     Xs,
+    /// 28px default.
     Sm,
+    /// 32px prominent.
     Md,
 }
 
-/// Standard-sized machined keycap button (`BtnSize::Sm`, 26px).
+/// Default-sized button.
 pub fn button(
     caption: impl IntoReactive<SharedString>,
     tone: Tone,
@@ -446,90 +288,64 @@ pub fn button(
     button_sized(caption, tone, BtnSize::Sm, action)
 }
 
-/// Visual-only flat matte anodized keycap scale (`Xs` 22px, `Sm` 26px, `Md` 32px)
-/// without an `.on_press` handler.
+/// Visual-only button without a press handler, for Headless Parts binding.
 pub fn button_sized_view(
     caption: impl IntoReactive<SharedString>,
     tone: Tone,
     size: BtnSize,
 ) -> View {
-    let (fg, border) = match tone {
-        Tone::Primary => (primary_fg(), primary_border()),
-        Tone::Danger => (ink::danger(), ink::line_strong()),
-        Tone::Plain => (ink::text(), ink::line_strong()),
-        Tone::Quiet => (ink::muted(), ink::clear()),
+    let (fg, border, bg) = match tone {
+        Tone::Primary => (hex(0xffffff), ink::accent(), ink::accent()),
+        Tone::Danger => (ink::danger(), ink::line_strong(), ink::card()),
+        Tone::Plain => (ink::text(), ink::line_strong(), ink::card()),
+        Tone::Quiet => (ink::muted(), ink::clear(), ink::clear()),
     };
-    let (height, pad_x, radius, font_px, weight) = match size {
-        BtnSize::Xs => (22.0, 8.0, 4.0, 11.0, FontWeight::MEDIUM),
-        BtnSize::Sm => (26.0, 11.0, 5.0, 11.5, FontWeight::MEDIUM),
-        BtnSize::Md => (32.0, 14.0, 6.0, 12.5, FontWeight::SEMIBOLD),
+    let (height, pad_x, font) = match size {
+        BtnSize::Xs => (24.0, 8.0, ts::SMALL),
+        BtnSize::Sm => (28.0, 12.0, ts::BODY),
+        BtnSize::Md => (32.0, 14.0, ts::BODY),
     };
-    let mut b = view()
+    let b = view()
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
+        .gap(px(6.0))
+        .flex_shrink_0()
         .px(px(pad_x))
         .h(px(height))
-        .rounded(px(radius))
+        .rounded(px(R_SM))
         .border_1()
         .border_color(border)
+        .bg(bg)
         .cursor_pointer()
-        .transition_transform()
-        .duration(75.0)
-        .ease_bezier(0.32, 0.72, 0.0, 1.0)
         .child(
-            apply_font(text(caption), chrome_font())
-                .tabular_nums()
-                .text_size(px(font_px))
-                .font_weight(weight)
+            text(caption)
+                .text_size(px(font))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(fg),
         );
     match tone {
-        Tone::Quiet => {
-            b = b
-                .bg(ink::clear())
-                .hover(|s| s.bg(ink::hover()))
-                .active(|s| s.translate_y(px(0.5)).opacity(0.84));
-        }
-        Tone::Primary => {
-            b = b
-                .bg(primary_bg())
-                .shadow(primary_keycap())
-                .hover(|s| s.opacity(0.92))
-                .active(|s| s.translate_y(px(0.5)).opacity(0.96));
-        }
-        Tone::Plain | Tone::Danger => {
-            b = b
-                .bg(ink::card())
-                .shadow(keycap())
-                .hover(|s| s.opacity(0.92))
-                .active(|s| s.translate_y(px(0.5)).bg(ink::well()));
-        }
+        Tone::Quiet => b
+            .hover(|s| s.bg(ink::hover()).text_color(ink::text()))
+            .active(|s| s.bg(ink::select())),
+        Tone::Primary => b.hover(|s| s.opacity(0.9)).active(|s| s.opacity(0.8)),
+        Tone::Plain | Tone::Danger => b
+            .hover(|s| s.bg(ink::well()))
+            .active(|s| s.bg(ink::select())),
     }
-    b
 }
 
-/// Flat matte anodized keycap scale (`Xs` 22px, `Sm` 26px, `Md` 32px):
-/// Zero plastic gradients; clean solid machined tones + subtle press travel.
 pub fn button_sized(
     caption: impl IntoReactive<SharedString>,
     tone: Tone,
     size: BtnSize,
     action: impl Fn() + 'static,
 ) -> View {
-    let click = match tone {
-        Tone::Primary => Click::Confirm,
-        Tone::Danger | Tone::Plain => Click::Crisp,
-        Tone::Quiet => Click::Soft,
-    };
-    button_sized_view(caption, tone, size).on_press(move || {
-        play(click);
-        action();
-    })
+    button_sized_view(caption, tone, size).on_press(action)
 }
 
-/// Flush matte segmented track (`26px` height, `6px` corners).
+/// Segmented control track.
 pub fn segmented_bar() -> View {
     view()
         .flex()
@@ -537,88 +353,68 @@ pub fn segmented_bar() -> View {
         .items_center()
         .gap(px(2.0))
         .p(px(2.0))
-        .h(px(26.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(ink::line())
-        .bg(ink::well())
-        .shadow(sunken())
+        .h(px(28.0))
+        .rounded(px(R_SM + 2.0))
+        .bg(ink::select())
 }
 
-/// Visual-only flat matte porcelain/graphite pill inside a `segmented_bar`
-/// without an `.on_press` handler, suitable for `TabsParts::bind_trigger` / `SelectParts::bind_option`.
+/// Visual-only segment without a press handler, for Headless Parts binding.
 pub fn segment_view(
     label: impl IntoReactive<SharedString>,
     active: impl Fn() -> bool + 'static,
 ) -> View {
-    let active_bg = std::rc::Rc::new(active);
-    let active_text = active_bg.clone();
+    let active = std::rc::Rc::new(active);
+    let active_bg = active.clone();
+    let active_border = active.clone();
     view()
-        .relative()
-        .h(px(20.0))
-        .px(px(9.0))
-        .rounded(px(4.5))
+        .h(px(24.0))
+        .px(px(10.0))
+        .rounded(px(R_SM))
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|s| s.bg(ink::hover()))
-        .child(when(
-            move || active_bg(),
-            move || {
-                view()
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(0.0))
-                    .w_full()
-                    .h_full()
-                    .rounded(px(4.5))
-                    .border_1()
-                    .border_color(ink::line())
-                    .bg(ink::card())
-                    .shadow(segment_pill())
-            },
-        ))
+        .border_1()
+        .border_color(move || {
+            if active_border() {
+                ink::line()
+            } else {
+                ink::clear()
+            }
+        })
+        .bg(move || {
+            if active_bg() {
+                ink::card()
+            } else {
+                ink::clear()
+            }
+        })
         .child(
-            apply_font(text(label), chrome_font())
-                .relative()
-                .text_size(px(11.0))
+            text(label)
+                .text_size(px(ts::SMALL))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if active_text() {
-                        ink::text()
-                    } else {
-                        ink::muted()
-                    }
-                }),
+                .text_color(move || if active() { ink::text() } else { ink::muted() }),
         )
 }
 
-/// Flat matte porcelain/graphite pill inside a `segmented_bar`.
 pub fn segment(
     label: impl IntoReactive<SharedString>,
     active: impl Fn() -> bool + 'static,
     action: impl Fn() + 'static,
 ) -> View {
-    segment_view(label, active).on_press(move || {
-        play(Click::Toggle);
-        action();
-    })
+    segment_view(label, active).on_press(action)
 }
 
-/// Compact machined rail / list row.
+/// Selectable list row without a press handler.
 pub fn list_row_view(selected: impl Fn() -> bool + 'static) -> View {
     view()
         .flex()
         .flex_col()
-        .gap(px(1.5))
+        .gap(px(2.0))
         .px(px(8.0))
         .py(px(6.0))
-        .rounded(px(5.0))
-        .transition_colors()
-        .duration(120.0)
-        .ease_in_out()
+        .rounded(px(R_SM))
         .bg(move || {
             if selected() {
                 ink::select()
@@ -628,51 +424,69 @@ pub fn list_row_view(selected: impl Fn() -> bool + 'static) -> View {
         })
         .cursor_pointer()
         .hover(|s| s.bg(ink::hover()))
-        .active(|s| s.scale(0.99))
 }
 
 pub fn list_row(selected: impl Fn() -> bool + 'static, action: impl Fn() + 'static) -> View {
-    list_row_view(selected).on_press(move || {
-        play(Click::Toggle);
-        action();
-    })
+    list_row_view(selected).on_press(action)
 }
 
-/// Hardware LED color for status strings (Focal accent = active/alert, Green = ready, Dim = sleep).
+/// The shared status vocabulary.
+#[cfg(test)]
+pub const STATUS_WORDS: [&str; 6] = [
+    "idle",
+    "starting",
+    "running",
+    "needs you",
+    "disconnected",
+    "error",
+];
+
+/// Maps any runtime or record state string onto the shared status vocabulary.
+pub fn status_word(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "needs you" | "yield" | "paused" | "waiting" => "needs you",
+        "working" | "running" | "busy" => "running",
+        "attaching" | "switching" | "starting" | "starting…" | "starting..." => "starting",
+        "disconnected" | "lost" => "disconnected",
+        "error" | "paused_error" | "failed" => "error",
+        _ => "idle",
+    }
+}
+
+/// Fixed status colors; the accent is never a status.
 pub fn status_led(state: &str) -> Hsla {
-    match state {
-        "working" | "running" | "needs you" => ink::klein(),
-        "idle" | "active" | "ok" => ink::run(),
-        "attaching" | "warning" => ink::wait(),
-        "disconnected" | "paused_error" => ink::danger(),
+    match status_word(state) {
+        "running" => ink::run(),
+        "needs you" | "starting" => ink::wait(),
+        "disconnected" | "error" => ink::danger(),
         _ => ink::faint(),
     }
 }
 
-/// Hardware LED dot plus crisp sans/chrome label.
-pub fn status(state: impl Fn() -> String + 'static) -> View {
-    let dot_state = std::rc::Rc::new(state);
-    let word_state = dot_state.clone();
-    row()
-        .gap(px(5.0))
-        .child(
-            view()
-                .w(px(5.5))
-                .h(px(5.5))
-                .rounded(px(2.75))
-                .bg(move || status_led(&dot_state())),
-        )
-        .child(
-            apply_font(text(move || word_state()), chrome_font())
-                .text_size(px(11.0))
-                .text_color(ink::faint()),
-        )
+pub fn status_dot(size: f32, color: impl Fn() -> Hsla + 'static) -> View {
+    view()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .rounded(px(size / 2.0))
+        .bg(color)
 }
 
-pub fn kbd(value: &'static str) -> View {
+/// Status dot plus the shared status word.
+pub fn status(state: impl Fn() -> String + 'static) -> View {
+    let state = std::rc::Rc::new(state);
+    let dot_state = state.clone();
+    row()
+        .gap(px(6.0))
+        .child(status_dot(6.0, move || status_led(&dot_state())))
+        .child(small(move || status_word(&state()).to_string()))
+}
+
+/// Keyboard shortcut keycap.
+pub fn kbd(value: impl IntoReactive<SharedString>) -> View {
     view()
         .px(px(5.0))
-        .h(px(17.0))
+        .h(px(18.0))
         .flex()
         .flex_row()
         .items_center()
@@ -680,45 +494,120 @@ pub fn kbd(value: &'static str) -> View {
         .rounded(px(4.0))
         .border_1()
         .border_color(ink::line())
-        .bg(ink::card())
+        .bg(ink::well())
         .child(
             text(value)
-                .font_family(MONO)
-                .tabular_nums()
-                .text_size(px(9.5))
+                .text_size(px(ts::CAPTION))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ink::muted()),
         )
 }
 
-/// Focal accent count badge for inbox alerts & Needs You.
-pub fn badge(value: impl IntoReactive<SharedString>) -> View {
-    view().px(px(5.0)).rounded(px(4.0)).bg(ink::klein()).child(
-        text(value)
-            .font_family(MONO)
-            .tabular_nums()
-            .text_size(px(9.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(hex(0xffffff)),
-    )
+/// A labelled shortcut hint: `label ⌘K`.
+pub fn shortcut_hint(label: &'static str, keys: &'static str) -> View {
+    row().gap(px(4.0)).child(caption(label)).child(kbd(keys))
 }
 
-/// Builds the NSH base token palette JSON matching the selected `ThemeMode` and `StyleEdition`.
-pub fn theme_json(mode: ThemeMode, style: StyleEdition) -> String {
-    let (primary, accent_bg, destructive) = match (mode, style) {
-        (ThemeMode::Light, StyleEdition::Field) => ("#f24e1e", "#fdeae4", "#dc2626"),
-        (ThemeMode::Dark, StyleEdition::Field) => ("#ff5722", "#361e16", "#ef4444"),
-        (ThemeMode::Light, StyleEdition::Swiss) => ("#002fa7", "#e6ecfc", "#dc2626"),
-        (ThemeMode::Dark, StyleEdition::Swiss) => ("#4d7cfe", "#1c2642", "#ef4444"),
-    };
-    let (bg, fg, card, secondary, border, input, muted_fg) = match mode {
-        ThemeMode::Light => (
-            "#f1f1ef", "#141413", "#fafaf8", "#eaeae7", "#d2d2ce", "#ccccca", "#5f5f5b",
-        ),
-        ThemeMode::Dark => (
-            "#141416", "#f2f2f0", "#1b1b1e", "#0f0f11", "#28282c", "#2e2e33", "#9a9a95",
-        ),
-    };
+/// Count badge for needs-you decisions (attention color).
+pub fn badge(value: impl IntoReactive<SharedString>) -> View {
+    view()
+        .px(px(5.0))
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .rounded(px(8.0))
+        .bg(ink::wait())
+        .child(
+            text(value)
+                .tabular_nums()
+                .text_size(px(ts::CAPTION))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hex(0xffffff)),
+        )
+}
+
+/// Neutral count badge for unread or informational counts.
+pub fn count_badge(value: impl IntoReactive<SharedString>) -> View {
+    view()
+        .px(px(5.0))
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .rounded(px(8.0))
+        .bg(ink::select())
+        .child(
+            text(value)
+                .tabular_nums()
+                .text_size(px(ts::CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink::muted()),
+        )
+}
+
+/// Small neutral tag for short machine labels (isolation, `terminal`, `RO`).
+pub fn tag(value: impl IntoReactive<SharedString>) -> View {
+    tag_toned(value, ink::muted(), ink::select())
+}
+
+pub fn tag_toned(value: impl IntoReactive<SharedString>, fg: Hsla, bg: Hsla) -> View {
+    view()
+        .px(px(5.0))
+        .h(px(18.0))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .rounded(px(4.0))
+        .bg(bg)
+        .child(
+            text(value)
+                .text_size(px(ts::CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg),
+        )
+}
+
+/// Thin horizontal meter (0.0–1.0).
+pub fn meter(ratio: impl Fn() -> f32 + 'static) -> View {
+    let ratio = std::rc::Rc::new(ratio);
+    let color_ratio = ratio.clone();
+    view()
+        .w_full()
+        .h(px(4.0))
+        .rounded(px(2.0))
+        .bg(ink::select())
+        .overflow_hidden()
+        .child(
+            view()
+                .h_full()
+                .rounded(px(2.0))
+                .w(move || Length::from(Percentage(ratio().clamp(0.0, 1.0))))
+                .bg(move || {
+                    let r = color_ratio();
+                    if r >= 0.9 {
+                        ink::danger()
+                    } else if r >= 0.75 {
+                        ink::wait()
+                    } else {
+                        ink::accent()
+                    }
+                }),
+        )
+}
+
+/// NSH base token palette JSON for the resolved appearance.
+pub fn theme_json(dark: bool) -> String {
+    let (bg, fg, card, secondary, border, input, muted_fg, primary, accent_bg, destructive) =
+        if dark {
+            (
+                "#161618", "#ededf0", "#202023", "#1c1c1f", "#2c2c31", "#34343a", "#a1a1aa",
+                "#5b82ff", "#1d2747", "#ef4444",
+            )
+        } else {
+            (
+                "#f7f7f8", "#18181b", "#ffffff", "#efeff1", "#dcdce0", "#d4d4d8", "#5c5c66",
+                "#2f5bea", "#e8eefd", "#dc2626",
+            )
+        };
     let scheme = format!(
         r##"{{
       "background": "{bg}",
@@ -754,7 +643,7 @@ pub fn theme_json(mode: ThemeMode, style: StyleEdition) -> String {
   "cssVars": {{
     "theme": {{
       "font-mono": "'SF Mono', ui-monospace",
-      "radius": "0.375rem"
+      "radius": "0.3125rem"
     }},
     "light": {scheme},
     "dark": {scheme}
@@ -769,15 +658,72 @@ mod tests {
 
     #[test]
     fn theme_json_parses_cleanly() {
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            for style in [StyleEdition::Field, StyleEdition::Swiss] {
-                let json = theme_json(mode, style);
-                let tokens = nsh_base::tokens_of(Some(&json));
-                assert!(
-                    tokens.is_ok(),
-                    "theme json failed for {mode:?}/{style:?}: {tokens:?}"
-                );
+        for dark in [false, true] {
+            let tokens = nsh_base::tokens_of(Some(&theme_json(dark)));
+            assert!(
+                tokens.is_ok(),
+                "theme json failed for dark={dark}: {tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_word_maps_every_runtime_state_into_the_shared_vocabulary() {
+        for (raw, want) in [
+            ("idle", "idle"),
+            ("active", "idle"),
+            ("working", "running"),
+            ("running", "running"),
+            ("needs you", "needs you"),
+            ("yield", "needs you"),
+            ("attaching", "starting"),
+            ("switching", "starting"),
+            ("starting…", "starting"),
+            ("disconnected", "disconnected"),
+            ("paused_error", "error"),
+            ("", "idle"),
+        ] {
+            assert_eq!(status_word(raw), want, "{raw}");
+            assert!(STATUS_WORDS.contains(&status_word(raw)));
+        }
+    }
+
+    /// Views may only use sizes from the type scale.
+    #[test]
+    fn views_use_only_type_scale_sizes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![dir];
+        let mut offenders = Vec::new();
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if p.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&p).unwrap_or_default();
+                for (n, line) in src.lines().enumerate() {
+                    let Some(idx) = line.find("text_size(px(") else {
+                        continue;
+                    };
+                    let rest = &line[idx + "text_size(px(".len()..];
+                    let lit: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || *c == '.')
+                        .collect();
+                    if lit.is_empty() {
+                        continue;
+                    }
+                    let v: f32 = lit.parse().unwrap_or(-1.0);
+                    if !ts::ALL.contains(&v) {
+                        offenders.push(format!("{}:{}: {v}", p.display(), n + 1));
+                    }
+                }
             }
         }
+        assert!(offenders.is_empty(), "off-scale text sizes: {offenders:#?}");
     }
 }

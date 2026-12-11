@@ -301,9 +301,7 @@ pub fn is_viewport_mutable_id(id: &str) -> bool {
     matches!(
         id,
         ids::VIEWPORT_STAGE_TAB
-            | ids::VIEWPORT_RACK_LAYOUT
             | ids::VIEWPORT_BAY_OPEN
-            | ids::VIEWPORT_BAY_PINNED
             | ids::VIEWPORT_INSPECTOR_OPEN
             | ids::VIEWPORT_INSPECTOR_TAB
             | ids::VIEWPORT_DIFF_FILE
@@ -445,7 +443,6 @@ pub fn apply_ap_viewport_hint(
 ) -> IpcResponse {
     let action = match control_id {
         ids::VIEWPORT_BAY_OPEN | ids::VIEWPORT_INSPECTOR_OPEN if value.is_boolean() => "setOpen",
-        ids::VIEWPORT_BAY_PINNED if value.is_boolean() => "setChecked",
         _ => "setValue",
     };
     let req = IpcRequest::new(

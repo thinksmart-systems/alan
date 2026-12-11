@@ -51,13 +51,13 @@ Defines the `nsh-ui-sdk v0.9.0` semantic automation, dual-tier IPC capability su
 - **WHEN** a sandboxed Alan agent emits a file-native `aP` viewport hint without access to `control.sock` or `viewport.sock`
 - **THEN** `Alan.app` dispatches the hint exclusively through `dispatch_viewport_ipc_request`, preserving the exact same allowlist and `AllowDecision::Deny` invariant
 
-### Requirement: Incremental Headless Parts and Behaviors migration preserves Field and Swiss visual parity
-`Alan.app` SHALL adopt `nsh-ui-sdk v0.9.0` Headless Parts (`use_*_parts`), `use_revealed_scope_unit`, `AgentLayerStack`, and `RovingFocus` in owning view modules while preserving `Field` (`Silver`/`Black`), `Swiss` (`Light`/`Dark`), and `hardware.rs` Canvas primitives with zero visual regression.
+### Requirement: Incremental Headless Parts and Behaviors migration preserves keyboard and overlay behavior
+`Alan.app` SHALL adopt `nsh-ui-sdk v0.9.0` Headless Parts (`use_*_parts`), `use_revealed_scope_unit`, `AgentLayerStack`, and `RovingFocus` in owning view modules without regressing keyboard, overlay or agent-discovery behavior. Visual presentation (design system, navigator layout, appearance modes) is owned by `polish-alan-gui-pro-workbench`, which supersedes the earlier `Field` / `Swiss` and `hardware.rs` parity clause.
 
 #### Scenario: Closed overlays remain offPage-discoverable and auto-reveal on act
-- **WHEN** `Settings`, `Command Palette`, `Host Mount Picker`, `Project Bay`, or `Right Inspector` is closed and an `nsh-agent/0.3` caller snapshots with `includeOffPage: true` or acts on a nested child control
+- **WHEN** `Settings`, `Command Palette`, `Host Mount Picker`, the collapsed project agent list, or `Right Inspector` is closed and an `nsh-agent/0.3` caller snapshots with `includeOffPage: true` or acts on a nested child control
 - **THEN** `use_revealed_scope_unit` keeps `offPage` metadata registered and synchronously mounts the target subtree during `AgentRegistry::act` settle steps without breaking normal UI `effect` reactivity
 
-#### Scenario: Unified AgentLayerStack Escape cascade and RovingFocus preserve keyboard and visual parity
-- **WHEN** the user opens layered overlays, navigates Project Rack blades or Bay cartridges with arrow keys, and renders `Field` (`Silver`/`Black`) or `Swiss` (`Light`/`Dark`)
-- **THEN** `AgentLayerStack` dismisses the top-most dismissible layer in deterministic LIFO order on `Esc`, `RovingFocus` navigates Rack and Bay items without mouse-cadence regressions, and `hardware.rs` Canvas primitives render pixel-identical appearance
+#### Scenario: Unified AgentLayerStack Escape cascade and RovingFocus preserve keyboard behavior
+- **WHEN** the user opens layered overlays and navigates sidebar project and agent rows with arrow keys
+- **THEN** `AgentLayerStack` dismisses the top-most dismissible layer in deterministic LIFO order on `Esc`, and `RovingFocus` navigates sidebar rows without mouse-cadence regressions

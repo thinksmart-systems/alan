@@ -6,10 +6,7 @@ use nsh_ui_nsh::{InputParts, use_part};
 
 use crate::agent_bridge::ids;
 use crate::cli_bridge::MemorySearchHit;
-use crate::components::{
-    BtnSize, Tone, body, button_sized, caption, column, divider_h, hairline, ink, list_row, mono,
-    path, row, segment, segmented_bar, small, sunken,
-};
+use crate::components::*;
 use crate::state::Store;
 
 use super::{page_header, page_shell, section_head};
@@ -38,7 +35,6 @@ pub fn render(store: Store) -> View {
                 .border_1()
                 .border_color(ink::line_strong())
                 .bg(ink::well())
-                .shadow(sunken())
                 .child({
                     let inp = input()
                         .placeholder("Search memory stores (BM25 + CJK)…")
@@ -161,7 +157,6 @@ pub fn render(store: Store) -> View {
                         .border_1()
                         .border_color(ink::line())
                         .bg(ink::well())
-                        .shadow(sunken())
                         .child(mono(move || {
                             store
                                 .memory_show

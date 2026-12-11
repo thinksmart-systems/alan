@@ -5,9 +5,9 @@
 //! Needs You decisions, the Root transcript, plan, receipts and X-Ray
 //! evidence. Its only writes are the Client-view owner contracts.
 //!
-//! Material: warm archival paper with subtle grain, crisp hairlines, layered
-//! Macintosh shadows and bevelled controls, with alanworks Klein blue as the
-//! single accent.
+//! Presentation: one neutral design system that follows macOS appearance
+//! (`components.rs`), a source-list sidebar, a centered reading stage and a
+//! collapsible Inspector.
 
 pub mod agent_bridge;
 mod avatar;
@@ -17,9 +17,7 @@ pub mod cli_bridge;
 pub mod client;
 mod components;
 pub mod control_ipc;
-mod desk;
 pub mod discovery;
-mod hardware;
 pub mod host_runner;
 mod inspector;
 pub mod model;
@@ -34,11 +32,7 @@ mod tape_view;
 pub mod worker;
 
 use agent_bridge::{base_state, ids, record_parts_handle};
-use components::{
-    BtnSize, MONO, Tone, body, button, button_sized, button_sized_view, caption, card, column,
-    divider_h, divider_v, hairline, ink, kbd, modal_chassis, mono, oled, path, row, section,
-    segment, segment_view, segmented_bar, small, status_led, sunken,
-};
+use components::*;
 use host_runner::{LaunchMode, Posture};
 use model::{Activity, RequestKind, is_reject, option_label};
 use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
@@ -52,12 +46,12 @@ use nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
 use nsh_ui_nsh::{
     AgentChoice, ButtonParts, ButtonPartsConfig, DialogParts, DialogPartsConfig, DisclosureParts,
     DisclosurePartsConfig, InputParts, InputPartsConfig, LayerDismissReason, StatusParts,
-    StatusPartsConfig, SwitchParts, TabsParts, TabsPartsConfig, use_button_parts, use_dialog_parts,
+    StatusPartsConfig, TabsParts, TabsPartsConfig, use_button_parts, use_dialog_parts,
     use_disclosure_parts, use_input_parts, use_layer_stack, use_part, use_revealed_scope_unit,
     use_status_parts, use_tabs_parts,
 };
 use serde_json::{Value, json};
-use state::{RackLayout, StageTab, Store, StyleEdition, ThemeMode, preview};
+use state::{StageTab, Store, ThemeMode, preview};
 
 /// Bundle identifier shared by the desktop launchers.
 pub const APP_ID: &str = "systems.thinksmart.alan";
@@ -71,36 +65,9 @@ static LAUNCH_DRAWER: std::sync::OnceLock<state::DrawerTab> = std::sync::OnceLoc
 static LAUNCH_DRAWER_CLOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static LAUNCH_SETTINGS: std::sync::OnceLock<state::SettingsTab> = std::sync::OnceLock::new();
 static LAUNCH_THEME: std::sync::OnceLock<state::ThemeMode> = std::sync::OnceLock::new();
-static LAUNCH_STYLE: std::sync::OnceLock<state::StyleEdition> = std::sync::OnceLock::new();
-static LAUNCH_RACK: std::sync::OnceLock<state::RackLayout> = std::sync::OnceLock::new();
-static LAUNCH_RACK_BAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// Explicit launch-time Project Rack orientation (`--rack top|side`).
-pub fn rack_on_launch(rack: &str) {
-    let _ = LAUNCH_RACK.set(state::parse_rack_layout(rack));
-}
-
-/// Explicit launch-time Project Bay visibility (`--rack-bay open|closed`).
-pub fn rack_bay_on_launch(bay: &str) {
-    let open = matches!(
-        bay.trim().to_ascii_lowercase().as_str(),
-        "open" | "true" | "1"
-    );
-    let _ = LAUNCH_RACK_BAY.set(open);
-}
-
-/// Explicit launch-time theme (`--theme light|dark`).
+/// Explicit launch-time appearance (`--theme system|light|dark`).
 pub fn theme_on_launch(theme: &str) {
-    let parsed = match theme.trim().to_ascii_lowercase().as_str() {
-        "dark" | "black" => state::ThemeMode::Dark,
-        _ => state::ThemeMode::Light,
-    };
-    let _ = LAUNCH_THEME.set(parsed);
-}
-
-/// Explicit launch-time design style (`--style field|swiss`).
-pub fn style_on_launch(style: &str) {
-    let _ = LAUNCH_STYLE.set(components::parse_style_edition(style));
+    let _ = LAUNCH_THEME.set(state::parse_theme_mode(theme));
 }
 
 /// Explicit launch-time Settings Hub tab (`--settings mcp|routing|skills|memory|general`).
@@ -109,8 +76,8 @@ pub fn settings_on_launch(tab: &str) {
         "routing" => state::SettingsTab::Routing,
         "skills" => state::SettingsTab::Skills,
         "memory" => state::SettingsTab::Memory,
-        "general" => state::SettingsTab::General,
-        _ => state::SettingsTab::Mcp,
+        "mcp" => state::SettingsTab::Mcp,
+        _ => state::SettingsTab::General,
     };
     let _ = LAUNCH_SETTINGS.set(parsed);
 }
@@ -136,13 +103,9 @@ pub fn stage_on_launch(stage: &str) {
     let _ = LAUNCH_STAGE.set(parsed);
 }
 
-/// Explicit launch-time panel tab (`--drawer mnt|fs|closed`).
+/// Explicit launch-time Inspector tab (`--drawer context|usage|files|closed`).
 pub fn drawer_on_launch(drawer: &str) {
-    let parsed = match drawer.trim().to_ascii_lowercase().as_str() {
-        "mnt" | "context" => Some(state::DrawerTab::Mnt),
-        "fs" | "files" => Some(state::DrawerTab::Fs),
-        _ => None,
-    };
+    let parsed = <state::DrawerTab as AgentChoice>::from_wire(drawer);
     let _ = LAUNCH_DRAWER.set(parsed.unwrap_or(state::DrawerTab::Mnt));
     let _ = LAUNCH_DRAWER_CLOSED.set(parsed.is_none());
 }
@@ -167,7 +130,6 @@ fn window_attributes() -> WindowAttributes {
 /// Mounts the workbench: Macintosh title bar, sidebar, paper stage, drawer, footer.
 #[component]
 pub fn App() -> impl IntoElement {
-    register_fonts();
     let store = Store::new();
     let saved_prefs = prefs::load();
     store.last_saved_project.set(saved_prefs.last_project_key);
@@ -175,56 +137,13 @@ pub fn App() -> impl IntoElement {
         .get()
         .copied()
         .or_else(|| {
-            std::env::var("ALAN_GUI_THEME").ok().map(|t| {
-                match t.trim().to_ascii_lowercase().as_str() {
-                    "dark" | "black" => ThemeMode::Dark,
-                    _ => ThemeMode::Light,
-                }
-            })
-        })
-        .or_else(|| {
-            saved_prefs
-                .theme
-                .as_deref()
-                .map(|t| match t.trim().to_ascii_lowercase().as_str() {
-                    "dark" | "black" => ThemeMode::Dark,
-                    _ => ThemeMode::Light,
-                })
-        })
-        .unwrap_or_default();
-    let initial_style = LAUNCH_STYLE
-        .get()
-        .copied()
-        .or_else(|| {
-            std::env::var("ALAN_GUI_STYLE")
+            std::env::var("ALAN_GUI_THEME")
                 .ok()
-                .map(|s| components::parse_style_edition(&s))
+                .map(|t| state::parse_theme_mode(&t))
         })
-        .or_else(|| {
-            saved_prefs
-                .style
-                .as_deref()
-                .map(components::parse_style_edition)
-        })
+        .or_else(|| saved_prefs.theme.as_deref().map(state::parse_theme_mode))
         .unwrap_or_default();
     store.theme.set(initial_theme);
-    store.style.set(initial_style);
-    let initial_rack = LAUNCH_RACK
-        .get()
-        .copied()
-        .or_else(|| {
-            std::env::var("ALAN_GUI_RACK")
-                .ok()
-                .map(|r| state::parse_rack_layout(&r))
-        })
-        .or_else(|| {
-            saved_prefs
-                .rack_layout
-                .as_deref()
-                .map(state::parse_rack_layout)
-        })
-        .unwrap_or_default();
-    store.rack_layout.set(initial_rack);
     if let Some(posture) = saved_prefs
         .default_posture
         .as_deref()
@@ -232,22 +151,18 @@ pub fn App() -> impl IntoElement {
     {
         store.default_posture.set(posture);
     }
-    if let Some(open) = LAUNCH_RACK_BAY.get().copied().or_else(|| {
-        std::env::var("ALAN_GUI_RACK_BAY").ok().map(|b| {
-            matches!(
-                b.trim().to_ascii_lowercase().as_str(),
-                "open" | "true" | "1"
-            )
-        })
-    }) {
-        store.rack_bay_open.set(open);
-    }
-    components::set_theme_mode(initial_theme);
-    components::set_style_edition(initial_style);
+    let initial_dark = initial_theme.resolve(dark());
+    components::set_dark(initial_dark);
     set_tokens(
-        nsh_base::tokens_of(Some(&components::theme_json(initial_theme, initial_style)))
-            .expect("valid theme"),
+        nsh_base::tokens_of(Some(&components::theme_json(initial_dark))).expect("valid theme"),
     );
+    effect(move || {
+        set_color_scheme(match store.theme.get() {
+            ThemeMode::System => Appearance::System,
+            ThemeMode::Light => Appearance::Light,
+            ThemeMode::Dark => Appearance::Dark,
+        });
+    });
     store.start();
     if let Some(dir) = LAUNCH_ATTACH.get() {
         match discovery::inspect(dir, discovery::current_uid(), |_| true) {
@@ -273,16 +188,12 @@ pub fn App() -> impl IntoElement {
         store.stage_tab.set(stage);
     }
     if let Ok(drawer_env) = std::env::var("ALAN_GUI_DRAWER") {
-        match drawer_env.trim().to_ascii_lowercase().as_str() {
-            "mnt" | "context" => {
-                store.drawer_tab.set(state::DrawerTab::Mnt);
+        match <state::DrawerTab as AgentChoice>::from_wire(&drawer_env) {
+            Some(tab) => {
+                store.drawer_tab.set(tab);
                 store.drawer_open.set(true);
             }
-            "fs" | "files" => {
-                store.drawer_tab.set(state::DrawerTab::Fs);
-                store.drawer_open.set(true);
-            }
-            _ => store.drawer_open.set(false),
+            None => store.drawer_open.set(false),
         }
     }
     if let Some(drawer) = LAUNCH_DRAWER.get().copied() {
@@ -297,8 +208,8 @@ pub fn App() -> impl IntoElement {
                 "routing" => state::SettingsTab::Routing,
                 "skills" => state::SettingsTab::Skills,
                 "memory" => state::SettingsTab::Memory,
-                "general" => state::SettingsTab::General,
-                _ => state::SettingsTab::Mcp,
+                "mcp" => state::SettingsTab::Mcp,
+                _ => state::SettingsTab::General,
             }
         })
     }) {
@@ -345,14 +256,13 @@ pub fn App() -> impl IntoElement {
         .restore_bounds(true)
         .content(move || {
             view().flex().flex_col().flex_1().child(each(
-                move || vec![(store.theme.get(), store.style.get())],
-                |k: &(ThemeMode, StyleEdition)| *k,
+                move || vec![store.theme.get().resolve(dark())],
+                |dark_mode: &bool| *dark_mode,
                 move |item, _| {
-                    let (m, st) = item.get();
-                    components::set_theme_mode(m);
-                    components::set_style_edition(st);
+                    let dark_mode = item.get();
+                    components::set_dark(dark_mode);
                     set_tokens(
-                        nsh_base::tokens_of(Some(&components::theme_json(m, st)))
+                        nsh_base::tokens_of(Some(&components::theme_json(dark_mode)))
                             .expect("valid theme"),
                     );
                     workbench_root(store)
@@ -361,15 +271,72 @@ pub fn App() -> impl IntoElement {
         })
 }
 
+fn overlay(store: Store, open: impl Fn() -> bool + 'static, render: fn(Store) -> View) -> View {
+    view().child(when(open, move || render(store)))
+}
+
+fn centered_layer(backdrop: View, content: View) -> View {
+    view()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .w_full()
+        .h_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(72.0))
+        .child(backdrop)
+        .child(content)
+}
+
+fn backdrop_view() -> View {
+    view()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .w_full()
+        .h_full()
+        .bg(ink::backdrop())
+}
+
+fn palette_overlay(store: Store) -> View {
+    let backdrop = if let Some(d) = use_part::<DialogParts>(ids::PALETTE_OPEN) {
+        d.bind_backdrop(backdrop_view())
+    } else {
+        backdrop_view().on_press(move || store.palette_open.set(false))
+    };
+    centered_layer(backdrop, palette::render(store))
+}
+
+fn mount_picker_overlay(store: Store) -> View {
+    let backdrop = if let Some(d) = use_part::<DialogParts>(ids::MOUNT_PICKER_OPEN) {
+        d.bind_backdrop(backdrop_view())
+    } else {
+        backdrop_view().on_press(move || store.close_mount_picker())
+    };
+    centered_layer(backdrop, palette::render_mount_picker(store))
+}
+
 fn workbench_root(store: Store) -> View {
-    let stage_and_inspector = move || {
+    let workspace = move || {
         view()
-            .relative()
             .flex()
             .flex_row()
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
+            .child(when(
+                move || store.sidebar_open.get(),
+                move || {
+                    view()
+                        .flex()
+                        .flex_row()
+                        .h_full()
+                        .child(rail::render_sidebar(store))
+                        .child(divider_v())
+                },
+            ))
             .child(
                 view()
                     .flex()
@@ -377,7 +344,7 @@ fn workbench_root(store: Store) -> View {
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .child(desk::layer())
+                    .child(yield_bar(store))
                     .child(canvas::render(store)),
             )
             .child(when(
@@ -391,46 +358,25 @@ fn workbench_root(store: Store) -> View {
                         .child(inspector::render(store))
                 },
             ))
-            .child(when(
-                move || {
-                    store.rack_layout.get() == RackLayout::Side
-                        && store.rack_bay_open.get()
-                        && store.window_width.get() < 1100.0
-                },
-                move || {
-                    view()
-                        .absolute()
-                        .top(px(0.0))
-                        .left(px(0.0))
-                        .w_full()
-                        .h_full()
-                        .flex()
-                        .flex_row()
-                        .child(when(
-                            move || !store.rack_bay_pinned.get(),
-                            move || {
-                                view()
-                                    .absolute()
-                                    .top(px(0.0))
-                                    .left(px(0.0))
-                                    .w_full()
-                                    .h_full()
-                                    .bg(ink::backdrop())
-                                    .on_press(move || store.close_rack_bay())
-                            },
-                        ))
-                        .child(
-                            view()
-                                .relative()
-                                .h_full()
-                                .flex()
-                                .flex_row()
-                                .shadow(modal_chassis())
-                                .child(rail::render_side_bay(store))
-                                .child(divider_v()),
-                        )
-                },
-            ))
+    };
+    let settings = move || {
+        view()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .child(settings::render_rail(store))
+            .child(divider_v())
+            .child(
+                view()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .child(settings::render_page(store)),
+            )
     };
 
     view()
@@ -441,191 +387,42 @@ fn workbench_root(store: Store) -> View {
         .text_color(ink::text())
         .on_layout(move |b: &Bounds<Points>| {
             let w = b.size.width.0;
-            if w > 0.0 {
-                let prev = store.window_width.get_untracked();
-                if (prev - w).abs() > 1.0 {
-                    store.window_width.set(w);
-                    if prev >= 1100.0
-                        && w < 1100.0
-                        && store.rack_layout.get_untracked() == RackLayout::Side
-                        && store.rack_bay_open.get_untracked()
-                        && !store.rack_bay_pinned.get_untracked()
-                    {
-                        store.close_rack_bay();
-                    }
-                }
+            if w > 0.0 && (store.window_width.get_untracked() - w).abs() > 1.0 {
+                store.window_width.set(w);
             }
         })
         .child(topbar(store))
         .child(divider_h())
-        .child(when(
-            move || !store.settings_open.get() && store.rack_layout.get() == RackLayout::Top,
-            move || {
-                column()
-                    .gap(px(0.0))
-                    .child(rail::render_top_rack(store))
-                    .child(divider_h())
-                    .child(when(
-                        move || store.rack_bay_open.get(),
-                        move || {
-                            column()
-                                .gap(px(0.0))
-                                .child(rail::render_top_bay(store))
-                                .child(divider_h())
-                        },
-                    ))
-            },
-        ))
-        .child(yield_bar(store))
         .child(
             view()
+                .relative()
                 .flex()
                 .flex_row()
                 .flex_1()
                 .min_h(px(0.0))
-                .child(when(
-                    move || !store.settings_open.get(),
-                    move || {
-                        view()
-                            .flex()
-                            .flex_row()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .child(when(
-                                move || store.rack_layout.get() == RackLayout::Side,
-                                move || {
-                                    view()
-                                        .flex()
-                                        .flex_row()
-                                        .h_full()
-                                        .child(rail::render_side_rack(store))
-                                        .child(divider_v())
-                                        .child(when(
-                                            move || {
-                                                store.rack_bay_open.get()
-                                                    && store.window_width.get() >= 1100.0
-                                            },
-                                            move || {
-                                                view()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .h_full()
-                                                    .child(rail::render_side_bay(store))
-                                                    .child(divider_v())
-                                            },
-                                        ))
-                                },
-                            ))
-                            .child(stage_and_inspector())
-                    },
-                ))
-                .child(when(
-                    move || store.settings_open.get(),
-                    move || {
-                        view()
-                            .flex()
-                            .flex_row()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .child(settings::render_rail(store))
-                            .child(divider_v())
-                            .child(
-                                view()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .min_h(px(0.0))
-                                    .child(desk::layer())
-                                    .child(settings::render_page(store)),
-                            )
-                    },
-                ))
-                .child(when(
+                .child(when(move || !store.settings_open.get(), workspace))
+                .child(when(move || store.settings_open.get(), settings))
+                .child(overlay(
+                    store,
                     move || store.palette_open.get(),
-                    move || {
-                        let backdrop = view()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(0.0))
-                            .w_full()
-                            .h_full()
-                            .bg(ink::backdrop());
-                        let backdrop = if let Some(d) = use_part::<DialogParts>(ids::PALETTE_OPEN) {
-                            d.bind_backdrop(backdrop)
-                        } else {
-                            backdrop.on_press(move || store.palette_open.set(false))
-                        };
-                        view()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(0.0))
-                            .w_full()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .pt(px(64.0))
-                            .child(backdrop)
-                            .child(palette::render(store))
-                    },
+                    palette_overlay,
                 ))
-                .child(when(
+                .child(overlay(
+                    store,
                     move || store.mount_picker_open.get(),
-                    move || {
-                        let backdrop = view()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(0.0))
-                            .w_full()
-                            .h_full()
-                            .bg(ink::backdrop());
-                        let backdrop =
-                            if let Some(d) = use_part::<DialogParts>(ids::MOUNT_PICKER_OPEN) {
-                                d.bind_backdrop(backdrop)
-                            } else {
-                                backdrop.on_press(move || store.close_mount_picker())
-                            };
-                        view()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(0.0))
-                            .w_full()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .pt(px(64.0))
-                            .child(backdrop)
-                            .child(palette::render_mount_picker(store))
-                    },
+                    mount_picker_overlay,
                 ))
-                .child(when(
+                .child(overlay(
+                    store,
                     move || store.open_prompt.get().is_some(),
-                    move || open_prompt_modal(store),
+                    open_prompt_modal,
                 ))
-                .child(when(
+                .child(overlay(
+                    store,
                     move || store.confirm_quit.get(),
-                    move || confirm_quit_modal(store),
+                    confirm_quit_modal,
                 )),
         )
-}
-
-/// The alanworks faces: Go and Go Mono (BSD) for text, League Gothic (OFL)
-/// for display. Registered from the binary so the look never depends on what
-/// the machine has installed.
-fn register_fonts() {
-    for bytes in [
-        include_bytes!("../assets/fonts/Go-Regular.ttf").as_slice(),
-        include_bytes!("../assets/fonts/Go-Medium.ttf").as_slice(),
-        include_bytes!("../assets/fonts/Go-Mono.ttf").as_slice(),
-        include_bytes!("../assets/fonts/Go-Mono-Bold.ttf").as_slice(),
-        include_bytes!("../assets/fonts/LeagueGothic.ttf").as_slice(),
-    ] {
-        drop(register_font(bytes.to_vec()));
-    }
 }
 
 fn setup_menu(store: Store) {
@@ -680,16 +477,16 @@ fn open_prompt_modal(store: Store) -> View {
     let dialog = use_part::<DialogParts>(ids::OPEN_PROMPT_DIALOG);
     let mut sheet = card()
         .w(px(460.0))
-        .rounded(px(14.0))
+        .rounded(px(12.0))
         .p(px(20.0))
-        .gap(px(14.0))
+        .gap(px(16.0))
         .border_color(ink::line_strong())
-        .shadow(modal_chassis())
+        .shadow(components::floating())
         .child(
             column()
                 .gap(px(4.0))
-                .child(section("Open project in Alan"))
-                .child(body(move || {
+                .child(caption("Open project"))
+                .child(components::title(move || {
                     store
                         .open_prompt
                         .get()
@@ -749,8 +546,8 @@ fn open_prompt_modal(store: Store) -> View {
                             .open_prompt
                             .get()
                             .map(|(_, m, _)| match m {
-                                LaunchMode::Fresh => "new project-scoped session",
-                                LaunchMode::Ephemeral => "scratch ephemeral session",
+                                LaunchMode::Fresh => "Keeps project history",
+                                LaunchMode::Ephemeral => "Discarded on exit",
                             })
                             .unwrap_or_default()
                     })),
@@ -830,7 +627,7 @@ fn open_prompt_modal(store: Store) -> View {
                     store.close_open_prompt()
                 }))
                 .child(button_sized(
-                    "Start Host",
+                    "Open",
                     Tone::Primary,
                     BtnSize::Md,
                     move || {
@@ -855,16 +652,17 @@ fn confirm_quit_modal(store: Store) -> View {
     let dialog = use_part::<DialogParts>(ids::CONFIRM_QUIT);
     let mut sheet = card()
         .w(px(430.0))
-        .rounded(px(14.0))
+        .rounded(px(12.0))
         .p(px(20.0))
-        .gap(px(14.0))
+        .gap(px(16.0))
         .border_color(ink::line_strong())
-        .shadow(modal_chassis())
-        .child(section("Active projects running"))
+        .shadow(components::floating())
+        .child(components::title("Quit while projects are running?"))
         .child(body(move || {
             let n = store.running_managed_count();
+            let noun = if n == 1 { "project is" } else { "projects are" };
             format!(
-                "{n} app-hosted project(s) are currently running. Quitting Alan.app checkpoints and stops managed hosts cleanly; terminal sessions keep running."
+                "{n} {noun} hosted by Alan.app. Quitting checkpoints and stops them; sessions started from a terminal keep running."
             )
         }))
         .child(divider_h())
@@ -925,7 +723,7 @@ fn modal_backdrop(store: Store, dialog_parts: Option<DialogParts>, dialog: View)
 
 /// Unified `Esc` LIFO cascade routed through `AgentLayerStack`:
 /// `confirm_quit` -> `mount_picker` -> `open_prompt` -> `palette` -> `settings` ->
-/// `yield_inspect` -> unpinned `rack_bay` -> `StageTab::Conversation` -> interrupt running agent.
+/// `yield_inspect` -> `StageTab::Conversation` -> interrupt running agent.
 pub(crate) fn handle_escape(store: Store) {
     if let Some(layers) = use_layer_stack()
         && layers.dismiss_top(LayerDismissReason::EscapeKey).is_some()
@@ -942,26 +740,23 @@ pub(crate) fn handle_escape(store: Store) {
     }
 }
 
-fn current_oled_text(store: Store) -> String {
-    if store.settings_open.get() {
-        return "Settings".to_string();
-    }
+/// The single status word shown in the topbar chip.
+fn current_status_word(store: Store) -> String {
     if let Some(i) = store.focused() {
-        return match i.state_text().as_str() {
-            "working" | "running" => "Working".to_string(),
-            "needs you" => "Needs input".to_string(),
-            "attaching" => "Connecting…".to_string(),
-            "disconnected" => "Disconnected".to_string(),
-            _ => "Ready".to_string(),
+        let word = if i.snap.requests.is_empty() {
+            components::status_word(&i.state_text())
+        } else {
+            "needs you"
         };
+        return word.to_string();
     }
     if store.is_starting_selected_project() {
-        return "Starting…".to_string();
+        return "starting".to_string();
     }
     if store.focused_project().is_some() {
-        return "Ready".to_string();
+        return "idle".to_string();
     }
-    "Home".to_string()
+    String::new()
 }
 
 pub(crate) fn register_yield_and_topbar_controls(store: Store) {
@@ -1227,18 +1022,27 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
     );
     record_parts_handle(yield_answer.handle());
 
-    let topbar_oled = use_status_parts(
-        StatusPartsConfig::new(ids::TOPBAR_OLED, "Topbar OLED Readout", move || {
+    let topbar_status = use_status_parts(
+        StatusPartsConfig::new(ids::TOPBAR_STATUS, "Session Status", move || {
             untracked(|| {
-                let mut map = base_state(ids::TOPBAR_OLED);
-                map.insert("readout".into(), Value::String(current_oled_text(store)));
+                let mut map = base_state(ids::TOPBAR_STATUS);
+                map.insert("status".into(), Value::String(current_status_word(store)));
                 map
             })
         })
         .section("Stage")
-        .text_fn(move || vec![untracked(|| current_oled_text(store))]),
+        .text_fn(move || vec![untracked(|| current_status_word(store))]),
     );
-    record_parts_handle(topbar_oled.handle());
+    record_parts_handle(topbar_status.handle());
+
+    let home = use_button_parts(
+        ButtonPartsConfig::new(ids::STAGE_HOME, "Activity", move || {
+            store.go_home();
+            Ok(())
+        })
+        .section("Stage"),
+    );
+    record_parts_handle(home.handle());
 
     let stage_tab = use_tabs_parts(
         TabsPartsConfig::from_choice(ids::STAGE_TAB, "Stage Tab", store.stage_tab, move |next| {
@@ -1310,7 +1114,7 @@ pub(crate) fn register_open_prompt_control(store: Store) {
                 }
             },
         )
-        .section("Project Rack"),
+        .section("Sidebar"),
     );
     record_parts_handle(dialog.handle());
 }
@@ -1339,8 +1143,10 @@ fn shortcuts(store: Store) {
         store.palette_open.update(|open| *open = !*open);
     });
     on_key("mod+e", move |_| store.toggle_rack_bay());
+    on_key("mod+shift+e", move |_| store.toggle_sidebar());
     on_key("mod+shift+m", move |_| store.toggle_mount_picker());
     on_key("mod+o", move |_| store.pick_project());
+    on_key("mod+0", move |_| store.go_home());
     on_key("mod+,", move |_| {
         if store.settings_open.get_untracked() {
             store.settings_open.set(false);
@@ -1371,7 +1177,7 @@ fn shortcuts(store: Store) {
     on_key("mod+.", move |_| store.interrupt());
     on_key("mod+j", move |_| store.cycle_and_jump_yield());
     on_key("mod+shift+c", move |_| store.copy_attach());
-    on_key("mod+shift+l", move |_| store.toggle_theme());
+    on_key("mod+shift+l", move |_| store.cycle_theme());
     on_key("mod+r", move |_| {
         store.scan();
         store.refresh_projects();
@@ -1469,24 +1275,16 @@ fn yield_bar(store: Store) -> View {
             };
 
             let mut bar = view()
-                .h(px(36.0))
-                .px(px(12.0))
+                .h(px(40.0))
+                .px(px(16.0))
                 .bg(ink::warn_wash())
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .child(components::status_dot(8.0, ink::wait))
                 .child(
-                    view()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded(px(3.0))
-                        .bg(ink::wait()),
-                )
-                .child(
-                    text("NEEDS YOU")
-                        .font_family(MONO)
-                        .text_size(px(10.0))
+                    small("Needs you")
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ink::wait()),
                 )
@@ -1501,27 +1299,18 @@ fn yield_bar(store: Store) -> View {
                                 text(move || {
                                     store
                                         .current_yield()
-                                        .map(|(idx, len, _)| format!("[{}/{}]", idx + 1, len))
+                                        .map(|(idx, len, _)| format!("{} of {}", idx + 1, len))
                                         .unwrap_or_default()
                                 })
                                 .font_family(MONO)
                                 .tabular_nums()
-                                .text_size(px(10.5))
-                                .text_color(ink::text()),
+                                .text_size(px(components::ts::CAPTION))
+                                .text_color(ink::muted()),
                             )
                             .child(next_btn.clone())
                     }
                 }))
-                .child(when(
-                    move || store.attention().len() == 1,
-                    || {
-                        text("[1/1]")
-                            .font_family(MONO)
-                            .tabular_nums()
-                            .text_size(px(10.5))
-                            .text_color(ink::muted())
-                    },
-                ))
+
                 .child(
                     text(move || {
                         store
@@ -1535,9 +1324,11 @@ fn yield_bar(store: Store) -> View {
                             })
                             .unwrap_or_default()
                     })
-                    .text_size(px(12.0))
+                    .text_size(px(components::ts::BODY))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(ink::text()),
+                    .text_color(ink::text())
+                    .truncate()
+                    .min_w(px(0.0)),
                 )
                 .child(view().flex_1())
                 .child(when(
@@ -1641,7 +1432,7 @@ fn yield_bar(store: Store) -> View {
                                     box_col = box_col.child(small(detail));
                                 }
                                 if let Some(reason) = att.request.reason.clone() {
-                                    box_col = box_col.child(caption(format!("Policy: {reason}")));
+                                    box_col = box_col.child(caption(format!("Why: {reason}")));
                                 }
                                 if let Some(cap) = att.request.capability.clone() {
                                     box_col = box_col.child(mono(format!("Capability: {cap}")));
@@ -1707,8 +1498,7 @@ fn yield_bar(store: Store) -> View {
                                                     .rounded(px(4.0))
                                                     .border_1()
                                                     .border_color(ink::line())
-                                                    .bg(ink::well())
-                                                    .shadow(sunken())
+                                                    .bg(ink::card())
                                                     .child(ans_input),
                                             )
                                             .child(button_sized(
@@ -1728,7 +1518,7 @@ fn yield_bar(store: Store) -> View {
                                         row()
                                             .gap(px(8.0))
                                             .child(small(
-                                                "Multi-question form — continue in Terminal.",
+                                                "This form has several fields. Answer it in the terminal.",
                                             ))
                                             .child(button_sized(
                                                 "Terminal ↗",
@@ -1759,20 +1549,15 @@ fn yield_bar(store: Store) -> View {
     ))
 }
 
-/// Unified 42px Pro-App topbar: traffic lights clearance, Home + Project breadcrumb,
-/// Chat/Tape switcher, Inspector drawer toggle, and Light/Dark + Settings controls.
 fn topbar(store: Store) -> View {
-    let oled_parts = use_part::<StatusParts>(ids::TOPBAR_OLED);
+    let status_parts = use_part::<StatusParts>(ids::TOPBAR_STATUS);
     let stage_tab_parts = use_part::<TabsParts>(ids::STAGE_TAB);
-    let theme_parts = use_part::<SwitchParts>(ids::SETTINGS_THEME);
     let inspector_parts = use_part::<DisclosureParts>(ids::INSPECTOR_OPEN);
-    let settings_dialog = use_part::<DialogParts>(ids::SETTINGS_OPEN);
     let palette_dialog = use_part::<DialogParts>(ids::PALETTE_OPEN);
     let interrupt_parts = use_part::<ButtonParts>(ids::COMPOSER_INTERRUPT);
     let continue_parts = use_part::<ButtonParts>(ids::COMPOSER_CONTINUE_QUEUE);
 
     let has_stage_target = move || store.focused().is_some() || store.focused_project().is_some();
-    let has_focus = move || store.focused().is_some();
     let is_running = move || {
         store
             .focused()
@@ -1789,113 +1574,268 @@ fn topbar(store: Store) -> View {
             .is_some_and(|i| !i.snap.root_agent.is_empty() && i.agent_path() != i.snap.root_agent)
     };
     let is_tty = move || store.focused().is_some_and(|i| i.is_tty());
-    let mount_count = move || {
-        let grants = store.focused().map(|i| i.snap.grants.len()).unwrap_or(0);
-        let chips = store.mount_chips.with(Vec::len);
-        grants + chips
-    };
-
-    let oled_text = move || current_oled_text(store);
-
-    let oled_led = move || {
-        if store.settings_open.get() {
-            return ink::faint();
-        }
+    let target_label = move || {
         if let Some(i) = store.focused() {
-            return status_led(&i.state_text());
+            if i.is_scratchpad() {
+                return "Quick Chat".to_string();
+            }
+            store
+                .focused_project()
+                .map(|p| p.display_name())
+                .unwrap_or_else(|| i.label())
+        } else {
+            store
+                .focused_project()
+                .map(|p| p.display_name())
+                .unwrap_or_default()
         }
-        if store.is_starting_selected_project() {
-            return ink::wait();
-        }
-        ink::faint()
+    };
+    let agent_label = move || {
+        store
+            .focused()
+            .map(|i| {
+                let path = i.agent_path();
+                let pid = path.rsplit('/').next().unwrap_or_default().to_string();
+                let title = i
+                    .snap
+                    .processes
+                    .iter()
+                    .find(|p| p.agent_path == path)
+                    .map(|p| p.title.trim().to_string())
+                    .filter(|t| !t.is_empty());
+                match title {
+                    Some(t) => format!("{t} #{pid}"),
+                    None => format!("#{pid}"),
+                }
+            })
+            .unwrap_or_default()
+    };
+    let status_word = move || current_status_word(store);
+
+    let crumb_sep = || caption("/").text_color(ink::faint());
+    let wordmark = text("Alan")
+        .text_size(px(components::ts::BODY))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || {
+            if has_stage_target() || store.settings_open.get() {
+                ink::muted()
+            } else {
+                ink::text()
+            }
+        });
+    let home = view()
+        .px(px(6.0))
+        .h(px(24.0))
+        .flex()
+        .items_center()
+        .rounded(px(components::R_SM))
+        .cursor_pointer()
+        .hover(|s| s.bg(ink::hover()))
+        .child(wordmark);
+    let home = if let Some(p) = use_part::<ButtonParts>(ids::STAGE_HOME) {
+        p.bind_trigger(home)
+    } else {
+        home.on_press(move || store.go_home())
     };
 
-    let settings_btn = move || {
-        let btn = if let Some(d) = &settings_dialog {
-            d.bind_trigger(
-                button_sized_view("⚙", Tone::Quiet, BtnSize::Xs),
-                "Settings & Extensions",
-            )
-        } else {
-            button_sized("⚙", Tone::Quiet, BtnSize::Xs, move || {
-                if store.settings_open.get_untracked() {
-                    store.settings_open.set(false);
+    let breadcrumb = row()
+        .gap(px(6.0))
+        .min_w(px(0.0))
+        .child(when(
+            move || store.settings_open.get(),
+            move || {
+                row()
+                    .gap(px(6.0))
+                    .child(crumb_sep())
+                    .child(body("Settings").font_weight(FontWeight::MEDIUM))
+            },
+        ))
+        .child(when(
+            move || !store.settings_open.get() && has_stage_target(),
+            move || {
+                let status_parts = status_parts.clone();
+                let project_crumb = view()
+                    .px(px(4.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(components::R_SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ink::hover()))
+                    .on_press(move || {
+                        if let Some(i) = store.focused()
+                            && !i.snap.root_agent.is_empty()
+                        {
+                            store.focus_agent(i.key(), i.snap.root_agent.clone());
+                        }
+                    })
+                    .child(
+                        body(target_label)
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate(),
+                    );
+                row()
+                    .gap(px(4.0))
+                    .min_w(px(0.0))
+                    .child(crumb_sep())
+                    .child(project_crumb)
+                    .child(when(in_subagent, move || {
+                        row()
+                            .gap(px(6.0))
+                            .child(caption("›"))
+                            .child(mono(agent_label))
+                    }))
+                    .child(when(is_tty, || components::tag("terminal")))
+                    .child(when(
+                        move || !status_word().is_empty(),
+                        move || {
+                            let status_parts = status_parts.clone();
+                            let status = components::status(status_word);
+                            let chip = view().pl(px(8.0)).child(status);
+                            if let Some(p) = &status_parts {
+                                p.bind_status(chip)
+                            } else {
+                                chip
+                            }
+                        },
+                    ))
+            },
+        ));
+
+    let toast = when(
+        move || store.toast.get().is_some(),
+        move || {
+            let note = text(move || {
+                store
+                    .toast
+                    .get()
+                    .map(|(m, _)| preview(&m, 56))
+                    .unwrap_or_default()
+            })
+            .text_size(px(components::ts::SMALL))
+            .text_color(move || {
+                if store.toast.get().is_some_and(|(_, ok)| ok) {
+                    ink::muted()
                 } else {
-                    store.open_settings();
+                    ink::danger()
+                }
+            })
+            .truncate();
+            tactile::reveal(
+                view()
+                    .px(px(8.0))
+                    .max_w(px(360.0))
+                    .flex()
+                    .items_center()
+                    .child(note),
+                0.0,
+                3.0,
+                None,
+                tactile::MESSAGE_MS,
+                false,
+            )
+        },
+    );
+
+    let stage_tabs = {
+        let stage_tab_parts = stage_tab_parts.clone();
+        move || {
+            let tab = |label: &'static str, wire: &'static str, tab: StageTab| {
+                let active = move || store.stage_tab.get() == tab;
+                if let Some(p) = &stage_tab_parts {
+                    p.bind_trigger(segment_view(label, active), wire, label)
+                } else {
+                    segment(label, active, move || store.stage_tab.set(tab))
+                }
+            };
+            let mut bar = segmented_bar()
+                .child(tab("Chat", "conversation", StageTab::Conversation))
+                .child(tab("Tape", "tape", StageTab::Tape));
+            if let Some(p) = &stage_tab_parts {
+                bar = p.bind_list(bar);
+            }
+            let changes_close = if let Some(p) = &stage_tab_parts {
+                p.bind_trigger(
+                    button_sized_view("Changes ✕", Tone::Plain, BtnSize::Xs),
+                    "conversation",
+                    "Chat",
+                )
+            } else {
+                button_sized("Changes ✕", Tone::Plain, BtnSize::Xs, move || {
+                    store.stage_tab.set(StageTab::Conversation)
+                })
+            };
+            row().gap(px(6.0)).child(bar).child(when(
+                move || store.stage_tab.get() == StageTab::Changes,
+                move || changes_close.clone(),
+            ))
+        }
+    };
+
+    let run_controls = {
+        let interrupt_parts = interrupt_parts.clone();
+        let continue_parts = continue_parts.clone();
+        move || {
+            let interrupt_parts = interrupt_parts.clone();
+            let continue_parts = continue_parts.clone();
+            row()
+                .gap(px(6.0))
+                .child(when(is_running, move || {
+                    if let Some(p) = &interrupt_parts {
+                        p.bind_trigger(button_sized_view("Stop", Tone::Danger, BtnSize::Xs))
+                    } else {
+                        button_sized("Stop", Tone::Danger, BtnSize::Xs, move || store.interrupt())
+                    }
+                }))
+                .child(when(queue_paused, move || {
+                    if let Some(p) = &continue_parts {
+                        p.bind_trigger(button_sized_view("Continue", Tone::Primary, BtnSize::Xs))
+                    } else {
+                        button_sized("Continue", Tone::Primary, BtnSize::Xs, move || {
+                            store.continue_queue()
+                        })
+                    }
+                }))
+        }
+    };
+
+    let inspector_btn = {
+        let btn_view = move || {
+            button_sized_view("Inspector", Tone::Quiet, BtnSize::Xs).bg(move || {
+                if store.drawer_open.get() {
+                    ink::select()
+                } else {
+                    ink::clear()
                 }
             })
         };
-        btn.border_color(move || {
-            if store.settings_open.get() {
-                ink::line_strong()
-            } else {
-                ink::clear()
-            }
-        })
-        .bg(move || {
-            if store.settings_open.get() {
-                ink::card()
-            } else {
-                ink::clear()
-            }
-        })
+        if let Some(d) = &inspector_parts {
+            d.bind_trigger(btn_view(), "Inspector")
+        } else {
+            btn_view().on_press(move || store.toggle_drawer())
+        }
     };
 
-    let theme_dial = move || {
-        let dial_knob = if let Some(sw) = &theme_parts {
-            sw.bind(hardware::rotary_knob_view(
-                22.0,
-                move || {
-                    if store.theme.get() == ThemeMode::Dark {
-                        42.0
-                    } else {
-                        -42.0
-                    }
-                },
-                true,
-            ))
+    let palette_btn = {
+        let v = row()
+            .h(px(24.0))
+            .px(px(8.0))
+            .gap(px(6.0))
+            .rounded(px(components::R_SM))
+            .border_1()
+            .border_color(ink::line())
+            .cursor_pointer()
+            .hover(|s| s.bg(ink::hover()))
+            .child(small("Search"))
+            .child(kbd("⌘K"));
+        if let Some(d) = &palette_dialog {
+            d.bind_trigger(v, "Command Palette")
         } else {
-            hardware::rotary_knob(
-                22.0,
-                move || {
-                    if store.theme.get() == ThemeMode::Dark {
-                        42.0
-                    } else {
-                        -42.0
-                    }
-                },
-                true,
-                move || store.toggle_theme(),
-            )
-        };
-        row()
-            .gap(px(4.0))
-            .pl(px(4.0))
-            .child(
-                components::apply_font(text("Light"), components::chrome_font())
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || {
-                        if store.theme.get() == ThemeMode::Light {
-                            ink::text()
-                        } else {
-                            ink::muted()
-                        }
-                    }),
-            )
-            .child(dial_knob)
-            .child(
-                components::apply_font(text("Dark"), components::chrome_font())
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || {
-                        if store.theme.get() == ThemeMode::Dark {
-                            ink::text()
-                        } else {
-                            ink::muted()
-                        }
-                    }),
-            )
+            v.on_press(move || {
+                store.mount_picker_open.set(false);
+                store.palette_open.update(|open| *open = !*open);
+            })
+        }
     };
 
     view()
@@ -1906,309 +1846,24 @@ fn topbar(store: Store) -> View {
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .pl(move || px(title_bar().left.0.max(76.0) + 10.0))
+        .pl(move || px(title_bar().left.0.max(76.0) + 8.0))
         .pr(px(12.0))
         .bg(ink::sidebar())
-        .child(desk::panel_layer())
-        .child(
-            row()
-                .gap(px(5.0))
-                .px(px(5.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(ink::hover()))
-                .on_press(move || store.go_home())
-                .child(
-                    components::apply_font(text("ALAN"), components::chrome_font())
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .letter_spacing(px(2.2))
-                        .text_color(ink::text()),
-                )
-                .child(
-                    view()
-                        .w(px(4.5))
-                        .h(px(4.5))
-                        .rounded(px(2.25))
-                        .bg(ink::klein()),
-                )
-                .child(
-                    text("9")
-                        .font_family(MONO)
-                        .tabular_nums()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ink::muted()),
-                ),
-        )
-        .child(when(
-            move || store.settings_open.get(),
-            || {
-                row()
-                    .gap(px(8.0))
-                    .child(caption("/"))
-                    .child(small("Settings & Extensions"))
-            },
-        ))
+        .child(home)
+        .child(breadcrumb)
+        .child(view().flex_1().min_w(px(24.0)).h_full().window_drag(true))
+        .child(toast)
         .child(when(
             move || !store.settings_open.get() && has_stage_target(),
-            move || {
-                row()
-                    .gap(px(6.0))
-                    .child(caption("/"))
-                    .child(
-                        text(move || {
-                            if let Some(i) = store.focused() {
-                                i.label()
-                            } else if let Some(p) = store.focused_project() {
-                                p.display_name()
-                            } else {
-                                String::new()
-                            }
-                        })
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ink::text()),
-                    )
-                    .child(when(in_subagent, move || {
-                        row().gap(px(4.0)).child(caption("▸")).child(mono(move || {
-                            store
-                                .focused()
-                                .and_then(|i| i.pid_badge())
-                                .unwrap_or_default()
-                        }))
-                    }))
-                    .child(when(is_tty, || {
-                        view()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(ink::line())
-                            .bg(ink::well())
-                            .child(
-                                text("tty")
-                                    .font_family(MONO)
-                                    .text_size(px(9.5))
-                                    .text_color(ink::muted()),
-                            )
-                    }))
-            },
+            stage_tabs,
         ))
-        .child({
-            let o = oled(oled_led, oled_text);
-            if let Some(p) = &oled_parts {
-                p.bind_status(o)
-            } else {
-                o
-            }
-        })
-        .child(view().flex_1().min_w(px(24.0)).h_full().window_drag(true))
         .child(when(
-            move || store.toast.get().is_some(),
-            move || {
-                let note = text(move || {
-                    store
-                        .toast
-                        .get()
-                        .map(|(m, ok)| {
-                            let single = preview(&m, 48);
-                            if ok { single } else { format!("! {single}") }
-                        })
-                        .unwrap_or_default()
-                })
-                .font_family(MONO)
-                .text_size(px(10.5))
-                .line_height(px(14.0))
-                .text_color(move || {
-                    if store.toast.get().is_some_and(|(_, ok)| ok) {
-                        ink::klein()
-                    } else {
-                        ink::danger()
-                    }
-                });
-                tactile::reveal(
-                    view()
-                        .px(px(6.0))
-                        .max_w(px(340.0))
-                        .max_h(px(20.0))
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .child(note),
-                    0.0,
-                    3.0,
-                    None,
-                    tactile::MESSAGE_MS,
-                    false,
-                )
-            },
+            move || !store.settings_open.get() && store.focused().is_some(),
+            run_controls,
         ))
-        .child(when(move || !store.settings_open.get(), {
-            let stage_tab_parts = stage_tab_parts.clone();
-            let interrupt_parts = interrupt_parts.clone();
-            let continue_parts = continue_parts.clone();
-            let inspector_parts = inspector_parts.clone();
-            let palette_dialog = palette_dialog.clone();
-            let theme_dial = theme_dial.clone();
-            let settings_btn = settings_btn.clone();
-            move || {
-                let stage_bar = {
-                    let stage_tab_parts = stage_tab_parts.clone();
-                    move || {
-                        let mut tabs_bar = segmented_bar()
-                            .child(if let Some(p) = &stage_tab_parts {
-                                p.bind_trigger(
-                                    segment_view("Chat", move || {
-                                        store.stage_tab.get() == StageTab::Conversation
-                                    }),
-                                    "conversation",
-                                    "Chat",
-                                )
-                            } else {
-                                segment(
-                                    "Chat",
-                                    move || store.stage_tab.get() == StageTab::Conversation,
-                                    move || store.stage_tab.set(StageTab::Conversation),
-                                )
-                            })
-                            .child(if let Some(p) = &stage_tab_parts {
-                                p.bind_trigger(
-                                    segment_view("Tape", move || {
-                                        store.stage_tab.get() == StageTab::Tape
-                                    }),
-                                    "tape",
-                                    "Tape",
-                                )
-                            } else {
-                                segment(
-                                    "Tape",
-                                    move || store.stage_tab.get() == StageTab::Tape,
-                                    move || store.stage_tab.set(StageTab::Tape),
-                                )
-                            });
-                        if let Some(p) = &stage_tab_parts {
-                            tabs_bar = p.bind_list(tabs_bar);
-                        }
-                        let changes_close = if let Some(p) = &stage_tab_parts {
-                            p.bind_trigger(
-                                button_sized_view("Changes ✕", Tone::Plain, BtnSize::Xs),
-                                "conversation",
-                                "Chat",
-                            )
-                        } else {
-                            button_sized("Changes ✕", Tone::Plain, BtnSize::Xs, move || {
-                                store.stage_tab.set(StageTab::Conversation)
-                            })
-                        };
-                        row().gap(px(4.0)).child(tabs_bar).child(when(
-                            move || store.stage_tab.get() == StageTab::Changes,
-                            move || changes_close.clone(),
-                        ))
-                    }
-                };
-                let inspector_label = move || {
-                    let n = mount_count();
-                    if n > 0 {
-                        format!("Inspector · {n}")
-                    } else {
-                        "Inspector".to_string()
-                    }
-                };
-                let inspector_btn = {
-                    let btn = if let Some(d) = &inspector_parts {
-                        d.bind_trigger(
-                            button_sized_view(inspector_label, Tone::Quiet, BtnSize::Xs),
-                            "Inspector",
-                        )
-                    } else {
-                        button_sized(inspector_label, Tone::Quiet, BtnSize::Xs, move || {
-                            store.toggle_drawer();
-                        })
-                    };
-                    btn.border_color(move || {
-                        if store.drawer_open.get() {
-                            ink::line_strong()
-                        } else {
-                            ink::clear()
-                        }
-                    })
-                    .bg(move || {
-                        if store.drawer_open.get() {
-                            ink::card()
-                        } else {
-                            ink::clear()
-                        }
-                    })
-                };
-                let palette_btn = if let Some(d) = &palette_dialog {
-                    d.bind_trigger(
-                        button_sized_view("⌘K", Tone::Quiet, BtnSize::Xs),
-                        "Command Palette",
-                    )
-                } else {
-                    button_sized("⌘K", Tone::Quiet, BtnSize::Xs, move || {
-                        store.mount_picker_open.set(false);
-                        store.palette_open.update(|open| *open = !*open);
-                    })
-                }
-                .border_color(ink::line());
-                row()
-                    .gap(px(4.0))
-                    .child(when(has_stage_target, stage_bar))
-                    .child(when(has_focus, {
-                        let interrupt_parts = interrupt_parts.clone();
-                        let continue_parts = continue_parts.clone();
-                        move || {
-                            let interrupt_parts = interrupt_parts.clone();
-                            let continue_parts = continue_parts.clone();
-                            row()
-                                .gap(px(4.0))
-                                .child(when(is_running, move || {
-                                    let btn = if let Some(p) = &interrupt_parts {
-                                        p.bind_trigger(button_sized_view(
-                                            "Stop",
-                                            Tone::Danger,
-                                            BtnSize::Xs,
-                                        ))
-                                    } else {
-                                        button_sized("Stop", Tone::Danger, BtnSize::Xs, move || {
-                                            store.interrupt()
-                                        })
-                                    };
-                                    btn.gap(px(4.0)).child(hardware::transport_symbol(
-                                        hardware::TransportKind::Stop,
-                                        ink::danger(),
-                                        8.5,
-                                    ))
-                                }))
-                                .child(when(queue_paused, move || {
-                                    if let Some(p) = &continue_parts {
-                                        p.bind_trigger(button_sized_view(
-                                            "Continue",
-                                            Tone::Primary,
-                                            BtnSize::Xs,
-                                        ))
-                                    } else {
-                                        button_sized(
-                                            "Continue",
-                                            Tone::Primary,
-                                            BtnSize::Xs,
-                                            move || store.continue_queue(),
-                                        )
-                                    }
-                                }))
-                        }
-                    }))
-                    .child(inspector_btn)
-                    .child(palette_btn)
-                    .child(theme_dial())
-                    .child(settings_btn())
-            }
-        }))
         .child(when(
-            move || store.settings_open.get(),
-            move || row().gap(px(4.0)).child(theme_dial()).child(settings_btn()),
+            move || !store.settings_open.get(),
+            move || inspector_btn.clone(),
         ))
+        .child(palette_btn)
 }

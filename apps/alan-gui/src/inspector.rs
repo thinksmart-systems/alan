@@ -1,11 +1,12 @@
-//! Right Workbench Panel (`300px`, collapsed by default, toggleable via `⌘\` / `⌘I`).
-//! Pure 2-Tab Alan9 OS X-Ray:
-//! - `Mounts & Inbox` (`/mnt`): Host Mount grants + Mount Chips preview, isolation policy,
-//!   Memory Stores, Cron Inbox digests, and `TX-6` faders / `/mnt/llm`.
-//! - `Files` (`/fs`): read-only `aP` namespace tree explorer + `Mount in Finder` (`alan ns reify`).
+//! Inspector (`320px`, collapsed by default, `⌘I`) with three tabs:
+//! - `Context`: host mounts and staged Mount Chips, isolation policy, Memory Stores and the
+//!   Cron Inbox.
+//! - `Usage`: session tokens, cost, context window, budget limits and model connections,
+//!   each figure shown once.
+//! - `Files`: read-only aP namespace browser and `Mount in Finder` (`alan ns reify`).
 
 use nsh_core::prelude::*;
-use nsh_ui_agent::{ActionOutcome, AgentItem, OffPageDescriptor};
+use nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
 use nsh_ui_nsh::{
     ButtonParts, ButtonPartsConfig, DisclosureParts, DisclosurePartsConfig, InputPartsConfig,
     SwitchPartsConfig, TabsParts, TabsPartsConfig, use_button_parts, use_disclosure_parts,
@@ -14,14 +15,11 @@ use nsh_ui_nsh::{
 use serde_json::Value;
 
 use crate::agent_bridge::{ids, record_parts_handle};
-use crate::components::{
-    BtnSize, MONO, Tone, badge, body, button_sized, button_sized_view, caption, card, divider_h,
-    hairline, ink, list_row, mono, path, raised, row, section, segment, segment_view,
-    segmented_bar, small, status, sunken,
-};
-use crate::model::{IsolationBacking, compact_secs, compact_tokens};
+use crate::components::*;
+use crate::model::{IsolationBacking, compact_cost, compact_secs, compact_tokens};
 use crate::state::{DrawerTab, SettingsTab, Store};
-use crate::{desk, hardware, tactile};
+use crate::tactile;
+use nsh_ui_nsh::AgentChoice;
 
 /// Registers Right Inspector semantic controls: live `INSPECTOR_PINNED` & `INSPECTOR_OPEN`
 /// (`use_disclosure_parts`) plus `use_revealed_scope_unit`-scoped `INSPECTOR_TAB`,
@@ -67,10 +65,7 @@ pub(crate) fn register_inspector_controls(store: Store) {
                 .section("Inspector")
                 .closed(true)
                 .reveals(true)
-                .items(vec![
-                    AgentItem::new("mnt", "Mounts & Inbox"),
-                    AgentItem::new("fs", "Files"),
-                ])
+                .items(DrawerTab::agent_items())
                 .actions(["setValue"]),
             OffPageDescriptor::new("input")
                 .id(ids::INSPECTOR_FS_PATH)
@@ -177,43 +172,26 @@ pub fn render(store: Store) -> View {
     let open_parts = use_part::<DisclosureParts>(ids::INSPECTOR_OPEN);
     let tab_parts = use_part::<TabsParts>(ids::INSPECTOR_TAB);
 
+    let tab = |label: &'static str, tab: DrawerTab| {
+        let active = move || store.drawer_tab.get() == tab;
+        if let Some(tabs) = &tab_parts {
+            tabs.bind_trigger(segment_view(label, active), tab.to_wire(), label)
+        } else {
+            segment(label, active, move || store.open_drawer(tab))
+        }
+    };
     let mut tabs_bar = segmented_bar()
-        .child(if let Some(tabs) = &tab_parts {
-            tabs.bind_trigger(
-                segment_view("Mounts & Inbox", move || {
-                    store.drawer_tab.get() == DrawerTab::Mnt
-                }),
-                "mnt",
-                "Mounts & Inbox",
-            )
-        } else {
-            segment(
-                "Mounts & Inbox",
-                move || store.drawer_tab.get() == DrawerTab::Mnt,
-                move || store.open_drawer(DrawerTab::Mnt),
-            )
-        })
-        .child(if let Some(tabs) = &tab_parts {
-            tabs.bind_trigger(
-                segment_view("Files", move || store.drawer_tab.get() == DrawerTab::Fs),
-                "fs",
-                "Files",
-            )
-        } else {
-            segment(
-                "Files",
-                move || store.drawer_tab.get() == DrawerTab::Fs,
-                move || store.open_drawer(DrawerTab::Fs),
-            )
-        });
+        .child(tab("Context", DrawerTab::Mnt))
+        .child(tab("Usage", DrawerTab::Usage))
+        .child(tab("Files", DrawerTab::Fs));
     if let Some(tabs) = &tab_parts {
         tabs_bar = tabs.bind_list(tabs_bar);
     }
 
     let header = row()
-        .h(px(40.0))
-        .px(px(10.0))
-        .gap(px(6.0))
+        .h(px(44.0))
+        .px(px(12.0))
+        .gap(px(8.0))
         .child(tabs_bar)
         .child(view().flex_1())
         .child(button_sized("✕", Tone::Quiet, BtnSize::Xs, move || {
@@ -225,15 +203,18 @@ pub fn render(store: Store) -> View {
         .overflow_hidden()
         .flex()
         .flex_col()
-        .w(px(300.0))
-        .flex_shrink(0.0)
+        .w(px(320.0))
+        .flex_shrink_0()
         .bg(ink::panel())
-        .child(desk::panel_layer())
         .child(header)
         .child(divider_h())
         .child(when(
             move || store.drawer_tab.get() == DrawerTab::Mnt,
             move || mnt_tab(store),
+        ))
+        .child(when(
+            move || store.drawer_tab.get() == DrawerTab::Usage,
+            move || usage_tab(store),
         ))
         .child(when(
             move || store.drawer_tab.get() == DrawerTab::Fs,
@@ -243,7 +224,7 @@ pub fn render(store: Store) -> View {
         panel = open.bind_content(panel);
     }
 
-    tactile::reveal(panel, 10.0, 0.0, None, tactile::DRAWER_MS, false)
+    tactile::reveal(panel, 10.0, 0.0, None, tactile::CARD_MS, false)
 }
 
 fn isolation_policy_labels(backing: IsolationBacking) -> (&'static str, Option<&'static str>) {
@@ -304,32 +285,18 @@ fn parse_grant_row(raw: &str) -> (String, String) {
 }
 
 fn policy_pill(label: impl IntoReactive<SharedString>) -> View {
-    view()
-        .px(px(5.5))
-        .py(px(1.5))
-        .rounded(px(4.0))
-        .border_1()
-        .border_color(ink::line())
-        .bg(ink::well())
-        .child(
-            text(label)
-                .font_family(MONO)
-                .text_size(px(9.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ink::text()),
-        )
+    tag(label)
 }
 
 fn mnt_tab(store: Store) -> View {
     let body_view = view()
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        .p(px(12.0))
+        .gap(px(20.0))
+        .p(px(16.0))
         .child(project_mounts_section(store))
         .child(memory_section(store))
-        .child(inbox_section(store))
-        .child(budget_llm_section(store));
+        .child(inbox_section(store));
 
     view()
         .flex()
@@ -349,7 +316,7 @@ fn project_mounts_section(store: Store) -> View {
         .gap(px(8.0))
         .child(
             row()
-                .child(section("Host Mounts"))
+                .child(section("Host mounts"))
                 .child(view().flex_1())
                 .child(button_sized(
                     "+ Mount",
@@ -468,7 +435,7 @@ fn project_mounts_section(store: Store) -> View {
         ))
         .child(when(
             move || store.mount_chips.with(Vec::is_empty),
-            || caption("Press ⌘⇧M or /mount to stage RO/RW host folders."),
+            || caption("Mount more folders with ⌘⇧M or /mount. New mounts start read-only."),
         ))
         .child(when(
             move || store.focused().is_some(),
@@ -479,7 +446,7 @@ fn project_mounts_section(store: Store) -> View {
                     .gap(px(6.0))
                     .child(when(
                         move || grants().is_empty(),
-                        || caption("No active /mnt/host-mount grants."),
+                        || caption("No extra host folders mounted."),
                     ))
                     .child(when(
                         move || !grants().is_empty(),
@@ -529,9 +496,9 @@ fn project_mounts_section(store: Store) -> View {
             move || {
                 caption(move || {
                     if store.is_starting_selected_project() {
-                        "Root is starting… queued grants apply once ready.".to_string()
+                        "Session is starting. Mounts apply when it is ready.".to_string()
                     } else {
-                        "Root is idle — submit a prompt to attach live /mnt grants.".to_string()
+                        "Mounts apply when the session starts with your first message.".to_string()
                     }
                 })
             },
@@ -551,7 +518,7 @@ fn memory_section(store: Store) -> View {
             row()
                 .pt(px(4.0))
                 .gap(px(6.0))
-                .child(section("Memory Stores"))
+                .child(section("Memory"))
                 .child(when(
                     move || !entries().is_empty(),
                     move || policy_pill(move || format!("{}", entries().len())),
@@ -573,7 +540,7 @@ fn memory_section(store: Store) -> View {
         ))
         .child(when(
             move || entries().is_empty(),
-            || caption("No memory entries loaded — Refresh or open Memory Hub."),
+            || caption("No memory entries yet."),
         ))
         .child(each(
             move || entries().into_iter().take(12).collect::<Vec<_>>(),
@@ -616,7 +583,6 @@ fn memory_section(store: Store) -> View {
                     .border_1()
                     .border_color(ink::line())
                     .bg(ink::well())
-                    .shadow(sunken())
                     .child(
                         row()
                             .gap(px(6.0))
@@ -679,7 +645,7 @@ fn inbox_section(store: Store) -> View {
             row()
                 .pt(px(4.0))
                 .gap(px(6.0))
-                .child(section("Cron Inbox"))
+                .child(section("Inbox"))
                 .child(when(
                     move || unread_count() > 0,
                     move || badge(move || unread_count().to_string()),
@@ -708,7 +674,7 @@ fn inbox_section(store: Store) -> View {
         )
         .child(when(
             move || entries().is_empty(),
-            || caption("No cron inbox digests recorded."),
+            || caption("No scheduled runs have reported yet."),
         ))
         .child(each(
             entries,
@@ -741,9 +707,9 @@ fn inbox_section(store: Store) -> View {
                                     .child(status(move || e.status.clone()))
                                     .child(view().flex_1())
                                     .child(if is_unread {
-                                        caption("unread").text_color(ink::klein())
+                                        caption("unread").text_color(ink::accent())
                                     } else {
-                                        caption("digested")
+                                        caption("read")
                                     }),
                             )
                             .child(caption(e.summary))
@@ -756,269 +722,183 @@ fn inbox_section(store: Store) -> View {
         ))
 }
 
-fn budget_llm_section(store: Store) -> View {
-    let oled_rows = move || {
-        let Some(i) = store.focused() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        if let Some(u) = i.snap.usage {
-            let pct = (u.context_tokens * 100)
-                .checked_div(u.context_window)
-                .unwrap_or(0);
-            out.push((
-                "CONTEXT".to_string(),
-                format!(
-                    "{pct}% · {} / {}",
+#[derive(Clone, Debug, PartialEq)]
+struct UsageLine {
+    label: &'static str,
+    value: String,
+    ratio: Option<f32>,
+}
+
+fn ratio(used: u64, limit: u64) -> Option<f32> {
+    (limit > 0).then(|| used as f32 / limit as f32)
+}
+
+fn usage_lines(i: &crate::state::Instance) -> (Vec<UsageLine>, Vec<UsageLine>) {
+    let mut tokens = Vec::new();
+    if let Some(u) = &i.snap.usage {
+        if u.context_window > 0 {
+            tokens.push(UsageLine {
+                label: "Context window",
+                value: format!(
+                    "{} / {}",
                     compact_tokens(u.context_tokens),
                     compact_tokens(u.context_window)
                 ),
-            ));
+                ratio: ratio(u.context_tokens, u.context_window),
+            });
         }
-        if let Some(b) = &i.snap.budget {
-            out.push((
-                "RUNTIME".to_string(),
-                format!(
-                    "{} / {}",
-                    compact_secs(b.elapsed_secs),
-                    compact_secs(b.max_secs)
-                ),
-            ));
-            out.push((
-                "TOOLS".to_string(),
-                format!("{} / {}", b.tool_calls, b.max_tool_calls),
-            ));
-            out.push((
-                "CALLS".to_string(),
-                format!("{} / {}", b.model_calls, b.max_model_calls),
-            ));
+        tokens.push(UsageLine {
+            label: "Input",
+            value: compact_tokens(u.session_input_tokens),
+            ratio: None,
+        });
+        if let Some(cached) = u.session_cached_input_tokens {
+            tokens.push(UsageLine {
+                label: "Cached input",
+                value: compact_tokens(cached),
+                ratio: None,
+            });
         }
-        if let Some(pool) = i
-            .snap
-            .llm_summary
-            .iter()
-            .flat_map(|s| s.split(" · "))
-            .find_map(|seg| seg.strip_prefix("pools: "))
-        {
-            out.push(("POOL".to_string(), pool.trim().to_string()));
+        tokens.push(UsageLine {
+            label: "Output",
+            value: compact_tokens(u.session_output_tokens),
+            ratio: None,
+        });
+        if let Some(reasoning) = u.reasoning_tokens {
+            tokens.push(UsageLine {
+                label: "Reasoning (last turn)",
+                value: compact_tokens(reasoning),
+                ratio: None,
+            });
         }
-        out
-    };
+        tokens.push(UsageLine {
+            label: "Session total",
+            value: compact_tokens(u.session_tokens),
+            ratio: None,
+        });
+        if let Some(cost) = u.session_cost_usd {
+            tokens.push(UsageLine {
+                label: "Session cost",
+                value: compact_cost(cost),
+                ratio: None,
+            });
+        }
+    }
+    let mut limits = Vec::new();
+    if let Some(b) = &i.snap.budget {
+        limits.push(UsageLine {
+            label: "Run time",
+            value: format!(
+                "{} / {}",
+                compact_secs(b.elapsed_secs),
+                compact_secs(b.max_secs)
+            ),
+            ratio: ratio(b.elapsed_secs, b.max_secs),
+        });
+        limits.push(UsageLine {
+            label: "Tool calls",
+            value: format!("{} / {}", b.tool_calls, b.max_tool_calls),
+            ratio: ratio(b.tool_calls, b.max_tool_calls),
+        });
+        limits.push(UsageLine {
+            label: "Model calls",
+            value: format!("{} / {}", b.model_calls, b.max_model_calls),
+            ratio: ratio(b.model_calls, b.max_model_calls),
+        });
+    }
+    (tokens, limits)
+}
 
-    let llm_rows = move || {
-        let Some(i) = store.focused() else {
-            return Vec::new();
-        };
-        i.snap
-            .llm_summary
-            .iter()
-            .flat_map(|s| s.split(" · "))
-            .filter_map(|seg| {
-                let seg = seg.trim();
-                if seg.is_empty() || seg.starts_with("pools: ") {
-                    return None;
+fn usage_line_view(line: UsageLine) -> View {
+    let mut col = column().gap(px(4.0)).py(px(6.0)).child(
+        row()
+            .child(small(line.label))
+            .child(view().flex_1())
+            .child(mono_small(line.value).text_color(ink::text())),
+    );
+    if let Some(r) = line.ratio {
+        col = col.child(meter(move || r));
+    }
+    col
+}
+
+fn usage_group(heading: &'static str, lines: Vec<UsageLine>) -> View {
+    let mut col = column().gap(px(0.0)).child(section(heading).pb(px(4.0)));
+    for line in lines {
+        col = col.child(usage_line_view(line));
+    }
+    col
+}
+
+fn usage_tab(store: Store) -> View {
+    let body_view = view().child(each(
+        move || {
+            store
+                .focused()
+                .map(|i| {
+                    let (tokens, limits) = usage_lines(&i);
+                    vec![(
+                        i.key().to_string(),
+                        tokens,
+                        limits,
+                        i.snap.llm_summary.clone(),
+                    )]
+                })
+                .unwrap_or_default()
+        },
+        |entry| format!("{entry:?}"),
+        move |item, _| {
+            let (_, tokens, limits, llm) = item.get();
+            let mut col = column().gap(px(20.0)).p(px(16.0));
+            if tokens.is_empty() && limits.is_empty() {
+                col = col.child(small("No usage reported yet."));
+            }
+            if !tokens.is_empty() {
+                col = col.child(usage_group("Tokens", tokens));
+            }
+            if !limits.is_empty() {
+                col = col.child(usage_group("Limits", limits));
+            }
+            let connections: Vec<(String, String)> = llm
+                .iter()
+                .filter_map(|s| s.split_once(": "))
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                .collect();
+            if !connections.is_empty() {
+                let mut group = column().gap(px(8.0)).child(section("Model connections"));
+                for (k, v) in connections {
+                    let label = match k.as_str() {
+                        "accounts" => "Accounts",
+                        "pools" => "Pools",
+                        "connections" => "Connections",
+                        _ => "Other",
+                    };
+                    group = group.child(
+                        column()
+                            .gap(px(2.0))
+                            .child(small(label))
+                            .child(mono_small(v).text_color(ink::text())),
+                    );
                 }
-                let (k, v) = seg.split_once(": ").unwrap_or(("summary", seg));
-                Some((k.to_uppercase(), v.trim().to_string()))
-            })
-            .collect::<Vec<_>>()
-    };
-
-    let has_any = move || !oled_rows().is_empty() || !llm_rows().is_empty();
-
-    let has_meters = move || {
-        store
-            .focused()
-            .is_some_and(|i| i.snap.usage.is_some() || i.snap.budget.is_some())
-    };
-
-    let ctx_ratio = move || {
-        store
-            .focused()
-            .and_then(|i| i.snap.usage)
-            .map(|u| {
-                if u.context_window == 0 {
-                    0.0
-                } else {
-                    u.context_tokens as f32 / u.context_window as f32
-                }
-            })
-            .unwrap_or(0.0)
-    };
-    let ctx_readout = move || {
-        store
-            .focused()
-            .and_then(|i| i.snap.usage)
-            .map(|u| {
-                let pct = (u.context_tokens * 100)
-                    .checked_div(u.context_window)
-                    .unwrap_or(0);
-                format!("{pct}%")
-            })
-            .unwrap_or_else(|| "0%".into())
-    };
-    let tools_ratio = move || {
-        store
-            .focused()
-            .and_then(|i| i.snap.budget)
-            .map(|b| {
-                if b.max_tool_calls == 0 {
-                    0.0
-                } else {
-                    b.tool_calls as f32 / b.max_tool_calls as f32
-                }
-            })
-            .unwrap_or(0.0)
-    };
-    let tools_readout = move || {
-        store
-            .focused()
-            .and_then(|i| i.snap.budget)
-            .map(|b| format!("{}/{}", b.tool_calls, b.max_tool_calls))
-            .unwrap_or_else(|| "0".into())
-    };
-    let calls_ratio = move || {
-        store
-            .focused()
-            .and_then(|i| i.snap.budget)
-            .map(|b| {
-                if b.max_model_calls == 0 {
-                    0.0
-                } else {
-                    b.model_calls as f32 / b.max_model_calls as f32
-                }
-            })
-            .unwrap_or(0.0)
-    };
-    let calls_readout = move || {
-        store
-            .focused()
-            .and_then(|i| i.snap.budget)
-            .map(|b| format!("{}/{}", b.model_calls, b.max_model_calls))
-            .unwrap_or_else(|| "0".into())
-    };
-
-    view().child(when(has_any, move || {
-        view()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(hairline())
-            .child(view().pt(px(6.0)).child(section("Model & Budget")))
-            .child(when(has_meters, move || {
-                row()
-                    .justify_between()
-                    .px(px(18.0))
-                    .py(px(10.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(ink::line())
-                    .bg(ink::card())
-                    .shadow(raised())
-                    .child(hardware::fader_meter("CTX", ctx_ratio, ctx_readout, true))
-                    .child(hardware::fader_meter(
-                        "TLS",
-                        tools_ratio,
-                        tools_readout,
-                        false,
-                    ))
-                    .child(hardware::fader_meter(
-                        "REQ",
-                        calls_ratio,
-                        calls_readout,
-                        false,
-                    ))
-            }))
-            .child(when(
-                move || !oled_rows().is_empty(),
-                move || {
-                    view()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .px(px(10.0))
-                        .py(px(9.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(ink::line_strong())
-                        .bg(ink::oled_bg())
-                        .child(each(
-                            move || {
-                                let fk = store.focus.get().unwrap_or_default();
-                                oled_rows()
-                                    .into_iter()
-                                    .map(|(k, v)| (fk.clone(), k, v))
-                                    .collect::<Vec<_>>()
-                            },
-                            Clone::clone,
-                            move |entry, _| {
-                                let (_, k, v) = entry.get();
-                                row()
-                                    .gap(px(8.0))
-                                    .child(
-                                        text(k)
-                                            .font_family(MONO)
-                                            .tabular_nums()
-                                            .text_size(px(9.5))
-                                            .text_color(ink::oled_dim()),
-                                    )
-                                    .child(view().flex_1())
-                                    .child(
-                                        text(v)
-                                            .font_family(MONO)
-                                            .tabular_nums()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(ink::oled_fg()),
-                                    )
-                            },
-                        ))
-                },
-            ))
-            .child(when(
-                move || !llm_rows().is_empty(),
-                move || {
-                    view()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .pt(px(2.0))
-                        .child(section("LLM (/mnt/llm)"))
-                        .child(each(
-                            move || {
-                                let fk = store.focus.get().unwrap_or_default();
-                                llm_rows()
-                                    .into_iter()
-                                    .map(|(k, v)| (fk.clone(), k, v))
-                                    .collect::<Vec<_>>()
-                            },
-                            Clone::clone,
-                            move |entry, _| {
-                                let (_, k, v) = entry.get();
-                                view()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        text(k)
-                                            .font_family(MONO)
-                                            .text_size(px(9.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .letter_spacing(px(0.8))
-                                            .text_color(ink::faint()),
-                                    )
-                                    .child(
-                                        text(v)
-                                            .font_family(MONO)
-                                            .text_size(px(10.5))
-                                            .line_height(px(15.5))
-                                            .text_color(ink::muted()),
-                                    )
-                            },
-                        ))
-                },
-            ))
-    }))
+                col = col.child(group);
+            }
+            col
+        },
+    ));
+    view()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(when(
+            move || store.focused().is_none(),
+            || {
+                view()
+                    .p(px(16.0))
+                    .child(small("Usage appears once a session is running."))
+            },
+        ))
+        .child(scroll().flex_1().min_h(px(0.0)).child(body_view))
 }
 
 fn fs_tab(store: Store) -> View {
@@ -1144,7 +1024,7 @@ fn fs_tab(store: Store) -> View {
         .child(when(move || !is_unlaunched(), divider_h))
         .child(when(
             move || !is_unlaunched() && store.fs_entries.with(Vec::is_empty),
-            || caption("Select a namespace root above to browse live aP files."),
+            || caption("Pick a folder above to browse the session namespace."),
         ))
         .child(when(
             move || !is_unlaunched() && !store.fs_entries.with(Vec::is_empty),
@@ -1227,7 +1107,6 @@ fn fs_tab(store: Store) -> View {
                             .border_1()
                             .border_color(ink::line())
                             .bg(ink::well())
-                            .shadow(sunken())
                             .child(mono(move || {
                                 store
                                     .fs_preview

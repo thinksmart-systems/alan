@@ -1,6 +1,5 @@
-//! Dedicated full-page `Settings & Extensions` view (`⌘,`), keeping the
-//! main workbench airy and unboxed with its own grouped sidebar and spacious
-//! archival-paper pages.
+//! Full-page Settings (`⌘,`): General first (appearance, defaults for new
+//! projects, command line), then connections and extensions.
 
 mod general;
 mod mcp;
@@ -20,31 +19,22 @@ use serde_json::{Value, json};
 
 use crate::agent_bridge::{base_state, ids, record_parts_handle};
 use crate::cli_bridge::{BindingState, PackageEntry};
-use crate::components::{
-    BtnSize, MONO, Tone, apply_font, body, button_sized, caption, chrome_font, column, divider_h,
-    divider_h_inset, indicator_accent, ink, kbd, list_row, list_row_view, path, row, section,
-    segment_pill, small,
-};
-use crate::state::{SettingsTab, Store, ThemeMode};
-use crate::tactile::{self, Click, play};
+use crate::components::*;
+use crate::state::{SettingsTab, Store};
+use crate::tactile;
 
-/// Registers Settings & Appearance semantic parts: always-live `SETTINGS_THEME` & `SETTINGS_STYLE`,
-/// `SETTINGS_OPEN` (`use_dialog_parts` with `offPage` stubs), and `use_revealed_scope_unit`
-/// children (`SETTINGS_TAB`, `SETTINGS_SOUND`, `SETTINGS_LAUNCH_MODE`, `SETTINGS_POSTURE`,
+/// Registers Settings semantic parts: always-live `SETTINGS_THEME`, `SETTINGS_OPEN`
+/// (`use_dialog_parts` with `offPage` stubs), and `use_revealed_scope_unit` children
+/// (`SETTINGS_TAB`, `SETTINGS_LAUNCH_MODE`, `SETTINGS_POSTURE`,
 /// `SETTINGS_MCP_JSON`, `SETTINGS_MCP_ALLOW_NET`, `SETTINGS_MCP`, `SETTINGS_MEMORY_QUERY`).
 pub(crate) fn register_settings_controls(store: Store) {
-    let theme = use_switch_parts(
-        SwitchPartsConfig::new(
+    let theme = use_select_parts(
+        SelectPartsConfig::from_choice(
             ids::SETTINGS_THEME,
-            "Dark Theme",
-            move || untracked(|| store.theme.try_get()).unwrap_or_default() == ThemeMode::Dark,
-            move |dark| {
-                store.theme.set(if dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                });
-                store.persist_prefs();
+            "Appearance",
+            store.theme,
+            move |next| {
+                store.set_theme(next);
                 Ok(())
             },
         )
@@ -52,25 +42,10 @@ pub(crate) fn register_settings_controls(store: Store) {
     );
     record_parts_handle(theme.handle());
 
-    let style = use_select_parts(
-        SelectPartsConfig::from_choice(
-            ids::SETTINGS_STYLE,
-            "Style Edition",
-            store.style,
-            move |next| {
-                store.style.set(next);
-                store.persist_prefs();
-                Ok(())
-            },
-        )
-        .section("Settings"),
-    );
-    record_parts_handle(style.handle());
-
     let settings_open = use_dialog_parts(
         DialogPartsConfig::new(
             ids::SETTINGS_OPEN,
-            "Settings & Extensions",
+            "Settings",
             store.settings_open,
             move |open| {
                 if open {
@@ -89,19 +64,8 @@ pub(crate) fn register_settings_controls(store: Store) {
                 .section("Settings")
                 .closed(true)
                 .reveals(true)
-                .items(vec![
-                    AgentItem::new("mcp", "MCP Servers"),
-                    AgentItem::new("routing", "Connections & Routing"),
-                    AgentItem::new("skills", "Skills"),
-                    AgentItem::new("memory", "Memory"),
-                    AgentItem::new("general", "General"),
-                ])
+                .items(<SettingsTab as nsh_ui_nsh::AgentChoice>::agent_items())
                 .actions(["setValue"]),
-            OffPageDescriptor::new("switch")
-                .id(ids::SETTINGS_SOUND)
-                .label("Click Sound")
-                .section("Settings")
-                .actions(["setChecked"]),
             OffPageDescriptor::new("select")
                 .id(ids::SETTINGS_LAUNCH_MODE)
                 .label("Default Launch Mode")
@@ -167,22 +131,6 @@ pub(crate) fn register_settings_controls(store: Store) {
                 .reveal_by(ids::SETTINGS_OPEN, true),
             );
             record_parts_handle(tab.handle());
-
-            let sound = use_switch_parts(
-                SwitchPartsConfig::new(
-                    ids::SETTINGS_SOUND,
-                    "Click Sound",
-                    move || untracked(|| store.sound_enabled.try_get()).unwrap_or(true),
-                    move |enabled| {
-                        store.sound_enabled.set(enabled);
-                        tactile::set_enabled(enabled);
-                        Ok(())
-                    },
-                )
-                .section("Settings")
-                .reveal_by(ids::SETTINGS_OPEN, true),
-            );
-            record_parts_handle(sound.handle());
 
             let launch_mode = use_select_parts(
                 SelectPartsConfig::from_choice(
@@ -333,122 +281,93 @@ pub(crate) fn register_settings_controls(store: Store) {
     );
 }
 
-/// Left navigation rail shown when `settings_open` is active (matches the
-/// workspace sidebar's exact `216px` width for a zero-jump transition).
+/// Settings navigation, same width as the workspace sidebar.
 pub fn render_rail(store: Store) -> View {
     let dialog = use_part::<DialogParts>(ids::SETTINGS_OPEN);
     let tab_parts = use_part::<TabsParts>(ids::SETTINGS_TAB);
 
-    let back_row = if let Some(d) = &dialog {
-        d.bind_close(list_row_view(|| false), "Back to workspace")
-    } else {
-        list_row(|| false, move || store.settings_open.set(false))
-    }
-    .flex_row()
-    .items_center()
-    .px(px(10.0))
-    .py(px(7.0))
-    .child(
-        text("←")
-            .text_size(px(13.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(ink::klein()),
-    )
-    .child(
-        body("Back to workspace")
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM),
-    )
-    .child(view().flex_1())
-    .child(kbd("Esc"));
+    let back_row = {
+        let v = row()
+            .h(px(28.0))
+            .px(px(8.0))
+            .gap(px(8.0))
+            .rounded(px(R_SM))
+            .cursor_pointer()
+            .hover(|s| s.bg(ink::hover()))
+            .child(text("‹").text_size(px(ts::TITLE)).text_color(ink::muted()))
+            .child(body("Back").flex_1())
+            .child(kbd("Esc"));
+        if let Some(d) = &dialog {
+            d.bind_close(v, "Back to workspace")
+        } else {
+            v.on_press(move || store.settings_open.set(false))
+        }
+    };
 
+    let group = |label: &'static str| {
+        view()
+            .px(px(8.0))
+            .pt(px(12.0))
+            .pb(px(4.0))
+            .child(group_label(label))
+    };
     let mut nav_groups = column()
-        .gap(px(12.0))
-        .child(
-            column()
-                .gap(px(4.0))
-                .child(view().px(px(6.0)).child(section("Extensions")))
-                .child(nav_item(
-                    store,
-                    tab_parts.as_ref(),
-                    "mcp",
-                    "MCP Servers",
-                    SettingsTab::Mcp,
-                ))
-                .child(nav_item(
-                    store,
-                    tab_parts.as_ref(),
-                    "skills",
-                    "Skills & Packages",
-                    SettingsTab::Skills,
-                )),
-        )
-        .child(
-            column()
-                .gap(px(4.0))
-                .child(view().px(px(6.0)).child(section("Runtime & State")))
-                .child(nav_item(
-                    store,
-                    tab_parts.as_ref(),
-                    "routing",
-                    "Connections & Routing",
-                    SettingsTab::Routing,
-                ))
-                .child(nav_item(
-                    store,
-                    tab_parts.as_ref(),
-                    "memory",
-                    "Memory Stores",
-                    SettingsTab::Memory,
-                )),
-        )
-        .child(
-            column()
-                .gap(px(4.0))
-                .child(view().px(px(6.0)).child(section("Preferences")))
-                .child(nav_item(
-                    store,
-                    tab_parts.as_ref(),
-                    "general",
-                    "General & Sound",
-                    SettingsTab::General,
-                )),
-        );
+        .gap(px(1.0))
+        .child(group("Preferences"))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "general",
+            "General",
+            SettingsTab::General,
+        ))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "routing",
+            "Connections & Routing",
+            SettingsTab::Routing,
+        ))
+        .child(group("Extensions"))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "mcp",
+            "MCP Servers",
+            SettingsTab::Mcp,
+        ))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "skills",
+            "Skills & Packages",
+            SettingsTab::Skills,
+        ))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "memory",
+            "Memory",
+            SettingsTab::Memory,
+        ));
     if let Some(tabs) = &tab_parts {
         nav_groups = tabs.bind_list(nav_groups);
     }
 
     column()
-        .relative()
-        .overflow_hidden()
-        .w(px(220.0))
-        .flex_shrink(0.0)
-        .gap(px(12.0))
-        .px(px(10.0))
-        .pt(px(10.0))
-        .pb(px(10.0))
+        .w(px(crate::rail::SIDEBAR_W))
+        .h_full()
+        .flex_shrink_0()
+        .gap(px(0.0))
+        .p(px(8.0))
         .bg(ink::sidebar())
-        .child(crate::desk::panel_layer())
         .child(back_row)
-        .child(divider_h_inset())
         .child(nav_groups)
         .child(view().flex_1())
-        .child(divider_h_inset())
-        .child(
-            row()
-                .px(px(8.0))
-                .child(
-                    text("⌘, toggle · Esc back")
-                        .font_family(MONO)
-                        .text_size(px(10.5))
-                        .text_color(ink::faint()),
-                )
-                .child(view().flex_1())
-                .child(when(
-                    move || store.cli_busy.get(),
-                    || caption("syncing…").text_color(ink::klein()),
-                )),
-        )
+        .child(when(
+            move || store.cli_busy.get(),
+            || view().px(px(8.0)).child(caption("Syncing…")),
+        ))
 }
 
 /// Main archival-paper stage for the active Settings page.
@@ -493,71 +412,36 @@ fn nav_item(
     label: &'static str,
     tab: SettingsTab,
 ) -> View {
-    let item = view()
-        .relative()
-        .rounded(px(6.0))
-        .px(px(10.0))
-        .py(px(7.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
+    let item = row()
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(R_SM))
         .cursor_pointer()
+        .bg(move || {
+            if store.settings_tab.get() == tab {
+                ink::select()
+            } else {
+                ink::clear()
+            }
+        })
         .hover(|s| s.bg(ink::hover()))
-        .child(when(
-            move || store.settings_tab.get() == tab,
-            || {
-                view()
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(0.0))
-                    .w_full()
-                    .h_full()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(ink::line())
-                    .bg(ink::card())
-                    .shadow(segment_pill())
-            },
-        ))
-        .child(
-            view()
-                .relative()
-                .w(px(2.0))
-                .h(px(15.0))
-                .rounded(px(1.0))
-                .bg(move || {
-                    if store.settings_tab.get() == tab {
-                        indicator_accent()
-                    } else {
-                        ink::clear()
-                    }
-                }),
-        )
-        .child(
-            apply_font(text(label), chrome_font())
-                .relative()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if store.settings_tab.get() == tab {
-                        ink::text()
-                    } else {
-                        ink::muted()
-                    }
-                }),
-        );
+        .child(text(label).text_size(px(ts::BODY)).text_color(move || {
+            if store.settings_tab.get() == tab {
+                ink::text()
+            } else {
+                ink::muted()
+            }
+        }));
     if let Some(t) = tabs {
         t.bind_trigger(item, key, label)
     } else {
         item.on_press(move || {
-            play(Click::Toggle);
             store.open_settings_tab(tab);
         })
     }
 }
 
-/// Generous centered reading canvas directly over the warm archival paper.
+/// Centered settings page column.
 pub(super) fn page_shell(content: View) -> View {
     view()
         .flex()
@@ -572,58 +456,53 @@ pub(super) fn page_shell(content: View) -> View {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .px(px(36.0))
-                    .py(px(30.0))
-                    .child(content.w_full().max_w(px(740.0)).gap(px(24.0))),
+                    .px(px(32.0))
+                    .py(px(32.0))
+                    .child(content.w_full().max_w(px(720.0)).gap(px(24.0))),
             ),
         )
 }
 
-/// Open typographic header at the top of each Settings page.
+/// Page title and one-line description.
 pub(super) fn page_header(title: &'static str, subtitle: &'static str, right: View) -> View {
-    column()
-        .gap(px(12.0))
-        .child(
-            row()
-                .items_end()
-                .gap(px(12.0))
-                .child(
-                    column()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .gap(px(3.0))
-                        .child(
-                            text(title)
-                                .text_size(px(22.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .letter_spacing(px(-0.45))
-                                .text_color(ink::text()),
-                        )
-                        .child(small(subtitle)),
-                )
-                .child(right),
-        )
-        .child(divider_h())
+    column().gap(px(12.0)).child(
+        row()
+            .items_end()
+            .gap(px(12.0))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(4.0))
+                    .child(display(title))
+                    .child(small(subtitle)),
+            )
+            .child(right),
+    )
 }
 
-/// Editorial section heading with an optional right-aligned hint and engraved groove rule.
+/// Section heading with an optional right-aligned hint.
 pub(super) fn section_head(title: &'static str, hint: Option<&'static str>) -> View {
     let mut top = row().child(section(title)).child(view().flex_1());
     if let Some(h) = hint {
         top = top.child(path(h));
     }
-    column().gap(px(8.0)).child(top).child(divider_h())
+    column()
+        .gap(px(8.0))
+        .pt(px(8.0))
+        .child(top)
+        .child(divider_h())
 }
 
-/// Open two-column editorial preference row resting directly on the warm archival paper.
+/// Two-column preference row: label and explanation on the left, control on the right.
 pub(super) fn setting_row(
     title: impl IntoReactive<SharedString>,
     subtitle: impl IntoReactive<SharedString>,
     control: View,
 ) -> View {
     row()
-        .py(px(14.0))
-        .gap(px(18.0))
+        .py(px(12.0))
+        .gap(px(24.0))
         .child(
             column()
                 .flex_1()
@@ -635,58 +514,22 @@ pub(super) fn setting_row(
         .child(control)
 }
 
-/// Lightweight inline status tag (`default`, `configured`, `Ready`, etc.).
+/// Neutral or accent tag (`default`, `configured`, …).
 pub(super) fn pill_tag(label: impl IntoReactive<SharedString>, accent: bool) -> View {
-    let (bg, fg, border) = if accent {
-        (ink::klein_wash(), ink::klein(), ink::accent_border())
+    if accent {
+        tag_toned(label, ink::accent(), ink::accent_wash())
     } else {
-        (ink::well(), ink::muted(), ink::line())
-    };
-    view()
-        .px(px(7.0))
-        .h(px(20.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .rounded(px(4.5))
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .child(
-            text(label)
-                .font_family(MONO)
-                .tabular_nums()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg),
-        )
+        tag_toned(label, ink::muted(), ink::select())
+    }
 }
 
-/// Quiet positive/neutral status tag (`configured` / `unset` / `Ready`).
+/// Positive or neutral status tag (`active`, `unset`, `Ready`).
 pub(super) fn status_pill(label: impl IntoReactive<SharedString>, ok: bool) -> View {
-    let (bg, fg, border) = if ok {
-        (ink::run_wash(), ink::run(), ink::run_border())
+    if ok {
+        tag_toned(label, ink::run(), ink::run_wash())
     } else {
-        (ink::well(), ink::muted(), ink::line())
-    };
-    view()
-        .px(px(7.0))
-        .h(px(20.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .rounded(px(4.5))
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .child(
-            text(label)
-                .font_family(MONO)
-                .tabular_nums()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg),
-        )
+        tag_toned(label, ink::muted(), ink::select())
+    }
 }
 
 /// Unified Quartermaster binding status pill + Enable/Disable/Uninstall controls.

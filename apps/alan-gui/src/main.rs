@@ -66,7 +66,7 @@ fn main() -> std::process::ExitCode {
                 Some(dir) => alan_gui::attach_on_launch(dir.into()),
                 None => {
                     eprintln!(
-                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|changes>] [--drawer <mnt|fs|closed>] [--rack <top|side>] [--rack-bay <open|closed>] [--probe [runtime-dir]]"
+                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|changes>] [--drawer <context|usage|files|closed>] [--settings <tab>] [--theme <system|light|dark>] [--probe [runtime-dir]]"
                     );
                     return std::process::ExitCode::FAILURE;
                 }
@@ -75,7 +75,7 @@ fn main() -> std::process::ExitCode {
                 Some(dir) => alan_gui::open_on_launch(dir.into()),
                 None => {
                     eprintln!(
-                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|changes>] [--drawer <mnt|fs|closed>] [--rack <top|side>] [--rack-bay <open|closed>] [--probe [runtime-dir]]"
+                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|changes>] [--drawer <context|usage|files|closed>] [--settings <tab>] [--theme <system|light|dark>] [--probe [runtime-dir]]"
                     );
                     return std::process::ExitCode::FAILURE;
                 }
@@ -88,24 +88,12 @@ fn main() -> std::process::ExitCode {
                 Some(drawer) => alan_gui::drawer_on_launch(&drawer),
                 None => return std::process::ExitCode::FAILURE,
             },
-            "--rack" => match args.next() {
-                Some(rack) => alan_gui::rack_on_launch(&rack),
-                None => return std::process::ExitCode::FAILURE,
-            },
-            "--rack-bay" => match args.next() {
-                Some(bay) => alan_gui::rack_bay_on_launch(&bay),
-                None => return std::process::ExitCode::FAILURE,
-            },
             "--settings" => match args.next() {
                 Some(tab) => alan_gui::settings_on_launch(&tab),
                 None => return std::process::ExitCode::FAILURE,
             },
             "--theme" => match args.next() {
                 Some(theme) => alan_gui::theme_on_launch(&theme),
-                None => return std::process::ExitCode::FAILURE,
-            },
-            "--style" => match args.next() {
-                Some(style) => alan_gui::style_on_launch(&style),
                 None => return std::process::ExitCode::FAILURE,
             },
             _ => {}
