@@ -1757,7 +1757,7 @@ impl Store {
 
     pub fn copy_attach(&self) {
         if let Some(instance) = self.focused() {
-            drop(set_clipboard(instance.attach_command()));
+            drop(set_clipboard_text(instance.attach_command()));
             self.toast
                 .set(Some(("Copied alan attach command".into(), true)));
         }
