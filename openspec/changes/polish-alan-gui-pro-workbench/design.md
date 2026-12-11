@@ -28,7 +28,7 @@ Owned by `components.rs`. No view module hard-codes sizes, radii or colors outsi
 | Mono | `mono` 12 / 17 tabular; `mono_small` 11 / 15 tabular |
 | Section label | 11px semibold, sentence case, `faint`; uppercase only for the three sidebar group headings |
 | Spacing | 4px grid: 4, 8, 12, 16, 24, 32 |
-| Radius | `R_SM` 4 (chips, segments, inputs inside controls), `R_MD` 8 (cards, panels, buttons, composer) |
+| Radius | `R_SM` 5 (buttons, segments, chips, inputs, sidebar rows), `R_MD` 8 (cards, panels, composer, dialogs) |
 | Control heights | 24 (compact), 28 (default), 32 (prominent) |
 | Status dot | 8px (sidebar, tables), 6px (inline text) |
 
@@ -79,7 +79,8 @@ legacy `style` / `rack_layout` keys are ignored.
 └──────────────┴───────────────────────────────────────────────┴────────────────┘
 ```
 
-- **Topbar.** Left: `Alan` wordmark (click = Activity home), then breadcrumb `project ▸ agent`
+- **Topbar.** Left: `Alan` wordmark (click or `⌘0` = Activity home, agent control
+  `alan.stage.home`), then breadcrumb `project ▸ agent`
   (agent only when not Root) with an optional `terminal` tag for externally owned sessions.
   Next to it one status chip using the shared status vocabulary. Right: `Chat | Tape` segmented
   control (plus `Changes ✕` when open), `Stop` when running, `Continue` when the queue is paused,
@@ -116,7 +117,8 @@ legacy `style` / `rack_layout` keys are ignored.
 ## Removed surfaces
 
 `hardware.rs`, `desk.rs`, the click-sound and haptic paths of `tactile.rs` (motion helpers stay),
-the woodcut illustration on the home canvas, `RackLayout`, `StyleEdition`, Pin, notches,
+the woodcut illustration on the home canvas (`rabbit.rgba`), the unused bundled Go / League
+Gothic fonts, `RackLayout`, `StyleEdition`, Pin, notches,
 `BayPalette`, OLED / fader / swatch / grille primitives and the related CLI flags, preferences and
 agent controls listed in the proposal.
 
@@ -143,6 +145,7 @@ rule) — see proposal Non-Goals.
 - `cargo test --offline --locked`, `cargo clippy --offline --all-targets -- -D warnings` and
   `cargo fmt --check` in `apps/alan-gui/`.
 - Unit tests: theme resolution (`System` follows appearance), status word mapping, type-scale
-  token usage guard (no `text_size` literals outside `components.rs`), Handoff suppression for
-  sessions without user messages, Inspector tab wire values, removed control ids absent.
+  guard (every literal `text_size` in a view is one of the five scale sizes), Handoff
+  suppression for sessions without user messages, Activity rows, Inspector tab wire values,
+  removed control ids absent from Channel B.
 - Manual screenshots of home, project, inspector tabs and settings in light and dark.

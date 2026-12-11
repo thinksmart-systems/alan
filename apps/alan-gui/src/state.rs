@@ -21,7 +21,6 @@ use crate::model::{
     Activity, FsEntry, FsPreview, PendingRequest, parse_submission_intent,
     turns_to_rollback_to_frame,
 };
-use crate::tactile;
 use crate::worker::{Bridge, Intent, Key, Update};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,29 +103,33 @@ impl AgentChoice for TapeFilter {
 pub enum DrawerTab {
     #[default]
     Mnt,
+    Usage,
     Fs,
 }
 
 impl AgentChoice for DrawerTab {
     fn to_wire(&self) -> &'static str {
         match self {
-            Self::Mnt => "mnt",
-            Self::Fs => "fs",
+            Self::Mnt => "context",
+            Self::Usage => "usage",
+            Self::Fs => "files",
         }
     }
 
     fn from_wire(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "mnt" | "mounts" | "context" => Some(Self::Mnt),
-            "fs" | "files" => Some(Self::Fs),
+            "context" | "mnt" | "mounts" => Some(Self::Mnt),
+            "usage" | "budget" => Some(Self::Usage),
+            "files" | "fs" => Some(Self::Fs),
             _ => None,
         }
     }
 
     fn agent_items() -> Vec<AgentItem> {
         vec![
-            AgentItem::new("mnt", "Mounts & Inbox"),
-            AgentItem::new("fs", "Files"),
+            AgentItem::new("context", "Context"),
+            AgentItem::new("usage", "Usage"),
+            AgentItem::new("files", "Files"),
         ]
     }
 }
@@ -134,11 +137,11 @@ impl AgentChoice for DrawerTab {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
     #[default]
-    Mcp,
+    General,
     Routing,
+    Mcp,
     Skills,
     Memory,
-    General,
 }
 
 impl AgentChoice for SettingsTab {
@@ -165,86 +168,82 @@ impl AgentChoice for SettingsTab {
 
     fn agent_items() -> Vec<AgentItem> {
         vec![
-            AgentItem::new("mcp", "MCP Servers"),
-            AgentItem::new("routing", "Connections & Routing"),
-            AgentItem::new("skills", "Skills"),
-            AgentItem::new("memory", "Memory"),
             AgentItem::new("general", "General"),
+            AgentItem::new("routing", "Connections & Routing"),
+            AgentItem::new("mcp", "MCP Servers"),
+            AgentItem::new("skills", "Skills & Packages"),
+            AgentItem::new("memory", "Memory"),
         ]
     }
 }
 
+/// Appearance preference. `System` follows macOS live.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ThemeMode {
     #[default]
+    System,
     Light,
     Dark,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum StyleEdition {
-    #[default]
-    Field,
-    Swiss,
+impl ThemeMode {
+    /// Resolves the preference against the current system appearance.
+    pub fn resolve(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    /// `System → Light → Dark → System`.
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
 }
 
-impl AgentChoice for StyleEdition {
+impl AgentChoice for ThemeMode {
     fn to_wire(&self) -> &'static str {
         match self {
-            Self::Field => "field",
-            Self::Swiss => "swiss",
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
         }
     }
 
     fn from_wire(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "field" => Some(Self::Field),
-            "swiss" => Some(Self::Swiss),
+            "system" | "auto" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" | "black" => Some(Self::Dark),
             _ => None,
         }
     }
 
     fn agent_items() -> Vec<AgentItem> {
         vec![
-            AgentItem::new("field", "Field"),
-            AgentItem::new("swiss", "Swiss"),
+            AgentItem::new("system", "System"),
+            AgentItem::new("light", "Light"),
+            AgentItem::new("dark", "Dark"),
         ]
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum RackLayout {
-    Top,
-    #[default]
-    Side,
-}
-
-impl AgentChoice for RackLayout {
-    fn to_wire(&self) -> &'static str {
-        match self {
-            Self::Top => "top",
-            Self::Side => "side",
-        }
-    }
-
-    fn from_wire(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "top" | "horizontal" => Some(Self::Top),
-            "side" | "left" | "vertical" => Some(Self::Side),
-            _ => None,
-        }
-    }
-
-    fn agent_items() -> Vec<AgentItem> {
-        vec![AgentItem::new("top", "Top"), AgentItem::new("side", "Side")]
-    }
-}
-
-pub fn parse_rack_layout(raw: &str) -> RackLayout {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "top" | "horizontal" => RackLayout::Top,
-        _ => RackLayout::Side,
-    }
+/// Parses a saved or launch-time theme value; unknown values follow the system.
+pub fn parse_theme_mode(raw: &str) -> ThemeMode {
+    ThemeMode::from_wire(raw).unwrap_or_default()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,26 +434,19 @@ pub struct Store {
     /// Progressive disclosure: Action receipts and request evidence.
     pub actions_open: Signal<bool>,
     pub details_open: Signal<Option<String>>,
-    /// Vintage mechanical click sound (default ON).
-    pub sound_enabled: Signal<bool>,
-    /// Hardware surface appearance: Field Silver (`Light`) or Field Black (`Dark`).
+    /// Appearance preference (`System` follows macOS).
     pub theme: Signal<ThemeMode>,
-    /// Visual typography & accent edition: `Field` (SF Mono + Signal Orange) or `Swiss` (SF Pro + Klein Blue).
-    pub style: Signal<StyleEdition>,
-    /// Micro-skeuomorphic Project Rack orientation (`Top` Form 3 vs `Side` Form 4).
-    pub rack_layout: Signal<RackLayout>,
-    /// Whether the recessed dark Project Bay (workstreams + /proc) is expanded.
+    /// Whether the active project's agent list (Root, Workstreams, Processes) is expanded
+    /// in the sidebar.
     pub rack_bay_open: Signal<bool>,
-    /// Whether the Project Bay stays pinned open across project/agent switches.
-    pub rack_bay_pinned: Signal<bool>,
-    /// Live root window width in points (used for responsive Side bay collapse/overlay).
+    /// Whether the left sidebar is visible.
+    pub sidebar_open: Signal<bool>,
+    /// Live root window width in points.
     pub window_width: Signal<f32>,
     /// Launch options sheet for a picked folder: (dir, mode, posture).
     pub open_prompt: Signal<Option<(PathBuf, LaunchMode, Posture)>>,
     /// Mirror boolean for `open_prompt.is_some()` used by `AgentLayerStack` / `use_dialog_parts`.
     pub open_prompt_open: Signal<bool>,
-    /// Mirror boolean for `rack_bay_open && !rack_bay_pinned` used by `AgentLayerStack`.
-    pub rack_bay_unpinned_open: Signal<bool>,
     /// Quit confirmation modal when managed projects are actively running.
     pub confirm_quit: Signal<bool>,
     /// Center stage view tab: Conversation | Tape | Changes.
@@ -542,16 +534,12 @@ impl Store {
             toast: signal(None),
             actions_open: signal(false),
             details_open: signal(None),
-            sound_enabled: signal(true),
-            theme: signal(ThemeMode::Light),
-            style: signal(StyleEdition::Field),
-            rack_layout: signal(RackLayout::Side),
-            rack_bay_open: signal(false),
-            rack_bay_pinned: signal(false),
+            theme: signal(ThemeMode::System),
+            rack_bay_open: signal(true),
+            sidebar_open: signal(true),
             window_width: signal(1280.0),
             open_prompt: signal(None),
             open_prompt_open: signal(false),
-            rack_bay_unpinned_open: signal(false),
             confirm_quit: signal(false),
             stage_tab: signal(StageTab::Conversation),
             tape_filter: signal(TapeFilter::All),
@@ -573,7 +561,7 @@ impl Store {
             fs_preview: signal(None),
             mounted_paths: signal(HashMap::new()),
             settings_open: signal(false),
-            settings_tab: signal(SettingsTab::Mcp),
+            settings_tab: signal(SettingsTab::General),
             packages: signal(Vec::new()),
             routing: signal(None),
             memory_list: signal(MemoryListReport::default()),
@@ -596,7 +584,6 @@ impl Store {
     /// Start the aP worker and pump its updates on the engine thread. Detached
     /// from any view owner so re-renders never cancel the stream.
     pub fn start(self) {
-        tactile::init(self.sound_enabled.get_untracked());
         let (bridge, mut updates) = Bridge::start();
         self.bridge.replace(Some(bridge));
         Owner::detached().run(move || {
@@ -616,53 +603,20 @@ impl Store {
         self.last_saved_project.set(selected.clone());
         let prefs = crate::prefs::GuiPrefs {
             last_project_key: selected,
-            rack_layout: Some(self.rack_layout.get_untracked().to_wire().to_string()),
-            style: Some(self.style.get_untracked().to_wire().to_string()),
-            theme: Some(match self.theme.get_untracked() {
-                ThemeMode::Dark => "dark".to_string(),
-                ThemeMode::Light => "light".to_string(),
-            }),
+            theme: Some(self.theme.get_untracked().to_wire().to_string()),
             default_posture: Some(self.default_posture.get_untracked().to_wire().to_string()),
         };
         crate::prefs::save(&prefs);
     }
 
-    pub fn toggle_theme(&self) {
-        let next = match self.theme.get_untracked() {
-            ThemeMode::Light => ThemeMode::Dark,
-            ThemeMode::Dark => ThemeMode::Light,
-        };
-        self.theme.set(next);
-        self.persist_prefs();
-        tactile::play(tactile::Click::Toggle);
+    /// Cycles `System → Light → Dark` and persists the choice.
+    pub fn cycle_theme(&self) {
+        self.set_theme(self.theme.get_untracked().next());
     }
 
-    pub fn toggle_style(&self) {
-        let next = match self.style.get_untracked() {
-            StyleEdition::Field => StyleEdition::Swiss,
-            StyleEdition::Swiss => StyleEdition::Field,
-        };
-        self.style.set(next);
+    pub fn set_theme(&self, mode: ThemeMode) {
+        self.theme.set(mode);
         self.persist_prefs();
-        tactile::play(tactile::Click::Toggle);
-    }
-
-    pub fn toggle_sound(&self) {
-        let next = !self.sound_enabled.get_untracked();
-        self.sound_enabled.set(next);
-        tactile::set_enabled(next);
-        if next {
-            tactile::play(tactile::Click::Toggle);
-        }
-        self.toast.set(Some((
-            if next {
-                "Click sound on"
-            } else {
-                "Sound muted"
-            }
-            .into(),
-            true,
-        )));
     }
 
     fn send(&self, intent: Intent) {
@@ -1243,6 +1197,7 @@ impl Store {
                     self.refresh_project_inbox(p.canonical_root_path);
                 }
             }
+            DrawerTab::Usage => {}
             DrawerTab::Fs => {
                 if self.focused().is_some() && self.fs_entries.with_untracked(Vec::is_empty) {
                     let p = self.fs_path.get_untracked();
@@ -1275,25 +1230,6 @@ impl Store {
         }
     }
 
-    pub fn set_rack_layout(&self, layout: RackLayout) {
-        if self.rack_layout.get_untracked() != layout {
-            self.rack_layout.set(layout);
-            self.persist_prefs();
-            tactile::play(tactile::Click::Toggle);
-        }
-    }
-
-    pub fn toggle_rack_layout(&self) {
-        let next = next_rack_layout(self.rack_layout.get_untracked());
-        self.rack_layout.set(next);
-        self.persist_prefs();
-        tactile::play(tactile::Click::Toggle);
-    }
-
-    fn sync_rack_bay_unpinned(&self, open: bool, pinned: bool) {
-        self.rack_bay_unpinned_open.set(open && !pinned);
-    }
-
     pub fn set_open_prompt(&self, prompt: Option<(PathBuf, LaunchMode, Posture)>) {
         self.open_prompt_open.set(prompt.is_some());
         self.open_prompt.set(prompt);
@@ -1305,57 +1241,37 @@ impl Store {
 
     pub fn open_rack_bay(&self) {
         self.rack_bay_open.set(true);
-        self.sync_rack_bay_unpinned(true, self.rack_bay_pinned.get_untracked());
     }
 
     pub fn close_rack_bay(&self) {
         self.rack_bay_open.set(false);
-        self.sync_rack_bay_unpinned(false, self.rack_bay_pinned.get_untracked());
     }
 
     pub fn toggle_rack_bay(&self) {
-        let next = !self.rack_bay_open.get_untracked();
-        self.rack_bay_open.set(next);
-        self.sync_rack_bay_unpinned(next, self.rack_bay_pinned.get_untracked());
-        tactile::play(tactile::Click::Toggle);
+        self.rack_bay_open.update(|open| *open = !*open);
     }
 
-    pub fn toggle_rack_bay_pin(&self) {
-        let (next_open, next_pinned) = rack_bay_after_pin_toggle(
-            self.rack_bay_open.get_untracked(),
-            self.rack_bay_pinned.get_untracked(),
-        );
-        self.rack_bay_pinned.set(next_pinned);
-        self.rack_bay_open.set(next_open);
-        self.sync_rack_bay_unpinned(next_open, next_pinned);
-        tactile::play(tactile::Click::Toggle);
+    pub fn toggle_sidebar(&self) {
+        self.sidebar_open.update(|open| *open = !*open);
     }
 
+    /// Sidebar project click: selects another project (expanded), or toggles the agent list of
+    /// the already-selected one.
     pub fn select_project_from_rack(&self, project_key: &str) {
         let selected = self.selected_project.get_untracked();
-        let (should_select, next_bay_open) = rack_selection_transition(
+        let (should_select, next_open) = sidebar_selection_transition(
             selected.as_deref(),
             project_key,
             self.rack_bay_open.get_untracked(),
-            self.rack_bay_pinned.get_untracked(),
         );
         if should_select {
             self.select_project(project_key);
-        } else {
-            tactile::play(tactile::Click::Toggle);
         }
-        self.rack_bay_open.set(next_bay_open);
-        self.sync_rack_bay_unpinned(next_bay_open, self.rack_bay_pinned.get_untracked());
+        self.rack_bay_open.set(next_open);
     }
 
     pub fn focus_agent_from_bay(&self, key: &str, agent: String) {
         self.focus_agent(key, agent);
-        let next_open = rack_bay_after_agent_focus(
-            self.rack_bay_open.get_untracked(),
-            self.rack_bay_pinned.get_untracked(),
-        );
-        self.rack_bay_open.set(next_open);
-        self.sync_rack_bay_unpinned(next_open, self.rack_bay_pinned.get_untracked());
     }
 
     fn saved_grant_for_path(&self, path: &Path, rw: bool) -> (Option<String>, Option<String>) {
@@ -2213,37 +2129,17 @@ fn clamped_yield_index(index: usize, len: usize) -> usize {
     if len == 0 { 0 } else { index.min(len - 1) }
 }
 
-fn next_rack_layout(layout: RackLayout) -> RackLayout {
-    match layout {
-        RackLayout::Top => RackLayout::Side,
-        RackLayout::Side => RackLayout::Top,
-    }
-}
-
-fn rack_bay_after_pin_toggle(open: bool, pinned: bool) -> (bool, bool) {
-    let next_pinned = !pinned;
-    let next_open = if next_pinned { true } else { open };
-    (next_open, next_pinned)
-}
-
-/// Returns `(should_select_project, next_bay_open)` for clicking a project blade in the Rack.
-fn rack_selection_transition(
+/// Returns `(should_select_project, next_agent_list_open)` for a sidebar project click.
+fn sidebar_selection_transition(
     selected_project: Option<&str>,
     target_project: &str,
-    bay_open: bool,
-    bay_pinned: bool,
+    open: bool,
 ) -> (bool, bool) {
     if selected_project == Some(target_project) {
-        (false, !bay_open)
-    } else if bay_pinned {
-        (true, bay_open)
+        (false, !open)
     } else {
-        (true, false)
+        (true, true)
     }
-}
-
-fn rack_bay_after_agent_focus(bay_open: bool, bay_pinned: bool) -> bool {
-    if bay_pinned { bay_open } else { false }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2462,8 +2358,8 @@ mod tests {
     fn v03_workbench_defaults_match_spec() {
         assert_eq!(StageTab::default(), StageTab::Conversation);
         assert_eq!(DrawerTab::default(), DrawerTab::Mnt);
-        assert_eq!(ThemeMode::default(), ThemeMode::Light);
-        assert_eq!(StyleEdition::default(), StyleEdition::Field);
+        assert_eq!(ThemeMode::default(), ThemeMode::System);
+        assert_eq!(SettingsTab::default(), SettingsTab::General);
         let dir = std::env::temp_dir();
         assert!(same_dir(&dir, &dir));
     }
@@ -2634,55 +2530,38 @@ mod tests {
     }
 
     #[test]
-    fn rack_layout_and_bay_pin_behavior() {
-        assert_eq!(RackLayout::default(), RackLayout::Side);
-        assert_eq!(parse_rack_layout("top"), RackLayout::Top);
-        assert_eq!(parse_rack_layout("side"), RackLayout::Side);
-        assert_eq!(parse_rack_layout("LEFT"), RackLayout::Side);
-        assert_eq!(parse_rack_layout("vertical"), RackLayout::Side);
-        assert_eq!(parse_rack_layout("unknown"), RackLayout::Side);
-        assert_eq!(next_rack_layout(RackLayout::Top), RackLayout::Side);
-        assert_eq!(next_rack_layout(RackLayout::Side), RackLayout::Top);
-
-        // Selecting a different project closes an unpinned open bay.
+    fn sidebar_selection_expands_new_projects_and_toggles_the_current_one() {
         assert_eq!(
-            rack_selection_transition(Some("proj-a"), "proj-b", true, false),
-            (true, false)
-        );
-        assert_eq!(
-            rack_selection_transition(None, "proj-a", true, false),
-            (true, false)
-        );
-
-        // Clicking the already-selected project toggles the bay open/closed.
-        assert_eq!(
-            rack_selection_transition(Some("proj-a"), "proj-a", false, false),
-            (false, true)
-        );
-        assert_eq!(
-            rack_selection_transition(Some("proj-a"), "proj-a", true, false),
-            (false, false)
-        );
-        assert_eq!(
-            rack_selection_transition(Some("proj-a"), "proj-a", true, true),
-            (false, false)
-        );
-
-        // Pinning opens the bay and keeps it open across project switches and agent focus.
-        let (bay_open, bay_pinned) = rack_bay_after_pin_toggle(false, false);
-        assert!(bay_open);
-        assert!(bay_pinned);
-        assert_eq!(
-            rack_selection_transition(Some("proj-a"), "proj-b", bay_open, bay_pinned),
+            sidebar_selection_transition(Some("proj-a"), "proj-b", false),
             (true, true)
         );
-        assert!(rack_bay_after_agent_focus(bay_open, bay_pinned));
+        assert_eq!(
+            sidebar_selection_transition(None, "proj-a", false),
+            (true, true)
+        );
+        assert_eq!(
+            sidebar_selection_transition(Some("proj-a"), "proj-a", true),
+            (false, false)
+        );
+        assert_eq!(
+            sidebar_selection_transition(Some("proj-a"), "proj-a", false),
+            (false, true)
+        );
+    }
 
-        // Unpinning leaves the bay in its current open state until a project/agent switch closes it.
-        let (bay_open, bay_pinned) = rack_bay_after_pin_toggle(bay_open, bay_pinned);
-        assert!(bay_open);
-        assert!(!bay_pinned);
-        assert!(!rack_bay_after_agent_focus(bay_open, bay_pinned));
+    #[test]
+    fn theme_mode_resolves_system_and_round_trips_wire_values() {
+        assert!(ThemeMode::System.resolve(true));
+        assert!(!ThemeMode::System.resolve(false));
+        assert!(ThemeMode::Dark.resolve(false));
+        assert!(!ThemeMode::Light.resolve(true));
+        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            assert_eq!(ThemeMode::from_wire(mode.to_wire()), Some(mode));
+        }
+        assert_eq!(parse_theme_mode("black"), ThemeMode::Dark);
+        assert_eq!(parse_theme_mode("field-silver"), ThemeMode::System);
+        assert_eq!(ThemeMode::System.next(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Dark.next(), ThemeMode::System);
     }
 
     #[test]

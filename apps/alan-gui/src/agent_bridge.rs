@@ -27,11 +27,9 @@ pub mod ids {
     /// Read-only `ADR-0066` session focus status (`project_key`, `runtime_dir`, `agent_path`, `boot_id`, `link_state`).
     pub const SESSION_FOCUS: &str = "alan.session.focus";
 
-    // Project Rack & Bay
-    pub const RACK_LAYOUT: &str = "alan.rack.layout";
+    // Sidebar (`bay_open` = active project agent list expanded)
     pub const RACK_PROJECT: &str = "alan.rack.project";
     pub const RACK_BAY_OPEN: &str = "alan.rack.bay_open";
-    pub const RACK_BAY_PINNED: &str = "alan.rack.bay_pinned";
     pub const RACK_AGENT_FOCUS: &str = "alan.rack.agent_focus";
     pub const RACK_WORKSTREAM_FORM_OPEN: &str = "alan.rack.workstream_form_open";
     pub const RACK_WORKSTREAM_NAME: &str = "alan.rack.workstream_name";
@@ -42,7 +40,10 @@ pub mod ids {
     pub const RACK_OPEN_PROJECT: &str = "alan.rack.open_project";
 
     // Center Stage & Shell
-    pub const TOPBAR_OLED: &str = "alan.topbar.oled";
+    /// Read-only status word of the focused session.
+    pub const TOPBAR_STATUS: &str = "alan.topbar.status";
+    /// Cross-project Activity home (clears project and session focus).
+    pub const STAGE_HOME: &str = "alan.stage.home";
     pub const STAGE_TAB: &str = "alan.stage.tab";
     pub const STAGE_DIFF_FILE: &str = "alan.stage.diff_file";
     pub const STAGE_TAPE_FILTER: &str = "alan.stage.tape_filter";
@@ -85,8 +86,6 @@ pub mod ids {
     pub const SETTINGS_OPEN: &str = "alan.settings.open";
     pub const SETTINGS_TAB: &str = "alan.settings.tab";
     pub const SETTINGS_THEME: &str = "alan.settings.theme";
-    pub const SETTINGS_STYLE: &str = "alan.settings.style";
-    pub const SETTINGS_SOUND: &str = "alan.settings.sound";
     pub const SETTINGS_LAUNCH_MODE: &str = "alan.settings.launch_mode";
     pub const SETTINGS_POSTURE: &str = "alan.settings.posture";
     pub const SETTINGS_MCP: &str = "alan.settings.mcp";
@@ -100,9 +99,7 @@ pub mod ids {
 
     // Channel B Viewport Presentation Aliases
     pub const VIEWPORT_STAGE_TAB: &str = "alan.viewport.stage_tab";
-    pub const VIEWPORT_RACK_LAYOUT: &str = "alan.viewport.rack_layout";
     pub const VIEWPORT_BAY_OPEN: &str = "alan.viewport.bay_open";
-    pub const VIEWPORT_BAY_PINNED: &str = "alan.viewport.bay_pinned";
     pub const VIEWPORT_INSPECTOR_OPEN: &str = "alan.viewport.inspector_open";
     pub const VIEWPORT_INSPECTOR_TAB: &str = "alan.viewport.inspector_tab";
     pub const VIEWPORT_DIFF_FILE: &str = "alan.viewport.diff_file";
@@ -185,7 +182,7 @@ pub(crate) fn emit_change_if_diff(ctx: &ActionContext, key: &str, previous: Valu
 
 /// Initializes the root [`AgentRegistry`] + [`nsh_ui_nsh::AgentLayerStack`] via [`use_agent_root`],
 /// publishes `alan.session.focus` (`ADR-0066`), mounts all module `use_*_parts` semantic controls,
-/// installs the unified `AgentLayerStack` LIFO `Esc` cascade, and registers the 10 Channel B
+/// installs the unified `AgentLayerStack` LIFO `Esc` cascade, and registers the Channel B
 /// `alan.viewport.*` presentation controls.
 pub fn install_agent_bridge(store: Store) -> AgentRegistry {
     let registry = use_agent_root();
@@ -195,7 +192,7 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
 
     // Register module-owned `use_*_parts` controls and `AgentLayerStack` overlays in deterministic
     // lowest-to-highest LIFO priority order:
-    // unpinned_rack_bay -> yield_inspect -> settings -> palette -> open_prompt -> mount_picker -> confirm_quit.
+    // yield_inspect -> settings -> palette -> open_prompt -> mount_picker -> confirm_quit.
     crate::rail::register_rack_controls(store);
     crate::canvas::register_canvas_controls(store);
     crate::tape_view::register_tape_controls(store);

@@ -5,10 +5,7 @@ use nsh_core::prelude::*;
 use nsh_ui_nsh::{InputParts, SwitchParts, use_part};
 
 use crate::agent_bridge::ids;
-use crate::components::{
-    BtnSize, Tone, body, button_sized, caption, column, hairline, ink, path, row, segment,
-    segmented_bar, small, sunken,
-};
+use crate::components::*;
 use crate::state::Store;
 
 use super::{package_binding_controls, page_header, page_shell, section_head};
@@ -80,7 +77,6 @@ pub fn render(store: Store) -> View {
                 .border_1()
                 .border_color(ink::line_strong())
                 .bg(ink::well())
-                .shadow(sunken())
                 .child({
                     let inp = input()
                         .multiline(true)

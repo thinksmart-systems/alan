@@ -3,9 +3,7 @@
 
 use nsh_core::prelude::*;
 
-use crate::components::{
-    BtnSize, Tone, body, button_sized, caption, column, hairline, mono, path, row, small,
-};
+use crate::components::*;
 use crate::state::Store;
 
 use super::{page_header, page_shell, pill_tag, section_head, status_pill};

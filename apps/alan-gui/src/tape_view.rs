@@ -11,10 +11,7 @@ use serde_json::Value;
 
 use crate::agent_bridge::{ids, record_parts_handle};
 use crate::canvas::reading;
-use crate::components::{
-    BtnSize, MONO, Tone, body, button_sized, caption, card, column, divider_h, hairline, ink, mono,
-    path, row, section, segment, segment_view, segmented_bar, small, sunken,
-};
+use crate::components::*;
 use crate::model::{TapeFrame, TapeKind, content_hash, turns_to_rollback_to_frame};
 use crate::state::{StageTab, Store, TapeFilter};
 use crate::tactile;
@@ -266,7 +263,7 @@ pub fn render(store: Store) -> View {
             card()
                 .p(px(12.0))
                 .border_color(ink::accent_border())
-                .bg(ink::klein_wash())
+                .bg(ink::accent_wash())
                 .child(
                     row()
                         .gap(px(10.0))
@@ -388,10 +385,10 @@ fn frame_row(
     let idx = frame.index;
     let is_checkpoint = frame.kind == TapeKind::Checkpoint;
     let tag_color = match frame.kind {
-        TapeKind::Input => ink::klein(),
+        TapeKind::Input => ink::accent(),
         TapeKind::Output => ink::run(),
         TapeKind::Tool => ink::wait(),
-        TapeKind::Checkpoint => ink::klein(),
+        TapeKind::Checkpoint => ink::accent(),
         TapeKind::System => ink::muted(),
     };
     let is_selected_cp = move || {
@@ -416,7 +413,7 @@ fn frame_row(
         })
         .bg(move || {
             if is_selected_frame() || is_selected_cp() {
-                ink::klein_wash()
+                ink::accent_wash()
             } else {
                 ink::clear()
             }
@@ -424,7 +421,6 @@ fn frame_row(
         .cursor_pointer()
         .hover(|s| s.bg(ink::hover()))
         .on_press(move || {
-            tactile::play(tactile::Click::Toggle);
             expanded.update(|cur| {
                 *cur = if *cur == Some(idx) { None } else { Some(idx) };
             });
@@ -457,7 +453,7 @@ fn frame_row(
                 .child(
                     text(frame.kind.tag())
                         .font_family(MONO)
-                        .text_size(px(10.0))
+                        .text_size(px(ts::CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(tag_color),
                 ),
@@ -477,8 +473,8 @@ fn frame_row(
                     text(format!("-{turns} {}", turn_word(turns)))
                         .font_family(MONO)
                         .tabular_nums()
-                        .text_size(px(10.0))
-                        .text_color(ink::klein()),
+                        .text_size(px(ts::CAPTION))
+                        .text_color(ink::accent()),
                 )
                 .child(button_sized(
                     "Rollback…",
@@ -497,7 +493,7 @@ fn frame_row(
             head = head.child(
                 text("current")
                     .font_family(MONO)
-                    .text_size(px(10.0))
+                    .text_size(px(ts::CAPTION))
                     .text_color(ink::run()),
             );
         }
@@ -525,7 +521,6 @@ fn frame_row(
                 .border_1()
                 .border_color(ink::line())
                 .bg(ink::well())
-                .shadow(sunken())
                 .child(mono(payload.clone()));
 
             if is_checkpoint && let Some(turns) = cp_turns {

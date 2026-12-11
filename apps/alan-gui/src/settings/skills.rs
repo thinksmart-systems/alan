@@ -2,7 +2,7 @@
 
 use nsh_core::prelude::*;
 
-use crate::components::{BtnSize, Tone, body, button_sized, column, hairline, path, row, small};
+use crate::components::*;
 use crate::state::Store;
 
 use super::{package_binding_controls, page_header, page_shell, section_head};

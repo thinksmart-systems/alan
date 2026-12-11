@@ -6,10 +6,7 @@ use nsh_core::prelude::*;
 use nsh_ui_nsh::{ButtonParts, TabsParts, use_part};
 
 use crate::agent_bridge::ids;
-use crate::components::{
-    BtnSize, MONO, Tone, body, button_sized, button_sized_view, caption, card, column, divider_h,
-    hairline, ink, kbd, mono, path, row, section, small, sunken,
-};
+use crate::components::*;
 use crate::model::{
     BranchInfo, ChangedFile, IsolationBacking, content_hash, is_passing_branch_check,
 };
@@ -251,7 +248,7 @@ fn pill(label: String, fg: Hsla, bg: Hsla, border: Hsla) -> View {
             text(label)
                 .font_family(MONO)
                 .tabular_nums()
-                .text_size(px(10.0))
+                .text_size(px(ts::CAPTION))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg),
         )
@@ -269,8 +266,8 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
     } else {
         pill(
             backing_text.into(),
-            ink::klein(),
-            ink::klein_wash(),
+            ink::accent(),
+            ink::accent_wash(),
             ink::line(),
         )
     };
@@ -390,7 +387,6 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
                 .border_1()
                 .border_color(ink::line())
                 .bg(ink::well())
-                .shadow(sunken())
                 .child(diff_col),
         );
     }
@@ -402,7 +398,7 @@ fn changed_file_row(store: Store, file: ChangedFile) -> View {
     let badge_color = match file.kind.as_str() {
         "A" => ink::run(),
         "D" => ink::danger(),
-        "M" => ink::klein(),
+        "M" => ink::accent(),
         _ => ink::muted(),
     };
     let file_path = file.path.clone();
@@ -423,7 +419,7 @@ fn changed_file_row(store: Store, file: ChangedFile) -> View {
         })
         .bg(move || {
             if diff_file_matches(store.viewport_diff_file.get().as_deref(), &file_path) {
-                ink::klein_wash()
+                ink::accent_wash()
             } else {
                 ink::well()
             }
@@ -442,7 +438,7 @@ fn changed_file_row(store: Store, file: ChangedFile) -> View {
         .child(
             text(file.kind)
                 .font_family(MONO)
-                .text_size(px(10.5))
+                .text_size(px(ts::CAPTION))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(badge_color),
         )
@@ -453,7 +449,7 @@ fn diff_line_row(line: String) -> View {
     let tone = classify_diff_line(&line);
     let (fg, bg) = match tone {
         DiffLineTone::Header => (ink::muted(), ink::clear()),
-        DiffLineTone::Hunk => (ink::klein(), ink::klein_wash()),
+        DiffLineTone::Hunk => (ink::accent(), ink::accent_wash()),
         DiffLineTone::Add => (ink::run(), ink::run_wash()),
         DiffLineTone::Remove => (ink::danger(), ink::danger_wash()),
         DiffLineTone::Context => (ink::text(), ink::clear()),

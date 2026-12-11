@@ -1,4 +1,4 @@
-//! Lightweight GUI preference persistence (`last_project_key`, layout, style, theme, posture).
+//! Lightweight GUI preference persistence (`last_project_key`, theme, posture).
 //!
 //! Preferences are purely UI convenience defaults stored under the user's
 //! Application Support / config directory; they never override explicit CLI
@@ -13,8 +13,6 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct GuiPrefs {
     pub last_project_key: Option<String>,
-    pub rack_layout: Option<String>,
-    pub style: Option<String>,
     pub theme: Option<String>,
     pub default_posture: Option<String>,
 }
@@ -89,13 +87,21 @@ mod tests {
 
         let expected = GuiPrefs {
             last_project_key: Some("proj-123".into()),
-            rack_layout: Some("side".into()),
-            style: Some("field".into()),
             theme: Some("dark".into()),
             default_posture: Some("smart".into()),
         };
         save_to_path(&path, &expected);
         assert_eq!(load_from_path(&path), expected);
+
+        // Keys written by earlier builds (`rack_layout`, `style`) are ignored.
+        fs::write(
+            &path,
+            r#"{"last_project_key":"p","rack_layout":"top","style":"field","theme":"light"}"#,
+        )
+        .expect("write legacy prefs");
+        let legacy = load_from_path(&path);
+        assert_eq!(legacy.last_project_key.as_deref(), Some("p"));
+        assert_eq!(legacy.theme.as_deref(), Some("light"));
 
         let _ = fs::remove_dir_all(&dir);
     }

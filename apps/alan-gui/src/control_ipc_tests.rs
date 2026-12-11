@@ -6,7 +6,7 @@ use nsh_ui_agent::ipc::IpcClient;
 use nsh_ui_nsh::{AgentCoreHarness, assert_ipc_socket_contract};
 
 use crate::agent_bridge::install_agent_bridge;
-use crate::state::{RackLayout, StageTab};
+use crate::state::StageTab;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -202,14 +202,14 @@ fn env_opt_out_and_socket_overrides_are_respected() {
 #[test]
 fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
     with_core_bridge(|registry, store| {
-        // 1. Snapshot over Channel B contains ONLY alan.session.focus + 10 alan.viewport.*
+        // 1. Snapshot over Channel B contains ONLY alan.session.focus + 8 alan.viewport.*
         let snap_resp = dispatch_viewport_ipc_request(
             registry,
             &IpcRequest::new("s1", "snapshot", json!({ "includeOffPage": true })),
         );
         assert!(snap_resp.ok);
         let snap: SnapshotResult = serde_json::from_value(snap_resp.result.unwrap()).unwrap();
-        assert_eq!(snap.components.len(), 11);
+        assert_eq!(snap.components.len(), 9);
         for comp in &snap.components {
             let cid = comp
                 .state
@@ -249,7 +249,6 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
                 json!({
                     "steps": [
                         { "ref": ids::VIEWPORT_COMPOSER_DRAFT, "action": "setValue", "args": ["draft only"] },
-                        { "ref": ids::VIEWPORT_RACK_LAYOUT, "action": "setValue", "args": ["top"] },
                         { "ref": ids::VIEWPORT_NOTICE, "action": "setValue", "args": ["Hint received"] }
                     ]
                 }),
@@ -258,7 +257,6 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
         assert!(vp_draft.ok);
         assert_eq!(vp_draft.result.unwrap()["ok"], json!(true));
         assert_eq!(store.draft.get_untracked(), "draft only");
-        assert_eq!(store.rack_layout.get_untracked(), RackLayout::Top);
         assert_eq!(
             store.toast.get_untracked(),
             Some(("Hint received".to_string(), true))

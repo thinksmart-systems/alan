@@ -1,20 +1,22 @@
 # Alan.app — Alan9 Workbench (nsh 0.8.0)
 
-A pure-Rust NSH 0.8.0 macOS workbench (`Alan`) for multi-project Alan9 orchestration and live aP/HITE attachment. It pairs a micro-skeuomorphic **Project Rack** (`Top | Side`) and iOS 6-inspired split-drawer recessed bay with Root-First lazy boot, cross-project `Needs You` Yield triage, mechanism-first `Isolated (CoW)` workstreams, and isomorphic **Field** (`Silver` / `Black`) and **Swiss** (`Light` / `Dark`) editions.
+A pure-Rust NSH 0.8.0 macOS workbench for running Alan agents across several projects at once. It
+projects runtime state over aP only, follows macOS appearance, and keeps every fact in one place:
+a source-list sidebar, a centered reading stage, and a collapsible Inspector. See the
+[professional workbench design](../../openspec/changes/polish-alan-gui-pro-workbench/design.md)
+for tokens, layout and copy rules.
 
-## Architecture & UX
+## Layout
 
-- **Root-First & zero-`sleeping` lifecycle.** Projects start `idle` with zero `sleeping`/`Wake` states or prompts. Selecting a project lands directly on its `Root` narrative, Cron Inbox summary, and live Composer; submitting a prompt transparently lazy-boots (`idle → starting... → running`). Externally launched terminal hosts appear with a discreet `tty` badge. A trailing `Scratchpad (--ephemeral)` slot starts isolated ad-hoc runs without mutating persistent project Ledgers.
-- **aP-only client boundary.** Each live attachment connects over `namespace.ap.sock` (`{"op":"attach_client"}`, boot-id verified) and interacts strictly through Client-view surfaces (`io/input`, `machine/ctl`, `requests/<id>/response`, `machine/tape`, `machine/ui/*`, `actions/*`) plus Host grant commands (`alan host grant`) and host CLI discovery. Closing or detaching leaves external terminal hosts running.
-
-| Zone | Source & Behavior |
+| Zone | Behavior |
 | --- | --- |
-| **Project Rack & Split Bay** (`Top \| Side`, `⌘E`) | Micro-skeuomorphic `Top` (horizontal 1U Eurorack + downward split bay) or `Side` (vertical 1U rack + rightward pull-out bay) with `Pin`, inline `+ New Workstream`, `Scratchpad (--ephemeral)`, and `+` project binding. |
-| **Needs You Yield Bar** (`36px`, `⌘J`) | Global blocking alert bar directly below the topbar (`[1/N]` cycling, inline `Approve`/`Deny`, expandable `Inspect`, and `Jump ↗`). Passive Cron Inbox digests remain non-blocking. |
-| **Center Stage** (`Chat \| Tape \| Changes`) | Clickable Focus Breadcrumb (`project / Root ▸ ...`), live Markdown + collapsed `Action Summary` disclosures, Inline Live Process Cards, Handoff Receipt Cards (verdict, Proof Chips, Delivery Anchor, Machine Telemetry strip), per-Checkpoint click-to-rollback in `Tape` (`⌘T`), full-width `Changes` diff view (`⌘D`), and discreet `Terminal ↗` / `Editor / Finder ↗` handoff. |
-| **Mechanism-First Isolation** | `Read-Only`, `Shared`, and `Isolated (CoW)` (native APFS `clonefile(2)` / Linux `FICLONE` with deterministic `git worktree` fallback) paired with autonomous sync, recovery, and topology-adaptive delivery. |
-| **Right Inspector** (`⌘\` / `⌘I`) | Collapsed by default; 2-tab OS X-Ray (`Mounts & Inbox` \| `Files` with `Mount in Finder` via `alan ns reify`). |
-| **Composer & Host Mount Chips** (`⌘⇧M`) | Idle (`Enter` send, `!` CMD mode, `@` files, `/` slash) and Running (`Enter` queue, `⌘Enter` steer, `Esc` interrupt). `⌘⇧M`, `/mount`, or folder drag-and-drop attaches `RO`-default Mount Chips (`click`/`Tab` toggles `RO` ↔ `RW`) resolved via `alan host grant` without exposing raw Host paths in `io/input`. |
+| **Topbar** | `Alan` (Activity home, `⌘0`), breadcrumb `project › agent`, one status chip (`idle`, `starting`, `running`, `needs you`, `disconnected`, `error`), `Chat \| Tape`, `Stop` / `Continue`, `Inspector`, `Search ⌘K`. |
+| **Sidebar** (`⌘⇧E`) | Projects with status dot, needs-you and unread counts. The active project expands (`⌘E`) into `Root`, Workstreams (isolation, `cron`), live subagents (`#pid`) and `New workstream`. `Terminal sessions` appears only when external instances exist. Footer: `Quick Chat`, `Settings ⌘,`. |
+| **Activity home** | With nothing focused: every project and attached session with status, current activity, needs-you count, session tokens and cost. First run shows a short onboarding block. |
+| **Needs You bar** (`⌘J`) | Appears only while a decision is blocking: cycle, `Approve` / `Deny`, `Inspect`, `Jump ↗`. |
+| **Stage** | `Chat` (narrative, collapsed read summaries, subagent rows, Handoff Receipts after user-initiated work), `Tape` (`⌘T`, checkpoints and rollback), `Changes` (`⌘D`). |
+| **Composer** | `↩` send, `⇧↩` newline; while running `↩` queues, `⌘↩` steers, `Esc` stops. Footer: `Mount` (`⌘⇧M`, RO by default, `Tab` toggles RW), trust posture (editable before a session starts), live `ctx % · tokens · cost`. |
+| **Inspector** (`⌘I`) | `Context` (host mounts, memory, inbox), `Usage` (tokens, cost, context window, budget limits, model connections), `Files` (namespace browser, `Mount in Finder`). |
 
 Confirmations answer `{"choice":"<option>"}`; single-question forms answer `{"<id>": <value>}`; free-text yields answer plain text.
 
@@ -48,31 +50,27 @@ Supported CLI launch flags:
 
 - `--open <project-dir>` — open or bind a project directory on launch
 - `--attach <runtime-dir>` — attach directly to a running runtime directory
-- `--stage <conversation|tape|changes>` — initial Center Stage tab
-- `--drawer <mnt|fs|closed>` — initial Right Inspector state (`Mounts & Inbox`, `Files`, or `closed`)
-- `--rack <top|side>` — Project Rack orientation (`top` default or `side`)
-- `--rack-bay <open|closed>` — initial Project Bay drawer state
-- `--settings <tab>` — open Settings modal on launch
-- `--theme <light|dark>` — initial palette theme (`light` or `dark`)
-- `--style <field|swiss>` — initial hardware/typographic edition (`field` or `swiss`)
+- `--stage <conversation|tape|changes>` — initial stage view
+- `--drawer <context|usage|files|closed>` — initial Inspector tab
+- `--settings <general|routing|mcp|skills|memory>` — open Settings on launch
+- `--theme <system|light|dark>` — appearance (`system` follows macOS)
 - `--probe [runtime-dir]` — print headless aP projection without opening a window
 
 ## Keyboard Shortcuts
 
-- `⌘K` — open/close Command Palette (`Esc` closes)
-- `⌘E` — toggle Project Bay split drawer
-- `⌘⇧M` — open Host Mount picker (`RO` / `RW` chips)
-- `⌘O` — open/bind a project folder
-- `⌘,` — toggle Settings
-- `⌘\` or `⌘I` — toggle Right X-Ray Inspector
-- `⌘T` — toggle `Tape` view (`Chat` ↔ `Tape`)
-- `⌘D` — toggle `Changes` diff view (`Chat` ↔ `Changes`)
-- `⌘.` — stop/interrupt focused run
-- `⌘J` — cycle and jump to next blocking `Needs You` Yield
-- `⌘⇧C` — copy `alan attach --runtime-dir <dir> --agent <path>` command
-- `⌘⇧L` — toggle `Light` / `Dark` theme
-- `⌘R` — rescan runtime instances and refresh projects
-- `⌘1–9` — switch project (or running terminal instance)
-- `Esc` — dismiss overlays, unpinned Project Bay, or return to `Chat`
-
-See the [Alan9 Workbench UX Design](../../openspec/changes/refine-alan-gui-workbench-ux/design.md) for the full specification and interactive hardware architecture.
+- `⌘K` — command palette (`Esc` closes)
+- `⌘0` — Activity home
+- `⌘1–9` — switch project (or terminal session)
+- `⌘E` — expand or collapse the active project's agents
+- `⌘⇧E` — show or hide the sidebar
+- `⌘O` — open a project folder
+- `⌘⇧M` — mount a host folder (`RO` by default)
+- `⌘I` or `⌘\` — toggle the Inspector
+- `⌘T` / `⌘D` — toggle `Tape` / `Changes`
+- `⌘.` — stop the focused run
+- `⌘J` — next decision waiting for you
+- `⌘⇧C` — copy the `alan attach` command for the focused agent
+- `⌘⇧L` — cycle appearance (`System` → `Light` → `Dark`)
+- `⌘R` — rescan projects and terminal sessions
+- `⌘,` — Settings
+- `Esc` — close the top overlay, or return to `Chat`

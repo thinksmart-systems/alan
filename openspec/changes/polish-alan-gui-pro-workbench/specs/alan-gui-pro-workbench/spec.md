@@ -104,7 +104,8 @@ allow posture changes only for sessions that have not started.
 `Alan.app` SHALL remove agent controls for retired surfaces (`alan.rack.layout`,
 `alan.rack.bay_pinned`, `alan.settings.style`, `alan.settings.sound`,
 `alan.viewport.rack_layout`, `alan.viewport.bay_pinned`), SHALL publish the topbar status as
-`alan.topbar.status`, SHALL accept `system` for `alan.settings.theme`, and SHALL keep all
+`alan.topbar.status`, SHALL expose the Activity home as `alan.stage.home`, SHALL accept
+`system`, `light` and `dark` for `alan.settings.theme`, and SHALL keep all
 confirm-gated and Channel B allowlist guarantees unchanged.
 
 #### Scenario: Retired controls are absent and guarded controls still require confirmation

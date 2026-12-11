@@ -61,7 +61,8 @@ language works against that audience:
 - **Agent control surface updates.** Remove `alan.rack.layout`, `alan.rack.bay_pinned`,
   `alan.settings.style`, `alan.settings.sound`, `alan.viewport.rack_layout` and
   `alan.viewport.bay_pinned`; rename `alan.topbar.oled` to `alan.topbar.status`;
-  `alan.settings.theme` accepts `system`; `alan.inspector.tab` accepts `context`, `usage`,
+  `alan.settings.theme` becomes a `system | light | dark` select; add `alan.stage.home`
+  (Activity home); `alan.inspector.tab` accepts `context`, `usage`,
   `files`; `alan.rack.bay_open` now means "active project's agent list is expanded". Remove the
   `--style`, `--rack` and `--rack-bay` launch flags.
 

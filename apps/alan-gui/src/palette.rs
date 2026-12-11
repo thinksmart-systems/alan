@@ -14,11 +14,8 @@ use nsh_ui_nsh::{
 };
 
 use crate::agent_bridge::{ids, record_parts_handle};
-use crate::components::{
-    MONO, body, caption, card, divider_h, ink, kbd, list_row, list_row_view, modal_chassis, path,
-    row, small, sunken,
-};
-use crate::state::{DrawerTab, RackLayout, StageTab, Store};
+use crate::components::*;
+use crate::state::{DrawerTab, StageTab, Store, ThemeMode};
 use crate::tactile;
 
 fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
@@ -89,7 +86,6 @@ pub(crate) fn register_palette_controls(store: Store) {
                                 "command `{raw}` requires confirmation; invoke guarded control `{guarded_id}` instead"
                             ));
                         }
-                        tactile::play(tactile::Click::Toggle);
                         run(store, &item.command);
                         Ok(())
                     },
@@ -171,7 +167,6 @@ pub(crate) fn register_mount_picker_controls(store: Store) {
                                 let home = std::env::var_os("HOME").map(PathBuf::from);
                                 expand_tilde(raw, home.as_deref())
                             });
-                        tactile::play(tactile::Click::Toggle);
                         store.add_mount_chip(path, false);
                         store.close_mount_picker();
                         Ok(())
@@ -212,6 +207,7 @@ pub(crate) fn register_mount_picker_controls(store: Store) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    Home,
     OpenProject,
     OpenScratchpad,
     OpenMountPicker,
@@ -223,13 +219,11 @@ pub enum Command {
     Stage(StageTab),
     OpenDrawer(DrawerTab),
     ToggleDrawer,
-    ToggleRackLayout,
     ToggleRackBay,
+    ToggleSidebar,
     NextYield,
     ToggleMountFinder,
-    ToggleTheme,
-    ToggleStyle,
-    ToggleSound,
+    SetTheme(ThemeMode),
     CopyAttach,
     Stop,
 }
@@ -244,7 +238,12 @@ pub struct Item {
 pub fn items(store: Store) -> Vec<Item> {
     let mut out = vec![
         Item {
-            label: "Open project folder…".into(),
+            label: "Go to Activity".into(),
+            hint: "⌘0".into(),
+            command: Command::Home,
+        },
+        Item {
+            label: "Open Project…".into(),
             hint: "⌘O".into(),
             command: Command::OpenProject,
         },
@@ -254,14 +253,14 @@ pub fn items(store: Store) -> Vec<Item> {
             command: Command::OpenScratchpad,
         },
         Item {
-            label: "Attach Host Mount…".into(),
+            label: "Mount Host Folder…".into(),
             hint: "⌘⇧M".into(),
             command: Command::OpenMountPicker,
         },
     ];
     if !store.attention().is_empty() {
         out.push(Item {
-            label: "Jump to next Needs You yield".into(),
+            label: "Go to next decision waiting for you".into(),
             hint: "⌘J".into(),
             command: Command::NextYield,
         });
@@ -269,18 +268,14 @@ pub fn items(store: Store) -> Vec<Item> {
     store.projects.with(|list| {
         for p in list {
             let state = if let Some(inst) = store.instance_for_project(p) {
-                if inst.is_tty() {
-                    format!("tty · {}", inst.state_text())
-                } else {
-                    inst.state_text()
-                }
+                crate::components::status_word(&inst.state_text()).to_string()
             } else if store.is_starting_project(&p.canonical_root_path) {
-                "starting…".into()
+                "starting".into()
             } else {
                 "idle".into()
             };
             out.push(Item {
-                label: format!("Project · {}", p.display_name()),
+                label: format!("Go to {}", p.display_name()),
                 hint: state,
                 command: Command::SelectProject(p.project_key.clone()),
             });
@@ -288,13 +283,14 @@ pub fn items(store: Store) -> Vec<Item> {
     });
     store.instances.with(|list| {
         for i in list {
+            let word = crate::components::status_word(&i.state_text());
             let hint = if i.is_tty() {
-                format!("tty · {}", i.state_text())
+                format!("terminal · {word}")
             } else {
-                i.state_text()
+                word.to_string()
             };
             out.push(Item {
-                label: format!("Focus {}", i.label()),
+                label: format!("Go to session {}", i.label()),
                 hint,
                 command: Command::Focus(i.key().to_string()),
             });
@@ -304,98 +300,85 @@ pub fn items(store: Store) -> Vec<Item> {
         for c in list {
             out.push(Item {
                 label: format!("Attach alan · {}", c.short_id()),
-                hint: format!("tty · pid {}", c.status.pid),
+                hint: format!("pid {}", c.status.pid),
                 command: Command::Attach(c.status.boot_id.clone()),
             });
         }
     });
     out.push(Item {
-        label: "Scan projects & terminals".into(),
+        label: "Rescan projects and terminals".into(),
         hint: "⌘R".into(),
         command: Command::Scan,
     });
     out.push(Item {
-        label: "Switch to Chat".into(),
+        label: "Show Chat".into(),
         hint: "Esc".into(),
         command: Command::Stage(StageTab::Conversation),
     });
     out.push(Item {
-        label: "Switch to Execution Tape".into(),
+        label: "Show Tape".into(),
         hint: "⌘T".into(),
         command: Command::Stage(StageTab::Tape),
     });
     out.push(Item {
-        label: "Switch to Changes / Diff".into(),
+        label: "Show Changes".into(),
         hint: "⌘D".into(),
         command: Command::Stage(StageTab::Changes),
     });
     out.push(Item {
-        label: "Toggle Right Inspector".into(),
-        hint: "⌘\\".into(),
+        label: "Toggle Inspector".into(),
+        hint: "⌘I".into(),
         command: Command::ToggleDrawer,
     });
     out.push(Item {
-        label: "Switch Rack Layout: Top / Side".into(),
-        hint: match store.rack_layout.get_untracked() {
-            RackLayout::Top => "Top → Side".into(),
-            RackLayout::Side => "Side → Top".into(),
-        },
-        command: Command::ToggleRackLayout,
-    });
-    out.push(Item {
-        label: "Toggle Project Bay".into(),
+        label: "Toggle project agents".into(),
         hint: "⌘E".into(),
         command: Command::ToggleRackBay,
     });
     out.push(Item {
-        label: "Inspect Mounts & Inbox".into(),
-        hint: "/mnt".into(),
+        label: "Toggle sidebar".into(),
+        hint: "⌘⇧E".into(),
+        command: Command::ToggleSidebar,
+    });
+    out.push(Item {
+        label: "Inspector: Context".into(),
+        hint: "mounts · memory · inbox".into(),
         command: Command::OpenDrawer(DrawerTab::Mnt),
     });
     out.push(Item {
-        label: "Inspect Namespace Files".into(),
-        hint: "/fs".into(),
+        label: "Inspector: Usage".into(),
+        hint: "tokens · cost · limits".into(),
+        command: Command::OpenDrawer(DrawerTab::Usage),
+    });
+    out.push(Item {
+        label: "Inspector: Files".into(),
+        hint: "namespace".into(),
         command: Command::OpenDrawer(DrawerTab::Fs),
     });
     out.push(Item {
-        label: "Open Settings & Extensions".into(),
+        label: "Open Settings".into(),
         hint: "⌘,".into(),
         command: Command::OpenSettings,
     });
-    out.push(Item {
-        label: match store.theme.get_untracked() {
-            crate::state::ThemeMode::Light => "Switch to Field Black (Dark)".into(),
-            crate::state::ThemeMode::Dark => "Switch to Field Silver (Light)".into(),
-        },
-        hint: "⌘⇧L".into(),
-        command: Command::ToggleTheme,
-    });
-    out.push(Item {
-        label: match store.style.get_untracked() {
-            crate::state::StyleEdition::Field => "Switch to Swiss (SF Pro · Klein Blue)".into(),
-            crate::state::StyleEdition::Swiss => "Switch to Field (SF Mono · Signal Orange)".into(),
-        },
-        hint: "style".into(),
-        command: Command::ToggleStyle,
-    });
-    out.push(Item {
-        label: if store.sound_enabled.get_untracked() {
-            "Mute click sound".into()
-        } else {
-            "Enable click sound".into()
-        },
-        hint: "acoustics".into(),
-        command: Command::ToggleSound,
-    });
+    let current = store.theme.get_untracked();
+    for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+        if mode != current {
+            out.push(Item {
+                label: format!("Theme: {}", mode.label()),
+                hint: "⌘⇧L cycles".into(),
+                command: Command::SetTheme(mode),
+            });
+        }
+    }
     if store.focused().is_some() {
         out.push(Item {
-            label: "Mount or Unmount in Finder".into(),
+            label: "Mount or unmount namespace in Finder".into(),
             hint: "alan ns reify".into(),
             command: Command::ToggleMountFinder,
         });
         out.push(Item {
-            label: "Copy alan attach command".into(),
-            hint: "terminal handoff".into(),
+            label: "Copy terminal attach command".into(),
+            hint: "⌘⇧C".into(),
             command: Command::CopyAttach,
         });
         out.push(Item {
@@ -421,6 +404,7 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
 
 fn run(store: Store, command: &Command) {
     match command {
+        Command::Home => store.go_home(),
         Command::OpenProject => {
             store.settings_open.set(false);
             store.pick_project();
@@ -465,23 +449,18 @@ fn run(store: Store, command: &Command) {
             store.settings_open.set(false);
             store.toggle_drawer();
         }
-        Command::ToggleRackLayout => {
-            store.settings_open.set(false);
-            store.toggle_rack_layout();
-        }
         Command::ToggleRackBay => {
             store.settings_open.set(false);
             store.toggle_rack_bay();
         }
+        Command::ToggleSidebar => store.toggle_sidebar(),
         Command::NextYield => store.cycle_and_jump_yield(),
         Command::ToggleMountFinder => {
             if let Some(key) = store.focus.get_untracked() {
                 store.toggle_finder_mount(&key);
             }
         }
-        Command::ToggleTheme => store.toggle_theme(),
-        Command::ToggleStyle => store.toggle_style(),
-        Command::ToggleSound => store.toggle_sound(),
+        Command::SetTheme(mode) => store.set_theme(*mode),
         Command::CopyAttach => store.copy_attach(),
         Command::Stop => store.interrupt(),
     }
@@ -533,7 +512,7 @@ pub fn render(store: Store) -> View {
                     row_view
                         .flex_row()
                         .items_center()
-                        .child(body(move || item.get().label).text_size(px(13.0)))
+                        .child(body(move || item.get().label))
                         .child(view().flex_1())
                         .child(caption(move || item.get().hint))
                 }
@@ -544,43 +523,35 @@ pub fn render(store: Store) -> View {
     }
 
     let mut panel = card()
-        .w(px(520.0))
-        .rounded(px(4.0))
+        .w(px(560.0))
+        .rounded(px(12.0))
         .border_color(ink::line_strong())
-        .shadow(modal_chassis())
+        .shadow(crate::components::floating())
         .child(
             row()
                 .px(px(12.0))
                 .py(px(8.0))
                 .child(
-                    view()
-                        .flex_1()
-                        .px(px(9.0))
-                        .py(px(5.0))
-                        .rounded(px(3.0))
-                        .border_1()
-                        .border_color(ink::line())
-                        .bg(ink::well())
-                        .shadow(sunken())
-                        .child(
-                            input()
-                                .placeholder("Jump to project, attach, or run a command…")
-                                .auto_focus(true)
-                                .caret_color(ink::klein())
-                                .value(move || store.palette_query.get())
-                                .on_change(move |v: &str| store.palette_query.set(v.to_string()))
-                                .on_key_press(move |key: &str| {
-                                    if key == "Escape" {
-                                        store.palette_open.set(false);
-                                        store.palette_query.set(String::new());
-                                    }
-                                })
-                                .on_submit(move |_: &str| {
-                                    if let Some(first) = visible().into_iter().next() {
-                                        run(store, &first.command);
-                                    }
-                                }),
-                        ),
+                    view().flex_1().py(px(4.0)).child(
+                        input()
+                            .text_size(px(crate::components::ts::TITLE))
+                            .placeholder("Search projects, sessions and commands")
+                            .auto_focus(true)
+                            .caret_color(ink::accent())
+                            .value(move || store.palette_query.get())
+                            .on_change(move |v: &str| store.palette_query.set(v.to_string()))
+                            .on_key_press(move |key: &str| {
+                                if key == "Escape" {
+                                    store.palette_open.set(false);
+                                    store.palette_query.set(String::new());
+                                }
+                            })
+                            .on_submit(move |_: &str| {
+                                if let Some(first) = visible().into_iter().next() {
+                                    run(store, &first.command);
+                                }
+                            }),
+                    ),
                 )
                 .child(esc_btn),
         )
@@ -831,18 +802,18 @@ pub fn render_mount_picker(store: Store) -> View {
         .w(px(540.0))
         .rounded(px(4.0))
         .border_color(ink::line_strong())
-        .shadow(modal_chassis())
+        .shadow(crate::components::floating())
         .child(
             row()
                 .px(px(12.0))
                 .py(px(8.0))
                 .gap(px(8.0))
                 .child(
-                    text("MOUNT · RO")
+                    text("Mount · RO")
                         .font_family(MONO)
-                        .text_size(px(10.0))
+                        .text_size(px(ts::CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ink::klein()),
+                        .text_color(ink::accent()),
                 )
                 .child(
                     view()
@@ -853,14 +824,13 @@ pub fn render_mount_picker(store: Store) -> View {
                         .border_1()
                         .border_color(ink::line())
                         .bg(ink::well())
-                        .shadow(sunken())
                         .child(
                             input()
                                 .placeholder(
                                     "Filter recent grants or type ~/path… (Enter attaches RO)",
                                 )
                                 .auto_focus(true)
-                                .caret_color(ink::klein())
+                                .caret_color(ink::accent())
                                 .value(move || store.mount_picker_query.get())
                                 .on_change(move |v: &str| {
                                     store.mount_picker_query.set(v.to_string())
@@ -903,7 +873,7 @@ mod tests {
     fn filter_matches_all_words_case_insensitively() {
         let list = vec![
             item("Toggle Right Inspector"),
-            item("Scan projects & terminals"),
+            item("Rescan projects and terminals"),
         ];
         assert_eq!(filter(list.clone(), "missing").len(), 0);
         assert_eq!(filter(list.clone(), "right inspector").len(), 1);

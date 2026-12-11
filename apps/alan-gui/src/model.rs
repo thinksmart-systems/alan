@@ -941,11 +941,11 @@ pub enum TapeKind {
 impl TapeKind {
     pub fn tag(self) -> &'static str {
         match self {
-            Self::Input => "INPUT",
-            Self::Output => "OUTPUT",
-            Self::Tool => "TOOL",
-            Self::Checkpoint => "CHECKPOINT",
-            Self::System => "STATE",
+            Self::Input => "Input",
+            Self::Output => "Output",
+            Self::Tool => "Tool",
+            Self::Checkpoint => "Checkpoint",
+            Self::System => "State",
         }
     }
 }

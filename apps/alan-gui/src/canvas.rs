@@ -1,11 +1,11 @@
-//! Main pane: Root-First unified stage, quiet Project Bay trigger,
-//! clean narrative with collapsed Action Summaries, Inline Process Receipts,
-//! structured Handoff Receipt Cards with honest telemetry, and keyboard-first Composer.
+//! Main pane: the cross-project Activity home, the Root-First conversation
+//! stage (collapsed action summaries, subagent rows, honest Handoff Receipts)
+//! and the keyboard-first Composer.
 
 use std::path::{Path, PathBuf};
 
 use nsh_base::{MarkdownOptions, text_view};
-use nsh_core::element::{ImageSrc, input};
+use nsh_core::element::input;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 use nsh_ui_agent::ActionOutcome;
@@ -17,13 +17,9 @@ use serde_json::Value;
 
 use crate::agent_bridge::{ids, record_parts_handle};
 use crate::avatar::{self, AvatarRole};
+use crate::cli_bridge::ProjectRecordDto;
 use crate::cli_bridge::WorkstreamDto;
-use crate::components::{
-    BtnSize, MONO, Tone, body, button, button_sized, button_sized_view, caption, card, column,
-    floating, hairline, ink, kbd, mono, path, primary_fg, raised, row, section, small, status,
-    sunken,
-};
-use crate::hardware::{self, TransportKind};
+use crate::components::*;
 use crate::host_runner::Posture;
 use crate::model::{
     ActionReceipt, Activity, BranchInfo, IsolationBacking, Message, MountChip, PlanStep,
@@ -35,7 +31,8 @@ use crate::state::{
 };
 use crate::{tactile, tape_view};
 
-const READING: f32 = 880.0;
+const READING: f32 = 760.0;
+const HOME_WIDTH: f32 = 1040.0;
 
 fn submit_composer_or_slash(store: Store) {
     let draft = store.draft.get_untracked();
@@ -299,7 +296,7 @@ pub fn render(store: Store) -> View {
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .child(when(move || !has_target(), move || empty_state(store)))
+        .child(when(move || !has_target(), move || activity_home(store)))
         .child(when(
             move || has_target() && store.stage_tab.get() == StageTab::Conversation,
             move || stage_conversation(store),
@@ -315,78 +312,304 @@ pub fn render(store: Store) -> View {
         .child(when(show_dock, move || dock(store)))
 }
 
-/// Centered fluid reading column helper (`max_w 880px`).
+/// Centered reading column (`max_w 760px`).
 pub fn reading(child: impl IntoElement) -> View {
+    reading_width(READING, child)
+}
+
+fn reading_width(max: f32, child: impl IntoElement) -> View {
     view()
         .flex()
         .flex_row()
         .justify_center()
-        .px(px(20.0))
+        .px(px(24.0))
+        .child(view().flex_1().max_w(px(max)).min_w(px(0.0)).child(child))
+}
+
+/// Where an Activity row leads when activated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ActivityTarget {
+    Project(String),
+    Instance(String),
+}
+
+/// One project or attached session on the Activity home.
+#[derive(Clone, Debug, PartialEq)]
+struct ActivityRow {
+    target: ActivityTarget,
+    name: String,
+    detail: String,
+    status: &'static str,
+    activity: String,
+    needs_you: usize,
+    tokens: Option<u64>,
+    cost: Option<f64>,
+}
+
+fn latest_activity(i: &Instance) -> String {
+    if let Some(step) = i
+        .snap
+        .plan
+        .iter()
+        .find(|s| s.status == "in_progress" || s.status == "running")
+    {
+        return preview(&step.content, 96);
+    }
+    if let Some(req) = i.snap.requests.first() {
+        return preview(&req.title, 96);
+    }
+    if i.snap.activity == Activity::Running {
+        if !i.live.is_empty() {
+            return preview(&i.live, 96);
+        }
+        return "Working".into();
+    }
+    i.snap
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .map(|m| preview(&m.text, 96))
+        .unwrap_or_else(|| "No messages yet".into())
+}
+
+fn instance_row(i: &Instance, target: ActivityTarget, name: String, detail: String) -> ActivityRow {
+    let status = if i.snap.requests.is_empty() {
+        status_word(&i.state_text())
+    } else {
+        "needs you"
+    };
+    ActivityRow {
+        target,
+        name,
+        detail,
+        status,
+        activity: latest_activity(i),
+        needs_you: i.snap.requests.len(),
+        tokens: i.snap.usage.as_ref().map(|u| u.session_tokens),
+        cost: i.snap.usage.as_ref().and_then(|u| u.session_cost_usd),
+    }
+}
+
+fn build_activity_rows(
+    projects: &[ProjectRecordDto],
+    instances: &[Instance],
+    is_starting: impl Fn(&Path) -> bool,
+) -> Vec<ActivityRow> {
+    let mut rows = Vec::new();
+    for p in projects {
+        let inst = instances.iter().find(|i| {
+            i.project_dir
+                .as_deref()
+                .is_some_and(|d| crate::state::same_dir(d, &p.canonical_root_path))
+        });
+        let detail = p.canonical_root_path.display().to_string();
+        let target = ActivityTarget::Project(p.project_key.clone());
+        if let Some(i) = inst {
+            rows.push(instance_row(i, target, p.display_name(), detail));
+            continue;
+        }
+        let streams = p.streams.iter().filter(|s| s.state != "archived").count();
+        let (status, activity) = if is_starting(&p.canonical_root_path) {
+            ("starting", "Starting session".to_string())
+        } else if !p.path_exists() {
+            ("error", "Folder no longer exists".to_string())
+        } else if p.unread_inbox_count > 0 {
+            (
+                "idle",
+                format!("{} unread inbox updates", p.unread_inbox_count),
+            )
+        } else if streams > 0 {
+            (
+                "idle",
+                format!(
+                    "{streams} workstream{}",
+                    if streams == 1 { "" } else { "s" }
+                ),
+            )
+        } else {
+            ("idle", "Not started".to_string())
+        };
+        rows.push(ActivityRow {
+            target,
+            name: p.display_name(),
+            detail,
+            status,
+            activity,
+            needs_you: 0,
+            tokens: None,
+            cost: None,
+        });
+    }
+    for i in instances {
+        let bound = i.project_dir.as_deref().is_some_and(|d| {
+            projects
+                .iter()
+                .any(|p| crate::state::same_dir(d, &p.canonical_root_path))
+        });
+        if bound {
+            continue;
+        }
+        let (name, detail) = if i.is_scratchpad() {
+            ("Quick Chat".to_string(), "ephemeral".to_string())
+        } else {
+            (
+                i.label(),
+                i.project_dir
+                    .as_ref()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_else(|| "terminal session".into()),
+            )
+        };
+        rows.push(instance_row(
+            i,
+            ActivityTarget::Instance(i.key().to_string()),
+            name,
+            detail,
+        ));
+    }
+    rows
+}
+
+fn activity_rows(store: Store) -> Vec<ActivityRow> {
+    let projects = store.projects.get();
+    let instances = store.instances.get();
+    build_activity_rows(&projects, &instances, |dir| store.is_starting_project(dir))
+}
+
+const COL_STATUS: f32 = 92.0;
+const COL_NEEDS: f32 = 76.0;
+const COL_TOKENS: f32 = 72.0;
+const COL_COST: f32 = 64.0;
+
+fn activity_header() -> View {
+    row()
+        .px(px(16.0))
+        .h(px(32.0))
+        .gap(px(12.0))
+        .child(caption("Project").flex_1().min_w(px(160.0)))
+        .child(caption("Status").w(px(COL_STATUS)))
+        .child(caption("Activity").flex_1())
+        .child(caption("Needs you").w(px(COL_NEEDS)))
+        .child(caption("Tokens").w(px(COL_TOKENS)))
+        .child(caption("Cost").w(px(COL_COST)))
+}
+
+fn activity_row_view(store: Store, item: ReadSignal<ActivityRow>) -> View {
+    let target = item.get().target.clone();
+    row()
+        .px(px(16.0))
+        .min_h(px(48.0))
+        .py(px(8.0))
+        .gap(px(12.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(ink::hover()))
+        .on_press(move || match &target {
+            ActivityTarget::Project(pk) => store.select_project(pk),
+            ActivityTarget::Instance(k) => store.select_instance(k),
+        })
         .child(
-            view()
+            column()
+                .gap(px(2.0))
                 .flex_1()
-                .max_w(px(READING))
-                .min_w(px(0.0))
-                .child(child),
+                .min_w(px(160.0))
+                .child(
+                    row()
+                        .gap(px(8.0))
+                        .child(status_dot(8.0, move || status_led(item.get().status)))
+                        .child(
+                            body(move || item.get().name)
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate(),
+                        ),
+                )
+                .child(path(move || item.get().detail).truncate().pl(px(16.0))),
+        )
+        .child(
+            small(move || item.get().status.to_string())
+                .text_color(move || {
+                    let st = item.get().status;
+                    if st == "idle" {
+                        ink::muted()
+                    } else {
+                        status_led(st)
+                    }
+                })
+                .w(px(COL_STATUS)),
+        )
+        .child(
+            small(move || item.get().activity)
+                .truncate()
+                .flex_1()
+                .min_w(px(0.0)),
+        )
+        .child(view().w(px(COL_NEEDS)).child(when(
+            move || item.get().needs_you > 0,
+            move || badge(move || item.get().needs_you.to_string()),
+        )))
+        .child(
+            mono_small(move || {
+                item.get()
+                    .tokens
+                    .map(compact_tokens)
+                    .unwrap_or_else(|| "—".into())
+            })
+            .w(px(COL_TOKENS)),
+        )
+        .child(
+            mono_small(move || {
+                item.get()
+                    .cost
+                    .map(compact_cost)
+                    .unwrap_or_else(|| "—".into())
+            })
+            .w(px(COL_COST)),
         )
 }
 
-fn empty_state(store: Store) -> View {
-    view()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .items_center()
-        .justify_center()
-        .gap(px(18.0))
-        .p(px(40.0))
+fn activity_summary(rows: &[ActivityRow]) -> String {
+    let running = rows.iter().filter(|r| r.status == "running").count();
+    let needs: usize = rows.iter().map(|r| r.needs_you).sum();
+    let cost: f64 = rows.iter().filter_map(|r| r.cost).sum();
+    let mut parts = vec![format!(
+        "{} {}",
+        rows.len(),
+        if rows.len() == 1 {
+            "workspace"
+        } else {
+            "workspaces"
+        }
+    )];
+    if running > 0 {
+        parts.push(format!("{running} running"));
+    }
+    if needs > 0 {
+        parts.push(format!("{needs} waiting for you"));
+    }
+    if cost > 0.0 {
+        parts.push(format!("{} this session", compact_cost(cost)));
+    }
+    parts.join(" · ")
+}
+
+fn onboarding(store: Store) -> View {
+    column()
+        .gap(px(16.0))
+        .pt(px(96.0))
+        .max_w(px(520.0))
+        .child(display("Start with a project"))
         .child(
-            view()
-                .p(px(6.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(ink::line_strong())
-                .bg(ink::card())
-                .shadow(raised())
-                .child(
-                    view()
-                        .p(px(2.0))
-                        .rounded(px(3.0))
-                        .border_1()
-                        .border_color(ink::line())
-                        .bg(ink::well())
-                        .shadow(sunken())
-                        .child(
-                            image(ImageSrc::rgba(
-                                280,
-                                354,
-                                include_bytes!("rabbit.rgba").as_slice(),
-                            ))
-                            .w(px(140.0))
-                            .h(px(177.0))
-                            .rounded(px(2.0))
-                            .overflow_hidden()
-                            .object_fit(ResizeMode::Cover),
-                        ),
-                ),
-        )
-        .child(
-            text("What are we working on?")
-                .text_size(px(26.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .letter_spacing(px(-0.4))
-                .text_color(ink::text()),
-        )
-        .child(
-            body("Open any local project folder to work with Alan, or start a quick chat.")
-                .text_color(ink::muted())
-                .max_w(px(440.0)),
+            body(
+                "Alan works inside a folder you choose. Open a project to start a session \
+                 there, or use Quick Chat for something that doesn't belong to a project.",
+            )
+            .text_color(ink::muted()),
         )
         .child(
             row()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .child(button_sized(
-                    "Open Project Folder…",
+                    "Open Project…",
                     Tone::Primary,
                     BtnSize::Md,
                     move || store.pick_project(),
@@ -396,101 +619,150 @@ fn empty_state(store: Store) -> View {
                     Tone::Plain,
                     BtnSize::Md,
                     move || store.open_scratchpad(),
-                ))
-                .child(button_sized(
-                    "Scan Terminals",
-                    Tone::Quiet,
-                    BtnSize::Md,
-                    move || store.scan(),
                 )),
         )
-        .child(when(
-            move || !store.candidates.with(Vec::is_empty),
-            move || {
-                card()
-                    .w_full()
-                    .max_w(px(460.0))
-                    .p(px(12.0))
-                    .gap(px(8.0))
-                    .child(section("Running terminal sessions"))
-                    .child(each(
-                        move || store.candidates.get(),
-                        |c| c.status.boot_id.clone(),
-                        move |item, _| {
-                            let cand = item.get();
-                            let attach_cand = cand.clone();
-                            row()
-                                .gap(px(8.0))
-                                .items_center()
-                                .child(mono(format!("alan · {}", cand.short_id())))
-                                .child(caption(format!("pid {}", cand.status.pid)))
-                                .child(view().flex_1())
-                                .child(button_sized(
-                                    "Attach",
-                                    Tone::Plain,
-                                    BtnSize::Xs,
-                                    move || store.attach(attach_cand.clone()),
-                                ))
-                        },
-                    ))
-            },
-        ))
+        .child(
+            row()
+                .gap(px(16.0))
+                .pt(px(8.0))
+                .child(shortcut_hint("Open project", "⌘O"))
+                .child(shortcut_hint("Commands", "⌘K"))
+                .child(shortcut_hint("Settings", "⌘,")),
+        )
 }
 
+fn activity_home(store: Store) -> View {
+    let is_empty =
+        move || store.projects.with(Vec::is_empty) && store.instances.with(Vec::is_empty);
+    let table = move || {
+        column()
+            .gap(px(16.0))
+            .py(px(32.0))
+            .child(
+                row()
+                    .gap(px(8.0))
+                    .items_end()
+                    .child(
+                        column()
+                            .gap(px(4.0))
+                            .flex_1()
+                            .child(display("Activity"))
+                            .child(small(move || activity_summary(&activity_rows(store)))),
+                    )
+                    .child(button_sized(
+                        "Rescan",
+                        Tone::Quiet,
+                        BtnSize::Sm,
+                        move || {
+                            store.scan();
+                            store.refresh_projects();
+                        },
+                    ))
+                    .child(button_sized(
+                        "Quick Chat",
+                        Tone::Plain,
+                        BtnSize::Sm,
+                        move || store.open_scratchpad(),
+                    ))
+                    .child(button_sized(
+                        "Open Project…",
+                        Tone::Primary,
+                        BtnSize::Sm,
+                        move || store.pick_project(),
+                    )),
+            )
+            .child(
+                card()
+                    .overflow_hidden()
+                    .child(activity_header())
+                    .child(divider_h())
+                    .child(each(
+                        move || activity_rows(store),
+                        |r: &ActivityRow| format!("{:?}", r.target),
+                        move |item, idx| {
+                            column()
+                                .gap(px(0.0))
+                                .child(when(move || idx.get() > 0, divider_h))
+                                .child(activity_row_view(store, item))
+                        },
+                    )),
+            )
+            .child(when(
+                move || !store.candidates.with(Vec::is_empty),
+                move || {
+                    column()
+                        .gap(px(8.0))
+                        .child(section("Terminal sessions you can attach"))
+                        .child(card().child(each(
+                            move || store.candidates.get(),
+                            |c| c.status.boot_id.clone(),
+                            move |item, _| {
+                                let cand = item.get();
+                                let attach_cand = cand.clone();
+                                row()
+                                    .px(px(16.0))
+                                    .h(px(40.0))
+                                    .gap(px(12.0))
+                                    .child(mono(format!("alan · {}", cand.short_id())))
+                                    .child(path(format!("pid {}", cand.status.pid)))
+                                    .child(view().flex_1())
+                                    .child(button_sized(
+                                        "Attach",
+                                        Tone::Plain,
+                                        BtnSize::Xs,
+                                        move || store.attach(attach_cand.clone()),
+                                    ))
+                            },
+                        )))
+                },
+            ))
+    };
+    view().flex().flex_col().flex_1().min_h(px(0.0)).child(
+        scroll().flex_1().min_h(px(0.0)).child(reading_width(
+            HOME_WIDTH,
+            view()
+                .child(when(is_empty, move || onboarding(store)))
+                .child(when(move || !is_empty(), table)),
+        )),
+    )
+}
+
+fn user_messages(i: &Instance) -> usize {
+    i.snap
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role, Role::User | Role::Command))
+        .count()
+}
+
+/// A live session nobody has talked to yet: boot-time actions do not count.
 fn is_empty_live_session(i: &Instance) -> bool {
     i.link == Link::Live
         && i.snap.activity != Activity::Running
-        && i.snap.messages.is_empty()
+        && user_messages(i) == 0
+        && !i.snap.messages.iter().any(|m| m.role == Role::Assistant)
         && i.live.is_empty()
-        && i.snap.actions.is_empty()
-        && i.snap.branches.is_empty()
         && i.snap.requests.is_empty()
 }
 
 fn empty_live_session(store: Store) -> View {
-    let seed = store
-        .focused()
-        .map(|i| format!("root:{}", i.label()))
-        .unwrap_or_else(|| "root:quick".to_string());
-
     column()
-        .items_center()
-        .gap(px(8.0))
-        .pt(px(40.0))
-        .pb(px(16.0))
-        .child(avatar::agent_avatar(
-            seed,
-            AvatarRole::Root,
-            move || "idle".into(),
-            32.0,
-        ))
-        .child(
-            text(move || {
-                store
-                    .focused()
-                    .map(|i| {
-                        if i.is_scratchpad() {
-                            "Quick Chat".to_string()
-                        } else {
-                            i.label()
-                        }
-                    })
-                    .unwrap_or_default()
-            })
-            .text_size(px(20.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ink::text()),
-        )
-        .child(
-            small(move || {
-                if store.focused().is_some_and(|i| i.is_scratchpad()) {
-                    "Ask Alan anything. Ephemeral quick chats stay outside your project list."
-                } else {
-                    "Session is ready. Send a message below to get started."
-                }
-            })
-            .text_color(ink::muted()),
-        )
+        .gap(px(4.0))
+        .pt(px(48.0))
+        .child(title(move || {
+            if store.focused().is_some_and(|i| i.is_scratchpad()) {
+                "Quick Chat"
+            } else {
+                "Session ready"
+            }
+        }))
+        .child(small(move || {
+            if store.focused().is_some_and(|i| i.is_scratchpad()) {
+                "Ask anything. Quick Chat is ephemeral and stays out of your projects."
+            } else {
+                "Send a message below. It also appears in any terminal attached to this session."
+            }
+        }))
 }
 
 fn stage_conversation(store: Store) -> View {
@@ -529,6 +801,7 @@ fn stage_conversation(store: Store) -> View {
 
     let has_focus = move || store.focused().is_some();
     let has_project = move || store.focused_project().is_some();
+    let is_empty = move || store.focused().is_some_and(|i| is_empty_live_session(&i));
 
     view().flex().flex_col().flex_1().min_h(px(0.0)).child(
         scroll()
@@ -542,26 +815,29 @@ fn stage_conversation(store: Store) -> View {
             })
             .child(reading(
                 column()
-                    .gap(px(14.0))
-                    .py(px(18.0))
-                    .child(when(has_focus, move || stage_header(store)))
+                    .gap(px(16.0))
+                    .py(px(24.0))
                     .child(when(
                         move || !has_focus() && has_project(),
                         move || project_launchpad(store),
                     ))
                     .child(when(has_focus, move || {
                         column()
-                            .gap(px(14.0))
+                            .gap(px(16.0))
                             .child(lost_banner(store))
                             .child(notice_banner(store))
+                            .child(when(is_empty, move || empty_live_session(store)))
                             .child(when(
-                                move || store.focused().is_some_and(|i| is_empty_live_session(&i)),
-                                move || empty_live_session(store),
+                                move || !is_empty(),
+                                move || {
+                                    column()
+                                        .gap(px(16.0))
+                                        .child(plan(store))
+                                        .child(process_receipts(store))
+                                        .child(transcript(store))
+                                        .child(handoff_receipt(store))
+                                },
                             ))
-                            .child(plan(store))
-                            .child(process_receipts(store))
-                            .child(transcript(store))
-                            .child(handoff_receipt(store))
                     })),
             )),
     )
@@ -570,187 +846,11 @@ fn stage_conversation(store: Store) -> View {
 fn normalize_isolation_badge(raw: &str) -> String {
     match IsolationBacking::parse(raw) {
         Some(IsolationBacking::Cow) => "CoW".into(),
-        Some(IsolationBacking::GitWorktree) => "CoW · git-worktree".into(),
+        Some(IsolationBacking::GitWorktree) => "CoW · git".into(),
         Some(IsolationBacking::Shared) => "Shared".into(),
         Some(IsolationBacking::ReadOnly) => "RO".into(),
         None => raw.trim().to_string(),
     }
-}
-
-fn stage_header(store: Store) -> View {
-    let breadcrumb_row = view().child(each(
-        move || {
-            if let Some(i) = store.focused() {
-                let project_label = store
-                    .focused_project()
-                    .map(|p| p.display_name())
-                    .unwrap_or_else(|| i.label());
-                vec![(
-                    i.key().to_string(),
-                    project_label,
-                    i.agent_path(),
-                    i.snap.root_agent.clone(),
-                    i.is_tty(),
-                    false,
-                )]
-            } else if let Some(p) = store.focused_project() {
-                vec![(
-                    p.project_key.clone(),
-                    p.display_name(),
-                    "/agent/root".to_string(),
-                    "/agent/root".to_string(),
-                    false,
-                    true,
-                )]
-            } else {
-                Vec::new()
-            }
-        },
-        Clone::clone,
-        move |item, _| {
-            let (key_or_pk, project_label, agent_path, root_agent, is_tty, is_idle_project) =
-                item.get();
-            let in_child = !is_idle_project && !root_agent.is_empty() && agent_path != root_agent;
-            let role = if in_child {
-                AvatarRole::Worker
-            } else {
-                AvatarRole::Root
-            };
-            let seed = if in_child {
-                agent_path.clone()
-            } else {
-                format!("root:{project_label}")
-            };
-            let pid_label = agent_path.rsplit('/').next().unwrap_or("agent").to_string();
-            let child_isolation = if in_child {
-                store.focused().and_then(|i| {
-                    let proc_iso = i
-                        .snap
-                        .processes
-                        .iter()
-                        .find(|p| p.agent_path == agent_path)
-                        .map(|p| p.isolation.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(normalize_isolation_badge);
-                    proc_iso.or_else(|| i.snap.telemetry.isolation.map(|b| b.label().to_string()))
-                })
-            } else {
-                None
-            };
-            let return_key = key_or_pk.clone();
-            let return_root = root_agent.clone();
-            let return_key_btn = key_or_pk.clone();
-            let return_root_btn = root_agent.clone();
-
-            let mut crumb = row()
-                .gap(px(6.0))
-                .child(avatar::agent_avatar(
-                    seed,
-                    role,
-                    move || {
-                        if let Some(i) = store.focused() {
-                            i.state_text()
-                        } else if store.is_starting_selected_project() {
-                            "attaching".into()
-                        } else {
-                            "idle".into()
-                        }
-                    },
-                    24.0,
-                ))
-                .child(
-                    text(project_label)
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ink::text()),
-                );
-
-            if in_child {
-                crumb = crumb
-                    .child(caption("/"))
-                    .child(button_sized("Main", Tone::Quiet, BtnSize::Xs, move || {
-                        store.focus_agent(&return_key, return_root.clone());
-                    }))
-                    .child(caption("▸"))
-                    .child(mono(match &child_isolation {
-                        Some(iso) if !iso.is_empty() => format!("#{pid_label} · {iso}"),
-                        _ => format!("#{pid_label}"),
-                    }))
-                    .child(button_sized(
-                        "← Back",
-                        Tone::Plain,
-                        BtnSize::Xs,
-                        move || {
-                            store.focus_agent(&return_key_btn, return_root_btn.clone());
-                        },
-                    ));
-            }
-
-            if is_tty {
-                crumb = crumb.child(tag_pill("tty", ink::muted(), ink::well()));
-            }
-
-            crumb
-                .child(view().flex_1())
-                .child(when(
-                    move || {
-                        store
-                            .focused_project()
-                            .is_some_and(|p| p.streams.iter().any(|s| s.state != "archived"))
-                    },
-                    move || {
-                        button_sized(
-                            move || {
-                                let n = store
-                                    .focused_project()
-                                    .map(|p| {
-                                        p.streams.iter().filter(|s| s.state != "archived").count()
-                                    })
-                                    .unwrap_or(0);
-                                format!("{n} workstreams")
-                            },
-                            Tone::Quiet,
-                            BtnSize::Xs,
-                            move || store.toggle_rack_bay(),
-                        )
-                        .rounded(px(11.0))
-                        .border_color(ink::line())
-                    },
-                ))
-                .child(status(move || {
-                    if let Some(i) = store.focused() {
-                        i.state_text()
-                    } else if store.is_starting_selected_project() {
-                        "starting…".into()
-                    } else {
-                        "idle".into()
-                    }
-                }))
-        },
-    ));
-
-    column()
-        .gap(px(10.0))
-        .child(breadcrumb_row)
-        .child(hairline())
-}
-
-fn tag_pill(label: impl IntoReactive<SharedString>, fg: Hsla, bg: Hsla) -> View {
-    view()
-        .px(px(6.0))
-        .py(px(1.5))
-        .rounded(px(4.0))
-        .border_1()
-        .border_color(ink::line())
-        .bg(bg)
-        .child(
-            text(label)
-                .font_family(MONO)
-                .tabular_nums()
-                .text_size(px(10.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg),
-        )
 }
 
 #[cfg(test)]
@@ -773,69 +873,73 @@ fn workstream_mode_badge(ws: &WorkstreamDto, branches: &[BranchInfo]) -> (&'stat
     }
 }
 
-fn starter_card(
+const STARTERS: [(&str, &str, &str); 3] = [
+    (
+        "Map the codebase",
+        "Architecture, key modules and how to run the tests",
+        "Explore this repository and summarize its architecture, key modules, and how to run tests.",
+    ),
+    (
+        "Review work in progress",
+        "Working tree status and recent commits",
+        "Check git status and recent changes, and summarize what is currently in progress.",
+    ),
+    (
+        "Plan the next change",
+        "Scope a feature, refactor or fix before touching code",
+        "Help me plan my next feature or fix in this project. Ask me what I want to build first.",
+    ),
+];
+
+fn starter_row(
     store: Store,
-    title: &'static str,
+    title_text: &'static str,
     summary: &'static str,
     prompt: &'static str,
 ) -> View {
-    card()
-        .flex_1()
-        .min_w(px(0.0))
-        .p(px(12.0))
-        .gap(px(5.0))
+    row()
+        .px(px(12.0))
+        .py(px(10.0))
+        .gap(px(12.0))
         .cursor_pointer()
-        .hover(|s| s.border_color(ink::line_strong()).bg(ink::well()))
-        .active(|s| s.scale(0.99))
+        .hover(|s| s.bg(ink::hover()))
         .on_press(move || {
             store.draft.set(prompt.to_string());
             store.submit(false);
         })
         .child(
-            body(title)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ink::text()),
+            column()
+                .gap(px(2.0))
+                .flex_1()
+                .child(body(title_text).font_weight(FontWeight::MEDIUM))
+                .child(small(summary)),
         )
-        .child(small(summary).text_color(ink::muted()))
+        .child(caption("Send"))
 }
 
 fn project_launchpad(store: Store) -> View {
     let starting_banner = when(
         move || store.is_starting_selected_project(),
         move || {
-            card()
+            row()
                 .p(px(12.0))
-                .border_color(ink::accent_border())
+                .gap(px(8.0))
+                .rounded(px(R_MD))
                 .bg(ink::warn_wash())
-                .child(
-                    row()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded(px(3.0))
-                                .bg(ink::wait()),
-                        )
-                        .child(
-                            body("Starting Alan session for this project…")
-                                .font_weight(FontWeight::MEDIUM),
-                        )
-                        .child(view().flex_1())
-                        .child(caption("Your prompt will deliver automatically")),
-                )
+                .child(status_dot(8.0, ink::wait))
+                .child(body("Starting a session for this project…"))
+                .child(view().flex_1())
+                .child(caption("Your message will be sent when it is ready"))
         },
     );
 
     let is_missing = move || store.focused_project().is_some_and(|p| !p.path_exists());
-
     let active_ws_count = move || {
         store
             .focused_project()
             .map(|p| p.streams.iter().filter(|s| s.state != "archived").count())
             .unwrap_or(0)
     };
-
     let unread_count = move || {
         store
             .focused_project()
@@ -844,35 +948,9 @@ fn project_launchpad(store: Store) -> View {
     };
 
     let header = column()
-        .items_center()
-        .gap(px(8.0))
-        .pt(px(28.0))
-        .child(avatar::agent_avatar(
-            store
-                .focused_project()
-                .map(|p| format!("root:{}", p.display_name()))
-                .unwrap_or_else(|| "root:project".to_string()),
-            AvatarRole::Root,
-            move || {
-                if store.is_starting_selected_project() {
-                    "attaching".into()
-                } else {
-                    "idle".into()
-                }
-            },
-            36.0,
-        ))
-        .child(
-            text(move || {
-                store
-                    .focused_project()
-                    .map(|p| p.display_name())
-                    .unwrap_or_default()
-            })
-            .text_size(px(22.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ink::text()),
-        )
+        .gap(px(4.0))
+        .pt(px(24.0))
+        .child(display("New session"))
         .child(path(move || {
             store
                 .focused_project()
@@ -882,11 +960,11 @@ fn project_launchpad(store: Store) -> View {
 
     let missing_card = card()
         .p(px(16.0))
-        .gap(px(10.0))
+        .gap(px(12.0))
         .border_color(ink::danger())
-        .child(body("This folder no longer exists on disk.").font_weight(FontWeight::SEMIBOLD))
+        .child(title("This folder no longer exists"))
         .child(small(
-            "Remove it from your project list, or open another local folder to start working.",
+            "Remove it from your projects, or open another folder.",
         ))
         .child(
             row()
@@ -910,89 +988,57 @@ fn project_launchpad(store: Store) -> View {
                 )),
         );
 
+    let mut starters = card().overflow_hidden();
+    for (n, (t, summary, prompt)) in STARTERS.iter().enumerate() {
+        if n > 0 {
+            starters = starters.child(divider_h());
+        }
+        starters = starters.child(starter_row(store, t, summary, prompt));
+    }
+
     let ready_body = column()
         .gap(px(16.0))
-        .items_center()
-        .child(
-            small("Describe what you want Alan to do in this project, or pick a starting point.")
-                .text_color(ink::muted()),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(px(10.0))
-                .child(starter_card(
-                    store,
-                    "Understand codebase",
-                    "Summarize architecture, key modules, and test setup",
-                    "Explore this repository and summarize its architecture, key modules, and how to run tests.",
-                ))
-                .child(starter_card(
-                    store,
-                    "Review git changes",
-                    "Inspect working tree status and recent commits",
-                    "Check git status and recent changes, and summarize what is currently in progress.",
-                ))
-                .child(starter_card(
-                    store,
-                    "Plan next task",
-                    "Scope out a new feature, refactor, or bug fix",
-                    "Help me plan my next feature or fix in this project. Ask me what I want to build first.",
-                )),
-        )
         .child(when(
             move || active_ws_count() > 0 || unread_count() > 0,
             move || {
-                card()
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .bg(ink::well())
-                    .child(
-                        row()
-                            .gap(px(8.0))
-                            .items_center()
-                            .child(small(move || {
-                                let ws = active_ws_count();
-                                let unread = unread_count();
-                                match (ws, unread) {
-                                    (w, u) if w > 0 && u > 0 => {
-                                        format!("{w} workstreams · {u} unread updates")
-                                    }
-                                    (w, 0) => format!("{w} workstreams available"),
-                                    (_, u) => format!("{u} unread inbox updates"),
-                                }
-                            }))
-                            .child(view().flex_1())
-                            .child(when(
-                                move || active_ws_count() > 0,
-                                move || {
-                                    button_sized("Open Bay", Tone::Quiet, BtnSize::Xs, move || {
-                                        store.open_rack_bay();
-                                    })
-                                },
-                            ))
-                            .child(when(
-                                move || unread_count() > 0,
-                                move || {
-                                    button_sized("View Inbox", Tone::Plain, BtnSize::Xs, move || {
-                                        store.open_drawer(DrawerTab::Mnt);
-                                    })
-                                },
-                            )),
-                    )
+                row()
+                    .gap(px(8.0))
+                    .child(small(move || {
+                        let ws = active_ws_count();
+                        let unread = unread_count();
+                        let mut parts = Vec::new();
+                        if ws > 0 {
+                            parts
+                                .push(format!("{ws} workstream{}", if ws == 1 { "" } else { "s" }));
+                        }
+                        if unread > 0 {
+                            parts.push(format!("{unread} unread inbox updates"));
+                        }
+                        parts.join(" · ")
+                    }))
+                    .child(view().flex_1())
+                    .child(when(
+                        move || unread_count() > 0,
+                        move || {
+                            button_sized("Open Inbox", Tone::Quiet, BtnSize::Xs, move || {
+                                store.open_drawer(DrawerTab::Mnt);
+                            })
+                        },
+                    ))
             },
-        ));
+        ))
+        .child(section("Suggested"))
+        .child(starters);
 
     column()
-        .gap(px(18.0))
-        .child(starting_banner)
+        .gap(px(24.0))
         .child(header)
+        .child(starting_banner)
         .child(when(is_missing, move || missing_card.clone()))
         .child(when(move || !is_missing(), move || ready_body.clone()))
 }
 
-/// Inline Live Process Receipt Cards when child Agent Processes exist.
+/// Live child Agent Processes, one row each; click to focus.
 fn process_receipts(store: Store) -> View {
     let children = move || {
         store
@@ -1014,13 +1060,8 @@ fn process_receipts(store: Store) -> View {
         move || {
             column()
                 .gap(px(8.0))
-                .child(
-                    row()
-                        .child(section("Active Process Receipts"))
-                        .child(view().flex_1())
-                        .child(caption("Click a card to dive into /agent/<pid>")),
-                )
-                .child(each(
+                .child(section("Subagents"))
+                .child(card().overflow_hidden().child(each(
                     children,
                     |(fk, cur, p)| {
                         (
@@ -1030,7 +1071,7 @@ fn process_receipts(store: Store) -> View {
                             p.status.clone(),
                         )
                     },
-                    move |proc_item, _| {
+                    move |proc_item, idx| {
                         let (fk, cur, p) = proc_item.get();
                         let target = p.agent_path.clone();
                         let seed = p.agent_path.clone();
@@ -1038,55 +1079,42 @@ fn process_receipts(store: Store) -> View {
                         let p_status_badge = p.status.clone();
                         let iso = normalize_isolation_badge(&p.isolation);
                         let active = cur == p.agent_path;
-
-                        card()
-                            .p(px(10.0))
-                            .border_color(if active {
-                                ink::accent_border()
-                            } else {
-                                ink::line()
-                            })
-                            .bg(if active {
-                                ink::klein_wash()
-                            } else {
-                                ink::card()
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(ink::line_strong()))
-                            .on_press(move || {
-                                tactile::play(tactile::Click::Toggle);
-                                store.focus_agent(&fk, target.clone());
-                            })
+                        let title_text = if p.title.trim().is_empty() {
+                            "Process".to_string()
+                        } else {
+                            p.title.clone()
+                        };
+                        column()
+                            .gap(px(0.0))
+                            .child(when(move || idx.get() > 0, divider_h))
                             .child(
                                 row()
+                                    .px(px(12.0))
+                                    .h(px(40.0))
                                     .gap(px(10.0))
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        ink::accent_wash()
+                                    } else {
+                                        ink::clear()
+                                    })
+                                    .hover(|s| s.bg(ink::hover()))
+                                    .on_press(move || store.focus_agent(&fk, target.clone()))
                                     .child(avatar::agent_avatar(
                                         seed,
                                         AvatarRole::Worker,
                                         move || p_status.clone(),
-                                        22.0,
+                                        16.0,
                                     ))
-                                    .child(mono(format!("#{}", p.pid)))
-                                    .child(body(p.title).font_weight(FontWeight::MEDIUM))
-                                    .child(tag_pill(
-                                        iso.clone(),
-                                        if iso == "CoW" {
-                                            ink::klein()
-                                        } else {
-                                            ink::muted()
-                                        },
-                                        if iso == "CoW" {
-                                            ink::klein_wash()
-                                        } else {
-                                            ink::well()
-                                        },
-                                    ))
-                                    .child(status(move || p_status_badge.clone()))
+                                    .child(body(title_text).font_weight(FontWeight::MEDIUM))
+                                    .child(mono_small(format!("#{}", p.pid)))
+                                    .child(tag(iso))
                                     .child(view().flex_1())
-                                    .child(caption(if active { "focused" } else { "Dive in ▸" })),
+                                    .child(status(move || p_status_badge.clone()))
+                                    .child(caption(if active { "Viewing" } else { "Open" })),
                             )
                     },
-                ))
+                )))
         },
     ))
 }
@@ -1149,10 +1177,10 @@ fn notice_banner(store: Store) -> View {
                                 store
                                     .focused()
                                     .and_then(|i| i.snap.notice)
-                                    .map(|n| n.kind.to_uppercase())
+                                    .map(|n| n.kind)
                                     .unwrap_or_default()
                             })
-                            .text_size(px(10.5))
+                            .text_size(px(ts::CAPTION))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || {
                                 if is_error() {
@@ -1181,9 +1209,9 @@ fn plan(store: Store) -> View {
         move || !steps().is_empty(),
         move || {
             card()
-                .p(px(14.0))
+                .p(px(16.0))
                 .gap(px(6.0))
-                .child(small("Plan"))
+                .child(section("Plan"))
                 .child(each(
                     steps,
                     |s: &PlanStep| s.content.clone(),
@@ -1192,7 +1220,6 @@ fn plan(store: Store) -> View {
                             let s = step.get();
                             format!("{}  {}", plan_glyph(&s.status), s.content)
                         })
-                        .text_size(px(13.0))
                     },
                 ))
         },
@@ -1218,7 +1245,7 @@ fn transcript(store: Store) -> View {
         .gap(px(18.0))
         .child(when(
             move || messages().is_empty() && store.focused().is_some_and(|i| i.live.is_empty()),
-            || small("Nothing here yet. Whatever you send also appears in the terminal."),
+            || small("No messages yet."),
         ))
         .child(each(
             messages,
@@ -1257,18 +1284,17 @@ fn message_row(message: Message) -> View {
             view()
                 .max_w(px(560.0))
                 .px(px(14.0))
-                .py(px(9.0))
-                .rounded(px(12.0))
-                .bg(ink::well())
-                .border_1()
-                .border_color(ink::line())
+                .py(px(8.0))
+                .rounded(px(R_MD + 2.0))
+                .bg(ink::select())
                 .child(
                     text(if role == Role::Command {
                         format!("! {}", message.text)
                     } else {
                         message.text
                     })
-                    .text_size(px(14.0))
+                    .text_size(px(ts::BODY))
+                    .line_height(px(19.0))
                     .text_color(ink::text())
                     .selectable(true),
                 ),
@@ -1368,9 +1394,9 @@ fn actions(store: Store) -> View {
                     let running = g.items.iter().filter(|a| a.running()).count();
                     let label = if is_ro {
                         format!(
-                            "Action Summary · {} read-only {}",
+                            "Read {} {}",
                             g.items.len(),
-                            if g.items.len() == 1 { "step" } else { "steps" }
+                            if g.items.len() == 1 { "item" } else { "items" }
                         )
                     } else if running > 0 {
                         format!("{} actions · {running} running", g.items.len())
@@ -1400,7 +1426,6 @@ fn actions(store: Store) -> View {
                                 .gap(px(6.0))
                                 .cursor_pointer()
                                 .on_press(move || {
-                                    tactile::play(tactile::Click::Toggle);
                                     expanded_group.update(|cur| {
                                         *cur = if cur.as_deref() == Some(toggle_gid.as_str()) {
                                             None
@@ -1428,7 +1453,9 @@ fn actions(store: Store) -> View {
                                 inner = inner.child(
                                     row()
                                         .gap(px(8.0))
-                                        .child(mono(format!("{glyph} {}", a.title)))
+                                        .child(
+                                            mono_small(format!("{glyph} {}", a.title)).truncate(),
+                                        )
                                         .child(view().flex_1())
                                         .child(caption(a.status.clone())),
                                 );
@@ -1554,7 +1581,11 @@ struct HandoffReceiptData {
 }
 
 fn build_handoff_receipt(i: &Instance) -> Option<HandoffReceiptData> {
-    if i.snap.activity == Activity::Running || !i.live.is_empty() || !has_completed_work(i) {
+    if i.snap.activity == Activity::Running
+        || !i.live.is_empty()
+        || user_messages(i) == 0
+        || !has_completed_work(i)
+    {
         return None;
     }
     let primary_branch = i
@@ -1636,46 +1667,28 @@ fn handoff_receipt(store: Store) -> View {
             };
             let status_label = match activity {
                 Activity::Paused => "Paused",
-                _ => "Handoff",
+                _ => "Done",
             };
 
-            let mut receipt = card()
-                .p(px(14.0))
-                .gap(px(10.0))
-                .border_color(ink::line_strong())
-                .child(
-                    row()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded(px(3.0))
-                                .bg(status_led_color),
-                        )
-                        .child(section(status_label))
-                        .child(body(verdict).font_weight(FontWeight::MEDIUM).flex_1()),
-                );
+            let mut receipt = card().p(px(16.0)).gap(px(12.0)).child(
+                row()
+                    .gap(px(8.0))
+                    .items_start()
+                    .child(status_dot(8.0, move || status_led_color).mt(px(6.0)))
+                    .child(
+                        column()
+                            .gap(px(2.0))
+                            .flex_1()
+                            .child(caption(status_label))
+                            .child(body(verdict).font_weight(FontWeight::MEDIUM)),
+                    ),
+            );
 
             if !proofs.is_empty() {
                 let mut proof_row = row().gap(px(6.0));
                 for p in proofs {
-                    proof_row = proof_row.child(
-                        view()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(ink::run_border())
-                            .bg(ink::run_wash())
-                            .child(
-                                text(format!("✓ {p}"))
-                                    .font_family(MONO)
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ink::run()),
-                            ),
-                    );
+                    proof_row =
+                        proof_row.child(tag_toned(format!("✓ {p}"), ink::run(), ink::run_wash()));
                 }
                 receipt = receipt.child(proof_row);
             }
@@ -1683,17 +1696,12 @@ fn handoff_receipt(store: Store) -> View {
             // Topology-agnostic Delivery Anchor
             let anchor = match &branch {
                 Some(b) => {
-                    let mut anchor_row =
-                        row()
-                            .gap(px(8.0))
-                            .child(caption("Delivery"))
-                            .child(tag_pill(
-                                format!("branch: {}", b.name),
-                                ink::text(),
-                                ink::well(),
-                            ));
+                    let mut anchor_row = row()
+                        .gap(px(8.0))
+                        .child(caption("Delivered to"))
+                        .child(mono_small(b.name.clone()).text_color(ink::text()));
                     if let Some(base) = &b.base {
-                        anchor_row = anchor_row.child(caption(format!("base: {base}")));
+                        anchor_row = anchor_row.child(caption(format!("from {base}")));
                     }
                     if let Some(ws_ref) = &b.workspace_ref {
                         anchor_row = anchor_row.child(path(ws_ref.clone()));
@@ -1704,41 +1712,36 @@ fn handoff_receipt(store: Store) -> View {
                     }
                     if let Some(bk) = b.backing_kind {
                         let (label, is_fb) = crate::changes_view::backing_display(Some(bk));
-                        anchor_row = anchor_row.child(tag_pill(
-                            label,
-                            if is_fb { ink::wait() } else { ink::klein() },
-                            if is_fb {
-                                ink::warn_wash()
-                            } else {
-                                ink::klein_wash()
-                            },
-                        ));
+                        anchor_row = anchor_row.child(if is_fb {
+                            tag_toned(label, ink::wait(), ink::warn_wash())
+                        } else {
+                            tag(label)
+                        });
                     }
                     anchor_row
                 }
                 None => row()
                     .gap(px(8.0))
-                    .child(caption("Delivery"))
-                    .child(small("Direct workspace · changes apply in-place")),
+                    .child(caption("Delivered to"))
+                    .child(small("Workspace (in place)")),
             };
             receipt = receipt.child(anchor);
 
             // Tabular Machine Telemetry Footer Strip
             if !cells.is_empty() || !commands.is_empty() {
                 let mut strip = row()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(ink::line())
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(R_SM))
                     .bg(ink::well())
-                    .gap(px(14.0));
+                    .gap(px(16.0))
+                    .flex_wrap();
                 for (k, v) in cells {
                     strip = strip.child(
                         row()
                             .gap(px(4.0))
                             .child(caption(k))
-                            .child(mono(v).font_weight(FontWeight::MEDIUM)),
+                            .child(mono_small(v).text_color(ink::text())),
                     );
                 }
                 strip = strip.child(view().flex_1());
@@ -1766,15 +1769,12 @@ fn handoff_receipt(store: Store) -> View {
                     move || commands_open.get(),
                     move || {
                         let mut box_col = column()
-                            .p(px(10.0))
+                            .p(px(12.0))
                             .gap(px(4.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(ink::line())
-                            .bg(ink::well())
-                            .shadow(sunken());
+                            .rounded(px(R_SM))
+                            .bg(ink::well());
                         for cmd in &cmd_list {
-                            box_col = box_col.child(mono(format!("$ {cmd}")));
+                            box_col = box_col.child(mono_small(format!("$ {cmd}")));
                         }
                         box_col
                     },
@@ -1806,7 +1806,7 @@ fn handoff_receipt(store: Store) -> View {
                             row()
                                 .gap(px(4.0))
                                 .child(button_sized(
-                                    "Rewind -1 turn (context only)",
+                                    "Rewind last turn (context only)",
                                     Tone::Danger,
                                     BtnSize::Xs,
                                     move || {
@@ -1877,27 +1877,13 @@ fn decision(store: Store, attention: Attention) -> View {
     let mut head = column()
         .gap(px(4.0))
         .child(
-            row()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .rounded(px(4.0))
-                        .bg(ink::klein()),
-                )
-                .child(
-                    text("Waiting for you")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ink::klein()),
-                ),
+            row().gap(px(6.0)).child(status_dot(8.0, ink::wait)).child(
+                small("Needs you")
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ink::wait()),
+            ),
         )
-        .child(
-            body(request.title.clone())
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD),
-        );
+        .child(title(request.title.clone()));
     if let Some(detail) = &request.detail {
         head = head.child(body(detail.clone()).text_color(ink::muted()));
     }
@@ -1917,19 +1903,18 @@ fn decision(store: Store, attention: Attention) -> View {
         move || {
             let mut d = column().gap(px(4.0));
             if let Some(reason) = &reason {
-                d = d.child(small(format!("Why · {reason}")));
+                d = d.child(small(format!("Why: {reason}")));
             }
             if let Some(capability) = &capability {
-                d = d.child(small(format!("Capability · {capability}")));
+                d = d.child(small(format!("Capability: {capability}")));
             }
             let inner = d
-                .child(small(format!("Kind · {raw_kind}")))
+                .child(small(format!("Kind: {raw_kind}")))
                 .child(path(source.clone()));
             let well = column()
-                .p(px(10.0))
-                .rounded(px(8.0))
+                .p(px(12.0))
+                .rounded(px(R_SM))
                 .bg(ink::well())
-                .shadow(sunken())
                 .child(tactile::stagger_content(inner, 60.0, 120.0));
             tactile::reveal(well, 0.0, -6.0, None, tactile::EXPAND_MS, true)
         },
@@ -1939,7 +1924,7 @@ fn decision(store: Store, attention: Attention) -> View {
     if !request.answerable_here() {
         choices = choices
             .child(small(
-                "This form has several fields — answer it in the terminal.",
+                "This form has several fields. Answer it in the terminal.",
             ))
             .child(view().flex_1())
             .child(button("Open in terminal", Tone::Plain, move || {
@@ -1991,11 +1976,10 @@ fn decision(store: Store, attention: Attention) -> View {
                     .h(px(28.0))
                     .px(px(10.0))
                     .justify_center()
-                    .rounded(px(8.0))
+                    .rounded(px(R_SM))
                     .border_1()
                     .border_color(ink::line_strong())
                     .bg(ink::card())
-                    .shadow(sunken())
                     .child(answer_input),
             )
             .child(button("Answer", Tone::Primary, move || {
@@ -2005,7 +1989,7 @@ fn decision(store: Store, attention: Attention) -> View {
     }
 
     let decision_card = card()
-        .border_color(hex_klein_line())
+        .border_color(ink::wait())
         .p(px(16.0))
         .gap(px(12.0))
         .child(row().items_start().child(head.flex_1()).child(button(
@@ -2031,10 +2015,6 @@ fn decision(store: Store, attention: Attention) -> View {
         .child(details)
         .child(choices);
     tactile::reveal(decision_card, 0.0, 10.0, Some(0.98), tactile::CARD_MS, true)
-}
-
-fn hex_klein_line() -> Hsla {
-    ink::accent_border()
 }
 
 pub fn decode_file_url(uri: &str) -> Option<PathBuf> {
@@ -2074,15 +2054,10 @@ pub fn decode_file_url(uri: &str) -> Option<PathBuf> {
 }
 
 fn handle_dropped_files(store: Store, uris: &[String]) {
-    let mut added = 0usize;
     for uri in uris {
         if let Some(path) = decode_file_url(uri) {
             store.add_mount_chip(path, false);
-            added += 1;
         }
-    }
-    if added > 0 {
-        tactile::play(tactile::Click::Confirm);
     }
 }
 
@@ -2096,22 +2071,22 @@ struct SlashCommandHint {
 const SLASH_COMMANDS: &[SlashCommandHint] = &[
     SlashCommandHint {
         command: "/mount",
-        description: "Attach host directory as RO mount chip",
+        description: "Mount a host folder (read-only by default)",
         hint: "⌘⇧M",
     },
     SlashCommandHint {
         command: "/tape",
-        description: "Switch to Execution Tape & checkpoints",
+        description: "Show the tape and checkpoints",
         hint: "⌘T",
     },
     SlashCommandHint {
         command: "/diff",
-        description: "Switch to full-width Changes diff",
+        description: "Show changes",
         hint: "⌘D",
     },
     SlashCommandHint {
         command: "/attach",
-        description: "Copy alan attach command for terminal",
+        description: "Copy the terminal attach command",
         hint: "⌘⇧C",
     },
     SlashCommandHint {
@@ -2264,6 +2239,80 @@ fn active_posture_label(raw: &str, is_tty: bool) -> String {
     }
 }
 
+fn usage_readout(i: &Instance) -> Option<String> {
+    let u = i.snap.usage.as_ref()?;
+    let mut parts = Vec::new();
+    if u.context_window > 0 {
+        let pct = (u.context_tokens as f64 / u.context_window as f64 * 100.0).round();
+        parts.push(format!("ctx {pct:.0}%"));
+    }
+    if u.session_tokens > 0 {
+        parts.push(format!("{} tok", compact_tokens(u.session_tokens)));
+    }
+    if let Some(cost) = u.session_cost_usd {
+        parts.push(compact_cost(cost));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn mount_chip_view(
+    store: Store,
+    chip: MountChip,
+    active_chip_path: Signal<Option<PathBuf>>,
+) -> View {
+    let toggle_path = chip.path.clone();
+    let remove_path = chip.path.clone();
+    let (mode_fg, mode_bg) = if chip.read_write {
+        (ink::wait(), ink::warn_wash())
+    } else {
+        (ink::muted(), ink::select())
+    };
+    row()
+        .gap(px(6.0))
+        .h(px(24.0))
+        .pl(px(8.0))
+        .pr(px(4.0))
+        .rounded(px(R_SM))
+        .border_1()
+        .border_color(ink::line())
+        .bg(ink::well())
+        .child(
+            row()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .on_press(move || {
+                    active_chip_path.set(Some(toggle_path.clone()));
+                    store.toggle_mount_chip_rw(&toggle_path);
+                })
+                .child(mono_small(chip.display_name()).text_color(ink::text()))
+                .child(tag_toned(chip.mode_label(), mode_fg, mode_bg)),
+        )
+        .child(
+            view()
+                .w(px(18.0))
+                .h(px(18.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(ink::hover()))
+                .on_press(move || store.remove_mount_chip(&remove_path))
+                .child(caption("✕")),
+        )
+}
+
+fn popover_row(label: impl IntoReactive<SharedString>) -> View {
+    row()
+        .px(px(8.0))
+        .h(px(28.0))
+        .rounded(px(R_SM))
+        .gap(px(8.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(ink::hover()))
+        .child(small(label).text_color(ink::text()))
+}
+
 fn composer(store: Store) -> View {
     let draft_parts = use_part::<InputParts>(ids::COMPOSER_DRAFT);
     let submit_parts = use_part::<ButtonParts>(ids::COMPOSER_SUBMIT);
@@ -2274,6 +2323,7 @@ fn composer(store: Store) -> View {
         .map_or_else(element_ref, InputParts::input_ref);
     let active_chip_path = signal::<Option<PathBuf>>(None);
     let last_target_key = signal::<Option<String>>(None);
+    let posture_open = signal(false);
 
     effect(move || {
         let cur_key = store
@@ -2283,6 +2333,7 @@ fn composer(store: Store) -> View {
         let changed = last_target_key.with_untracked(|prev| *prev != cur_key);
         if changed {
             last_target_key.set(cur_key);
+            posture_open.set(false);
             if !modal_or_substage_active(store) {
                 input_ref.focus();
             }
@@ -2343,120 +2394,58 @@ fn composer(store: Store) -> View {
                 });
             if let Some(path) = target {
                 store.toggle_mount_chip_rw(&path);
-                tactile::play(tactile::Click::Toggle);
             }
         },
     );
 
     // Escape cascade is unified globally through `AgentLayerStack` (`crate::handle_escape`).
 
-    let mount_bar = row()
-        .gap(px(6.0))
-        .child(each(
-            move || store.mount_chips.get(),
-            |c: &MountChip| (c.path.clone(), c.read_write),
-            move |item, _| {
-                let chip = item.get();
-                let toggle_path = chip.path.clone();
-                let remove_path = chip.path.clone();
-                let mode_color = if chip.read_write {
-                    ink::wait()
-                } else {
-                    ink::klein()
-                };
-                let mode_bg = if chip.read_write {
-                    ink::warn_wash()
-                } else {
-                    ink::klein_wash()
-                };
-                row()
-                    .gap(px(5.0))
-                    .pl(px(7.0))
-                    .pr(px(4.0))
-                    .py(px(2.5))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(ink::line())
-                    .bg(ink::well())
-                    .child(
-                        row()
-                            .gap(px(5.0))
-                            .cursor_pointer()
-                            .on_press(move || {
-                                active_chip_path.set(Some(toggle_path.clone()));
-                                store.toggle_mount_chip_rw(&toggle_path);
-                                tactile::play(tactile::Click::Toggle);
-                            })
-                            .child(mono(chip.display_name()))
-                            .child(
-                                view()
-                                    .px(px(4.5))
-                                    .py(px(0.5))
-                                    .rounded(px(3.0))
-                                    .bg(mode_bg)
-                                    .child(
-                                        text(chip.mode_label())
-                                            .font_family(MONO)
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(mode_color),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ink::hover()))
-                            .on_press(move || {
-                                store.remove_mount_chip(&remove_path);
-                            })
-                            .child(caption("×")),
-                    )
-            },
-        ))
-        .child(button_sized(
-            "+ Mount (⌘⇧M)",
-            Tone::Quiet,
-            BtnSize::Xs,
-            move || {
-                store.open_mount_picker();
-            },
-        ))
-        .child(view().flex_1())
-        .child(when(
-            move || !store.mount_chips.with(Vec::is_empty),
-            || caption("click or Tab toggles RO/RW · drop folder"),
-        ));
+    let chips_row = when(
+        move || !store.mount_chips.with(Vec::is_empty),
+        move || {
+            row()
+                .gap(px(6.0))
+                .flex_wrap()
+                .child(each(
+                    move || store.mount_chips.get(),
+                    |c: &MountChip| (c.path.clone(), c.read_write),
+                    move |item, _| mount_chip_view(store, item.get(), active_chip_path),
+                ))
+                .child(view().flex_1())
+                .child(caption("Click or Tab to switch RO/RW"))
+        },
+    );
 
     let slash_hints = move || matching_slash_commands(&store.draft.get());
     let slash_popover = when(
         move || !slash_hints().is_empty(),
         move || {
-            card().p(px(6.0)).gap(px(2.0)).child(each(
-                slash_hints,
-                |h: &&SlashCommandHint| h.command,
-                move |item, _| {
-                    let h = item.get();
-                    let cmd = h.command;
-                    row()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .gap(px(8.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(ink::hover()))
-                        .on_press(move || {
-                            run_local_slash_command(store, cmd);
-                        })
-                        .child(mono(h.command).text_color(ink::klein()))
-                        .child(small(h.description))
-                        .child(view().flex_1())
-                        .child(kbd(h.hint))
-                },
-            ))
+            card()
+                .p(px(4.0))
+                .gap(px(2.0))
+                .shadow(floating())
+                .child(each(
+                    slash_hints,
+                    |h: &&SlashCommandHint| h.command,
+                    move |item, _| {
+                        let h = item.get();
+                        let cmd = h.command;
+                        row()
+                            .px(px(8.0))
+                            .h(px(28.0))
+                            .rounded(px(R_SM))
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ink::hover()))
+                            .on_press(move || {
+                                run_local_slash_command(store, cmd);
+                            })
+                            .child(mono(h.command))
+                            .child(small(h.description))
+                            .child(view().flex_1())
+                            .child(kbd(h.hint))
+                    },
+                ))
         },
     );
 
@@ -2479,30 +2468,73 @@ fn composer(store: Store) -> View {
     let mention_popover = when(
         move || !at_mentions().is_empty(),
         move || {
-            card().p(px(6.0)).gap(px(2.0)).child(each(
-                at_mentions,
-                |(rel, kind): &(String, &'static str)| (rel.clone(), *kind),
-                move |item, _| {
-                    let (rel, kind) = item.get();
-                    let insert_rel = rel.clone();
-                    row()
+            card()
+                .p(px(4.0))
+                .gap(px(2.0))
+                .shadow(floating())
+                .child(each(
+                    at_mentions,
+                    |(rel, kind): &(String, &'static str)| (rel.clone(), *kind),
+                    move |item, _| {
+                        let (rel, kind) = item.get();
+                        let insert_rel = rel.clone();
+                        row()
+                            .px(px(8.0))
+                            .h(px(28.0))
+                            .rounded(px(R_SM))
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ink::hover()))
+                            .on_press(move || {
+                                store.draft.update(|d| {
+                                    *d = replace_active_at_mention(d, &insert_rel);
+                                });
+                                input_ref.focus();
+                            })
+                            .child(mono(format!("@{rel}")))
+                            .child(view().flex_1())
+                            .child(caption(kind))
+                    },
+                ))
+        },
+    );
+
+    let posture_popover = when(
+        move || posture_open.get() && store.focused().is_none(),
+        move || {
+            let mut menu = card()
+                .p(px(4.0))
+                .gap(px(2.0))
+                .w(px(320.0))
+                .shadow(floating())
+                .child(
+                    view()
                         .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .gap(px(8.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(ink::hover()))
-                        .on_press(move || {
-                            store.draft.update(|d| {
-                                *d = replace_active_at_mention(d, &insert_rel);
-                            });
-                            input_ref.focus();
+                        .py(px(6.0))
+                        .child(caption("Trust posture for the next session")),
+                );
+            for (posture, summary) in [
+                (Posture::Governed, "Asks before effects outside the sandbox"),
+                (Posture::Smart, "Lets a reviewer approve routine effects"),
+                (Posture::Trusted, "Runs without approval prompts"),
+            ] {
+                menu = menu.child(
+                    popover_row(format!("{} — {summary}", posture.label()))
+                        .bg(move || {
+                            if store.default_posture.get() == posture {
+                                ink::select()
+                            } else {
+                                ink::clear()
+                            }
                         })
-                        .child(mono(format!("@{rel}")))
-                        .child(view().flex_1())
-                        .child(caption(kind))
-                },
-            ))
+                        .on_press(move || {
+                            store.default_posture.set(posture);
+                            store.persist_prefs();
+                            posture_open.set(false);
+                        }),
+                );
+            }
+            menu
         },
     );
 
@@ -2512,8 +2544,20 @@ fn composer(store: Store) -> View {
             .auto_focus(true)
             .multiline(true)
             .submit_behavior(SubmitBehavior::Submit)
-            .placeholder("Ask Alan about this project… (! command, @ file, / slash)")
-            .caret_color(ink::klein())
+            .text_size(px(ts::BODY))
+            .placeholder(move || {
+                if store
+                    .focused()
+                    .is_some_and(|i| i.snap.activity == Activity::Running)
+                {
+                    "Queue a follow-up, or ⌘↩ to steer the current run"
+                } else if store.focused().is_some_and(|i| i.is_scratchpad()) {
+                    "Ask anything"
+                } else {
+                    "Message Alan · ! runs a command · @ adds context · / for commands"
+                }
+            })
+            .caret_color(ink::accent())
             .value(move || store.draft.get())
             .on_submit(move |_: &str| submit_action());
         if let Some(p) = &draft_parts {
@@ -2524,198 +2568,150 @@ fn composer(store: Store) -> View {
         }
     };
 
+    let posture_control = move || {
+        if let Some(i) = store.focused() {
+            let label = active_posture_label(&i.posture, i.is_tty());
+            tag(label)
+        } else {
+            button_sized(
+                move || format!("{} ▾", store.default_posture.get().label()),
+                Tone::Quiet,
+                BtnSize::Xs,
+                move || posture_open.update(|o| *o = !*o),
+            )
+        }
+    };
+
+    let action_buttons = {
+        let submit_parts = submit_parts.clone();
+        let steer_parts = steer_parts.clone();
+        let interrupt_parts = interrupt_parts.clone();
+        move || {
+            if running() {
+                let queue_btn = if let Some(p) = &submit_parts {
+                    p.bind_trigger(button_sized_view("Queue", Tone::Plain, BtnSize::Xs))
+                } else {
+                    button_sized("Queue", Tone::Plain, BtnSize::Xs, submit_action)
+                };
+                let steer_btn = if let Some(p) = &steer_parts {
+                    p.bind_trigger(button_sized_view("Steer", Tone::Plain, BtnSize::Xs))
+                } else {
+                    button_sized("Steer", Tone::Plain, BtnSize::Xs, move || {
+                        store.submit(true);
+                    })
+                };
+                let stop_btn = if let Some(p) = &interrupt_parts {
+                    p.bind_trigger(button_sized_view("Stop", Tone::Danger, BtnSize::Xs))
+                } else {
+                    button_sized("Stop", Tone::Danger, BtnSize::Xs, move || store.interrupt())
+                };
+                row()
+                    .gap(px(6.0))
+                    .child(queue_btn)
+                    .child(steer_btn)
+                    .child(stop_btn)
+            } else {
+                let send_btn = if let Some(p) = &submit_parts {
+                    p.bind_trigger(button_sized_view("Send", Tone::Primary, BtnSize::Xs))
+                } else {
+                    button_sized("Send", Tone::Primary, BtnSize::Xs, submit_action)
+                };
+                row().child(send_btn)
+            }
+        }
+    };
+
+    let hints = move || {
+        if running() {
+            row()
+                .gap(px(10.0))
+                .child(shortcut_hint("queue", "↩"))
+                .child(shortcut_hint("steer", "⌘↩"))
+                .child(shortcut_hint("stop", "Esc"))
+        } else {
+            row()
+                .gap(px(10.0))
+                .child(shortcut_hint("send", "↩"))
+                .child(shortcut_hint("newline", "⇧↩"))
+        }
+    };
+
     column()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(slash_popover)
         .child(mention_popover)
+        .child(posture_popover)
         .child(
-            view()
-                .flex()
-                .flex_col()
-                .gap(px(7.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(8.0))
+            column()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .pt(px(10.0))
+                .pb(px(8.0))
+                .rounded(px(R_MD + 2.0))
                 .border_1()
                 .border_color(ink::line_strong())
                 .bg(ink::card())
-                .shadow(floating())
+                .shadow(lifted())
                 .on_file_drop(move |ev: &FileDropEvent| {
                     handle_dropped_files(store, &ev.uris);
                 })
-                .child(mount_bar)
-                .child(hairline())
+                .child(chips_row)
                 .child(
                     row()
                         .gap(px(8.0))
-                        .items_center()
+                        .items_start()
                         .child(when(is_cmd, || {
-                            view()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(ink::accent_border())
-                                .bg(ink::klein_wash())
-                                .child(
-                                    text("CMD")
-                                        .font_family(MONO)
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(ink::klein()),
-                                )
+                            tag_toned("CMD", ink::accent(), ink::accent_wash())
                         }))
                         .child(view().flex_1().min_w(px(0.0)).child(draft_input)),
                 )
-                .child(hairline())
                 .child(
                     row()
                         .gap(px(6.0))
-                        .items_center()
-                        .child(when(
-                            move || store.focused().is_some(),
+                        .child(button_sized("Mount", Tone::Quiet, BtnSize::Xs, move || {
+                            store.open_mount_picker();
+                        }))
+                        .child(view().child(each(
                             move || {
-                                tag_pill(
-                                    move || {
-                                        let Some(i) = store.focused() else {
-                                            return String::new();
-                                        };
-                                        format!(
-                                            "Mode: {}",
-                                            active_posture_label(&i.posture, i.is_tty())
-                                        )
-                                    },
-                                    ink::muted(),
-                                    ink::well(),
-                                )
+                                vec![(
+                                    store.focused().map(|i| (i.posture.clone(), i.is_tty())),
+                                    store.default_posture.get().label(),
+                                )]
                             },
-                        ))
-                        .child(when(
-                            move || store.focused().is_none(),
-                            move || {
-                                button_sized(
-                                    move || {
-                                        format!("Mode: {}", store.default_posture.get().label())
-                                    },
-                                    Tone::Quiet,
-                                    BtnSize::Xs,
-                                    move || {
-                                        let next = match store.default_posture.get_untracked() {
-                                            Posture::Governed => Posture::Smart,
-                                            Posture::Smart => Posture::Trusted,
-                                            Posture::Trusted => Posture::Governed,
-                                        };
-                                        store.default_posture.set(next);
-                                        store.persist_prefs();
-                                        tactile::play(tactile::Click::Toggle);
-                                    },
-                                )
-                            },
-                        ))
+                            Clone::clone,
+                            move |_, _| posture_control(),
+                        )))
                         .child(when(
                             move || store.focused().is_some_and(|i| i.snap.queue_pending > 0),
                             move || {
                                 caption(move || {
                                     let q =
                                         store.focused().map(|i| i.snap.queue_pending).unwrap_or(0);
-                                    format!("· {q} queued")
+                                    format!("{q} queued")
                                 })
                             },
                         ))
                         .child(view().flex_1())
                         .child(
-                            caption(move || {
-                                if running() {
-                                    "↩ queue · ⌘↩ steer · Esc stop"
-                                } else if is_cmd() {
-                                    "CMD governed shell · ↩ run"
-                                } else {
-                                    "↩ send · ⇧↩ newline"
-                                }
+                            mono_small(move || {
+                                store
+                                    .focused()
+                                    .as_ref()
+                                    .and_then(usage_readout)
+                                    .unwrap_or_default()
                             })
-                            .tabular_nums(),
+                            .text_color(ink::faint()),
                         )
-                        .child(when(running, {
-                            let submit_parts = submit_parts.clone();
-                            let steer_parts = steer_parts.clone();
-                            let interrupt_parts = interrupt_parts.clone();
-                            move || {
-                                let queue_btn = if let Some(p) = &submit_parts {
-                                    p.bind_trigger(button_sized_view(
-                                        "Queue",
-                                        Tone::Plain,
-                                        BtnSize::Sm,
-                                    ))
-                                } else {
-                                    button_sized("Queue", Tone::Plain, BtnSize::Sm, move || {
-                                        submit_action();
-                                    })
-                                };
-                                let steer_btn = if let Some(p) = &steer_parts {
-                                    p.bind_trigger(button_sized_view(
-                                        "Steer",
-                                        Tone::Plain,
-                                        BtnSize::Sm,
-                                    ))
-                                } else {
-                                    button_sized("Steer", Tone::Plain, BtnSize::Sm, move || {
-                                        store.submit(true);
-                                    })
-                                };
-                                let stop_btn = if let Some(p) = &interrupt_parts {
-                                    p.bind_trigger(button_sized_view(
-                                        "Stop (Esc)",
-                                        Tone::Danger,
-                                        BtnSize::Sm,
-                                    ))
-                                } else {
-                                    button_sized(
-                                        "Stop (Esc)",
-                                        Tone::Danger,
-                                        BtnSize::Sm,
-                                        move || {
-                                            store.interrupt();
-                                        },
-                                    )
-                                };
-                                row()
-                                    .gap(px(6.0))
-                                    .child(queue_btn)
-                                    .child(steer_btn.gap(px(5.0)).child(
-                                        hardware::transport_symbol(
-                                            TransportKind::Play,
-                                            ink::klein(),
-                                            8.5,
-                                        ),
-                                    ))
-                                    .child(stop_btn.gap(px(5.0)).child(hardware::transport_symbol(
-                                        TransportKind::Stop,
-                                        ink::danger(),
-                                        9.0,
-                                    )))
-                            }
-                        }))
-                        .child(when(move || !running(), {
-                            let submit_parts = submit_parts.clone();
-                            move || {
-                                let send_btn = if let Some(p) = &submit_parts {
-                                    p.bind_trigger(button_sized_view(
-                                        "Send",
-                                        Tone::Primary,
-                                        BtnSize::Sm,
-                                    ))
-                                } else {
-                                    button_sized("Send", Tone::Primary, BtnSize::Sm, move || {
-                                        submit_action();
-                                    })
-                                };
-                                send_btn.gap(px(5.0)).child(hardware::transport_symbol(
-                                    TransportKind::Send,
-                                    primary_fg(),
-                                    9.5,
-                                ))
-                            }
-                        })),
+                        .child(view().child(each(
+                            move || vec![running()],
+                            |r: &bool| *r,
+                            move |_, _| hints(),
+                        )))
+                        .child(view().child(each(
+                            move || vec![running()],
+                            |r: &bool| *r,
+                            move |_, _| action_buttons(),
+                        ))),
                 ),
         )
 }
@@ -2954,6 +2950,10 @@ mod tests {
                 ..Default::default()
             };
             snap.messages.push(Message {
+                role: Role::User,
+                text: "go".into(),
+            });
+            snap.messages.push(Message {
                 role: Role::Assistant,
                 text: verdict.into(),
             });
@@ -3101,15 +3101,60 @@ mod tests {
         assert!(is_empty_live_session(&inst));
         assert_eq!(build_handoff_receipt(&inst), None);
 
+        // Boot-time work (a turn, a read action) without a user message is not a handoff.
         inst.snap.telemetry.turns = Some(1);
+        inst.snap.actions.push(ActionReceipt {
+            id: "a0".into(),
+            name: "read_file".into(),
+            status: "ok".into(),
+            title: "read AGENTS.md".into(),
+            command: None,
+            in_current_turn: true,
+        });
+        assert!(is_empty_live_session(&inst));
+        assert_eq!(build_handoff_receipt(&inst), None);
+
+        inst.snap.messages.push(Message {
+            role: Role::User,
+            text: "Say hello".into(),
+        });
+        assert!(!is_empty_live_session(&inst));
         assert!(build_handoff_receipt(&inst).is_some());
 
         inst.snap.telemetry.turns = None;
+        inst.snap.actions.clear();
         inst.snap.messages.push(Message {
             role: Role::Assistant,
             text: "Hello!".into(),
         });
-        assert!(!is_empty_live_session(&inst));
         assert!(build_handoff_receipt(&inst).is_some());
+    }
+
+    #[test]
+    fn activity_rows_cover_projects_and_unbound_sessions_with_shared_status() {
+        use crate::cli_bridge::ProjectCountsDto;
+
+        let tmp = std::env::temp_dir();
+        let project = ProjectRecordDto {
+            project_key: "p1".into(),
+            canonical_root_path: tmp.clone(),
+            grant_ref: None,
+            counts: ProjectCountsDto::default(),
+            active_non_archived: 0,
+            unread_inbox_count: 3,
+            streams: Vec::new(),
+        };
+        let rows = build_activity_rows(std::slice::from_ref(&project), &[], |_| false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target, ActivityTarget::Project("p1".into()));
+        assert_eq!(rows[0].status, "idle");
+        assert_eq!(rows[0].activity, "3 unread inbox updates");
+        assert_eq!(rows[0].tokens, None);
+
+        let starting = build_activity_rows(std::slice::from_ref(&project), &[], |_| true);
+        assert_eq!(starting[0].status, "starting");
+
+        let summary = activity_summary(&rows);
+        assert_eq!(summary, "1 workspace");
     }
 }
