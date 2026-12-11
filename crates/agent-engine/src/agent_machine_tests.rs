@@ -1,7 +1,7 @@
 use super::*;
 use crate::rollout::{
     AgentMachineMeta, CheckpointRecord, CompactedItem, EffectRecord, EffectStatus, EventRecord,
-    MessageRecord, RolloutItem, RolloutRecorder,
+    MessageRecord, RolloutItem, RolloutMessageRole, RolloutRecorder,
 };
 use crate::tape::{ContentPart, ToolResponse};
 use alan_agent_protocol::{

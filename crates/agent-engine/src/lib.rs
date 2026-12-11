@@ -72,7 +72,7 @@ pub use request_controls::{
 };
 pub use rollout::{
     AgentMachineMeta, CheckpointRecord, EffectRecord, EffectStatus, EventRecord, MessageRecord,
-    RolloutItem, RolloutRecorder, ToolCallRecord, process_storage_key,
+    RolloutItem, RolloutMessageRole, RolloutRecorder, ToolCallRecord, process_storage_key,
 };
 pub use runtime::{
     AgentConfig, AgentProcessConfig, ArenaBakeoffResult, ArenaCandidateOutcome,

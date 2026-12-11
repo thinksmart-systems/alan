@@ -110,7 +110,7 @@ impl Shared {
     }
 
     pub(crate) fn remove_account(&self, name: &str) -> bool {
-        let mut accounts = self.accounts.lock().unwrap();
+        let mut accounts = crate::lock_unpoisoned(&self.accounts);
         let removed = accounts.remove(name).is_some();
         if removed {
             self.cooldowns.clear(name);
@@ -120,7 +120,7 @@ impl Shared {
     }
 
     pub(crate) fn remove_pool(&self, name: &str) -> bool {
-        let mut pools = self.pools.lock().unwrap();
+        let mut pools = crate::lock_unpoisoned(&self.pools);
         let removed = pools.remove(name).is_some();
         if removed {
             self.affinity.clear(name);
@@ -135,8 +135,8 @@ impl Shared {
         connection: &Arc<Connection>,
         model: &str,
     ) {
-        let pools = self.pools.lock().unwrap();
-        let accounts = self.accounts.lock().unwrap();
+        let pools = crate::lock_unpoisoned(&self.pools);
+        let accounts = crate::lock_unpoisoned(&self.accounts);
         if pools
             .get(&pool.name)
             .is_some_and(|live| Arc::ptr_eq(live, pool))
@@ -164,7 +164,7 @@ impl Shared {
         duration: std::time::Duration,
         reason: &str,
     ) -> bool {
-        let accounts = self.accounts.lock().unwrap();
+        let accounts = crate::lock_unpoisoned(&self.accounts);
         let live = accounts
             .get(&candidate.account)
             .and_then(|account| account.call(&candidate.model));

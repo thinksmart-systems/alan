@@ -15,12 +15,14 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
 mod durable_payload;
+mod role;
 mod writer;
 use writer::{RolloutCmd, RolloutWriter};
 
 #[cfg(test)]
 use durable_payload::DURABLE_PAYLOAD_MAX_STRING_CHARS;
 pub use durable_payload::{ToolPayloadRedactionSummary, build_durable_tool_payload};
+pub use role::RolloutMessageRole;
 
 /// Types of items recorded in the rollout
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,7 +59,7 @@ pub fn process_storage_key(process_path: &str) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageRecord {
-    pub role: String, // user, assistant, tool
+    pub role: RolloutMessageRole,
     pub content: Option<String>,
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,13 +251,12 @@ impl RolloutRecorder {
         message: &crate::tape::Message,
     ) -> MessageRecord {
         let role = match message {
-            crate::tape::Message::User { .. } => "user",
-            crate::tape::Message::Assistant { .. } => "assistant",
-            crate::tape::Message::Tool { .. } => "tool",
-            crate::tape::Message::System { .. } => "system",
-            crate::tape::Message::Context { .. } => "context",
-        }
-        .to_string();
+            crate::tape::Message::User { .. } => RolloutMessageRole::User,
+            crate::tape::Message::Assistant { .. } => RolloutMessageRole::Assistant,
+            crate::tape::Message::Tool { .. } => RolloutMessageRole::Tool,
+            crate::tape::Message::System { .. } => RolloutMessageRole::System,
+            crate::tape::Message::Context { .. } => RolloutMessageRole::Context,
+        };
 
         let content = match message {
             crate::tape::Message::Assistant { .. } => {
@@ -430,12 +431,12 @@ impl RolloutRecorder {
     /// Record a message
     pub async fn record_message(
         &self,
-        role: &str,
+        role: impl Into<RolloutMessageRole>,
         content: Option<&str>,
         tool_name: Option<&str>,
     ) -> Result<()> {
         let item = RolloutItem::Message(MessageRecord {
-            role: role.to_string(),
+            role: role.into(),
             content: content.map(|s| s.to_string()),
             tool_name: tool_name.map(|s| s.to_string()),
             message: None,
@@ -451,12 +452,12 @@ impl RolloutRecorder {
     /// Record a message by enqueuing to the writer queue without spawning.
     pub fn record_message_nowait(
         &self,
-        role: &str,
+        role: impl Into<RolloutMessageRole>,
         content: Option<&str>,
         tool_name: Option<&str>,
     ) -> Result<()> {
         let item = RolloutItem::Message(MessageRecord {
-            role: role.to_string(),
+            role: role.into(),
             content: content.map(|s| s.to_string()),
             tool_name: tool_name.map(|s| s.to_string()),
             message: None,

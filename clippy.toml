@@ -17,6 +17,8 @@
 # Sometimes it's clearer to have multiple explicit returns
 allow-dbg-in-tests = true
 allow-print-in-tests = true
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
 
 # =============================================================================
 # Warn-Level Lints

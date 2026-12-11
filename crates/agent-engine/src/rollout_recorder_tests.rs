@@ -224,7 +224,7 @@ async fn test_load_history() {
     // Verify second item is message
     match &items[1] {
         RolloutItem::Message(msg) => {
-            assert_eq!(msg.role, "user");
+            assert_eq!(msg.role, RolloutMessageRole::User);
             assert_eq!(msg.content, Some("Hello".to_string()));
             assert!(msg.tool_name.is_none());
         }

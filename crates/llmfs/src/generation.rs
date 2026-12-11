@@ -138,7 +138,7 @@ impl Generation {
     }
 
     pub(crate) fn status(&self) -> GenStatus {
-        *self.status.lock().unwrap()
+        *crate::lock_unpoisoned(&self.status)
     }
 
     pub(crate) fn is_terminal(&self) -> bool {
@@ -146,25 +146,25 @@ impl Generation {
     }
 
     pub(crate) fn token_usage(&self) -> Option<TokenUsage> {
-        *self.token_usage.lock().unwrap()
+        *crate::lock_unpoisoned(&self.token_usage)
     }
 
     pub(crate) fn provenance(&self) -> Option<Provenance> {
-        self.provenance.lock().unwrap().clone()
+        crate::lock_unpoisoned(&self.provenance).clone()
     }
 
     pub(crate) fn uses_account(&self, account: &str) -> bool {
         self.account.as_deref() == Some(account)
-            || self.attempt_account.lock().unwrap().as_deref() == Some(account)
+            || crate::lock_unpoisoned(&self.attempt_account).as_deref() == Some(account)
     }
 
     pub(crate) fn set_serving(&self, connection: Arc<Connection>) {
-        *self.serving.lock().unwrap() = Some(connection);
+        *crate::lock_unpoisoned(&self.serving) = Some(connection);
     }
 
     pub(crate) fn set_provenance(&self, provenance: Provenance) {
         self.version.fetch_add(1, Ordering::Relaxed);
-        *self.provenance.lock().unwrap() = Some(provenance);
+        *crate::lock_unpoisoned(&self.provenance) = Some(provenance);
     }
 
     pub(crate) fn connection_name(&self) -> String {
@@ -225,7 +225,7 @@ impl Generation {
 
     pub(crate) fn record_usage(&self, usage: TokenUsage) {
         let previous_total = {
-            let mut token_usage = self.token_usage.lock().unwrap();
+            let mut token_usage = crate::lock_unpoisoned(&self.token_usage);
             let previous_total = token_usage
                 .map(|usage| usage.total_tokens.max(0) as u64)
                 .unwrap_or(0);
@@ -238,7 +238,7 @@ impl Generation {
             Target::Connection(connection) => connection.meter.record_token_delta(delta),
             Target::Pool(pool) => {
                 pool.meter.record_token_delta(delta);
-                if let Some(connection) = self.serving.lock().unwrap().as_ref() {
+                if let Some(connection) = crate::lock_unpoisoned(&self.serving).as_ref() {
                     connection.meter.record_token_delta(delta);
                 }
             }
@@ -248,7 +248,7 @@ impl Generation {
 
     /// Move to a terminal (or running) status unless already terminal.
     pub(crate) fn advance(&self, to: GenStatus) -> bool {
-        let mut s = self.status.lock().unwrap();
+        let mut s = crate::lock_unpoisoned(&self.status);
         if s.is_terminal() {
             return false;
         }
@@ -259,7 +259,7 @@ impl Generation {
 
     /// Claim the single initial transition out of `Open`.
     pub(crate) fn claim(&self, to: GenStatus) -> bool {
-        let mut s = self.status.lock().unwrap();
+        let mut s = crate::lock_unpoisoned(&self.status);
         if *s != GenStatus::Open {
             return false;
         }
