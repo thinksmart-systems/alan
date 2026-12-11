@@ -28,14 +28,16 @@ Three structural opportunities now align to elevate `alan9` into a complete, cro
 
 ## Decisions
 
-### 1. Dual-Mode `Alan.app` Workbench Preserving All Alan Iron Laws
+### 1. Plan 9 `rio`-Style Alan Desktop (`Alan.app`) + Fusion Pop-Out, Preserving Core Iron Laws
 
-`Alan.app` evolves into a Rio-inspired native host supporting **two complementary presentation modes** over the exact same `aP` substrate:
+This ADR explicitly amends [ADR-0064](0064-file-tree-native-alan-gui-direction.md)'s UI-layer restriction against window management: `Alan.app` evolves into a **Plan 9 `rio`-inspired native Agent OS desktop** supporting **two complementary presentation modes** over the exact same `aP` substrate:
 
-- **Fusion Mode (Host-Native)**: `Alan.app` stays a calm HITE workbench; live apps can dock inside the active Canvas or pop out into independent native OS windows managed by the host window manager.
-- **Independent Canvas Mode (Project Tiling Workbench)**: inside a focused project, the user can tile multiple live views side by side (e.g., Root conversation, Workstream/Spec tracker, Live Metrics, custom agent-grown panels) without leaving `Alan.app`.
+- **Desktop OS Mode (`rio` Multi-Window Canvas — Primary)**: Opening a project space presents a calm, restrained native OS desktop rather than a chat-first sidebar app:
+  - **Minimal OS Top Bar**: project/space switcher, `alan9` namespace status, active agent count, `Needs You` badge, live token/budget readout, `⌘K` launcher, and mode toggle.
+  - **Multi-Window Desktop Canvas**: native windows for Root/Workstream sessions (`Chat | Tape | CoW Diff`), mounted `.nshpkg` apps (Plan/Workstreams, Live Metrics, agent-grown panels), and on-demand Namespace/Files inspectors—all supporting drag, resize, z-order focus, double-click maximize, right-click/shortcut launch, and one-click auto-tiling.
+- **Fusion Mode (Host-Native Pop-Out)**: Any window on the Alan desktop can pop out into an independent macOS/Linux native OS window managed by the host window manager for lightweight side-by-side daily use.
 
-Both modes strictly preserve Alan's architectural iron laws:
+Both modes strictly preserve Alan's core architectural iron laws:
 - pure `aP` projection (`AgentActorView::Client`), zero private business database, zero side-channel RPC;
 - zero ambient background `aland` daemon (per-project foreground `alan host serve` lifecycle);
 - no embedded PTY terminal emulator (standard terminals remain symmetric `alan attach` peers).
@@ -76,7 +78,7 @@ Agent-grown native apps and starter workbench apps share one dogfooded runtime:
 1. **Phase 0 (Prerequisite)**: Finalize and commit `polish-alan-gui-pro-workbench`, and upgrade `apps/alan-gui` from `nsh-core 0.8.0` to `0.9.0` to align with `nsh-ui-sdk v0.9.0` and the `nsh` CLI.
 2. **Phase 1 (`add-mcp2fs-and-metrics-fileserver`)**: `mcp2fs` (`/mnt/mcp/*`), `/mnt/metrics`, per-workstream `fileserver` mount allowlists, and Vertex AI Gemini catalog / optional `/mnt/media` extension.
 3. **Phase 2 (`add-container-execution-arena`)**: Unified `ArenaBackend` trait, `alan-guest-mount` (Linux Guest FUSE over `aP`), `AppleContainerBackend`, `LibkrunBackend` / `RootlessOciBackend`, Tier C fallback, and per-project dependency cache volumes.
-4. **Phase 3 (`add-nsh-live-apps-runtime`)**: `Alan.app` QuickJS `.nshpkg` sandbox host, Fusion + Project Tiling modes, `/mnt/ui/<app>` semantic bridge `FileServer`, `alan-live-app` skill, and the two dogfooded starter `.nshpkg` apps.
+4. **Phase 3 (`add-nsh-live-apps-runtime`)**: `Alan.app` Plan 9 `rio`-style Desktop OS UI (OS top bar + floating/tiled multi-window canvas + Fusion Pop-out), QuickJS `.nshpkg` sandbox host, `/mnt/ui/<app>` semantic bridge `FileServer`, `alan-live-app` skill, and the two dogfooded starter `.nshpkg` apps.
 
 ## Alternatives Considered
 
