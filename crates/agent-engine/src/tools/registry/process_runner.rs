@@ -536,7 +536,11 @@ impl ToolProcessRunner {
 
 fn process_json_outcome(exit_code: i32, value: Value) -> ToolProcessOutcome {
     let mut bytes = serde_json::to_vec(&value).unwrap_or_else(|_| {
-        serde_json::to_vec(&serde_json::json!({"success": exit_code == 0})).unwrap()
+        if exit_code == 0 {
+            br#"{"success":true}"#.to_vec()
+        } else {
+            br#"{"success":false}"#.to_vec()
+        }
     });
     bytes.push(b'\n');
     ToolProcessOutcome::exited(exit_code, bytes)

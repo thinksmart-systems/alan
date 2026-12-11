@@ -219,12 +219,11 @@ impl PackageStoreLock {
                 }) {
                     return Err(error).context("acquire Package Store lock");
                 }
-                let remaining = match boot_remaining {
-                    Some(_) => bootstrap
-                        .unwrap()
+                let remaining = match (boot_remaining, bootstrap) {
+                    (Some(_), Some(wait)) => wait
                         .remaining()?
                         .unwrap_or_else(|| deadline.saturating_duration_since(Instant::now())),
-                    None => deadline.saturating_duration_since(Instant::now()),
+                    _ => deadline.saturating_duration_since(Instant::now()),
                 };
                 if remaining.is_zero() {
                     if boot_remaining.is_some() {
@@ -240,8 +239,10 @@ impl PackageStoreLock {
                 // than taking independent per-acquisition deadlines.
                 let waiting = Instant::now();
                 std::thread::sleep(remaining.min(Duration::from_millis(10)));
-                if boot_remaining.is_some() {
-                    bootstrap.unwrap().charge_wait(waiting.elapsed());
+                if boot_remaining.is_some()
+                    && let Some(wait) = bootstrap
+                {
+                    wait.charge_wait(waiting.elapsed());
                 }
             }
         }

@@ -66,8 +66,8 @@ impl FileBackedApp {
             HistoryCell::Tool {
                 action: Some(action),
                 ..
-            } if action.frozen_rows.is_some() => {
-                HistoryCell::Styled(action.frozen_rows.clone().unwrap()).render_styled_lines(opts)
+            } if let Some(frozen_rows) = action.frozen_rows.as_ref() => {
+                HistoryCell::Styled(frozen_rows.clone()).render_styled_lines(opts)
             }
             HistoryCell::Tool {
                 action: Some(_), ..

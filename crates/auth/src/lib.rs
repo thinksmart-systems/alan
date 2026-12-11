@@ -1,3 +1,5 @@
+#![deny(clippy::unwrap_used)]
+
 pub mod browser;
 mod chatgpt;
 pub mod commandcode;

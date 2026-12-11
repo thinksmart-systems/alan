@@ -128,7 +128,7 @@ impl ConnectionService {
     pub(super) async fn refresh_callables(&self) {
         let mut callables = self.callables.lock().await;
         let (connections, pending_profiles, native_status) = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 state.connections.clone(),
                 state
@@ -167,7 +167,10 @@ impl ConnectionService {
         }
 
         let Some(registry) = callables.as_mut() else {
-            self.state.lock().unwrap().validation = validation;
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .validation = validation;
             return;
         };
 
@@ -371,7 +374,10 @@ impl ConnectionService {
                 .register_connection(&name, Box::new(ConnectionLlmProvider { client }));
             registry.published_fallbacks.insert(name);
         }
-        self.state.lock().unwrap().validation = validation;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .validation = validation;
         drop(callables);
         self.project_pools().await;
         for (profile_id, provider_kind, publication) in catalog_requests {

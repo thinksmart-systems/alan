@@ -29,7 +29,6 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 dirs.workspace = true
@@ -39,7 +38,6 @@ clap = { version = "4", features = ["derive"] }
 reqwest.workspace = true
 toml = "1.1"
 unicode-width.workspace = true
-urlencoding.workspace = true
 base64.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -55,3 +53,7 @@ vt100.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.cargo-machete]
+# Crate lib name is `alan_tui` (see crates/tui/Cargo.toml).
+ignored = ["alan-terminal-ui"]

@@ -462,7 +462,7 @@ impl ConnectionService {
     /// Refresh shared metadata and its callable projection at an operation boundary.
     pub async fn refresh(&self) -> Result<()> {
         if let Some(store) = &self.store {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let connections = store.load_aggregate()?;
             if connections != state.connections {
                 state.replace_connections(connections);
@@ -524,7 +524,7 @@ impl ConnectionService {
     }
 
     pub fn selected_profile(&self, pid: u64) -> Option<String> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .selections
             .get(&pid)
@@ -535,20 +535,24 @@ impl ConnectionService {
     pub fn default_profile(&self) -> Option<String> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .connections
             .default_profile
             .clone()
     }
 
     pub fn metadata(&self) -> ConnectionsFile {
-        self.state.lock().unwrap().connections.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connections
+            .clone()
     }
 
     pub fn has_profile(&self, profile_id: &str) -> bool {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .connections
             .profiles
             .contains_key(profile_id)
@@ -557,16 +561,25 @@ impl ConnectionService {
     pub fn select(&self, pid: u64, profile_id: &str) -> Result<()> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .select_generation(pid, profile_id)
     }
 
     pub fn release_process(&self, pid: u64) {
-        self.state.lock().unwrap().selections.remove(&pid);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .selections
+            .remove(&pid);
     }
 
     pub fn native_request(&self, request_id: &str) -> Option<NativeConnectionRequest> {
-        self.state.lock().unwrap().requests.get(request_id).cloned()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requests
+            .get(request_id)
+            .cloned()
     }
 
     pub async fn respond_native(&self, response: NativeConnectionResponse) -> Result<()> {
@@ -584,7 +597,7 @@ impl ConnectionService {
             );
         }
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let request = state
                 .requests
                 .remove(&response.request_id)
@@ -607,7 +620,7 @@ impl ConnectionService {
 
     async fn apply(&self, command: ConnectionCommand) -> Result<()> {
         let (refresh, save_result) = {
-            let mut committed = self.state.lock().unwrap();
+            let mut committed = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut state = committed.clone();
             let mut persist = false;
             let mut explicit_default = false;

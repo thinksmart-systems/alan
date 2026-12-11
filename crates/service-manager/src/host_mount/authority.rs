@@ -36,7 +36,7 @@ impl HostMountService {
         ensure!(!label.trim().is_empty(), "Host Mount label is empty");
         validate_mount_namespace_path(&namespace_path)?;
 
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let namespace = state
             .processes
             .get(&pid)
@@ -177,7 +177,7 @@ impl ToolExecutionAuthority for HostMountService {
     ) -> Result<ToolExecutionBinding> {
         let pid = Pid(pid);
         let requested_namespace_cwd = binding.namespace_cwd.clone();
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut cwd_grants = Vec::new();
         let projections = state
             .grants

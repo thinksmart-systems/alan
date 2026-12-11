@@ -181,12 +181,11 @@ fn derive_current_goal(machine: &AgentMachine) -> String {
         return plan_goal;
     }
 
-    if latest_is_substantive && latest_is_current_turn {
-        return truncate_memory_text(
-            latest_user.unwrap().1.as_str(),
-            MAX_INLINE_TEXT_CHARS,
-            &source_ref,
-        );
+    if latest_is_substantive
+        && latest_is_current_turn
+        && let Some((_, latest_text)) = latest_user
+    {
+        return truncate_memory_text(latest_text.as_str(), MAX_INLINE_TEXT_CHARS, &source_ref);
     }
 
     if let Some((index, substantive)) = user_messages

@@ -1,3 +1,5 @@
+#![deny(clippy::unwrap_used)]
+
 mod swebench_lite;
 
 pub use swebench_lite::{

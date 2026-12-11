@@ -103,7 +103,10 @@ pub(super) fn implicit_tools(args: &[String]) -> Vec<String> {
         return Vec::new();
     };
     let command = if command == "help" {
-        let index = crate::tools::sandbox::command_options::cargo_subcommand_index(args).unwrap();
+        let Some(index) = crate::tools::sandbox::command_options::cargo_subcommand_index(args)
+        else {
+            return Vec::new();
+        };
         let target = help_target(&args[index + 1..]).unwrap_or(command);
         if is_builtin(target) {
             return Vec::new();
@@ -262,7 +265,10 @@ fn inspect_file(
     let Some((namespace, root)) = projection else {
         return Ok(false);
     };
-    let source = root.join(candidate.strip_prefix(namespace).unwrap());
+    let Ok(relative) = candidate.strip_prefix(namespace) else {
+        return Ok(false);
+    };
+    let source = root.join(relative);
     super::super::toolchain::validate_directory_aliases(&source, root, namespace)?;
     let bytes = read_config(&source)?;
     if let Some(bytes) = &bytes {

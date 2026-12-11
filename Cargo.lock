@@ -54,12 +54,10 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "toml",
  "tracing",
  "unicode-width",
- "urlencoding",
  "uuid",
  "vt100",
 ]
@@ -84,8 +82,6 @@ dependencies = [
  "dunce",
  "eventsource-stream",
  "futures",
- "futures-core",
- "glob",
  "hex",
  "include_dir",
  "jsonschema",
@@ -108,7 +104,6 @@ dependencies = [
  "tracing-subscriber",
  "tree-sitter",
  "tree-sitter-bash",
- "urlencoding",
  "uuid",
 ]
 
@@ -239,9 +234,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
- "eventsource-stream",
  "futures",
- "futures-core",
  "openrouter-rs",
  "reqwest",
  "serde",
@@ -282,14 +275,12 @@ version = "0.1.11"
 dependencies = [
  "alan-agent-engine",
  "alan-agent-protocol",
- "alan-agentfs",
  "alan-ap",
  "alan-branchfs",
  "alan-hostfs",
  "alan-kernel",
  "alan-llm",
  "alan-llmfs",
- "alan-routefs",
  "alan-service-manager",
  "alan-shell",
  "alan-tools",
@@ -419,8 +410,6 @@ dependencies = [
  "alan-memfs",
  "anyhow",
  "async-trait",
- "dunce",
- "glob",
  "regex",
  "serde_json",
  "tempfile",
@@ -1559,12 +1548,6 @@ dependencies = [
  "wasip3",
  "wasm-bindgen",
 ]
-
-[[package]]
-name = "glob"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "h2"

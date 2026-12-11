@@ -254,7 +254,11 @@ impl HostMountService {
     }
 
     pub fn register_process(&self, pid: Pid, namespace: LiveNamespace) {
-        self.state.lock().unwrap().processes.insert(pid, namespace);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .processes
+            .insert(pid, namespace);
     }
 
     /// Register a child Process and project only handles explicitly delegated by its parent.
@@ -265,7 +269,7 @@ impl HostMountService {
         namespace: LiveNamespace,
         requested: &[SpawnHostMount],
     ) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
             !state.processes.contains_key(&pid),
             "Process {pid:?} is already registered with Host Mount Service"
@@ -303,7 +307,7 @@ impl HostMountService {
     }
 
     pub fn unregister_process(&self, pid: Pid) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.processes.remove(&pid);
         for grant in state.grants.values_mut() {
             grant.projections.retain(|projection| projection.pid != pid);
@@ -313,7 +317,7 @@ impl HostMountService {
     pub fn pending_request(&self, request_id: &str) -> Option<HostMountRequest> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .requests
             .get(request_id)
             .filter(|request| {
@@ -334,7 +338,7 @@ impl HostMountService {
         anyhow::ensure!(
             self.state
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .processes
                 .contains_key(&requesting_pid),
             "Root Agent Process is not active"
@@ -369,7 +373,7 @@ impl HostMountService {
             provenance: provenance.into(),
             active: true,
         };
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.grants.insert(
             record.id.clone(),
             Grant {
@@ -382,7 +386,7 @@ impl HostMountService {
         );
         drop(state);
         if let Err(error) = self.project(&record.id, request.requesting_pid) {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.grants.remove(&record.id);
             if let Some(request) = state.requests.get_mut(&record.id) {
                 request.status = HostMountStatus::Failed;
@@ -405,7 +409,7 @@ impl HostMountService {
             );
             return Err(error);
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let request_state = state
             .requests
             .get_mut(&record.id)
@@ -425,7 +429,7 @@ impl HostMountService {
     }
 
     fn claim_pending_request(&self, request_id: &str) -> Result<HostMountRequest> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let request = state
             .requests
             .get_mut(request_id)
@@ -489,7 +493,7 @@ impl HostMountService {
     ) -> Result<()> {
         ensure!(status.is_terminal(), "terminal request status is required");
         let reason = concise_terminal_reason(&reason);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let request = state
             .requests
             .get_mut(request_id)
@@ -510,7 +514,7 @@ impl HostMountService {
 
     pub fn project(&self, grant_id: &str, pid: u64) -> Result<()> {
         let pid = Pid(pid);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let namespace = state
             .processes
             .get(&pid)
@@ -583,7 +587,7 @@ impl HostMountService {
 
     /// Revoke an existing grant; retries of an inactive grant have no further effects.
     pub fn revoke(&self, grant_id: &str, actor: impl Into<String>) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let grant = state
             .grants
             .get_mut(grant_id)
@@ -623,7 +627,7 @@ impl HostMountService {
     fn enqueue(&self, request: HostMountRequest) -> Result<String> {
         let mut request = request;
         validate_request(&request)?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if request.id.is_empty() {
             state.next_id += 1;
             request.id = format!("grant-{}", state.next_id);
@@ -658,7 +662,7 @@ impl HostMountService {
     }
 
     pub(super) fn allocate_request_id(&self) -> String {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.next_id += 1;
         format!("request-{}", state.next_id)
     }
@@ -699,13 +703,17 @@ impl HostMountService {
 
     #[cfg(test)]
     pub(super) fn has_request(&self, id: &str) -> bool {
-        self.state.lock().unwrap().requests.contains_key(id)
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requests
+            .contains_key(id)
     }
 
     pub(super) fn request_is_visible_to(&self, id: &str, pid: Option<u64>) -> bool {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .requests
             .get(id)
             .is_some_and(|request| pid.is_none_or(|pid| request.request.requesting_pid == pid))
@@ -714,7 +722,7 @@ impl HostMountService {
     pub(super) fn request_ids_visible_to(&self, pid: Option<u64>) -> Vec<String> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .requests
             .iter()
             .filter(|(_, request)| pid.is_none_or(|pid| request.request.requesting_pid == pid))
@@ -725,7 +733,7 @@ impl HostMountService {
     pub(super) fn request_snapshot(&self, id: &str) -> Option<HostMountRequestSnapshot> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .requests
             .get(id)
             .map(|request| HostMountRequestSnapshot {
@@ -739,7 +747,7 @@ impl HostMountService {
     pub(super) fn grant_is_visible_to(&self, id: &str, pid: Option<u64>) -> bool {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .grants
             .get(id)
             .is_some_and(|grant| {
@@ -756,7 +764,7 @@ impl HostMountService {
     pub(super) fn grant_ids_visible_to(&self, pid: Option<u64>) -> Vec<String> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .grants
             .iter()
             .filter(|(_, grant)| {
@@ -776,7 +784,7 @@ impl HostMountService {
     pub fn grant_record(&self, id: &str) -> Option<HostMountGrantRecord> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .grants
             .get(id)
             .map(|grant| grant.public.clone())
@@ -787,7 +795,7 @@ impl HostMountService {
         &self,
         id: &str,
     ) -> Option<(HostMountGrantRecord, Arc<dyn HostMountExport>)> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let grant = state.grants.get(id)?;
         if !grant.public.active {
             return None;
@@ -797,7 +805,7 @@ impl HostMountService {
 
     /// Return `true` when `pid` currently holds an active projection for `grant_id`.
     pub fn process_holds_grant(&self, pid: Pid, grant_id: &str) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.grants.get(grant_id).is_some_and(|grant| {
             grant.public.active
                 && grant
@@ -838,7 +846,7 @@ impl HostMountService {
         let requesting_pid = self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .requests
             .get(request_id)
             .expect("Host Mount request remains retained")

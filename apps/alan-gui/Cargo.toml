@@ -20,7 +20,6 @@ libc = "0.2"
 nsh-core = "=0.9.0"
 nsh-base = "=0.9.0"
 nsh-ui-agent = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", rev = "d9cc17c" }
-nsh-ui-behaviors = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", rev = "d9cc17c" }
 nsh-ui-nsh = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", rev = "d9cc17c" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

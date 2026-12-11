@@ -166,7 +166,12 @@ fn response_owner(content: &[ContentPart]) -> Result<String> {
         legacy.answers.len() == 1 && legacy.answers[0].question_id == "owner",
         "owner response requires one owned question"
     );
-    Ok(legacy.answers.into_iter().next().unwrap().value)
+    legacy
+        .answers
+        .into_iter()
+        .next()
+        .map(|answer| answer.value)
+        .context("owner response missing answer")
 }
 
 async fn advance<E, F>(
@@ -378,9 +383,12 @@ where
                 }
                 None => None,
             };
-            if quote.as_ref().is_some_and(|q| {
-                q.cost_microusd <= 1000 && !q.provenance.is_empty() && q.provenance.len() <= 1024
-            }) {
+            if let Some(quote) = quote
+                && quote.cost_microusd <= 1000
+                && !quote.provenance.is_empty()
+                && quote.provenance.len() <= 1024
+                && let Some((_, callable)) = binding.as_ref()
+            {
                 ensure!(!cancel.is_cancelled(), "owner work cancelled");
                 if work.generation_calls != 0 {
                     wait(state, work, "generation_result_unavailable", emit).await?;
@@ -392,10 +400,19 @@ where
                         .await?;
                 }
                 work.generation_calls = 1;
+                let fallback_json = serde_json::to_string(&serde_json::json!({
+                    "system_prompt": fallback.system_prompt,
+                    "messages": fallback.messages,
+                    "max_tokens": fallback.max_tokens,
+                    "reasoning": fallback.reasoning,
+                    "temperature": fallback.temperature,
+                    "extra_params": fallback.extra_params,
+                    "tools": fallback.tools
+                }))?;
                 work.fallback = Some(FallbackEvidence {
-                    callable:binding.as_ref().unwrap().1.identity.clone(),
-                    request_sha256:digest(serde_json::to_string(&serde_json::json!({"system_prompt":fallback.system_prompt,"messages":fallback.messages,"max_tokens":fallback.max_tokens,"reasoning":fallback.reasoning,"temperature":fallback.temperature,"extra_params":fallback.extra_params,"tools":fallback.tools})).unwrap().as_bytes()),
-                    quote:quote.unwrap(),
+                    callable: callable.identity.clone(),
+                    request_sha256: digest(fallback_json.as_bytes()),
+                    quote,
                 });
                 bounded(
                     fallback_expires,
@@ -612,7 +629,11 @@ fn literal_owner(work: &Snapshot) -> Option<String> {
             owners.insert(evidence.owner.clone());
         }
     }
-    (owners.len() == 1).then(|| owners.into_iter().next().unwrap())
+    if owners.len() == 1 {
+        owners.into_iter().next()
+    } else {
+        None
+    }
 }
 
 async fn wait<E, F>(

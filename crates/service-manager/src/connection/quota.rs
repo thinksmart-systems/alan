@@ -325,7 +325,7 @@ impl crate::connection::ConnectionService {
             }
             flush_cooldowns(store.as_ref(), &llmfs, &mut pending);
         });
-        *self.quota_worker.lock().unwrap() = Some(QuotaWorker {
+        *self.quota_worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(QuotaWorker {
             stop: Some(stop),
             task,
             refresh,
@@ -333,13 +333,22 @@ impl crate::connection::ConnectionService {
     }
 
     pub(super) fn schedule_quota_refresh(&self) {
-        if let Some(worker) = self.quota_worker.lock().unwrap().as_ref() {
+        if let Some(worker) = self
+            .quota_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             worker.refresh.notify_one();
         }
     }
 
     pub(crate) async fn shutdown_quota_worker(&self) -> anyhow::Result<()> {
-        let worker = self.quota_worker.lock().unwrap().take();
+        let worker = self
+            .quota_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(mut worker) = worker {
             if let Some(stop) = worker.stop.take() {
                 let _ = stop.send(());

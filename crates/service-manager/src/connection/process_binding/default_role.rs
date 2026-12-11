@@ -247,7 +247,7 @@ impl ProcessConnection {
             .identity
             .revision
             .strip_prefix("default-account:")
-            .unwrap();
+            .context("restored account role revision missing default-account prefix")?;
         ensure!(
             restored.identity.profile == identity.profile
                 && restored.identity.provider == identity.provider
@@ -430,12 +430,10 @@ impl ProcessConnection {
         let Some(llmfs) = self.service.shared_llmfs().await else {
             return;
         };
-        let mut admitted_roles = self
-            .role_mounts
-            .as_ref()
-            .unwrap()
-            .lock()
-            .expect("Process role mounts");
+        let Some(role_mounts) = self.role_mounts.as_ref() else {
+            return;
+        };
+        let mut admitted_roles = role_mounts.lock().unwrap_or_else(|e| e.into_inner());
         admitted_roles.rebind_default(&self.namespace, llmfs, &target);
     }
 }
@@ -472,7 +470,7 @@ impl ConnectionService {
             return;
         };
         let (candidate_profile, model_changed, default_changed) = {
-            let mut committed = self.state.lock().unwrap();
+            let mut committed = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(existing) = committed.connections.profiles.get(profile_id) else {
                 return;
             };

@@ -79,21 +79,28 @@ impl CatalogSlot {
     }
 
     pub(crate) fn published(&self) -> Option<PublishedCatalog> {
-        self.state.lock().unwrap().published.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .published
+            .clone()
     }
 
     pub(crate) fn is_live_settled(&self) -> bool {
-        self.state.lock().unwrap().live_settled
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_settled
     }
 
     pub(crate) fn is_live_failed(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.live_settled && !state.live_succeeded
     }
 
     pub(crate) fn settle_live_ok(&self, catalog: PublishedCatalog) {
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.published = Some(catalog);
             state.live_settled = true;
             state.live_succeeded = true;
@@ -103,7 +110,7 @@ impl CatalogSlot {
 
     pub(crate) fn settle_live_failed(&self) {
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.live_settled = true;
             state.live_succeeded = false;
         }
@@ -112,7 +119,7 @@ impl CatalogSlot {
 
     pub(crate) fn settle_superseded(&self) {
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.live_settled = true;
             state.live_succeeded = false;
         }
@@ -124,7 +131,12 @@ impl CatalogSlot {
             let notified = self.settled.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.state.lock().unwrap().live_settled {
+            if self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .live_settled
+            {
                 return;
             }
             notified.await;
@@ -270,7 +282,12 @@ pub(super) async fn discover_catalog_with_timeout(
             let registry = callables
                 .as_ref()
                 .context("callable registry unavailable")?;
-            let connections = ctx.state.lock().unwrap().connections.clone();
+            let connections = ctx
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .connections
+                .clone();
             ensure!(
                 registry
                     .published_catalogs
@@ -350,7 +367,12 @@ pub(super) async fn discover_catalog_with_timeout(
                 });
                 if still_current {
                     if let Some(registry) = callables.as_ref() {
-                        let connections = ctx.state.lock().unwrap().connections.clone();
+                        let connections = ctx
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .connections
+                            .clone();
                         if connections.profiles.get(profile_id) == Some(&profile_snapshot) {
                             project::project_models(
                                 registry,

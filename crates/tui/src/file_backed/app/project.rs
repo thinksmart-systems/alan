@@ -226,8 +226,12 @@ impl FileBackedApp {
             self.fail_project_control("project cwd selection failed or returned an unexpected cwd; previous binding retained".into());
             return;
         }
-        let cwd = cwd.unwrap().to_string();
-        let pending = self.pending_project_control.take().unwrap();
+        let Some(cwd) = cwd.map(str::to_string) else {
+            return;
+        };
+        let Some(pending) = self.pending_project_control.take() else {
+            return;
+        };
         self.namespace_cwd = std::path::PathBuf::from(&cwd);
         if pending.revoke.is_none()
             && let Some((receipt, root)) = self.retained_project_mount.take()
