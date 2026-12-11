@@ -1,6 +1,8 @@
 # Alan Agent Guide
 
 > Project status: early development. Public APIs may change without notice.
+>
+> **Shared workflow**: Org-wide engineering lifecycle (worktree/branch/PR/merge), 7-layer verification ladder, Change Impact Gate, `Operated runtime:` reporting, Rust guardrails, and OpenSpec discipline live in the `thinksmart-workflow` skill (`thinksmart-systems/skills`). Read this file and [CONTEXT.md](CONTEXT.md) for Alan-specific rules, and load the relevant `thinksmart-workflow` reference for shared process rules. `CLAUDE.md` is a symlink to this file.
 
 ## Canonical component names
 
@@ -132,6 +134,7 @@ just fmt
 just lint
 just deny
 just unused-deps
+just formal-check
 just smoke
 just build
 just install-hooks
@@ -221,30 +224,16 @@ Store services, never to a Host project directory.
 
 ## Specification workflow
 
-OpenSpec is the sole normative spec and planning surface. Put proposals,
-designs, task lists, and deltas under `openspec/changes/<change-id>/`; merged
-long-lived contracts live in `openspec/specs/`. Do NOT create spec files under
-`docs/superpowers/specs/`, `docs/spec/`, or `plans/` — this overrides any
-default workflow that writes design docs elsewhere. Completed changes are
-archived to `openspec/changes/archive/YYYY-MM-DD-<change-id>/`; historical
-files under `openspec/changes/archive/` are immutable and non-normative.
+Follow `thinksmart-workflow` (`openspec.md`) for OpenSpec trigger thresholds, Code as SSOT, and Collapse-to-Index. Alan-specific rules:
+- OpenSpec is the sole normative spec and planning surface (`openspec/changes/<change-id>/` for proposals, designs, task lists, and deltas; `openspec/specs/` for merged contracts).
+- Do NOT create spec files under `docs/superpowers/specs/`, `docs/spec/`, or `plans/` — this overrides any default workflow that writes design docs elsewhere.
+- Completed changes archive to `openspec/changes/archive/YYYY-MM-DD-<change-id>/` and are immutable and non-normative.
 
-## Change Impact Gate
+## Alan Change Impact Gate
 
-Before opening a PR or merging changes:
-- Branch from `main`; use conventional-style commit messages (for example,
-  `fix(agent-engine): preserve machine state when a turn fails`).
-- Run `just quality` (or `just verify` after Rust changes) and `just deny` when
-  dependencies change; verify `scripts/check-rust-architecture.sh`,
-  `scripts/check-rust-source-size.sh`, `scripts/check-host-source-boundaries.sh`,
-  and `just openspec-check` pass without introducing unapproved debt.
-- Declare `Operated runtime:` in the PR description (for example,
-  `Operated runtime: local macOS workspace (no live provider calls)` or the
-  exact runtime/harness exercised) so reviewers know what was verified live vs.
-  under test doubles.
-
-Note: `CLAUDE.md` is a symlink to this file so all coding agents share one
-canonical guide.
+Follow `thinksmart-workflow` (`lifecycle.md`, `delivery-discipline.md`, `rust-guardrails.md`) for branching, PR/CI merge lifecycle, the 7-layer verification ladder, and the required `Operated runtime:` declaration. Alan-specific gates to keep green:
+- `just quality` (or `just verify` after Rust changes) and `just deny` when dependencies change.
+- `scripts/check-rust-architecture.sh`, `scripts/check-rust-source-size.sh` (`1,000`-line cap on new Rust files), `scripts/check-host-source-boundaries.sh`, `scripts/test-governance-scripts.sh`, and `just openspec-check`.
 
 ## Product design context
 
