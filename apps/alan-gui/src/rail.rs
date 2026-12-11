@@ -1000,11 +1000,10 @@ fn agent_row_view(store: Store, item: ReadSignal<AgentRow>) -> View {
     let initial = item.get();
     let seed = initial.avatar_seed.clone();
     let role = initial.avatar_role;
-    let press_item = initial.clone();
     sidebar_row(move || item.get().is_focused)
         .h(px(26.0))
         .pl(px(AGENT_INDENT))
-        .on_press(move || activate_agent_row(store, &press_item))
+        .on_press(move || activate_agent_row(store, &item.get()))
         .child(avatar::agent_avatar(
             seed,
             role,
@@ -1050,7 +1049,7 @@ fn agent_row_view(store: Store, item: ReadSignal<AgentRow>) -> View {
             move || item.get().status != "idle",
             move || {
                 caption(move || item.get().status.to_string())
-                    .text_color(status_led(item.get().status))
+                    .text_color(move || status_led(item.get().status))
             },
         ))
 }
