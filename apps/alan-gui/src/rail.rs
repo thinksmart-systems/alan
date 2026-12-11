@@ -289,14 +289,21 @@ fn agent_rows(store: Store) -> Vec<AgentRow> {
 
     if let Some(p) = store.focused_project() {
         let inst_opt = store.instance_for_project(&p);
-        let starting = store.is_starting_project(&p.canonical_root_path);
-        return build_agent_rows_for_project(
-            &p,
-            inst_opt.as_ref(),
-            focused_key.as_deref(),
-            focused_agent.as_deref(),
-            starting,
-        );
+        let is_primary_or_unstarted = match (&focused_inst, &inst_opt) {
+            (None, _) => true,
+            (Some(focused), Some(primary)) => focused.key() == primary.key(),
+            (Some(_), None) => false,
+        };
+        if is_primary_or_unstarted {
+            let starting = store.is_starting_project(&p.canonical_root_path);
+            return build_agent_rows_for_project(
+                &p,
+                inst_opt.as_ref(),
+                focused_key.as_deref(),
+                focused_agent.as_deref(),
+                starting,
+            );
+        }
     }
 
     let Some(inst) = focused_inst else {
@@ -364,7 +371,7 @@ fn unbound_tty_instances(store: Store) -> Vec<Instance> {
 }
 
 fn unbound_instance_selected(store: Store, k: &str) -> bool {
-    store.focused_project().is_none() && store.focus.get().as_deref() == Some(k)
+    store.focus.get().as_deref() == Some(k)
 }
 
 fn activate_agent_row(store: Store, item: &AgentRow) {
@@ -1087,7 +1094,11 @@ fn agent_list(store: Store) -> View {
             move |item, _| agent_row_view(store, item),
         ))
         .child(when(
-            move || store.focused_project().is_some(),
+            move || {
+                store
+                    .focused_project()
+                    .is_some_and(|p| project_is_active(store, &p.project_key))
+            },
             move || {
                 column().gap(px(0.0)).child(new_ws_row.clone()).child(when(
                     move || store.workstream_form_open.get(),
