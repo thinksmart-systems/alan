@@ -94,3 +94,62 @@ fn failed_delivery_survives_exit_and_dead_instance_gc() {
         .unwrap();
     assert!(!tree.exists());
 }
+
+#[tokio::test]
+async fn retained_arena_winner_cannot_block_selected_branch_recovery() {
+    use alan_ap::{Fid, FileServer, OpenMode};
+    use alan_branchfs::BranchFs;
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let (manager, prior, prior_tree, evidence) = fixture(temp.path());
+    let selected = manager
+        .create_workspace(&temp.path().join("host"), Default::default())
+        .unwrap()
+        .workspace_ref;
+    let selected_tree = manager.state.lock().unwrap().workspaces[&selected]
+        .tree_path
+        .clone();
+    fs::write(prior_tree.join("unique"), "prior").unwrap();
+    fs::write(selected_tree.join("unique"), "selected").unwrap();
+    let branches =
+        BranchFs::with_workspace_port(Arc::new(CowBranchWorkspaceAdapter::new(manager.clone())));
+    branches
+        .install_base_branch("base", [b"base"])
+        .await
+        .unwrap();
+    for cmd in [
+        json!({"op":"fork","id":"prior","from":"base","delta":"one","workspace_ref":prior,"backing_kind":"native_cow"}),
+        json!({"op":"fork","id":"winner","from":"base","delta":"two","workspace_ref":selected,"backing_kind":"native_cow"}),
+        json!({"op":"score","id":"winner","score":1.0,"summary":"new"}),
+        json!({"op":"select","id":"winner"}),
+    ] {
+        branches
+            .walk(Fid::ROOT, Fid(1), &["ctl".into()])
+            .await
+            .unwrap();
+        branches.open(Fid(1), OpenMode::Write).await.unwrap();
+        branches
+            .write(Fid(1), 0, cmd.to_string().as_bytes())
+            .await
+            .unwrap();
+        branches.clunk(Fid(1)).await.unwrap();
+    }
+    fs::create_dir_all(evidence.parent().unwrap()).unwrap();
+    fs::write(&evidence, "blocked").unwrap();
+    let prov = IntentProvenance::new("work", "rollout", "prior").unwrap();
+    assert!(
+        manager
+            .flush_unapplied_to_evidence(&prior, None, &prov, None, "arena")
+            .is_err()
+    );
+    assert!(branches.flush_on_exit().await.is_err());
+    let instance = manager.state.lock().unwrap().instance_dir.clone();
+    fs::write(
+        instance.join("instance.json"),
+        br#"{"instance_id":"old","pid":0,"created_at_ms":1}"#,
+    )
+    .unwrap();
+    gc_orphaned_instances(instance.parent().unwrap(), "new").unwrap();
+    assert_eq!(fs::read(prior_tree.join("unique")).unwrap(), b"prior");
+    assert_eq!(fs::read(selected_tree.join("unique")).unwrap(), b"selected");
+}

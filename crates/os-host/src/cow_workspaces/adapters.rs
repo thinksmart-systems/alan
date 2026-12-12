@@ -184,12 +184,16 @@ impl BranchWorkspacePort for CowBranchWorkspaceAdapter {
             .map_err(|err| BranchWorkspacePortError::rejected(err.to_string()))?;
         let manager = self.manager.clone();
         let host_mount = self.host_mount.get().cloned();
-        tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             manager.discard_workspace(&ws_ref, host_mount.as_deref(), "branchfs-discard")
         })
         .await
         .map_err(|err| BranchWorkspacePortError::io(format!("join discard_workspace: {err}")))?
-        .map_err(map_cow_err_to_branch)
+        {
+            // The arena registry may already have retired this clone.
+            Ok(()) | Err(CowWorkspaceError::UnknownWorkspace(_)) => Ok(()),
+            Err(err) => Err(map_cow_err_to_branch(err)),
+        }
     }
 
     async fn flush_selected_on_exit(

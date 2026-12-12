@@ -259,19 +259,32 @@ impl BranchFs {
         };
 
         let mut discarded = Vec::with_capacity(candidates.len());
+        let mut first_error = None;
         for id in candidates {
-            self.discard_branch_inner(id.clone()).await?;
-            discarded.push(id);
+            match self.discard_branch_inner(id.clone()).await {
+                Ok(()) => discarded.push(id),
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
+            }
         }
-        Ok(discarded)
+        first_error.map_or(Ok(discarded), Err)
     }
 
     /// Exit-time cleanup: immediately purge any remaining non-selected candidate
     /// clones and persist unified `.patch` + scorecard evidence for an unapplied
     /// selected winner before removing its physical clone directory.
     pub async fn flush_on_exit(&self) -> Result<Vec<BranchExitFlushRecord>, ErrorCode> {
-        self.discard_unselected_candidates().await?;
+        // An earlier arena winner may be retained after failed delivery. Neither
+        // its cleanup nor a failed selection may suppress the other operation.
+        let selected = self.flush_selection().await;
+        let cleanup = self.discard_unselected_candidates().await;
+        let records = selected?;
+        cleanup?;
+        Ok(records)
+    }
 
+    async fn flush_selection(&self) -> Result<Vec<BranchExitFlushRecord>, ErrorCode> {
         let selected_record = {
             let state = self.state.lock().await;
             let Some(selected_id) = state.selected.as_deref() else {
