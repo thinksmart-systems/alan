@@ -2,7 +2,7 @@
 
 use nsh_core::element::input;
 use nsh_core::prelude::*;
-use nsh_ui_nsh::{InputParts, SwitchParts, use_part};
+use nsh_ui_sdk::{InputParts, SwitchParts, use_part};
 
 use crate::agent_bridge::ids;
 use crate::components::*;

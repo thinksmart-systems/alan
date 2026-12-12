@@ -31,16 +31,16 @@ use std::os::unix::net::{UnixListener, UnixStream};
 
 use anyhow::Context as _;
 use nsh_core::prelude::{Owner, spawn};
-use nsh_ui_agent::ipc::{
+use nsh_ui_sdk::nsh_ui_agent::ipc::{
     ActParams, ActResult, IpcEvent, IpcId, IpcRequest, IpcResponse, PingResult, SnapshotResult,
     register_socket_cleanup,
 };
-use nsh_ui_agent::{
+use nsh_ui_sdk::nsh_ui_agent::{
     ActOptions, AgentActionRequest, AgentComponent, AgentErrorCode, AgentQueryOptions,
     AgentQueryResult, AgentRegistry, AgentSnapshotOptions, AgentStepResult, AllowDecision,
     MAX_SNAPSHOT_COMPONENTS, ObserveGuard, ObserveOptions, UnobserveParams,
 };
-use nsh_ui_nsh::{AllowDecisionPolicy, dispatch_ipc_request, use_agent_registry};
+use nsh_ui_sdk::{AllowDecisionPolicy, dispatch_ipc_request, use_agent_registry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -101,7 +101,7 @@ pub struct ControlServerHandle {
     app_json: PathBuf,
     owner_pid: u32,
     threads: Vec<JoinHandle<()>>,
-    _socket_guards: Vec<nsh_ui_agent::ipc::SocketCleanupGuard>,
+    _socket_guards: Vec<nsh_ui_sdk::nsh_ui_agent::ipc::SocketCleanupGuard>,
 }
 
 impl ControlServerHandle {
@@ -512,6 +512,9 @@ fn execute_viewport_steps_with_expect_guard(
         ok: results.iter().all(|r| r.ok),
         stopped_at,
         appeared,
+        // Do not expose changes to controls outside the viewport allowlist.
+        changes: Vec::new(),
+        changes_truncated: None,
         results,
     }
 }

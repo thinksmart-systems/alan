@@ -33,7 +33,7 @@ pub(crate) fn start_control_servers_for_paths(
         .as_millis() as u64;
     let discovery = AppDiscovery {
         app_id: APP_ID.to_string(),
-        protocol: nsh_ui_agent::PROTOCOL_VERSION.to_string(),
+        protocol: nsh_ui_sdk::nsh_ui_agent::PROTOCOL_VERSION.to_string(),
         pid,
         uid: current_euid(),
         boot_id: format!("alan-gui-{pid}-{started_at}"),

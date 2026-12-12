@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
-use nsh_ui_nsh::{AgentChoice, AgentItem};
+use nsh_ui_sdk::{AgentChoice, AgentItem};
 
 use crate::cli_bridge::{
     MemoryListReport, MemoryShowReport, PackageEntry, ProjectInboxDto, ProjectRecordDto,

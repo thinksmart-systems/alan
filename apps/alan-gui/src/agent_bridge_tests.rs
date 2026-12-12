@@ -4,12 +4,12 @@ use crate::host_runner::Posture;
 use crate::state::{DrawerTab, SettingsTab, StageTab, ThemeMode};
 use nsh_core::element::ParentElement;
 use nsh_core::prelude::{ElementRef, element_ref, signal, view};
-use nsh_ui_agent::{AgentStep, ObserveOptions, ObservedChange, REDACTED};
-use nsh_ui_nsh::{
+use nsh_ui_sdk::nsh_ui_agent::{AgentStep, ObserveOptions, ObservedChange, REDACTED};
+use nsh_ui_sdk::{
     AgentCoreHarness, AgentTestHarness, DialogParts, DisclosureParts, InputParts, InputPartsConfig,
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingOrientation,
-    RovingStep, SelectParts, TabsParts, assert_confirm_token_guardrail,
-    assert_off_page_auto_reveal, assert_parts_parity, use_input_parts, use_part,
+    RovingStep, SelectParts, TabsParts, assert_off_page_auto_reveal, assert_parts_parity,
+    use_input_parts, use_part,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -95,12 +95,14 @@ fn session_focus_publishes_adr_0066_fields_reactively() {
 #[test]
 fn channel_a_enforces_two_phase_confirm_token_on_guarded_controls() {
     with_core_bridge(|registry, store| {
-        assert_confirm_token_guardrail(
+        assert!(!store.settings_open.get_untracked());
+        let confirmed = dispatch_confirmed_step(
             registry,
             ids::SETTINGS_POSTURE,
             "setValue",
-            &[json!("smart")],
+            vec![json!("smart")],
         );
+        assert_eq!(confirmed["ok"], json!(true), "{confirmed}");
         assert_eq!(store.default_posture.get_untracked(), Posture::Smart);
 
         let challenge = dispatch_external_ipc_request(
@@ -216,7 +218,7 @@ fn secret_inputs_redact_values_across_snapshot_query_and_observe() {
                 .expect("secret control present");
             assert_eq!(comp.state.get("value"), Some(&json!(REDACTED)));
 
-            let queried = registry.query(&nsh_ui_agent::AgentQueryOptions {
+            let queried = registry.query(&nsh_ui_sdk::nsh_ui_agent::AgentQueryOptions {
                 text: Some("Secret Token".to_string()),
                 ..Default::default()
             });
@@ -1323,7 +1325,7 @@ fn mcp_json_input_redacts_credentials_across_snapshot_query_and_observe() {
         assert!(!snap_serialized.contains("sk-live-secret-token"));
         assert!(!snap_serialized.contains("sk-env-secret"));
 
-        let queried = registry.query(&nsh_ui_agent::AgentQueryOptions {
+        let queried = registry.query(&nsh_ui_sdk::nsh_ui_agent::AgentQueryOptions {
             text: Some("Quick Add mcp.json".to_string()),
             ..Default::default()
         });

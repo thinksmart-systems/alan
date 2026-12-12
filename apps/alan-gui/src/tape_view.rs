@@ -2,8 +2,8 @@
 //! indexed frames, kind filtering, payload inspection, and per-Checkpoint rollback.
 
 use nsh_core::prelude::*;
-use nsh_ui_agent::{ActionOutcome, AgentItem, OffPageDescriptor};
-use nsh_ui_nsh::{
+use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, AgentItem, OffPageDescriptor};
+use nsh_ui_sdk::{
     ButtonParts, ButtonPartsConfig, TabsParts, TabsPartsConfig, use_button_parts, use_part,
     use_revealed_scope_unit, use_tabs_parts,
 };
@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn viewport_tape_frame_signal_controls_frame_expansion() {
-        use nsh_ui_nsh::AgentCoreHarness;
+        use nsh_ui_sdk::AgentCoreHarness;
 
         let (mut harness, store) = AgentCoreHarness::mount_with(|| {
             let store = Store::new();
@@ -590,7 +590,7 @@ mod tests {
         harness.with_agent(move |registry| {
             let res = crate::control_ipc::dispatch_viewport_ipc_request(
                 registry,
-                &nsh_ui_agent::IpcRequest::new(
+                &nsh_ui_sdk::nsh_ui_agent::IpcRequest::new(
                     "tf-1",
                     "act",
                     serde_json::json!({

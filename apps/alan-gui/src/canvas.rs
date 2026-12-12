@@ -8,8 +8,8 @@ use nsh_base::{MarkdownOptions, text_view};
 use nsh_core::element::input;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
-use nsh_ui_agent::ActionOutcome;
-use nsh_ui_nsh::{
+use nsh_ui_sdk::nsh_ui_agent::ActionOutcome;
+use nsh_ui_sdk::{
     ButtonParts, ButtonPartsConfig, InputParts, InputPartsConfig, use_button_parts,
     use_input_parts, use_part,
 };

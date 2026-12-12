@@ -42,8 +42,8 @@ use nsh_core::element::desktop::{
 use nsh_core::element::input;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
-use nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
-use nsh_ui_nsh::{
+use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
+use nsh_ui_sdk::{
     AgentChoice, ButtonParts, ButtonPartsConfig, DialogParts, DialogPartsConfig, DisclosureParts,
     DisclosurePartsConfig, InputParts, InputPartsConfig, LayerDismissReason, StatusParts,
     StatusPartsConfig, TabsParts, TabsPartsConfig, use_button_parts, use_dialog_parts,
