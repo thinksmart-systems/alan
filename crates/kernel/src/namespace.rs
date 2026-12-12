@@ -346,7 +346,6 @@ impl Namespace {
     /// within it. The mount with the longest matching prefix wins; among equal
     /// prefixes, the most recent mount wins. An unmounted path is [`Unreachable`].
     #[tracing::instrument(level = "debug", skip(self))]
-    #[tracing::instrument(level = "debug", skip(self))]
     pub fn resolve(&self, path: &str) -> Result<Resolved, Unreachable> {
         let components = split_path(path);
         let mut best: Option<&Mount> = None;
@@ -386,6 +385,7 @@ impl Namespace {
             .collect()
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(requested_mounts = requested.len()))]
     pub(crate) fn restrict_to_mounts(&self, requested: &[(String, Access)]) -> Option<Namespace> {
         let mut explicit_access = vec![None; self.mounts.len()];
         for (requested_path, requested_access) in requested {
