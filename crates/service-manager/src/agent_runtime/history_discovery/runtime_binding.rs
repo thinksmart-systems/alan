@@ -64,8 +64,12 @@ impl crate::agent_runtime::AgentRuntimeService {
         &self,
         pid: Option<u64>,
         fallback_cwd: &Path,
+        binding: Option<&str>,
     ) -> HistoryProjectScope {
         let mut scope = HistoryProjectScope::from_cwd(Some(&fallback_cwd.to_string_lossy()));
+        if let Some(key) = binding {
+            return scope.bound(key);
+        }
         let Some(pid) = pid else {
             return scope;
         };
@@ -109,7 +113,7 @@ impl crate::agent_runtime::AgentRuntimeService {
         Option<String>,
         bool,
     ) {
-        let (stores, cwd, ephemeral) = {
+        let (stores, cwd, ephemeral, binding) = {
             let template = self
                 .last_root_template
                 .lock()
@@ -119,15 +123,21 @@ impl crate::agent_runtime::AgentRuntimeService {
                     t.process.store_bindings.clone(),
                     t.process.namespace_cwd.clone(),
                     t.ephemeral_rollout,
+                    t.process
+                        .project_startup_context
+                        .as_ref()
+                        .map(|c| c.store.project_key.clone()),
                 ),
-                None => (None, PathBuf::from("/"), false),
+                None => (None, PathBuf::from("/"), false, None),
             }
         };
         let root_pid = *self
             .active_root_pid
             .lock()
             .expect("active root pid mutex poisoned");
-        let scope = self.resolve_active_project_scope(root_pid, &cwd).await;
+        let scope = self
+            .resolve_active_project_scope(root_pid, &cwd, binding.as_deref())
+            .await;
         let current_id = {
             let state = self
                 .current_root_rollout
@@ -156,7 +166,15 @@ impl crate::agent_runtime::AgentRuntimeService {
             .lock()
             .expect("active root pid mutex poisoned");
         let scope = self
-            .resolve_active_project_scope(active_pid, &template.process.namespace_cwd)
+            .resolve_active_project_scope(
+                active_pid,
+                &template.process.namespace_cwd,
+                template
+                    .process
+                    .project_startup_context
+                    .as_ref()
+                    .map(|c| c.store.project_key.as_str()),
+            )
             .await;
 
         let mut current = self

@@ -402,3 +402,26 @@ async fn history_summary_files_enforce_redaction_revision_and_delete() {
     ephemeral_flag.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(shell.write("/summary_ctl", b"delete").await.is_err());
 }
+
+#[test]
+fn bound_history_survives_mount_changes_without_matching_another_root_slash() {
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let file = stores.rollouts.join("a.jsonl");
+    fs::write(&file, meta_line("run-a", "/", "2026-11-18T09:00:00Z")).unwrap();
+    let root = HistoryProjectScope::from_cwd(Some("/"));
+    let a = root.clone().bound("project-a");
+    let b = root.clone().bound("project-b");
+    assert!(resolve_authorized_rollout_file(&stores, &a, "run-a").is_err());
+    record_rollout_project_index(&stores, &file, &a).unwrap();
+    let mounted = HistoryProjectScope::from_cwd(Some("/mnt/project")).bound("project-a");
+    assert!(resolve_authorized_rollout_file(&stores, &mounted, "run-a").is_ok());
+    for other in [b, root] {
+        assert!(
+            discover_rollout_history(&stores, &other, None, None, 10)
+                .entries
+                .is_empty()
+        );
+        assert!(resolve_authorized_rollout_file(&stores, &other, "run-a").is_err());
+    }
+}

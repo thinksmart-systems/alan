@@ -125,6 +125,17 @@ async fn completed_or_legacy_recovery_accepts_fresh_agent_question_without_proje
         .unwrap();
         let metadata = runtime.wait_until_ready().await.unwrap();
         let new_path = metadata.rollout_path.unwrap();
+        let tape = String::from_utf8(shell.cat("/agent/2/machine/tape").await.unwrap()).unwrap();
+        let records: Vec<serde_json::Value> = tape
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records[0]["role"], "user");
+        assert_eq!(records[0]["content"], "old completed task");
+        assert_eq!(records[1]["role"], "assistant");
+        assert_eq!(records[1]["content"], "old completed answer");
+        assert!(records.iter().all(|r| r.get("submission_id").is_none()));
+        assert!(!tape.contains("must-not-replay"));
         let activity: alan_agent_protocol::UiActivitySnapshot =
             serde_json::from_slice(&shell.cat("/agent/2/machine/ui/activity").await.unwrap())
                 .unwrap();

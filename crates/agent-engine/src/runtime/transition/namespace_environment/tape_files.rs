@@ -137,3 +137,31 @@ pub(super) fn tape_record_bytes(
     bytes.push(b'\n');
     Ok(bytes)
 }
+
+impl super::NamespaceAgentFiles {
+    /// Project recovered dialogue into the fresh process before it accepts input.
+    /// These are display records without submission IDs. No input, provider,
+    /// command, request or action is dispatched during this projection.
+    pub(crate) async fn restore_dialogue(&self, messages: &[crate::tape::Message]) -> Result<()> {
+        let client = NamespaceClient::new(self.root.clone());
+        let path = format!("{}/machine/tape", self.agent_path);
+        if messages.is_empty() || client.stat_path(&path).await?.length != 0 {
+            return Ok(());
+        }
+        let writer = NamespaceTapeWriter::open(client, &path).await?;
+        for message in messages {
+            let role = if message.is_user() && !message.is_internal_control() {
+                "user"
+            } else if message.is_assistant() {
+                "assistant"
+            } else {
+                continue;
+            };
+            let content = message.non_thinking_text_content();
+            if !content.trim().is_empty() {
+                writer.append_record(role, &content, None, &[]).await?;
+            }
+        }
+        writer.finish().await
+    }
+}
