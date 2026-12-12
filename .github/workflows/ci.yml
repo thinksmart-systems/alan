@@ -51,6 +51,9 @@ jobs:
       - name: Audit unused Rust dependencies
         run: just unused-deps
 
+      - name: Check standalone fuzz targets compile
+        run: just fuzz-check
+
       - name: Run canonical quality gate
         run: ./scripts/check-quality.sh
         env:
@@ -83,6 +86,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          components: clippy
 
       - name: Setup NSH
         uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
@@ -95,8 +100,10 @@ jobs:
           cache-bin: false
           workspaces: "apps/alan-gui -> apps/alan-gui/target"
 
-      - name: Check apps/alan-gui
-        run: cargo check --manifest-path apps/alan-gui/Cargo.toml --locked
+      - name: Clippy and test apps/alan-gui
+        run: |
+          cargo clippy --manifest-path apps/alan-gui/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path apps/alan-gui/Cargo.toml --locked
 
   formal-check:
     name: Quint Formal Check
@@ -108,7 +115,7 @@ jobs:
         uses: taiki-e/install-action@just
 
       - name: Install Quint
-        run: npm install --global @informalsystems/quint
+        run: npm install --global @informalsystems/quint@0.35.0
 
       - name: Run Quint formal verification
         run: just formal-check
@@ -165,7 +172,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes lsof
 
       - name: Verify explicit migration with real process consumers
-        run: cargo test -p alan --test installation_migration_process_test -- --ignored --test-threads=1
+        run: cargo test --locked -p alan --test installation_migration_process_test -- --ignored --test-threads=1
 
   harness-autonomy:
     name: Harness Autonomy (Blocking)
@@ -260,7 +267,7 @@ jobs:
         env:
           CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov-target
         run: |
-          python3 scripts/build_artifacts.py run --target-dir target/llvm-cov-target -- cargo llvm-cov --workspace --lcov --output-path lcov.info
+          python3 scripts/build_artifacts.py run --target-dir target/llvm-cov-target -- cargo llvm-cov --locked --workspace --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7

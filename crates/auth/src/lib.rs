@@ -1,4 +1,4 @@
-#![deny(clippy::unwrap_used)]
+#![deny(unsafe_code, clippy::unwrap_used)]
 
 pub mod browser;
 mod chatgpt;
