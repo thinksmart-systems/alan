@@ -139,6 +139,7 @@ fn spawn_child(slave: &OwnedFd, master_to_close: RawFd) -> Result<Child> {
         .env(CHILD_ENV, "1")
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
+        .env_remove("NO_COLOR")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
