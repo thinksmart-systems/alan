@@ -49,6 +49,7 @@ pub(crate) fn is_git_repo_root(host_root: &Path) -> bool {
 pub(crate) fn materialize_clone(
     config: &CowWorkspaceConfig,
     canonical_host_root: &Path,
+    source: &Path,
     workspace_dir: &Path,
     workspace_id: &str,
     fallback_policy: CloneFallbackPolicy,
@@ -59,14 +60,29 @@ pub(crate) fn materialize_clone(
     let staging_parent = workspace_dir
         .parent()
         .ok_or_else(|| CowWorkspaceError::InvalidInput("workspace_dir has no parent".into()))?;
-    let host_meta = fs::symlink_metadata(canonical_host_root)?;
+    let host_meta = fs::symlink_metadata(source)?;
+    if !host_meta.is_dir()
+        || workspace_dir
+            .canonicalize()?
+            .starts_with(source.canonicalize()?)
+    {
+        return Err(CowWorkspaceError::InvalidInput(
+            "invalid workspace source".into(),
+        ));
+    }
     let staging_meta = fs::symlink_metadata(staging_parent)?;
     let same_device = host_meta.dev() == staging_meta.dev();
 
-    let force_cross_volume = fallback_policy == CloneFallbackPolicy::ForceCrossVolumeFallback;
+    // A copied linked-worktree .git file would point at another tree's index.
+    let force_cross_volume = fallback_policy == CloneFallbackPolicy::ForceCrossVolumeFallback
+        || (source_is_git
+            && !source
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir()));
 
     if same_device && !force_cross_volume {
-        match native_cow_clone(canonical_host_root, &tree_path)? {
+        match native_cow_clone(source, &tree_path)? {
             NativeCloneOutcome::Cloned => {
                 return Ok(MaterializedClone {
                     tree_path,
@@ -92,6 +108,15 @@ pub(crate) fn materialize_clone(
     // Fallback path: git worktree (deterministic) or sibling project-volume staging for non-Git.
     if source_is_git {
         create_git_worktree(canonical_host_root, &tree_path)?;
+        if let Err(err) = populate_worktree(source, &tree_path) {
+            let _ = remove_cloned_tree(
+                canonical_host_root,
+                &tree_path,
+                WorkspaceBacking::GitWorktree,
+                None,
+            );
+            return Err(err.into());
+        }
         return Ok(MaterializedClone {
             tree_path,
             backing_kind: WorkspaceBacking::GitWorktree,
@@ -114,8 +139,7 @@ pub(crate) fn materialize_clone(
         let sibling_tree = sibling_ws_dir.join("tree");
         let parent_meta = fs::symlink_metadata(&sibling_ws_dir)?;
         if parent_meta.dev() == host_meta.dev()
-            && let NativeCloneOutcome::Cloned =
-                native_cow_clone(canonical_host_root, &sibling_tree)?
+            && let NativeCloneOutcome::Cloned = native_cow_clone(source, &sibling_tree)?
         {
             return Ok(MaterializedClone {
                 tree_path: sibling_tree,
@@ -179,7 +203,7 @@ fn create_git_worktree(
     let output = Command::new("git")
         .arg("-C")
         .arg(host_root)
-        .args(["worktree", "add", "--detach"])
+        .args(["worktree", "add", "--detach", "--no-checkout"])
         .arg(tree_path)
         .arg("HEAD")
         .output()?;
@@ -362,4 +386,56 @@ fn reflink_walk_inner(
         }
     }
     Ok(())
+}
+
+/// Keep HEAD as the Git index while populating the actual dirty input, including
+/// untracked files, caches and deletions. Never follow input symlinks.
+fn populate_worktree(source: &Path, tree: &Path) -> Result<()> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(tree)
+        .args(["read-tree", "HEAD"])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "initializing worktree index failed"
+    );
+    copy_input(source, tree, true)
+}
+
+fn copy_input(source: &Path, tree: &Path, root: bool) -> Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        if root && entry.file_name() == ".git" {
+            continue;
+        }
+        let dest = tree.join(entry.file_name());
+        let meta = entry.file_type()?;
+        if meta.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(entry.path())?, dest)?;
+        } else if meta.is_dir() {
+            fs::create_dir(&dest)?;
+            copy_input(&entry.path(), &dest, false)?;
+            fs::set_permissions(dest, entry.metadata()?.permissions())?;
+        } else if meta.is_file() {
+            fs::copy(entry.path(), dest)?;
+        } else {
+            anyhow::bail!("unsupported special file in workspace input");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn freeze(source: &Path, dest: &Path, policy: CloneFallbackPolicy) -> Result<()> {
+    if policy != CloneFallbackPolicy::ForceCrossVolumeFallback
+        && matches!(native_cow_clone(source, dest)?, NativeCloneOutcome::Cloned)
+    {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        policy != CloneFallbackPolicy::RequireNativeCow && is_git_repo_root(source),
+        "cannot freeze workspace on this volume"
+    );
+    fs::create_dir(dest)?;
+    copy_input(source, dest, true)
 }

@@ -291,9 +291,13 @@ impl ExecutableArenaCoordinator {
         })?;
 
         // 2. Provision one isolated CoW workspace per contender, rolling back on error.
+        let input = Arc::clone(port)
+            .pin_input(source_grant)
+            .await
+            .map_err(ExecutableArenaError::WorkspacePort)?;
         let mut provisioned = Vec::with_capacity(request.contenders.len());
         for (idx, contender) in request.contenders.iter().enumerate() {
-            let ws = match port
+            let ws = match input
                 .create_contender_workspace(&ArenaWorkspaceCreateRequest {
                     candidate_id: contender.candidate_id.clone(),
                     source_grant: source_grant.to_string(),
@@ -352,6 +356,8 @@ impl ExecutableArenaCoordinator {
                 spec,
             });
         }
+
+        drop(input);
 
         // 3. Fork candidate branches in /mnt/branch with opaque workspace_ref metadata.
         if let Some(branch_client) = &self.branch_client {

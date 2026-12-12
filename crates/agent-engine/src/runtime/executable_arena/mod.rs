@@ -229,6 +229,13 @@ pub struct ArenaWinnerFlushOutcome {
 /// Host-agnostic port connecting `executable_arena` to `alan-os-host`'s CoW substrate.
 #[async_trait]
 pub trait ArenaWorkspacePort: Send + Sync {
+    /// Capture one private input for a single comparison. Drop the scoped
+    /// port after provisioning, before running any contender.
+    async fn pin_input(
+        self: Arc<Self>,
+        source_grant: &str,
+    ) -> Result<Arc<dyn ArenaWorkspacePort>, String>;
+
     /// Provision an isolated CoW clone for a contender and return its opaque ref +
     /// narrowed single-clone `ReadWrite` mount (plus optional `ReadOnly` verifier mount).
     async fn create_contender_workspace(
