@@ -30,6 +30,13 @@ struct MockArenaWorkspacePort {
 
 #[async_trait]
 impl ArenaWorkspacePort for MockArenaWorkspacePort {
+    async fn pin_input(
+        self: Arc<Self>,
+        _source_grant: &str,
+    ) -> Result<Arc<dyn ArenaWorkspacePort>, String> {
+        Ok(self)
+    }
+
     async fn create_contender_workspace(
         &self,
         request: &ArenaWorkspaceCreateRequest,

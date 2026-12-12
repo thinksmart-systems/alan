@@ -6,9 +6,9 @@
 
 ## 2. Pinned inputs
 
-- [ ] 2.1 Fork nested workspaces from the physical parent with a distinct Host destination.
-- [ ] 2.2 Pin one input across arena candidates and clean it on all exits.
-- [ ] 2.3 Verify dirty inputs, fallback, parent isolation and contender equality under Host changes.
+- [x] 2.1 Fork nested workspaces from the physical parent with a distinct Host destination.
+- [x] 2.2 Pin one input across arena candidates and clean it on all exits.
+- [x] 2.3 Verify dirty inputs, fallback, parent isolation and contender equality under Host changes.
 
 ## 3. Guarded publication
 

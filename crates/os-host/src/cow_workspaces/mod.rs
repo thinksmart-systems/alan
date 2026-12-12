@@ -15,6 +15,9 @@ mod evidence_tests;
 mod gc;
 mod git_export;
 mod hash;
+mod input;
+#[cfg(test)]
+mod input_tests;
 mod manifest;
 mod patch;
 mod sync;
@@ -217,15 +220,6 @@ impl CowWorkspaceManager {
             .map(WorkspaceRecord::summary)
     }
 
-    pub(crate) fn workspace_host_root(&self, workspace_ref: &WorkspaceRef) -> Option<PathBuf> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .workspaces
-            .get(workspace_ref)
-            .map(|record| record.host_root.clone())
-    }
-
     pub(crate) fn existing_flushed_patch_name(&self, workspace_ref: &str) -> Option<String> {
         let system_store = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -245,6 +239,45 @@ impl CowWorkspaceManager {
         host_root: &Path,
         options: CreateWorkspaceOptions,
     ) -> std::result::Result<CowWorkspaceSummary, CowWorkspaceError> {
+        self.create_from(host_root, options, None)
+    }
+
+    fn create_from(
+        &self,
+        host_root: &Path,
+        options: CreateWorkspaceOptions,
+        parent: Option<&WorkspaceRecord>,
+    ) -> std::result::Result<CowWorkspaceSummary, CowWorkspaceError> {
+        let record = self.prepare_workspace(host_root, options, parent)?;
+        let summary = record.summary();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let max = guard.config.max_active_cow_workspaces;
+        if guard.workspaces.len() >= max {
+            drop(guard);
+            let _ = remove_cloned_tree(
+                &record.host_root,
+                &record.tree_path,
+                record.backing_kind,
+                record.sibling_root.as_deref(),
+            );
+            let _ = fs::remove_dir_all(&record.workspace_dir);
+            return Err(CowWorkspaceError::ActiveCapacityReached { active: max, max });
+        }
+        guard
+            .workspaces
+            .insert(record.workspace_ref.clone(), record);
+        Ok(summary)
+    }
+
+    // Private arena inputs use the same backing, baseline and orphan metadata
+    // as writable candidates but are never registered or projected.
+    fn prepare_workspace(
+        &self,
+        host_root: &Path,
+        options: CreateWorkspaceOptions,
+        parent: Option<&WorkspaceRecord>,
+    ) -> std::result::Result<WorkspaceRecord, CowWorkspaceError> {
+        let source = parent.map_or(host_root, |p| p.tree_path.as_path());
         let (config, instance_dir) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard.workspaces.len();
@@ -276,6 +309,7 @@ impl CowWorkspaceManager {
         let materialized = match materialize_clone(
             &config,
             &canonical_host_root,
+            source,
             &workspace_dir,
             &workspace_id,
             options.fallback_policy,
@@ -296,13 +330,22 @@ impl CowWorkspaceManager {
         }
 
         let base_blob_path = workspace_dir.join(BASE_BLOBS_FILE);
-        let base_manifest = match TreeManifest::capture_base(
-            &materialized.tree_path,
-            &excludes,
-            &base_blob_path,
-            config.max_base_blob_bytes_per_file,
-            config.max_total_base_blobs_bytes,
-        ) {
+        // A nested delivery includes its inherited edits against the original Host.
+        let captured = if let Some(parent) = parent {
+            excludes.clone_from(&parent.excludes);
+            fs::copy(&parent.base_blob_path, &base_blob_path)
+                .map(|_| parent.base_manifest.clone())
+                .map_err(anyhow::Error::from)
+        } else {
+            TreeManifest::capture_base(
+                &materialized.tree_path,
+                &excludes,
+                &base_blob_path,
+                config.max_base_blob_bytes_per_file,
+                config.max_total_base_blobs_bytes,
+            )
+        };
+        let base_manifest = match captured {
             Ok(manifest) => manifest,
             Err(err) => {
                 let _ = remove_cloned_tree(
@@ -334,7 +377,7 @@ impl CowWorkspaceManager {
         let created_at_ms = now_ms();
         let record = WorkspaceRecord {
             delivering: false,
-            workspace_ref: workspace_ref.clone(),
+            workspace_ref,
             backing_kind: materialized.backing_kind,
             host_root: canonical_host_root,
             workspace_dir: workspace_dir.clone(),
@@ -361,24 +404,7 @@ impl CowWorkspaceManager {
             return Err(CowWorkspaceError::Other(err));
         }
 
-        let summary = record.summary();
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.workspaces.len() >= guard.config.max_active_cow_workspaces {
-            drop(guard);
-            let _ = remove_cloned_tree(
-                &record.host_root,
-                &record.tree_path,
-                record.backing_kind,
-                record.sibling_root.as_deref(),
-            );
-            let _ = fs::remove_dir_all(&workspace_dir);
-            return Err(CowWorkspaceError::ActiveCapacityReached {
-                active: config.max_active_cow_workspaces,
-                max: config.max_active_cow_workspaces,
-            });
-        }
-        guard.workspaces.insert(workspace_ref, record);
-        Ok(summary)
+        Ok(record)
     }
 
     /// Produce an opaque [`HostMountExport`] pinned strictly to the CoW clone directory.

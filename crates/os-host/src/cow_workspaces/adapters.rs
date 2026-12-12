@@ -109,20 +109,7 @@ impl CowBranchWorkspaceAdapter {
             .unwrap_or_else(|e| e.into_inner()) = host_root;
     }
 
-    fn resolve_source_host_root(
-        &self,
-        from_workspace_ref: Option<&str>,
-    ) -> std::result::Result<PathBuf, BranchWorkspacePortError> {
-        if let Some(raw_ref) = from_workspace_ref {
-            let ws_ref = WorkspaceRef::parse(raw_ref)
-                .map_err(|err| BranchWorkspacePortError::rejected(err.to_string()))?;
-            return self.manager.workspace_host_root(&ws_ref).ok_or_else(|| {
-                BranchWorkspacePortError::not_found(format!(
-                    "parent CoW workspace `{raw_ref}` is not active"
-                ))
-            });
-        }
-
+    fn resolve_source_host_root(&self) -> std::result::Result<PathBuf, BranchWorkspacePortError> {
         if let Some(grant_id) = self
             .default_source_grant
             .lock()
@@ -152,16 +139,29 @@ impl BranchWorkspacePort for CowBranchWorkspaceAdapter {
         &self,
         request: &BranchWorkspaceCreateRequest,
     ) -> std::result::Result<BranchWorkspaceProvisioned, BranchWorkspacePortError> {
-        let host_root = self.resolve_source_host_root(request.from_workspace_ref.as_deref())?;
+        let parent = request
+            .from_workspace_ref
+            .as_deref()
+            .map(|raw| self.manager.parent_input(raw))
+            .transpose()?;
+        let host_root = self.resolve_source_host_root()?;
+        if let Some(parent) = &parent
+            && dunce::canonicalize(&host_root).ok().as_ref() != Some(&parent.host_root)
+        {
+            return Err(BranchWorkspacePortError::rejected(
+                "parent belongs to another source",
+            ));
+        }
         let manager = self.manager.clone();
         let fallback_policy = self.fallback_policy;
         let summary = tokio::task::spawn_blocking(move || {
-            manager.create_workspace(
+            manager.create_from(
                 &host_root,
                 CreateWorkspaceOptions {
                     fallback_policy,
                     ..Default::default()
                 },
+                parent.as_ref(),
             )
         })
         .await
@@ -249,6 +249,7 @@ impl BranchWorkspacePort for CowBranchWorkspaceAdapter {
 /// and [`HostMountService`].
 #[derive(Clone, Debug)]
 pub struct CowArenaWorkspaceAdapter {
+    input: Option<Arc<super::input::ArenaInput>>,
     manager: CowWorkspaceManager,
     host_mount: Arc<HostMountService>,
     parent_pid: Arc<AtomicU64>,
@@ -275,6 +276,7 @@ impl CowArenaWorkspaceAdapter {
             manager,
             host_mount,
             parent_pid,
+            input: None,
             fallback_policy: CloneFallbackPolicy::Auto,
         }
     }
@@ -292,6 +294,28 @@ impl CowArenaWorkspaceAdapter {
 
 #[async_trait]
 impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
+    async fn pin_input(
+        self: Arc<Self>,
+        source_grant: &str,
+    ) -> Result<Arc<dyn ArenaWorkspacePort>, String> {
+        let pid = self.current_parent_pid();
+        if !self.host_mount.process_holds_grant(pid, source_grant) {
+            return Err("missing arena source grant".into());
+        }
+        let root = resolve_grant_host_root(&self.host_mount, source_grant)?;
+        let mut scoped = (*self).clone();
+        let manager = self.manager.clone();
+        let policy = self.fallback_policy;
+        let grant = source_grant.to_string();
+        let input =
+            tokio::task::spawn_blocking(move || manager.pin_input(root, grant, pid, policy))
+                .await
+                .map_err(|err| err.to_string())?
+                .map_err(|err| err.to_string())?;
+        scoped.input = Some(Arc::new(input));
+        Ok(Arc::new(scoped))
+    }
+
     async fn create_contender_workspace(
         &self,
         request: &alan_agent_engine::ArenaWorkspaceCreateRequest,
@@ -308,15 +332,21 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
         }
         let host_root = resolve_grant_host_root(&self.host_mount, &request.source_grant)?;
 
+        let input = self.input.clone().ok_or("missing pinned arena input")?;
+        if input.host != host_root || input.grant != request.source_grant || input.pid != parent_pid
+        {
+            return Err("arena source changed during provisioning".into());
+        }
         let manager = self.manager.clone();
         let fallback_policy = self.fallback_policy;
         let summary = tokio::task::spawn_blocking(move || {
-            manager.create_workspace(
+            manager.create_from(
                 &host_root,
                 CreateWorkspaceOptions {
                     fallback_policy,
                     ..Default::default()
                 },
+                Some(&input.record),
             )
         })
         .await
