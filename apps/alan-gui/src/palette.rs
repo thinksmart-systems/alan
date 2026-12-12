@@ -473,13 +473,11 @@ fn run(store: Store, command: &Command) {
     match command {
         Command::Window(id) => crate::desktop::restore(store, *id),
         Command::Decision(key, path, id) => {
-            if let Some((index, att)) = store
+            if let Some(att) = store
                 .attention()
                 .into_iter()
-                .enumerate()
-                .find(|(_, a)| &a.key == key && &a.agent == path && &a.request.id == id)
+                .find(|a| &a.key == key && &a.agent == path && &a.request.id == id)
             {
-                store.yield_index.set(index);
                 store.jump_to_yield(&att);
             }
         }

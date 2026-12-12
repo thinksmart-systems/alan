@@ -434,7 +434,7 @@ pub struct Store {
     pub mount_picker_query: Signal<String>,
     pub recent_mount_grants: Signal<Vec<String>>,
     pub saved_grants: Signal<Vec<SavedGrantDto>>,
-    pub yield_index: Signal<usize>,
+    yield_selection: Signal<Option<String>>,
     pub yield_inspect_open: Signal<bool>,
     pub toast: Signal<Option<(String, bool)>>,
     /// Progressive disclosure: Action receipts and request evidence.
@@ -536,7 +536,7 @@ impl Store {
             mount_picker_query: signal(String::new()),
             recent_mount_grants: signal(Vec::new()),
             saved_grants: signal(Vec::new()),
-            yield_index: signal(0),
+            yield_selection: signal(None),
             yield_inspect_open: signal(false),
             toast: signal(None),
             actions_open: signal(false),
@@ -1809,31 +1809,50 @@ impl Store {
         self.instances.with(|list| collect_attention(list))
     }
 
-    pub fn current_yield(&self) -> Option<(usize, usize, Attention)> {
+    fn yield_at_offset(&self, offset: isize) -> Option<(usize, usize, Attention)> {
         let list = self.attention();
         let len = list.len();
         if len == 0 {
             return None;
         }
-        let idx = clamped_yield_index(self.yield_index.get(), len);
+        let current = self
+            .yield_selection
+            .with(|selected| {
+                selected
+                    .as_ref()
+                    .and_then(|id| list.iter().position(|a| a.identity() == *id))
+            })
+            .unwrap_or(0);
+        let idx = (current as isize + offset).rem_euclid(len as isize) as usize;
         list.into_iter().nth(idx).map(|att| (idx, len, att))
     }
 
+    pub fn current_yield(&self) -> Option<(usize, usize, Attention)> {
+        self.yield_at_offset(0)
+    }
+
+    fn select_yield(&self, attention: &Attention) {
+        let id = attention.identity();
+        if self.yield_selection.get_untracked().as_ref() != Some(&id) {
+            self.yield_selection.set(Some(id));
+            self.answer_draft.set(String::new());
+        }
+    }
+
     pub fn next_yield(&self) {
-        let len = self.attention().len();
-        if len > 0 {
-            self.yield_index.update(|idx| *idx = (*idx + 1) % len);
+        if let Some((_, _, att)) = self.yield_at_offset(1) {
+            self.select_yield(&att);
         }
     }
 
     pub fn prev_yield(&self) {
-        let len = self.attention().len();
-        if len > 0 {
-            self.yield_index.update(|idx| *idx = (*idx + len - 1) % len);
+        if let Some((_, _, att)) = self.yield_at_offset(-1) {
+            self.select_yield(&att);
         }
     }
 
     pub fn jump_to_yield(&self, attention: &Attention) {
+        self.select_yield(attention);
         self.settings_open.set(false);
         self.mount_picker_open.set(false);
         self.palette_open.set(false);
@@ -1841,19 +1860,8 @@ impl Store {
     }
 
     pub fn cycle_and_jump_yield(&self) {
-        let list = self.attention();
-        if list.is_empty() {
-            return;
-        }
-        let next_idx = if list.len() > 1 {
-            let cur = clamped_yield_index(self.yield_index.get_untracked(), list.len());
-            (cur + 1) % list.len()
-        } else {
-            0
-        };
-        self.yield_index.set(next_idx);
-        if let Some(att) = list.get(next_idx) {
-            self.jump_to_yield(att);
+        if let Some((_, _, att)) = self.yield_at_offset(1) {
+            self.jump_to_yield(&att);
         }
     }
 
@@ -1955,6 +1963,7 @@ pub fn collect_attention(list: &[Instance]) -> Vec<Attention> {
         .iter()
         .filter(|i| i.link == Link::Live && i.snap_current())
     {
+        let start = out.len();
         for (path, requests) in std::iter::once((&instance.snap.agent, &instance.snap.requests))
             .chain(instance.snap.peers.iter().map(|p| (&p.path, &p.requests)))
         {
@@ -1969,6 +1978,8 @@ pub fn collect_attention(list: &[Instance]) -> Vec<Attention> {
                 });
             }
         }
+        // Keep cycling stable as the focused Agent trades places with a peer.
+        out[start..].sort_by(|a, b| a.agent.cmp(&b.agent));
     }
     out
 }
@@ -2169,10 +2180,6 @@ fn record_recent_mount_in(recent: &mut Vec<String>, path: String) {
     if recent.len() > 24 {
         recent.truncate(24);
     }
-}
-
-fn clamped_yield_index(index: usize, len: usize) -> usize {
-    if len == 0 { 0 } else { index.min(len - 1) }
 }
 
 /// Returns `(should_select_project, next_agent_list_open)` for a sidebar project click.
@@ -2505,9 +2512,6 @@ mod tests {
             merge_restored_draft("typing", &[("p1".into(), false, Vec::new())]),
             "p1\n\ntyping"
         );
-
-        assert_eq!(clamped_yield_index(0, 0), 0);
-        assert_eq!(clamped_yield_index(5, 3), 2);
     }
 
     #[test]

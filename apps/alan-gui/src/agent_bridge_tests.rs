@@ -1357,6 +1357,46 @@ fn mcp_json_input_redacts_credentials_across_snapshot_query_and_observe() {
 }
 
 #[test]
+fn selected_decision_follows_the_request_across_peer_refresh() {
+    with_core_bridge(|_, store| {
+        let request =
+            crate::model::PendingRequest::from_files("same", "confirmation", "Review", "{}");
+        let make = |key, active: &str, peer: &str| {
+            let mut i = mock_live_instance(key, active, "/agent/7");
+            i.snap.requests.push(request.clone());
+            i.snap.peers.push(crate::client::Peer {
+                path: peer.into(),
+                requests: vec![request.clone()],
+                ..Default::default()
+            });
+            i
+        };
+        store.instances.set(vec![make("a", "/agent/7", "/agent/9")]);
+        let selected = store
+            .attention()
+            .into_iter()
+            .find(|a| a.agent == "/agent/9")
+            .unwrap();
+        store.jump_to_yield(&selected);
+        store.instances.set(vec![
+            make("b", "/agent/9", "/agent/7"),
+            make("a", "/agent/9", "/agent/7"),
+        ]);
+        assert_eq!(
+            store.current_yield().unwrap().2.identity(),
+            selected.identity()
+        );
+        store.prev_yield();
+        assert_eq!(store.current_yield().unwrap().2.agent, "/agent/7");
+        store.next_yield();
+        assert_eq!(
+            store.current_yield().unwrap().2.identity(),
+            selected.identity()
+        );
+    });
+}
+
+#[test]
 fn desktop_keeps_project_follow_up_across_boot_and_root_reattachment() {
     let (mut h, store) = AgentCoreHarness::mount_with(|| {
         let store = Store::new();
