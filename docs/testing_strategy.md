@@ -30,6 +30,12 @@ cargo fmt --all -- --check
 ```
 
 Use `alan-llm`'s mock feature for deterministic provider-independent tests.
+`just quality` and the pre-push hook also need Python 3.11 or later on `PATH`
+for the harness tests that use `tomllib`.
+
+`apps/alan-gui` has its own Cargo workspace. Root `cargo test --workspace`
+never covers it; on macOS run `cargo test --locked --manifest-path apps/alan-gui/Cargo.toml`
+and `cargo clippy --locked --manifest-path apps/alan-gui/Cargo.toml --all-targets -- -D warnings`.
 
 ## Execution alphabet and AgentFS
 
