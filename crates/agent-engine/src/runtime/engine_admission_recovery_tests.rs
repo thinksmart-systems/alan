@@ -31,39 +31,6 @@ fn stores(temp: &TempDir) -> crate::AgentRuntimeStoreBindings {
     }
 }
 
-async fn settlement(
-    shell: &alan_shell::Shell,
-    id: &str,
-) -> anyhow::Result<(alan_agent_protocol::UiInputStatus, Option<String>)> {
-    settlement_at(shell, "/agent/1", id).await
-}
-
-async fn settlement_at(
-    shell: &alan_shell::Shell,
-    agent: &str,
-    id: &str,
-) -> anyhow::Result<(alan_agent_protocol::UiInputStatus, Option<String>)> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let events =
-                String::from_utf8(shell.cat(&format!("{agent}/machine/ui/events")).await?)?;
-            for line in events.lines() {
-                if let alan_agent_protocol::UiEvent::InputCompleted {
-                    submission_ids,
-                    status,
-                    error,
-                } = serde_json::from_str(line)?
-                    && submission_ids.iter().any(|entry| entry == id)
-                {
-                    return Ok((status, error));
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?
-}
-
 #[tokio::test]
 async fn admission_recovery_confirmed_none_rejects_input_and_turn_before_admission() {
     let temp = TempDir::new().unwrap();

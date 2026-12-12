@@ -192,6 +192,39 @@ fn mock_generation_response(content: impl Into<String>) -> GenerationResponse {
     }
 }
 
+async fn settlement(
+    shell: &alan_shell::Shell,
+    id: &str,
+) -> anyhow::Result<(alan_agent_protocol::UiInputStatus, Option<String>)> {
+    settlement_at(shell, "/agent/1", id).await
+}
+
+async fn settlement_at(
+    shell: &alan_shell::Shell,
+    agent: &str,
+    id: &str,
+) -> anyhow::Result<(alan_agent_protocol::UiInputStatus, Option<String>)> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events =
+                String::from_utf8(shell.cat(&format!("{agent}/machine/ui/events")).await?)?;
+            for line in events.lines() {
+                if let alan_agent_protocol::UiEvent::InputCompleted {
+                    submission_ids,
+                    status,
+                    error,
+                } = serde_json::from_str(line)?
+                    && submission_ids.iter().any(|entry| entry == id)
+                {
+                    return Ok((status, error));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
 async fn wait_for_ui_turn_completion(
     tail: &mut alan_shell::Tail,
     timeout: Duration,

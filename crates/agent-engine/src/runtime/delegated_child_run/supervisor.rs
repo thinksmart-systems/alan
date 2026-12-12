@@ -69,7 +69,6 @@ struct ChildFileObservation {
     action_ids: Vec<String>,
     action_events_offset: u64,
     ui_events_offset: u64,
-    terminal_error: Option<String>,
     process_result: Option<AgentExecutableResult>,
     activity: alan_agent_protocol::UiActivitySnapshot,
     notice: alan_agent_protocol::UiNoticeSnapshot,
@@ -186,11 +185,6 @@ impl DelegatedChildRunSupervisor {
                 action_ids,
                 action_events_offset,
                 ui_events_offset,
-                terminal_error: if notice.kind == alan_agent_protocol::UiNoticeKind::Error {
-                    Some(notice.message.clone())
-                } else {
-                    None
-                },
                 process_result: None,
                 activity,
                 notice,
@@ -241,9 +235,6 @@ impl DelegatedChildRunSupervisor {
             .and_then(|result| result.pause.as_ref())
             .map(|pause| pause.request_id.clone());
         let request_ids = pending_request_id.iter().cloned().collect();
-        let terminal_error = process_result
-            .as_ref()
-            .and_then(|result| result.error_message.clone());
         Ok(ChildFileObservation {
             process_exited: true,
             process_exit_code: Some(exit_code),
@@ -256,7 +247,6 @@ impl DelegatedChildRunSupervisor {
             action_ids: Vec::new(),
             action_events_offset: 0,
             ui_events_offset: 0,
-            terminal_error,
             process_result,
             activity,
             notice,
@@ -649,25 +639,8 @@ impl DelegatedChildRunSupervisor {
             )));
         }
 
-        if observation.activity.state == alan_agent_protocol::UiActivityState::Idle
-            && observation.ui_events_offset > 0
-        {
-            let status = if observation.terminal_error.is_some() {
-                ChildRuntimeStatus::Failed
-            } else {
-                ChildRuntimeStatus::Completed
-            };
-            return Ok(Some(ChildRuntimeWaitOutcome::Observed(
-                file_terminal_observation(
-                    observation.output_text.clone(),
-                    std::mem::take(warnings),
-                    status,
-                    observation.terminal_error.clone(),
-                    None,
-                ),
-            )));
-        }
-
+        // A live UI can be idle before the child publishes its final output.
+        // Only /proc exit and its matching result settle completion or failure.
         Ok(None)
     }
 
