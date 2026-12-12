@@ -210,6 +210,7 @@ pub enum Command {
     Window(u64),
     Agent(String, String),
     Decision(String, String, String),
+    AnotherView,
 
     Home,
     OpenProject,
@@ -323,6 +324,14 @@ pub fn items(store: Store) -> Vec<Item> {
             }
         }
     });
+    if let Some(i) = store.focused() {
+        let pid = i.agent_path();
+        desktop.push(Item {
+            label: "Another view of this Agent".into(),
+            hint: pid,
+            command: Command::AnotherView,
+        });
+    }
     desktop.append(&mut out);
     let mut out = desktop;
     if !store.attention().is_empty() {
@@ -482,6 +491,11 @@ fn run(store: Store, command: &Command) {
             }
         }
         Command::Agent(key, path) => store.open_agent(key.clone(), path.clone(), false),
+        Command::AnotherView => {
+            if let Some(i) = store.focused() {
+                store.open_agent(i.key().into(), i.agent_path(), true);
+            }
+        }
         Command::Home => store.go_home(),
         Command::OpenProject => {
             store.settings_open.set(false);
