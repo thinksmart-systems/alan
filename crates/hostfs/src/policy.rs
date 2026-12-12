@@ -294,3 +294,68 @@ fn strip_prefix_components(path: &Path, base: &Path) -> Option<Vec<String>> {
         None
     }
 }
+
+#[cfg(test)]
+mod mutant_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn strip_prefix_returns_empty_vec_on_exact_match() {
+        assert_eq!(
+            strip_prefix_components(Path::new("/a/b"), Path::new("/a/b")),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            strip_prefix_components(Path::new("/a"), Path::new("/a/b")),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_with_existing_parents_canonicalizes_missing_child_under_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        symlink(&real, &link).unwrap();
+
+        let expected = std::fs::canonicalize(&real).unwrap().join("future.txt");
+        assert_eq!(
+            resolve_with_existing_parents(&link.join("future.txt")),
+            expected
+        );
+    }
+
+    #[test]
+    fn is_child_read_denied_matches_shorter_denied_ancestor_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = HostDirPolicy::for_host_mount(dir.path(), &[dir.path().join("secret")], &[]);
+        assert!(policy.is_child_read_denied(&["secret".into(), "nested".into()], "leaf.txt"));
+        assert!(!policy.is_child_read_denied(&["public".into()], "leaf.txt"));
+    }
+
+    #[test]
+    fn symlink_root_honors_both_canonical_and_lexical_policy_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_protected = dir.path().join(".git").join("work");
+        std::fs::create_dir_all(&real_protected).unwrap();
+        let plain_alias = dir.path().join("alias_work");
+        symlink(&real_protected, &plain_alias).unwrap();
+
+        let p_canonical = HostDirPolicy::for_host_mount(&plain_alias, &[], &[".git"]);
+        assert!(p_canonical.is_write_protected(&[]));
+
+        let plain_real = dir.path().join("plain_real");
+        std::fs::create_dir_all(&plain_real).unwrap();
+        let git_alias = dir.path().join(".git").join("link_plain");
+        symlink(&plain_real, &git_alias).unwrap();
+
+        let p_lexical = HostDirPolicy::for_host_mount(&git_alias, &[], &[".git"]);
+        assert!(p_lexical.is_write_protected(&[]));
+
+        let deny_via_canonical =
+            HostDirPolicy::for_host_mount(&plain_alias, &[real_protected], &[]);
+        assert!(deny_via_canonical.is_read_denied(&[]));
+    }
+}
