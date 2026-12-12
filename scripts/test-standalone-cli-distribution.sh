@@ -21,6 +21,8 @@ if [[ "${ALAN_SKIP_BUILD:-0}" != 1 ]]; then
     ALAN_CLI_SOURCE="$(alan_build_cli "$PROJECT_ROOT" "$ALAN_STANDALONE_TARGET_DIR" "${build_flags[@]}")"
     export ALAN_CLI_SOURCE
     export ALAN_SKIP_BUILD=1
+else
+    export ALAN_RELEASE_BINARY="${ALAN_CLI_SOURCE:?ALAN_SKIP_BUILD requires ALAN_CLI_SOURCE}"
 fi
 
 fail() {
@@ -238,7 +240,7 @@ ALAN_CLI_INSTALL_DIR="$upgrade" "$SCRIPT_DIR/uninstall-cli.sh"
 [[ ! -e "$upgrade/alan" && ! -e "$upgrade/.alan-cli-manifest" ]] \
     || fail "uninstall retained owned canonical artifacts"
 
-ALAN_RELEASE_OUT_DIR="$TEST_ROOT/release" "$SCRIPT_DIR/assemble-cli-release.sh" --binary "$ALAN_CLI_SOURCE"
+ALAN_RELEASE_OUT_DIR="$TEST_ROOT/release" "$SCRIPT_DIR/assemble-cli-release.sh"
 archive=("$TEST_ROOT"/release/*.tar.gz)
 [[ -f "${archive[0]}" ]] || fail "release archive was not created"
 listing="$(tar -tzf "${archive[0]}")"
