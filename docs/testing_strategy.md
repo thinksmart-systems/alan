@@ -31,6 +31,10 @@ cargo fmt --all -- --check
 
 Use `alan-llm`'s mock feature for deterministic provider-independent tests.
 
+`apps/alan-gui` has its own Cargo workspace. Root `cargo test --workspace`
+never covers it; on macOS run `cargo test --locked --manifest-path apps/alan-gui/Cargo.toml`
+and `cargo clippy --locked --manifest-path apps/alan-gui/Cargo.toml --all-targets -- -D warnings`.
+
 ## Execution alphabet and AgentFS
 
 Event/Op tests prove only the records still used by Agent Execution Engine,
