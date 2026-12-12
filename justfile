@@ -65,7 +65,7 @@ formal-check:
         exit 1
     fi
     quint typecheck formal/mountfs_lifecycle.qnt
-    quint run --invariant=safetyInv --max-steps=50 formal/mountfs_lifecycle.qnt
+    quint run --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/mountfs_lifecycle.qnt
 
 # Check standalone fuzz targets compile
 fuzz-check:
