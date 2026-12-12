@@ -2,9 +2,9 @@
 // ownership protocol (crates/kernel/src/mountfs/walk_owner.rs) and Process
 // lifecycle with link_parent cascade cancellation (crates/kernel/src/process.rs).
 //
-// Run locally via `just formal-check`:
-//   quint typecheck formal/mountfs_lifecycle.qnt
-//   quint run --invariant=safetyInv --max-steps=50 formal/mountfs_lifecycle.qnt
+// `just formal-check` typechecks and samples traces through 50 steps.
+// `just formal-verify` checks every trace through four transitions with Apalache
+// (Java 21). This is bounded model checking, not a proof about the Rust runtime.
 
 module mountfs_lifecycle {
   // Small finite domains for bounded model checking and simulation.

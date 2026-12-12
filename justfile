@@ -67,6 +67,10 @@ formal-check:
     quint typecheck formal/mountfs_lifecycle.qnt
     quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/mountfs_lifecycle.qnt
 
+# Symbolically check reachable lifecycle states through four transitions (Java 21).
+formal-verify:
+    quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/mountfs_lifecycle.qnt
+
 # Check standalone fuzz targets compile
 fuzz-check:
     cargo check --manifest-path fuzz/Cargo.toml
