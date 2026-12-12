@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;

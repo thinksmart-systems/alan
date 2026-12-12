@@ -6,7 +6,7 @@
 //! file surfaces; `machine/tape`, memory, and context remain file views above
 //! this store.
 
-#![deny(unsafe_code, clippy::unwrap_used)]
+#![deny(unsafe_code)]
 
 pub mod recall;
 

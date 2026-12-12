@@ -1,5 +1,7 @@
 //! Slice 4 integration coverage: legacy v1 migration and runtime quota persistence.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;

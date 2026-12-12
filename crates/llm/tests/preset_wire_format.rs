@@ -5,6 +5,8 @@
 //! asserted request path is exactly the canonical preset path plus the driver's
 //! own endpoint suffix.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::sync::{Arc, Mutex};
 
 use alan_llm::factory::{ProviderConfig, create_provider};

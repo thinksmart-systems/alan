@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::time::Duration;
 
 use alan_agent_engine::{AgentProcessConfig, LlmClient, ToolRegistry};

@@ -107,7 +107,7 @@ async fn main() -> Result<()> {
                         _ => "unavailable",
                     });
                     let cleanup = operation::settle_attempt(&root, &shell, &mut attempt).await;
-                    for (key, value) in cleanup.as_object().unwrap() {
+                    for (key, value) in cleanup.as_object().context("invalid cleanup receipt")? {
                         row[key] = value.clone();
                     }
                     row["raw_events"] = json!(attempt.events);

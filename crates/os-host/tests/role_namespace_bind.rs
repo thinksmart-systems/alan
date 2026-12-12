@@ -1,5 +1,7 @@
 //! Slice 4.3 integration coverage: per-process role binds in an embedded host.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 

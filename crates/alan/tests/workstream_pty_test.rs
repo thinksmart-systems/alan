@@ -1,4 +1,5 @@
 #![cfg(unix)]
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
 
 use std::io::{Read, Write};
 use std::num::NonZeroU16;

@@ -20,12 +20,7 @@
 //! Accounts and pools are duck-typed: both expose the identical callable layout,
 //! so a consumer never branches on whether a bound endpoint is one or the other.
 
-#![deny(
-    unsafe_code,
-    clippy::unwrap_used,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
+#![deny(unsafe_code, clippy::print_stdout, clippy::print_stderr)]
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};

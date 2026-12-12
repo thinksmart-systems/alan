@@ -15,6 +15,8 @@
 //! 3. `/proc` commit + cascade closes a `link_parent` child's wait stream while a
 //!    detached sibling keeps running.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;

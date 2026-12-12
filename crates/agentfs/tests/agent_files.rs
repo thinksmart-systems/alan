@@ -3,5 +3,7 @@
 //! tape, requests and actions as files; the shell writes io/input; consumers
 //! read/tail. No `EventEnvelope` on the path — everything is aP file IO.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 include!("agent_files/io_and_action_contracts.inc.rs");
 include!("agent_files/machine_and_event_contracts.inc.rs");

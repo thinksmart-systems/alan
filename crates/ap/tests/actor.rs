@@ -10,6 +10,8 @@
 //!   blocked-stream, and subsequent calls fail with [`ErrorCode::Io`], and
 //!   [`ActorExitHandle`] reports [`ActorExitReason::Panicked`].
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc};

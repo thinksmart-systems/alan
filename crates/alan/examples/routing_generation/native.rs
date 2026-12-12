@@ -55,7 +55,10 @@ impl LlmProvider for GenerationAdvice {
             job: self.job.clone(),
         };
         {
-            let mut slot = self.job.lock().unwrap();
+            let mut slot = self
+                .job
+                .lock()
+                .map_err(|_| anyhow::anyhow!("generation job lock poisoned"))?;
             ensure!(slot.is_none(), "baseline already owns a generation task");
             *slot = Some(tokio::spawn(async move {
                 let result = advice.run(request, cancellation).await;

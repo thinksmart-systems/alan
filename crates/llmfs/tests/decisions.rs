@@ -1,5 +1,7 @@
 //! Public first-class typed Decision (`decision.v1`) file-surface contracts.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,

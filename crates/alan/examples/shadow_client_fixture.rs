@@ -37,9 +37,8 @@ impl LlmClientFactory for Factory {
         selected: Option<&str>,
         _: &ConnectionsFile,
     ) -> Result<LlmClient> {
-        match selected {
-            Some("evaluation") if self.baseline.is_some() => {
-                let (root, connection_path, receipt) = self.baseline.as_ref().unwrap();
+        match (selected, &self.baseline) {
+            (Some("evaluation"), Some((root, connection_path, receipt))) => {
                 Ok(LlmClient::new(native::GenerationAdvice {
                     root: root.clone(),
                     connection_path: connection_path.clone(),
@@ -47,11 +46,11 @@ impl LlmClientFactory for Factory {
                     job: self.generation_job.clone(),
                 }))
             }
-            Some("evaluation") => Ok(LlmClient::new(TypesafeEvaluationClient::new(
+            (Some("evaluation"), None) => Ok(LlmClient::new(TypesafeEvaluationClient::new(
                 std::env::var("TYPESAFE_API_KEY")?,
                 "jev-1.13.0".into(),
             )?)),
-            Some("main") => Ok(LlmClient::new(self.generation.clone())),
+            (Some("main"), _) => Ok(LlmClient::new(self.generation.clone())),
             _ => anyhow::bail!("unknown qualification profile"),
         }
     }
@@ -291,8 +290,10 @@ async fn main() -> Result<()> {
                                     "evaluation identity changed"
                                 );
                                 if let Some(request) = &mut response_request {
-                                    let request_id =
-                                        request["request_id"].as_str().unwrap().to_owned();
+                                    let request_id = request["request_id"]
+                                        .as_str()
+                                        .context("pending response lost its request ID")?
+                                        .to_owned();
                                     ensure!(
                                         id == format!("response:{request_id}"),
                                         "response identity changed"
@@ -394,13 +395,17 @@ async fn main() -> Result<()> {
     }
     .await;
     let shutdown = manager.shutdown().await;
-    let job = generation_job.lock().unwrap().take();
-    let job_result = if let Some(job) = job {
-        job.await
+    let job = generation_job
+        .lock()
+        .map(|mut slot| slot.take())
+        .map_err(|_| anyhow::anyhow!("generation job lock poisoned"));
+    let job_result = match job {
+        Ok(Some(job)) => job
+            .await
             .context("generation cleanup task failed")
-            .and_then(|result| result)
-    } else {
-        Ok(())
+            .and_then(|result| result),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
     };
     let baseline_shutdown = if let Some(manager) = baseline_manager {
         manager.shutdown().await

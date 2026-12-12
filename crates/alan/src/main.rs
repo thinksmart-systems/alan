@@ -1,7 +1,5 @@
 //! Alan — a programmable personal computing environment.
 
-#![deny(clippy::unwrap_used)]
-
 mod cli;
 mod foreground;
 mod legacy_cli;

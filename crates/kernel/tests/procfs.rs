@@ -5,6 +5,8 @@
 //! public), write the exec spec, and `clunk` to commit — so an aP-only client
 //! needs no side API to launch a process.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 include!("procfs/lifecycle_and_io_contract.inc.rs");
 include!("procfs/observation_and_namespace_contract.inc.rs");
 include!("procfs/namespace_generation_contract.inc.rs");

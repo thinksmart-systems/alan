@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use alan_ap::{ErrorCode, Fid, FileKind, FileServer, OpenMode};
 use alan_memfs::MemFs;
 
