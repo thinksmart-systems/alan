@@ -545,3 +545,90 @@ fn is_stricter_access(access: Access, ceiling: Access) -> bool {
 fn is_prefix(prefix: &[String], components: &[String]) -> bool {
     components.len() >= prefix.len() && prefix.iter().zip(components).all(|(a, b)| a == b)
 }
+
+#[cfg(test)]
+mod mutant_tests {
+    use super::*;
+    use alan_ap::reference::MemFs;
+
+    fn dummy_mount(path: &str, access: Access) -> Mount {
+        let prefix = split_path(path);
+        Mount {
+            canonical_prefix: prefix.clone(),
+            prefix,
+            tree: InProcessTransport::new(Arc::new(MemFs::new())),
+            access,
+        }
+    }
+
+    #[test]
+    fn resolved_canonical_target_path_normalizes_and_preserves_bind_identity() {
+        let mut ns = Namespace::new();
+        ns.mount(
+            "/mnt/work",
+            InProcessTransport::new(Arc::new(MemFs::new())),
+            Access::ReadWrite,
+        );
+        ns.bind("/alias/proj", "/mnt/work");
+
+        let resolved = ns.resolve("/alias/proj/sub/../file.txt").unwrap();
+        assert_eq!(resolved.canonical_target_path(), "/mnt/work/file.txt");
+    }
+
+    #[test]
+    fn nearest_explicit_ancestor_access_picks_deepest_strict_prefix_only() {
+        // Ascending ancestor order: /a (RW) then /a/b (RO) -> /a/b/c picks /a/b (RO).
+        let asc = vec![
+            dummy_mount("/a", Access::ReadWrite),
+            dummy_mount("/a/b", Access::ReadOnly),
+            dummy_mount("/a/b/c", Access::ReadWrite),
+        ];
+        assert_eq!(
+            nearest_explicit_ancestor_access(
+                &asc,
+                &[Some(Access::ReadWrite), Some(Access::ReadOnly), None],
+                2
+            ),
+            Some(Access::ReadOnly)
+        );
+
+        // Descending ancestor order: /a/b (RO) then /a (RW) -> /a/b/c still picks /a/b (RO).
+        let desc = vec![
+            dummy_mount("/a/b", Access::ReadOnly),
+            dummy_mount("/a", Access::ReadWrite),
+            dummy_mount("/a/b/c", Access::ReadWrite),
+        ];
+        assert_eq!(
+            nearest_explicit_ancestor_access(
+                &desc,
+                &[Some(Access::ReadOnly), Some(Access::ReadWrite), None],
+                2
+            ),
+            Some(Access::ReadOnly)
+        );
+
+        // Descendant's own explicit access must never count as its own ancestor.
+        let self_explicit = vec![
+            dummy_mount("/a", Access::ReadOnly),
+            dummy_mount("/a/b", Access::ReadWrite),
+        ];
+        assert_eq!(
+            nearest_explicit_ancestor_access(
+                &self_explicit,
+                &[Some(Access::ReadOnly), Some(Access::ReadWrite)],
+                1
+            ),
+            Some(Access::ReadOnly)
+        );
+
+        // Shorter non-prefix sibling must never match as an ancestor.
+        let unrelated = vec![
+            dummy_mount("/x", Access::ReadOnly),
+            dummy_mount("/a/b", Access::ReadWrite),
+        ];
+        assert_eq!(
+            nearest_explicit_ancestor_access(&unrelated, &[Some(Access::ReadOnly), None], 1),
+            None
+        );
+    }
+}
