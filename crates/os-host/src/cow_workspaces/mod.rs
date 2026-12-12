@@ -9,6 +9,9 @@
 
 pub mod adapters;
 mod clone;
+mod evidence;
+#[cfg(test)]
+mod evidence_tests;
 mod gc;
 mod git_export;
 mod hash;
@@ -60,7 +63,9 @@ pub use types::{
 const BASE_BLOBS_FILE: &str = "base.blobs";
 const BASE_MANIFEST_FILE: &str = "base_manifest.json";
 
+#[derive(Clone)]
 struct WorkspaceRecord {
+    delivering: bool,
     workspace_ref: WorkspaceRef,
     backing_kind: WorkspaceBacking,
     host_root: PathBuf,
@@ -234,27 +239,6 @@ impl CowWorkspaceManager {
             .then_some(patch_name)
     }
 
-    pub(crate) fn write_evidence_patch(
-        &self,
-        workspace_ref: &WorkspaceRef,
-        provenance: &IntentProvenance,
-    ) -> std::result::Result<String, CowWorkspaceError> {
-        let system_store = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.config.system_store.clone()
-        };
-        let report = self.export_patch(workspace_ref, provenance)?;
-        let evidence_dir = system_store.cow_workspace_evidence()?;
-        fs::create_dir_all(&evidence_dir)?;
-        let patch_file_name = format!("{}.patch", workspace_ref.as_str());
-        write_bytes_atomic(
-            &evidence_dir.join(&patch_file_name),
-            report.patch_text.as_bytes(),
-            "evidence patch",
-        )?;
-        Ok(patch_file_name)
-    }
-
     /// Fork an isolated full-tree CoW workspace from `host_root`.
     pub fn create_workspace(
         &self,
@@ -349,6 +333,7 @@ impl CowWorkspaceManager {
 
         let created_at_ms = now_ms();
         let record = WorkspaceRecord {
+            delivering: false,
             workspace_ref: workspace_ref.clone(),
             backing_kind: materialized.backing_kind,
             host_root: canonical_host_root,
@@ -537,31 +522,20 @@ impl CowWorkspaceManager {
         workspace_ref: &WorkspaceRef,
         provenance: &IntentProvenance,
     ) -> std::result::Result<PatchExportReport, CowWorkspaceError> {
-        let (backing_kind, base_manifest, base_blob_path, tree_path, host_root, excludes) = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let record = guard
-                .workspaces
-                .get(workspace_ref)
-                .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?;
-            (
-                record.backing_kind,
-                record.base_manifest.clone(),
-                record.base_blob_path.clone(),
-                record.tree_path.clone(),
-                record.host_root.clone(),
-                record.excludes.clone(),
-            )
-        };
-        generate_patch(
-            workspace_ref,
-            backing_kind,
-            &base_manifest,
-            &base_blob_path,
-            &tree_path,
-            &host_root,
-            &excludes,
-            provenance,
-        )
+        let record = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .workspaces
+            .get(workspace_ref)
+            .cloned()
+            .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?;
+        let current = TreeManifest::scan(&record.tree_path, &record.excludes)?;
+        let patch = generate_patch(&record, &current, provenance)?;
+        if patch.diff_summary.is_empty() {
+            return Err(CowWorkspaceError::NoChangesToExport);
+        }
+        Ok(patch)
     }
 
     /// Materialize clean workspace changes onto a fresh Git branch in the Host repository
@@ -605,6 +579,14 @@ impl CowWorkspaceManager {
     ) -> std::result::Result<(), CowWorkspaceError> {
         let record = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(record) = guard.workspaces.get(workspace_ref)
+                && (record.delivering
+                    || record.workspace_dir.join(evidence::PENDING).try_exists()?)
+            {
+                return Err(CowWorkspaceError::InvalidInput(format!(
+                    "pending delivery for {workspace_ref}"
+                )));
+            }
             guard
                 .workspaces
                 .remove(workspace_ref)
@@ -640,78 +622,15 @@ impl CowWorkspaceManager {
         scorecard_summary: Option<&str>,
         actor: &str,
     ) -> std::result::Result<Option<FlushedWorkspaceEvidence>, CowWorkspaceError> {
-        let (applied, backing_kind, system_store) = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let record = guard
-                .workspaces
-                .get(workspace_ref)
-                .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?;
-            (
-                record.applied_to_host,
-                record.backing_kind,
-                guard.config.system_store.clone(),
-            )
-        };
-
-        if applied {
-            self.discard_workspace(workspace_ref, service, actor)?;
-            return Ok(None);
-        }
-
-        let patch_report = match self.export_patch(workspace_ref, provenance) {
-            Ok(report) => Some(report),
-            Err(CowWorkspaceError::NoChangesToExport) if scorecard_summary.is_none() => None,
-            Err(CowWorkspaceError::NoChangesToExport) => Some(PatchExportReport {
-                workspace_ref: workspace_ref.clone(),
-                backing_kind,
-                patch_text: format!(
-                    "From: Alan CoW Workspace <alan@local>\nSubject: [PATCH] {}\nAlan-Workstream: {}\nAlan-Rollout: {}\nAlan-Why: {}\nAlan-Workspace: {}\nAlan-Backing: {}\n\n",
-                    provenance.why,
-                    provenance.workstream,
-                    provenance.rollout_ref,
-                    provenance.why,
-                    workspace_ref,
-                    backing_kind
-                ),
-                diff_summary: DiffSummary::default(),
-                provenance: provenance.clone(),
-            }),
-            Err(err) => return Err(err),
-        };
-
-        let flushed = if let Some(report) = patch_report {
-            let evidence_dir = system_store.cow_workspace_evidence()?;
-            fs::create_dir_all(&evidence_dir)?;
-            let patch_file_name = format!("{}.patch", workspace_ref.as_str());
-            let summary_file_name = format!("{}.summary.json", workspace_ref.as_str());
-            let patch_path = evidence_dir.join(&patch_file_name);
-            let summary_path = evidence_dir.join(&summary_file_name);
-
-            write_bytes_atomic(&patch_path, report.patch_text.as_bytes(), "evidence patch")?;
-
-            let summary_doc = EvidenceSummaryDoc {
-                workspace_ref: workspace_ref.clone(),
-                backing_kind: report.backing_kind,
-                patch_file_name: patch_file_name.clone(),
-                diff_summary: report.diff_summary.clone(),
-                provenance: report.provenance.clone(),
-                scorecard_summary: scorecard_summary.map(ToString::to_string),
-                flushed_at_ms: now_ms(),
-            };
-            write_json_atomic(&summary_path, &summary_doc, "evidence summary")?;
-
-            Some(FlushedWorkspaceEvidence {
-                workspace_ref: workspace_ref.clone(),
-                backing_kind: report.backing_kind,
-                patch_file_name,
-                summary_file_name,
-                diff_summary: report.diff_summary,
-                provenance: report.provenance,
-            })
-        } else {
+        let applied = self
+            .get_workspace(workspace_ref)
+            .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?
+            .applied_to_host;
+        let flushed = if applied {
             None
+        } else {
+            self.deliver(workspace_ref, provenance, scorecard_summary, true)?
         };
-
         self.discard_workspace(workspace_ref, service, actor)?;
         Ok(flushed)
     }
@@ -784,7 +703,7 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8], label: &str) -> Result<()> {
             .open(&tmp)
             .with_context(|| format!("write temp {label} {}", tmp.display()))?;
         file.write_all(bytes)?;
-        file.flush()?;
+        file.sync_all()?;
     }
     fs::rename(&tmp, path).with_context(|| format!("replace {label} {}", path.display()))?;
     Ok(())

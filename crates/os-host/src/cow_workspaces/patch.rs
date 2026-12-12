@@ -1,7 +1,7 @@
 //! Unified `.patch` generator with Intent Provenance headers.
 //!
-//! Generates standard `diff --git` unified diffs compatible with `git apply`
-//! and `patch -p1`, excluding `.git/` and build/cache paths.
+//! Text hunks are a preview. The delivery manifest owns the exact result for
+//! binary changes and content outside the preview budget.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -9,34 +9,21 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use super::hash::{Sha256, to_hex};
 use super::manifest::{ManifestEntry, TreeManifest, compute_diff_summary, read_base_blob};
-use super::types::{
-    CowWorkspaceError, FileChangeKind, IntentProvenance, PatchExportReport, WorkspaceBacking,
-    WorkspaceRef,
-};
+use super::types::{CowWorkspaceError, FileChangeKind, IntentProvenance, PatchExportReport};
 
 const CONTEXT_LINES: usize = 3;
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Unified patch generation takes explicit manifest, blob, tree, host, and provenance inputs"
-)]
-pub(crate) fn generate_patch(
-    workspace_ref: &WorkspaceRef,
-    backing_kind: WorkspaceBacking,
-    base: &TreeManifest,
-    base_blob_path: &Path,
-    workspace_tree: &Path,
-    host_root: &Path,
-    excludes: &[String],
+pub(super) fn generate_patch(
+    record: &super::WorkspaceRecord,
+    workspace_now: &TreeManifest,
     provenance: &IntentProvenance,
-) -> std::result::Result<PatchExportReport, CowWorkspaceError> {
-    let workspace_now = TreeManifest::scan(workspace_tree, excludes)?;
-    let diff_summary = compute_diff_summary(base, &workspace_now);
-    if diff_summary.is_empty() {
-        return Err(CowWorkspaceError::NoChangesToExport);
-    }
-
+) -> Result<PatchExportReport, CowWorkspaceError> {
+    let workspace_ref = &record.workspace_ref;
+    let backing_kind = record.backing_kind;
+    let base = &record.base_manifest;
+    let diff_summary = compute_diff_summary(base, workspace_now);
     let mut patch = String::new();
     let _ = writeln!(patch, "From: Alan CoW Workspace <alan@local>");
     let _ = writeln!(patch, "Subject: [PATCH] {}", provenance.why);
@@ -57,9 +44,8 @@ pub(crate) fn generate_patch(
             entry.kind,
             base_entry,
             ws_entry,
-            base_blob_path,
-            workspace_tree,
-            host_root,
+            &record.base_blob_path,
+            &record.tree_path,
         )?;
     }
 
@@ -72,10 +58,6 @@ pub(crate) fn generate_patch(
     })
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Per-file diff builder takes base/workspace entries and their respective backing roots"
-)]
 fn append_file_diff(
     out: &mut String,
     rel: &str,
@@ -84,9 +66,25 @@ fn append_file_diff(
     ws_entry: Option<&ManifestEntry>,
     base_blob_path: &Path,
     workspace_tree: &Path,
-    host_root: &Path,
 ) -> Result<()> {
-    let old_bytes = load_base_bytes(rel, base_entry, base_blob_path, host_root)?;
+    if matches!(
+        base_entry,
+        Some(ManifestEntry::File {
+            base_blob: None,
+            ..
+        })
+    ) {
+        let _ = writeln!(
+            out,
+            "Base content unavailable for {rel} (outside capture budget)"
+        );
+        return Ok(());
+    }
+    if matches!(ws_entry, Some(ManifestEntry::File { size, .. }) if *size > 4 * 1024 * 1024) {
+        let _ = writeln!(out, "Large file {rel} omitted from textual preview");
+        return Ok(());
+    }
+    let old_bytes = load_base_bytes(base_entry, base_blob_path)?;
     let new_bytes = load_workspace_bytes(rel, ws_entry, workspace_tree)?;
 
     let _ = writeln!(out, "diff --git a/{rel} b/{rel}");
@@ -144,12 +142,7 @@ fn entry_git_mode(entry: Option<&ManifestEntry>) -> &'static str {
     }
 }
 
-fn load_base_bytes(
-    rel: &str,
-    entry: Option<&ManifestEntry>,
-    base_blob_path: &Path,
-    host_root: &Path,
-) -> Result<Vec<u8>> {
+fn load_base_bytes(entry: Option<&ManifestEntry>, base_blob_path: &Path) -> Result<Vec<u8>> {
     match entry {
         None => Ok(Vec::new()),
         Some(ManifestEntry::Symlink { target }) => Ok(target.to_string_lossy().as_bytes().to_vec()),
@@ -157,16 +150,7 @@ fn load_base_bytes(
             base_blob: Some(slice),
             ..
         }) => read_base_blob(base_blob_path, *slice),
-        Some(ManifestEntry::File {
-            base_blob: None, ..
-        }) => {
-            let host_path = host_root.join(rel);
-            if host_path.is_file() {
-                Ok(fs::read(host_path)?)
-            } else {
-                Ok(Vec::new())
-            }
-        }
+        Some(ManifestEntry::File { .. }) => anyhow::bail!("uncaptured base"),
     }
 }
 
@@ -178,7 +162,14 @@ fn load_workspace_bytes(
     match entry {
         None => Ok(Vec::new()),
         Some(ManifestEntry::Symlink { target }) => Ok(target.to_string_lossy().as_bytes().to_vec()),
-        Some(ManifestEntry::File { .. }) => Ok(fs::read(workspace_tree.join(rel))?),
+        Some(ManifestEntry::File { sha256, .. }) => {
+            let bytes = fs::read(workspace_tree.join(rel))?;
+            anyhow::ensure!(
+                to_hex(&Sha256::digest_bytes(&bytes)) == *sha256,
+                "workspace changed during patch export"
+            );
+            Ok(bytes)
+        }
     }
 }
 

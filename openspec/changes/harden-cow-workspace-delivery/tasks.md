@@ -1,8 +1,8 @@
 ## 1. Recoverable handoff
 
-- [ ] 1.1 Preserve changed content and base identities independently of the live Host.
-- [ ] 1.2 Protect failed delivery through exit and orphan GC, and report errors.
-- [ ] 1.3 Verify binary, large, deleted and linked paths, concurrent edits and failure retention.
+- [x] 1.1 Preserve changed content and base identities independently of the live Host.
+- [x] 1.2 Protect failed delivery through exit and orphan GC, and report errors.
+- [x] 1.3 Verify binary, large, deleted and linked paths, concurrent edits and failure retention.
 
 ## 2. Pinned inputs
 

@@ -22,7 +22,7 @@ pub(crate) struct BlobSlice {
     pub(crate) len: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ManifestEntry {
     File {
@@ -198,9 +198,9 @@ fn scan_dir_recursive(
     for entry in children {
         let path = entry.path();
         let file_name = entry.file_name();
-        let Some(name_str) = file_name.to_str() else {
-            continue;
-        };
+        let name_str = file_name
+            .to_str()
+            .context("workspace contains non-UTF-8 path component")?;
         let rel_path = path
             .strip_prefix(root)
             .with_context(|| format!("strip prefix {} from {}", root.display(), path.display()))?;
