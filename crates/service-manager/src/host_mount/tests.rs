@@ -421,6 +421,8 @@ fn explicit_child_handle_can_remap_and_narrow_authority() {
         Access::ReadOnly
     );
     assert!(service.grant_is_visible_to("grant-source", Some(2)));
+    assert!(service.process_can_write_grant(Pid(1), "grant-source"));
+    assert!(!service.process_can_write_grant(Pid(2), "grant-source"));
     let adapter = service
         .reconcile(2, binding("/mnt/review"))
         .unwrap()

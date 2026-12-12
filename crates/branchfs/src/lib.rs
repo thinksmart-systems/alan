@@ -48,6 +48,17 @@ pub enum BranchStatus {
     Selected,
 }
 
+/// Bounded Host observation. Reading this value cannot initiate delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Prepared,
+    Applying,
+    Applied,
+    Conflict,
+    RecoveryRequired,
+}
+
 /// Inspectable branch metadata served at `branches/<id>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BranchRecord {
@@ -57,6 +68,8 @@ pub struct BranchRecord {
     pub base: Option<String>,
     pub root: ContentHash,
     pub status: BranchStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,6 +92,7 @@ impl BranchRecord {
             base: None,
             root,
             status: BranchStatus::Active,
+            delivery: None,
             score: None,
             summary: None,
             workspace_ref: None,
@@ -103,6 +117,7 @@ impl BranchRecord {
             base: Some(base),
             root,
             status: BranchStatus::Active,
+            delivery: None,
             score: None,
             summary: None,
             workspace_ref,
@@ -239,7 +254,24 @@ impl BranchFs {
 
     /// Return a visible branch record for tests and bootstrap code.
     pub async fn branch(&self, id: &str) -> Option<BranchRecord> {
-        self.state.lock().await.branches.get(id).cloned()
+        let mut state = self.state.lock().await;
+        self.refresh_delivery(&mut state, &Node::Branch(id.to_owned()));
+        state.branches.get(id).cloned()
+    }
+
+    fn refresh_delivery(&self, state: &mut State, node: &Node) {
+        let Node::Branch(id) = node else { return };
+        let Some(record) = state.branches.get_mut(id) else {
+            return;
+        };
+        let status = self
+            .workspace_port
+            .as_ref()
+            .and_then(|port| port.delivery_status(record.workspace_ref.as_deref()?));
+        if record.delivery != status {
+            record.delivery = status;
+            state.versions.bump(node_identity(node).1);
+        }
     }
 
     /// Discard all active non-selected candidate branches, immediately purging any
@@ -577,6 +609,7 @@ impl FileServer for BranchFs {
         for name in names {
             node = state.child(&node, name)?;
         }
+        self.refresh_delivery(&mut state, &node);
         let qid = state.qid(&node);
         state.fids.insert(newfid, BranchFid::at(node));
         Ok(qid)
@@ -595,6 +628,7 @@ impl FileServer for BranchFs {
             let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
             f.mode = Some(mode);
         }
+        self.refresh_delivery(&mut state, &node);
         Ok(state.qid(&node))
     }
 
@@ -614,7 +648,8 @@ impl FileServer for BranchFs {
         if let Some(stream) = stream {
             return Ok(stream.read(offset, count).await);
         }
-        let state = self.state.lock().await;
+        let mut state = self.state.lock().await;
+        self.refresh_delivery(&mut state, &node);
         Ok(slice(state.computed_bytes(&node)?, offset, count))
     }
 
@@ -642,8 +677,9 @@ impl FileServer for BranchFs {
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        let state = self.state.lock().await;
+        let mut state = self.state.lock().await;
         let node = state.node_of(fid)?;
+        self.refresh_delivery(&mut state, &node);
         let length = match &node {
             Node::Events => {
                 state

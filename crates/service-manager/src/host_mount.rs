@@ -805,13 +805,21 @@ impl HostMountService {
 
     /// Return `true` when `pid` currently holds an active projection for `grant_id`.
     pub fn process_holds_grant(&self, pid: Pid, grant_id: &str) -> bool {
+        self.holds_projection(pid, grant_id, HostMountAccess::ReadOnly)
+    }
+
+    /// Check the process projection, which can be narrower than the grant itself.
+    pub fn process_can_write_grant(&self, pid: Pid, grant_id: &str) -> bool {
+        self.holds_projection(pid, grant_id, HostMountAccess::ReadWrite)
+    }
+
+    fn holds_projection(&self, pid: Pid, grant_id: &str, required: HostMountAccess) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.grants.get(grant_id).is_some_and(|grant| {
             grant.public.active
-                && grant
-                    .projections
-                    .iter()
-                    .any(|projection| projection.pid == pid)
+                && grant.projections.iter().any(|p| {
+                    p.pid == pid && (required == HostMountAccess::ReadOnly || p.access == required)
+                })
         })
     }
 

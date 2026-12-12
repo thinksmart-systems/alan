@@ -12,9 +12,9 @@
 
 ## 3. Guarded publication
 
-- [ ] 3.1 Stage changes, coordinate writers, recheck expected identities and persist sync intent.
-- [ ] 3.2 Inspect interrupted delivery without replay and expose bounded, path-safe branch status.
-- [ ] 3.3 Test conflicts, interruption between writes, restart, diagnosis and clean completion.
+- [x] 3.1 Stage changes, coordinate writers, recheck expected identities and persist sync intent.
+- [x] 3.2 Inspect interrupted delivery without replay and expose bounded, path-safe branch status.
+- [x] 3.3 Test conflicts, interruption between writes, restart, diagnosis and clean completion.
 
 ## 4. Delivery
 

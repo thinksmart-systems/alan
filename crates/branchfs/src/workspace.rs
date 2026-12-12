@@ -152,6 +152,11 @@ impl std::error::Error for BranchWorkspacePortError {}
 /// filesystem paths private and return strictly opaque `workspace_ref` handles.
 #[async_trait]
 pub trait BranchWorkspacePort: Send + Sync {
+    /// Return a cached observation only. Must not scan files or initiate work.
+    fn delivery_status(&self, _workspace: &str) -> Option<crate::DeliveryStatus> {
+        None
+    }
+
     /// Provision an isolated CoW workspace for a forked candidate branch.
     async fn create_workspace(
         &self,

@@ -625,6 +625,18 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
         "pub fn val() -> i32 {\n    999\n}\n"
     );
 
+    // Existing evidence does not confer authority after revocation.
+    host_mount.revoke(&source_grant.id, "test").unwrap();
+    let err = adapter
+        .sync_back(&alloc2, "ws-conflict", None, "Retry")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("source grant is not writable"));
+    assert_eq!(
+        fs::read_to_string(canonical_repo.join("src/lib.rs")).unwrap(),
+        "pub fn val() -> i32 {\n    999\n}\n"
+    );
+
     adapter
         .discard_workspace(&alloc2.workspace_ref)
         .await
