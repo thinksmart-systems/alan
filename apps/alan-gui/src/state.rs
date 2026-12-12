@@ -1166,7 +1166,7 @@ impl Store {
         self.persist_prefs();
     }
 
-    fn matched_project_for_instance(
+    pub(crate) fn matched_project_for_instance(
         &self,
         key: &str,
     ) -> Option<crate::cli_bridge::ProjectRecordDto> {

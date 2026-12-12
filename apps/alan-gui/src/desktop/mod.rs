@@ -35,7 +35,14 @@ impl Desktop {
 
 fn current(store: Store) -> Target {
     if let Some(i) = store.focused() {
-        Target::Agent(i.key().into(), i.agent_path())
+        // While reconnecting, keep the last known Root identity for this boot.
+        // Never substitute the last selected child for Root.
+        let path = if i.agent.is_none() && !i.snap.root_agent.is_empty() {
+            i.snap.root_agent.clone()
+        } else {
+            i.agent_path()
+        };
+        Target::Agent(i.key().into(), path)
     } else if let Some(p) = store.selected_project.get() {
         Target::Project(p)
     } else {
@@ -43,16 +50,58 @@ fn current(store: Store) -> Target {
     }
 }
 
+impl Desktop {
+    // Migrate the identity of an existing view, including drafts parked while
+    // the host was starting in the background. Only aliases are rewritten.
+    fn rebind(&self, alias: Target, target: &Target) {
+        if &alias == target {
+            return;
+        }
+        if self.owner.get_untracked() == alias {
+            self.owner.set(target.clone());
+        }
+        if self.drafts.with_untracked(|m| m.contains_key(&alias)) {
+            self.drafts.update(|m| {
+                if let Some(draft) = m.remove(&alias) {
+                    m.entry(target.clone()).or_insert(draft);
+                }
+            });
+        }
+        if self
+            .board
+            .with_untracked(|b| b.tiles.iter().any(|t| t.target == alias))
+        {
+            self.board.update(|b| {
+                for tile in &mut b.tiles {
+                    if tile.target == alias {
+                        tile.target = target.clone();
+                    }
+                }
+            });
+        }
+    }
+}
+
 pub(crate) fn install(store: Store) {
     let d = store.desktop;
     effect(move || {
         let next = current(store);
-        let prev = d.owner.get_untracked();
-        if next == prev {
+        if d.owner.get_untracked() == next {
             return;
         }
-        let resolving = matches!((&prev,&next),(Target::Agent(a,p),Target::Agent(b,_)) if a==b && p=="/agent/root");
-        if !resolving {
+        if let Target::Agent(boot, path) = &next
+            && let Some(i) = store.focused()
+            && (i.agent.is_none() || i.snap.root_agent.is_empty() || i.snap.root_agent == *path)
+        {
+            if i.managed
+                && let Some(project) = store.matched_project_for_instance(boot)
+            {
+                d.rebind(Target::Project(project.project_key), &next);
+            }
+            d.rebind(Target::Agent(boot.clone(), "/agent/root".into()), &next);
+        }
+        let prev = d.owner.get_untracked();
+        if prev != next {
             let draft = Draft {
                 text: store.draft.get_untracked(),
                 mounts: store.mount_chips.get_untracked(),
@@ -86,27 +135,11 @@ pub(crate) fn install(store: Store) {
         }
         d.owner.set(next.clone());
         d.board.update(|b| {
-            if resolving {
-                for tile in &mut b.tiles {
-                    if tile.target == prev {
-                        tile.target = next.clone();
-                    }
-                }
-                return;
-            }
             let active = b.tiles.iter_mut().find(|t| Some(t.id) == b.active);
-            if let Some(tile) = active {
-                if tile.target == next {
-                    return;
-                }
-                if let Target::Project(project) = &prev
-                    && matches!(next, Target::Agent(..))
-                    && store.selected_project.get_untracked().as_ref() == Some(project)
-                    && tile.target == prev
-                {
-                    tile.target = next;
-                    return;
-                }
+            if let Some(tile) = active
+                && tile.target == next
+            {
+                return;
             }
             if next == Target::Home {
                 b.active = None;

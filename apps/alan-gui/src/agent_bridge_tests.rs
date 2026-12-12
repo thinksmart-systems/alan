@@ -1357,6 +1357,73 @@ fn mcp_json_input_redacts_credentials_across_snapshot_query_and_observe() {
 }
 
 #[test]
+fn desktop_keeps_project_follow_up_across_boot_and_root_reattachment() {
+    let (mut h, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        install_agent_bridge(store);
+        (crate::workbench_root(store), store)
+    });
+    h.with_agent(move |_| {
+        store.projects.set(vec![ProjectRecordDto {
+            project_key: "studio".into(),
+            canonical_root_path: PathBuf::from("/tmp/alan-proj-a"),
+            grant_ref: None,
+            counts: ProjectCountsDto::default(),
+            active_non_archived: 1,
+            unread_inbox_count: 0,
+            streams: vec![],
+        }]);
+        store.selected_project.set(Some("studio".into()));
+    });
+    h.with_agent(move |_| {
+        store.draft.set("follow up".into());
+        store.add_mount_chip("/review".into(), false);
+        let mut a = mock_live_instance("a", "/agent/7", "/agent/7");
+        a.snap = Default::default();
+        a.apply_attaching(1);
+        store
+            .instances
+            .set(vec![a, mock_live_instance("b", "/agent/7", "/agent/7")]);
+        store.select_instance("a");
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "follow up");
+        assert_eq!(store.mount_chips.get().len(), 1);
+        store
+            .instances
+            .update(|list| list[0] = mock_live_instance("a", "/agent/7", "/agent/7"));
+    });
+    h.with_agent(move |_| {
+        assert_eq!(crate::desktop::window_commands(store).len(), 1);
+        assert_eq!(store.draft.get(), "follow up");
+        store.draft.set("reconnecting".into());
+        store.instances.update(|l| {
+            l[0].begin_reattach();
+        });
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "reconnecting");
+        store.instances.update(|l| {
+            assert!(l[0].apply_live("/agent/7".into(), 2));
+        });
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "reconnecting");
+        store.select_instance("b");
+    });
+    h.with_agent(move |_| {
+        assert!(store.draft.get().is_empty());
+        store.select_instance("a");
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "reconnecting");
+        assert_eq!(store.mount_chips.get()[0].path, PathBuf::from("/review"));
+        assert_eq!(crate::desktop::window_commands(store).len(), 2);
+    });
+}
+
+#[test]
 fn desktop_mount_switches_same_pid_across_boots_and_restores_drafts() {
     let (mut h, store) = AgentCoreHarness::mount_with(|| {
         let store = Store::new();
