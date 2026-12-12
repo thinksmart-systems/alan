@@ -5,9 +5,8 @@
 //! Needs You decisions, the Root transcript, plan, receipts and X-Ray
 //! evidence. Its only writes are the Client-view owner contracts.
 //!
-//! Presentation: one neutral design system that follows macOS appearance
-//! (`components.rs`), a source-list sidebar, a centered reading stage and a
-//! collapsible Inspector.
+//! One scrolling desktop spans attached boots. Agent tiles, on-demand Namespace
+//! views and the Dock share geometry and project only owner-backed state.
 
 pub mod agent_bridge;
 mod avatar;
@@ -38,7 +37,7 @@ use host_runner::{LaunchMode, Posture};
 use model::{Activity, RequestKind, is_reject, option_label};
 use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::{
-    MenuItem, cancel_quit_request, on_quit_request, set_application_menu, title_bar, window,
+    MenuItem, cancel_quit_request, on_quit_request, set_application_menu, window,
 };
 use nsh_core::element::input;
 use nsh_core::keymap::{OverFocused, When};
@@ -47,12 +46,12 @@ use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
 use nsh_ui_sdk::{
     AgentChoice, ButtonParts, ButtonPartsConfig, DialogParts, DialogPartsConfig, DisclosureParts,
     DisclosurePartsConfig, InputParts, InputPartsConfig, LayerDismissReason, StatusParts,
-    StatusPartsConfig, TabsParts, TabsPartsConfig, use_button_parts, use_dialog_parts,
-    use_disclosure_parts, use_input_parts, use_layer_stack, use_part, use_revealed_scope_unit,
-    use_status_parts, use_tabs_parts,
+    StatusPartsConfig, TabsPartsConfig, use_button_parts, use_dialog_parts, use_disclosure_parts,
+    use_input_parts, use_layer_stack, use_part, use_revealed_scope_unit, use_status_parts,
+    use_tabs_parts,
 };
 use serde_json::{Value, json};
-use state::{StageTab, Store, ThemeMode, preview};
+use state::{Store, ThemeMode, preview};
 
 /// Bundle identifier shared by the desktop launchers.
 pub const APP_ID: &str = "systems.thinksmart.alan";
@@ -128,7 +127,7 @@ fn window_attributes() -> WindowAttributes {
     attrs
 }
 
-/// Mounts the workbench: Macintosh title bar, sidebar, paper stage, drawer, footer.
+/// Mount the desktop and the persistent system-level controls.
 #[component]
 pub fn App() -> impl IntoElement {
     let store = Store::new();
@@ -400,7 +399,7 @@ fn workbench_root(store: Store) -> View {
                 store.window_width.set(w);
             }
         })
-        .child(topbar(store))
+        .child(desktop::bar(store))
         .child(divider_h())
         .child(
             view()
@@ -411,6 +410,15 @@ fn workbench_root(store: Store) -> View {
                 .min_h(px(0.0))
                 .child(when(move || !store.settings_open.get(), workspace))
                 .child(when(move || store.settings_open.get(), settings))
+                .child(when(
+                    move || store.desktop.menu.get(),
+                    move || desktop::menu(store),
+                ))
+                .child(overlay(
+                    store,
+                    move || store.desktop.delegation.get(),
+                    desktop::delegation::render,
+                ))
                 .child(overlay(
                     store,
                     move || store.palette_open.get(),
@@ -734,9 +742,18 @@ fn modal_backdrop(store: Store, dialog_parts: Option<DialogParts>, dialog: View)
 /// `confirm_quit` -> `mount_picker` -> `open_prompt` -> `palette` -> `settings` ->
 /// `yield_inspect` -> `StageTab::Conversation` -> interrupt running agent.
 pub(crate) fn handle_escape(store: Store) {
+    if store.desktop.menu.get_untracked() {
+        store.desktop.menu.set(false);
+        return;
+    }
+
     if let Some(layers) = use_layer_stack()
         && layers.dismiss_top(LayerDismissReason::EscapeKey).is_some()
     {
+        return;
+    }
+    if store.desktop.delegation.get_untracked() {
+        store.desktop.delegation.set(false);
         return;
     }
     if store.stage_obscured() {
@@ -1152,7 +1169,8 @@ pub(crate) fn register_confirm_quit_control(store: Store) {
 fn shortcuts(store: Store) {
     on_key("alt+[", move |_| store.step(-1));
     on_key("alt+]", move |_| store.step(1));
-    on_key("alt+t", move |_| store.cycle_tiles());
+    on_key("mod+n", move |_| store.desktop.menu.update(|m| *m = !*m));
+
     on_key("mod+k", move |_| {
         store.mount_picker_open.set(false);
         store.palette_open.update(|open| *open = !*open);
@@ -1191,7 +1209,7 @@ fn shortcuts(store: Store) {
     });
     on_key("mod+.", move |_| {
         if !store.stage_obscured() {
-            store.interrupt()
+            store.interrupt();
         }
     });
     on_key("mod+j", move |_| store.cycle_and_jump_yield());
@@ -1566,323 +1584,4 @@ fn yield_bar(store: Store) -> View {
                 .child(divider_h())
         },
     ))
-}
-
-fn topbar(store: Store) -> View {
-    let status_parts = use_part::<StatusParts>(ids::TOPBAR_STATUS);
-    let stage_tab_parts = use_part::<TabsParts>(ids::STAGE_TAB);
-    let inspector_parts = use_part::<DisclosureParts>(ids::INSPECTOR_OPEN);
-    let palette_dialog = use_part::<DialogParts>(ids::PALETTE_OPEN);
-    let interrupt_parts = use_part::<ButtonParts>(ids::COMPOSER_INTERRUPT);
-    let continue_parts = use_part::<ButtonParts>(ids::COMPOSER_CONTINUE_QUEUE);
-
-    let has_stage_target = move || store.focused().is_some() || store.focused_project().is_some();
-    let is_running = move || {
-        store
-            .focused()
-            .is_some_and(|i| i.snap.activity == Activity::Running)
-    };
-    let queue_paused = move || {
-        store
-            .focused()
-            .is_some_and(|i| i.snap.queue_paused && i.snap.activity != Activity::Running)
-    };
-    let in_subagent = move || {
-        store
-            .focused()
-            .is_some_and(|i| !i.snap.root_agent.is_empty() && i.agent_path() != i.snap.root_agent)
-    };
-    let is_tty = move || store.focused().is_some_and(|i| i.is_tty());
-    let target_label = move || {
-        if let Some(i) = store.focused() {
-            if i.is_scratchpad() {
-                return "Quick Chat".to_string();
-            }
-            store
-                .focused_project()
-                .map(|p| p.display_name())
-                .unwrap_or_else(|| i.label())
-        } else {
-            store
-                .focused_project()
-                .map(|p| p.display_name())
-                .unwrap_or_default()
-        }
-    };
-    let agent_label = move || {
-        store
-            .focused()
-            .map(|i| {
-                let path = i.agent_path();
-                let pid = path.rsplit('/').next().unwrap_or_default().to_string();
-                let title = i
-                    .snap
-                    .processes
-                    .iter()
-                    .find(|p| p.agent_path == path)
-                    .map(|p| p.title.trim().to_string())
-                    .filter(|t| !t.is_empty());
-                match title {
-                    Some(t) => format!("{t} #{pid}"),
-                    None => format!("#{pid}"),
-                }
-            })
-            .unwrap_or_default()
-    };
-    let status_word = move || current_status_word(store);
-
-    let crumb_sep = || caption("/").text_color(ink::faint());
-    let wordmark = text("Alan")
-        .text_size(px(components::ts::BODY))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(move || {
-            if has_stage_target() || store.settings_open.get() {
-                ink::muted()
-            } else {
-                ink::text()
-            }
-        });
-    let home = view()
-        .px(px(6.0))
-        .h(px(24.0))
-        .flex()
-        .items_center()
-        .rounded(px(components::R_SM))
-        .cursor_pointer()
-        .hover(|s| s.bg(ink::hover()))
-        .child(wordmark);
-    let home = if let Some(p) = use_part::<ButtonParts>(ids::STAGE_HOME) {
-        p.bind_trigger(home)
-    } else {
-        home.on_press(move || store.go_home())
-    };
-
-    let breadcrumb = row()
-        .gap(px(6.0))
-        .min_w(px(0.0))
-        .child(when(
-            move || store.settings_open.get(),
-            move || {
-                row()
-                    .gap(px(6.0))
-                    .child(crumb_sep())
-                    .child(body("Settings").font_weight(FontWeight::MEDIUM))
-            },
-        ))
-        .child(when(
-            move || !store.settings_open.get() && has_stage_target(),
-            move || {
-                let status_parts = status_parts.clone();
-                let project_crumb = view()
-                    .px(px(4.0))
-                    .h(px(24.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(components::R_SM))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(ink::hover()))
-                    .on_press(move || {
-                        if let Some(i) = store.focused()
-                            && !i.snap.root_agent.is_empty()
-                        {
-                            store.focus_agent(i.key(), i.snap.root_agent.clone());
-                        }
-                    })
-                    .child(
-                        body(target_label)
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate(),
-                    );
-                row()
-                    .gap(px(4.0))
-                    .min_w(px(0.0))
-                    .child(crumb_sep())
-                    .child(project_crumb)
-                    .child(when(in_subagent, move || {
-                        row()
-                            .gap(px(6.0))
-                            .child(caption("›"))
-                            .child(mono(agent_label))
-                    }))
-                    .child(when(is_tty, || components::tag("terminal")))
-                    .child(when(
-                        move || !status_word().is_empty(),
-                        move || {
-                            let status_parts = status_parts.clone();
-                            let status = components::status(status_word);
-                            let chip = view().pl(px(8.0)).child(status);
-                            if let Some(p) = &status_parts {
-                                p.bind_status(chip)
-                            } else {
-                                chip
-                            }
-                        },
-                    ))
-            },
-        ));
-
-    let toast = when(
-        move || store.toast.get().is_some(),
-        move || {
-            let note = text(move || {
-                store
-                    .toast
-                    .get()
-                    .map(|(m, _)| preview(&m, 56))
-                    .unwrap_or_default()
-            })
-            .text_size(px(components::ts::SMALL))
-            .text_color(move || {
-                if store.toast.get().is_some_and(|(_, ok)| ok) {
-                    ink::muted()
-                } else {
-                    ink::danger()
-                }
-            })
-            .truncate();
-            tactile::reveal(
-                view()
-                    .px(px(8.0))
-                    .max_w(px(360.0))
-                    .flex()
-                    .items_center()
-                    .child(note),
-                0.0,
-                3.0,
-                None,
-                tactile::MESSAGE_MS,
-                false,
-            )
-        },
-    );
-
-    let stage_tabs = {
-        let stage_tab_parts = stage_tab_parts.clone();
-        move || {
-            let tab = |label: &'static str, wire: &'static str, tab: StageTab| {
-                let active = move || store.stage_tab.get() == tab;
-                if let Some(p) = &stage_tab_parts {
-                    p.bind_trigger(segment_view(label, active), wire, label)
-                } else {
-                    segment(label, active, move || store.stage_tab.set(tab))
-                }
-            };
-            let mut bar = segmented_bar()
-                .child(tab("Chat", "conversation", StageTab::Conversation))
-                .child(tab("Tape", "tape", StageTab::Tape));
-            if let Some(p) = &stage_tab_parts {
-                bar = p.bind_list(bar);
-            }
-            let changes_close = if let Some(p) = &stage_tab_parts {
-                p.bind_trigger(
-                    button_sized_view("Changes ✕", Tone::Plain, BtnSize::Xs),
-                    "conversation",
-                    "Chat",
-                )
-            } else {
-                button_sized("Changes ✕", Tone::Plain, BtnSize::Xs, move || {
-                    store.stage_tab.set(StageTab::Conversation)
-                })
-            };
-            row().gap(px(6.0)).child(bar).child(when(
-                move || store.stage_tab.get() == StageTab::Changes,
-                move || changes_close.clone(),
-            ))
-        }
-    };
-
-    let run_controls = {
-        let interrupt_parts = interrupt_parts.clone();
-        let continue_parts = continue_parts.clone();
-        move || {
-            let interrupt_parts = interrupt_parts.clone();
-            let continue_parts = continue_parts.clone();
-            row()
-                .gap(px(6.0))
-                .child(when(is_running, move || {
-                    if let Some(p) = &interrupt_parts {
-                        p.bind_trigger(button_sized_view("Stop", Tone::Danger, BtnSize::Xs))
-                    } else {
-                        button_sized("Stop", Tone::Danger, BtnSize::Xs, move || store.interrupt())
-                    }
-                }))
-                .child(when(queue_paused, move || {
-                    if let Some(p) = &continue_parts {
-                        p.bind_trigger(button_sized_view("Continue", Tone::Primary, BtnSize::Xs))
-                    } else {
-                        button_sized("Continue", Tone::Primary, BtnSize::Xs, move || {
-                            store.continue_queue()
-                        })
-                    }
-                }))
-        }
-    };
-
-    let inspector_btn = {
-        let btn_view = move || {
-            button_sized_view("Inspector", Tone::Quiet, BtnSize::Xs).bg(move || {
-                if store.drawer_open.get() {
-                    ink::select()
-                } else {
-                    ink::clear()
-                }
-            })
-        };
-        if let Some(d) = &inspector_parts {
-            d.bind_trigger(btn_view(), "Inspector")
-        } else {
-            btn_view().on_press(move || store.toggle_drawer())
-        }
-    };
-
-    let palette_btn = {
-        let v = row()
-            .h(px(24.0))
-            .px(px(8.0))
-            .gap(px(6.0))
-            .rounded(px(components::R_SM))
-            .border_1()
-            .border_color(ink::line())
-            .cursor_pointer()
-            .hover(|s| s.bg(ink::hover()))
-            .child(small("Search"))
-            .child(kbd("⌘K"));
-        if let Some(d) = &palette_dialog {
-            d.bind_trigger(v, "Command Palette")
-        } else {
-            v.on_press(move || {
-                store.mount_picker_open.set(false);
-                store.palette_open.update(|open| *open = !*open);
-            })
-        }
-    };
-
-    view()
-        .relative()
-        .overflow_hidden()
-        .h(px(BAR))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .pl(move || px(title_bar().left.0.max(76.0) + 8.0))
-        .pr(px(12.0))
-        .bg(ink::sidebar())
-        .child(home)
-        .child(breadcrumb)
-        .child(view().flex_1().min_w(px(24.0)).h_full().window_drag(true))
-        .child(toast)
-        .child(when(
-            move || !store.settings_open.get() && has_stage_target(),
-            stage_tabs,
-        ))
-        .child(when(
-            move || !store.settings_open.get() && store.focused().is_some(),
-            run_controls,
-        ))
-        .child(when(
-            move || !store.settings_open.get(),
-            move || inspector_btn.clone(),
-        ))
-        .child(palette_btn)
 }

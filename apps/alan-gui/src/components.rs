@@ -26,9 +26,9 @@ pub mod ts {
 }
 
 /// Corner radius for controls (buttons, segments, chips, inputs).
-pub const R_SM: f32 = 5.0;
+pub const R_SM: f32 = 0.0;
 /// Corner radius for surfaces (cards, panels, composer, dialogs).
-pub const R_MD: f32 = 8.0;
+pub const R_MD: f32 = 0.0;
 
 static DARK_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -60,10 +60,10 @@ pub mod ink {
     }
 
     pub fn window() -> Hsla {
-        pick(0xf7f7f8, 0x161618)
+        pick(0xf9faf6, 0x161618)
     }
     pub fn sidebar() -> Hsla {
-        pick(0xefeff1, 0x1c1c1f)
+        pick(0xf0f3ef, 0x1c1c1f)
     }
     pub fn panel() -> Hsla {
         sidebar()
@@ -83,23 +83,23 @@ pub mod ink {
         pick_a(0x0000002b, 0xffffff24)
     }
     pub fn text() -> Hsla {
-        pick(0x18181b, 0xededf0)
+        pick(0x172322, 0xededf0)
     }
     pub fn muted() -> Hsla {
-        pick(0x5c5c66, 0xa1a1aa)
+        pick(0x52635e, 0xa1a1aa)
     }
     pub fn faint() -> Hsla {
-        pick(0x8e8e98, 0x71717a)
+        pick(0x657771, 0x71717a)
     }
     /// The single accent: primary action, current selection, "act here".
     pub fn accent() -> Hsla {
-        pick(0x2f5bea, 0x5b82ff)
+        pick(0x002fa7, 0x5b82ff)
     }
     pub fn accent_wash() -> Hsla {
-        pick_a(0x2f5bea14, 0x5b82ff24)
+        pick_a(0x002fa714, 0x5b82ff24)
     }
     pub fn accent_border() -> Hsla {
-        pick_a(0x2f5bea66, 0x5b82ff73)
+        pick_a(0x002fa766, 0x5b82ff73)
     }
     pub fn select() -> Hsla {
         pick_a(0x0000000f, 0xffffff12)
@@ -108,13 +108,13 @@ pub mod ink {
         pick_a(0x00000009, 0xffffff0a)
     }
     pub fn run() -> Hsla {
-        pick(0x16a34a, 0x22c55e)
+        pick(0x00654f, 0x22c55e)
     }
     pub fn run_wash() -> Hsla {
-        pick_a(0x16a34a14, 0x22c55e1f)
+        pick_a(0x00654f14, 0x22c55e1f)
     }
     pub fn run_border() -> Hsla {
-        pick_a(0x16a34a40, 0x22c55e44)
+        pick_a(0x00654f40, 0x22c55e44)
     }
     /// Attention: needs you, starting, warnings.
     pub fn wait() -> Hsla {
