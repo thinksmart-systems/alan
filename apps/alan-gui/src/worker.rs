@@ -49,6 +49,11 @@ pub enum Intent {
         key: Key,
         turns: usize,
     },
+    Namespace {
+        key: Key,
+        path: String,
+        seq: u64,
+    },
     Submit {
         agent: String,
         key: Key,
@@ -114,6 +119,11 @@ pub enum Update {
         message: String,
         ok: bool,
     },
+    Namespace {
+        key: Key,
+        seq: u64,
+        page: crate::desktop::PageContent,
+    },
     SubmitFailed {
         agent: String,
         key: Key,
@@ -174,7 +184,8 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
             }
             other => {
                 let key = match &other {
-                    Intent::Submit { key, .. }
+                    Intent::Namespace { key, .. }
+                    | Intent::Submit { key, .. }
                     | Intent::Respond { key, .. }
                     | Intent::FocusAgent { key, .. }
                     | Intent::Browse { key, .. }
@@ -404,6 +415,10 @@ async fn refresh_loop(
                         *epoch = next_epoch;
                         *next_agent = Some(target);
                         return Follow::AgentChanged;
+                    }
+                    Intent::Namespace{path,seq,..}=>{
+                        let page=crate::desktop::read_page(session,&path).await;
+                        let _=updates.send(Update::Namespace{key:key.into(),seq,page});
                     }
                     Intent::Browse { path, .. } => {
                         match session.list_dir(&path).await {

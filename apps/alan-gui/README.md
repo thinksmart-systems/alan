@@ -1,16 +1,16 @@
-# Alan.app — Alan9 Workbench (nsh 0.9.0)
+# Alan desktop for macOS
 
-A pure-Rust NSH 0.9.0 macOS workbench for running Alan agents across several projects at once. It
-projects runtime state over aP only, follows macOS appearance, and keeps every fact in one place:
-a source-list sidebar, a centered reading stage, and a collapsible Inspector. See the
-[professional workbench design](../../openspec/changes/polish-alan-gui-pro-workbench/design.md)
-for tokens, layout and copy rules.
+The Rust NSH 0.9 desktop displays multiple Alan instances on one horizontally scrolling strip. Each Agent window addresses one boot and one AgentFS path over aP. The focused window owns input and decisions. Background windows show a live preview. Click a preview or its Dock miniature to focus it.
 
 ## Layout
 
 | Zone | Behavior |
 | --- | --- |
-| **Topbar** | `Alan` (Activity home, `⌘0`), breadcrumb `project › agent`, one status chip (`idle`, `starting`, `running`, `needs you`, `disconnected`, `error`), `Chat \| Tape`, `Stop` / `Continue`, `Inspector`, `Search ⌘K`. |
+| **System bar** | Click Alan for projects. New opens creation and history. Activity and pending counts open filtered Quick Open results. Tile cycles through one, two and three columns. |
+| **Window tag** | Drag the square to reorder, click to zoom, drag the right edge to resize. Click the path to inspect it. Hide keeps a thumbnail and Del closes only the view. Both leave the Agent running. |
+| **Dock** | Open searches windows, attached Agents, projects, paths and commands. Drag the blue viewport or scroll horizontally. Hover over an unlabelled thumbnail for its title, project, path and boot ID. The monitor glyph hides or restores the desktop. |
+| **New** | New Agent prepares a delegation request to edit and send to Root. New instance starts an independent governed Root. Open project chooses a folder. Quick Chat uses a temporary scratchpad. |
+| **Namespace** | Browse the file tree and preview bounded file contents. Session history filters the current project's catalog by goal, date, status or ID. Select a result and confirm to continue in a new instance. |
 | **Sidebar** (`⌘⇧E`) | Projects with status dot, needs-you and unread counts. The active project expands (`⌘E`) into `Root`, Workstreams (isolation, `cron`), live subagents (`#pid`) and `New workstream`. `Terminal sessions` appears only when external instances exist. Footer: `Quick Chat`, `Settings ⌘,`. |
 | **Activity home** | With nothing focused: every project and attached session with status, current activity, needs-you count, session tokens and cost. First run shows a short onboarding block. |
 | **Needs You bar** (`⌘J`) | Appears only while a decision is blocking: cycle, `Approve` / `Deny`, `Inspect`, `Jump ↗`. |
@@ -56,7 +56,12 @@ Supported CLI launch flags:
 - `--theme <system|light|dark>` — appearance (`system` follows macOS)
 - `--probe [runtime-dir]` — print headless aP projection without opening a window
 
+Recovery requires a running managed project and an attributed rollout. Legacy entries recorded only against the shared namespace root cannot be safely attributed. Additional mount grants are not forwarded. The source instance and global resume pointer remain unchanged.
+
 ## Keyboard Shortcuts
+
+- `⌘N` — New menu
+- `⌥[` / `⌥]` — focus the previous or next visible window
 
 - `⌘K` — command palette (`Esc` closes)
 - `⌘0` — Activity home

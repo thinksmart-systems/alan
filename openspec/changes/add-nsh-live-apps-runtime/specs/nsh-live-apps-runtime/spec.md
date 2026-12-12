@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the Plan 9 `rio`-style Alan Desktop OS UI (minimal OS top bar, floating/auto-tiled
+Defines the Plan 9 `rio`-style Alan Desktop OS UI (minimal OS top bar, continuously scrolling tiled
 multi-window desktop canvas, and Fusion Pop-out), the capability-scoped `nsh` QuickJS `.nshpkg`
 live app host, the bi-directional `/mnt/ui/<app>` semantic bridge, the agent authoring verification
 gate, and dogfooded starter `.nshpkg` packages.
@@ -10,17 +10,24 @@ gate, and dogfooded starter `.nshpkg` packages.
 ## ADDED Requirements
 
 ### Requirement: `Alan.app` provides a Plan 9 `rio`-style multi-window desktop OS UI with Fusion Pop-out
-Opening a project in `Alan.app` SHALL present a native OS top bar and multi-window desktop canvas
-hosting concurrent windows (Root/Workstream sessions, Namespace/Files inspectors, and `.nshpkg`
-apps) with drag, resize, z-order focus, double-click maximize, auto-tiling, and one-click Pop-out
-into independent host OS windows, while preserving pure `aP`, zero private DB, zero ambient daemon,
-and no embedded PTY.
+The desktop SHALL present one horizontally scrolling tiled surface for attached instances. The system bar SHALL expose creation, activity, pending decisions and tiling. Window lifecycle SHALL remain independent of Agent and host lifecycle. Applications SHALL use owner files over `aP` without a companion business database, ambient daemon or embedded PTY.
 
-#### Scenario: User operates multiple concurrent windows on the Alan project desktop
-- **WHEN** the user opens a project space in `Alan.app`
-- **THEN** the OS top bar shows space switching, live status, `Needs You` count, and usage
-- **AND** the user can open, drag, resize, double-click maximize, or auto-tile Root, Workstream,
-  Plan, Metrics, and agent-grown `.nshpkg` windows simultaneously on the desktop canvas
+#### Scenario: Navigate the desktop without opening Namespace
+- **WHEN** the user reorders, resizes, scrolls or zooms visible tiles
+- **THEN** the Dock mirrors their order and relative widths and outlines the current viewport
+- **AND** the thumbnails contain no text and reveal identifying information on hover
+- **AND** the user can drag the viewport, focus a tile, or restore a hidden window
+
+#### Scenario: Independent Agent views across boots
+- **WHEN** two attached instances expose the same Agent PID
+- **THEN** switching via Quick Open preserves each destination's draft and pending mount choices separately
+- **AND** hiding or closing a window leaves the process reachable through Quick Open
+
+#### Scenario: Resume from a bound project's history
+- **WHEN** the user searches `/agent/history/catalog` and confirms a retained rollout
+- **THEN** the service uses the same project identity for indexing, discovery and explicit recovery
+- **AND** the GUI starts a separate governed host without forwarding additional mount grants or replacing the active host
+- **AND** recovered public dialogue is visible before the next input without replaying earlier effects
 
 #### Scenario: Pop-out detaches a desktop window into a native host OS window
 - **WHEN** the user invokes Pop-out on any window on the Alan desktop

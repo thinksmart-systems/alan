@@ -1,0 +1,482 @@
+//! Read-only aP browser. Resume is a separate, explicit foreground host launch.
+use super::{Target, instance};
+use crate::client::Session;
+use crate::components::*;
+use crate::host_runner::ManagedHost;
+use crate::model::{FsEntry, FsPreview};
+use crate::state::{Link, Store, preview};
+use crate::worker::Intent;
+use nsh_core::{element::input, prelude::*};
+use serde::Deserialize;
+use std::{path::Path, time::Duration};
+
+pub(crate) const HISTORY: &str = "/agent/history/catalog";
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+pub struct Catalog {
+    current_rollout_id: Option<String>,
+    active_project_fingerprint: Option<String>,
+    entries: Vec<Entry>,
+}
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+struct Entry {
+    rollout_id: String,
+    goal_snippet: String,
+    updated_at: String,
+    last_status: String,
+    turn_count: usize,
+    project_fingerprint: Option<String>,
+    has_unknown_effects: bool,
+    has_pending_checkpoint: bool,
+    corrupt_lines: usize,
+}
+impl Entry {
+    fn summary(&self) -> String {
+        let date = self
+            .updated_at
+            .strip_suffix("+00:00")
+            .or_else(|| self.updated_at.strip_suffix('Z'))
+            .and_then(|s| s.get(..16))
+            .map(|s| format!("{} UTC", s.replace('T', " ")))
+            .unwrap_or_else(|| self.updated_at.clone());
+        let unit = if self.turn_count == 1 {
+            "turn"
+        } else {
+            "turns"
+        };
+        format!(
+            "{date}    {} {unit}    {}",
+            self.turn_count, self.last_status
+        )
+    }
+    fn matches(&self, q: &str) -> bool {
+        let haystack = format!(
+            "{} {} {} {}",
+            self.goal_snippet, self.updated_at, self.rollout_id, self.last_status
+        )
+        .to_lowercase();
+        q.to_lowercase()
+            .split_whitespace()
+            .all(|word| haystack.contains(word))
+    }
+}
+impl Catalog {
+    fn resumable(&self, id: &str) -> bool {
+        self.current_rollout_id.as_deref() != Some(id)
+            && self
+                .active_project_fingerprint
+                .as_deref()
+                .is_some_and(|fp| fp.starts_with("bound-"))
+            && self.entries.iter().any(|e| {
+                e.rollout_id == id && e.project_fingerprint == self.active_project_fingerprint
+            })
+    }
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum PageContent {
+    #[default]
+    Loading,
+    Error(String),
+    Directory(Vec<FsEntry>),
+    File(FsPreview),
+    History(Catalog),
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Page {
+    pub path: String,
+    seq: u64,
+    content: PageContent,
+}
+
+pub(crate) async fn read_page(s: &Session, path: &str) -> PageContent {
+    async fn read(s: &Session, path: &str) -> anyhow::Result<PageContent> {
+        if path == HISTORY {
+            let bytes = s
+                .shell
+                .read_range_bounded(path, 0, None, 2 * 1024 * 1024, Duration::from_secs(4))
+                .await
+                .map_err(|e| anyhow::anyhow!("History unavailable: {e:?}"))?;
+            return Ok(PageContent::History(serde_json::from_slice(&bytes)?));
+        }
+        if path == "/"
+            || s.shell
+                .stat(path)
+                .await
+                .is_ok_and(|stat| stat.qid.kind == alan_ap::FileKind::Dir)
+        {
+            return Ok(PageContent::Directory(s.list_dir(path).await?));
+        }
+        Ok(PageContent::File(s.read_preview(path).await?))
+    }
+    read(s, path)
+        .await
+        .unwrap_or_else(|e| PageContent::Error(e.to_string()))
+}
+
+impl Store {
+    pub(crate) fn browse(&self, key: String, path: String) {
+        if !instance(*self, &key).is_some_and(|i| i.link == Link::Live) {
+            self.toast
+                .set(Some(("Connect to a running instance first".into(), false)));
+            return;
+        }
+        let mut seq = 0;
+        self.desktop.pages.update(|pages| {
+            let p = pages.entry(key.clone()).or_default();
+            p.seq += 1;
+            seq = p.seq;
+            p.path = path.clone();
+            p.content = PageContent::Loading;
+        });
+        self.open_tile(Target::Namespace(key.clone()), false);
+        self.send(Intent::Namespace { key, path, seq });
+    }
+    pub(crate) fn browse_active(&self, path: &str) {
+        self.desktop.menu.set(false);
+        if let Some(key) = self.focus.get_untracked() {
+            self.browse(key, path.into());
+        } else {
+            self.toast.set(Some((
+                "Start a project or attach a terminal to browse its Namespace".into(),
+                false,
+            )));
+        }
+    }
+    pub(crate) fn apply_page(&self, key: String, seq: u64, page: PageContent) {
+        self.desktop.pages.update(|pages| {
+            if let Some(p) = pages.get_mut(&key)
+                && seq == p.seq
+            {
+                p.content = page;
+            }
+        });
+    }
+    pub(crate) fn independent(&self, resume: Option<(String, String)>) {
+        let store = *self;
+        store.desktop.menu.set(false);
+        let Some(dir) = store
+            .focused()
+            .and_then(|i| i.project_dir)
+            .or_else(|| store.focused_project().map(|p| p.canonical_root_path))
+        else {
+            if resume.is_none() {
+                self.pick_project_for(crate::state::ProjectAction::NewInstance);
+            } else {
+                self.toast
+                    .set(Some(("Open this project in Alan first".into(), false)));
+            }
+            return;
+        };
+        if let Some((key, id)) = &resume
+            && !store.can_resume(key, &dir, id)
+        {
+            store.toast.set(Some((
+                "History scope changed. Refresh the catalog.".into(),
+                false,
+            )));
+            return;
+        }
+        store.launch_independent_in(dir, resume.map(|(_, id)| id));
+    }
+
+    pub(crate) fn launch_independent_in(&self, dir: std::path::PathBuf, resume: Option<String>) {
+        let store = *self;
+        if store.is_starting_project(&dir) {
+            return;
+        }
+        store.waking_projects.update(|set| {
+            set.insert(dir.clone());
+        });
+        store
+            .toast
+            .set(Some(("Starting independent instance…".into(), true)));
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let path = dir.clone();
+                let result =
+                    blocking(move || ManagedHost::independent(&path, resume.as_deref())).await;
+                store.waking_projects.update(|set| {
+                    set.remove(&dir);
+                });
+                match result {
+                    Ok(Ok(host)) => store.attach_managed_with_options(host, false, false),
+                    Ok(Err(e)) => store.toast.set(Some((e.to_string(), false))),
+                    Err(_) => store.toast.set(Some(("Host launch failed".into(), false))),
+                }
+            }))
+        });
+    }
+    fn can_resume(&self, key: &str, dir: &Path, id: &str) -> bool {
+        let live = self.focused().is_some_and(|i| {
+            i.key() == key && i.link == Link::Live && i.project_dir.as_deref() == Some(dir)
+        });
+        live && self.desktop.pages.with(|pages| {
+            let Some(Page {
+                content: PageContent::History(catalog),
+                ..
+            }) = pages.get(key)
+            else {
+                return false;
+            };
+            catalog.resumable(id)
+        })
+    }
+}
+
+pub(super) fn render(store: Store, key: String) -> View {
+    let k = key.clone();
+    let page = move || {
+        store
+            .desktop
+            .pages
+            .with(|pages| pages.get(&k).cloned().unwrap_or_default())
+    };
+    column().flex_1().min_h(px(0.)).child(each(
+        move || vec![page()],
+        |p: &Page| (p.seq, matches!(p.content, PageContent::Loading)),
+        move |p, _| {
+            let key = key.clone();
+            let p = p.get();
+            let up = Path::new(&p.path)
+                .parent()
+                .unwrap_or(Path::new("/"))
+                .display()
+                .to_string();
+            let path = p.path.clone();
+            let refresh = key.clone();
+            let back = key.clone();
+            let bar = row()
+                .h(px(46.))
+                .px(px(14.))
+                .child(button("Up", Tone::Quiet, move || {
+                    store.browse(back.clone(), up.clone())
+                }))
+                .child(view().flex_1().child(mono(p.path).truncate()))
+                .child(button("Refresh", Tone::Quiet, move || {
+                    store.browse(refresh.clone(), path.clone())
+                }));
+            let main = match p.content {
+                PageContent::Loading => column().p(px(18.)).child(small("Reading…")),
+                PageContent::Error(e) => {
+                    column().p(px(18.)).child(body(e).text_color(ink::danger()))
+                }
+                PageContent::File(f) => column().flex_1().child(
+                    scroll().flex_1().child(
+                        column()
+                            .p(px(16.))
+                            .child(mono(f.content).selectable(true))
+                            .child(caption(if f.truncated {
+                                "Preview limited to 16 KiB"
+                            } else {
+                                ""
+                            })),
+                    ),
+                ),
+                PageContent::Directory(entries) => {
+                    let mut list = column();
+                    if entries.is_empty() {
+                        list = list.p(px(18.)).child(small("Empty directory"));
+                    }
+                    for e in entries {
+                        let k = key.clone();
+                        list = list.child(
+                            row()
+                                .px(px(18.))
+                                .h(px(32.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ink::accent_wash()))
+                                .child(
+                                    mono(format!("{}{}", e.name, if e.is_dir { "/" } else { "" }))
+                                        .text_color(if e.is_dir {
+                                            ink::accent()
+                                        } else {
+                                            ink::text()
+                                        }),
+                                )
+                                .on_press(move || store.browse(k.clone(), e.path.clone())),
+                        );
+                    }
+                    column()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .child(scroll().flex_1().child(list))
+                }
+                PageContent::History(c) => history(store, key, c),
+            };
+            column()
+                .flex_1()
+                .min_h(px(0.))
+                .child(bar)
+                .child(divider_h())
+                .child(main)
+        },
+    ))
+}
+
+fn history(store: Store, key: String, catalog: Catalog) -> View {
+    let query = signal(String::new());
+    let selected = signal(None::<String>);
+    let entries = signal(catalog.entries);
+    let current = catalog.current_rollout_id;
+    let visible = move || {
+        let q = query.get();
+        entries.with(|l| {
+            l.iter()
+                .filter(|e| {
+                    e.last_status != "empty"
+                        && e.matches(&q)
+                        && Some(&e.rollout_id) != current.as_ref()
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    };
+    let empty = visible.clone();
+    column()
+        .flex_1()
+        .min_h(px(0.))
+        .child(
+            column()
+                .p(px(16.))
+                .gap(px(12.))
+                .child(title("Session history"))
+                .child(
+                    input()
+                        .placeholder("Search by goal, date, status or ID")
+                        .text_size(px(ts::BODY))
+                        .value(move || query.get())
+                        .on_change(move |q: &str| {
+                            selected.set(None);
+                            query.set(q.to_string());
+                        }),
+                ),
+        )
+        .child(divider_h())
+        .child(
+            scroll().flex_1().min_h(px(0.)).child(
+                column()
+                    .child(when(
+                        move || empty().is_empty(),
+                        || {
+                            column()
+                                .p(px(18.))
+                                .child(small("No other matching sessions in this project."))
+                        },
+                    ))
+                    .child(each(
+                        visible,
+                        |e: &Entry| e.rollout_id.clone(),
+                        move |entry, _| {
+                            let e = entry.get();
+                            let id = e.rollout_id.clone();
+                            let summary = e.summary();
+                            column()
+                                .p(px(16.))
+                                .gap(px(6.))
+                                .cursor_pointer()
+                                .bg(move || {
+                                    if selected.get().as_ref() == Some(&id) {
+                                        ink::accent_wash()
+                                    } else {
+                                        ink::card()
+                                    }
+                                })
+                                .hover(|s| s.bg(ink::hover()))
+                                .on_press(move || selected.set(Some(e.rollout_id.clone())))
+                                .child(
+                                    body(preview(&e.goal_snippet, 96))
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(mono_small(summary).truncate())
+                                .child(caption(entry.get().rollout_id).truncate())
+                        },
+                    )),
+            ),
+        )
+        .child(each(
+            {
+                let key = key.clone();
+                move || {
+                    entries.with(|l| {
+                        l.iter()
+                            .find(|e| Some(&e.rollout_id) == selected.get().as_ref())
+                            .map(|e| {
+                                let available = instance(store, &key)
+                                    .and_then(|i| i.project_dir)
+                                    .is_some_and(|dir| store.can_resume(&key, &dir, &e.rollout_id));
+                                (e.clone(), available)
+                            })
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                    })
+                }
+            },
+            |(e, available): &(Entry, bool)| (e.rollout_id.clone(), *available),
+            move |entry, _| {
+                let (e, available) = entry.get();
+                let key = key.clone();
+                let mut v = column()
+                    .p(px(16.))
+                    .gap(px(9.))
+                    .bg(ink::window())
+                    .child(title("Resume preview"))
+                    .child(body(preview(&e.goal_snippet, 200)));
+                if e.has_unknown_effects || e.has_pending_checkpoint || e.corrupt_lines > 0 {
+                    v = v.child(
+                        small(format!(
+                            "Pending checkpoint: {} · Unknown effects: {} · Corrupt lines: {}",
+                            e.has_pending_checkpoint, e.has_unknown_effects, e.corrupt_lines
+                        ))
+                        .text_color(ink::wait()),
+                    );
+                }
+                if available {
+                    v.child(small(
+                        "The current Agent stays open. Additional mounts are not forwarded.",
+                    ))
+                    .child(
+                        row()
+                            .child(button(
+                                "Continue in new instance →",
+                                Tone::Primary,
+                                move || {
+                                    store.independent(Some((key.clone(), e.rollout_id.clone())))
+                                },
+                            ))
+                            .child(button("Cancel", Tone::Quiet, move || selected.set(None))),
+                    )
+                } else {
+                    v.child(small(
+                        "Focus this window in the matching managed project to resume.",
+                    ))
+                }
+            },
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn history_filters_and_refuses_other_projects_or_current_rollout() {
+        let mut c = Catalog {
+            active_project_fingerprint: Some("bound-a".into()),
+            entries: vec![Entry {
+                goal_snippet: "Fix Tape".into(),
+                updated_at: "2026-12-08".into(),
+                rollout_id: "old".into(),
+                project_fingerprint: Some("bound-a".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(c.entries[0].matches("tape 12-08 OLD"));
+        assert!(c.resumable("old"));
+        assert!(!c.resumable("unknown"));
+        c.current_rollout_id = Some("old".into());
+        assert!(!c.resumable("old"));
+        c.current_rollout_id = None;
+        c.active_project_fingerprint = Some("bound-b".into());
+        assert!(!c.resumable("old"));
+    }
+}

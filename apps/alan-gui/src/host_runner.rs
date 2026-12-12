@@ -161,6 +161,23 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
+fn independent_args(dir: &Path, resume: Option<&str>) -> Result<Vec<String>> {
+    let mut args = build_host_serve_args(dir, LaunchMode::Fresh, Posture::Governed);
+    args.push("--no-resume-update".into());
+    if let Some(id) = resume {
+        anyhow::ensure!(
+            !id.is_empty()
+                && id.len() <= 256
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+            "Invalid rollout identifier"
+        );
+        args.push(format!("--resume={id}"));
+    }
+    Ok(args)
+}
+
 pub fn build_host_serve_args(
     project_dir: &Path,
     mode: LaunchMode,
@@ -249,10 +266,20 @@ impl ManagedHost {
         posture: Posture,
         grants: &[String],
     ) -> Result<Self> {
+        let args = build_host_serve_args_with_grants(project_dir, mode, posture, grants);
+        Self::launch(project_dir, args)
+    }
+
+    pub(crate) fn independent(project_dir: &Path, resume: Option<&str>) -> Result<Self> {
+        let args = independent_args(project_dir, resume)?;
+        Self::launch(project_dir, args)
+    }
+
+    fn launch(project_dir: &Path, args: Vec<String>) -> Result<Self> {
         let bin = resolve_alan_bin().ok_or_else(|| {
             anyhow!("could not find `alan` binary beside Alan.app, in ALAN_BIN, or on PATH")
         })?;
-        let args = build_host_serve_args_with_grants(project_dir, mode, posture, grants);
+
         let mut child = Command::new(&bin)
             .args(&args)
             .stdin(Stdio::piped())
@@ -468,6 +495,40 @@ impl ReifiedMount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_instance_keeps_the_chosen_folder_without_resuming_or_replacing_the_pointer() {
+        let folder = Path::new("/projects/Selected folder");
+        assert_eq!(
+            independent_args(folder, None).expect("fresh instance"),
+            [
+                "host",
+                "serve",
+                "--cwd",
+                "/projects/Selected folder",
+                "--no-resume-update"
+            ]
+        );
+    }
+
+    #[test]
+    fn independent_resume_pins_id_and_does_not_forward_grants() {
+        let dir = Path::new("/projects/a");
+        assert_eq!(
+            independent_args(dir, Some("r-42")).expect("valid id"),
+            [
+                "host",
+                "serve",
+                "--cwd",
+                "/projects/a",
+                "--no-resume-update",
+                "--resume=r-42"
+            ]
+        );
+        for id in ["", "../other", "--grant x"] {
+            assert!(independent_args(dir, Some(id)).is_err());
+        }
+    }
 
     #[test]
     fn parses_instance_ready_json_into_candidate() {

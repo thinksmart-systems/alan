@@ -7,8 +7,9 @@ Chat-first sidebars and Markdown tables break down when Pro Users orchestrate co
 ## What Changes
 
 - **Plan 9 `rio`-Style Native Desktop OS UI in `Alan.app`**:
-  - **Minimal OS Top Bar**: project/space switcher, `alan9` namespace status, active agent count, `Needs You` approval badge, live token/budget readout, `⌘K` launcher, and Desktop/Fusion mode controls.
-  - **Multi-Window Desktop Canvas**: per-project desktop surface hosting multiple concurrent native windows—Root & child Workstream sessions (`Chat | Tape | CoW Diff`), mounted `.nshpkg` apps, and on-demand Namespace/Files inspectors—supporting drag, resize, z-order focus, double-click maximize, right-click/shortcut launch, and one-click auto-tiling.
+  - The system bar provides creation, cross-instance activity, pending decisions and tiling controls.
+  - One scrolling desktop spans projects and instances. Acme-style window tags expose the source path and view operations. A compact Dock maps the viewport and opens the system launcher.
+  - Session history is an on-demand Namespace view. Project binding scopes both discovery and recovery. Resuming a session opens a separate foreground instance.
   - **Fusion Mode (Host-Native Pop-Out)**: pop any desktop window out into an independent macOS/Linux native OS window managed by the host window manager.
   - Strictly preserves pure `aP`, zero private business DB, zero ambient background daemon, and no embedded PTY.
 - **QuickJS `.nshpkg` Sandbox Host**: Embed `nsh`'s QuickJS package runtime inside `Alan.app` (`nsh-core 0.9+`) with **zero ambient host filesystem or network access**; each mounted app receives only a capability-scoped `aP` handle bound to its project/workstream allowlist.
