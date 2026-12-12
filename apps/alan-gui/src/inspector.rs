@@ -6,8 +6,8 @@
 //! - `Files`: read-only aP namespace browser and `Mount in Finder` (`alan ns reify`).
 
 use nsh_core::prelude::*;
-use nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
-use nsh_ui_nsh::{
+use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
+use nsh_ui_sdk::{
     ButtonParts, ButtonPartsConfig, DisclosureParts, DisclosurePartsConfig, InputPartsConfig,
     SwitchPartsConfig, TabsParts, TabsPartsConfig, use_button_parts, use_disclosure_parts,
     use_input_parts, use_part, use_revealed_scope_unit, use_switch_parts, use_tabs_parts,
@@ -19,7 +19,7 @@ use crate::components::*;
 use crate::model::{IsolationBacking, compact_cost, compact_secs, compact_tokens};
 use crate::state::{DrawerTab, SettingsTab, Store};
 use crate::tactile;
-use nsh_ui_nsh::AgentChoice;
+use nsh_ui_sdk::AgentChoice;
 
 /// Registers Right Inspector semantic controls: live `INSPECTOR_PINNED` & `INSPECTOR_OPEN`
 /// (`use_disclosure_parts`) plus `use_revealed_scope_unit`-scoped `INSPECTOR_TAB`,

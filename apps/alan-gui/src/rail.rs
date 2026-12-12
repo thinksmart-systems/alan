@@ -5,8 +5,8 @@
 use nsh_core::element::input;
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
-use nsh_ui_agent::{ActionOutcome, AgentItem, OffPageDescriptor};
-use nsh_ui_nsh::{
+use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, AgentItem, OffPageDescriptor};
+use nsh_ui_sdk::{
     AgentScope, ButtonParts, ButtonPartsConfig, DisclosureParts, DisclosurePartsConfig, InputParts,
     InputPartsConfig, RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions,
     RovingMember, RovingOrientation, SelectParts, SelectPartsConfig, use_button_parts,

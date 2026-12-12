@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use nsh_core::element::input;
 use nsh_core::prelude::*;
-use nsh_ui_agent::{AgentItem, ChangeSource, OffPageDescriptor, current_change_source};
-use nsh_ui_nsh::{
+use nsh_ui_sdk::nsh_ui_agent::{AgentItem, ChangeSource, OffPageDescriptor, current_change_source};
+use nsh_ui_sdk::{
     ComboboxParts, ComboboxPartsConfig, DialogParts, DialogPartsConfig, RovingOrientation,
     use_combobox_parts, use_dialog_parts, use_part, use_revealed_scope_unit,
 };

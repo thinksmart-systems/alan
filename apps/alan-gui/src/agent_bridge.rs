@@ -1,6 +1,6 @@
 //! Thin `nsh-agent/0.3` semantic coordinator for `Alan.app` (`apps/alan-gui`).
 //!
-//! Initializes the single root [`AgentRegistry`] + [`nsh_ui_nsh::AgentLayerStack`] via
+//! Initializes the single root [`AgentRegistry`] + [`nsh_ui_sdk::AgentLayerStack`] via
 //! [`use_agent_root`], publishes read-only `alan.session.focus` (`ADR-0066` discovery) via
 //! [`use_status_parts`], registers the Channel B `alan.viewport.*` presentation controls and
 //! Phase 1 baseline controls (including `confirm`-gated kernel/Host-Command-Plane operations),
@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{OnceLock, RwLock};
 
 use nsh_core::prelude::{cleanup, untracked};
-use nsh_ui_agent::{
+use nsh_ui_sdk::nsh_ui_agent::{
     ActionContext, AgentRegistry, AgentSnapshotOptions, DEFAULT_CONFIRM_TOKEN_TTL, IpcRequest,
     IpcResponse,
 };
-use nsh_ui_nsh::{
+use nsh_ui_sdk::{
     AgentControlHandle, StatusPartsConfig, dispatch_ipc_request, fail_closed_confirm_policy,
     use_agent_root, use_status_parts,
 };
@@ -180,7 +180,7 @@ pub(crate) fn emit_change_if_diff(ctx: &ActionContext, key: &str, previous: Valu
     }
 }
 
-/// Initializes the root [`AgentRegistry`] + [`nsh_ui_nsh::AgentLayerStack`] via [`use_agent_root`],
+/// Initializes the root [`AgentRegistry`] + [`nsh_ui_sdk::AgentLayerStack`] via [`use_agent_root`],
 /// publishes `alan.session.focus` (`ADR-0066`), mounts all module `use_*_parts` semantic controls,
 /// installs the unified `AgentLayerStack` LIFO `Esc` cascade, and registers the Channel B
 /// `alan.viewport.*` presentation controls.

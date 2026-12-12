@@ -8,8 +8,8 @@ mod routing;
 mod skills;
 
 use nsh_core::prelude::*;
-use nsh_ui_agent::{ActionOutcome, AgentItem, ComponentDescriptor, OffPageDescriptor};
-use nsh_ui_nsh::{
+use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, AgentItem, ComponentDescriptor, OffPageDescriptor};
+use nsh_ui_sdk::{
     AgentScope, DialogParts, DialogPartsConfig, InputPartsConfig, SelectPartsConfig,
     SwitchPartsConfig, TabsParts, TabsPartsConfig, register_control, use_dialog_parts,
     use_input_parts, use_part, use_revealed_scope_unit, use_select_parts, use_switch_parts,
@@ -61,15 +61,13 @@ pub(crate) fn register_settings_controls(store: Store) {
             OffPageDescriptor::new("tabs")
                 .id(ids::SETTINGS_TAB)
                 .label("Settings Tab")
-                .section("Settings")
                 .closed(true)
                 .reveals(true)
-                .items(<SettingsTab as nsh_ui_nsh::AgentChoice>::agent_items())
+                .items(<SettingsTab as nsh_ui_sdk::AgentChoice>::agent_items())
                 .actions(["setValue"]),
             OffPageDescriptor::new("select")
                 .id(ids::SETTINGS_LAUNCH_MODE)
                 .label("Default Launch Mode")
-                .section("Settings")
                 .closed(true)
                 .items(vec![
                     AgentItem::new("fresh", "Standard"),
@@ -79,7 +77,6 @@ pub(crate) fn register_settings_controls(store: Store) {
             OffPageDescriptor::new("select")
                 .id(ids::SETTINGS_POSTURE)
                 .label("Default Trust Posture")
-                .section("Settings")
                 .closed(true)
                 .confirm("Change default Alan host trust posture?")
                 .items(vec![
@@ -92,23 +89,19 @@ pub(crate) fn register_settings_controls(store: Store) {
                 .id(ids::SETTINGS_MCP_JSON)
                 .label("Quick Add mcp.json")
                 .secret(true)
-                .section("Settings")
                 .actions(["setValue", "clear"]),
             OffPageDescriptor::new("switch")
                 .id(ids::SETTINGS_MCP_ALLOW_NET)
                 .label("Allow Stdio Network")
-                .section("Settings")
                 .actions(["setChecked"]),
             OffPageDescriptor::new("button")
                 .id(ids::SETTINGS_MCP)
                 .label("Quartermaster MCP")
-                .section("Settings")
                 .confirm("Modify Quartermaster MCP package configuration?")
                 .actions(["install", "enable", "disable", "uninstall"]),
             OffPageDescriptor::new("search-field")
                 .id(ids::SETTINGS_MEMORY_QUERY)
                 .label("Memory Search Query")
-                .section("Settings")
                 .actions(["setQuery", "setValue", "clear"]),
         ]),
     );

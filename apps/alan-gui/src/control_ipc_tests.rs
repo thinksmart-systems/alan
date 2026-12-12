@@ -2,8 +2,8 @@ use super::*;
 use std::sync::atomic::AtomicU64;
 
 use nsh_core::prelude::view;
-use nsh_ui_agent::ipc::IpcClient;
-use nsh_ui_nsh::{AgentCoreHarness, assert_ipc_socket_contract};
+use nsh_ui_sdk::nsh_ui_agent::ipc::IpcClient;
+use nsh_ui_sdk::{AgentCoreHarness, assert_ipc_socket_contract};
 
 use crate::agent_bridge::install_agent_bridge;
 use crate::state::StageTab;
@@ -389,7 +389,7 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
             json!("smart"),
             json!("governed"),
             "test",
-            nsh_ui_agent::ChangeSource::Programmatic,
+            nsh_ui_sdk::nsh_ui_agent::ChangeSource::Programmatic,
         );
         registry.emit_change(
             ids::VIEWPORT_STAGE_TAB,
@@ -397,7 +397,7 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
             json!("tape"),
             json!("conversation"),
             "test",
-            nsh_ui_agent::ChangeSource::Agent,
+            nsh_ui_sdk::nsh_ui_agent::ChangeSource::Agent,
         );
 
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -523,7 +523,7 @@ fn slow_observer_overflow_disconnects_without_blocking_engine_thread() {
                 json!(seq),
                 json!(&large_value),
                 "test",
-                nsh_ui_agent::ChangeSource::Agent,
+                nsh_ui_sdk::nsh_ui_agent::ChangeSource::Agent,
             );
         }
         let emit_elapsed = emit_start.elapsed();

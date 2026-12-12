@@ -3,7 +3,7 @@
 //! and patch lines without any manual `Apply Back` affordance.
 
 use nsh_core::prelude::*;
-use nsh_ui_nsh::{ButtonParts, TabsParts, use_part};
+use nsh_ui_sdk::{ButtonParts, TabsParts, use_part};
 
 use crate::agent_bridge::ids;
 use crate::components::*;

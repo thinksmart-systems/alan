@@ -50,8 +50,7 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-platform-macos",
- "nsh-ui-agent",
- "nsh-ui-nsh",
+ "nsh-ui-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -1203,8 +1202,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-agent"
-version = "0.9.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?rev=d9cc17c#d9cc17cb7e055905690adda2e0b184ad31d5eb04"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22a9b87fc71027d95da8be450e5a9547c7b46a0d1698b27704e75f16cb81373c"
 dependencies = [
  "serde",
  "serde_json",
@@ -1212,16 +1212,18 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-behaviors"
-version = "0.9.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?rev=d9cc17c#d9cc17cb7e055905690adda2e0b184ad31d5eb04"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4976a1c346bc13eb98c57fca56f815a0eadc9bec931e9ba7a8f6f046826aa4f3"
 dependencies = [
  "serde",
 ]
 
 [[package]]
-name = "nsh-ui-nsh"
-version = "0.9.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?rev=d9cc17c#d9cc17cb7e055905690adda2e0b184ad31d5eb04"
+name = "nsh-ui-sdk"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aeeff9564c705a3e1fffa3a5ac8e5a2c106ada70b931fd4fd1ccf40a6a9d694e"
 dependencies = [
  "nsh-core",
  "nsh-ui-agent",

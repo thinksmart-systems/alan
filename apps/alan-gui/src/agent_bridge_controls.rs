@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use nsh_core::prelude::untracked;
-use nsh_ui_agent::{ActionOutcome, AgentItem, AgentRegistry, ComponentDescriptor};
-use nsh_ui_nsh::{AgentControlHandle, AgentScope, register_control_in, with_agent_scope};
+use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, AgentItem, AgentRegistry, ComponentDescriptor};
+use nsh_ui_sdk::{AgentControlHandle, AgentScope, register_control_in, with_agent_scope};
 use serde_json::{Value, json};
 
-use nsh_ui_nsh::AgentChoice;
+use nsh_ui_sdk::AgentChoice;
 
 use crate::state::{DrawerTab, StageTab, Store};
 

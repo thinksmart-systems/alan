@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use nsh_core::prelude::*;
-use nsh_ui_nsh::{SelectParts, use_part};
+use nsh_ui_sdk::{SelectParts, use_part};
 
 use crate::agent_bridge::ids;
 use crate::components::*;

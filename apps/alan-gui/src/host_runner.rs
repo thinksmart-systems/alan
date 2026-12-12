@@ -11,7 +11,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use nsh_ui_nsh::{AgentChoice, AgentItem};
+use nsh_ui_sdk::{AgentChoice, AgentItem};
 use serde::Deserialize;
 
 use crate::discovery::{Candidate, HostStatus, MIN_CLIENT_PROTOCOL};
