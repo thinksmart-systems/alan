@@ -8,6 +8,7 @@ pub(crate) use layout::Target;
 use layout::{Board, Id};
 use nsh_core::prelude::*;
 use std::collections::HashMap;
+pub(crate) use surface::render;
 
 #[derive(Default, Clone, PartialEq)]
 struct Draft {
@@ -21,6 +22,7 @@ pub(crate) struct Desktop {
     board: Signal<Board>,
     drafts: Signal<HashMap<Target, Draft>>,
     owner: Signal<Target>,
+    reveal: Signal<u64>,
 }
 
 impl Desktop {
@@ -29,6 +31,7 @@ impl Desktop {
             board: signal(Board::default()),
             drafts: signal(HashMap::new()),
             owner: signal(Target::Home),
+            reveal: signal(0),
         }
     }
 }
@@ -143,14 +146,31 @@ pub(crate) fn install(store: Store) {
             }
             if next == Target::Home {
                 b.active = None;
+                b.overview = false;
             } else {
                 b.open(next, false);
             }
         });
+        d.reveal.update(|n| *n += 1);
     });
 }
 
 impl Store {
+    pub(crate) fn stage_obscured(&self) -> bool {
+        self.desktop.board.with(|b| b.overview)
+    }
+    // A Namespace uses an instance for reads without owning its Agent stage.
+    // Re-selecting that same instance does not trigger the owner-change effect.
+    pub(crate) fn reveal_bound_agent(&self) {
+        if self.stage_obscured()
+            && let target @ Target::Agent(..) = current(*self)
+        {
+            self.desktop.board.update(|b| {
+                b.open(target, false);
+            });
+            self.desktop.reveal.update(|n| *n += 1);
+        }
+    }
     pub(crate) fn recover_prompt(
         &self,
         key: String,
@@ -219,10 +239,32 @@ impl Store {
             Some(Target::Project(key)) => self.select_project(&key),
             _ => self.go_home(),
         }
+        d.reveal.update(|n| *n += 1);
     }
     fn activate(&self, id: Id) {
         self.desktop.board.update(|b| b.select(id));
         self.activate_selected();
+    }
+    fn activate_tab(&self, id: Id, tab: StageTab) {
+        if let Some((k, p)) = destination(*self, id) {
+            let target = Target::Agent(k, p);
+            if self.desktop.owner.get_untracked() != target {
+                self.desktop
+                    .drafts
+                    .update(|m| m.entry(target).or_default().stage = tab);
+            }
+        }
+        self.activate(id);
+        if self.desktop.owner.get_untracked() == current(*self) {
+            self.stage_tab.set(tab);
+        }
+    }
+    fn dismiss(&self, id: Id, close: bool) {
+        let active = self.desktop.board.with_untracked(|b| b.active == Some(id));
+        self.desktop.board.update(|b| b.dismiss(id, close));
+        if active {
+            self.activate_selected();
+        }
     }
     pub(crate) fn step(&self, dir: isize) {
         let next = self.desktop.board.with_untracked(|b| {
@@ -239,6 +281,11 @@ impl Store {
     }
     pub(crate) fn open_agent(&self, key: String, path: String, another: bool) {
         self.open_tile(Target::Agent(key, path), another);
+    }
+    pub(crate) fn quick(&self, query: &str) {
+        self.mount_picker_open.set(false);
+        self.palette_query.set(query.into());
+        self.palette_open.set(true);
     }
 }
 
@@ -272,4 +319,10 @@ pub(crate) fn destination(store: Store, id: Id) -> Option<(String, String)> {
 
 pub(crate) fn restore(store: Store, id: Id) {
     store.activate(id)
+}
+impl Store {
+    pub(crate) fn cycle_tiles(&self) {
+        self.desktop.board.update(|b| b.retile(b.columns % 3 + 1));
+        self.desktop.reveal.update(|n| *n += 1);
+    }
 }

@@ -354,7 +354,7 @@ fn workbench_root(store: Store) -> View {
                     .min_w(px(0.0))
                     .min_h(px(0.0))
                     .child(yield_bar(store))
-                    .child(canvas::render(store)),
+                    .child(desktop::render(store)),
             )
             .child(when(
                 move || store.drawer_open.get(),
@@ -737,6 +737,9 @@ pub(crate) fn handle_escape(store: Store) {
     if let Some(layers) = use_layer_stack()
         && layers.dismiss_top(LayerDismissReason::EscapeKey).is_some()
     {
+        return;
+    }
+    if store.stage_obscured() {
         return;
     }
     if store.stage_tab.get_untracked() != state::StageTab::Conversation {
@@ -1149,6 +1152,7 @@ pub(crate) fn register_confirm_quit_control(store: Store) {
 fn shortcuts(store: Store) {
     on_key("alt+[", move |_| store.step(-1));
     on_key("alt+]", move |_| store.step(1));
+    on_key("alt+t", move |_| store.cycle_tiles());
     on_key("mod+k", move |_| {
         store.mount_picker_open.set(false);
         store.palette_open.update(|open| *open = !*open);
@@ -1185,7 +1189,11 @@ fn shortcuts(store: Store) {
             };
         });
     });
-    on_key("mod+.", move |_| store.interrupt());
+    on_key("mod+.", move |_| {
+        if !store.stage_obscured() {
+            store.interrupt()
+        }
+    });
     on_key("mod+j", move |_| store.cycle_and_jump_yield());
     on_key("mod+shift+c", move |_| store.copy_attach());
     on_key("mod+shift+l", move |_| store.cycle_theme());

@@ -1492,5 +1492,7 @@ fn desktop_mount_switches_same_pid_across_boots_and_restores_drafts() {
     h.with_agent(move |_| {
         assert_eq!(store.draft.get(), "only a");
         assert_eq!(store.mount_chips.get()[0].path, PathBuf::from("/project-a"));
+        store.quick("agent");
     });
+    h.with_agent(move |_| assert!(store.palette_open.get()));
 }

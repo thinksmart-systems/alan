@@ -1,8 +1,45 @@
-use super::{Target, instance};
-use crate::{
-    model::Role,
-    state::{Store, preview},
+use super::{
+    Target, instance,
+    layout::{GAP, Id},
 };
+use crate::{
+    canvas,
+    components::*,
+    model::{Activity, Role},
+    state::{Link, StageTab, Store, preview},
+};
+use nsh_core::{
+    element::{PanEvent, ScrollEvent},
+    prelude::*,
+};
+
+pub(super) fn tag_color(active: bool) -> Hsla {
+    match (is_dark(), active) {
+        (false, true) => hex(0xdffafa),
+        (false, false) => hex(0xeaffff),
+        (true, true) => hex(0x164545),
+        (true, false) => hex(0x203738),
+    }
+}
+fn desk() -> Hsla {
+    hex(if is_dark() { 0x333e3b } else { 0xb4bab6 })
+}
+fn hint(label: impl IntoReactive<SharedString>) -> View {
+    view()
+        .bg(ink::text())
+        .px(px(10.))
+        .py(px(6.))
+        .child(small(label).text_color(ink::card()))
+}
+fn action(label: &'static str, f: impl Fn() + 'static) -> View {
+    view()
+        .cursor_pointer()
+        .hover(|s| s.bg(ink::select()))
+        .px(px(4.))
+        .py(px(5.))
+        .on_press(f)
+        .child(mono(label).text_color(ink::text()))
+}
 fn project(store: Store, target: &Target) -> String {
     if let Some(key) = target.boot() {
         instance(store, key).map(|i| i.label()).unwrap_or_default()
@@ -15,6 +52,23 @@ fn project(store: Store, target: &Target) -> String {
         })
     } else {
         "Alan".into()
+    }
+}
+fn tag_project(store: Store, id: Id) -> String {
+    let t = target(store, id);
+    let label = project(store, &t);
+    if let Some(key) = t.boot()
+        && store
+            .instances
+            .with(|list| list.iter().any(|i| i.key() != key && i.label() == label))
+    {
+        format!(
+            "{}·{}",
+            preview(&label, 10),
+            key.chars().take(4).collect::<String>()
+        )
+    } else {
+        label
     }
 }
 fn path(_store: Store, target: &Target) -> String {
@@ -55,4 +109,586 @@ pub(super) fn description(store: Store, t: &Target) -> String {
         path(store, t),
         boot
     )
+}
+fn target(store: Store, id: Id) -> Target {
+    store
+        .desktop
+        .board
+        .with(|b| b.tile(id).map(|t| t.target.clone()).unwrap_or(Target::Home))
+}
+fn active(store: Store, id: Id) -> bool {
+    store.desktop.board.with(|b| b.active == Some(id))
+}
+
+fn tag(store: Store, id: Id) -> View {
+    let d = store.desktop;
+    let bar = row()
+        .h(px(32.))
+        .flex_shrink_0()
+        .gap(px(5.))
+        .px(px(9.))
+        .bg(move || tag_color(active(store, id)))
+        .overflow_hidden()
+        .child(
+            view()
+                .w(px(14.))
+                .h(px(14.))
+                .border_1()
+                .border_color(ink::muted())
+                .bg(move || {
+                    if active(store, id) {
+                        hex(0x82cecc)
+                    } else {
+                        ink::clear()
+                    }
+                })
+                .cursor_pointer()
+                .tooltip(hint("Click to zoom · Drag to reorder"))
+                .on_press(move || {
+                    d.board.update(|b| b.zoom(id));
+                    store.activate(id);
+                })
+                .on_pan_end(move |ev: &PanEvent| {
+                    if !ev.cancelled {
+                        d.board.update(|b| b.move_by(id, ev.translation.x.0));
+                        store.activate(id);
+                    }
+                }),
+        )
+        .child(
+            view()
+                .max_w(px(138.))
+                .cursor_pointer()
+                .on_press(move || store.activate(id))
+                .child(
+                    mono(move || tag_project(store, id))
+                        .font_weight(FontWeight::BOLD)
+                        .truncate(),
+                ),
+        )
+        .child(
+            view()
+                .cursor_pointer()
+                .on_press(move || store.activate(id))
+                .child(mono("/ Alan Agent")),
+        )
+        .child(
+            view().min_w(px(0.)).max_w(px(194.)).child(
+                mono(move || path(store, &target(store, id)))
+                    .font_weight(FontWeight::BOLD)
+                    .truncate(),
+            ),
+        )
+        .child(
+            action("Del", move || store.dismiss(id, true))
+                .tooltip(hint("Close view · Agent keeps running")),
+        )
+        .child(action("Hide", move || store.dismiss(id, false)));
+    let bar = bar.child(mono("|")).child(action("Input", move || {
+        store.activate_tab(id, StageTab::Conversation);
+        if let Some(p) =
+            nsh_ui_sdk::use_part::<nsh_ui_sdk::InputParts>(crate::agent_bridge::ids::COMPOSER_DRAFT)
+        {
+            p.input_ref().focus();
+        }
+    }));
+    bar.child(
+        view()
+            .flex_1()
+            .h_full()
+            .on_press(move || store.activate(id)),
+    )
+}
+fn header(store: Store, id: Id) -> View {
+    let mut v = row().px(px(15.)).h(px(48.)).gap(px(10.)).child(
+        view()
+            .flex_1()
+            .min_w(px(0.))
+            .cursor_pointer()
+            .on_press(move || store.activate(id))
+            .child(title(move || topic(store, &target(store, id))).truncate()),
+    );
+    v = v
+        .child(when(
+            move || {
+                active(store, id)
+                    && store
+                        .focused()
+                        .is_some_and(|i| i.snap_current() && i.snap.activity == Activity::Running)
+            },
+            move || action("Stop", move || store.interrupt()),
+        ))
+        .child(when(
+            move || {
+                active(store, id)
+                    && store.focused().is_some_and(|i| {
+                        i.snap_current()
+                            && i.snap.queue_paused
+                            && i.snap.activity != Activity::Running
+                    })
+            },
+            move || action("Continue", move || store.continue_queue()),
+        ));
+    for (label, tab) in [
+        ("Chat", StageTab::Conversation),
+        ("Tape", StageTab::Tape),
+        ("Changes", StageTab::Changes),
+    ] {
+        let selected = move || {
+            if active(store, id) {
+                store.stage_tab.get() == tab
+            } else {
+                tab == StageTab::Conversation
+            }
+        };
+        v = v.child(
+            column()
+                .h_full()
+                .justify_center()
+                .cursor_pointer()
+                .on_press(move || {
+                    store.activate_tab(id, tab);
+                })
+                .child(small(label).text_color(move || {
+                    if selected() {
+                        ink::accent()
+                    } else {
+                        ink::muted()
+                    }
+                }))
+                .child(
+                    view()
+                        .absolute()
+                        .bottom(px(0.))
+                        .h(px(2.))
+                        .w_full()
+                        .bg(move || {
+                            if selected() {
+                                ink::accent()
+                            } else {
+                                ink::clear()
+                            }
+                        }),
+                ),
+        );
+    }
+    v
+}
+fn passive(store: Store, id: Id) -> View {
+    let messages = move || {
+        if let Target::Agent(k, p) = target(store, id)
+            && let Some(i) = instance(store, &k)
+        {
+            if i.snap.agent == p {
+                return i.snap.messages;
+            }
+            if let Some(peer) = i.snap.peers.into_iter().find(|peer| peer.path == p) {
+                return peer.messages;
+            }
+        }
+        vec![]
+    };
+    column()
+        .flex_1()
+        .min_h(px(0.))
+        .cursor_pointer()
+        .on_press(move || store.activate(id))
+        .child(
+            scroll().flex_1().min_h(px(0.)).child(
+                column()
+                    .p(px(22.))
+                    .gap(px(18.))
+                    .child(when(
+                        move || messages().is_empty(),
+                        move || {
+                            small(move || {
+                                target(store, id)
+                                    .boot()
+                                    .and_then(|k| instance(store, k))
+                                    .map_or_else(|| "Open project".into(), |i| i.state_text())
+                            })
+                        },
+                    ))
+                    .child(each(
+                        move || {
+                            messages()
+                                .into_iter()
+                                .rev()
+                                .take(6)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .enumerate()
+                                .collect::<Vec<_>>()
+                        },
+                        |(n, m): &(usize, crate::model::Message)| {
+                            (*n, crate::model::content_hash(m))
+                        },
+                        |m, _| canvas::message_row(m.get().1),
+                    ))
+                    .child(body(move || {
+                        if let Target::Agent(k, p) = target(store, id)
+                            && let Some(i) = instance(store, &k)
+                            && i.agent_path() == p
+                        {
+                            return i.live;
+                        }
+                        String::new()
+                    })),
+            ),
+        )
+        .child(
+            view()
+                .m(px(18.))
+                .p(px(14.))
+                .h(px(90.))
+                .border_1()
+                .border_color(ink::line_strong())
+                .child(small(move || {
+                    store.desktop.drafts.with(|m| {
+                        m.get(&target(store, id))
+                            .map(|d| preview(&d.text, 80))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Continue with Alan…".into())
+                    })
+                })),
+        )
+}
+
+fn tile(store: Store, id: Id) -> View {
+    let d = store.desktop;
+    let mut content = column()
+        .gap(px(0.))
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .overflow_hidden();
+    {
+        let switching = move || {
+            active(store, id)
+                && store
+                    .focused()
+                    .is_some_and(|i| i.link == Link::Live && !i.snap_current())
+        };
+        content = content
+            .child(header(store, id))
+            .child(divider_h())
+            .child(when(
+                move || active(store, id) && !switching(),
+                move || canvas::render(store),
+            ))
+            .child(when(switching, move || {
+                column().p(px(20.)).child(small("Reading Agent…"))
+            }))
+            .child(when(move || !active(store, id), move || passive(store, id)));
+    }
+    column()
+        .relative()
+        .gap(px(0.))
+        .flex_shrink_0()
+        .h_full()
+        .w(move || px(d.board.with(|b| b.tile(id).map_or(0., |t| b.width(t)))))
+        .overflow_hidden()
+        .border_1()
+        .border_color(move || {
+            if active(store, id) {
+                ink::accent()
+            } else {
+                ink::muted()
+            }
+        })
+        .bg(ink::card())
+        .child(tag(store, id))
+        .child(divider_h())
+        .child(
+            view()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h(px(0.))
+                .child(view().w(px(5.)).bg(hex(0xbcb98b)))
+                .child(content),
+        )
+        .child(
+            view()
+                .absolute()
+                .right(px(0.))
+                .top(px(0.))
+                .w(px(5.))
+                .h_full()
+                .hover(|s| s.bg(ink::accent()))
+                .on_pan_end(move |ev: &PanEvent| {
+                    if !ev.cancelled {
+                        d.board.update(|b| b.resize(id, ev.translation.x.0));
+                        d.reveal.update(|n| *n += 1);
+                    }
+                }),
+        )
+}
+
+pub(crate) fn render(store: Store) -> View {
+    let d = store.desktop;
+    let belt = element_ref();
+    let x = signal(0f32);
+    let map = signal(1f32);
+    let jump = move |value: f32| {
+        let offset = d
+            .board
+            .with_untracked(|b| value.clamp(0., b.extent() - b.viewport));
+        x.set(offset);
+        belt.scroll_to(point(px(offset), px(0.)), false);
+    };
+    effect(move || {
+        d.reveal.get();
+        let next = d
+            .board
+            .with_untracked(|b| b.active.map_or(0., |id| b.reveal(id, x.get_untracked())));
+        jump(next);
+    });
+    let available = move || d.board.with(|b| !b.overview && b.active.is_some());
+    let list = move || {
+        d.board
+            .with(|b| b.visible().map(|t| t.id).collect::<Vec<_>>())
+    };
+    let workspace = column()
+        .flex_1()
+        .min_h(px(0.))
+        .bg(desk())
+        .overflow_hidden()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let width = bounds.size.width.0;
+            if width > 0. && d.board.with_untracked(|b| (width - b.viewport).abs() > 0.5) {
+                d.board.update(|b| b.viewport = width);
+                d.reveal.update(|n| *n += 1);
+            }
+        })
+        .child(when(available, move || {
+            scroll()
+                .horizontal()
+                .element_ref(&belt)
+                .flex_1()
+                .min_w(px(0.))
+                .on_scroll(move |e: &ScrollEvent| x.set(e.offset.x.0))
+                .child(
+                    view()
+                        .flex()
+                        .flex_row()
+                        .h_full()
+                        .p(px(GAP))
+                        .gap(px(GAP))
+                        .child(each(list, |id: &Id| *id, move |v, _| tile(store, v.get()))),
+                )
+        }))
+        .child(when(
+            move || d.board.with(|b| b.active.is_none() && !b.overview),
+            move || {
+                column()
+                    .flex_1()
+                    .m(px(10.))
+                    .bg(ink::card())
+                    .child(canvas::render(store))
+            },
+        ));
+    let drag = signal(None::<(f32, f32)>);
+    let axis = row()
+        .relative()
+        .gap(px(0.))
+        .h(px(34.))
+        .flex_1()
+        .bg(desk())
+        .overflow_hidden()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let w = bounds.size.width.0;
+            if w > 0. && (map.get_untracked() - w).abs() > 0.5 {
+                map.set(w);
+            }
+        })
+        .on_pan_start(move |ev: &PanEvent| drag.set(Some((ev.origin.x.0, x.get_untracked()))))
+        .on_pan_end(move |ev: &PanEvent| {
+            if let Some((_, start)) = drag.get_untracked()
+                && !ev.cancelled
+            {
+                jump(
+                    start
+                        + ev.translation.x.0 / map.get_untracked()
+                            * d.board.with_untracked(|b| b.extent()),
+                );
+            }
+            drag.set(None);
+        })
+        .on_mouse_move(move |ev: &nsh_core::MouseEvent| {
+            if let Some((origin, start)) = drag.get_untracked()
+                && ev.pressed_button.is_some()
+            {
+                jump(
+                    start
+                        + (ev.page_position.x.0 - origin) / map.get_untracked()
+                            * d.board.with_untracked(|b| b.extent()),
+                );
+            }
+        })
+        .child(each(
+            list,
+            |id: &Id| *id,
+            move |v, _| mini(store, v.get(), map, false),
+        ))
+        .child(
+            view()
+                .absolute()
+                .top(px(0.))
+                .h_full()
+                .left(move || px(d.board.with(|b| map.get() * x.get() / b.extent())))
+                .w(move || px(d.board.with(|b| map.get() * b.viewport / b.extent())))
+                .border_2()
+                .border_color(move || {
+                    if d.board.with(|b| b.active.is_some() && !b.overview) {
+                        ink::accent()
+                    } else {
+                        ink::clear()
+                    }
+                })
+                .pointer_events(PointerEvents::None),
+        );
+    let dock = row()
+        .h(px(48.))
+        .flex_shrink_0()
+        .px(px(12.))
+        .gap(px(14.))
+        .bg(ink::window())
+        .child(
+            row()
+                .cursor_pointer()
+                .on_press(move || store.quick(""))
+                .child(body("Open").font_weight(FontWeight::SEMIBOLD))
+                .child(mono_small("⌘K")),
+        )
+        .child(axis)
+        .child(each(
+            move || {
+                d.board.with(|b| {
+                    b.tiles
+                        .iter()
+                        .filter(|t| t.hidden)
+                        .map(|t| t.id)
+                        .collect::<Vec<_>>()
+                })
+            },
+            |id: &Id| *id,
+            move |v, _| mini(store, v.get(), map, true),
+        ))
+        .child(
+            column()
+                .items_center()
+                .gap(px(2.))
+                .cursor_pointer()
+                .p(px(6.))
+                .tooltip(hint("Show or restore desktop"))
+                .on_press(move || {
+                    d.board.update(|b| b.overview = !b.overview);
+                    d.reveal.update(|n| *n += 1);
+                })
+                .child(
+                    view()
+                        .w(px(17.))
+                        .h(px(12.))
+                        .border_1()
+                        .border_color(ink::text()),
+                )
+                .child(view().w(px(10.)).h(px(1.)).bg(ink::text())),
+        );
+    column()
+        .flex_1()
+        .min_w(px(0.))
+        .gap(px(0.))
+        .child(workspace)
+        .child(dock)
+}
+
+// The thumbnail contains only geometry. Its text lives in the native hover overlay.
+fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
+    let d = store.desktop;
+    let mut panel = column()
+        .h(px(26.))
+        .gap(px(0.))
+        .bg(move || {
+            if active(store, id) {
+                if is_dark() {
+                    hex(0x20334d)
+                } else {
+                    hex(0xeaf1ff)
+                }
+            } else {
+                ink::card()
+            }
+        })
+        .cursor_pointer()
+        .border_1()
+        .border_color(move || {
+            if active(store, id) {
+                ink::accent()
+            } else {
+                ink::muted()
+            }
+        })
+        .overflow_hidden()
+        .tooltip(hint(move || description(store, &target(store, id))))
+        .on_press(move || store.activate(id))
+        .child(view().h(px(5.)).bg(move || tag_color(active(store, id))))
+        .child(
+            row()
+                .px(px(6.))
+                .gap(px(5.))
+                .h(px(17.))
+                .child(view().w(px(4.)).h(px(10.)).bg(ink::accent()))
+                .child(
+                    column()
+                        .gap(px(2.))
+                        .flex_1()
+                        .max_w(px(64.))
+                        .child(view().h(px(2.)).bg(ink::line_strong()))
+                        .child(view().h(px(2.)).mr(px(10.)).bg(ink::line_strong()))
+                        .child(view().h(px(2.)).mr(px(22.)).bg(ink::line())),
+                ),
+        )
+        .child(
+            view()
+                .absolute()
+                .bottom(px(4.))
+                .right(px(5.))
+                .w(px(5.))
+                .h(px(5.))
+                .bg(move || {
+                    if let Target::Agent(k, p) = target(store, id)
+                        && let Some(i) = instance(store, &k)
+                    {
+                        if store.attention().iter().any(|a| a.key == k && a.agent == p) {
+                            return ink::wait();
+                        }
+                        if i.snap.agent == p && i.snap.activity == Activity::Running
+                            || i.snap
+                                .peers
+                                .iter()
+                                .any(|a| a.path == p && a.activity == Activity::Running)
+                        {
+                            return ink::run();
+                        }
+                    }
+                    ink::clear()
+                }),
+        );
+    if hidden {
+        panel = panel.w(px(32.)).opacity(0.65);
+    } else {
+        panel = panel
+            .absolute()
+            .top(px(4.))
+            .left(move || px(d.board.with(|b| map.get() * b.start(id) / b.extent())))
+            .w(move || {
+                px(d.board.with(|b| {
+                    b.tile(id)
+                        .map_or(0., |t| map.get() * b.width(t) / b.extent())
+                }))
+            });
+    }
+    panel
 }

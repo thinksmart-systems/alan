@@ -1263,36 +1263,61 @@ fn transcript(store: Store) -> View {
         .child(actions(store))
 }
 
-fn message_row(message: Message) -> View {
-    match message.role {
-        Role::Assistant => {
-            let v = view().child(
+pub(crate) fn message_row(message: Message) -> View {
+    let (label, mark, content) = match message.role {
+        Role::Assistant => (
+            "Alan",
+            ink::accent(),
+            view().child(
                 text_view()
                     .markdown(Some(SharedString::from(message.text)))
                     .selectable(true),
-            );
-            tactile::reveal(v, 0.0, 4.0, None, tactile::MESSAGE_MS, false)
-        }
-        role => view().flex().flex_row().justify_end().child(
-            view()
-                .max_w(px(560.0))
-                .px(px(14.0))
-                .py(px(8.0))
-                .rounded(px(R_MD + 2.0))
-                .bg(ink::select())
-                .child(
-                    text(if role == Role::Command {
-                        format!("! {}", message.text)
-                    } else {
-                        message.text
-                    })
-                    .text_size(px(ts::BODY))
-                    .line_height(px(19.0))
-                    .text_color(ink::text())
-                    .selectable(true),
-                ),
+            ),
         ),
-    }
+        Role::User => (
+            "You",
+            ink::sidebar(),
+            view().child(body(message.text).line_height(px(21.)).selectable(true)),
+        ),
+        Role::Command => (
+            "Command",
+            ink::sidebar(),
+            view().child(mono(message.text).selectable(true)),
+        ),
+    };
+    view()
+        .flex()
+        .flex_row()
+        .gap(px(12.))
+        .child(
+            view()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(25.))
+                .h(px(25.))
+                .bg(mark)
+                .child(
+                    view()
+                        .border_2()
+                        .border_color(if message.role == Role::Assistant {
+                            hex(0xffffff)
+                        } else {
+                            ink::muted()
+                        })
+                        .w(px(13.))
+                        .h(px(13.))
+                        .rounded(px(7.)),
+                ),
+        )
+        .child(
+            column()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(9.))
+                .child(body(label).font_weight(FontWeight::BOLD))
+                .child(content),
+        )
 }
 
 fn is_read_only_action(name: &str) -> bool {
@@ -1834,11 +1859,13 @@ fn handoff_receipt(store: Store) -> View {
 }
 
 fn focused_attention(store: Store) -> Vec<Attention> {
-    let key = store.focus.get();
+    let Some(i) = store.focused() else {
+        return Vec::new();
+    };
     store
         .attention()
         .into_iter()
-        .filter(|a| Some(&a.key) == key.as_ref())
+        .filter(|a| a.key == i.key() && a.agent == i.agent_path())
         .collect()
 }
 

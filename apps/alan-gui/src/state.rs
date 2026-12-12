@@ -1178,6 +1178,11 @@ impl Store {
     }
 
     pub fn select_instance(&self, key: &str) {
+        self.bind_instance(key);
+        self.reveal_bound_agent();
+    }
+
+    pub(crate) fn bind_instance(&self, key: &str) {
         self.settings_open.set(false);
         self.focus.set(Some(key.to_string()));
         self.project_inbox.set(None);
@@ -1600,12 +1605,13 @@ impl Store {
             key,
             expected_project.as_deref(),
         ) {
-            self.select_instance(key);
+            self.bind_instance(key);
         } else {
             self.settings_open.set(false);
         }
         let mut next_epoch = None;
         self.edit(key, |i| next_epoch = i.select_agent(agent.clone()));
+        self.reveal_bound_agent();
         if let Some(epoch) = next_epoch {
             self.send(Intent::FocusAgent {
                 key: key.to_string(),
