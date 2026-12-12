@@ -69,6 +69,10 @@ impl HostDirPolicy {
             }
         }
 
+        debug_assert!(
+            protected.iter().all(|c| !c.is_empty()),
+            "write_protected_components must filter out empty entries"
+        );
         Self {
             read_denied_subpaths,
             write_protected_components: protected,
@@ -355,7 +359,14 @@ mod mutant_tests {
         assert!(p_lexical.is_write_protected(&[]));
 
         let deny_via_canonical =
-            HostDirPolicy::for_host_mount(&plain_alias, &[real_protected], &[]);
+            HostDirPolicy::for_host_mount(&plain_alias, std::slice::from_ref(&real_protected), &[]);
         assert!(deny_via_canonical.is_read_denied(&[]));
+
+        let deny_strict_ancestor = HostDirPolicy::for_host_mount(
+            &plain_alias,
+            &[real_protected.parent().unwrap().to_path_buf()],
+            &[],
+        );
+        assert!(deny_strict_ancestor.is_read_denied(&[]));
     }
 }

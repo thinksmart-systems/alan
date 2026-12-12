@@ -385,6 +385,7 @@ impl Namespace {
             .collect()
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(requested_mounts = requested.len()))]
     pub(crate) fn restrict_to_mounts(&self, requested: &[(String, Access)]) -> Option<Namespace> {
         let mut explicit_access = vec![None; self.mounts.len()];
         for (requested_path, requested_access) in requested {
