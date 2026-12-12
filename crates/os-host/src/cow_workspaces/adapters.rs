@@ -184,12 +184,16 @@ impl BranchWorkspacePort for CowBranchWorkspaceAdapter {
             .map_err(|err| BranchWorkspacePortError::rejected(err.to_string()))?;
         let manager = self.manager.clone();
         let host_mount = self.host_mount.get().cloned();
-        tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             manager.discard_workspace(&ws_ref, host_mount.as_deref(), "branchfs-discard")
         })
         .await
         .map_err(|err| BranchWorkspacePortError::io(format!("join discard_workspace: {err}")))?
-        .map_err(map_cow_err_to_branch)
+        {
+            // The arena registry may already have retired this clone.
+            Ok(()) | Err(CowWorkspaceError::UnknownWorkspace(_)) => Ok(()),
+            Err(err) => Err(map_cow_err_to_branch(err)),
+        }
     }
 
     async fn flush_selected_on_exit(
@@ -586,14 +590,14 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
         let ws_ref_clone = ws_ref.clone();
         let provenance_clone = provenance.clone();
         let (diff, patch_evidence_ref) = tokio::task::spawn_blocking(move || {
-            let diff = manager.diff_summary(&ws_ref_clone)?;
-            let patch_ref = if diff.is_empty() {
-                None
-            } else {
-                let file_name = manager.write_evidence_patch(&ws_ref_clone, &provenance_clone)?;
-                Some(format!("evidence://patches/{file_name}"))
-            };
-            Ok::<_, CowWorkspaceError>((diff, patch_ref))
+            let evidence = manager.deliver(&ws_ref_clone, &provenance_clone, None, false)?;
+            Ok::<_, CowWorkspaceError>(match evidence {
+                Some(e) => (
+                    e.diff_summary,
+                    Some(format!("evidence://patches/{}", e.patch_file_name)),
+                ),
+                None => (DiffSummary::default(), None),
+            })
         })
         .await??;
 
@@ -796,8 +800,8 @@ impl CowHostRuntime {
         &self,
         host_mount: Option<&HostMountService>,
     ) -> Result<ExitFlushReport> {
-        let _ = self.arena_exit_registry.flush_all_on_exit().await;
-        let _ = self.branch_fs.flush_on_exit().await;
+        let arena = self.arena_exit_registry.flush_all_on_exit().await;
+        let branches = self.branch_fs.flush_on_exit().await;
         let manager = self.manager.clone();
         // Revoke any remaining active projections before sweeping clones synchronously.
         if let Some(svc) = host_mount {
@@ -807,6 +811,8 @@ impl CowHostRuntime {
                 }
             }
         }
+        arena.map_err(|err| anyhow::anyhow!("arena delivery failed: {err}"))?;
+        branches.map_err(|err| anyhow::anyhow!("branch delivery failed: {err:?}"))?;
         let report =
             tokio::task::spawn_blocking(move || manager.flush_all_on_exit(None, None, "host-exit"))
                 .await??;

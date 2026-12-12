@@ -483,11 +483,14 @@ impl AlanOsHost {
         while connections.join_next().await.is_some() {}
         let host_mount = self.service_manager.host_mount();
         let shutdown = self.service_manager.shutdown().await;
-        if let Some(cow_runtime) = self.cow_runtime.take()
-            && let Err(error) = cow_runtime.flush_on_exit(Some(&host_mount)).await
-        {
-            tracing::warn!(%error, "failed to flush CoW workspaces on Host exit");
-        }
+        let delivery = if let Some(cow_runtime) = self.cow_runtime.take() {
+            cow_runtime
+                .flush_on_exit(Some(&host_mount))
+                .await
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
         if let Some(reified_mounts) = self.reified_mounts.take()
             && let Err(error) = reified_mounts.unmount_all().await
         {
@@ -496,7 +499,7 @@ impl AlanOsHost {
         remove_owned_file(&self.paths.socket);
         remove_owned_file(&self.paths.status);
         drop(self.singleton);
-        shutdown
+        shutdown.and(delivery)
     }
 }
 

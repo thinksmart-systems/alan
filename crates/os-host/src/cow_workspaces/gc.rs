@@ -106,28 +106,37 @@ pub(crate) fn gc_orphaned_instances(
             continue;
         }
 
+        // A dead PID does not imply a failed delivery can be discarded.
+        let mut retained = false;
         let mut swept_count = 0usize;
-        if let Ok(ws_entries) = fs::read_dir(&instance_dir) {
-            for ws_entry in ws_entries.flatten() {
-                let ws_dir = ws_entry.path();
-                if !ws_dir.is_dir() {
-                    continue;
-                }
-                let ws_meta_path = ws_dir.join(WORKSPACE_META_FILE);
-                if let Ok(ws_raw) = fs::read(&ws_meta_path)
-                    && let Ok(ws_meta) = serde_json::from_slice::<WorkspaceMetadata>(&ws_raw)
-                {
-                    let _ = remove_cloned_tree(
-                        &ws_meta.host_root,
-                        &ws_meta.tree_path,
-                        ws_meta.backing_kind,
-                        ws_meta.sibling_root.as_deref(),
-                    );
-                }
-                swept_count += 1;
+        for ws_entry in fs::read_dir(&instance_dir)? {
+            let ws_dir = ws_entry?.path();
+            if !ws_dir.is_dir() {
+                continue;
             }
+            if ws_dir.join(super::evidence::PENDING).try_exists()? {
+                retained = true;
+                continue;
+            }
+            let ws_meta_path = ws_dir.join(WORKSPACE_META_FILE);
+            if let Ok(ws_raw) = fs::read(&ws_meta_path)
+                && let Ok(ws_meta) = serde_json::from_slice::<WorkspaceMetadata>(&ws_raw)
+            {
+                let _ = remove_cloned_tree(
+                    &ws_meta.host_root,
+                    &ws_meta.tree_path,
+                    ws_meta.backing_kind,
+                    ws_meta.sibling_root.as_deref(),
+                );
+            }
+            fs::remove_dir_all(&ws_dir)?;
+            swept_count += 1;
         }
+        report.swept_workspaces += swept_count;
 
+        if retained {
+            continue;
+        }
         fs::remove_dir_all(&instance_dir).with_context(|| {
             format!(
                 "remove orphaned workspace instance dir {}",
@@ -135,7 +144,6 @@ pub(crate) fn gc_orphaned_instances(
             )
         })?;
         report.swept_instances.push(meta.instance_id);
-        report.swept_workspaces += swept_count;
     }
 
     report.swept_instances.sort();
