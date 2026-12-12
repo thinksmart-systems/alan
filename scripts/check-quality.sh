@@ -45,8 +45,10 @@ cargo build --locked -p alan --bin alan
 "$ROOT/scripts/check-host-source-boundaries.sh"
 bash "$ROOT/scripts/check-openspec-current-surfaces.sh"
 "$ROOT/scripts/check-standalone-cli.sh" "$alan_binary"
+# Exercise packaging without rebuilding an optimized binary in the PR gate.
 ALAN_STANDALONE_TARGET_DIR="$quality_target_dir" \
 ALAN_CLI_SOURCE="$alan_binary" \
+ALAN_RELEASE_BINARY="$alan_binary" \
 ALAN_BUILD_PROFILE=debug \
 ALAN_SKIP_BUILD=1 \
     "$ROOT/scripts/test-standalone-cli-distribution.sh"
