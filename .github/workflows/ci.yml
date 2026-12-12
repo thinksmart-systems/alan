@@ -20,7 +20,7 @@ env:
 jobs:
   changes:
     name: Detect Changed Paths
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       gui: ${{ steps.filter.outputs.gui }}
@@ -48,13 +48,18 @@ jobs:
             fi
           }
           {
-            echo "rust=$(match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|crates/|fuzz/|scripts/|\.github/workflows/ci\.yml)')"
-            echo "gui=$(match '^(apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
-            echo "formal=$(match '^(formal/|\.github/workflows/ci\.yml)')"
+            echo "rust=$(match '^(justfile$|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|crates/|fuzz/|scripts/|\.github/workflows/ci\.yml)')"
+            echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
+            echo "formal=$(match '^(formal/|justfile$|\.github/workflows/ci\.yml)')"
             echo "openspec=$(match '^(openspec/|scripts/.*openspec|\.github/workflows/ci\.yml)')"
           } >> "$GITHUB_OUTPUT"
 
   quality:
+    # Keep debug assertions and overflow checks, skip debug symbols for CI binaries.
+    env: &check-env
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     name: Repository Quality Gate
     needs: [changes]
     runs-on: ubuntu-latest
@@ -88,7 +93,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          workspaces: ". -> target/quality-gate"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target/quality-gate
+            fuzz
 
       - if: needs.changes.outputs.rust == 'true'
         name: Audit unused Rust dependencies
@@ -109,9 +117,10 @@ jobs:
         run: echo "No Rust/script changes; skipping Repository Quality Gate."
 
   rust-quality-macos:
+    env: *check-env
     name: Rust Quality (macos-latest)
     needs: [changes]
-    runs-on: ${{ needs.changes.outputs.rust == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.rust == 'true' && 'macos-latest' || 'ubuntu-slim' }}
     steps:
       - if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@v7
@@ -127,6 +136,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run macOS Rust quality checks
@@ -137,6 +147,7 @@ jobs:
         run: echo "No Rust/script changes; skipping macOS Rust quality."
 
   alan-gui-macos:
+    env: *check-env
     name: Alan GUI Check (macos-latest)
     needs: [changes]
     if: needs.changes.outputs.gui == 'true'
@@ -159,6 +170,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: "apps/alan-gui -> apps/alan-gui/target"
 
       - name: Clippy and test apps/alan-gui
@@ -181,8 +193,6 @@ jobs:
         run: npm install --global @informalsystems/quint@0.35.0
 
       - name: Run Quint formal verification
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: just formal-check
 
   openspec:
@@ -204,12 +214,14 @@ jobs:
           openspec validate --changes --strict
 
   test:
+    env: *check-env
     name: Test Suite
     needs: [changes]
-    runs-on: ${{ needs.changes.outputs.rust == 'true' && matrix.os || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.changes.outputs.rust == 'true' && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@v7
@@ -227,6 +239,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - if: needs.changes.outputs.rust == 'true'
         name: Build
@@ -255,7 +268,8 @@ jobs:
         run: echo "No Rust/script changes; skipping Test Suite."
 
   harness-autonomy:
-    name: Harness Autonomy (Blocking)
+    env: *check-env
+    name: Autonomy, coding reference and compaction (Blocking)
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -269,11 +283,21 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run autonomy blocking suite
         run: bash scripts/harness/run_autonomy_suite.sh --ci-blocking
 
+      - name: Run coding reference blocking suite
+        if: ${{ !cancelled() }}
+        run: bash scripts/harness/run_coding_reference_suite.sh --ci-blocking
+
+      - name: Run compaction blocking suite
+        if: ${{ !cancelled() }}
+        run: bash scripts/harness/run_compaction_suite.sh --ci-blocking
+
   self-eval:
+    env: *check-env
     name: Self-Eval Profile Gate
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
@@ -290,48 +314,11 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-targets: false
 
       - name: Run self-eval gate
         run: bash scripts/harness/run_self_eval_suite.sh --mode ci
-
-  harness-coding-reference:
-    name: Harness Coding Reference (Blocking)
-    needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-
-      - name: Run coding reference blocking suite
-        run: bash scripts/harness/run_coding_reference_suite.sh --ci-blocking
-
-  harness-compaction:
-    name: Harness Compaction (Blocking)
-    needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-
-      - name: Run compaction blocking suite
-        run: bash scripts/harness/run_compaction_suite.sh --ci-blocking
 
   coverage:
     name: Code Coverage
@@ -351,6 +338,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: ". -> target/llvm-cov-target"
 
       - name: Generate coverage report
@@ -390,6 +378,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binary
         run: cargo build --locked --release -p alan --bin alan --target ${{ matrix.target }}
