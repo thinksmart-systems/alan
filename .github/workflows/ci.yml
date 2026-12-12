@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,13 +33,21 @@ jobs:
 
       - name: Classify changed paths
         id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            range="$BASE_SHA...$HEAD_SHA"
+          elif [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            range="$BASE_SHA..$HEAD_SHA"
+          else
+            # Initial push or an unavailable previous tip. Validate everything.
             printf 'rust=true\ngui=true\nformal=true\nopenspec=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          changed="$(git diff --name-only --no-renames "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")"
+          changed="$(git diff --name-only --no-renames -z "$range" | tr '\0' '\n')"
           match() {
             if grep -Eq "$1" <<< "$changed"; then
               echo "true"
@@ -48,7 +56,7 @@ jobs:
             fi
           }
           {
-            echo "rust=$(match '^(justfile$|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|crates/|fuzz/|scripts/|\.github/workflows/ci\.yml)')"
+            echo "rust=$(match '^(justfile$|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|scripts/|\.github/workflows/ci\.yml)')"
             echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "formal=$(match '^(formal/|justfile$|\.github/workflows/ci\.yml)')"
             echo "openspec=$(match '^(openspec/|scripts/.*openspec|\.github/workflows/ci\.yml)')"
@@ -60,7 +68,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
-    name: Repository Quality Gate
+    name: Repository checks
+    if: needs.changes.outputs.rust == 'true'
     needs: [changes]
     runs-on: ubuntu-latest
     steps:
@@ -120,7 +129,8 @@ jobs:
     env: *check-env
     name: Rust Quality (macos-latest)
     needs: [changes]
-    runs-on: ${{ needs.changes.outputs.rust == 'true' && 'macos-latest' || 'ubuntu-slim' }}
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: macos-latest
     steps:
       - if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@v7
@@ -357,15 +367,12 @@ jobs:
   build:
     name: Build Release
     needs: [changes]
-    if: github.event_name == 'push' && needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
+        include: ${{ fromJSON(github.event_name == 'push' && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"},{"os":"macos-latest","target":"aarch64-apple-darwin"}]' || '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"}]') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -383,9 +390,34 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release -p alan --bin alan --target ${{ matrix.target }}
 
+      - name: Check release CLI distribution
+        if: runner.os == 'Linux'
+        env:
+          ALAN_SKIP_BUILD: "1"
+          ALAN_CLI_SOURCE: ${{ github.workspace }}/target/${{ matrix.target }}/release/alan
+          ALAN_STANDALONE_TARGET_DIR: ${{ github.workspace }}/target/distribution-check
+        run: ./scripts/test-standalone-cli-distribution.sh
+
       - name: Upload artifacts
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@v7
         with:
           name: alan-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/alan
           if-no-files-found: error
+
+  required-quality:
+    name: Repository Quality Gate
+    if: always()
+    needs: [changes, quality, build]
+    runs-on: ubuntu-slim
+    steps:
+      - name: Require verification and the applicable release builds
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            .changes.result == "success" and
+            ((.changes.outputs.rust == "true" and .quality.result == "success" and .build.result == "success") or
+             (.changes.outputs.rust == "false" and .quality.result == "skipped" and .build.result == "skipped"))
+          ' <<< "$RESULTS"

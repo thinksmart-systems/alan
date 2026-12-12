@@ -238,7 +238,7 @@ ALAN_CLI_INSTALL_DIR="$upgrade" "$SCRIPT_DIR/uninstall-cli.sh"
 [[ ! -e "$upgrade/alan" && ! -e "$upgrade/.alan-cli-manifest" ]] \
     || fail "uninstall retained owned canonical artifacts"
 
-ALAN_RELEASE_OUT_DIR="$TEST_ROOT/release" "$SCRIPT_DIR/assemble-cli-release.sh"
+ALAN_RELEASE_OUT_DIR="$TEST_ROOT/release" "$SCRIPT_DIR/assemble-cli-release.sh" --binary "$ALAN_CLI_SOURCE"
 archive=("$TEST_ROOT"/release/*.tar.gz)
 [[ -f "${archive[0]}" ]] || fail "release archive was not created"
 listing="$(tar -tzf "${archive[0]}")"

@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+    paths-ignore: ['website/**', '.github/workflows/website.yml']
   workflow_dispatch:
 
 permissions:

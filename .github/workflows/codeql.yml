@@ -29,32 +29,36 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
+          fetch-depth: 0
 
-      - name: Detect Markdown-only PR
-        id: docs
-        if: github.event_name == 'pull_request'
+      - name: Detect Rust analysis inputs
+        id: scope
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          changed="$(git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA")"
-          if [[ -n "$changed" ]] && ! grep -Evq '^((docs|openspec)/.*|[^/]+)\.md$' <<< "$changed"; then
-            echo 'only=true' >> "$GITHUB_OUTPUT"
-            echo 'Only Markdown changed; no Rust CodeQL build needed.'
+          range="$BASE..$HEAD_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then range="$BASE...$HEAD_SHA"; fi
+          # Missing base, diff errors and schedules always run the full scan.
+          if [[ -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null && git diff --quiet --no-renames "$range" -- . \
+              ':(exclude)website/**' ':(exclude).github/workflows/website.yml' \
+              ':(exclude)docs/**' ':(exclude)openspec/**' ':(exclude,top,glob)*.md'; then
+            echo "analyze=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "analyze=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Initialize CodeQL
-        if: steps.docs.outputs.only != 'true'
+        if: steps.scope.outputs.analyze == 'true'
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
 
       - name: Autobuild
-        if: steps.docs.outputs.only != 'true'
+        if: steps.scope.outputs.analyze == 'true'
         uses: github/codeql-action/autobuild@v4
 
       - name: Perform CodeQL Analysis
-        if: steps.docs.outputs.only != 'true'
+        if: steps.scope.outputs.analyze == 'true'
         uses: github/codeql-action/analyze@v4
