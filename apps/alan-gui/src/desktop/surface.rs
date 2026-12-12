@@ -9,7 +9,7 @@ use crate::{
     state::{Link, StageTab, Store, preview},
 };
 use nsh_core::{
-    element::{PanEvent, ScrollEvent},
+    element::{PanEvent, ScrollEvent, desktop::title_bar},
     prelude::*,
 };
 
@@ -118,6 +118,163 @@ fn target(store: Store, id: Id) -> Target {
 }
 fn active(store: Store, id: Id) -> bool {
     store.desktop.board.with(|b| b.active == Some(id))
+}
+
+pub(crate) fn bar(store: Store) -> View {
+    let d = store.desktop;
+    let running = move || {
+        store.instances.with(|list| {
+            list.iter()
+                .filter(|i| i.link == Link::Live)
+                .map(|i| {
+                    usize::from(i.snap_current() && i.snap.activity == Activity::Running)
+                        + i.snap
+                            .peers
+                            .iter()
+                            .filter(|p| p.activity == Activity::Running)
+                            .count()
+                })
+                .sum::<usize>()
+        })
+    };
+    row()
+        .h(px(crate::BAR))
+        .pl(move || px(title_bar().left.0.max(76.) + 8.))
+        .pr(px(12.))
+        .gap(px(10.))
+        .bg(ink::window())
+        .child(
+            row()
+                .cursor_pointer()
+                .tooltip(hint("Projects and instances   ⌘⇧E"))
+                .on_press(move || store.toggle_sidebar())
+                .child(
+                    view().bg(ink::accent()).px(px(5.)).py(px(3.)).child(
+                        mono("a9")
+                            .text_color(hex(0xffffff))
+                            .font_weight(FontWeight::BOLD),
+                    ),
+                )
+                .child(title("Alan")),
+        )
+        .child(action("+ New ▾", move || d.menu.update(|m| *m = !*m)))
+        .child(
+            view().max_w(px(220.)).child(
+                mono(move || {
+                    if store.settings_open.get() {
+                        "Settings".into()
+                    } else {
+                        format!("/ {}", project(store, &super::current(store)))
+                    }
+                })
+                .truncate(),
+            ),
+        )
+        .child(view().flex_1().h_full().window_drag(true))
+        .child(when(
+            move || store.toast.get().is_some(),
+            move || {
+                view().max_w(px(292.)).child(
+                    small(move || store.toast.get().map(|(m, _)| m).unwrap_or_default())
+                        .text_color(move || {
+                            if store.toast.get().is_some_and(|(_, ok)| !ok) {
+                                ink::danger()
+                            } else {
+                                ink::muted()
+                            }
+                        })
+                        .truncate(),
+                )
+            },
+        ))
+        .child(
+            view()
+                .cursor_pointer()
+                .on_press(move || store.quick("running"))
+                .child(small(move || format!("▪  {} running", running())).text_color(ink::run())),
+        )
+        .child(
+            view()
+                .cursor_pointer()
+                .on_press(move || store.quick("needs you"))
+                .child(
+                    small(move || format!("▪  {} needs you", store.attention().len()))
+                        .text_color(ink::wait()),
+                ),
+        )
+        .child(
+            action("Tile", move || {
+                d.board.update(|b| b.retile(b.columns % 3 + 1));
+                d.reveal.update(|n| *n += 1);
+            })
+            .tooltip(hint("Cycle one, two or three columns")),
+        )
+        .child(action("‹", move || store.step(-1)))
+        .child(mono_small(move || {
+            d.board.with(|b| {
+                format!(
+                    "{} / {}",
+                    b.visible()
+                        .position(|t| Some(t.id) == b.active)
+                        .map_or(0, |p| p + 1),
+                    b.visible().count()
+                )
+            })
+        }))
+        .child(action("›", move || store.step(1)))
+}
+
+pub(crate) fn menu(store: Store) -> View {
+    let d = store.desktop;
+    let item = move |label: &'static str, detail: &'static str, click: fn(Store)| {
+        column()
+            .gap(px(2.))
+            .px(px(16.))
+            .py(px(10.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ink::accent_wash()))
+            .on_press(move || {
+                d.menu.set(false);
+                click(store)
+            })
+            .child(body(label).font_weight(FontWeight::SEMIBOLD))
+            .child(caption(detail))
+    };
+    view()
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .w_full()
+        .h_full()
+        .child(
+            view()
+                .absolute()
+                .w_full()
+                .h_full()
+                .on_press(move || d.menu.set(false)),
+        )
+        .child(
+            column()
+                .absolute()
+                .left(px(158.))
+                .w(px(306.))
+                .bg(ink::card())
+                .border_1()
+                .border_color(ink::line_strong())
+                .shadow(floating())
+                .child(item(
+                    "New Agent",
+                    "Request a delegated task from Root",
+                    |s| s.delegate(),
+                ))
+                .child(divider_h())
+                .child(item("Open project…", "Choose a folder    ⌘O", |s| {
+                    s.pick_project()
+                }))
+                .child(item("Quick Chat", "Temporary scratchpad", |s| {
+                    s.open_scratchpad()
+                })),
+        )
 }
 
 fn tag(store: Store, id: Id) -> View {

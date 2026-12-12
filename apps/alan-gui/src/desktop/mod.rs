@@ -1,5 +1,6 @@
 //! A single scrollable surface. Only the selected tile owns the SDK composer
 //! and keyboard controls. Other tiles are read-only projections of owner files.
+pub(crate) mod delegation;
 mod layout;
 mod surface;
 use crate::model::MountChip;
@@ -8,7 +9,7 @@ pub(crate) use layout::Target;
 use layout::{Board, Id};
 use nsh_core::prelude::*;
 use std::collections::HashMap;
-pub(crate) use surface::render;
+pub(crate) use surface::{bar, menu, render};
 
 #[derive(Default, Clone, PartialEq)]
 struct Draft {
@@ -20,18 +21,22 @@ struct Draft {
 #[derive(Clone, Copy)]
 pub(crate) struct Desktop {
     board: Signal<Board>,
+    pub menu: Signal<bool>,
     drafts: Signal<HashMap<Target, Draft>>,
     owner: Signal<Target>,
     reveal: Signal<u64>,
+    pub delegation: Signal<bool>,
 }
 
 impl Desktop {
     pub fn new() -> Self {
         Self {
             board: signal(Board::default()),
+            menu: signal(false),
             drafts: signal(HashMap::new()),
             owner: signal(Target::Home),
             reveal: signal(0),
+            delegation: signal(false),
         }
     }
 }
@@ -223,6 +228,7 @@ impl Store {
     }
     fn activate_selected(&self) {
         let d = self.desktop;
+        d.menu.set(false);
         self.settings_open.set(false);
         self.sidebar_open.set(false);
         let target = d
@@ -283,9 +289,14 @@ impl Store {
         self.open_tile(Target::Agent(key, path), another);
     }
     pub(crate) fn quick(&self, query: &str) {
+        self.desktop.menu.set(false);
         self.mount_picker_open.set(false);
         self.palette_query.set(query.into());
         self.palette_open.set(true);
+    }
+    pub(crate) fn delegate(&self) {
+        self.desktop.menu.set(false);
+        self.desktop.delegation.set(true);
     }
 }
 
@@ -319,10 +330,4 @@ pub(crate) fn destination(store: Store, id: Id) -> Option<(String, String)> {
 
 pub(crate) fn restore(store: Store, id: Id) {
     store.activate(id)
-}
-impl Store {
-    pub(crate) fn cycle_tiles(&self) {
-        self.desktop.board.update(|b| b.retile(b.columns % 3 + 1));
-        self.desktop.reveal.update(|n| *n += 1);
-    }
 }
