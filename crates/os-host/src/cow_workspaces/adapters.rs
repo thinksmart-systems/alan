@@ -135,6 +135,17 @@ impl CowBranchWorkspaceAdapter {
 
 #[async_trait]
 impl BranchWorkspacePort for CowBranchWorkspaceAdapter {
+    fn delivery_status(&self, workspace: &str) -> Option<alan_branchfs::DeliveryStatus> {
+        let id = WorkspaceRef::parse(workspace).ok()?;
+        self.manager
+            .state
+            .lock()
+            .ok()?
+            .workspaces
+            .get(&id)?
+            .delivery
+    }
+
     async fn create_workspace(
         &self,
         request: &BranchWorkspaceCreateRequest,
@@ -607,61 +618,8 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
         rollout_ref: Option<&str>,
         why: &str,
     ) -> Result<WorkspaceMergeHandoff> {
-        let ws_ref = WorkspaceRef::parse(&allocation.workspace_ref)?;
-        let provenance = build_single_line_provenance(
-            Some(workstream_name),
-            rollout_ref,
-            Some(why),
-            "Isolated M8.3 CoW workstream delta",
-        )
-        .map_err(anyhow::Error::msg)?;
-
-        let manager = self.manager.clone();
-        let ws_ref_clone = ws_ref.clone();
-        let provenance_clone = provenance.clone();
-        let (diff, patch_evidence_ref) = tokio::task::spawn_blocking(move || {
-            let evidence = manager.deliver(&ws_ref_clone, &provenance_clone, None, false)?;
-            Ok::<_, CowWorkspaceError>(match evidence {
-                Some(e) => (
-                    e.diff_summary,
-                    Some(format!("evidence://patches/{}", e.patch_file_name)),
-                ),
-                None => (DiffSummary::default(), None),
-            })
-        })
-        .await??;
-
-        let changed_files = diff
-            .changed_paths
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect::<Vec<_>>();
-        let diff_summary = format_opaque_diff_summary(&diff);
-        validate_no_raw_host_path(&diff_summary)
-            .map_err(|_| anyhow::anyhow!("diff summary unexpectedly contained a raw Host path"))?;
-
-        let source_grant_id = self
-            .source_grants
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&allocation.workspace_ref)
-            .cloned()
-            .unwrap_or_default();
-
-        Ok(WorkspaceMergeHandoff {
-            workspace_ref: allocation.workspace_ref.clone(),
-            backing: allocation.backing,
-            source_grant_id,
-            workstream_name: workstream_name.to_string(),
-            rollout_ref: rollout_ref.map(str::to_string),
-            why: why.to_string(),
-            branch_ref: allocation.branch_ref.clone(),
-            changed_files,
-            diff_summary,
-            patch_evidence_ref,
-            sync_status: WorkspaceSyncStatus::PendingMerge,
-            conflicts: Vec::new(),
-        })
+        self.describe_handoff(allocation, workstream_name, rollout_ref, why, false)
+            .await
     }
 
     async fn sync_back(
@@ -672,7 +630,7 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
         why: &str,
     ) -> Result<WorkspaceMergeHandoff> {
         let mut handoff = self
-            .collect_handoff(allocation, workstream_name, rollout_ref, why)
+            .describe_handoff(allocation, workstream_name, rollout_ref, why, true)
             .await?;
         if handoff.changed_files.is_empty() {
             handoff.sync_status = WorkspaceSyncStatus::SyncedBack;
@@ -689,8 +647,16 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
         .map_err(anyhow::Error::msg)?;
 
         let manager = self.manager.clone();
-        let sync_res =
-            tokio::task::spawn_blocking(move || manager.sync_back(&ws_ref, &provenance)).await?;
+        let expected = handoff
+            .patch_evidence_ref
+            .as_deref()
+            .and_then(|uri| uri.strip_prefix("evidence://patches/"))
+            .ok_or_else(|| anyhow::anyhow!("missing delivery reference"))?
+            .to_owned();
+        let sync_res = tokio::task::spawn_blocking(move || {
+            manager.sync_expected(&ws_ref, &provenance, &expected)
+        })
+        .await?;
 
         match sync_res {
             Ok(_) => {
@@ -987,3 +953,5 @@ fn format_scorecard_summary(
         Some(parts.join("; "))
     }
 }
+
+mod handoff;

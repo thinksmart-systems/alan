@@ -18,9 +18,13 @@ mod hash;
 mod input;
 #[cfg(test)]
 mod input_tests;
+mod journal;
+#[cfg(test)]
+mod journal_tests;
 mod manifest;
 mod patch;
 mod sync;
+pub use journal::SyncInspection;
 pub mod types;
 
 #[cfg(test)]
@@ -34,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use alan_agent_engine::GitPushDelegationScope;
+use alan_branchfs::DeliveryStatus;
 use alan_kernel::Pid;
 use alan_service_manager::{
     HostMountAccess, HostMountExport, HostMountGrantRecord, HostMountService,
@@ -69,6 +74,9 @@ const BASE_MANIFEST_FILE: &str = "base_manifest.json";
 #[derive(Clone)]
 struct WorkspaceRecord {
     delivering: bool,
+    syncing: bool,
+    delivery: Option<DeliveryStatus>,
+    handoff: Option<FlushedWorkspaceEvidence>,
     workspace_ref: WorkspaceRef,
     backing_kind: WorkspaceBacking,
     host_root: PathBuf,
@@ -377,6 +385,9 @@ impl CowWorkspaceManager {
         let created_at_ms = now_ms();
         let record = WorkspaceRecord {
             delivering: false,
+            syncing: false,
+            delivery: None,
+            handoff: None,
             workspace_ref,
             backing_kind: materialized.backing_kind,
             host_root: canonical_host_root,
@@ -497,48 +508,78 @@ impl CowWorkspaceManager {
         Ok(compute_diff_summary(&base_manifest, &workspace_now))
     }
 
-    /// Perform explicit 3-way conflict-checked sync-back (`base` vs `workspace` vs `host_now`).
-    ///
-    /// Fails closed with [`CowWorkspaceError::SyncConflict`] on any concurrent Host conflict
-    /// without mutating any Host file.
+    pub(super) fn prepared_handoff(&self, id: &WorkspaceRef) -> Option<FlushedWorkspaceEvidence> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .workspaces
+            .get(id)
+            .and_then(|r| r.handoff.clone())
+    }
+
+    /// Sync the last handoff, or capture one for a direct Host request.
+    /// Preflight conflicts leave the Host untouched. Subsequent interruptions
+    /// retain a journal and require explicit inspection.
     pub fn sync_back(
         &self,
-        workspace_ref: &WorkspaceRef,
+        id: &WorkspaceRef,
         provenance: &IntentProvenance,
     ) -> std::result::Result<SyncBackReport, CowWorkspaceError> {
-        let (backing_kind, base_manifest, tree_path, host_root, excludes, system_store) = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let record = guard
-                .workspaces
-                .get(workspace_ref)
-                .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?;
-            (
-                record.backing_kind,
-                record.base_manifest.clone(),
-                record.tree_path.clone(),
-                record.host_root.clone(),
-                record.excludes.clone(),
-                guard.config.system_store.clone(),
-            )
+        let prepared = match self.prepared_handoff(id) {
+            Some(e) => e,
+            None => self
+                .deliver(id, provenance, None, false)?
+                .ok_or(CowWorkspaceError::NoChangesToExport)?,
         };
+        self.sync_expected(id, provenance, &prepared.patch_file_name)
+    }
 
-        let report = perform_sync_back(
-            workspace_ref,
-            backing_kind,
-            &base_manifest,
-            &tree_path,
-            &host_root,
-            &excludes,
-            &system_store,
-            provenance,
-        )?;
-
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(record) = guard.workspaces.get_mut(workspace_ref) {
-            record.applied_to_host = true;
-            let _ = write_workspace_metadata(&record.workspace_dir, &record.disk_metadata());
+    /// Apply only the specified previously exported handoff filename.
+    /// A new handoff supersedes the reference and requires renewed selection.
+    pub fn sync_expected(
+        &self,
+        id: &WorkspaceRef,
+        provenance: &IntentProvenance,
+        expected: &str,
+    ) -> std::result::Result<SyncBackReport, CowWorkspaceError> {
+        let (record, store) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let store = state.config.system_store.clone();
+            let record = state
+                .workspaces
+                .get_mut(id)
+                .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(id.to_string()))?;
+            if record.delivering
+                || record.syncing
+                || record.workspace_dir.join(evidence::PENDING).try_exists()?
+                || record
+                    .handoff
+                    .as_ref()
+                    .is_none_or(|e| e.patch_file_name != expected)
+            {
+                return Err(CowWorkspaceError::InvalidInput(
+                    "stale or busy handoff".into(),
+                ));
+            }
+            record.syncing = true;
+            record.delivery = Some(DeliveryStatus::Applying);
+            (record.clone(), store)
+        };
+        let outcome = perform_sync_back(&record, &store, provenance, expected, |_| Ok(()));
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = state.workspaces.get_mut(id) {
+            record.syncing = false;
+            record.delivery = Some(match &outcome {
+                Ok(_) => DeliveryStatus::Applied,
+                Err(CowWorkspaceError::SyncConflict { .. }) => DeliveryStatus::Conflict,
+                Err(_) => DeliveryStatus::RecoveryRequired,
+            });
+            if outcome.is_ok() {
+                record.applied_to_host = true;
+                write_workspace_metadata(&record.workspace_dir, &record.disk_metadata())?;
+            }
         }
-        Ok(report)
+        outcome
     }
 
     /// Export a clean unified `.patch` excluding `.git/` and build/cache directories,
@@ -607,6 +648,7 @@ impl CowWorkspaceManager {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(record) = guard.workspaces.get(workspace_ref)
                 && (record.delivering
+                    || record.syncing
                     || record.workspace_dir.join(evidence::PENDING).try_exists()?)
             {
                 return Err(CowWorkspaceError::InvalidInput(format!(

@@ -1,6 +1,10 @@
 //! Explicit 3-way conflict-checked sync-back (`base` vs `workspace` vs `host_now`).
 
-use std::collections::BTreeSet;
+use super::{
+    WorkspaceRecord,
+    hash::{sha256_file, to_hex},
+    journal,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -17,11 +21,6 @@ use super::types::{
 };
 use crate::paths::SystemStorePaths;
 
-enum SyncAction {
-    Put { rel: String, entry: ManifestEntry },
-    Delete { rel: String },
-}
-
 #[derive(Serialize)]
 struct SyncAuditRecord<'a> {
     audit_record_id: &'a str,
@@ -35,50 +34,88 @@ struct SyncAuditRecord<'a> {
     deleted_paths: &'a [String],
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "3-way sync-back takes explicit base, workspace, host, audit store, and provenance inputs"
-)]
-pub(crate) fn perform_sync_back(
-    workspace_ref: &WorkspaceRef,
-    backing_kind: WorkspaceBacking,
-    base: &TreeManifest,
-    workspace_tree: &Path,
-    host_root: &Path,
-    excludes: &[String],
+pub(super) fn observe(root: &Path, rel: &str) -> Result<Option<ManifestEntry>> {
+    validate_host_target_safe(root, rel)?;
+    let path = root.join(rel);
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.is_symlink() {
+        return Ok(Some(ManifestEntry::Symlink {
+            target: fs::read_link(path)?,
+        }));
+    }
+    ensure!(meta.is_file(), "not a regular sync target");
+    let (digest, size) = sha256_file(&path)?;
+    let mode = meta.permissions().mode() & 0o7777;
+    Ok(Some(ManifestEntry::File {
+        size,
+        sha256: to_hex(&digest),
+        mode,
+        executable: mode & 0o111 != 0,
+        base_blob: None,
+    }))
+}
+
+pub(super) fn perform_sync_back(
+    record: &WorkspaceRecord,
     system_store: &SystemStorePaths,
     provenance: &IntentProvenance,
+    expected: &str,
+    before_write: impl Fn(usize) -> Result<()>,
 ) -> std::result::Result<SyncBackReport, CowWorkspaceError> {
-    let workspace_now = TreeManifest::scan(workspace_tree, excludes)?;
-    let host_now = TreeManifest::scan(host_root, excludes)?;
+    let workspace_ref = &record.workspace_ref;
+    let host_root = &record.host_root;
+    let backing_kind = record.backing_kind;
+    let mut intent = journal::Intent::new(host_root, expected)?;
+    let (delivery, blobs) = intent.delivery(system_store, workspace_ref)?;
+    let current = TreeManifest::scan(&record.tree_path, &record.excludes)?;
+    let diff = super::manifest::compute_diff_summary(&record.base_manifest, &current);
+    if diff.changed_paths.len() != delivery.changes.len()
+        || diff.changed_paths.iter().any(|path| {
+            delivery.changes.get(&path.path).is_none_or(|change| {
+                !same_optional_entry(
+                    change.base.as_ref(),
+                    record.base_manifest.entries.get(&path.path),
+                ) || change.result.as_ref() != current.entries.get(&path.path)
+            })
+        })
+    {
+        return Err(CowWorkspaceError::InvalidInput(
+            "workspace changed since handoff".into(),
+        ));
+    }
 
-    let mut all_paths: BTreeSet<&String> = BTreeSet::new();
-    all_paths.extend(base.entries.keys());
-    all_paths.extend(workspace_now.entries.keys());
-    all_paths.extend(host_now.entries.keys());
-
+    let path = journal::path(system_store, workspace_ref)?;
+    let dir = system_store.service("host-mount")?;
+    fs::create_dir_all(&dir)?;
+    // A single short writer lane covers overlapping grants in this System Store.
+    let lane = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("cow-sync.lock"))?;
+    lane.lock()?;
+    if journal::read(&path)?.is_some_and(|prior| !prior.applied) {
+        return Err(CowWorkspaceError::InvalidInput(
+            "previous sync requires inspection".into(),
+        ));
+    }
     let mut actions = Vec::new();
     let mut conflicts = Vec::new();
-
-    for rel in all_paths {
-        let b = base.entries.get(rel);
-        let w = workspace_now.entries.get(rel);
-        let h = host_now.entries.get(rel);
-
-        if same_optional_entry(w, b) || same_optional_entry(w, h) {
+    for (rel, change) in &delivery.changes {
+        let b = change.base.as_ref();
+        let w = change.result.as_ref();
+        let observed = observe(host_root, rel)?;
+        let h = observed.as_ref();
+        if w == h {
             continue;
         }
-        if same_optional_entry(h, b) {
-            match w {
-                Some(entry) => actions.push(SyncAction::Put {
-                    rel: rel.clone(),
-                    entry: entry.clone(),
-                }),
-                None => actions.push(SyncAction::Delete { rel: rel.clone() }),
-            }
+        if h == b {
+            actions.push((rel, change, observed));
             continue;
         }
-
         let reason = match (b, w, h) {
             (None, Some(_), Some(_)) => ConflictReason::CreatedInBoth,
             (Some(_), None, Some(_)) => ConflictReason::DeletedInWorkspaceModifiedOnHost,
@@ -95,34 +132,36 @@ pub(crate) fn perform_sync_back(
         return Err(CowWorkspaceError::SyncConflict { conflicts });
     }
 
-    // Pre-validate every destination path on Host before mutating any file.
-    for action in &actions {
-        let rel = match action {
-            SyncAction::Put { rel, .. } | SyncAction::Delete { rel } => rel,
-        };
-        validate_host_target_safe(host_root, rel)?;
-    }
-
+    intent.save(&path)?;
     let mut applied_paths = Vec::new();
     let mut deleted_paths = Vec::new();
-
-    for action in actions {
-        match action {
-            SyncAction::Put { rel, entry } => {
-                apply_put(workspace_tree, host_root, &rel, &entry)?;
-                applied_paths.push(rel);
-            }
-            SyncAction::Delete { rel } => {
-                let target = host_root.join(&rel);
-                if target.symlink_metadata().is_ok() {
-                    fs::remove_file(&target)?;
-                }
-                deleted_paths.push(rel);
-            }
+    for (index, (rel, change, original)) in actions.into_iter().enumerate() {
+        before_write(index)?;
+        let check = || -> Result<()> {
+            ensure!(
+                observe(host_root, rel)? == original,
+                "Host changed during sync, inspect delivery"
+            );
+            Ok(())
+        };
+        if let Some(entry) = &change.result {
+            apply_put(&blobs, host_root, rel, entry, check)?;
+            applied_paths.push(rel.clone());
+        } else {
+            check()?;
+            fs::remove_file(host_root.join(rel))?;
+            deleted_paths.push(rel.clone());
+        }
+    }
+    for (rel, change) in &delivery.changes {
+        if observe(host_root, rel)? != change.result {
+            return Err(CowWorkspaceError::InvalidInput(
+                "Host changed during sync, inspect delivery".into(),
+            ));
         }
     }
 
-    let audit_record_id = format!("sync-{}", uuid::Uuid::new_v4());
+    let audit_record_id = intent.audit_record_id.clone();
     append_sync_audit(
         system_store,
         &SyncAuditRecord {
@@ -138,6 +177,8 @@ pub(crate) fn perform_sync_back(
         },
     )?;
 
+    intent.applied = true;
+    intent.save(&path)?;
     Ok(SyncBackReport {
         workspace_ref: workspace_ref.clone(),
         applied_paths,
@@ -148,6 +189,7 @@ pub(crate) fn perform_sync_back(
 }
 
 fn validate_host_target_safe(host_root: &Path, rel: &str) -> Result<()> {
+    ensure!(host_root.symlink_metadata()?.is_dir(), "invalid Host root");
     let rel_path = Path::new(rel);
     ensure!(
         !rel_path.is_absolute(),
@@ -161,73 +203,51 @@ fn validate_host_target_safe(host_root: &Path, rel: &str) -> Result<()> {
         };
         current.push(part);
         let is_leaf = components.peek().is_none();
-        if !is_leaf && let Ok(meta) = fs::symlink_metadata(&current) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "refusing to traverse symlinked directory during sync-back: {}",
-                current.display()
-            );
-            ensure!(
-                meta.is_dir(),
-                "non-directory parent encountered during sync-back: {}",
-                current.display()
-            );
+        if !is_leaf {
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => ensure!(meta.is_dir(), "unsafe parent during sync-back"),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                Err(err) => return Err(err.into()),
+            }
         }
     }
     Ok(())
 }
 
 fn apply_put(
-    workspace_tree: &Path,
+    blobs: &Path,
     host_root: &Path,
     rel: &str,
     entry: &ManifestEntry,
+    check: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    validate_host_target_safe(host_root, rel)?;
     let dst = host_root.join(rel);
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("create parent directory {}", parent.display()))?;
-    }
-
+    let parent = dst.parent().context("missing target parent")?;
+    fs::create_dir_all(parent)?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".alan-cow-sync-")
+        .tempdir_in(parent)?;
+    let staged = tmp.path().join("entry");
     match entry {
-        ManifestEntry::File { mode, .. } => {
-            let src = workspace_tree.join(rel);
-            let bytes =
-                fs::read(&src).with_context(|| format!("read workspace file {}", src.display()))?;
-            let tmp_name = format!(
-                ".alan-cow-sync-{}-{}",
-                std::process::id(),
-                uuid::Uuid::new_v4()
+        ManifestEntry::File {
+            mode, sha256, size, ..
+        } => {
+            let mut input = fs::File::open(blobs.join(sha256))?;
+            let mut output = fs::File::create_new(&staged)?;
+            std::io::copy(&mut input, &mut output)?;
+            let (digest, len) = sha256_file(&staged)?;
+            ensure!(
+                len == *size && to_hex(&digest) == *sha256,
+                "damaged delivery content"
             );
-            let tmp = dst.with_file_name(tmp_name);
-            {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp)
-                    .with_context(|| format!("create temp sync file {}", tmp.display()))?;
-                file.write_all(&bytes)?;
-                file.flush()?;
-            }
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(*mode))?;
-            if let Ok(meta) = fs::symlink_metadata(&dst)
-                && meta.file_type().is_symlink()
-            {
-                fs::remove_file(&dst)?;
-            }
-            fs::rename(&tmp, &dst)
-                .with_context(|| format!("replace host file {}", dst.display()))?;
+            output.set_permissions(fs::Permissions::from_mode(*mode))?;
+            output.sync_all()?;
         }
-        ManifestEntry::Symlink { target } => {
-            if let Ok(meta) = fs::symlink_metadata(&dst)
-                && (meta.file_type().is_symlink() || meta.is_file())
-            {
-                fs::remove_file(&dst)?;
-            }
-            std::os::unix::fs::symlink(target, &dst)
-                .with_context(|| format!("create symlink {}", dst.display()))?;
-        }
+        ManifestEntry::Symlink { target } => std::os::unix::fs::symlink(target, &staged)?,
     }
+    check()?;
+    fs::rename(staged, dst)?;
     Ok(())
 }
 
@@ -239,6 +259,6 @@ fn append_sync_audit(system_store: &SystemStorePaths, record: &SyncAuditRecord<'
     line.push('\n');
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     file.write_all(line.as_bytes())?;
-    file.flush()?;
+    file.sync_all()?;
     Ok(())
 }

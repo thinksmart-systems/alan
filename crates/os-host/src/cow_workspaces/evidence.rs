@@ -18,16 +18,16 @@ use super::{
 pub(super) const PENDING: &str = "delivery-pending.json";
 
 #[derive(Serialize, Deserialize)]
-struct Change {
-    base: Option<ManifestEntry>,
-    result: Option<ManifestEntry>,
+pub(super) struct Change {
+    pub base: Option<ManifestEntry>,
+    pub result: Option<ManifestEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Delivery {
-    version: u8,
-    workspace_ref: WorkspaceRef,
-    changes: BTreeMap<String, Change>,
+pub(super) struct Delivery {
+    pub version: u8,
+    pub workspace_ref: WorkspaceRef,
+    pub changes: BTreeMap<String, Change>,
 }
 
 impl CowWorkspaceManager {
@@ -47,7 +47,7 @@ impl CowWorkspaceManager {
                 .workspaces
                 .get_mut(id)
                 .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(id.to_string()))?;
-            if record.delivering {
+            if record.delivering || record.syncing {
                 return Err(CowWorkspaceError::InvalidInput(
                     "delivery already active".into(),
                 ));
@@ -65,7 +65,14 @@ impl CowWorkspaceManager {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(record) = state.workspaces.get_mut(id) {
             record.delivering = false;
-            if outcome.is_ok() {
+            if outcome.is_err() {
+                record.delivery = Some(super::DeliveryStatus::RecoveryRequired);
+            }
+            if let Ok(evidence) = &outcome {
+                if !exiting {
+                    record.handoff = evidence.clone();
+                    record.delivery = evidence.as_ref().map(|_| super::DeliveryStatus::Prepared);
+                }
                 fs::rename(
                     record.workspace_dir.join(PENDING),
                     record.workspace_dir.join(BASE_MANIFEST_FILE),
