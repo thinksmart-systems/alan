@@ -191,6 +191,10 @@ fn arena_input_obeys_non_git_sibling_policy_and_cleans_up() {
             .pin_input(host.clone(), "grant".into(), Pid(1), policy)
             .is_err()
     );
+    assert_eq!(fs::read(host.join("file")).unwrap(), b"snapshot");
+    for entry in fs::read_dir(store.instance_workspaces("strict").unwrap()).unwrap() {
+        assert!(!entry.unwrap().path().is_dir(), "failed pin left a clone");
+    }
     assert!(!temp.path().join(".alan-cow-workspaces").exists());
     #[cfg(target_os = "macos")]
     {
