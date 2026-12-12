@@ -21,6 +21,8 @@ if [[ "${ALAN_SKIP_BUILD:-0}" != 1 ]]; then
     ALAN_CLI_SOURCE="$(alan_build_cli "$PROJECT_ROOT" "$ALAN_STANDALONE_TARGET_DIR" "${build_flags[@]}")"
     export ALAN_CLI_SOURCE
     export ALAN_SKIP_BUILD=1
+else
+    export ALAN_RELEASE_BINARY="${ALAN_CLI_SOURCE:?ALAN_SKIP_BUILD requires ALAN_CLI_SOURCE}"
 fi
 
 fail() {
@@ -45,7 +47,7 @@ expect_install_failure() {
         "$SCRIPT_DIR/install-cli.sh" >"$TEST_ROOT/install-output.txt" 2>"$output"; then
         fail "installer accepted a conflicting path: $expected_path"
     fi
-    rg -F -q "$expected_path" "$output" || fail "installer did not report conflict path: $expected_path"
+    grep -Fq -- "$expected_path" "$output" || fail "installer did not report conflict path: $expected_path"
 }
 
 "$SCRIPT_DIR/install-cli.sh"

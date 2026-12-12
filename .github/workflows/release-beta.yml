@@ -8,6 +8,7 @@ on:
       - "docs/**"
       - "openspec/**"
       - "website/**"
+      - ".github/workflows/website.yml"
       - "**.md"
   workflow_dispatch:
     inputs:

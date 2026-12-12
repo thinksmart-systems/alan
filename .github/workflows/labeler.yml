@@ -1,8 +1,9 @@
 name: PR Labeler
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
 
 permissions:
   contents: read
@@ -10,9 +11,28 @@ permissions:
 
 jobs:
   label:
-    runs-on: ubuntu-latest
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-slim
     steps:
+      # No checkout or PR artifacts. Resolve forks from metadata too, as
+      # workflow_run.pull_requests may be empty for forked repositories.
+      - name: Find the open PR at the requested commit
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
+        run: |
+          set -euo pipefail
+          number=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f "head=$OWNER:$BRANCH" --paginate \
+            --jq '.[] | select(.head.sha == env.SHA and (.head.repo.id | tostring) == env.REPO_ID) | .number' | paste -sd, -)
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
       - name: Label pull request
-        uses: actions/labeler@v7
+        if: steps.pr.outputs.number != ''
+        uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          pr-number: ${{ steps.pr.outputs.number }}

@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,7 +20,7 @@ env:
 jobs:
   changes:
     name: Detect Changed Paths
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       gui: ${{ steps.filter.outputs.gui }}
@@ -33,13 +33,21 @@ jobs:
 
       - name: Classify changed paths
         id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            range="$BASE_SHA...$HEAD_SHA"
+          elif [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            range="$BASE_SHA..$HEAD_SHA"
+          else
+            # Initial push or an unavailable previous tip. Validate everything.
             printf 'rust=true\ngui=true\nformal=true\nopenspec=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          changed="$(git diff --name-only --no-renames "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")"
+          changed="$(git diff --name-only --no-renames -z "$range" | tr '\0' '\n')"
           match() {
             if grep -Eq "$1" <<< "$changed"; then
               echo "true"
@@ -48,14 +56,20 @@ jobs:
             fi
           }
           {
-            echo "rust=$(match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|crates/|fuzz/|scripts/|\.github/workflows/ci\.yml)')"
-            echo "gui=$(match '^(apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
-            echo "formal=$(match '^(formal/|\.github/workflows/ci\.yml)')"
+            echo "rust=$(match '^(justfile$|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|scripts/|\.github/workflows/ci\.yml)')"
+            echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
+            echo "formal=$(match '^(formal/|justfile$|\.github/workflows/ci\.yml)')"
             echo "openspec=$(match '^(openspec/|scripts/.*openspec|\.github/workflows/ci\.yml)')"
           } >> "$GITHUB_OUTPUT"
 
   quality:
-    name: Repository Quality Gate
+    # Keep debug assertions and overflow checks, skip debug symbols for CI binaries.
+    env: &check-env
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    name: Repository checks
+    if: needs.changes.outputs.rust == 'true'
     needs: [changes]
     runs-on: ubuntu-latest
     steps:
@@ -88,7 +102,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-          workspaces: ". -> target/quality-gate"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target/quality-gate
+            fuzz
 
       - if: needs.changes.outputs.rust == 'true'
         name: Audit unused Rust dependencies
@@ -109,9 +126,11 @@ jobs:
         run: echo "No Rust/script changes; skipping Repository Quality Gate."
 
   rust-quality-macos:
+    env: *check-env
     name: Rust Quality (macos-latest)
     needs: [changes]
-    runs-on: ${{ needs.changes.outputs.rust == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: macos-latest
     steps:
       - if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@v7
@@ -127,6 +146,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run macOS Rust quality checks
@@ -137,6 +157,7 @@ jobs:
         run: echo "No Rust/script changes; skipping macOS Rust quality."
 
   alan-gui-macos:
+    env: *check-env
     name: Alan GUI Check (macos-latest)
     needs: [changes]
     if: needs.changes.outputs.gui == 'true'
@@ -159,6 +180,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: "apps/alan-gui -> apps/alan-gui/target"
 
       - name: Clippy and test apps/alan-gui
@@ -181,8 +203,6 @@ jobs:
         run: npm install --global @informalsystems/quint@0.35.0
 
       - name: Run Quint formal verification
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: just formal-check
 
   openspec:
@@ -204,12 +224,14 @@ jobs:
           openspec validate --changes --strict
 
   test:
+    env: *check-env
     name: Test Suite
     needs: [changes]
-    runs-on: ${{ needs.changes.outputs.rust == 'true' && matrix.os || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.changes.outputs.rust == 'true' && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@v7
@@ -227,6 +249,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - if: needs.changes.outputs.rust == 'true'
         name: Build
@@ -234,7 +257,7 @@ jobs:
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run tests
-        run: cargo nextest run --locked --workspace --all-targets
+        run: cargo nextest run --locked --workspace --all-targets --no-fail-fast
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run mount-table lock discipline tests
@@ -255,7 +278,8 @@ jobs:
         run: echo "No Rust/script changes; skipping Test Suite."
 
   harness-autonomy:
-    name: Harness Autonomy (Blocking)
+    env: *check-env
+    name: Autonomy, coding reference and compaction (Blocking)
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -269,11 +293,21 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run autonomy blocking suite
         run: bash scripts/harness/run_autonomy_suite.sh --ci-blocking
 
+      - name: Run coding reference blocking suite
+        if: ${{ !cancelled() }}
+        run: bash scripts/harness/run_coding_reference_suite.sh --ci-blocking
+
+      - name: Run compaction blocking suite
+        if: ${{ !cancelled() }}
+        run: bash scripts/harness/run_compaction_suite.sh --ci-blocking
+
   self-eval:
+    env: *check-env
     name: Self-Eval Profile Gate
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
@@ -290,48 +324,11 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-targets: false
 
       - name: Run self-eval gate
         run: bash scripts/harness/run_self_eval_suite.sh --mode ci
-
-  harness-coding-reference:
-    name: Harness Coding Reference (Blocking)
-    needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-
-      - name: Run coding reference blocking suite
-        run: bash scripts/harness/run_coding_reference_suite.sh --ci-blocking
-
-  harness-compaction:
-    name: Harness Compaction (Blocking)
-    needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
-
-      - name: Run compaction blocking suite
-        run: bash scripts/harness/run_compaction_suite.sh --ci-blocking
 
   coverage:
     name: Code Coverage
@@ -351,6 +348,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: ". -> target/llvm-cov-target"
 
       - name: Generate coverage report
@@ -369,15 +367,12 @@ jobs:
   build:
     name: Build Release
     needs: [changes]
-    if: github.event_name == 'push' && needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
+        include: ${{ fromJSON(github.event_name == 'push' && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"},{"os":"macos-latest","target":"aarch64-apple-darwin"}]' || '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"}]') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -390,13 +385,39 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binary
         run: cargo build --locked --release -p alan --bin alan --target ${{ matrix.target }}
 
+      - name: Check release CLI distribution
+        if: runner.os == 'Linux'
+        env:
+          ALAN_SKIP_BUILD: "1"
+          ALAN_CLI_SOURCE: ${{ github.workspace }}/target/${{ matrix.target }}/release/alan
+          ALAN_STANDALONE_TARGET_DIR: ${{ github.workspace }}/target/distribution-check
+        run: ./scripts/test-standalone-cli-distribution.sh
+
       - name: Upload artifacts
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@v7
         with:
           name: alan-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/alan
           if-no-files-found: error
+
+  required-quality:
+    name: Repository Quality Gate
+    if: always()
+    needs: [changes, quality, build]
+    runs-on: ubuntu-slim
+    steps:
+      - name: Require verification and the applicable release builds
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            .changes.result == "success" and
+            ((.changes.outputs.rust == "true" and .quality.result == "success" and .build.result == "success") or
+             (.changes.outputs.rust == "false" and .quality.result == "skipped" and .build.result == "skipped"))
+          ' <<< "$RESULTS"

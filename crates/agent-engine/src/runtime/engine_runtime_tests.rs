@@ -157,6 +157,14 @@ async fn test_runtime_shutdown_drains_deferred_memory_promotion_actions() {
         .unwrap();
     assert_eq!(String::from_utf8(output).unwrap(), "Noted.");
 
+    // Output can stream while the turn is still cancellable. Shut down once
+    // this input has settled, without waiting for the deferred memory write.
+    let (status, error) = settlement(&shell, &submission.id).await.unwrap();
+    assert_eq!(
+        status,
+        alan_agent_protocol::UiInputStatus::Completed,
+        "{error:?}"
+    );
     controller.shutdown().await.unwrap();
 
     let user_memory =

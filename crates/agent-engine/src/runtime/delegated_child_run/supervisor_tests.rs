@@ -173,6 +173,29 @@ async fn supervisor_wakes_from_agent_events_on_pause_without_sleep_polling() {
 }
 
 #[tokio::test]
+async fn idle_snapshot_before_process_exit_does_not_finalize_child_output() {
+    let (fixture, supervisor) = setup_fixture(Some(Duration::from_secs(10))).await;
+    let files = fixture.env.agent_files();
+    let snapshot = UiActivitySnapshot::idle();
+    files.write_ui_activity_snapshot(&snapshot).await.unwrap();
+    files
+        .append_ui_event(&alan_agent_protocol::UiEvent::Activity { snapshot })
+        .await
+        .unwrap();
+
+    let live = supervisor.observe_files().await.unwrap();
+    assert!(!live.process_exited && live.ui_events_offset > 0);
+    assert!(
+        supervisor
+            .evaluate_observation(&live, &mut Vec::new())
+            .await
+            .unwrap()
+            .is_none(),
+        "a live idle snapshot cannot supply the process result"
+    );
+}
+
+#[tokio::test]
 async fn supervisor_wakes_from_proc_wait_on_process_exit() {
     let (fixture, supervisor) = setup_fixture(Some(Duration::from_secs(10))).await;
     fixture
