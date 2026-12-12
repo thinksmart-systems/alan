@@ -1,6 +1,8 @@
 //! End-to-end Host-level verification of explicit trust posture, saved project grants,
 //! non-authoritative mounted `AGENTS.md`/`CLAUDE.md` project knowledge, and instant revocation.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::path::PathBuf;
 use std::time::Duration;
 

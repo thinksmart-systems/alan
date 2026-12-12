@@ -12,12 +12,7 @@
 //! runtime state that starts empty on restart. Durability is a property of
 //! storage-backed file servers, never of the kernel.
 
-#![deny(
-    unsafe_code,
-    clippy::unwrap_used,
-    clippy::print_stdout,
-    clippy::print_stderr
-)]
+#![deny(unsafe_code, clippy::print_stdout, clippy::print_stderr)]
 
 mod bootstrap;
 mod lease;

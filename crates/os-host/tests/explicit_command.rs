@@ -1,4 +1,7 @@
 //! Governed explicit input through the real Host and native shell.
+
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use alan_agent_engine::{
     AgentProcessConfig, AgentRuntimeStoreBindings, LlmClient, ToolCall, ToolRegistry,
 };

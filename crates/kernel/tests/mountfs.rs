@@ -5,6 +5,8 @@
 //! mount's access is enforced); paths above the mounts are synthetic directories
 //! that list their child mount points.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 include!("mountfs/base_contract.inc.rs");
 include!("mountfs/stream_and_union_contract.inc.rs");
 

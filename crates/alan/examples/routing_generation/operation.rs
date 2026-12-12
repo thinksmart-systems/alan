@@ -1,7 +1,7 @@
 //! Shared advice-only generation operation for component and native baselines.
 use alan_agent_engine::GenerationRequest;
 use alan_ap::{Fid, InProcessTransport, OpenMode, Request, Response};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -87,7 +87,8 @@ pub(super) async fn generate(
     std::fs::write(path, serde_json::to_vec_pretty(&receipt)?)?;
     let mut parsed = 0;
     loop {
-        let bytes = attempt.tail.as_mut().unwrap().read(4096).await?;
+        let tail = attempt.tail.as_mut().context("missing generation stream")?;
+        let bytes = tail.read(4096).await?;
         ensure!(
             !bytes.is_empty() && attempt.raw.len() + bytes.len() <= 1 << 20,
             "invalid event stream"

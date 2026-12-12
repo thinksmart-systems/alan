@@ -5,7 +5,7 @@
 //! owned by `alan-kernel`, while this crate only maps a declared host root to aP
 //! fid operations and rejects any path that escapes that root.
 
-#![deny(clippy::unwrap_used, clippy::print_stdout, clippy::print_stderr)]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 mod policy;
 
 pub use policy::HostDirPolicy;

@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::{path::PathBuf, process::Command};
 
 use alan_os_host::installation::{

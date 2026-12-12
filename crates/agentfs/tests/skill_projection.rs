@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use alan_agentfs::AgentFs;
 use alan_ap::{ErrorCode, Fid, FileServer, OpenMode};
 

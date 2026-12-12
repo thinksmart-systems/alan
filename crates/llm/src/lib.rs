@@ -43,7 +43,7 @@
 //! }
 //! ```
 
-#![deny(unsafe_code, clippy::unwrap_used)]
+#![deny(unsafe_code)]
 
 pub use alan_agent_protocol::{ReasoningControls, ReasoningEffort};
 

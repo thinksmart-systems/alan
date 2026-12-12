@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 #[test]
 fn host_has_no_service_supervision_or_fixed_composition() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

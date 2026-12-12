@@ -6,6 +6,8 @@
 //! handling), and against a real assembled namespace (`MountFs` over `/proc` and a
 //! data mount) so path resolution crosses mounts as it will in production.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 include!("shell/support_and_streams.inc.rs");
 include!("shell/write_and_agent_contracts.inc.rs");
 include!("shell/namespace_spawn_race.inc.rs");

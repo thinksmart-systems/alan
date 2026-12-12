@@ -14,6 +14,8 @@
 //!    lease release on `clunk`, wire transport drop (`clunk_all`), and
 //!    in-process `MountFs`/transport drop.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::{
     collections::HashMap,
     sync::{

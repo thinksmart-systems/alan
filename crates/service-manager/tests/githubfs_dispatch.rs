@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::sync::Arc;
 
 use alan_ap::{ErrorCode, Fid, ImportedFileServer, InProcessTransport, OpenMode};

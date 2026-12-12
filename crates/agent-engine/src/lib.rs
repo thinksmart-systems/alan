@@ -9,8 +9,6 @@
 //! The core is intentionally agnostic of hosting concerns and domain-specific
 //! behavior. Live generation, tools, and state flow through the agent namespace.
 
-#![deny(clippy::unwrap_used)]
-
 mod agent_definition;
 mod agent_machine;
 mod approval;

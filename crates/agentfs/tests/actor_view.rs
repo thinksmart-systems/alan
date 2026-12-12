@@ -1,6 +1,8 @@
 //! Integration tests for mount-time `AgentActorView` enforcement (`Client`,
 //! `Engine { self_pid }`, `Child { self_pid }`) across `AgentRootFs` and `AgentFs`.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},

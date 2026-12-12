@@ -2,6 +2,8 @@
 //! namespace engine. User-space init / Service Manager mounts every higher-level
 //! tree later.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use alan_ap::{Fid, OpenMode, Request, Response};
 use alan_kernel::{Access, KernelRoot};
 

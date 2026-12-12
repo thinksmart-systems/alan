@@ -1,6 +1,8 @@
 //! Pool routing contracts: pre-stream failover, explicit cross-model fallback,
 //! and fail-closed boundaries (ADR-0065 §7).
 
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

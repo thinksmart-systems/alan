@@ -7,7 +7,7 @@
 //! knowledge blocks behind namespace-bound checkpoint roots, tracking per-file
 //! checkpoint history for versioned rollbacks.
 
-#![deny(unsafe_code, clippy::unwrap_used)]
+#![deny(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};

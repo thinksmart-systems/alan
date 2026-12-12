@@ -4,8 +4,6 @@
 //! native adapters, and local aP attachment. Alan OS service lifecycle belongs
 //! to `alan-service-manager`.
 
-#![deny(clippy::unwrap_used)]
-
 mod boot;
 pub mod cow_workspaces;
 pub mod embed;

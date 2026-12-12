@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
