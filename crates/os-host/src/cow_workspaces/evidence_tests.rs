@@ -8,6 +8,8 @@ fn fixture(root: &Path) -> (CowWorkspaceManager, WorkspaceRef, PathBuf, PathBuf)
     fs::create_dir(&host).unwrap();
     fs::write(host.join("large"), "original").unwrap();
     fs::write(host.join("deleted"), "old").unwrap();
+    super::tests::init_git_repo(&host);
+    super::tests::git_commit_all(&host, "base");
     let store = SystemStorePaths::from_root(&root.join("store")).unwrap();
     let mut config = CowWorkspaceConfig::new(store.clone(), "old").unwrap();
     config.max_base_blob_bytes_per_file = 4;

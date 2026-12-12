@@ -23,7 +23,7 @@ fn test_manager(
     CowWorkspaceManager::new(config).unwrap()
 }
 
-fn init_git_repo(dir: &Path) {
+pub(super) fn init_git_repo(dir: &Path) {
     let run = |args: &[&str]| {
         let out = Command::new("git")
             .arg("-C")
@@ -43,7 +43,7 @@ fn init_git_repo(dir: &Path) {
     run(&["config", "user.email", "alan-test@example.com"]);
 }
 
-fn git_commit_all(dir: &Path, msg: &str) {
+pub(super) fn git_commit_all(dir: &Path, msg: &str) {
     let add = Command::new("git")
         .arg("-C")
         .arg(dir)
