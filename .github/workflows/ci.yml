@@ -202,8 +202,18 @@ jobs:
       - name: Install Quint
         run: npm install --global @informalsystems/quint@0.35.0
 
-      - name: Run Quint formal verification
+      - name: Simulate Quint lifecycle invariants
         run: just formal-check
+
+      - name: Set up Java for Apalache
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Check all lifecycle traces through four transitions
+        timeout-minutes: 5
+        run: just formal-verify
 
   openspec:
     name: OpenSpec Current Surfaces
