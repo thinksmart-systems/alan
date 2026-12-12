@@ -346,6 +346,7 @@ impl Namespace {
     /// within it. The mount with the longest matching prefix wins; among equal
     /// prefixes, the most recent mount wins. An unmounted path is [`Unreachable`].
     #[tracing::instrument(level = "debug", skip(self))]
+    #[tracing::instrument(level = "debug", skip(self))]
     pub fn resolve(&self, path: &str) -> Result<Resolved, Unreachable> {
         let components = split_path(path);
         let mut best: Option<&Mount> = None;
