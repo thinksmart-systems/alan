@@ -47,7 +47,7 @@ expect_install_failure() {
         "$SCRIPT_DIR/install-cli.sh" >"$TEST_ROOT/install-output.txt" 2>"$output"; then
         fail "installer accepted a conflicting path: $expected_path"
     fi
-    rg -F -q "$expected_path" "$output" || fail "installer did not report conflict path: $expected_path"
+    grep -Fq -- "$expected_path" "$output" || fail "installer did not report conflict path: $expected_path"
 }
 
 "$SCRIPT_DIR/install-cli.sh"
