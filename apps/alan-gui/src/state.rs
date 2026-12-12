@@ -418,6 +418,12 @@ impl Attention {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum ProjectAction {
+    Select,
+    NewInstance,
+}
+
+#[derive(Clone, Copy)]
 pub struct Store {
     pub(crate) desktop: crate::desktop::Desktop,
     pub candidates: Signal<Vec<Candidate>>,
@@ -696,16 +702,24 @@ impl Store {
     /// Pick a project directory via the native macOS folder sheet, then bind
     /// and enter its workspace immediately (launching the host lazily on first prompt).
     pub fn pick_project(&self) {
+        self.pick_project_for(ProjectAction::Select);
+    }
+
+    pub(crate) fn pick_project_for(&self, action: ProjectAction) {
         let store = *self;
         Owner::detached().run(move || {
             drop(spawn(async move {
                 let mut dialog = OpenDialog::folders();
-                dialog.title = Some("Open project in Alan".into());
-                dialog.button_label = Some("Select".into());
+                let (title, label) = match action {
+                    ProjectAction::Select => ("Open project in Alan", "Select"),
+                    ProjectAction::NewInstance => ("Start an independent Alan instance", "Start"),
+                };
+                dialog.title = Some(title.into());
+                dialog.button_label = Some(label.into());
                 if let Ok(Some(mut paths)) = pick_paths(dialog).await
                     && let Some(dir) = paths.pop()
                 {
-                    store.bind_and_select_project(dir);
+                    store.bind_project_for(dir, action);
                 }
             }));
         });
@@ -716,6 +730,10 @@ impl Store {
     /// Always restores the explicit System Store binding first, then reuses any existing live
     /// instance for that directory instead of returning early without a binding.
     pub fn bind_and_select_project(&self, project_dir: PathBuf) {
+        self.bind_project_for(project_dir, ProjectAction::Select);
+    }
+
+    fn bind_project_for(&self, project_dir: PathBuf, action: ProjectAction) {
         let store = *self;
         self.settings_open.set(false);
         self.stage_tab.set(StageTab::Conversation);
@@ -731,6 +749,13 @@ impl Store {
                         store.projects.update(|list| {
                             upsert_bound_project_in(list, record.clone());
                         });
+                        if matches!(action, ProjectAction::NewInstance) {
+                            // Use the canonical result of this binding even if focus
+                            // changed while the folder sheet or CLI was running.
+                            store.launch_independent_in(root, None);
+                            store.refresh_projects();
+                            return;
+                        }
                         store.selected_project.set(Some(pk));
                         store.project_inbox.set(None);
                         if let Some(inst) = store.instance_for_project(&record) {

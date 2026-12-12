@@ -160,7 +160,7 @@ impl Store {
             .or_else(|| store.focused_project().map(|p| p.canonical_root_path))
         else {
             if resume.is_none() {
-                self.pick_project();
+                self.pick_project_for(crate::state::ProjectAction::NewInstance);
             } else {
                 self.toast
                     .set(Some(("Open this project in Alan first".into(), false)));
@@ -176,6 +176,11 @@ impl Store {
             )));
             return;
         }
+        store.launch_independent_in(dir, resume.map(|(_, id)| id));
+    }
+
+    pub(crate) fn launch_independent_in(&self, dir: std::path::PathBuf, resume: Option<String>) {
+        let store = *self;
         if store.is_starting_project(&dir) {
             return;
         }
@@ -188,10 +193,8 @@ impl Store {
         Owner::detached().run(move || {
             drop(spawn(async move {
                 let path = dir.clone();
-                let result = blocking(move || {
-                    ManagedHost::independent(&path, resume.as_ref().map(|(_, id)| id.as_str()))
-                })
-                .await;
+                let result =
+                    blocking(move || ManagedHost::independent(&path, resume.as_deref())).await;
                 store.waking_projects.update(|set| {
                     set.remove(&dir);
                 });

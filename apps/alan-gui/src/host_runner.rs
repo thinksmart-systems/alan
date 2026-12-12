@@ -497,6 +497,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_instance_keeps_the_chosen_folder_without_resuming_or_replacing_the_pointer() {
+        let folder = Path::new("/projects/Selected folder");
+        assert_eq!(
+            independent_args(folder, None).expect("fresh instance"),
+            [
+                "host",
+                "serve",
+                "--cwd",
+                "/projects/Selected folder",
+                "--no-resume-update"
+            ]
+        );
+    }
+
+    #[test]
     fn independent_resume_pins_id_and_does_not_forward_grants() {
         let dir = Path::new("/projects/a");
         assert_eq!(
