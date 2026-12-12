@@ -11,7 +11,12 @@
 //! operations can later cross a process boundary unchanged. v1 runs servers
 //! in-process over [`InProcessTransport`] with no serialization cost.
 
-#![deny(clippy::unwrap_used, clippy::print_stdout, clippy::print_stderr)]
+#![deny(
+    unsafe_code,
+    clippy::unwrap_used,
+    clippy::print_stdout,
+    clippy::print_stderr
+)]
 
 mod actor;
 pub mod reference;

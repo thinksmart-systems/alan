@@ -10,7 +10,7 @@
 //! (`/proc`, `/agent`, `/mnt/llm`) through one transport — in v1 the kernel's
 //! namespace presented as one aP server (`alan-kernel::MountFs`).
 
-#![deny(clippy::unwrap_used)]
+#![deny(unsafe_code, clippy::unwrap_used)]
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};

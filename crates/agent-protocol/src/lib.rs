@@ -3,7 +3,7 @@
 //! This crate defines the `Op` input alphabet, transition-local `Event` records,
 //! and AgentFS file schemas shared by the Agent Execution Engine and hosts.
 
-#![deny(clippy::unwrap_used)]
+#![deny(unsafe_code, clippy::unwrap_used)]
 
 mod action_presentation;
 mod adaptive;
