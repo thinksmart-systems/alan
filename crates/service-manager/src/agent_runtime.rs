@@ -575,6 +575,12 @@ impl AgentRuntimeService {
                         .resolve_active_project_scope(
                             Some(pid.0),
                             &launch.template.process.namespace_cwd,
+                            launch
+                                .template
+                                .process
+                                .project_startup_context
+                                .as_ref()
+                                .map(|c| c.store.project_key.as_str()),
                         )
                         .await;
                     let _ = history_discovery::record_rollout_project_index(

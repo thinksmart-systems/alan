@@ -55,6 +55,13 @@ impl HistoryProjectScope {
         }
     }
 
+    // Startup, catalog reads and explicit recovery must agree even though the
+    // launch directory is auto-mounted only after the Root has started.
+    pub(super) fn bound(mut self, key: &str) -> Self {
+        self.project_fingerprint = Some(format!("bound-{}", fingerprint_project_boundary(key)));
+        self
+    }
+
     pub(crate) fn with_fingerprint(mut self, fingerprint: Option<String>) -> Self {
         self.project_fingerprint = fingerprint;
         self
@@ -151,6 +158,14 @@ pub(crate) fn record_rollout_project_index(
         return Ok(());
     }
     fs::create_dir_all(&stores.metadata)?;
+    // Concurrent host processes share the index. Lock a stable sibling across
+    // read/modify/rename so starting a second instance cannot lose the first.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(stores.metadata.join("rollout-projects.lock"))?;
+    lock.lock()?;
     let index_path = stores.metadata.join(PROJECT_INDEX_FILENAME);
     let mut index = read_project_index(stores);
     index.entries.insert(
@@ -629,6 +644,12 @@ fn sanitize_goal_snippet(raw: &str) -> String {
 }
 
 fn entry_matches_scope(entry: &RolloutHistoryEntry, scope: &HistoryProjectScope) -> bool {
+    let bound = |fp: &str| fp.starts_with("bound-");
+    if scope.project_fingerprint.as_deref().is_some_and(bound)
+        || entry.project_fingerprint.as_deref().is_some_and(bound)
+    {
+        return scope.project_fingerprint == entry.project_fingerprint;
+    }
     if let Some(expected_fp) = scope.project_fingerprint.as_deref() {
         if let Some(entry_fp) = entry.project_fingerprint.as_deref() {
             return entry_fp == expected_fp;

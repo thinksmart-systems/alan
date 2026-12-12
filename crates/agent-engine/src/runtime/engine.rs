@@ -312,6 +312,15 @@ fn spawn_with_prepared_runtime_environment(
         let environment = environment
             .with_action_recorder(machine.recorder())
             .with_trust_posture(runtime_config.trust_posture);
+        if recovery_rollout_path.is_some()
+            && let Err(error) = environment
+                .agent_files()
+                .restore_dialogue(machine.messages())
+                .await
+        {
+            let _ = ready_tx.send(Err(format!("restore Agent dialogue: {error:#}")));
+            return;
+        }
         let completed_directory_ids = match recovery_rollout_path.as_ref() {
             Some(path) => match environment.agent_files().restore_actions(path).await {
                 Ok(ids) => ids,
