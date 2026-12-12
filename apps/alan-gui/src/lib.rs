@@ -17,6 +17,7 @@ pub mod cli_bridge;
 pub mod client;
 mod components;
 pub mod control_ipc;
+mod desktop;
 pub mod discovery;
 pub mod host_runner;
 mod inspector;
@@ -163,6 +164,7 @@ pub fn App() -> impl IntoElement {
             ThemeMode::Dark => Appearance::Dark,
         });
     });
+    desktop::install(store);
     store.start();
     if let Some(dir) = LAUNCH_ATTACH.get() {
         match discovery::inspect(dir, discovery::current_uid(), |_| true) {
@@ -272,7 +274,14 @@ pub fn App() -> impl IntoElement {
 }
 
 fn overlay(store: Store, open: impl Fn() -> bool + 'static, render: fn(Store) -> View) -> View {
-    view().child(when(open, move || render(store)))
+    view()
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .w_full()
+        .h_full()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(when(open, move || render(store)))
 }
 
 fn centered_layer(backdrop: View, content: View) -> View {
@@ -1138,6 +1147,8 @@ pub(crate) fn register_confirm_quit_control(store: Store) {
 }
 
 fn shortcuts(store: Store) {
+    on_key("alt+[", move |_| store.step(-1));
+    on_key("alt+]", move |_| store.step(1));
     on_key("mod+k", move |_| {
         store.mount_picker_open.set(false);
         store.palette_open.update(|open| *open = !*open);

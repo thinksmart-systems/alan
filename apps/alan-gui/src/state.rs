@@ -345,7 +345,7 @@ impl Instance {
         true
     }
 
-    pub fn apply_snapshot(&mut self, snap: Snapshot, epoch: u64) {
+    pub fn apply_snapshot(&mut self, mut snap: Snapshot, epoch: u64) {
         if epoch != self.focus_epoch {
             return;
         }
@@ -366,6 +366,11 @@ impl Instance {
             } else {
                 self.output_watermark.max(snap.output_offset)
             };
+        }
+        if !agent_changed {
+            snap.peers = std::mem::take(&mut self.snap.peers);
+            snap.peers
+                .retain(|peer| snap.processes.iter().any(|p| p.agent_path == peer.path));
         }
         self.snap = snap;
     }
@@ -414,6 +419,7 @@ impl Attention {
 
 #[derive(Clone, Copy)]
 pub struct Store {
+    pub(crate) desktop: crate::desktop::Desktop,
     pub candidates: Signal<Vec<Candidate>>,
     pub instances: Signal<Vec<Instance>>,
     pub focus: Signal<Option<Key>>,
@@ -428,7 +434,7 @@ pub struct Store {
     pub mount_picker_query: Signal<String>,
     pub recent_mount_grants: Signal<Vec<String>>,
     pub saved_grants: Signal<Vec<SavedGrantDto>>,
-    pub yield_index: Signal<usize>,
+    yield_selection: Signal<Option<String>>,
     pub yield_inspect_open: Signal<bool>,
     pub toast: Signal<Option<(String, bool)>>,
     /// Progressive disclosure: Action receipts and request evidence.
@@ -503,7 +509,7 @@ pub struct Store {
     managed_hosts: Stored<HashMap<Key, ManagedHost>>,
     reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
     pending_start_prompts: Stored<HashMap<PathBuf, Vec<PendingStartPrompt>>>,
-    waking_projects: Signal<HashSet<PathBuf>>,
+    pub(crate) waking_projects: Signal<HashSet<PathBuf>>,
 }
 
 impl Default for Store {
@@ -515,6 +521,7 @@ impl Default for Store {
 impl Store {
     pub fn new() -> Self {
         Self {
+            desktop: crate::desktop::Desktop::new(),
             candidates: signal(Vec::new()),
             instances: signal(Vec::new()),
             focus: signal(None),
@@ -529,14 +536,14 @@ impl Store {
             mount_picker_query: signal(String::new()),
             recent_mount_grants: signal(Vec::new()),
             saved_grants: signal(Vec::new()),
-            yield_index: signal(0),
+            yield_selection: signal(None),
             yield_inspect_open: signal(false),
             toast: signal(None),
             actions_open: signal(false),
             details_open: signal(None),
             theme: signal(ThemeMode::System),
             rack_bay_open: signal(true),
-            sidebar_open: signal(true),
+            sidebar_open: signal(false),
             window_width: signal(1280.0),
             open_prompt: signal(None),
             open_prompt_open: signal(false),
@@ -619,7 +626,7 @@ impl Store {
         self.persist_prefs();
     }
 
-    fn send(&self, intent: Intent) {
+    pub(crate) fn send(&self, intent: Intent) {
         self.bridge.with(|bridge| {
             if let Some(bridge) = bridge {
                 bridge.send(intent);
@@ -973,7 +980,12 @@ impl Store {
             .set(Some((format!("Start failed: {err}"), false)));
     }
 
-    fn attach_managed_with_options(&self, host: ManagedHost, ephemeral: bool, scratchpad: bool) {
+    pub(crate) fn attach_managed_with_options(
+        &self,
+        host: ManagedHost,
+        ephemeral: bool,
+        scratchpad: bool,
+    ) {
         let candidate = host.candidate.clone();
         let key = candidate.status.boot_id.clone();
         let (name, dir) =
@@ -1030,6 +1042,7 @@ impl Store {
 
     /// Detach an external instance, or gracefully checkpoint & stop a managed one.
     pub fn detach(&self, key: &str) {
+        self.remove_boot(key);
         self.send(Intent::Detach(key.to_string()));
         if let Some(mount) = self.reified_mounts.with(|map| map.remove(key)) {
             self.mounted_paths.update(|m| {
@@ -1153,7 +1166,7 @@ impl Store {
         self.persist_prefs();
     }
 
-    fn matched_project_for_instance(
+    pub(crate) fn matched_project_for_instance(
         &self,
         key: &str,
     ) -> Option<crate::cli_bridge::ProjectRecordDto> {
@@ -1433,6 +1446,7 @@ impl Store {
             }
             let key = instance.key().to_string();
             self.send(Intent::Submit {
+                agent: instance.agent_path(),
                 key,
                 body,
                 steer,
@@ -1514,6 +1528,7 @@ impl Store {
                     return Err(msg);
                 }
                 self.send(Intent::Submit {
+                    agent,
                     key: instance_key,
                     body,
                     steer,
@@ -1546,6 +1561,12 @@ impl Store {
     }
 
     pub fn respond(&self, attention: &Attention, answer: &str) {
+        if self.instances.with_untracked(|list| {
+            list.iter()
+                .any(|i| i.key() == attention.key && i.agent_path() != attention.agent)
+        }) {
+            self.jump_to_yield(attention);
+        }
         self.send(Intent::Respond {
             key: attention.key.clone(),
             agent: attention.agent.clone(),
@@ -1788,51 +1809,59 @@ impl Store {
         self.instances.with(|list| collect_attention(list))
     }
 
-    pub fn current_yield(&self) -> Option<(usize, usize, Attention)> {
+    fn yield_at_offset(&self, offset: isize) -> Option<(usize, usize, Attention)> {
         let list = self.attention();
         let len = list.len();
         if len == 0 {
             return None;
         }
-        let idx = clamped_yield_index(self.yield_index.get(), len);
+        let current = self
+            .yield_selection
+            .with(|selected| {
+                selected
+                    .as_ref()
+                    .and_then(|id| list.iter().position(|a| a.identity() == *id))
+            })
+            .unwrap_or(0);
+        let idx = (current as isize + offset).rem_euclid(len as isize) as usize;
         list.into_iter().nth(idx).map(|att| (idx, len, att))
     }
 
+    pub fn current_yield(&self) -> Option<(usize, usize, Attention)> {
+        self.yield_at_offset(0)
+    }
+
+    fn select_yield(&self, attention: &Attention) {
+        let id = attention.identity();
+        if self.yield_selection.get_untracked().as_ref() != Some(&id) {
+            self.yield_selection.set(Some(id));
+            self.answer_draft.set(String::new());
+        }
+    }
+
     pub fn next_yield(&self) {
-        let len = self.attention().len();
-        if len > 0 {
-            self.yield_index.update(|idx| *idx = (*idx + 1) % len);
+        if let Some((_, _, att)) = self.yield_at_offset(1) {
+            self.select_yield(&att);
         }
     }
 
     pub fn prev_yield(&self) {
-        let len = self.attention().len();
-        if len > 0 {
-            self.yield_index.update(|idx| *idx = (*idx + len - 1) % len);
+        if let Some((_, _, att)) = self.yield_at_offset(-1) {
+            self.select_yield(&att);
         }
     }
 
     pub fn jump_to_yield(&self, attention: &Attention) {
+        self.select_yield(attention);
         self.settings_open.set(false);
         self.mount_picker_open.set(false);
         self.palette_open.set(false);
-        self.focus_agent(&attention.key, attention.agent.clone());
+        self.open_agent(attention.key.clone(), attention.agent.clone(), false);
     }
 
     pub fn cycle_and_jump_yield(&self) {
-        let list = self.attention();
-        if list.is_empty() {
-            return;
-        }
-        let next_idx = if list.len() > 1 {
-            let cur = clamped_yield_index(self.yield_index.get_untracked(), list.len());
-            (cur + 1) % list.len()
-        } else {
-            0
-        };
-        self.yield_index.set(next_idx);
-        if let Some(att) = list.get(next_idx) {
-            self.jump_to_yield(att);
+        if let Some((_, _, att)) = self.yield_at_offset(1) {
+            self.jump_to_yield(&att);
         }
     }
 
@@ -1841,7 +1870,7 @@ impl Store {
             Update::Attaching { key, epoch } => self.edit(&key, |i| i.apply_attaching(epoch)),
             Update::Live { key, agent, epoch } => {
                 let mut accepted = false;
-                self.edit(&key, |i| accepted = i.apply_live(agent, epoch));
+                self.edit(&key, |i| accepted = i.apply_live(agent.clone(), epoch));
                 if accepted {
                     let project_dir = self.instances.with_untracked(|list| {
                         list.iter()
@@ -1854,6 +1883,7 @@ impl Store {
                             .with(|map| take_start_prompts(map, &dir));
                         for (start_body, steer, mounts) in queued {
                             self.send(Intent::Submit {
+                                agent: agent.clone(),
                                 key: key.clone(),
                                 body: start_body,
                                 steer,
@@ -1871,6 +1901,16 @@ impl Store {
                     self.send(Intent::Browse { key, path });
                 }
             }
+            Update::Peers {
+                key,
+                epoch,
+                agent,
+                peers,
+            } => self.edit(&key, |i| {
+                if i.focus_epoch == epoch && i.agent_path() == agent && i.link == Link::Live {
+                    i.snap.peers = peers;
+                }
+            }),
             Update::Snapshot { key, epoch, snap } => {
                 self.edit(&key, |i| i.apply_snapshot(*snap, epoch))
             }
@@ -1896,17 +1936,13 @@ impl Store {
             Update::Detached(_) => {}
             Update::Receipt { message, ok, .. } => self.toast.set(Some((message, ok))),
             Update::SubmitFailed {
+                key,
+                agent,
                 body,
                 mounts,
                 message,
-                ..
             } => {
-                if self.draft.with_untracked(|d| d.trim().is_empty()) {
-                    self.draft.set(body);
-                }
-                if self.mount_chips.with_untracked(Vec::is_empty) && !mounts.is_empty() {
-                    self.mount_chips.set(mounts);
-                }
+                self.recover_prompt(key, agent, body, mounts);
                 self.toast.set(Some((message, false)));
             }
         }
@@ -1927,16 +1963,23 @@ pub fn collect_attention(list: &[Instance]) -> Vec<Attention> {
         .iter()
         .filter(|i| i.link == Link::Live && i.snap_current())
     {
-        let agent = instance.snap.agent.clone();
-        for request in &instance.snap.requests {
-            out.push(Attention {
-                key: instance.key().to_string(),
-                agent: agent.clone(),
-                instance_label: instance.label(),
-                source: format!("{agent}/requests/{}", request.id),
-                request: request.clone(),
-            });
+        let start = out.len();
+        for (path, requests) in std::iter::once((&instance.snap.agent, &instance.snap.requests))
+            .chain(instance.snap.peers.iter().map(|p| (&p.path, &p.requests)))
+        {
+            let agent = path.clone();
+            for request in requests {
+                out.push(Attention {
+                    key: instance.key().to_string(),
+                    agent: agent.clone(),
+                    instance_label: instance.label(),
+                    source: format!("{agent}/requests/{}", request.id),
+                    request: request.clone(),
+                });
+            }
         }
+        // Keep cycling stable as the focused Agent trades places with a peer.
+        out[start..].sort_by(|a, b| a.agent.cmp(&b.agent));
     }
     out
 }
@@ -2137,10 +2180,6 @@ fn record_recent_mount_in(recent: &mut Vec<String>, path: String) {
     if recent.len() > 24 {
         recent.truncate(24);
     }
-}
-
-fn clamped_yield_index(index: usize, len: usize) -> usize {
-    if len == 0 { 0 } else { index.min(len - 1) }
 }
 
 /// Returns `(should_select_project, next_agent_list_open)` for a sidebar project click.
@@ -2473,9 +2512,6 @@ mod tests {
             merge_restored_draft("typing", &[("p1".into(), false, Vec::new())]),
             "p1\n\ntyping"
         );
-
-        assert_eq!(clamped_yield_index(0, 0), 0);
-        assert_eq!(clamped_yield_index(5, 3), 2);
     }
 
     #[test]

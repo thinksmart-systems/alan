@@ -50,6 +50,7 @@ pub enum Intent {
         turns: usize,
     },
     Submit {
+        agent: String,
         key: Key,
         body: String,
         steer: bool,
@@ -67,6 +68,12 @@ pub enum Intent {
 
 #[derive(Debug)]
 pub enum Update {
+    Peers {
+        key: Key,
+        epoch: u64,
+        agent: String,
+        peers: Vec<crate::client::Peer>,
+    },
     Attaching {
         key: Key,
         epoch: u64,
@@ -108,6 +115,7 @@ pub enum Update {
         ok: bool,
     },
     SubmitFailed {
+        agent: String,
         key: Key,
         body: String,
         mounts: Vec<MountChip>,
@@ -179,10 +187,15 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                 if let Some((tx, _)) = sessions.get(&key) {
                     if let Err(err) = tx.send(other)
                         && let Intent::Submit {
-                            key, body, mounts, ..
+                            key,
+                            agent,
+                            body,
+                            mounts,
+                            ..
                         } = err.0
                     {
                         let _ = updates.send(Update::SubmitFailed {
+                            agent,
                             key,
                             body,
                             mounts,
@@ -190,10 +203,15 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                         });
                     }
                 } else if let Intent::Submit {
-                    key, body, mounts, ..
+                    key,
+                    agent,
+                    body,
+                    mounts,
+                    ..
                 } = other
                 {
                     let _ = updates.send(Update::SubmitFailed {
+                        agent,
                         key,
                         body,
                         mounts,
@@ -312,6 +330,27 @@ async fn follow(
         key.to_string(),
         updates.clone(),
     )));
+    let background = session.clone();
+    let tx = updates.clone();
+    let boot = key.to_owned();
+    let path = agent.to_owned();
+    tails.push(tokio::spawn(async move {
+        loop {
+            let peers = background.peers(&path).await.unwrap_or_default();
+            if tx
+                .send(Update::Peers {
+                    key: boot.clone(),
+                    epoch: cur_epoch,
+                    agent: path.clone(),
+                    peers,
+                })
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(HEARTBEAT).await;
+        }
+    }));
     let _tail_guard = AbortOnDrop(tails);
     refresh_loop(
         key, session, agent, epoch, next_agent, &dirty, commands, updates,
@@ -461,13 +500,24 @@ async fn execute(
 ) -> Update {
     match command {
         Intent::Submit {
+            agent: target,
             key,
             body,
             steer,
             mounts,
         } => {
+            if target != agent {
+                return Update::SubmitFailed {
+                    key,
+                    agent: target,
+                    body,
+                    mounts,
+                    message: "Agent changed before delivery".into(),
+                };
+            }
             if let Err(msg) = parse_submission_intent(&body) {
                 return Update::SubmitFailed {
+                    agent: target,
                     key,
                     body,
                     mounts,
@@ -482,6 +532,7 @@ async fn execute(
             let effective_root = root_agent.or(resolved_root.as_deref());
             if let Some(message) = validate_mount_target(agent, effective_root, &mounts) {
                 return Update::SubmitFailed {
+                    agent: target,
                     key,
                     body,
                     mounts,
@@ -508,6 +559,7 @@ async fn execute(
                     ),
                     Err(err) => {
                         return Update::SubmitFailed {
+                            agent: target,
                             key,
                             body,
                             mounts,
@@ -521,6 +573,7 @@ async fn execute(
                     Ok(payload) => payload,
                     Err(msg) => {
                         return Update::SubmitFailed {
+                            agent: target,
                             key,
                             body,
                             mounts,
@@ -540,6 +593,7 @@ async fn execute(
                     }
                 }
                 Err(err) => Update::SubmitFailed {
+                    agent: target,
                     key,
                     body,
                     mounts,

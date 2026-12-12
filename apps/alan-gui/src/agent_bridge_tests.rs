@@ -1355,3 +1355,142 @@ fn mcp_json_input_redacts_credentials_across_snapshot_query_and_observe() {
         );
     });
 }
+
+#[test]
+fn selected_decision_follows_the_request_across_peer_refresh() {
+    with_core_bridge(|_, store| {
+        let request =
+            crate::model::PendingRequest::from_files("same", "confirmation", "Review", "{}");
+        let make = |key, active: &str, peer: &str| {
+            let mut i = mock_live_instance(key, active, "/agent/7");
+            i.snap.requests.push(request.clone());
+            i.snap.peers.push(crate::client::Peer {
+                path: peer.into(),
+                requests: vec![request.clone()],
+                ..Default::default()
+            });
+            i
+        };
+        store.instances.set(vec![make("a", "/agent/7", "/agent/9")]);
+        let selected = store
+            .attention()
+            .into_iter()
+            .find(|a| a.agent == "/agent/9")
+            .unwrap();
+        store.jump_to_yield(&selected);
+        store.instances.set(vec![
+            make("b", "/agent/9", "/agent/7"),
+            make("a", "/agent/9", "/agent/7"),
+        ]);
+        assert_eq!(
+            store.current_yield().unwrap().2.identity(),
+            selected.identity()
+        );
+        store.prev_yield();
+        assert_eq!(store.current_yield().unwrap().2.agent, "/agent/7");
+        store.next_yield();
+        assert_eq!(
+            store.current_yield().unwrap().2.identity(),
+            selected.identity()
+        );
+    });
+}
+
+#[test]
+fn desktop_keeps_project_follow_up_across_boot_and_root_reattachment() {
+    let (mut h, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        install_agent_bridge(store);
+        (crate::workbench_root(store), store)
+    });
+    h.with_agent(move |_| {
+        store.projects.set(vec![ProjectRecordDto {
+            project_key: "studio".into(),
+            canonical_root_path: PathBuf::from("/tmp/alan-proj-a"),
+            grant_ref: None,
+            counts: ProjectCountsDto::default(),
+            active_non_archived: 1,
+            unread_inbox_count: 0,
+            streams: vec![],
+        }]);
+        store.selected_project.set(Some("studio".into()));
+    });
+    h.with_agent(move |_| {
+        store.draft.set("follow up".into());
+        store.add_mount_chip("/review".into(), false);
+        let mut a = mock_live_instance("a", "/agent/7", "/agent/7");
+        a.snap = Default::default();
+        a.apply_attaching(1);
+        store
+            .instances
+            .set(vec![a, mock_live_instance("b", "/agent/7", "/agent/7")]);
+        store.select_instance("a");
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "follow up");
+        assert_eq!(store.mount_chips.get().len(), 1);
+        store
+            .instances
+            .update(|list| list[0] = mock_live_instance("a", "/agent/7", "/agent/7"));
+    });
+    h.with_agent(move |_| {
+        assert_eq!(crate::desktop::window_commands(store).len(), 1);
+        assert_eq!(store.draft.get(), "follow up");
+        store.draft.set("reconnecting".into());
+        store.instances.update(|l| {
+            l[0].begin_reattach();
+        });
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "reconnecting");
+        store.instances.update(|l| {
+            assert!(l[0].apply_live("/agent/7".into(), 2));
+        });
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "reconnecting");
+        store.select_instance("b");
+    });
+    h.with_agent(move |_| {
+        assert!(store.draft.get().is_empty());
+        store.select_instance("a");
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "reconnecting");
+        assert_eq!(store.mount_chips.get()[0].path, PathBuf::from("/review"));
+        assert_eq!(crate::desktop::window_commands(store).len(), 2);
+    });
+}
+
+#[test]
+fn desktop_mount_switches_same_pid_across_boots_and_restores_drafts() {
+    let (mut h, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        install_agent_bridge(store);
+        (crate::workbench_root(store), store)
+    });
+    h.with_agent(move |_| {
+        store.instances.set(vec![
+            mock_live_instance("a", "/agent/7", "/agent/7"),
+            mock_live_instance("b", "/agent/7", "/agent/7"),
+        ]);
+        store.select_instance("a");
+    });
+    h.with_agent(move |_| {
+        store.draft.set("only a".into());
+        store.add_mount_chip("/project-a".into(), false);
+        store.select_instance("b");
+    });
+    h.with_agent(move |_| {
+        assert!(store.draft.get().is_empty());
+        assert!(store.mount_chips.get().is_empty());
+        assert_eq!(crate::desktop::window_commands(store).len(), 2);
+        store.step(-1);
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "only a");
+        assert_eq!(store.mount_chips.get()[0].path, PathBuf::from("/project-a"));
+    });
+}

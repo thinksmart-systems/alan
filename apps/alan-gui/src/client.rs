@@ -216,6 +216,7 @@ impl Session {
             &grants,
         );
         Ok(Snapshot {
+            peers: Vec::new(),
             root_agent,
             agent: agent.to_string(),
             activity,
@@ -238,6 +239,47 @@ impl Session {
             branches,
             llm_summary,
         })
+    }
+
+    // Sibling reads run on the attachment heartbeat, never in the command loop.
+    pub(crate) async fn peers(&self, agent: &str) -> Result<Vec<Peer>> {
+        let sh = &self.shell;
+        let root = self.root_agent().await?;
+        let processes = self.processes(&root).await;
+        let mut peers = Vec::new();
+        for p in processes.iter().filter(|p| p.agent_path != agent) {
+            let path = &p.agent_path;
+            let activity = Activity::parse(
+                &sh.cat(&format!("{path}/machine/ui/activity"))
+                    .await
+                    .unwrap_or_default(),
+            );
+            let requests = self.pending_requests(path).await;
+            let tape = format!("{path}/machine/tape");
+            let messages = match sh.stat(&tape).await {
+                Ok(stat) if stat.length > 0 => {
+                    let (offset, length) = peer_tape_range(stat.length);
+                    sh.read_range_bounded(
+                        &tape,
+                        offset,
+                        Some(length),
+                        PEER_TAPE_LIMIT,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .map(|tape| parse_tape(&tape, 6))
+                    .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            peers.push(Peer {
+                path: path.clone(),
+                activity,
+                requests,
+                messages,
+            });
+        }
+        Ok(peers)
     }
 
     async fn processes(&self, root_agent: &str) -> Vec<ProcessNode> {
@@ -648,9 +690,27 @@ impl Session {
     }
 }
 
+const PEER_TAPE_LIMIT: u64 = 128 * 1024;
+
+// Pin the range to the observed EOF. A concurrent append belongs to the next refresh.
+fn peer_tape_range(size: u64) -> (u64, u64) {
+    let count = size.min(PEER_TAPE_LIMIT);
+    (size - count, count)
+}
+
+/// Bounded read-only projection for sibling tiles and cross-Agent attention.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Peer {
+    pub path: String,
+    pub activity: Activity,
+    pub messages: Vec<Message>,
+    pub requests: Vec<PendingRequest>,
+}
+
 /// Immutable view handed to the UI thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub peers: Vec<Peer>,
     pub root_agent: String,
     pub agent: String,
     pub activity: Activity,
@@ -672,4 +732,28 @@ pub struct Snapshot {
     pub routes: Vec<RouteEdge>,
     pub branches: Vec<BranchInfo>,
     pub llm_summary: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_and_growing_sibling_tapes_keep_the_latest_complete_message() {
+        for prefix in [0, PEER_TAPE_LIMIT as usize + 7] {
+            let mut tape = vec![b'x'; prefix];
+            tape.extend_from_slice(
+                br#"
+{"kind":"message","role":"user","content":"Review changes"}
+"#,
+            );
+            let (start, count) = peer_tape_range(tape.len() as u64);
+            assert!(count <= PEER_TAPE_LIMIT);
+            assert_eq!(start + count, tape.len() as u64);
+            tape.extend_from_slice(br#"{"kind":"message","role":"assistant","content":"Later"}"#);
+            let messages = parse_tape(&tape[start as usize..(start + count) as usize], 6);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].text, "Review changes");
+        }
+    }
 }
