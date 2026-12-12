@@ -256,17 +256,22 @@ impl Session {
             );
             let requests = self.pending_requests(path).await;
             let tape = format!("{path}/machine/tape");
-            const LIMIT: u64 = 128 * 1024;
-            let start = sh
-                .stat(&tape)
-                .await
-                .map(|s| s.length.saturating_sub(LIMIT))
-                .unwrap_or_default();
-            let messages = sh
-                .read_range_bounded(&tape, start, Some(LIMIT), LIMIT, Duration::from_secs(2))
-                .await
-                .map(|tape| parse_tape(&tape, 6))
-                .unwrap_or_default();
+            let messages = match sh.stat(&tape).await {
+                Ok(stat) if stat.length > 0 => {
+                    let (offset, length) = peer_tape_range(stat.length);
+                    sh.read_range_bounded(
+                        &tape,
+                        offset,
+                        Some(length),
+                        PEER_TAPE_LIMIT,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .map(|tape| parse_tape(&tape, 6))
+                    .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
             peers.push(Peer {
                 path: path.clone(),
                 activity,
@@ -685,6 +690,14 @@ impl Session {
     }
 }
 
+const PEER_TAPE_LIMIT: u64 = 128 * 1024;
+
+// Pin the range to the observed EOF. A concurrent append belongs to the next refresh.
+fn peer_tape_range(size: u64) -> (u64, u64) {
+    let count = size.min(PEER_TAPE_LIMIT);
+    (size - count, count)
+}
+
 /// Bounded read-only projection for sibling tiles and cross-Agent attention.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Peer {
@@ -719,4 +732,28 @@ pub struct Snapshot {
     pub routes: Vec<RouteEdge>,
     pub branches: Vec<BranchInfo>,
     pub llm_summary: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_and_growing_sibling_tapes_keep_the_latest_complete_message() {
+        for prefix in [0, PEER_TAPE_LIMIT as usize + 7] {
+            let mut tape = vec![b'x'; prefix];
+            tape.extend_from_slice(
+                br#"
+{"kind":"message","role":"user","content":"Review changes"}
+"#,
+            );
+            let (start, count) = peer_tape_range(tape.len() as u64);
+            assert!(count <= PEER_TAPE_LIMIT);
+            assert_eq!(start + count, tape.len() as u64);
+            tape.extend_from_slice(br#"{"kind":"message","role":"assistant","content":"Later"}"#);
+            let messages = parse_tape(&tape[start as usize..(start + count) as usize], 6);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].text, "Review changes");
+        }
+    }
 }
