@@ -5,6 +5,7 @@ pub(super) type Id = u64;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Target {
     Agent(String, String),
+    Namespace(String),
     Project(String),
     Home,
 }
@@ -12,7 +13,7 @@ pub(crate) enum Target {
 impl Target {
     pub fn boot(&self) -> Option<&str> {
         match self {
-            Self::Agent(k, _) => Some(k),
+            Self::Agent(k, _) | Self::Namespace(k) => Some(k),
             _ => None,
         }
     }

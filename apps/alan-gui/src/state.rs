@@ -1941,6 +1941,7 @@ impl Store {
             Update::Lost { key, reason } => self.edit(&key, |i| i.link = Link::Lost(reason)),
             Update::Detached(_) => {}
             Update::Receipt { message, ok, .. } => self.toast.set(Some((message, ok))),
+            Update::Namespace { key, seq, page } => self.apply_page(key, seq, page),
             Update::SubmitFailed {
                 key,
                 agent,

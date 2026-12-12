@@ -210,7 +210,9 @@ pub enum Command {
     Window(u64),
     Agent(String, String),
     Decision(String, String, String),
+    Namespace(String),
     NewAgent,
+    Independent,
     AnotherView,
 
     Home,
@@ -327,10 +329,34 @@ pub fn items(store: Store) -> Vec<Item> {
     });
     if let Some(i) = store.focused() {
         let pid = i.agent_path();
+        for (label, path) in [
+            ("Namespace", "/".into()),
+            ("Session history", crate::desktop::HISTORY.into()),
+            ("Agent files", pid.clone()),
+            (
+                "Process namespace",
+                format!(
+                    "/proc/{}/namespace",
+                    pid.rsplit('/').next().unwrap_or_default()
+                ),
+            ),
+            ("aP events", format!("{pid}/events")),
+        ] {
+            desktop.push(Item {
+                label: label.into(),
+                hint: path.clone(),
+                command: Command::Namespace(path),
+            });
+        }
         desktop.push(Item {
             label: "New Agent".into(),
             hint: "Delegate via Root".into(),
             command: Command::NewAgent,
+        });
+        desktop.push(Item {
+            label: "New independent instance".into(),
+            hint: "Governed".into(),
+            command: Command::Independent,
         });
         desktop.push(Item {
             label: "Another view of this Agent".into(),
@@ -497,6 +523,8 @@ fn run(store: Store, command: &Command) {
             }
         }
         Command::Agent(key, path) => store.open_agent(key.clone(), path.clone(), false),
+        Command::Namespace(path) => store.browse_active(path),
+        Command::Independent => store.independent(None),
         Command::NewAgent => store.delegate(),
         Command::AnotherView => {
             if let Some(i) = store.focused() {

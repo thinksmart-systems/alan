@@ -2,6 +2,7 @@
 //! and keyboard controls. Other tiles are read-only projections of owner files.
 pub(crate) mod delegation;
 mod layout;
+mod namespace;
 mod surface;
 use crate::model::MountChip;
 use crate::state::{Instance, StageTab, Store};
@@ -26,6 +27,7 @@ pub(crate) struct Desktop {
     owner: Signal<Target>,
     reveal: Signal<u64>,
     pub delegation: Signal<bool>,
+    pages: Signal<HashMap<String, namespace::Page>>,
 }
 
 impl Desktop {
@@ -37,6 +39,7 @@ impl Desktop {
             owner: signal(Target::Home),
             reveal: signal(0),
             delegation: signal(false),
+            pages: signal(HashMap::new()),
         }
     }
 }
@@ -143,9 +146,9 @@ pub(crate) fn install(store: Store) {
         }
         d.owner.set(next.clone());
         d.board.update(|b| {
-            let active = b.tiles.iter_mut().find(|t| Some(t.id) == b.active);
-            if let Some(tile) = active
-                && tile.target == next
+            if let Some(tile) = b.active.and_then(|id| b.tile(id))
+                && (tile.target == next
+                    || matches!(&tile.target, Target::Namespace(k) if Some(k.as_str()) == next.boot()))
             {
                 return;
             }
@@ -162,7 +165,13 @@ pub(crate) fn install(store: Store) {
 
 impl Store {
     pub(crate) fn stage_obscured(&self) -> bool {
-        self.desktop.board.with(|b| b.overview)
+        self.desktop.board.with(|b| {
+            b.overview
+                || matches!(
+                    b.active.and_then(|id| b.tile(id)).map(|t| &t.target),
+                    Some(Target::Namespace(_))
+                )
+        })
     }
     // A Namespace uses an instance for reads without owning its Agent stage.
     // Re-selecting that same instance does not trigger the owner-change effect.
@@ -210,6 +219,9 @@ impl Store {
         }
     }
     pub(crate) fn remove_boot(&self, key: &str) {
+        self.desktop.pages.update(|m| {
+            m.remove(key);
+        });
         self.desktop
             .drafts
             .update(|m| m.retain(|t, _| t.boot() != Some(key)));
@@ -240,6 +252,11 @@ impl Store {
                     self.select_instance(&key);
                 } else {
                     self.focus_agent(&key, path);
+                }
+            }
+            Some(Target::Namespace(key)) => {
+                if self.focus.get_untracked().as_deref() != Some(&key) {
+                    self.bind_instance(&key);
                 }
             }
             Some(Target::Project(key)) => self.select_project(&key),
@@ -331,3 +348,5 @@ pub(crate) fn destination(store: Store, id: Id) -> Option<(String, String)> {
 pub(crate) fn restore(store: Store, id: Id) {
     store.activate(id)
 }
+pub use namespace::PageContent;
+pub(crate) use namespace::{HISTORY, read_page};

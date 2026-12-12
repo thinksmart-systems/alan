@@ -1,8 +1,8 @@
 # Tasks: `add-nsh-live-apps-runtime`
 
 ## 1. Plan 9 `rio`-Style Alan Desktop OS UI (`Alan.app`)
-- [ ] 1.1 Build the minimal OS Top Bar (project/space switcher, `alan9` status, active agent count, `Needs You` badge, aggregate token/cost gauge, `⌘K` launcher, and layout toggle).
-- [ ] 1.2 Implement the native multi-window Desktop Canvas (`rio` layer) supporting drag, resize, z-order focus, double-click maximize, right-click desktop launcher, and one-click auto-tiling for Root/Workstream sessions, Namespace/Files inspector, and live `.nshpkg` apps.
+- [x] 1.1 Build the system bar, creation and attention entry points, and a single Dock launcher with an unlabelled scroll map and hover descriptions.
+- [x] 1.2 Implement a continuous tiled native desktop for Agents and on-demand Namespace, including view-only hide/close, reordering, resize, zoom, scoped session discovery and recovery.
 - [ ] 1.3 Implement Fusion Mode pop-out / re-dock so any desktop window can become an independent macOS/Linux native OS window without interrupting its `aP` session.
 - [ ] 1.4 Persist window frame/layout references only in `gui-prefs.json` while keeping zero private business DB, zero ambient daemon, and no embedded PTY.
 

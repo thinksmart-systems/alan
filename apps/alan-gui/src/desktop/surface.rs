@@ -1,6 +1,7 @@
 use super::{
     Target, instance,
     layout::{GAP, Id},
+    namespace,
 };
 use crate::{
     canvas,
@@ -71,9 +72,13 @@ fn tag_project(store: Store, id: Id) -> String {
         label
     }
 }
-fn path(_store: Store, target: &Target) -> String {
+fn path(store: Store, target: &Target) -> String {
     match target {
         Target::Agent(_, p) => p.clone(),
+        Target::Namespace(k) => store
+            .desktop
+            .pages
+            .with(|m| m.get(k).map(|p| p.path.clone()).unwrap_or_default()),
         _ => String::new(),
     }
 }
@@ -92,6 +97,7 @@ fn topic(store: Store, t: &Target) -> String {
                     .map(|m| preview(&m.text, 52).replace('\n', " "))
             })
             .unwrap_or_else(|| "Alan Agent".into()),
+        Target::Namespace(_) => "Namespace".into(),
         Target::Project(_) => "Project".into(),
         Target::Home => "Activity".into(),
     }
@@ -267,19 +273,33 @@ pub(crate) fn menu(store: Store) -> View {
                     "Request a delegated task from Root",
                     |s| s.delegate(),
                 ))
+                .child(item(
+                    "New instance",
+                    "Independent Root in this project",
+                    |s| s.independent(None),
+                ))
+                .child(item(
+                    "Session history",
+                    "Browse and resume in a new instance",
+                    |s| s.browse_active(namespace::HISTORY),
+                ))
                 .child(divider_h())
                 .child(item("Open project…", "Choose a folder    ⌘O", |s| {
                     s.pick_project()
                 }))
                 .child(item("Quick Chat", "Temporary scratchpad", |s| {
                     s.open_scratchpad()
+                }))
+                .child(item("Namespace", "Browse the attached aP file tree", |s| {
+                    s.browse_active("/")
                 })),
         )
 }
 
 fn tag(store: Store, id: Id) -> View {
     let d = store.desktop;
-    let bar = row()
+    let ns = matches!(target(store, id), Target::Namespace(_));
+    let mut bar = row()
         .h(px(32.))
         .flex_shrink_0()
         .gap(px(5.))
@@ -327,28 +347,56 @@ fn tag(store: Store, id: Id) -> View {
             view()
                 .cursor_pointer()
                 .on_press(move || store.activate(id))
-                .child(mono("/ Alan Agent")),
+                .child(mono(if ns { "/ Namespace" } else { "/ Alan Agent" })),
         )
         .child(
-            view().min_w(px(0.)).max_w(px(194.)).child(
-                mono(move || path(store, &target(store, id)))
-                    .font_weight(FontWeight::BOLD)
-                    .truncate(),
-            ),
+            view()
+                .min_w(px(0.))
+                .max_w(px(194.))
+                .cursor_pointer()
+                .on_press(move || {
+                    let t = target(store, id);
+                    if let Some(k) = t.boot() {
+                        store.browse(k.into(), path(store, &t));
+                    }
+                })
+                .child(
+                    mono(move || path(store, &target(store, id)))
+                        .font_weight(FontWeight::BOLD)
+                        .truncate(),
+                ),
         )
         .child(
             action("Del", move || store.dismiss(id, true))
                 .tooltip(hint("Close view · Agent keeps running")),
         )
         .child(action("Hide", move || store.dismiss(id, false)));
-    let bar = bar.child(mono("|")).child(action("Input", move || {
-        store.activate_tab(id, StageTab::Conversation);
-        if let Some(p) =
-            nsh_ui_sdk::use_part::<nsh_ui_sdk::InputParts>(crate::agent_bridge::ids::COMPOSER_DRAFT)
-        {
-            p.input_ref().focus();
+    if ns {
+        for (label, path) in [("Root", "/"), ("History", namespace::HISTORY)] {
+            bar = bar.child(action(label, move || {
+                if let Some(k) = target(store, id).boot() {
+                    store.browse(k.into(), path.into())
+                }
+            }));
         }
-    }));
+    } else {
+        bar = bar
+            .child(mono("|"))
+            .child(action("Input", move || {
+                store.activate_tab(id, StageTab::Conversation);
+                if let Some(p) = nsh_ui_sdk::use_part::<nsh_ui_sdk::InputParts>(
+                    crate::agent_bridge::ids::COMPOSER_DRAFT,
+                ) {
+                    p.input_ref().focus();
+                }
+            }))
+            .child(action("Output", move || {
+                let t = target(store, id);
+                if let Some(k) = t.boot() {
+                    store.browse(k.into(), format!("{}/io/output", path(store, &t)));
+                }
+            }));
+    }
     bar.child(
         view()
             .flex_1()
@@ -520,7 +568,9 @@ fn tile(store: Store, id: Id) -> View {
         .min_w(px(0.))
         .min_h(px(0.))
         .overflow_hidden();
-    {
+    if let Target::Namespace(key) = target(store, id) {
+        content = content.child(namespace::render(store, key));
+    } else {
         let switching = move || {
             active(store, id)
                 && store
@@ -796,7 +846,13 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
                 .px(px(6.))
                 .gap(px(5.))
                 .h(px(17.))
-                .child(view().w(px(4.)).h(px(10.)).bg(ink::accent()))
+                .child(view().w(px(4.)).h(px(10.)).bg(move || {
+                    if matches!(target(store, id), Target::Namespace(_)) {
+                        ink::run()
+                    } else {
+                        ink::accent()
+                    }
+                }))
                 .child(
                     column()
                         .gap(px(2.))

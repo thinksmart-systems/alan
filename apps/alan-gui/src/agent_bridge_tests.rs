@@ -1492,6 +1492,23 @@ fn desktop_mount_switches_same_pid_across_boots_and_restores_drafts() {
     h.with_agent(move |_| {
         assert_eq!(store.draft.get(), "only a");
         assert_eq!(store.mount_chips.get()[0].path, PathBuf::from("/project-a"));
+        store.browse_active(crate::desktop::HISTORY);
+    });
+    h.with_agent(move |_| {
+        assert_eq!(crate::desktop::window_commands(store).len(), 3);
+        assert!(store.stage_obscured());
+        store.stage_tab.set(StageTab::Changes);
+        crate::handle_escape(store);
+        assert_eq!(store.stage_tab.get(), StageTab::Changes);
+        store.select_instance("a");
+        assert!(!store.stage_obscured());
+        assert_eq!(crate::desktop::window_commands(store).len(), 3);
+        assert_eq!(store.draft.get(), "only a");
+        store.apply_page(
+            "a".into(),
+            1,
+            crate::desktop::PageContent::Error("test".into()),
+        );
         store.quick("agent");
     });
     h.with_agent(move |_| assert!(store.palette_open.get()));

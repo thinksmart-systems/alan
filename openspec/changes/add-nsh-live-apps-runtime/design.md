@@ -2,15 +2,15 @@
 
 ## 1. Plan 9 `rio`-Style Desktop OS Surface (`Alan.app`)
 
-`Alan.app` replaces a single chat-first stage with a restrained, native multi-window Agent OS desktop per bound project space:
+The primary surface is one horizontally scrolling strip of native tiles. A project binding determines the history boundary. A window is a disposable view identified locally by a tile ID. Its Agent destination consists of a host boot ID and a concrete AgentFS path. The same PID can occur on multiple boots.
 
-- **OS Top Bar**:
-  - Left: project/space switcher (switching between bound project desktops or Quick Chat), live `alan9` status word.
-  - Right: active agent/workstream counter, `Needs You` queue indicator, aggregate session token/cost gauge, `⌘K` command & app launcher, and Auto-Tile / Layout actions.
-- **Desktop Window Manager (`rio` Layer)**:
-  - Each window has a clean native chrome bar (title, source `aP` path pill, minimize/tile, double-click maximize, pop-out to OS window, close).
-  - Supports **floating mode** (drag, resize, z-order stacking, snap edges) and **auto-tile mode** (2-up, 3-up, 2x2 grid) within the desktop canvas, plus right-click desktop menu / `⌘K` to open new windows (`Root`, child `Workstream`, `Namespace/Files`, installed `.nshpkg` apps).
-  - **Window geometry persistence**: only window frame/layout references persist in `gui-prefs.json`; zero business state is stored outside `alan9`.
+- The system bar exposes New, the current project, aggregate running and pending counts, and tiling and navigation controls. The optional project rail and Inspector remain available on demand.
+- The tag square zooms on click and reorders on drag. Dragging the right edge resizes. Hide retains a map entry. Del removes a view. Neither action detaches a host. A subsequent launch through Quick Open restores or focuses the destination.
+- The Dock places a single Quick Open entry at left and a show-desktop glyph at right. Between them an unlabelled miniature of each visible tile occupies the same fraction of the track as its tile on the desktop. The viewport outline follows horizontal scroll. Hover reveals the title, project, source path and boot identity. Hidden windows use a separate compact strip.
+- The active Agent view holds the composer, decision controls, Chat, Tape and Changes. Background tiles show the latest owner projections. Draft text, pending mount choices and tab selection follow the Agent destination. New Agent prepares an explicit delegation request to Root for the user to review and send. Only owner-confirmed processes appear as Agents.
+- Namespace opens on demand over the existing client attachment. Its history browser filters the owner catalog, previews recovery risks and requires explicit confirmation to launch a new governed host with an explicit rollout ID. The current host and global resume pointer remain intact. Additional grants are never copied.
+- Bound projects use the same binding fingerprint before and after automatic mounting. Unattributed historical records cannot be assigned to a project using the common namespace root. The recovered process publishes its retained public dialogue to its own empty tape before readiness without dispatching input.
+- Future layout persistence is limited to presentation references in `gui-prefs.json`. Host-native pop-out and package execution are separate follow-up work.
 - **Fusion Mode (Pop-Out)**:
   - Any desktop window can detach into a standalone native macOS/Linux window via `nsh` multi-window support and re-dock back onto the Alan desktop without interrupting its live `aP` stream.
 
