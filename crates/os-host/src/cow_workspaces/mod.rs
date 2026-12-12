@@ -542,6 +542,17 @@ impl CowWorkspaceManager {
         provenance: &IntentProvenance,
         expected: &str,
     ) -> std::result::Result<SyncBackReport, CowWorkspaceError> {
+        self.sync_authorized(id, provenance, expected, || Ok(()))
+    }
+
+    fn sync_authorized(
+        &self,
+        id: &WorkspaceRef,
+        provenance: &IntentProvenance,
+        expected: &str,
+        authorize: impl Fn() -> Result<()>,
+    ) -> std::result::Result<SyncBackReport, CowWorkspaceError> {
+        authorize()?;
         let (record, store) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let store = state.config.system_store.clone();
@@ -565,7 +576,8 @@ impl CowWorkspaceManager {
             record.delivery = Some(DeliveryStatus::Applying);
             (record.clone(), store)
         };
-        let outcome = perform_sync_back(&record, &store, provenance, expected, |_| Ok(()));
+        let outcome =
+            perform_sync_back(&record, &store, provenance, expected, authorize, |_| Ok(()));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(record) = state.workspaces.get_mut(id) {
             record.syncing = false;

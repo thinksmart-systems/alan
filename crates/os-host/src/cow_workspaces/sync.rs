@@ -64,6 +64,7 @@ pub(super) fn perform_sync_back(
     system_store: &SystemStorePaths,
     provenance: &IntentProvenance,
     expected: &str,
+    authorize: impl Fn() -> Result<()>,
     before_write: impl Fn(usize) -> Result<()>,
 ) -> std::result::Result<SyncBackReport, CowWorkspaceError> {
     let workspace_ref = &record.workspace_ref;
@@ -97,6 +98,7 @@ pub(super) fn perform_sync_back(
         .append(true)
         .open(dir.join("cow-sync.lock"))?;
     lane.lock()?;
+    authorize()?;
     if journal::read(&path)?.is_some_and(|prior| !prior.applied) {
         return Err(CowWorkspaceError::InvalidInput(
             "previous sync requires inspection".into(),
@@ -137,7 +139,9 @@ pub(super) fn perform_sync_back(
     let mut deleted_paths = Vec::new();
     for (index, (rel, change, original)) in actions.into_iter().enumerate() {
         before_write(index)?;
+        authorize()?;
         let check = || -> Result<()> {
+            authorize()?;
             ensure!(
                 observe(host_root, rel)? == original,
                 "Host changed during sync, inspect delivery"

@@ -42,14 +42,21 @@ fn interrupted_publication_preserves_late_edits_and_is_inspectable_after_restart
     let id = &record.workspace_ref;
     let host = &record.host_root;
     let patch = manager.prepared_handoff(id).unwrap().patch_file_name;
-    let result = perform_sync_back(&record, &store, &prov, &patch, |index| {
-        if index == 1 {
-            assert!(journal::path(&store, id)?.is_file());
-            fs::write(host.join("b"), "editor")?;
-            fs::write(record.tree_path.join("c"), "late candidate")?;
-        }
-        Ok(())
-    });
+    let result = perform_sync_back(
+        &record,
+        &store,
+        &prov,
+        &patch,
+        || Ok(()),
+        |index| {
+            if index == 1 {
+                assert!(journal::path(&store, id)?.is_file());
+                fs::write(host.join("b"), "editor")?;
+                fs::write(record.tree_path.join("c"), "late candidate")?;
+            }
+            Ok(())
+        },
+    );
     assert!(result.is_err());
     assert_eq!(fs::read(host.join("b")).unwrap(), b"editor");
     assert_eq!(fs::read(host.join("c")).unwrap(), b"old");

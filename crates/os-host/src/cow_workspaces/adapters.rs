@@ -653,8 +653,16 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
             .and_then(|uri| uri.strip_prefix("evidence://patches/"))
             .ok_or_else(|| anyhow::anyhow!("missing delivery reference"))?
             .to_owned();
+        let (mount, pid) = self.require_host_and_pid()?;
+        let source = handoff.source_grant_id.clone();
         let sync_res = tokio::task::spawn_blocking(move || {
-            manager.sync_expected(&ws_ref, &provenance, &expected)
+            manager.sync_authorized(&ws_ref, &provenance, &expected, || {
+                anyhow::ensure!(
+                    mount.process_can_write_grant(pid, &source),
+                    "source grant is not writable"
+                );
+                Ok(())
+            })
         })
         .await?;
 
