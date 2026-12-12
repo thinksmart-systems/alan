@@ -3,22 +3,41 @@ use std::path::PathBuf;
 
 use alan_branchfs::BranchWorkspacePortError;
 use alan_kernel::Pid;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
-use super::{CloneFallbackPolicy, CowWorkspaceManager, WorkspaceRecord, WorkspaceRef, clone};
+use super::{
+    CloneFallbackPolicy, CowWorkspaceManager, CreateWorkspaceOptions, WorkspaceRecord,
+    WorkspaceRef, clone,
+};
 
-#[derive(Debug)]
 pub(super) struct ArenaInput {
     pub host: PathBuf,
     pub grant: String,
     pub pid: Pid,
-    pub git_head: Option<String>,
-    dir: tempfile::TempDir,
+    pub record: WorkspaceRecord,
 }
 
-impl ArenaInput {
-    pub fn tree(&self) -> PathBuf {
-        self.dir.path().join("tree")
+impl std::fmt::Debug for ArenaInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArenaInput")
+            .field("pid", &self.pid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ArenaInput {
+    fn drop(&mut self) {
+        let r = &self.record;
+        if clone::remove_cloned_tree(
+            &r.host_root,
+            &r.tree_path,
+            r.backing_kind,
+            r.sibling_root.as_deref(),
+        )
+        .is_ok()
+        {
+            let _ = std::fs::remove_dir_all(&r.workspace_dir);
+        }
     }
 }
 
@@ -30,29 +49,20 @@ impl CowWorkspaceManager {
         pid: Pid,
         policy: CloneFallbackPolicy,
     ) -> Result<ArenaInput> {
-        let instance = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .instance_dir
-            .clone();
-        let dir = tempfile::Builder::new()
-            .prefix("arena-")
-            .tempdir_in(instance)?;
-        ensure!(
-            host.symlink_metadata()?.is_dir()
-                && !dir.path().canonicalize()?.starts_with(host.canonicalize()?),
-            "invalid arena source"
-        );
-        let input = ArenaInput {
-            git_head: clone::git_head(&host)?,
+        let record = self.prepare_workspace(
+            &host,
+            CreateWorkspaceOptions {
+                fallback_policy: policy,
+                ..Default::default()
+            },
+            None,
+        )?;
+        Ok(ArenaInput {
             host,
             grant,
             pid,
-            dir,
-        };
-        clone::freeze(&input.host, &input.tree(), policy)?;
-        Ok(input)
+            record,
+        })
     }
 
     pub(super) fn parent_input(

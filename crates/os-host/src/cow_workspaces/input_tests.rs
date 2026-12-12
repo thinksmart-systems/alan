@@ -144,12 +144,14 @@ async fn scoped_input_survives_host_edits_and_rechecks_grant() {
         assert!(branch.create_workspace(&nested).await.is_err());
         drop(input);
         let instance = manager.state.lock().unwrap().instance_dir.clone();
-        assert!(!fs::read_dir(instance).unwrap().any(|e| {
-            e.unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("arena-")
-        }));
+        assert_eq!(
+            fs::read_dir(instance)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .count(),
+            2
+        );
         manager
             .flush_all_on_exit(Some(&service), None, "test")
             .unwrap();
@@ -172,4 +174,45 @@ async fn nested_fork_requires_current_source_authority() {
     port.set_default_host_root(Some(temp.path().to_path_buf()));
     assert!(port.create_workspace(&fork).await.is_err());
     assert_eq!(manager.active_count(), 1);
+}
+
+#[test]
+fn arena_input_obeys_non_git_sibling_policy_and_cleans_up() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = temp.path().join("project");
+    fs::create_dir(&host).unwrap();
+    fs::write(host.join("file"), "snapshot").unwrap();
+    let store = SystemStorePaths::from_root(&temp.path().join("store")).unwrap();
+    let policy = CloneFallbackPolicy::ForceCrossVolumeFallback;
+    let config = CowWorkspaceConfig::new(store.clone(), "strict").unwrap();
+    let strict = CowWorkspaceManager::new(config).unwrap().0;
+    assert!(
+        strict
+            .pin_input(host.clone(), "grant".into(), Pid(1), policy)
+            .is_err()
+    );
+    assert!(!temp.path().join(".alan-cow-workspaces").exists());
+    #[cfg(target_os = "macos")]
+    {
+        let mut config = CowWorkspaceConfig::new(store, "enabled").unwrap();
+        config.allow_sibling_project_volume_staging = true;
+        let manager = CowWorkspaceManager::new(config).unwrap().0;
+        let input = manager
+            .pin_input(host.clone(), "grant".into(), Pid(1), policy)
+            .unwrap();
+        assert_eq!(manager.active_count(), 0);
+        let tree = input.record.tree_path.clone();
+        assert!(
+            tree.canonicalize().unwrap().starts_with(
+                temp.path()
+                    .join(".alan-cow-workspaces")
+                    .canonicalize()
+                    .unwrap()
+            )
+        );
+        fs::write(host.join("file"), "later").unwrap();
+        assert_eq!(fs::read(tree.join("file")).unwrap(), b"snapshot");
+        drop(input);
+        assert!(!tree.parent().unwrap().exists());
+    }
 }

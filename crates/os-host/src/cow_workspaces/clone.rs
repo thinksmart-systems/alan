@@ -53,7 +53,6 @@ pub(crate) fn materialize_clone(
     workspace_dir: &Path,
     workspace_id: &str,
     fallback_policy: CloneFallbackPolicy,
-    pinned_head: Option<&str>,
 ) -> std::result::Result<MaterializedClone, CowWorkspaceError> {
     let source_is_git = is_git_repo_root(canonical_host_root);
     let tree_path = workspace_dir.join("tree");
@@ -108,7 +107,7 @@ pub(crate) fn materialize_clone(
 
     // Fallback path: git worktree (deterministic) or sibling project-volume staging for non-Git.
     if source_is_git {
-        create_git_worktree(canonical_host_root, &tree_path, pinned_head)?;
+        create_git_worktree(canonical_host_root, &tree_path, source)?;
         if let Err(err) = populate_worktree(source, &tree_path) {
             let _ = remove_cloned_tree(
                 canonical_host_root,
@@ -188,37 +187,27 @@ pub(crate) fn remove_cloned_tree(
     Ok(())
 }
 
-pub(super) fn git_head(host_root: &Path) -> Result<Option<String>> {
-    if !is_git_repo_root(host_root) {
-        return Ok(None);
-    }
-    let head_check = Command::new("git")
-        .arg("-C")
-        .arg(host_root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()?;
-    Ok(head_check.status.success().then(|| {
-        String::from_utf8_lossy(&head_check.stdout)
-            .trim()
-            .to_owned()
-    }))
-}
-
 fn create_git_worktree(
     host_root: &Path,
     tree_path: &Path,
-    pinned_head: Option<&str>,
+    source: &Path,
 ) -> std::result::Result<(), CowWorkspaceError> {
-    let head = match pinned_head {
-        Some(head) => head.to_owned(),
-        None => git_head(host_root)?.ok_or(CowWorkspaceError::UnbornGitHead)?,
-    };
+    // An arena or nested branch may have an older HEAD than the live Host.
+    let head_check = Command::new("git")
+        .arg("-C")
+        .arg(source)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()?;
+    if !head_check.status.success() {
+        return Err(CowWorkspaceError::UnbornGitHead);
+    }
+    let head = String::from_utf8_lossy(&head_check.stdout);
     let output = Command::new("git")
         .arg("-C")
         .arg(host_root)
         .args(["worktree", "add", "--detach", "--no-checkout"])
         .arg(tree_path)
-        .arg(head)
+        .arg(head.trim())
         .output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -437,18 +426,4 @@ fn copy_input(source: &Path, tree: &Path, root: bool) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(super) fn freeze(source: &Path, dest: &Path, policy: CloneFallbackPolicy) -> Result<()> {
-    if policy != CloneFallbackPolicy::ForceCrossVolumeFallback
-        && matches!(native_cow_clone(source, dest)?, NativeCloneOutcome::Cloned)
-    {
-        return Ok(());
-    }
-    anyhow::ensure!(
-        policy != CloneFallbackPolicy::RequireNativeCow && is_git_repo_root(source),
-        "cannot freeze workspace on this volume"
-    );
-    fs::create_dir(dest)?;
-    copy_input(source, dest, true)
 }

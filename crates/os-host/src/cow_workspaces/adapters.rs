@@ -155,16 +155,13 @@ impl BranchWorkspacePort for CowBranchWorkspaceAdapter {
         let manager = self.manager.clone();
         let fallback_policy = self.fallback_policy;
         let summary = tokio::task::spawn_blocking(move || {
-            let source = parent.as_ref().map_or(&host_root, |p| &p.tree_path);
             manager.create_from(
                 &host_root,
-                source,
                 CreateWorkspaceOptions {
                     fallback_policy,
                     ..Default::default()
                 },
                 parent.as_ref(),
-                None,
             )
         })
         .await
@@ -345,13 +342,11 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
         let summary = tokio::task::spawn_blocking(move || {
             manager.create_from(
                 &host_root,
-                &input.tree(),
                 CreateWorkspaceOptions {
                     fallback_policy,
                     ..Default::default()
                 },
-                None,
-                input.git_head.as_deref(),
+                Some(&input.record),
             )
         })
         .await

@@ -239,17 +239,45 @@ impl CowWorkspaceManager {
         host_root: &Path,
         options: CreateWorkspaceOptions,
     ) -> std::result::Result<CowWorkspaceSummary, CowWorkspaceError> {
-        self.create_from(host_root, host_root, options, None, None)
+        self.create_from(host_root, options, None)
     }
 
     fn create_from(
         &self,
         host_root: &Path,
-        source: &Path,
         options: CreateWorkspaceOptions,
         parent: Option<&WorkspaceRecord>,
-        git_head: Option<&str>,
     ) -> std::result::Result<CowWorkspaceSummary, CowWorkspaceError> {
+        let record = self.prepare_workspace(host_root, options, parent)?;
+        let summary = record.summary();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let max = guard.config.max_active_cow_workspaces;
+        if guard.workspaces.len() >= max {
+            drop(guard);
+            let _ = remove_cloned_tree(
+                &record.host_root,
+                &record.tree_path,
+                record.backing_kind,
+                record.sibling_root.as_deref(),
+            );
+            let _ = fs::remove_dir_all(&record.workspace_dir);
+            return Err(CowWorkspaceError::ActiveCapacityReached { active: max, max });
+        }
+        guard
+            .workspaces
+            .insert(record.workspace_ref.clone(), record);
+        Ok(summary)
+    }
+
+    // Private arena inputs use the same backing, baseline and orphan metadata
+    // as writable candidates but are never registered or projected.
+    fn prepare_workspace(
+        &self,
+        host_root: &Path,
+        options: CreateWorkspaceOptions,
+        parent: Option<&WorkspaceRecord>,
+    ) -> std::result::Result<WorkspaceRecord, CowWorkspaceError> {
+        let source = parent.map_or(host_root, |p| p.tree_path.as_path());
         let (config, instance_dir) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard.workspaces.len();
@@ -285,7 +313,6 @@ impl CowWorkspaceManager {
             &workspace_dir,
             &workspace_id,
             options.fallback_policy,
-            git_head,
         ) {
             Ok(m) => m,
             Err(err) => {
@@ -350,7 +377,7 @@ impl CowWorkspaceManager {
         let created_at_ms = now_ms();
         let record = WorkspaceRecord {
             delivering: false,
-            workspace_ref: workspace_ref.clone(),
+            workspace_ref,
             backing_kind: materialized.backing_kind,
             host_root: canonical_host_root,
             workspace_dir: workspace_dir.clone(),
@@ -377,24 +404,7 @@ impl CowWorkspaceManager {
             return Err(CowWorkspaceError::Other(err));
         }
 
-        let summary = record.summary();
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.workspaces.len() >= guard.config.max_active_cow_workspaces {
-            drop(guard);
-            let _ = remove_cloned_tree(
-                &record.host_root,
-                &record.tree_path,
-                record.backing_kind,
-                record.sibling_root.as_deref(),
-            );
-            let _ = fs::remove_dir_all(&workspace_dir);
-            return Err(CowWorkspaceError::ActiveCapacityReached {
-                active: config.max_active_cow_workspaces,
-                max: config.max_active_cow_workspaces,
-            });
-        }
-        guard.workspaces.insert(workspace_ref, record);
-        Ok(summary)
+        Ok(record)
     }
 
     /// Produce an opaque [`HostMountExport`] pinned strictly to the CoW clone directory.
