@@ -18,6 +18,6 @@
 
 ## 4. Delivery
 
-- [ ] 4.1 Pass strict OpenSpec validation and applicable local verification for each slice.
-- [ ] 4.2 Complete CI, current-head Codex review, thread resolution and squash merges.
-- [ ] 4.3 Sync merged requirements into canonical specs and archive after implementation lands.
+- [x] 4.1 Pass strict OpenSpec validation and applicable local verification for each slice.
+- [x] 4.2 Complete CI, current-head Codex review, thread resolution and squash merges.
+- [x] 4.3 Sync merged requirements into canonical specs and archive after implementation lands.
