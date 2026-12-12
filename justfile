@@ -61,11 +61,15 @@ formal-check:
     #!/usr/bin/env bash
     set -euo pipefail
     if ! command -v quint >/dev/null 2>&1; then
-        printf 'error: quint is not installed (install via: npm install -g @informalsystems/quint)\n' >&2
+        printf 'error: quint is not installed (install via: npm install -g @informalsystems/quint@0.35.0)\n' >&2
         exit 1
     fi
     quint typecheck formal/mountfs_lifecycle.qnt
-    quint run --invariant=safetyInv --max-steps=50 formal/mountfs_lifecycle.qnt
+    quint run --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/mountfs_lifecycle.qnt
+
+# Check standalone fuzz targets compile
+fuzz-check:
+    cargo check --manifest-path fuzz/Cargo.toml
 
 # Audit unused Rust dependencies via cargo-machete
 unused-deps:

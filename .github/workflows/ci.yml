@@ -18,76 +18,142 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  quality:
-    name: Repository Quality Gate
+  changes:
+    name: Detect Changed Paths
     runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      gui: ${{ steps.filter.outputs.gui }}
+      formal: ${{ steps.filter.outputs.formal }}
+      openspec: ${{ steps.filter.outputs.openspec }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Install Rust toolchain
+      - name: Classify changed paths
+        id: filter
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            printf 'rust=true\ngui=true\nformal=true\nopenspec=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")"
+          match() {
+            if printf '%s\n' "$changed" | grep -Eq "$1"; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+          {
+            echo "rust=$(match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|crates/|fuzz/|scripts/|\.github/workflows/ci\.yml)')"
+            echo "gui=$(match '^(apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
+            echo "formal=$(match '^(formal/|\.github/workflows/ci\.yml)')"
+            echo "openspec=$(match '^(openspec/|scripts/.*openspec|\.github/workflows/ci\.yml)')"
+          } >> "$GITHUB_OUTPUT"
+
+  quality:
+    name: Repository Quality Gate
+    needs: [changes]
+    runs-on: ubuntu-latest
+    steps:
+      - if: needs.changes.outputs.rust == 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - if: needs.changes.outputs.rust == 'true'
+        name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
         with:
           components: clippy, rustfmt
 
-      - name: Install repository quality tools
+      - if: needs.changes.outputs.rust == 'true'
+        name: Install repository quality tools
         run: |
           sudo apt-get update
           sudo apt-get install --yes ripgrep
           npm install --global @fission-ai/openspec@2.2.0
 
-      - name: Install just and cargo-machete
+      - if: needs.changes.outputs.rust == 'true'
+        name: Install just and cargo-machete
         uses: taiki-e/install-action@v2
         with:
           tool: just,cargo-machete
 
-      - name: Cache Cargo dependencies
+      - if: needs.changes.outputs.rust == 'true'
+        name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
           workspaces: ". -> target/quality-gate"
 
-      - name: Audit unused Rust dependencies
+      - if: needs.changes.outputs.rust == 'true'
+        name: Audit unused Rust dependencies
         run: just unused-deps
 
-      - name: Run canonical quality gate
+      - if: needs.changes.outputs.rust == 'true'
+        name: Check standalone fuzz targets compile
+        run: just fuzz-check
+
+      - if: needs.changes.outputs.rust == 'true'
+        name: Run canonical quality gate
         run: ./scripts/check-quality.sh
         env:
           ALAN_QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
 
+      - if: needs.changes.outputs.rust != 'true'
+        name: Skip Rust quality gate on non-Rust PR
+        run: echo "No Rust/script changes; skipping Repository Quality Gate."
+
   rust-quality-macos:
     name: Rust Quality (macos-latest)
+    needs: [changes]
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
+      - if: needs.changes.outputs.rust == 'true'
+        uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
+      - if: needs.changes.outputs.rust == 'true'
+        name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
         with:
           components: clippy, rustfmt
 
-      - name: Cache Cargo dependencies
+      - if: needs.changes.outputs.rust == 'true'
+        name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
 
-      - name: Run macOS Rust quality checks
+      - if: needs.changes.outputs.rust == 'true'
+        name: Run macOS Rust quality checks
         run: ./scripts/check-rust-quality.sh
+
+      - if: needs.changes.outputs.rust != 'true'
+        name: Skip macOS Rust quality on non-Rust PR
+        run: echo "No Rust/script changes; skipping macOS Rust quality."
 
   alan-gui-macos:
     name: Alan GUI Check (macos-latest)
+    needs: [changes]
+    if: needs.changes.outputs.gui == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          components: clippy
 
       - name: Setup NSH
         uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
         with:
           version: "0.9.0"
+          cache: "true"
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -95,11 +161,15 @@ jobs:
           cache-bin: false
           workspaces: "apps/alan-gui -> apps/alan-gui/target"
 
-      - name: Check apps/alan-gui
-        run: cargo check --manifest-path apps/alan-gui/Cargo.toml --locked
+      - name: Clippy and test apps/alan-gui
+        run: |
+          cargo clippy --manifest-path apps/alan-gui/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path apps/alan-gui/Cargo.toml --locked
 
   formal-check:
     name: Quint Formal Check
+    needs: [changes]
+    if: needs.changes.outputs.formal == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -108,13 +178,17 @@ jobs:
         uses: taiki-e/install-action@just
 
       - name: Install Quint
-        run: npm install --global @informalsystems/quint
+        run: npm install --global @informalsystems/quint@0.35.0
 
       - name: Run Quint formal verification
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: just formal-check
 
   openspec:
     name: OpenSpec Current Surfaces
+    needs: [changes]
+    if: needs.changes.outputs.openspec == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -131,44 +205,59 @@ jobs:
 
   test:
     name: Test Suite
+    needs: [changes]
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v7
+      - if: needs.changes.outputs.rust == 'true'
+        uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
+      - if: needs.changes.outputs.rust == 'true'
+        name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
 
-      - name: Install cargo-nextest
+      - if: needs.changes.outputs.rust == 'true'
+        name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
-      - name: Cache Cargo dependencies
+      - if: needs.changes.outputs.rust == 'true'
+        name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
 
-      - name: Build
+      - if: needs.changes.outputs.rust == 'true'
+        name: Build
         run: cargo build --locked --workspace --all-targets
 
-      - name: Run tests
+      - if: needs.changes.outputs.rust == 'true'
+        name: Run tests
         run: cargo nextest run --locked --workspace --all-targets
 
-      - name: Run mount-table lock discipline tests
+      - if: needs.changes.outputs.rust == 'true'
+        name: Run mount-table lock discipline tests
         env:
           RUSTFLAGS: --cfg tokio_unstable
         run: cargo test --locked -p alan-kernel --lib mountfs::lock_discipline_tests -- --nocapture
 
-      - name: Install migration process probe tools
-        if: runner.os == 'Linux'
+      - if: needs.changes.outputs.rust == 'true' && runner.os == 'Linux'
+        name: Install migration process probe tools
         run: sudo apt-get update && sudo apt-get install --yes lsof
 
-      - name: Verify explicit migration with real process consumers
-        run: cargo test -p alan --test installation_migration_process_test -- --ignored --test-threads=1
+      - if: needs.changes.outputs.rust == 'true'
+        name: Verify explicit migration with real process consumers
+        run: cargo test --locked -p alan --test installation_migration_process_test -- --ignored --test-threads=1
+
+      - if: needs.changes.outputs.rust != 'true'
+        name: Skip test suite on non-Rust PR
+        run: echo "No Rust/script changes; skipping Test Suite."
 
   harness-autonomy:
     name: Harness Autonomy (Blocking)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -186,6 +275,8 @@ jobs:
 
   self-eval:
     name: Self-Eval Profile Gate
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -206,6 +297,8 @@ jobs:
 
   harness-coding-reference:
     name: Harness Coding Reference (Blocking)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -223,6 +316,8 @@ jobs:
 
   harness-compaction:
     name: Harness Compaction (Blocking)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -240,6 +335,8 @@ jobs:
 
   coverage:
     name: Code Coverage
+    needs: [changes]
+    if: github.event_name == 'push' && needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -260,7 +357,7 @@ jobs:
         env:
           CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov-target
         run: |
-          python3 scripts/build_artifacts.py run --target-dir target/llvm-cov-target -- cargo llvm-cov --workspace --lcov --output-path lcov.info
+          python3 scripts/build_artifacts.py run --target-dir target/llvm-cov-target -- cargo llvm-cov --locked --workspace --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
@@ -271,6 +368,8 @@ jobs:
 
   build:
     name: Build Release
+    needs: [changes]
+    if: github.event_name == 'push' && needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:

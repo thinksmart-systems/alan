@@ -206,4 +206,8 @@ printf '#!/usr/bin/env bash\necho "%s/.%s"\n' '$HOME' 'alan' > "$boundary_legacy
 expect_fail "host-source-boundaries legacy home" "legacy Alan home is still used" \
     bash "$boundary_legacy_home/scripts/check-host-source-boundaries.sh"
 
+expect_pass "source-size all-zero base ref fallback" \
+    env ALAN_QUALITY_BASE_REF="0000000000000000000000000000000000000000" \
+    bash "$repo_root/scripts/check-rust-source-size.sh"
+
 printf 'Governance script self-tests passed.\n'

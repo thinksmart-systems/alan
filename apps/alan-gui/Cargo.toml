@@ -27,3 +27,10 @@ tokio = { version = "1.52", features = ["rt-multi-thread", "net", "io-util", "ti
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos = { version = "=0.9.0", default-features = false }
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+unwrap_used = "deny"

@@ -7,7 +7,7 @@
 //! snapshot-bearing `ctl exec` is policy-gated, and all activity is observable
 //! through a retained blocking-read event stream.
 
-#![deny(clippy::unwrap_used)]
+#![deny(unsafe_code, clippy::unwrap_used)]
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};

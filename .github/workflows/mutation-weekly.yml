@@ -47,19 +47,19 @@ jobs:
           set -euo pipefail
           if [ -n "$MUTATE_FILE" ]; then
             cargo mutants \
-              --locked \
               --file "$MUTATE_FILE" \
               --timeout 120 \
               --no-shuffle \
-              --output mutants.out
+              --output mutants.out \
+              -- --locked
           else
             cargo mutants \
-              --locked \
               --file crates/hostfs/src/policy.rs \
               --file crates/kernel/src/namespace.rs \
               --timeout 120 \
               --no-shuffle \
-              --output mutants.out
+              --output mutants.out \
+              -- --locked
           fi
 
       - name: Upload mutation testing report
