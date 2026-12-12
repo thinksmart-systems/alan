@@ -82,8 +82,12 @@ pub(super) fn rebase(items: &mut [RolloutItem], process_path: &str) -> Result<()
                     .context("retention Action ID")?
             );
             if let Some(path) = paths.get(&old_path) {
+                let rebased_action_id = path
+                    .rsplit('/')
+                    .nth(1)
+                    .context("rebased action evidence path missing action ID segment")?;
                 event.payload["agent_path"] = Value::String(agent_path.clone());
-                event.payload["action_id"] = Value::String(path.rsplit('/').nth(1).unwrap().into());
+                event.payload["action_id"] = Value::String(rebased_action_id.into());
             }
         }
         if let RolloutItem::Message(record) = item

@@ -219,7 +219,7 @@ fn test_load_from_rollout_prefers_rich_message_payload_when_available() {
                 reasoning_effort: None,
             }),
             RolloutItem::Message(MessageRecord {
-                role: "assistant".to_string(),
+                role: RolloutMessageRole::Assistant,
                 content: Some("final answer".to_string()),
                 tool_name: None,
                 message: Some(Message::Assistant {
@@ -283,7 +283,7 @@ fn test_load_from_rollout_recovers_complete_records_before_torn_tail() {
                 reasoning_effort: None,
             }),
             RolloutItem::Message(MessageRecord {
-                role: "user".to_string(),
+                role: RolloutMessageRole::User,
                 content: Some("survives crash".to_string()),
                 tool_name: None,
                 message: Some(Message::user("survives crash")),
@@ -329,7 +329,7 @@ fn test_load_from_rollout_does_not_count_runtime_confirmation_control_messages_a
             reasoning_effort: None,
             }),
             RolloutItem::Message(MessageRecord {
-                role: "user".to_string(),
+                role: RolloutMessageRole::User,
                 content: Some("run task".to_string()),
                 tool_name: None,
                 message: Some(Message::User {
@@ -338,7 +338,7 @@ fn test_load_from_rollout_does_not_count_runtime_confirmation_control_messages_a
                 timestamp: "2026-01-29T14:30:53Z".to_string(),
             }),
             RolloutItem::Message(MessageRecord {
-                role: "user".to_string(),
+                role: RolloutMessageRole::User,
                 content: Some(
                     "{\"checkpoint_id\":\"tool_escalation_call-1\",\"checkpoint_type\":\"tool_escalation\",\"choice\":\"approve\"}".to_string(),
                 ),
@@ -366,14 +366,14 @@ fn test_load_from_rollout_does_not_count_runtime_confirmation_control_messages_a
                 timestamp: "2026-01-29T14:30:54Z".to_string(),
             }),
             RolloutItem::Message(MessageRecord {
-                role: "user".to_string(),
+                role: RolloutMessageRole::User,
                 content: Some("next task".to_string()),
                 tool_name: None,
                 message: Some(Message::user("next task")),
                 timestamp: "2026-01-29T14:30:55Z".to_string(),
             }),
             RolloutItem::Message(MessageRecord {
-                role: "user".to_string(),
+                role: RolloutMessageRole::User,
                 content: Some(
                     "{\"checkpoint_id\":\"effect_replay_call-2\",\"checkpoint_type\":\"effect_replay_confirmation\",\"choice\":\"reject\",\"__alan_internal_control\":{\"kind\":\"effect_replay_confirmation\",\"version\":1,\"source\":\"runtime/submission_handlers\"}}"
                         .to_string(),
@@ -455,7 +455,7 @@ fn test_load_from_rollout_excludes_current_runtime_control_from_turn_ordinal() {
                 reasoning_effort: None,
             }),
             RolloutItem::Message(MessageRecord {
-                role: "user".to_string(),
+                role: RolloutMessageRole::User,
                 content: Some(
                     "{\"checkpoint_id\":\"tool_escalation_call-11\",\"checkpoint_type\":\"tool_escalation\",\"choice\":\"approve\",\"__alan_internal_control\":{\"kind\":\"tool_escalation_confirmation\",\"version\":1,\"source\":\"runtime/submission_handlers\"}}"
                         .to_string(),
@@ -517,7 +517,7 @@ fn test_load_from_rollout_counts_user_payloads_without_internal_control_marker()
                 reasoning_effort: None,
             }),
             RolloutItem::Message(MessageRecord {
-                role: "user".to_string(),
+                role: RolloutMessageRole::User,
                 content: Some(
                     "{\"checkpoint_id\":\"custom-id\",\"checkpoint_type\":\"tool_escalation\",\"choice\":\"approve\"}"
                         .to_string(),
@@ -533,7 +533,7 @@ fn test_load_from_rollout_counts_user_payloads_without_internal_control_marker()
                 timestamp: "2026-01-29T14:30:53Z".to_string(),
             }),
             RolloutItem::Message(MessageRecord {
-                role: "user".to_string(),
+                role: RolloutMessageRole::User,
                 content: Some(
                     "{\"checkpoint_id\":\"manual-id\",\"checkpoint_type\":\"tool_escalation\",\"choice\":\"reject\"}"
                         .to_string(),
@@ -594,21 +594,21 @@ fn test_load_from_rollout_preserves_turn_ordinal_across_repeated_recovery() {
                 reasoning_effort: None,
             }),
             RolloutItem::Message(MessageRecord {
-                role: "user".to_string(),
+                role: RolloutMessageRole::User,
                 content: Some("task one".to_string()),
                 tool_name: None,
                 message: Some(Message::user("task one")),
                 timestamp: "2026-01-29T14:30:53Z".to_string(),
             }),
             RolloutItem::Message(MessageRecord {
-                role: "assistant".to_string(),
+                role: RolloutMessageRole::Assistant,
                 content: Some("ack".to_string()),
                 tool_name: None,
                 message: Some(Message::assistant("ack")),
                 timestamp: "2026-01-29T14:30:54Z".to_string(),
             }),
             RolloutItem::Message(MessageRecord {
-                role: "user".to_string(),
+                role: RolloutMessageRole::User,
                 content: Some("task two".to_string()),
                 tool_name: None,
                 message: Some(Message::user("task two")),
@@ -687,7 +687,7 @@ fn test_load_from_rollout_preserves_turn_ordinal_floor_from_effect_keys_after_co
                 timestamp: "2026-01-29T14:31:00Z".to_string(),
             }),
             RolloutItem::Message(MessageRecord {
-                role: "user".to_string(),
+                role: RolloutMessageRole::User,
                 content: Some("latest visible turn".to_string()),
                 tool_name: None,
                 message: Some(Message::user("latest visible turn")),

@@ -51,12 +51,18 @@ fn resolve_lookup(
         if authoritative && mount.is_none() {
             continue;
         }
-        let namespace_root = mount.map_or(candidate.parent().unwrap(), |m| &m.namespace_path);
+        let Some(candidate_parent) = candidate.parent() else {
+            continue;
+        };
+        let namespace_root = mount.map_or(candidate_parent, |m| &m.namespace_path);
         let root = canonicalize_existing_host_path(mount.map_or(namespace_root, |m| &m.host_path));
         if mount.is_none() && root != namespace_root {
             return Err("Rust provider directory alias needs an explicit projection".into());
         }
-        let source = root.join(candidate.strip_prefix(namespace_root).unwrap());
+        let Ok(relative) = candidate.strip_prefix(namespace_root) else {
+            continue;
+        };
+        let source = root.join(relative);
         let metadata = match std::fs::metadata(&source) {
             Ok(metadata) => metadata,
             Err(error)
@@ -101,7 +107,7 @@ fn resolve_lookup(
                 Path::new("/etc"),
             ];
             let native_system_alias = [Path::new("/usr/bin"), Path::new("/bin")]
-                .contains(&candidate.parent().unwrap())
+                .contains(&candidate_parent)
                 && canonical.starts_with("/usr")
                 && projections
                     .iter()

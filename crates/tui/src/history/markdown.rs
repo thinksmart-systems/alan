@@ -338,17 +338,17 @@ fn inline(text: &str, atoms: &[Atom], style: Style, theme: Theme, output: &mut V
     let mut index = 0;
     while byte < text.len() {
         let rest = &text[byte..];
-        if rest.starts_with('\\') && rest.len() > 1 {
-            let next = rest[1..].chars().next().unwrap();
-            if next.is_ascii_punctuation() {
-                output.push(Atom {
-                    style,
-                    ..atoms[index + 1].clone()
-                });
-                byte += 1 + next.len_utf8();
-                index += 2;
-                continue;
-            }
+        if rest.starts_with('\\')
+            && let Some(next) = rest[1..].chars().next()
+            && next.is_ascii_punctuation()
+        {
+            output.push(Atom {
+                style,
+                ..atoms[index + 1].clone()
+            });
+            byte += 1 + next.len_utf8();
+            index += 2;
+            continue;
         }
         if rest.starts_with('[')
             && let Some((label, url, total_bytes)) = parse_markdown_link(rest)

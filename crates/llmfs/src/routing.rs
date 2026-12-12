@@ -233,14 +233,14 @@ impl CooldownTable {
 
     /// Forget the local cooldown when the account leaves this registry.
     pub(crate) fn clear(&self, account: &str) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::lock_unpoisoned(&self.state);
         state.pending.recorded.remove(account);
         state.entries.remove(account).is_some()
     }
 
     /// Capture the explicit clear even when the live table has no entry for the account.
     pub(crate) fn clear_explicitly(&self, account: &str) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::lock_unpoisoned(&self.state);
         state.entries.remove(account);
         state.pending.recorded.remove(account);
         state
@@ -251,7 +251,7 @@ impl CooldownTable {
     }
 
     pub(crate) fn take_changes(&self) -> CooldownChanges {
-        std::mem::take(&mut self.state.lock().unwrap().pending)
+        std::mem::take(&mut crate::lock_unpoisoned(&self.state).pending)
     }
 
     /// Snapshot of active cooldowns, sorted by account.
@@ -322,14 +322,8 @@ impl AffinityTable {
     }
 
     pub(crate) fn clear_account(&self, account: &str) {
-        self.sticky
-            .lock()
-            .unwrap()
-            .retain(|_, value| value != account);
-        self.pins
-            .lock()
-            .unwrap()
-            .retain(|_, value| value != account);
+        crate::lock_unpoisoned(&self.sticky).retain(|_, value| value != account);
+        crate::lock_unpoisoned(&self.pins).retain(|_, value| value != account);
     }
 
     /// Clear sticky affinity (and any pin) for a pool.

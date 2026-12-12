@@ -20,11 +20,19 @@
 //! Accounts and pools are duck-typed: both expose the identical callable layout,
 //! so a consumer never branches on whether a bound endpoint is one or the other.
 
+#![deny(clippy::unwrap_used, clippy::print_stdout, clippy::print_stderr)]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use alan_ap::{ErrorCode, Fid, OpenMode, Qid, Stream};
 use alan_llm::{CalibrationKind, LlmProvider, ProviderModel, ReasoningEffort};
+
+pub(crate) fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 mod accounts;
 pub use accounts::{sanitized_base_url, validate_base_url};
@@ -181,7 +189,7 @@ impl State {
             | Node::CallableMeter(Callable::Pool(_)) => {
                 let bytes =
                     projection::computed_bytes(self, shared, node, None, 0).unwrap_or_default();
-                let mut versions = self.projection_versions.lock().unwrap();
+                let mut versions = lock_unpoisoned(&self.projection_versions);
                 let entry = versions
                     .entry(key.clone())
                     .or_insert_with(|| (Vec::new(), self.listing_version));
@@ -292,7 +300,7 @@ impl LlmFs {
     /// Share the routing registry with a separate mount's operation namespace.
     pub fn operation_view(&self) -> Self {
         let view_id = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock_unpoisoned(&self.state);
             let view_id = state.next_view;
             state.next_view = state
                 .next_view
@@ -460,7 +468,7 @@ impl LlmFs {
     pub fn register_connection_alias(&self, alias: &str, target: &str) -> Result<(), ErrorCode> {
         let connection = self.shared.legacy(target).ok_or(ErrorCode::NotFound)?;
         self.shared.insert_legacy(alias, connection);
-        self.state.lock().unwrap().listing_version += 1;
+        lock_unpoisoned(&self.state).listing_version += 1;
         Ok(())
     }
 
@@ -496,7 +504,7 @@ impl LlmFs {
         }
         let key = Callable::Connection(name.to_string()).key();
         let active = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock_unpoisoned(&self.state);
             let mut terminal = Vec::new();
             let mut active = Vec::new();
             for (id, generation) in &state.gens {
@@ -519,7 +527,7 @@ impl LlmFs {
             let _ = abort_generation(generation).await;
         }
         if !active.is_empty() {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock_unpoisoned(&self.state);
             for (id, _) in active {
                 state.gens.remove(&id);
             }
@@ -548,7 +556,7 @@ impl LlmFs {
                 provider,
             )),
         );
-        self.state.lock().unwrap().listing_version += 1;
+        lock_unpoisoned(&self.state).listing_version += 1;
     }
 
     /// Register (or replace) an account and its per-model callable Connections.
@@ -582,7 +590,7 @@ impl LlmFs {
                 )),
             );
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         if self.shared.remove_account(account) {
             retire_operations(&mut state, |generation| generation.uses_account(account));
         }
@@ -593,7 +601,7 @@ impl LlmFs {
     /// Add or replace a discovered model on an existing account while preserving
     /// live routing state when the registered driver already matches.
     pub fn add_account_model(&self, account: &str, model: &str, provider: Box<dyn LlmProvider>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         let Some(account) = self.shared.account(account) else {
             return;
         };
@@ -620,7 +628,7 @@ impl LlmFs {
 
     /// Register (or replace) a routing pool.
     pub fn register_pool(&self, name: &str, rules: routing::PoolRules) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         if self.shared.remove_pool(name) {
             retire_operations(&mut state, |generation| {
                 generation.pool_name().as_deref() == Some(name)
@@ -645,7 +653,7 @@ impl LlmFs {
 
     /// Reconcile saved affinity for candidates still present in the pool.
     pub fn restore_pool_affinity(&self, name: &str, pin: Option<&str>, sticky: Option<&str>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         let Some(pool) = self.shared.pool(name) else {
             return;
         };
@@ -671,7 +679,7 @@ impl LlmFs {
 
     /// Remove an account and its callables.
     pub fn unregister_account(&self, account: &str) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         let removed = self.shared.remove_account(account);
         if removed {
             retire_operations(&mut state, |generation| generation.uses_account(account));
@@ -682,7 +690,7 @@ impl LlmFs {
 
     /// Remove a pool.
     pub fn unregister_pool(&self, pool: &str) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         let removed = self.shared.remove_pool(pool);
         if removed {
             retire_operations(&mut state, |generation| {
@@ -717,7 +725,7 @@ impl LlmFs {
         capacity: usize,
     ) -> tokio::sync::mpsc::Receiver<RuntimeCommand> {
         let (tx, rx) = tokio::sync::mpsc::channel(capacity);
-        *self.shared.commands.lock().unwrap() = Some(tx);
+        *lock_unpoisoned(&self.shared.commands) = Some(tx);
         rx
     }
 
@@ -771,7 +779,7 @@ enum Len {
 
 impl Drop for LlmFs {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         state.fids.retain(|(view, _), _| *view != self.view_id);
         state.next_gen.remove(&self.view_id);
         retire_operations(&mut state, |operation| operation.view_id == self.view_id);

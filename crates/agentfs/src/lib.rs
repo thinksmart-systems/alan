@@ -31,6 +31,8 @@
 //! servers: it derives visible pids from `/proc` and forwards `/agent/<pid>` or
 //! `/agent/root` to the corresponding [`AgentFs`] backing tree.
 
+#![deny(clippy::unwrap_used, clippy::print_stdout, clippy::print_stderr)]
+
 mod actor_view;
 mod conformance;
 mod machine_projection;

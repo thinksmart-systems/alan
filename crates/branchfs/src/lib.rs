@@ -7,6 +7,8 @@
 //! clone creation, immediate losing-clone discard, and exit `.patch` flush
 //! through the host-agnostic [`BranchWorkspacePort`].
 
+#![deny(clippy::unwrap_used)]
+
 mod state;
 pub mod workspace;
 

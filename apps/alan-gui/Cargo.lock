@@ -51,7 +51,6 @@ dependencies = [
  "nsh-core",
  "nsh-platform-macos",
  "nsh-ui-agent",
- "nsh-ui-behaviors",
  "nsh-ui-nsh",
  "serde",
  "serde_json",

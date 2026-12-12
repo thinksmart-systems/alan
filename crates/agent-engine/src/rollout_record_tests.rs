@@ -28,7 +28,7 @@ fn test_rollout_item_serialization() {
 #[test]
 fn test_message_record_serialization() {
     let msg = MessageRecord {
-        role: "user".to_string(),
+        role: RolloutMessageRole::User,
         content: Some("Hello".to_string()),
         tool_name: None,
         message: None,
@@ -36,13 +36,33 @@ fn test_message_record_serialization() {
     };
 
     let json = serde_json::to_string(&msg).unwrap();
-    assert!(json.contains("user"));
+    assert!(json.contains("\"role\":\"user\""));
     assert!(json.contains("Hello"));
 
     let deserialized: MessageRecord = serde_json::from_str(&json).unwrap();
-    assert_eq!(deserialized.role, "user");
+    assert_eq!(deserialized.role, RolloutMessageRole::User);
     assert_eq!(deserialized.content, Some("Hello".to_string()));
     assert!(deserialized.message.is_none());
+}
+
+#[test]
+fn test_rollout_message_role_round_trip() {
+    for (wire, expected) in [
+        ("user", RolloutMessageRole::User),
+        ("assistant", RolloutMessageRole::Assistant),
+        ("tool", RolloutMessageRole::Tool),
+        ("system", RolloutMessageRole::System),
+        ("context", RolloutMessageRole::Context),
+        (
+            "legacy_custom",
+            RolloutMessageRole::Other("legacy_custom".to_string()),
+        ),
+    ] {
+        let json = format!("\"{wire}\"");
+        let parsed: RolloutMessageRole = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
 }
 
 #[test]
@@ -509,7 +529,7 @@ fn test_rollout_recorder_clone() {
 
     // Check that RolloutItem implements Clone
     let item = RolloutItem::Message(MessageRecord {
-        role: "user".to_string(),
+        role: RolloutMessageRole::User,
         content: Some("test".to_string()),
         tool_name: None,
         message: None,

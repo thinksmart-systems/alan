@@ -9,6 +9,8 @@
 //! The core is intentionally agnostic of hosting concerns and domain-specific
 //! behavior. Live generation, tools, and state flow through the agent namespace.
 
+#![deny(clippy::unwrap_used)]
+
 mod agent_definition;
 mod agent_machine;
 mod approval;
@@ -72,7 +74,7 @@ pub use request_controls::{
 };
 pub use rollout::{
     AgentMachineMeta, CheckpointRecord, EffectRecord, EffectStatus, EventRecord, MessageRecord,
-    RolloutItem, RolloutRecorder, ToolCallRecord, process_storage_key,
+    RolloutItem, RolloutMessageRole, RolloutRecorder, ToolCallRecord, process_storage_key,
 };
 pub use runtime::{
     AgentConfig, AgentProcessConfig, ArenaBakeoffResult, ArenaCandidateOutcome,

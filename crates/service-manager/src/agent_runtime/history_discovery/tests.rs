@@ -29,7 +29,7 @@ fn meta_line(rollout_id: &str, cwd: &str, started_at: &str) -> String {
 
 fn user_line(content: &str, timestamp: &str) -> String {
     serde_json::to_string(&RolloutItem::Message(MessageRecord {
-        role: "user".to_string(),
+        role: alan_agent_engine::RolloutMessageRole::User,
         content: Some(content.to_string()),
         tool_name: None,
         message: None,

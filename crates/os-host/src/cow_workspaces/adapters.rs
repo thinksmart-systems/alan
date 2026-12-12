@@ -66,13 +66,19 @@ impl CowBranchWorkspaceAdapter {
 
     /// Attach a default Host project root used when `ctl` forks without an explicit parent workspace.
     pub fn with_default_host_root(self, host_root: impl Into<PathBuf>) -> Self {
-        *self.default_host_root.lock().unwrap() = Some(host_root.into());
+        *self
+            .default_host_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(host_root.into());
         self
     }
 
     /// Configure a default `HostMountService` grant ID to resolve `host_root` on `fork`.
     pub fn with_default_source_grant(self, grant_id: impl Into<String>) -> Self {
-        *self.default_source_grant.lock().unwrap() = Some(grant_id.into());
+        *self
+            .default_source_grant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(grant_id.into());
         self
     }
 
@@ -89,12 +95,18 @@ impl CowBranchWorkspaceAdapter {
 
     /// Update the default `source_grant` ID used for `/mnt/branch` forks from `base`.
     pub fn set_default_source_grant(&self, grant_id: Option<String>) {
-        *self.default_source_grant.lock().unwrap() = grant_id;
+        *self
+            .default_source_grant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = grant_id;
     }
 
     /// Update the default Host project root used for `/mnt/branch` forks from `base`.
     pub fn set_default_host_root(&self, host_root: Option<PathBuf>) {
-        *self.default_host_root.lock().unwrap() = host_root;
+        *self
+            .default_host_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = host_root;
     }
 
     fn resolve_source_host_root(
@@ -111,7 +123,12 @@ impl CowBranchWorkspaceAdapter {
             });
         }
 
-        if let Some(grant_id) = self.default_source_grant.lock().unwrap().clone() {
+        if let Some(grant_id) = self
+            .default_source_grant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             let host_mount = self.host_mount.get().ok_or_else(|| {
                 BranchWorkspacePortError::rejected(
                     "HostMountService is not attached for resolving default source_grant",
@@ -121,7 +138,7 @@ impl CowBranchWorkspaceAdapter {
                 .map_err(BranchWorkspacePortError::rejected);
         }
 
-        self.default_host_root.lock().unwrap().clone().ok_or_else(|| {
+        self.default_host_root.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| {
             BranchWorkspacePortError::rejected(
                 "no source Host root or source_grant configured for /mnt/branch workspace creation",
             )
@@ -534,7 +551,7 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
         let ws_ref_str = summary.workspace_ref.as_str().to_string();
         self.source_grants
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(ws_ref_str.clone(), request.source_grant_id);
 
         Ok(IsolatedWorkspaceAllocation {
@@ -592,7 +609,7 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
         let source_grant_id = self
             .source_grants
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&allocation.workspace_ref)
             .cloned()
             .unwrap_or_default();
@@ -667,7 +684,10 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
 
     async fn discard_workspace(&self, workspace_ref: &str) -> Result<()> {
         let ws_ref = WorkspaceRef::parse(workspace_ref)?;
-        self.source_grants.lock().unwrap().remove(workspace_ref);
+        self.source_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(workspace_ref);
         let manager = self.manager.clone();
         let host_mount = self.host_mount.get().cloned();
         match tokio::task::spawn_blocking(move || {

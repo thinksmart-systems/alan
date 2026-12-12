@@ -863,7 +863,10 @@ async fn publish_action_record(
             .await
             .with_context(|| format!("create action through {clone_path}"))?;
     }
-    let id = pending.id.as_ref().unwrap();
+    let id = pending
+        .id
+        .as_ref()
+        .context("cloned action missing retained action id")?;
     let action_path = format!("{agent_path}/actions/{id}");
     if pending.status_attempted
         && pending.persisted

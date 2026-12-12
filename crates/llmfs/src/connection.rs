@@ -90,12 +90,12 @@ impl Connection {
     }
 
     pub(crate) fn set_live_models(&self, models: Option<Vec<ProviderModel>>) {
-        *self.live_models.lock().unwrap() = models;
+        *crate::lock_unpoisoned(&self.live_models) = models;
         self.models_version.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn live_models(&self) -> Option<Vec<ProviderModel>> {
-        self.live_models.lock().unwrap().clone()
+        crate::lock_unpoisoned(&self.live_models).clone()
     }
 
     pub(crate) fn models_version(&self) -> u32 {

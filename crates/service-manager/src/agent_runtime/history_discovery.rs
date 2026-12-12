@@ -14,7 +14,7 @@ use std::{
 
 use alan_agent_engine::{
     AgentMachineMeta, AgentRuntimeStoreBindings, EffectStatus, MessageRecord, RolloutItem,
-    redact_secret_tokens,
+    RolloutMessageRole, redact_secret_tokens,
 };
 use alan_ap::ErrorCode;
 use anyhow::{Context, Result, bail, ensure};
@@ -455,7 +455,7 @@ fn parse_rollout_file(
             }
             RolloutItem::Message(msg) => {
                 updated_at = Some(msg.timestamp.clone());
-                if msg.role == "user" {
+                if msg.role == RolloutMessageRole::User {
                     turn_count += 1;
                     if first_user_goal.is_none()
                         && let Some(raw_text) = extract_user_message_text(&msg)

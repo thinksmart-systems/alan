@@ -11,6 +11,8 @@
 //! `tokio::sync::Mutex` locks, offloading blocking `ports/*` and `log` stream
 //! reads outside the actor loop via [`alan_ap::ActorOutcome::ReadStream`].
 
+#![deny(clippy::unwrap_used)]
+
 mod actor;
 mod handoff;
 

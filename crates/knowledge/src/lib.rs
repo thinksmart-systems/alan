@@ -6,6 +6,8 @@
 //! file surfaces; `machine/tape`, memory, and context remain file views above
 //! this store.
 
+#![deny(clippy::unwrap_used)]
+
 pub mod recall;
 
 pub use recall::{Bm25Config, IndexedDoc, Ranker, SearchHit, excerpt_around_match, tokenize_terms};

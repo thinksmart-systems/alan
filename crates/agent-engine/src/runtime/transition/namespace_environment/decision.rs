@@ -243,7 +243,9 @@ async fn allocate_decision_inner(
         client.open(fid, OpenMode::ReadWrite).await?;
         let id = read_operation_id(&client, fid).await?;
         retained_id = Some(id.clone());
-        allocation_fid.take().unwrap().close().await?;
+        if let Some(guard) = allocation_fid.take() {
+            guard.close().await?;
+        }
         Ok::<_, anyhow::Error>(id)
     };
     let allocated = tokio::select! {

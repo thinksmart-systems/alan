@@ -51,8 +51,8 @@ impl Snapshot {
             ensure!(entry.mode <= 0o7777, "unsupported recovery permission bits");
             if !path.as_os_str().is_empty() {
                 ensure!(
-                    self.0
-                        .get(path.parent().unwrap())
+                    path.parent()
+                        .and_then(|parent| self.0.get(parent))
                         .is_some_and(|parent| parent.directory),
                     "recovery inventory is missing a parent directory"
                 );

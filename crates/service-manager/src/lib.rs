@@ -5,6 +5,8 @@
 //! supervision, local entry, Host Mount grants, Connection metadata, and
 //! Package Service lifecycle.
 
+#![deny(clippy::unwrap_used)]
+
 mod agent_runtime;
 mod agent_work;
 mod boot_unit;

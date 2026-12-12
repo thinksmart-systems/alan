@@ -60,10 +60,11 @@ pub(super) fn project_text(text: &str, mounts: &[NativeToolMount]) -> String {
                 projected.push(std::path::MAIN_SEPARATOR);
             }
             offset += source.len();
-        } else {
-            let next = suffix.chars().next().unwrap();
+        } else if let Some(next) = suffix.chars().next() {
             projected.push(next);
             offset += next.len_utf8();
+        } else {
+            break;
         }
     }
     projected

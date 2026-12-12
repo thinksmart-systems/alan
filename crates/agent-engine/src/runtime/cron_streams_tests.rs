@@ -114,12 +114,18 @@ async fn cron_stream_compacts_over_threshold_enforces_budget_and_pauses_on_conse
             "Message {idx}: inspecting repository diagnostics and regression logs with substantial context words."
         );
         let (role, rich_msg) = if idx % 2 == 1 {
-            ("assistant", crate::tape::Message::assistant(&text))
+            (
+                crate::rollout::RolloutMessageRole::Assistant,
+                crate::tape::Message::assistant(&text),
+            )
         } else {
-            ("user", crate::tape::Message::user(&text))
+            (
+                crate::rollout::RolloutMessageRole::User,
+                crate::tape::Message::user(&text),
+            )
         };
         let msg = crate::rollout::MessageRecord {
-            role: role.to_string(),
+            role,
             content: Some(text),
             tool_name: None,
             message: Some(rich_msg),
