@@ -247,7 +247,7 @@ jobs:
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run tests
-        run: cargo nextest run --locked --workspace --all-targets
+        run: cargo nextest run --locked --workspace --all-targets --no-fail-fast
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run mount-table lock discipline tests
