@@ -76,3 +76,6 @@ clients/apple/ghostty-terminfo
 
 # Local pi agent goals/session state.
 .pi/
+
+# Apalache model checker output.
+/_apalache-out/
