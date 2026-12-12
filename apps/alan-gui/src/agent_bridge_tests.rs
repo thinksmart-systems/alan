@@ -1355,3 +1355,35 @@ fn mcp_json_input_redacts_credentials_across_snapshot_query_and_observe() {
         );
     });
 }
+
+#[test]
+fn desktop_mount_switches_same_pid_across_boots_and_restores_drafts() {
+    let (mut h, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        install_agent_bridge(store);
+        (crate::workbench_root(store), store)
+    });
+    h.with_agent(move |_| {
+        store.instances.set(vec![
+            mock_live_instance("a", "/agent/7", "/agent/7"),
+            mock_live_instance("b", "/agent/7", "/agent/7"),
+        ]);
+        store.select_instance("a");
+    });
+    h.with_agent(move |_| {
+        store.draft.set("only a".into());
+        store.add_mount_chip("/project-a".into(), false);
+        store.select_instance("b");
+    });
+    h.with_agent(move |_| {
+        assert!(store.draft.get().is_empty());
+        assert!(store.mount_chips.get().is_empty());
+        assert_eq!(crate::desktop::window_commands(store).len(), 2);
+        store.step(-1);
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "only a");
+        assert_eq!(store.mount_chips.get()[0].path, PathBuf::from("/project-a"));
+    });
+}

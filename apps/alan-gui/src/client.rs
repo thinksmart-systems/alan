@@ -216,6 +216,7 @@ impl Session {
             &grants,
         );
         Ok(Snapshot {
+            peers: Vec::new(),
             root_agent,
             agent: agent.to_string(),
             activity,
@@ -238,6 +239,42 @@ impl Session {
             branches,
             llm_summary,
         })
+    }
+
+    // Sibling reads run on the attachment heartbeat, never in the command loop.
+    pub(crate) async fn peers(&self, agent: &str) -> Result<Vec<Peer>> {
+        let sh = &self.shell;
+        let root = self.root_agent().await?;
+        let processes = self.processes(&root).await;
+        let mut peers = Vec::new();
+        for p in processes.iter().filter(|p| p.agent_path != agent) {
+            let path = &p.agent_path;
+            let activity = Activity::parse(
+                &sh.cat(&format!("{path}/machine/ui/activity"))
+                    .await
+                    .unwrap_or_default(),
+            );
+            let requests = self.pending_requests(path).await;
+            let tape = format!("{path}/machine/tape");
+            const LIMIT: u64 = 128 * 1024;
+            let start = sh
+                .stat(&tape)
+                .await
+                .map(|s| s.length.saturating_sub(LIMIT))
+                .unwrap_or_default();
+            let messages = sh
+                .read_range_bounded(&tape, start, Some(LIMIT), LIMIT, Duration::from_secs(2))
+                .await
+                .map(|tape| parse_tape(&tape, 6))
+                .unwrap_or_default();
+            peers.push(Peer {
+                path: path.clone(),
+                activity,
+                requests,
+                messages,
+            });
+        }
+        Ok(peers)
     }
 
     async fn processes(&self, root_agent: &str) -> Vec<ProcessNode> {
@@ -648,9 +685,19 @@ impl Session {
     }
 }
 
+/// Bounded read-only projection for sibling tiles and cross-Agent attention.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Peer {
+    pub path: String,
+    pub activity: Activity,
+    pub messages: Vec<Message>,
+    pub requests: Vec<PendingRequest>,
+}
+
 /// Immutable view handed to the UI thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub peers: Vec<Peer>,
     pub root_agent: String,
     pub agent: String,
     pub activity: Activity,

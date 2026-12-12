@@ -207,6 +207,10 @@ pub(crate) fn register_mount_picker_controls(store: Store) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    Window(u64),
+    Agent(String, String),
+    Decision(String, String, String),
+
     Home,
     OpenProject,
     OpenScratchpad,
@@ -235,6 +239,19 @@ pub struct Item {
     pub command: Command,
 }
 
+fn running(store: Store, key: &str, path: &str) -> bool {
+    store.instances.with(|list| {
+        list.iter().any(|i| {
+            i.key() == key
+                && i.link == crate::state::Link::Live
+                && (i.snap.agent == path && i.snap.activity == crate::model::Activity::Running
+                    || i.snap
+                        .peers
+                        .iter()
+                        .any(|p| p.path == path && p.activity == crate::model::Activity::Running))
+        })
+    })
+}
 pub fn items(store: Store) -> Vec<Item> {
     let mut out = vec![
         Item {
@@ -258,6 +275,56 @@ pub fn items(store: Store) -> Vec<Item> {
             command: Command::OpenMountPicker,
         },
     ];
+    let mut desktop = vec![];
+    for att in store.attention() {
+        desktop.push(Item {
+            label: format!("Needs you · {} · {}", att.instance_label, att.request.title),
+            hint: att.agent.clone(),
+            command: Command::Decision(att.key, att.agent, att.request.id),
+        });
+    }
+    let mut presented = HashSet::new();
+    for (id, label, hidden) in crate::desktop::window_commands(store) {
+        let extra = if let Some((boot, path)) = crate::desktop::destination(store, id) {
+            presented.insert((boot.clone(), path.clone()));
+            if running(store, &boot, &path) {
+                "Agent · running"
+            } else {
+                "Agent"
+            }
+        } else {
+            "Window"
+        };
+        desktop.push(Item {
+            label,
+            hint: if hidden {
+                format!("Restore · {extra}")
+            } else {
+                extra.into()
+            },
+            command: Command::Window(id),
+        });
+    }
+    store.instances.with(|list| {
+        for i in list {
+            for p in &i.snap.processes {
+                let command = Command::Agent(i.key().into(), p.agent_path.clone());
+                if !presented.contains(&(i.key().to_owned(), p.agent_path.clone())) {
+                    desktop.push(Item {
+                        label: format!("Agent · {} · {}   {}", i.label(), p.title, p.agent_path),
+                        hint: if running(store, i.key(), &p.agent_path) {
+                            format!("running · {}", i.candidate.short_id())
+                        } else {
+                            i.candidate.short_id()
+                        },
+                        command,
+                    });
+                }
+            }
+        }
+    });
+    desktop.append(&mut out);
+    let mut out = desktop;
     if !store.attention().is_empty() {
         out.push(Item {
             label: "Go to next decision waiting for you".into(),
@@ -404,6 +471,19 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
 
 fn run(store: Store, command: &Command) {
     match command {
+        Command::Window(id) => crate::desktop::restore(store, *id),
+        Command::Decision(key, path, id) => {
+            if let Some((index, att)) = store
+                .attention()
+                .into_iter()
+                .enumerate()
+                .find(|(_, a)| &a.key == key && &a.agent == path && &a.request.id == id)
+            {
+                store.yield_index.set(index);
+                store.jump_to_yield(&att);
+            }
+        }
+        Command::Agent(key, path) => store.open_agent(key.clone(), path.clone(), false),
         Command::Home => store.go_home(),
         Command::OpenProject => {
             store.settings_open.set(false);
@@ -512,8 +592,12 @@ pub fn render(store: Store) -> View {
                     row_view
                         .flex_row()
                         .items_center()
-                        .child(body(move || item.get().label))
-                        .child(view().flex_1())
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(body(move || item.get().label).truncate()),
+                        )
                         .child(caption(move || item.get().hint))
                 }
             },
@@ -524,7 +608,7 @@ pub fn render(store: Store) -> View {
 
     let mut panel = card()
         .w(px(560.0))
-        .rounded(px(12.0))
+        .rounded(px(R_MD))
         .border_color(ink::line_strong())
         .shadow(crate::components::floating())
         .child(
@@ -535,7 +619,7 @@ pub fn render(store: Store) -> View {
                     view().flex_1().py(px(4.0)).child(
                         input()
                             .text_size(px(crate::components::ts::TITLE))
-                            .placeholder("Search projects, sessions and commands")
+                            .placeholder("Open windows, Agents, paths and commands")
                             .auto_focus(true)
                             .caret_color(ink::accent())
                             .value(move || store.palette_query.get())
@@ -556,7 +640,7 @@ pub fn render(store: Store) -> View {
                 .child(esc_btn),
         )
         .child(divider_h())
-        .child(list_box);
+        .child(scroll().max_h(px(452.)).child(list_box));
     if let Some(d) = &dialog {
         (panel, _) = d.bind_content(panel);
     }
