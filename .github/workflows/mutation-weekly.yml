@@ -61,6 +61,15 @@ jobs:
               --output mutants.out \
               -- --locked
           fi
+          # cargo-mutants exits successfully when a file filter selects no mutants.
+          report=mutants.out/mutants.out
+          if ! jq -e --slurpfile mutants "$report/mutants.json" '
+            .outcomes[0].scenario == "Baseline" and .outcomes[0].summary == "Success"
+            and .caught > 0 and .total_mutants == ($mutants[0] | length)
+          ' "$report/outcomes.json" >/dev/null; then
+            echo '::error::No complete, nonempty mutation result'
+            exit 1
+          fi
 
       - name: Upload mutation testing report
         if: always()
