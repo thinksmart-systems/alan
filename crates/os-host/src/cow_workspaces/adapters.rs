@@ -144,10 +144,14 @@ impl BranchWorkspacePort for CowBranchWorkspaceAdapter {
             .as_deref()
             .map(|raw| self.manager.parent_input(raw))
             .transpose()?;
-        let host_root = match &parent {
-            Some(p) => p.host_root.clone(),
-            None => self.resolve_source_host_root()?,
-        };
+        let host_root = self.resolve_source_host_root()?;
+        if let Some(parent) = &parent
+            && dunce::canonicalize(&host_root).ok().as_ref() != Some(&parent.host_root)
+        {
+            return Err(BranchWorkspacePortError::rejected(
+                "parent belongs to another source",
+            ));
+        }
         let manager = self.manager.clone();
         let fallback_policy = self.fallback_policy;
         let summary = tokio::task::spawn_blocking(move || {
@@ -160,6 +164,7 @@ impl BranchWorkspacePort for CowBranchWorkspaceAdapter {
                     ..Default::default()
                 },
                 parent.as_ref(),
+                None,
             )
         })
         .await
@@ -346,6 +351,7 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
                     ..Default::default()
                 },
                 None,
+                input.git_head.as_deref(),
             )
         })
         .await

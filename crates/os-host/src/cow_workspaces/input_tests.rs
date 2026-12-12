@@ -109,6 +109,7 @@ async fn scoped_input_survives_host_edits_and_rechecks_grant() {
         let first = manager.parent_input(&a.workspace_ref).unwrap();
         fs::write(first.tree_path.join("file"), "first").unwrap();
         fs::write(host.join("file"), "later").unwrap();
+        git_commit_all(&host, "intervening commit");
         req.candidate_id = "b".into();
         let b = input.create_contender_workspace(&req).await.unwrap();
         let second = manager.parent_input(&b.workspace_ref).unwrap();
@@ -118,8 +119,29 @@ async fn scoped_input_survives_host_edits_and_rechecks_grant() {
             b"untracked"
         );
         assert!(!second.tree_path.join("removed").exists());
+        let head = |tree: &Path| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(tree)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(head(&first.tree_path), head(&second.tree_path));
+        assert_ne!(head(&second.tree_path), head(&host));
         service.revoke(&grant.id, "test").unwrap();
         assert!(input.create_contender_workspace(&req).await.is_err());
+        let branch = CowBranchWorkspaceAdapter::new(manager.clone())
+            .with_host_mount(service.clone())
+            .with_default_source_grant(&grant.id);
+        let nested = BranchWorkspaceCreateRequest {
+            branch_id: "c".into(),
+            from_branch_id: "a".into(),
+            from_workspace_ref: Some(a.workspace_ref),
+        };
+        assert!(branch.create_workspace(&nested).await.is_err());
         drop(input);
         let instance = manager.state.lock().unwrap().instance_dir.clone();
         assert!(!fs::read_dir(instance).unwrap().any(|e| {
@@ -132,4 +154,22 @@ async fn scoped_input_survives_host_edits_and_rechecks_grant() {
             .flush_all_on_exit(Some(&service), None, "test")
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn nested_fork_requires_current_source_authority() {
+    let temp = tempfile::tempdir().unwrap();
+    let (manager, host) = project(temp.path());
+    let parent = manager.create_workspace(&host, Default::default()).unwrap();
+    let port = CowBranchWorkspaceAdapter::new(manager.clone()).with_default_host_root(&host);
+    let fork = BranchWorkspaceCreateRequest {
+        branch_id: "c".into(),
+        from_branch_id: "p".into(),
+        from_workspace_ref: Some(parent.workspace_ref.to_string()),
+    };
+    port.set_default_host_root(None);
+    assert!(port.create_workspace(&fork).await.is_err());
+    port.set_default_host_root(Some(temp.path().to_path_buf()));
+    assert!(port.create_workspace(&fork).await.is_err());
+    assert_eq!(manager.active_count(), 1);
 }

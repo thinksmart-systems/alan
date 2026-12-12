@@ -53,6 +53,7 @@ pub(crate) fn materialize_clone(
     workspace_dir: &Path,
     workspace_id: &str,
     fallback_policy: CloneFallbackPolicy,
+    pinned_head: Option<&str>,
 ) -> std::result::Result<MaterializedClone, CowWorkspaceError> {
     let source_is_git = is_git_repo_root(canonical_host_root);
     let tree_path = workspace_dir.join("tree");
@@ -107,7 +108,7 @@ pub(crate) fn materialize_clone(
 
     // Fallback path: git worktree (deterministic) or sibling project-volume staging for non-Git.
     if source_is_git {
-        create_git_worktree(canonical_host_root, &tree_path)?;
+        create_git_worktree(canonical_host_root, &tree_path, pinned_head)?;
         if let Err(err) = populate_worktree(source, &tree_path) {
             let _ = remove_cloned_tree(
                 canonical_host_root,
@@ -187,25 +188,37 @@ pub(crate) fn remove_cloned_tree(
     Ok(())
 }
 
-fn create_git_worktree(
-    host_root: &Path,
-    tree_path: &Path,
-) -> std::result::Result<(), CowWorkspaceError> {
+pub(super) fn git_head(host_root: &Path) -> Result<Option<String>> {
+    if !is_git_repo_root(host_root) {
+        return Ok(None);
+    }
     let head_check = Command::new("git")
         .arg("-C")
         .arg(host_root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()?;
-    if !head_check.status.success() {
-        return Err(CowWorkspaceError::UnbornGitHead);
-    }
+    Ok(head_check.status.success().then(|| {
+        String::from_utf8_lossy(&head_check.stdout)
+            .trim()
+            .to_owned()
+    }))
+}
 
+fn create_git_worktree(
+    host_root: &Path,
+    tree_path: &Path,
+    pinned_head: Option<&str>,
+) -> std::result::Result<(), CowWorkspaceError> {
+    let head = match pinned_head {
+        Some(head) => head.to_owned(),
+        None => git_head(host_root)?.ok_or(CowWorkspaceError::UnbornGitHead)?,
+    };
     let output = Command::new("git")
         .arg("-C")
         .arg(host_root)
         .args(["worktree", "add", "--detach", "--no-checkout"])
         .arg(tree_path)
-        .arg("HEAD")
+        .arg(head)
         .output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

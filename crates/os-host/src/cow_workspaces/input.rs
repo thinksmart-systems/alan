@@ -12,6 +12,7 @@ pub(super) struct ArenaInput {
     pub host: PathBuf,
     pub grant: String,
     pub pid: Pid,
+    pub git_head: Option<String>,
     dir: tempfile::TempDir,
 }
 
@@ -44,6 +45,7 @@ impl CowWorkspaceManager {
             "invalid arena source"
         );
         let input = ArenaInput {
+            git_head: clone::git_head(&host)?,
             host,
             grant,
             pid,

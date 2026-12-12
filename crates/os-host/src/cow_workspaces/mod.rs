@@ -239,7 +239,7 @@ impl CowWorkspaceManager {
         host_root: &Path,
         options: CreateWorkspaceOptions,
     ) -> std::result::Result<CowWorkspaceSummary, CowWorkspaceError> {
-        self.create_from(host_root, host_root, options, None)
+        self.create_from(host_root, host_root, options, None, None)
     }
 
     fn create_from(
@@ -248,6 +248,7 @@ impl CowWorkspaceManager {
         source: &Path,
         options: CreateWorkspaceOptions,
         parent: Option<&WorkspaceRecord>,
+        git_head: Option<&str>,
     ) -> std::result::Result<CowWorkspaceSummary, CowWorkspaceError> {
         let (config, instance_dir) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -284,6 +285,7 @@ impl CowWorkspaceManager {
             &workspace_dir,
             &workspace_id,
             options.fallback_policy,
+            git_head,
         ) {
             Ok(m) => m,
             Err(err) => {
