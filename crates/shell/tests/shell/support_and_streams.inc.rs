@@ -541,3 +541,34 @@ async fn stdio_driver_closes_tail_fids_on_exit() {
     driver_task.await.unwrap();
     assert_eq!(clunks.load(Ordering::Relaxed), 1, "tail fid was closed");
 }
+
+#[tokio::test]
+async fn aborting_a_live_observer_releases_its_tail_before_detach() {
+    let opens = Arc::new(AtomicU64::new(0));
+    let clunks = Arc::new(AtomicU64::new(0));
+    let fs = Arc::new(CloseTrackingStreamFs::new(
+        Arc::clone(&opens),
+        Arc::clone(&clunks),
+    ));
+    let shell = Shell::new(InProcessTransport::new(fs.clone()));
+    let mut observer = shell.tail_from("/stream", 0).await.unwrap();
+    let (ready, reading) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        ready.send(()).unwrap();
+        observer.read(4096).await
+    });
+    reading.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while clunks.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("switching targets must release parked readers");
+    assert!(fs.fids.lock().await.is_empty());
+    shell.tail("/stream").await.unwrap().close().await.unwrap();
+    assert_eq!(opens.load(Ordering::Relaxed), 2);
+    assert_eq!(clunks.load(Ordering::Relaxed), 2);
+}

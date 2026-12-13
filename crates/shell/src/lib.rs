@@ -344,16 +344,12 @@ impl Shell {
     /// Open a live tail at a caller-held offset, for example after reconnecting
     /// to the same stream through a new attachment.
     pub async fn tail_from(&self, path: &str, offset: Offset) -> Result<Tail, ErrorCode> {
-        let (fid, _) = self.walk_to(path).await?;
-        if let Err(e) = self.open(fid, OpenMode::Read).await {
-            self.clunk_quietly(fid).await;
-            return Err(e);
+        let mut owner = bounded_read::ReadFid::new(self);
+        if let Err(error) = owner.open(path).await {
+            let _ = owner.close().await;
+            return Err(error);
         }
-        Ok(Tail {
-            fs: self.fs.clone(),
-            fid,
-            offset,
-        })
+        Ok(Tail { owner, offset })
     }
 
     /// `spawn` — launch a process via clone-via-open on `/proc/clone`: open the
@@ -867,9 +863,10 @@ fn non_empty_path(path: &str) -> Result<String, String> {
 /// offset, keeping one fid open until [`close`](Tail::close). This is how a
 /// multi-append stream (an agent's `io/output` emitting several records) is fully
 /// followed — a single read would see only the first append.
+/// Explicit close reports errors. Cancellation inside Tokio also schedules
+/// a bounded best-effort clunk, including when a parked observer is aborted.
 pub struct Tail {
-    fs: InProcessTransport,
-    fid: Fid,
+    owner: bounded_read::ReadFid,
     offset: Offset,
 }
 
@@ -878,18 +875,8 @@ impl Tail {
     /// offset past them. On a stream at the live edge this parks until the next
     /// append; on a closed/drained stream it returns empty.
     pub async fn read(&mut self, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        let data = match self
-            .fs
-            .call(Request::Read {
-                fid: self.fid,
-                offset: self.offset,
-                count,
-            })
-            .await?
-        {
-            Response::Read { data } => data,
-            _ => return Err(ErrorCode::Io),
-        };
+        let (shell, fid) = self.owner.target();
+        let data = shell.read_at(fid, self.offset, count).await?;
         self.offset += data.len() as u64;
         Ok(data)
     }
@@ -897,12 +884,12 @@ impl Tail {
     /// Read a finite snapshot through the held descriptor without moving the tail.
     /// The observed length bounds stream reads, including after path removal.
     pub async fn snapshot(&self) -> Result<Vec<u8>, ErrorCode> {
-        let shell = Shell::new(self.fs.clone());
-        let length = shell.length(self.fid).await?;
+        let (shell, fid) = self.owner.target();
+        let length = shell.length(fid).await?;
         let mut bytes = Vec::new();
         while (bytes.len() as u64) < length {
             let count = (length - bytes.len() as u64).min(4096) as u32;
-            let chunk = shell.read_at(self.fid, bytes.len() as u64, count).await?;
+            let chunk = shell.read_at(fid, bytes.len() as u64, count).await?;
             if chunk.is_empty() {
                 break;
             }
@@ -917,11 +904,8 @@ impl Tail {
     }
 
     /// Release the tail's fid.
-    pub async fn close(self) -> Result<(), ErrorCode> {
-        match self.fs.call(Request::Clunk { fid: self.fid }).await? {
-            Response::Clunk => Ok(()),
-            _ => Err(ErrorCode::Io),
-        }
+    pub async fn close(mut self) -> Result<(), ErrorCode> {
+        self.owner.close().await
     }
 }
 
