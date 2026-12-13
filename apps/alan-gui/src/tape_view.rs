@@ -588,6 +588,25 @@ mod tests {
             (render(store), store)
         });
         harness.with_agent(move |registry| {
+            let mut instance =
+                crate::agent_bridge::tests::mock_live_instance("boot", "/agent/7", "/agent/7");
+            let mut frames = parse_tape_frames(
+                br#"{"kind":"checkpoint","checkpoint_id":"cp-4","content":"ok"}"#,
+                1,
+            );
+            frames[0].index = 4;
+            instance.snap.tape_frames = frames;
+            store.instances.set(vec![instance]);
+            store.open_agent("boot".into(), "/agent/7".into(), false);
+            for value in [-1, 3] {
+                let invalid = crate::control_ipc::apply_ap_viewport_hint(
+                    registry,
+                    ids::VIEWPORT_TAPE_FRAME,
+                    serde_json::json!(value),
+                );
+                assert_eq!(invalid.result.unwrap()["ok"], false);
+                assert_eq!(store.viewport_tape_frame.get_untracked(), None);
+            }
             let res = crate::control_ipc::dispatch_viewport_ipc_request(
                 registry,
                 &nsh_ui_sdk::nsh_ui_agent::IpcRequest::new(

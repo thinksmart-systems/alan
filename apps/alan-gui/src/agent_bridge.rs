@@ -231,6 +231,7 @@ fn register_session_focus(store: Store) {
     let config = StatusPartsConfig::new(ids::SESSION_FOCUS, "Session Focus", move || {
         untracked(|| {
             let mut map = base_state(ids::SESSION_FOCUS);
+            map.insert("view".into(), store.focus_view());
             let focused = store.focused();
             let project = store.focused_project();
             let project_key = project
@@ -286,4 +287,4 @@ mod controls;
 
 #[cfg(test)]
 #[path = "agent_bridge_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -30,6 +30,40 @@ where
 }
 
 #[test]
+fn focus_distinguishes_duplicate_tiles_and_namespace_from_process_selection() {
+    with_core_bridge(|registry, store| {
+        let focus = || {
+            registry
+                .snapshot(&AgentSnapshotOptions {
+                    include_off_page: Some(true),
+                    limit: Some(0),
+                    ..Default::default()
+                })
+                .into_iter()
+                .find(|c| c.state.get("id").and_then(Value::as_str) == Some(ids::SESSION_FOCUS))
+                .unwrap()
+                .state
+        };
+        assert_eq!(focus()["view"]["kind"], "home");
+        store
+            .instances
+            .set(vec![mock_live_instance("boot", "/agent/8", "/agent/8")]);
+        store.open_agent("boot".into(), "/agent/8".into(), false);
+        let first = focus()["view"].clone();
+        assert_eq!(first["kind"], "agent");
+        assert_eq!(first["path"], "/agent/8");
+        store.open_agent("boot".into(), "/agent/8".into(), true);
+        assert_ne!(focus()["view"]["tile_id"], first["tile_id"]);
+        store.browse("boot".into(), "/proc/8".into());
+        let current = focus();
+        assert_eq!(current["agent_path"], "/agent/8");
+        assert_eq!(current["view"]["kind"], "namespace");
+        assert_eq!(current["view"]["boot_id"], "boot");
+        assert_eq!(current["view"]["path"], "/proc/8");
+    });
+}
+
+#[test]
 fn session_focus_publishes_adr_0066_fields_reactively() {
     with_core_bridge(|registry, store| {
         let snap = registry.snapshot(&AgentSnapshotOptions {
@@ -1006,7 +1040,7 @@ fn dispatch_confirmed_step(
     .unwrap()
 }
 
-fn mock_live_instance(key: &str, agent: &str, root: &str) -> crate::state::Instance {
+pub(crate) fn mock_live_instance(key: &str, agent: &str, root: &str) -> crate::state::Instance {
     let cand = crate::discovery::Candidate {
         runtime_dir: PathBuf::from(format!("/tmp/alan-test-{key}")),
         status: crate::discovery::HostStatus {

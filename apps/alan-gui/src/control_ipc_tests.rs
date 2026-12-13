@@ -337,6 +337,14 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
         );
 
         // 5. aP viewport hint hook routes through dispatch_viewport_ipc_request
+        let mut instance =
+            crate::agent_bridge::tests::mock_live_instance("boot", "/agent/7", "/agent/7");
+        instance.snap.branches.push(crate::model::parse_branch_record("candidate",br#"{"status":"selected","diff_summary":"1 file(s) changed (+0 ~1 -0): M src/main.rs"}"#));
+        store.instances.set(vec![instance]);
+        store.open_agent("boot".into(), "/agent/7".into(), false);
+        let invalid = apply_ap_viewport_hint(registry, ids::VIEWPORT_DIFF_FILE, json!("other.rs"));
+        assert_eq!(invalid.result.unwrap()["ok"], false);
+        assert_eq!(store.viewport_diff_file.get_untracked(), None);
         let hint_ok =
             apply_ap_viewport_hint(registry, ids::VIEWPORT_DIFF_FILE, json!("src/main.rs"));
         assert!(hint_ok.ok);
