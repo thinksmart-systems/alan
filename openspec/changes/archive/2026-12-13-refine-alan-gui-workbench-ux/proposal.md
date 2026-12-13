@@ -3,7 +3,7 @@
 > **ADR-0068 scope** · This change owns work presentation, evidence and scoped input.
 > The original workbench milestones below record earlier designs. The current delta
 > supersedes conflicting layout, version and execution assumptions. Checked tasks
-> alone do not establish delivery. Complete the open reconciliation before archive.
+> alone do not establish delivery. See the [verification record](verification.md).
 
 ## Why
 
