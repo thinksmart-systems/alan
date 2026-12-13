@@ -1241,7 +1241,7 @@ pub(crate) fn register_confirm_quit_control(store: Store) {
 fn shortcuts(store: Store) {
     on_key("alt+[", move |_| store.step(-1));
     on_key("alt+]", move |_| store.step(1));
-    on_key("mod+n", move |_| store.desktop.menu.update(|m| *m = !*m));
+    on_key("mod+n", move |_| store.new_view());
 
     on_key("mod+k", move |_| {
         store.mount_picker_open.set(false);

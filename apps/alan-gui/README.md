@@ -66,7 +66,7 @@ Recovery requires a running managed project and an attributed rollout. Legacy en
 
 ## Keyboard Shortcuts
 
-- `⌘N` — New menu
+- `⌘N` — New blank view in the current environment. No Agent or Host starts on open.
 - `⌥[` / `⌥]` — focus the previous or next visible window
 
 - `⌘K` — command palette (`Esc` closes)

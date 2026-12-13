@@ -216,6 +216,7 @@ pub enum Command {
     Agent(String, String),
     Decision(String, String, String),
     Namespace(String),
+    NewView,
     NewAgent,
     Independent,
     AnotherView,
@@ -271,6 +272,11 @@ pub fn items(store: Store) -> Vec<Item> {
             label: "Open Project…".into(),
             hint: "⌘O".into(),
             command: Command::OpenProject,
+        },
+        Item {
+            label: "New".into(),
+            hint: "Blank view · ⌘N".into(),
+            command: Command::NewView,
         },
         Item {
             label: "New Quick Chat".into(),
@@ -532,6 +538,7 @@ fn run(store: Store, command: &Command) {
         Command::Agent(key, path) => store.reveal_process(key, path),
         Command::Namespace(path) => store.browse_active(path),
         Command::Independent => store.independent(None),
+        Command::NewView => store.new_view(),
         Command::NewAgent => store.delegate(),
         Command::AnotherView => {
             if let Some(i) = store.focused() {
