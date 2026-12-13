@@ -24,7 +24,7 @@ The desktop SHALL present one horizontally scrolling tiled surface for attached 
 - **AND** hiding or closing a window leaves the process reachable through Quick Open
 
 #### Scenario: Resume from a bound project's history
-- **WHEN** the user searches `/agent/history/catalog` and confirms a retained rollout
+- **WHEN** the user searches `/agent/history/catalog` and explicitly chooses historical restoration in a separate instance
 - **THEN** the service uses the same project identity for indexing, discovery and explicit recovery
 - **AND** the GUI starts a separate governed host without forwarding additional mount grants or replacing the active host
 - **AND** recovered public dialogue is visible before the next input without replaying earlier effects
@@ -45,22 +45,42 @@ capability-scoped `aP` bridge bound to the app's explicitly granted namespace pa
 - **AND** any attempt to read host `$HOME`, spawn processes, or open direct network sockets is denied
 
 ### Requirement: Mounted `nsh-ui-sdk` apps project bi-directionally to `/mnt/ui/<app>`
-Every mounted `.nshpkg` app built with `nsh-ui-sdk` SHALL automatically mount its `nsh-agent/0.3`
-semantic bridge as an `aP` `FileServer` at `/mnt/ui/<app-id>/` exposing `snapshot.json`, streaming
+An explicitly enabled `.nshpkg` app SHALL expose its `nsh-agent/0.3`
+semantic bridge as an `aP` `FileServer` at `/mnt/ui/<app-id>/` for authorized peers with `snapshot.json`, `query`, streaming
 `events`, and `act` with fail-closed HMAC `confirmToken` gating for sensitive actions.
 
 #### Scenario: Human click notifies agent and sensitive agent action requires confirmation
 - **WHEN** a human selects an item or filter in a mounted `.nshpkg` window
-- **THEN** `/mnt/ui/<app-id>/events` emits the corresponding NDJSON semantic event to listening agents
+- **THEN** `/mnt/ui/<app-id>/events` emits the corresponding NDJSON semantic event to authorized subscribers
 - **AND** when an agent writes a sensitive action to `/mnt/ui/<app-id>/act`, execution blocks until
-  the human approves the HMAC `confirmToken` in the window
+  a trusted Host prompt confirms the exact action and issues a single-use token
 
 ### Requirement: Agent-grown apps pass `nsh check` and `nsh test` before surfacing and starter apps dogfood `.nshpkg`
-Agent-generated TSX apps SHALL pass `nsh check` and headless `nsh test` before launching onto the
+Agent-generated TSX apps SHALL pass pinned `nsh check`, headless `nsh test` and `nsh build` before launching onto the
 Alan desktop, and the flagship Workstreams/Spec Tracker and Live Metrics apps SHALL ship as
 default-installed, uninstallable `.nshpkg` packages written with the same TSX + `nsh-ui-sdk` stack.
 
 #### Scenario: Failing TSX app is caught before reaching the user
 - **WHEN** an agent generates a TSX app with a type error or failing headless UI test
 - **THEN** `nsh check` or `nsh test` rejects the build inside the sandbox before `.nshpkg` mounting
-- **AND** the agent repairs the app until both checks pass before launching it on the Alan desktop
+- **AND** repair attempts stay within budget and a failed build remains unavailable
+
+### Requirement: Live actions preserve human authority
+
+The bridge SHALL bind actions to the current boot, app instance, actor, target, arguments and snapshot revision. Sensitive actions SHALL require expiring single-use confirmation. The service owner SHALL revalidate authority and record the result.
+
+#### Scenario: The view changes before act
+- **WHEN** a guest tries to approve itself, a token is replayed or a human changes the target
+- **THEN** reject the action before dispatch and require a fresh snapshot and any required human confirmation
+
+### Requirement: Package retention confers no authority
+
+The launcher SHALL verify the tested artifact digest, manifest and runtime compatibility, enforce CPU and memory limits and revoke handles on termination. Keep for Project, Install for Me and sharing SHALL be explicit separate operations.
+
+#### Scenario: A retained package changes
+- **WHEN** an update changes code or requested access
+- **THEN** block automatic activation, verify the new artifact and obtain authorization for added scope without carrying over the old session
+
+#### Scenario: User removes a starter app
+- **WHEN** the user removes a view package
+- **THEN** revoke its handles and remove its launch entry while preserving underlying Workstreams and evidence

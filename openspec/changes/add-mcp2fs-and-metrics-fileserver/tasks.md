@@ -17,5 +17,15 @@
 - [ ] 3.3 Add regression tests proving a child workstream cannot access `/mnt/github`, `/mnt/gdrive`, or `/mnt/mcp/*` unless explicitly mounted.
 
 ## 4. Vertex AI Catalog & Optional `/mnt/media`
-- [ ] 4.1 Update `VERTEX_BASELINE_MODEL_SLUGS` in `crates/llm/src/gemini_catalog.rs` and verify dynamic Gemini 4 discovery tests.
+- [ ] 4.1 Update `VERTEX_BASELINE_MODEL_SLUGS` in `crates/llm/src/gemini_catalog.rs` and verify discovery against supported provider fixtures.
 - [ ] 4.2 Define the `media-fileserver` (`/mnt/media`) package contract reusing Host-owned Vertex AI Connection credentials.
+
+## 5. Discovery and parity
+- [ ] 5.1 Exercise scoped catalog invalidation, colliding names, traversal, pagination, inert Skill reads and stale handles with a fixture server.
+- [ ] 5.2 Verify file and command parity for denial, revocation, duplicate delivery, ambiguous timeout and scrubbed receipts.
+- [ ] 5.3 Verify partial telemetry and child visibility across direct, bridged and native service configurations.
+
+## 6. Delivery
+
+- [ ] 6.1 Run applicable platform tests, record unsupported environments, validate OpenSpec and quality, pass CI and resolve review on the final implementation commit.
+- [ ] 6.2 After implementation merges, sync verified requirements to canonical specs and archive only once all obligations are met.
