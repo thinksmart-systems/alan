@@ -20,6 +20,9 @@ use crate::{SecretStore, apply_profile_to_config};
 /// Host-supplied adapters and durable bindings needed by Service Manager.
 pub struct HostBootConfig {
     service_manager: ServiceManagerConfig,
+    // Captured at product construction. Resolve the memory audience only
+    // after the invocation's project and ephemeral flags are final.
+    product_store: Option<SystemStorePaths>,
     /// Keep this invocation's Root rollout out of `metadata/root-rollout`.
     pub ephemeral_rollout: bool,
     /// Skip writing `metadata/root-rollout` while keeping normal memory, context, and `--resume`.
@@ -298,8 +301,7 @@ impl HostBootConfig {
         let host_store = HostStorePaths::detect()?;
         let namespace = Namespace::new();
         let mut process = AgentProcessConfig::from(Config::load_with_metadata()?);
-        let mut launch_context =
-            prepare_system_store_launch(&system_store, namespace, &mut process, None)?;
+        let mut launch_context = prepare_root_launch(&system_store, namespace, &mut process, None)?;
         let instance_id = format!("alan-{}", std::process::id());
         let (cow_manager, _gc_report) = crate::CowWorkspaceManager::new(
             crate::CowWorkspaceConfig::new(system_store.clone(), instance_id.clone())?,
@@ -325,6 +327,7 @@ impl HostBootConfig {
         });
 
         Ok(Self {
+            product_store: Some(system_store),
             service_manager: ServiceManagerConfig {
                 process,
                 resume_root,
@@ -371,6 +374,7 @@ impl HostBootConfig {
             ServiceManagerConfig::ephemeral(process, launch_context, llm_client, tools);
         config.host_mount_adapter = Arc::new(crate::host_mounts::NativeHostMountExportAdapter);
         Self {
+            product_store: None,
             service_manager: config,
             ephemeral_rollout: false,
             no_resume_update: false,
@@ -598,6 +602,9 @@ impl HostBootConfig {
     )> {
         self.service_manager.ephemeral_rollout = self.ephemeral_rollout;
         self.service_manager.no_resume_update = self.no_resume_update;
+        if let Some(store) = self.product_store.as_ref() {
+            bind_product_memory(store, &mut self.service_manager)?;
+        }
         let saved_grants = std::mem::take(&mut self.saved_grants);
         let store_path = self.saved_grant_store_path.take();
         let cow_runtime = self.cow_runtime.take();
@@ -647,36 +654,69 @@ pub(crate) fn prepare_system_store_launch(
     process: &mut AgentProcessConfig,
     definition_override: Option<ProcessFileTree>,
 ) -> Result<ProcessLaunchContext> {
-    prepare_system_store_launch_for_domain(
-        system_store,
-        namespace,
-        process,
-        definition_override,
-        &MemoryDomain::Default,
+    let mut launch = prepare_root_launch(system_store, namespace, process, definition_override)?;
+    bind_memory(system_store, &mut launch, process, &MemoryDomain::Default)?;
+    Ok(launch)
+}
+
+fn bind_product_memory(store: &SystemStorePaths, manager: &mut ServiceManagerConfig) -> Result<()> {
+    if manager.ephemeral_rollout {
+        // Root still needs its boot descriptor, with no durable backing.
+        manager.launch_context.namespace.mount(
+            "/memory",
+            InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::empty())),
+            Access::ReadWrite,
+        );
+        return Ok(());
+    }
+    let domain = match &manager.process.project_startup_context {
+        Some(context) => {
+            let selected = &context.store;
+            let root = store.projects()?;
+            anyhow::ensure!(root == selected.projects_root, "foreign project store");
+            let binding = alan_agent_engine::load_project_binding(&root, &selected.project_key)?
+                .context("project unbound before launch")?;
+            anyhow::ensure!(
+                binding.grant_ref == selected.grant_ref,
+                "project authority changed before launch"
+            );
+            MemoryDomain::project(&selected.project_key)?
+        }
+        None => MemoryDomain::Default,
+    };
+    bind_memory(
+        store,
+        &mut manager.launch_context,
+        &mut manager.process,
+        &domain,
     )
 }
 
-/// Bind an explicit domain-partitioned Memory Store (`default`, `personal`, `continuity`,
-/// `app:<id>`, `project:<slug>`) into `/memory` for one System Store launch.
-pub(crate) fn prepare_system_store_launch_for_domain(
+fn bind_memory(
+    system_store: &SystemStorePaths,
+    launch: &mut ProcessLaunchContext,
+    process: &mut AgentProcessConfig,
+    domain: &MemoryDomain,
+) -> Result<()> {
+    let path = system_store.memory_store_for_domain(domain)?;
+    std::fs::create_dir_all(&path).context("failed to prepare Memory Store backing")?;
+    let fs = alan_hostfs::HostDirFs::new(&path, alan_hostfs::HostDirAccess::ReadWrite)
+        .context("failed to open Memory Store backing")?;
+    launch.namespace.mount(
+        "/memory",
+        InProcessTransport::new(Arc::new(fs)),
+        Access::ReadWrite,
+    );
+    process.memory_store_backing = Some(path);
+    Ok(())
+}
+
+fn prepare_root_launch(
     system_store: &SystemStorePaths,
     mut namespace: Namespace,
     process: &mut AgentProcessConfig,
     definition_override: Option<ProcessFileTree>,
-    memory_domain: &MemoryDomain,
 ) -> Result<ProcessLaunchContext> {
-    let memory_store_backing = system_store.memory_store_for_domain(memory_domain)?;
-    std::fs::create_dir_all(&memory_store_backing)
-        .context("failed to prepare Memory Store backing")?;
-    let memory_store =
-        alan_hostfs::HostDirFs::new(&memory_store_backing, alan_hostfs::HostDirAccess::ReadWrite)
-            .context("failed to open Memory Store backing")?;
-    namespace.mount(
-        "/memory",
-        InProcessTransport::new(Arc::new(memory_store)),
-        Access::ReadWrite,
-    );
-
     let root_definition_tree = match definition_override {
         Some(tree) => {
             if namespace.resolve("/lib/agents/root").is_err() {
@@ -715,7 +755,6 @@ pub(crate) fn prepare_system_store_launch_for_domain(
             ProcessDescriptor::new("/memory")?,
         );
     process.store_bindings = Some(system_store.agent_runtime_bindings()?);
-    process.memory_store_backing = Some(memory_store_backing);
     Ok(launch_context)
 }
 

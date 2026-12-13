@@ -228,6 +228,19 @@ fn discovery_enforces_strict_cross_project_isolation_and_ignores_symlinks() {
     };
 }
 
+// Exercise the AgentFS walk and Client actor projection, including the
+// stat required by AgentRootFs before opening a history control for write.
+async fn mounted_history(svc: Arc<HistoryDiscoveryService>) -> alan_shell::Shell {
+    let root = Arc::new(alan_agentfs::AgentRootFs::new(Arc::new(
+        alan_ap::reference::MemFs::empty(),
+    )));
+    root.bind_history_server(Arc::new(crate::flat_fs::FlatServiceFs::new(svc)))
+        .await;
+    alan_shell::Shell::new(alan_ap::InProcessTransport::new(
+        root.actor_view(alan_agentfs::AgentActorView::Client),
+    ))
+}
+
 #[tokio::test]
 async fn history_service_fs_projects_catalog_and_rejects_cross_project_or_ephemeral_switch() {
     let temp = TempDir::new().unwrap();
@@ -283,25 +296,24 @@ async fn history_service_fs_projects_catalog_and_rejects_cross_project_or_epheme
             }
         }),
     ));
-    let fs = Arc::new(crate::flat_fs::FlatServiceFs::new(svc));
-    let shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(fs));
+    let shell = mounted_history(svc).await;
 
     let catalog: RolloutHistoryCatalog =
-        serde_json::from_slice(&shell.cat("/catalog").await.unwrap()).unwrap();
+        serde_json::from_slice(&shell.cat("/history/catalog").await.unwrap()).unwrap();
     assert_eq!(catalog.entries.len(), 1);
     assert_eq!(catalog.entries[0].rollout_id, "roll-a");
     assert_eq!(catalog.excluded_cross_project_count, 1);
 
     // Cross-project switch must fail.
-    assert!(shell.write("/ctl", b"resume roll-b").await.is_err());
+    assert!(shell.write("/history/ctl", b"resume roll-b").await.is_err());
     // Authorized switch succeeds cleanly without side-effect replay.
-    shell.write("/ctl", b"resume roll-a").await.unwrap();
-    shell.write("/ctl", b"fresh").await.unwrap();
+    shell.write("/history/ctl", b"resume roll-a").await.unwrap();
+    shell.write("/history/ctl", b"fresh").await.unwrap();
     let recorded = switched.lock().unwrap().clone();
     assert_eq!(recorded, vec![Some(repo_a_file), None]);
 
     ephemeral_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(shell.write("/ctl", b"resume roll-a").await.is_err());
+    assert!(shell.write("/history/ctl", b"resume roll-a").await.is_err());
 }
 
 #[tokio::test]
@@ -335,11 +347,10 @@ async fn history_summary_files_enforce_redaction_revision_and_delete() {
             move || Some(memory_dir.clone())
         })),
     );
-    let fs = Arc::new(crate::flat_fs::FlatServiceFs::new(svc));
-    let shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(fs));
+    let shell = mounted_history(svc).await;
 
     let initial: alan_agent_engine::ProjectContinuitySummaryView =
-        serde_json::from_slice(&shell.cat("/summary").await.unwrap()).unwrap();
+        serde_json::from_slice(&shell.cat("/history/summary").await.unwrap()).unwrap();
     assert!(!initial.exists);
     assert!(!initial.deleted);
 
@@ -349,12 +360,12 @@ async fn history_summary_files_enforce_redaction_revision_and_delete() {
         "expected_revision": 0
     });
     shell
-        .write("/summary_ctl", edit_payload.to_string().as_bytes())
+        .write("/history/summary_ctl", edit_payload.to_string().as_bytes())
         .await
         .unwrap();
 
     let updated: alan_agent_engine::ProjectContinuitySummaryView =
-        serde_json::from_slice(&shell.cat("/summary").await.unwrap()).unwrap();
+        serde_json::from_slice(&shell.cat("/history/summary").await.unwrap()).unwrap();
     assert!(updated.exists);
     let summary = updated.summary.unwrap();
     assert_eq!(summary.revision, 1);
@@ -369,7 +380,7 @@ async fn history_summary_files_enforce_redaction_revision_and_delete() {
     });
     assert!(
         shell
-            .write("/summary_ctl", stale_edit.to_string().as_bytes())
+            .write("/history/summary_ctl", stale_edit.to_string().as_bytes())
             .await
             .is_err()
     );
@@ -379,12 +390,15 @@ async fn history_summary_files_enforce_redaction_revision_and_delete() {
         "expected_revision": 1
     });
     shell
-        .write("/summary_ctl", delete_payload.to_string().as_bytes())
+        .write(
+            "/history/summary_ctl",
+            delete_payload.to_string().as_bytes(),
+        )
         .await
         .unwrap();
 
     let after_delete: alan_agent_engine::ProjectContinuitySummaryView =
-        serde_json::from_slice(&shell.cat("/summary").await.unwrap()).unwrap();
+        serde_json::from_slice(&shell.cat("/history/summary").await.unwrap()).unwrap();
     assert!(after_delete.deleted);
     assert!(!after_delete.markdown_recall_active);
 
@@ -395,12 +409,15 @@ async fn history_summary_files_enforce_redaction_revision_and_delete() {
         "expected_revision": 2
     });
     shell
-        .write("/summary_ctl", rollback_payload.to_string().as_bytes())
+        .write(
+            "/history/summary_ctl",
+            rollback_payload.to_string().as_bytes(),
+        )
         .await
         .unwrap();
 
     let after_rollback: alan_agent_engine::ProjectContinuitySummaryView =
-        serde_json::from_slice(&shell.cat("/summary").await.unwrap()).unwrap();
+        serde_json::from_slice(&shell.cat("/history/summary").await.unwrap()).unwrap();
     assert!(after_rollback.exists);
     assert!(!after_rollback.deleted);
     assert!(after_rollback.markdown_recall_active);
@@ -409,7 +426,12 @@ async fn history_summary_files_enforce_redaction_revision_and_delete() {
     assert!(restored.goal.contains("Harden sandbox"));
 
     ephemeral_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(shell.write("/summary_ctl", b"delete").await.is_err());
+    assert!(
+        shell
+            .write("/history/summary_ctl", b"delete")
+            .await
+            .is_err()
+    );
 }
 
 #[test]

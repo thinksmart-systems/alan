@@ -503,3 +503,93 @@ fn dedicated_host_start_guides_users_to_foreground_alan() {
         "{output:?}"
     );
 }
+
+fn isolated_host_command(home: &Path, project: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_alan"));
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", home)
+        .env("CFFIXED_USER_HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("TMPDIR", home)
+        .current_dir(project);
+    cmd
+}
+
+async fn project_summary(
+    home: &Path,
+    project: &Path,
+    flags: &[&str],
+    new_goal: Option<&str>,
+) -> Option<String> {
+    let instance = tempfile::tempdir_in(home).unwrap();
+    let paths = HostEndpointPaths::from_runtime_dir(instance.path()).unwrap();
+    let mut child = ForegroundChild(
+        isolated_host_command(home, project)
+            .env("ALAN_INSTANCE_RUNTIME_DIR", instance.path())
+            .args(["host", "serve", "--no-auto-mount", "--no-resume-update"])
+            .args(flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(wait_for_host_ready(&paths).await);
+    let attachment = LocalAttachment::new(paths).connect().await.unwrap();
+    let shell = alan_shell::Shell::new(attachment.root.clone());
+    if let Some(goal) = new_goal {
+        let body = serde_json::json!({"action":"edit","goal":goal,"expected_revision":0});
+        shell
+            .write("/agent/history/summary_ctl", body.to_string().as_bytes())
+            .await
+            .unwrap();
+    }
+    let summary: serde_json::Value =
+        serde_json::from_slice(&shell.cat("/agent/history/summary").await.unwrap()).unwrap();
+    drop(shell);
+    drop(attachment);
+    drop(child.0.stdin.take());
+    assert!(wait_for_child_exit(&mut child.0).await.unwrap().success());
+    summary["summary"]["goal"].as_str().map(str::to_owned)
+}
+
+#[tokio::test]
+async fn project_summaries_do_not_follow_equal_namespace_paths_between_boots() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = temp.path();
+    let a = home.join("alpha");
+    let b = home.join("beta");
+    for path in [&a, &b] {
+        std::fs::create_dir(path).unwrap();
+        assert!(
+            isolated_host_command(home, path)
+                .args(["project", "bind"])
+                .arg(path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let read = |project| project_summary(home, project, &[], None);
+    assert_eq!(
+        project_summary(home, &a, &[], Some("Alpha only"))
+            .await
+            .as_deref(),
+        Some("Alpha only")
+    );
+    assert_eq!(read(&b).await, None);
+    assert_eq!(read(home).await, None);
+    assert_eq!(
+        project_summary(home, &b, &[], Some("Beta only"))
+            .await
+            .as_deref(),
+        Some("Beta only")
+    );
+    assert_eq!(
+        project_summary(home, &a, &["--ephemeral"], None).await,
+        None
+    );
+    assert_eq!(read(&a).await.as_deref(), Some("Alpha only"));
+    assert_eq!(read(&b).await.as_deref(), Some("Beta only"));
+}
