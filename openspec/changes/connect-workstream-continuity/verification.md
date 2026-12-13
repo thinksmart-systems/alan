@@ -120,6 +120,22 @@ launchers still load the individual record under its lease.
 
 ## Explicit creation at the Root
 
+The Root pins the canonical project at startup. At admission and again
+under the stream lease, match the exact project against active Host
+projections. A saved grant reference only constrains the selection.
+A parent may change its working directory without changing the project.
+The child receives a read-only mount and a namespace cwd. With no
+projections and no saved reference, an explicitly unmounted Root can
+still start a child with no Host files. Never infer a grant from task text.
+
+- `project_mount_follows_live_exact_grant_without_changing_parent_cwd`
+  exercises another cwd, a broader mount, a conflicting reference and
+  loss of the active grant.
+- `new_agent_budget_extension_replays_exact_creation_without_generation`
+  exhausts the last Tool attempt, approves the correlated budget request
+  and checks that the original create-only call is still governed, with
+  no fabricated Tool result and no model turn.
+
 The protocol test `delegation_cannot_choose_a_mount_or_escalate_to_a_writer`
 checks that only the typed request becomes a forced follow-up, retaining
 the caller UUID. The engine resolves that UUID to a one-off stream name.

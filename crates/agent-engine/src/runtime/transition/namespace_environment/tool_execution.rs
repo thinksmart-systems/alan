@@ -33,6 +33,21 @@ impl NamespaceToolExecution {
         context.tool_runner.process_binding(context.pid)
     }
 
+    pub(crate) fn read_only_project_mount(
+        &self,
+        binding: &crate::ProjectBinding,
+    ) -> Result<Option<alan_agent_protocol::SpawnHostMount>> {
+        let Some(context) = self.tool_process_context.as_ref() else {
+            anyhow::ensure!(binding.grant_ref.is_none(), "Project grant is unavailable");
+            return Ok(None);
+        };
+        context.tool_runner.read_only_project_mount(
+            context.pid,
+            &binding.canonical_root_path,
+            binding.grant_ref.as_deref(),
+        )
+    }
+
     pub(crate) fn default_cwd(&self) -> Option<std::path::PathBuf> {
         self.execution_binding()
             .map(|binding| binding.namespace_cwd)

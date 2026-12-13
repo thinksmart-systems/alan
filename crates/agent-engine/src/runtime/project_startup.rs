@@ -33,6 +33,8 @@ pub struct ProjectWorkstreamStoreRef {
 /// Read-only Project Ledger and unread workflow Inbox snapshot loaded for Root Agent startup.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectStartupContext {
+    /// Host-only identity pinned at startup. Never grant access from this path.
+    pub(crate) canonical_root_path: PathBuf,
     pub store: ProjectWorkstreamStoreRef,
     pub ledger: ProjectLedger,
     pub unread_inbox: Vec<InboxDigestEntry>,
@@ -47,6 +49,7 @@ impl ProjectStartupContext {
         unread_inbox: Vec<InboxDigestEntry>,
     ) -> Self {
         Self {
+            canonical_root_path: binding.canonical_root_path.clone(),
             store: ProjectWorkstreamStoreRef {
                 projects_root,
                 project_key: binding.project_key.clone(),

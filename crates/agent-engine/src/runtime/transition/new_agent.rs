@@ -42,17 +42,16 @@ where
         !state.machine.has_pending_interaction() && !cancel.is_cancelled(),
         "New Agent cannot replace a wait or cancelled input"
     );
-    let store = state
+    let startup = state
         .runtime_config
         .project_startup_context
         .as_ref()
-        .context("unbound Root")?
-        .store
-        .clone();
+        .context("unbound Root")?;
+    let store = startup.store.clone();
     ensure!(store.project_key == req.project_key, "project changed");
     let stream = format!("agent-{}", req.id.simple());
     let name = stream.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    let binding = tokio::task::spawn_blocking(move || -> Result<_> {
         let binding = crate::load_project_binding(&store.projects_root, &store.project_key)?
             .context("project unbound")?;
         ensure!(
@@ -65,15 +64,23 @@ where
                 .is_none(),
             "creation identity already has a Workstream"
         );
-        Ok(())
+        Ok(binding)
     })
     .await??;
-    let call = NormalizedToolCall {
+    ensure!(
+        binding.canonical_root_path == startup.canonical_root_path,
+        "project root changed"
+    );
+    let mut call = NormalizedToolCall {
         id: submission.id.clone(),
         name: "spawn_subagent".into(),
         arguments: serde_json::json!({"role":req.role,"task":req.task,"background":true,
             "read_only":true,"write_mode":"read_only","create_only":true,"stream_name":stream,"persistence":"one_off","scope":req.role}),
     };
+    if let Some(mount) = state.tool_execution().read_only_project_mount(&binding)? {
+        call.arguments["cwd"] = serde_json::json!(mount.target);
+        call.arguments["host_mounts"] = serde_json::json!([mount]);
+    }
     let files = state.agent_files();
     let writer = files.begin_tape_generation().await?;
     let body = format!("New Agent · {}\n{}", req.role, req.task);
@@ -118,6 +125,28 @@ where
         explicit_command::retain_pending_tool_batch(state, std::slice::from_ref(&call));
         state.machine.set_turn_activity(TurnActivityState::Paused);
         return Ok(true);
+    }
+    // A placeholder would make the budget handler treat the call as
+    // finished and drop it from the continuation.
+    if let Err(error) = &result
+        && let Some(exhausted) =
+            error.downcast_ref::<crate::agent_machine::task_budget::Exhausted>()
+    {
+        if crate::runtime::task_budget::pause_tool_batch(
+            state,
+            exhausted,
+            std::slice::from_ref(&call),
+            false,
+            emit,
+        )
+        .await?
+        {
+            state.machine.set_turn_activity(TurnActivityState::Paused);
+            return Ok(true);
+        }
+        // Cancellation already recorded a terminal tool result.
+        state.machine.set_turn_activity(TurnActivityState::Idle);
+        anyhow::bail!("New Agent interrupted");
     }
     state.machine.set_turn_activity(TurnActivityState::Idle);
     let payload = state.machine.tool_payload_by_call_id(&call.id);

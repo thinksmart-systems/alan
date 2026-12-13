@@ -242,9 +242,21 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
         }
         let bound = crate::load_project_binding(&store.projects_root, &store.project_key)
             .map_err(|e| prelaunch_err("workstream_store_error", e.to_string()))?;
-        if !bound.is_some_and(|b| {
-            b.version == crate::runtime::PROJECT_BINDING_VERSION && b.grant_ref == store.grant_ref
-        }) {
+        let bound = bound
+            .filter(|b| {
+                b.version == crate::runtime::PROJECT_BINDING_VERSION
+                    && b.grant_ref == store.grant_ref
+            })
+            .ok_or_else(|| {
+                prelaunch_err("project_not_bound", "Project changed before dispatch.")
+            })?;
+        let mount = runtime
+            .tool_execution()
+            .read_only_project_mount(&bound)
+            .map_err(|_| prelaunch_err("project_not_bound", "Project grant unavailable."))?;
+        if mount.as_slice() != request.host_mounts
+            || mount.as_ref().map(|m| &m.target) != request.cwd.as_ref()
+        {
             return Err(prelaunch_err(
                 "project_not_bound",
                 "Project changed before dispatch.",

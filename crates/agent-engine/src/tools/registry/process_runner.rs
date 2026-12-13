@@ -339,6 +339,64 @@ impl ToolProcessRunner {
         authority.git_push_delegations(pid)
     }
 
+    /// Reconcile a copy for each public root. Do not change the Process cwd,
+    /// reuse a cached adapter or delegate an ancestor of the bound project.
+    pub(crate) fn read_only_project_mount(
+        &self,
+        pid: u64,
+        project: &Path,
+        expected: Option<&str>,
+    ) -> Result<Option<alan_agent_protocol::SpawnHostMount>> {
+        let authority = self
+            .inner
+            .process_authorities
+            .lock()
+            .expect("process authority mutex poisoned")
+            .get(&pid)
+            .cloned();
+        let Some(authority) = authority else {
+            anyhow::ensure!(expected.is_none(), "Project grant is unavailable");
+            return Ok(None);
+        };
+        let roots = authority.project_knowledge_roots(pid);
+        if roots.is_empty() && expected.is_none() {
+            return Ok(None);
+        }
+        let binding = self
+            .process_binding(pid)
+            .context("Project binding is unavailable")?;
+        let mut selected = None;
+        for target in roots {
+            let mut probe = binding.clone();
+            probe.namespace_cwd = target.clone();
+            probe.cwd_grant_id = None;
+            let scoped = authority
+                .reconcile(pid, probe)
+                .map_err(|_| anyhow::anyhow!("Cannot verify project grant"))?;
+            let Some(grant) = scoped.cwd_grant_id.as_ref() else {
+                continue;
+            };
+            if expected.is_some_and(|id| id != grant)
+                || scoped.namespace_cwd != target
+                || !scoped.adapter().is_some_and(|adapter| {
+                    adapter
+                        .resolve_path(&target, &target)
+                        .is_ok_and(|path| path == project)
+                })
+            {
+                continue;
+            }
+            anyhow::ensure!(selected.is_none(), "Ambiguous project grant");
+            selected = Some(alan_agent_protocol::SpawnHostMount {
+                grant: grant.clone(),
+                target,
+                access: alan_agent_protocol::SpawnMountAccess::ReadOnly,
+            });
+        }
+        anyhow::ensure!(selected.is_some(), "No active grant for this project");
+        Ok(selected)
+    }
+
     pub(crate) fn project_knowledge_roots(&self, pid: u64) -> Vec<PathBuf> {
         let Some(authority) = self
             .inner
