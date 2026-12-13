@@ -178,10 +178,10 @@ mod tests {
 
     const PATH: &str = "/mnt/work/catalog";
 
-    // After dispatch, hold generation until the observer sees the child.
+    #[derive(Default)]
     struct Dispatch {
-        resume: Arc<tokio::sync::Semaphore>,
         sent: bool,
+        asked: bool,
     }
 
     #[async_trait::async_trait]
@@ -190,6 +190,9 @@ mod tests {
             &mut self,
             req: alan_llm::GenerationRequest,
         ) -> anyhow::Result<alan_llm::GenerationResponse> {
+            let child = req.messages.iter().any(|m| {
+                m.role == alan_llm::MessageRole::User && m.content.contains("review docs")
+            });
             let mut response = MockLlmProvider::new().generate(req).await?;
             if !self.sent {
                 self.sent = true;
@@ -199,8 +202,14 @@ mod tests {
                     name: "spawn_subagent".into(),
                     arguments: serde_json::json!({"role":"researcher","task":"review docs","read_only":true,"background":true,"stream_name":"docs","persistence":"persistent"}),
                 });
-            } else {
-                let _permit = self.resume.acquire().await?;
+            } else if child && !self.asked {
+                self.asked = true;
+                response.content.clear();
+                response.tool_calls.push(alan_llm::ToolCall {
+                    id: Some("question".into()),
+                    name: "request_user_input".into(),
+                    arguments: serde_json::json!({"title":"Review","prompt":"Choose scope","questions":[{"id":"scope","label":"Scope","prompt":"Which docs?"}]}),
+                });
             }
             Ok(response)
         }
@@ -234,7 +243,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let binding = bind_project_dir(projects.path(), dir.path(), None).unwrap();
         let context = ProjectStartupContext::load_read_only(projects.path(), &binding).unwrap();
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let mut process = AgentProcessConfig::default();
         process.set_project_startup_context(Some(context));
         process.agent_config.core_config.memory.enabled = false;
@@ -252,10 +260,7 @@ mod tests {
         let config = ServiceManagerConfig::ephemeral(
             process,
             launch,
-            LlmClient::new(Dispatch {
-                resume: gate.clone(),
-                sent: false,
-            }),
+            LlmClient::new(Dispatch::default()),
             ToolRegistry::new(),
         );
         let manager = ServiceManager::boot(config).await.unwrap();
@@ -266,9 +271,6 @@ mod tests {
             .write("/agent/root/io/input", b"delegate")
             .await
             .unwrap();
-        if !with_definition {
-            gate.add_permits(1);
-        }
         let mut seen = false;
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -291,12 +293,45 @@ mod tests {
                         assert!(!child["child_run_id"].as_str().unwrap().is_empty());
                         let pid = child["child_pid"].as_u64().unwrap();
                         assert!(shell.cat(&format!("/proc/{pid}/status")).await.is_ok());
-                        seen = true;
-                        gate.add_permits(1);
+                        let requests = format!("/agent/{pid}/requests");
+                        let pending = shell.ls(&requests).await.unwrap_or_default();
+                        if let Some(request) = pending
+                            .iter()
+                            .find(|id| !matches!(id.as_str(), "" | "events" | "clone"))
+                        {
+                            let path = format!("{requests}/{request}");
+                            assert_eq!(
+                                shell.cat(&format!("{path}/kind")).await.unwrap(),
+                                b"structured_input"
+                            );
+                            let conflict = alan_agent_engine::archive_workstream_with_lease(
+                                projects.path(),
+                                &binding.project_key,
+                                "docs",
+                                None,
+                            )
+                            .unwrap_err();
+                            assert!(
+                                conflict.to_string().contains("locked by Interactive"),
+                                "{conflict}"
+                            );
+                            shell
+                                .write(&format!("{path}/response"), br#"{"scope":"README"}"#)
+                                .await
+                                .unwrap();
+                            seen = true;
+                        }
                     }
                 } else if with_definition && seen && observed["streams"][0]["state"] == "idle" {
                     assert_eq!(observed["streams"][0]["name"], "docs");
                     assert!(observed["streams"][0]["rollout_ref"].is_string());
+                    alan_agent_engine::archive_workstream_with_lease(
+                        projects.path(),
+                        &binding.project_key,
+                        "docs",
+                        None,
+                    )
+                    .unwrap();
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
