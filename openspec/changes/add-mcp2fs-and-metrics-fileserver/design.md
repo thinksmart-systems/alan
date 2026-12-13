@@ -10,10 +10,10 @@ This change extends Alan's existing `kind = "fileserver"` and `aP` namespace con
 - File layout per mounted MCP server `<server>`:
   - `README`: compact one-paragraph summary and directory index.
   - `status`: JSON health/connection state.
-  - `tools/`: directory listing tool names; each `tools/<name>/schema.json` returns the tool's JSON Schema on demand.
-  - `call`: write-only (or request/response) control file accepting `{"tool":"<name>","arguments":{...}}` and returning structured JSON output after passing Alan policy/HITE approval.
+  - `tools/`: directory listing tool names. Each `tools/<name>/schema.json` returns the tool's JSON Schema on demand.
+  - `call` accepts a bounded request with tool identity, schema revision, arguments and effect ID. Commit once on clunk. Correlate structured results and redacted receipts to the request and caller.
   - `events`: NDJSON stream of call completions and errors.
-- Because schemas are read only when an agent inspects `tools/<name>/schema.json`, mounting N MCP servers adds **0 tokens** to initial Agent system prompts.
+- Because schemas are read only when an agent inspects `tools/<name>/schema.json`, mounting servers injects no tool schemas into the initial prompt.
 
 ### 2. `/mnt/metrics` Telemetry FileServer
 
@@ -24,10 +24,18 @@ This change extends Alan's existing `kind = "fileserver"` and `aP` namespace con
 
 ### 3. Per-Workstream Mount Allowlists
 
-- Workstream spawn parameters accept `allowed_mounts: Vec<String>` (defaulting to least-privilege: workspace + read-only `memfs` + `routefs` + `/mnt/metrics`).
+- Workstream spawn parameters accept `allowed_mounts: Vec<String>` intersected with the caller’s delegable authority and child policy. Preserve mandatory runtime bindings and omit optional services unless explicitly delegated.
 - `alan-kernel` constructs the child's namespace with only the explicitly granted `/mnt/<service>` mounts; accessing an unmounted service returns `NotFound` at the kernel namespace boundary.
 
 ### 4. Vertex AI Catalog & Optional `/mnt/media`
 
 - Keep `crates/llm/src/gemini_catalog.rs` dynamically discovering official `gemini-*` models while refreshing `VERTEX_BASELINE_MODEL_SLUGS` for offline/Express fallback.
 - Optional `media-fileserver` (`/mnt/media`) runs as a standard `kind = "fileserver"` package on the Host, reusing the configured Vertex AI Connection profile so credentials never enter child workstreams or containers.
+
+### 5. Discovery and execution
+
+[OpenAI mcpfs](https://github.com/openai/mcpfs) separates a common virtual tree from FUSE and virtiofs adapters. Reuse the discovery pattern with Alan's own aP transport. Keep native domain trees such as `/mnt/github` independent. The outward `alan mcp-serve` control plane remains a separate direction.
+
+Index visible `resources/`, `skills/` and tools on demand. Scope search, pagination, caches and negative results by server identity, connection, grant revision and catalog generation. Encode names reversibly, disambiguate collisions and reject traversal. Refresh after server change, reconnect or expiry. Treat descriptions and Skill content as untrusted data. Exposing a Skill never installs or activates it.
+
+Optional `/bin` adapters use the identical call path. A read-only mount cannot by itself authorize running a command. Validate current visibility, schema, limits and approval before dispatch. Preserve durable effect identity on timeout and reconcile with the owner. Direct mode remains an explicit alternative without duplicate exposure.

@@ -28,9 +28,9 @@ approval gates on every `call` write.
 ### Requirement: Live telemetry projects as a read-only FileServer at `/mnt/metrics`
 `AlanOsHost` SHALL mount a read-only `MetricsFileServer` at `/mnt/metrics` exposing
 `summary.json`, `workstreams/<name>.json`, and a streaming NDJSON `events` file accessible to both
-local agents and `AgentActorView::Client` attachments.
+authorized agents and `AgentActorView::Client` attachments within their respective scope.
 
-#### Scenario: Client and agent read identical live telemetry
+#### Scenario: Equally scoped readers receive consistent telemetry
 - **WHEN** a workstream consumes tokens or completes a turn
 - **THEN** `/mnt/metrics/summary.json` and `/mnt/metrics/workstreams/<name>.json` reflect the
   updated counts and costs
@@ -38,7 +38,7 @@ local agents and `AgentActorView::Client` attachments.
 
 ### Requirement: Child workstreams receive only explicitly allowed `/mnt/<service>` mounts
 When Root spawns a child workstream, `alan-kernel` SHALL bind only the `/mnt/<service>` mounts
-explicitly listed in that workstream's mount allowlist, and SHALL return `NotFound` for any
+authorized by both the parent delegation and child policy and listed in that workstream's mount allowlist, and SHALL return `NotFound` for any
 unmounted service path.
 
 #### Scenario: Unmounted capability is invisible to child workstream
@@ -55,3 +55,23 @@ without exposing secrets to agent namespaces.
 - **WHEN** an agent invokes `/mnt/media` with an explicit mount grant
 - **THEN** the Host-side `fileserver` executes the Vertex AI request using the configured Connection
   profile and writes only the generated asset reference back to the agent namespace
+
+### Requirement: Discovery is scoped and inert
+
+The bridge SHALL scope resources, Skills, schemas, search results and caches to the current principal. The metrics service SHALL enforce equivalent visibility independently. Discovery and help SHALL NOT invoke tools or activate instructions.
+
+#### Scenario: Names collide or visibility narrows
+- **WHEN** multiple tools map to similar filenames or a grant changes while a listing is cached
+- **THEN** preserve distinct identities, invalidate obsolete visibility including open handles and prevent traversal or discovery of hidden entries
+
+#### Scenario: Usage data is incomplete
+- **WHEN** a subscriber misses an event or lacks access to a Workstream
+- **THEN** expose gaps and unknown values without fabricating zeroes or revealing unrelated totals
+
+### Requirement: Adapters share one effect protocol
+
+File and command calls SHALL validate current policy, schema, authority, budget and approval for the precise operation. Both SHALL correlate requests, receipts and bounded results by effect identity.
+
+#### Scenario: Command races a file call
+- **WHEN** a second adapter submits the same effect after an ambiguous timeout
+- **THEN** return the known receipt or mark it unresolved pending reconciliation. Never replay an unknown effect or accept different arguments under the same identity

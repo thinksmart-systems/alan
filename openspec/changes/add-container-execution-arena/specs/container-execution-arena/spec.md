@@ -4,16 +4,14 @@
 
 Defines Alan's cross-platform `ExecutionArena` isolation contract: Host-trusted control plane with
 per-workstream credential-free microVM/container execution on macOS (`apple/container`) and Linux
-(`libkrun`/`crun`), `VirtioFS` CoW workspaces, per-project cache volumes, and `aP over vsock` Guest
+(`libkrun`/`crun`), `VirtioFS` CoW workspaces, optional vetted dependency snapshots, and `aP over vsock` Guest
 FUSE namespace projection.
 
 ## ADDED Requirements
 
 ### Requirement: Control plane and credentials stay on Host while tool execution runs in `ExecutionArena`
 Alan SHALL keep `alan9 Kernel`, `Agent Execution Engine`, policy/budget enforcement, rollout
-evidence, and `Connection Service` credentials on the Host, and SHALL execute write-capable
-workstream tool commands inside an isolated, credential-free, network-disabled (`--network none`)
-`ExecutionArena` when a Tier A or Tier B container backend is available.
+evidence, and `Connection Service` credentials on the Host. Container execution SHALL disable direct networking, exclude secrets and restrict service access to mediated grants.
 
 #### Scenario: Arena process has zero credentials and no direct network egress
 - **WHEN** a tool command runs inside a Tier A or Tier B `ExecutionArena`
@@ -32,23 +30,26 @@ workstream tool commands inside an isolated, credential-free, network-disabled (
 - **THEN** the request traverses `Guest FUSE -> aP socket -> Host alan-kernel -> Host fileserver`
 - **AND** all OAuth credentials and `network_domains` egress remain strictly on the Host
 
-### Requirement: Workstream arena mounts CoW workspace and per-project dependency cache
-Each `ExecutionArena` SHALL mount only the workstream's Tier-3 CoW workspace clone at `/workspace`
-and an isolated per-project package-cache volume (`cargo`, `pnpm`, `pip`) at `/cache`, without
-exposing the primary working tree or other projects' caches.
+### Requirement: Isolation is independently enforced and reported
 
-#### Scenario: Parallel builds reuse project cache without cross-project leakage
-- **WHEN** two workstreams in the same project run builds inside separate microVMs
-- **THEN** each writes only to its own CoW `/workspace` while sharing that project's `/cache` volume
-- **AND** neither container can read another project's files or caches
+The Host SHALL verify the effective isolation minimum before launch and on restart, including any stronger user request. Report required and effective isolation, workspace type and service scope separately in status and Inspector.
 
-### Requirement: Cross-platform `ArenaBackend` selects highest available tier with honest fallback
-`crates/os-host` SHALL select `AppleContainerBackend` (macOS 26+ arm64), `LibkrunBackend` (Linux
-KVM), `RootlessOciBackend` (Linux non-KVM), or `HostNativeBackend` (Seatbelt/Landlock fallback)
-automatically and SHALL report the active `IsolationTier` truthfully in process status and GUI
-Inspector surfaces.
+#### Scenario: Required virtualization is absent
+- **WHEN** an untrusted build, third-party Agent binary or explicit policy requires a microVM and no qualified backend exists
+- **THEN** refuse launch with a reason even if a native sandbox, CoW workspace or rootless OCI runtime is available
 
-#### Scenario: Missing `apple/container` falls back cleanly to Tier C
-- **WHEN** `apple/container` is not installed on macOS
-- **THEN** `AlanOsHost` falls back to `HostNativeBackend` (Seatbelt) without crashing
-- **AND** process status and Inspector report `HostNativeFallback` rather than claiming microVM isolation
+#### Scenario: Trusted native work
+- **WHEN** policy and task permit native execution and its required sandbox is verified
+- **THEN** report the actual native sandbox. A write by itself does not mandate virtualization or widen a grant
+
+### Requirement: Guest state has a bounded lifetime
+
+Guests SHALL receive only a scoped workspace clone, optional vetted read-only dependency cache, private scratch and mediated services. Host review and authorization SHALL precede applying output to the original.
+
+#### Scenario: Workspaces share dependencies
+- **WHEN** parallel guests use the same project cache
+- **THEN** neither can modify shared dependencies, access unrelated files or import host credentials
+
+#### Scenario: A grant is revoked
+- **WHEN** a guest retains a service handle during revocation
+- **THEN** deny subsequent operations including on existing handles and tear down the broker and scratch on exit without merging artifacts

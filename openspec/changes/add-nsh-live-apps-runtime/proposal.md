@@ -9,16 +9,18 @@ Chat-first sidebars and Markdown tables break down when Pro Users orchestrate co
 - **Plan 9 `rio`-Style Native Desktop OS UI in `Alan.app`**:
   - The system bar provides creation, cross-instance activity, pending decisions and tiling controls.
   - One scrolling desktop spans projects and instances. Acme-style window tags expose the source path and view operations. A compact Dock maps the viewport and opens the system launcher.
-  - Session history is an on-demand Namespace view. Project binding scopes both discovery and recovery. Resuming a session opens a separate foreground instance.
+  - Session history is an on-demand Namespace view. Project binding scopes both discovery and recovery. Focus live work first. Explicit historical restoration may open a separate foreground instance.
   - **Fusion Mode (Host-Native Pop-Out)**: pop any desktop window out into an independent macOS/Linux native OS window managed by the host window manager.
   - Strictly preserves pure `aP`, zero private business DB, zero ambient background daemon, and no embedded PTY.
 - **QuickJS `.nshpkg` Sandbox Host**: Embed `nsh`'s QuickJS package runtime inside `Alan.app` (`nsh-core 0.9+`) with **zero ambient host filesystem or network access**; each mounted app receives only a capability-scoped `aP` handle bound to its project/workstream allowlist.
-- **Bi-Directional `/mnt/ui/<app>` Semantic Bridge**: Expose every loaded app's `nsh-ui-sdk` `nsh-agent/0.3` bridge (`snapshot`, `query`, `act`, `observe`, fail-closed HMAC `confirmToken`) as an `aP` `FileServer` at `/mnt/ui/<app>` so humans and agents co-operate on live native windows.
+- **Bi-Directional `/mnt/ui/<app>` Semantic Bridge**: Expose an authorized app's `nsh-ui-sdk` `nsh-agent/0.3` bridge (`snapshot`, `query`, `act`, `observe`, fail-closed HMAC `confirmToken`) as an `aP` `FileServer` at `/mnt/ui/<app>` so humans and agents co-operate on live native windows.
 - **Agent App Authoring Loop & Two Dogfooded Starter `.nshpkg` Apps**:
-  - Ship an `alan-live-app` skill enforcing `nsh check` + `nsh test` + `nsh build` before launching an app onto the desktop, plus `Ephemeral -> Promote` lifecycle.
+  - Ship an `alan-live-app` skill enforcing `nsh check` + `nsh test` + `nsh build` before launching an app onto the desktop, plus explicit project retention, personal installation and sharing choices.
   - Dogfood two default-installed, uninstallable TSX + `nsh-ui-sdk` `.nshpkg` apps: **Workstreams & Spec Tracker** and **Live Metrics & Budget Monitor**.
 
 ## Impact
 
-- Affected components: `apps/alan-gui`, `crates/os-host` (`/mnt/ui/<app>` `FileServer` registration), `crates/service-manager` (Quartermaster `kind = "app"` `.nshpkg` catalog), new starter apps under `apps/alan-live-apps/`, and `.agents/skills/alan-live-app/`.
+Phase 8 in [ADR-0068](../../../docs/adr/0068-personal-computing-and-composable-intelligence.md).
+
+- Affected components: `apps/alan-gui`, `crates/os-host` (`/mnt/ui/<app>` `FileServer` registration), `crates/service-manager` (Quartermaster package lifecycle and verified artifact references), new starter apps under `apps/alan-live-apps/`, and `.agents/skills/alan-live-app/`.
 - Architectural authority: [ADR-0067](../../../docs/adr/0067-plan9-fileserver-containers-and-nsh-live-apps.md) (amending [ADR-0064](../../../docs/adr/0064-file-tree-native-alan-gui-direction.md)'s UI-layer windowing boundary).

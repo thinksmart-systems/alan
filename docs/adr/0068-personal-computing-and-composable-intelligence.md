@@ -72,7 +72,7 @@ recovery cases. Keep the existing personal daily-use qualification gates.
 | 3 | [`add-personal-environment`](../../openspec/changes/add-personal-environment/proposal.md) | Return to work across domains without copying grants |
 | 4 | [`add-namespace-plumbing`](../../openspec/changes/add-namespace-plumbing/proposal.md) | Open the same scoped resource from multiple clients |
 | 5 | [`compose-intelligence-capabilities`](../../openspec/changes/compose-intelligence-capabilities/proposal.md) | Bounded advice with deterministic fallback and auditable cost |
-| 6 | `add-mcp2fs-and-metrics-fileserver` | Discover only visible tools and correlate effects and usage |
+| 6 | [`add-mcp2fs-and-metrics-fileserver`](../../openspec/changes/add-mcp2fs-and-metrics-fileserver/proposal.md) | Discover only visible tools and correlate effects and usage |
 | 7 | [`add-container-execution-arena`](../../openspec/changes/add-container-execution-arena/proposal.md) | Demonstrate actual isolation or refuse launch |
 | 8 | [`add-nsh-live-apps-runtime`](../../openspec/changes/add-nsh-live-apps-runtime/proposal.md) | Verify, run, inspect and promote a scoped app |
 
