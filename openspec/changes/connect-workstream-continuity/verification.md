@@ -101,3 +101,19 @@ A probe creates no directory or lock file and never publishes a Host PID.
 Missing metadata under contention cannot establish the holder. An invalid
 lock path produces unknown. Holder kind is a hint because the lock may change
 during observation. This does not qualify the scheduler or authorize resume.
+
+## Independent writers and shared discovery
+
+Run the engine library tests filtered by `workstream` and the Alan CLI
+library and binary tests. Twelve threads updating distinct names in one
+new project retain twelve matching Ledger entries. Corrupt and future
+index formats reject a change without advancing the stream file. Holding
+a stream lease denies interactive creation and terminal edits to that
+stream. A persistent archived name cannot be recycled by omitting the
+requested persistence.
+
+The stream lease protects the input record through launch. The project
+writer lock covers the short shared index update across different names.
+It does not cover model or tool work. The two file replacements remain
+individually atomic. After interruption the index can lag a stream, so
+launchers still load the individual record under its lease.
