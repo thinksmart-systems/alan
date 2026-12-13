@@ -716,7 +716,13 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
         && !process.ephemeral_context
         && let Some(context) = &process.project_startup_context
     {
-        work_catalog::mount(&local_entry, context.store.clone());
+        work_catalog::mount(
+            &local_entry,
+            context.store.clone(),
+            boot_id,
+            &agent_runtime,
+            procfs.clone(),
+        );
     }
     let root_unit = manifest
         .get("root-agent")
