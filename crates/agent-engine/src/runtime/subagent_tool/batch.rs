@@ -200,7 +200,10 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                     delegated_result: None,
                 })
             } else {
-                match prepare_workstream_launch(runtime, &request).await {
+                // This flag only narrows the launch contract. It cannot grant access.
+                let create_only =
+                    tool_call.arguments.get("create_only") == Some(&Value::Bool(true));
+                match prepare_workstream_launch(runtime, &request, create_only).await {
                     Ok(prepared_ws) => {
                         if let Some(model) = prepared_ws.effective_model {
                             spec.runtime_overrides.model = Some(model);

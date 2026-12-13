@@ -175,11 +175,12 @@ pub(in crate::runtime) async fn revalidate_live_task_budget(
 pub(in crate::runtime) async fn prepare_workstream_launch(
     runtime: &DelegatedSkillRuntime<'_>,
     request: &SubagentSpawnRequest,
+    create_only: bool,
 ) -> std::result::Result<PreparedWorkstreamLaunch, Box<PrelaunchFailure>> {
     revalidate_live_host_mounts(runtime, &request.host_mounts).await?;
 
     let Some(stream_name) = request.stream_name.as_deref() else {
-        if request.persistence == Some(WorkstreamPersistence::Persistent) {
+        if create_only || request.persistence == Some(WorkstreamPersistence::Persistent) {
             return Err(prelaunch_err(
                 "invalid_request",
                 "Persistent workstreams require a non-empty stream_name.",
@@ -202,7 +203,7 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
     }
 
     let Some(store) = runtime.workstream_store().cloned() else {
-        if request.persistence == Some(WorkstreamPersistence::Persistent) {
+        if create_only || request.persistence == Some(WorkstreamPersistence::Persistent) {
             return Err(prelaunch_err(
                 "project_not_bound",
                 "Persistent named workstreams require an explicitly bound non-ephemeral project.",
@@ -230,6 +231,27 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
             )
         })?;
 
+    if create_only {
+        // Another boot may have accepted and even archived this request
+        // since the initial admission check. Never overwrite its evidence.
+        if existing.is_some() {
+            return Err(prelaunch_err(
+                "workstream_exists",
+                "This creation identity already has a Workstream.",
+            ));
+        }
+        let bound = crate::load_project_binding(&store.projects_root, &store.project_key)
+            .map_err(|e| prelaunch_err("workstream_store_error", e.to_string()))?;
+        if !bound.is_some_and(|b| {
+            b.version == crate::runtime::PROJECT_BINDING_VERSION && b.grant_ref == store.grant_ref
+        }) {
+            return Err(prelaunch_err(
+                "project_not_bound",
+                "Project changed before dispatch.",
+            ));
+        }
+        revalidate_live_task_budget(runtime).await?;
+    }
     if let Some(existing) = existing {
         match existing.state {
             WorkstreamState::Running => {
@@ -393,7 +415,7 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
     }
 
     let persistence = request.effective_persistence();
-    if persistence == WorkstreamPersistence::Persistent {
+    if !create_only && persistence == WorkstreamPersistence::Persistent {
         revalidate_live_task_budget(runtime).await?;
     }
     let write_isolation = prepare_write_isolation(runtime, request, None, None).await?;

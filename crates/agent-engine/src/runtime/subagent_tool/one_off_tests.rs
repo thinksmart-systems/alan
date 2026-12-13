@@ -1,0 +1,109 @@
+use super::*;
+
+#[tokio::test]
+async fn one_off_workstream_auto_collapses_to_archived_while_retaining_rollout_evidence() {
+    let temp = TempDir::new().unwrap();
+    let projects_root = temp.path().join("projects");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let binding = bind_project_dir(&projects_root, &repo, None).unwrap();
+    let store = ProjectWorkstreamStoreRef {
+        projects_root: projects_root.clone(),
+        project_key: binding.project_key.clone(),
+        grant_ref: None,
+    };
+
+    let mut harness = build_harness(Some(store), None, None);
+    let rollout_path = temp.path().join("oneoff-rollout.jsonl");
+    let rollout_clone = rollout_path.clone();
+    let spawn_fn: SubagentSpawnFn = Arc::new(move |_runtime, _spec, _cancel, _resume, _tracker| {
+        let rollout_path = rollout_clone.clone();
+        Box::pin(async move {
+            Ok(ChildRuntimeResult {
+                status: ChildRuntimeStatus::Completed,
+                process_path: "/proc/11".to_string(),
+                child_run_id: Some("run-oneoff".to_string()),
+                rollout_path: Some(rollout_path),
+                output_text: "lint ok".to_string(),
+                turn_summary: None,
+                structured_output: None,
+                warnings: Vec::new(),
+                error_message: None,
+                pause: None,
+                child_run: None,
+            })
+        })
+    });
+
+    let cancel = CancellationToken::new();
+    let mut emit = |_event: Event| async {};
+    let call = NormalizedToolCall {
+        id: "call_oneoff".to_string(),
+        name: "spawn_subagent".to_string(),
+        arguments: json!({
+            "role": "checker",
+            "task": "Run lint check",
+            "stream_name": "lint-pass"
+        }),
+    };
+    handle_spawn_subagent_with_spawn(
+        runtime_from_harness(&mut harness),
+        true,
+        &call,
+        &call.arguments,
+        &cancel,
+        &cancel,
+        &mut emit,
+        spawn_fn,
+    )
+    .await
+    .unwrap();
+
+    let payload = last_tool_payload(&harness.machine, "call_oneoff");
+    assert_eq!(payload["stream_name"], "lint-pass");
+    assert_eq!(payload["persistence"], "one_off");
+    assert_eq!(payload["workstream_state"], "archived");
+    assert_eq!(payload["rollout_ref"], rollout_path.display().to_string());
+
+    let ledger = load_project_ledger(&projects_root, &binding.project_key).unwrap();
+    assert!(ledger.active_streams().is_empty());
+    assert_eq!(ledger.counts().archived, 1);
+    let archived = load_workstream_record(&projects_root, &binding.project_key, "lint-pass")
+        .unwrap()
+        .unwrap();
+    assert_eq!(archived.state, WorkstreamState::Archived);
+    assert_eq!(
+        archived.rollout_ref.as_deref(),
+        Some(rollout_path.to_string_lossy().as_ref())
+    );
+
+    let retry = NormalizedToolCall {
+        id: "creation-retry".into(),
+        name: call.name.clone(),
+        arguments: json!({"role":"checker","task":"Retry","stream_name":"lint-pass","persistence":"one_off","create_only":true}),
+    };
+    let never: SubagentSpawnFn =
+        Arc::new(|_, _, _, _, _| Box::pin(async { unreachable!("a duplicate must not launch") }));
+    handle_spawn_subagent_with_spawn(
+        runtime_from_harness(&mut harness),
+        true,
+        &retry,
+        &retry.arguments,
+        &cancel,
+        &cancel,
+        &mut emit,
+        never,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last_tool_payload(&harness.machine, &retry.id)["error_kind"],
+        "workstream_exists"
+    );
+    assert_eq!(
+        load_workstream_record(&projects_root, &binding.project_key, "lint-pass")
+            .unwrap()
+            .unwrap(),
+        archived
+    );
+}

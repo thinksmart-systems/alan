@@ -117,3 +117,14 @@ writer lock covers the short shared index update across different names.
 It does not cover model or tool work. The two file replacements remain
 individually atomic. After interruption the index can lag a stream, so
 launchers still load the individual record under its lease.
+
+## Explicit creation at the Root
+
+The protocol test `delegation_cannot_choose_a_mount_or_escalate_to_a_writer`
+checks that only the typed request becomes a forced follow-up, retaining
+the caller UUID. The engine resolves that UUID to a one-off stream name.
+The `one_off_tests` regression archives a completed stream before preparing
+a create-only request for the same name. The decision under the stream
+lease returns `workstream_exists` without calling spawn or changing the
+archive. This exercises the check after the initial admission race. It
+does not qualify a client submission path.

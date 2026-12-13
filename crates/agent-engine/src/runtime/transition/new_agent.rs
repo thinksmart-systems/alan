@@ -72,7 +72,7 @@ where
         id: submission.id.clone(),
         name: "spawn_subagent".into(),
         arguments: serde_json::json!({"role":req.role,"task":req.task,"background":true,
-            "read_only":true,"write_mode":"read_only","stream_name":stream,"persistence":"one_off","scope":req.role}),
+            "read_only":true,"write_mode":"read_only","create_only":true,"stream_name":stream,"persistence":"one_off","scope":req.role}),
     };
     let files = state.agent_files();
     let writer = files.begin_tape_generation().await?;
