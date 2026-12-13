@@ -231,7 +231,18 @@ fn register_session_focus(store: Store) {
     let config = StatusPartsConfig::new(ids::SESSION_FOCUS, "Session Focus", move || {
         untracked(|| {
             let mut map = base_state(ids::SESSION_FOCUS);
+            map.insert("view".into(), store.focus_view());
             let focused = store.focused();
+            let revision = focused
+                .as_ref()
+                .filter(|i| {
+                    i.link == Link::Live && i.snap_current() && i.snap.child_issue.is_none()
+                })
+                .map(|i| format!("{:016x}", i.snap.tape_hash));
+            map.insert(
+                "tape_revision".into(),
+                revision.map_or(Value::Null, Value::String),
+            );
             let project = store.focused_project();
             let project_key = project
                 .as_ref()
@@ -286,4 +297,4 @@ mod controls;
 
 #[cfg(test)]
 #[path = "agent_bridge_tests.rs"]
-mod tests;
+pub(crate) mod tests;

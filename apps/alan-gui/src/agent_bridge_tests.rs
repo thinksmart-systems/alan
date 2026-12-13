@@ -30,6 +30,40 @@ where
 }
 
 #[test]
+fn focus_distinguishes_duplicate_tiles_and_namespace_from_process_selection() {
+    with_core_bridge(|registry, store| {
+        let focus = || {
+            registry
+                .snapshot(&AgentSnapshotOptions {
+                    include_off_page: Some(true),
+                    limit: Some(0),
+                    ..Default::default()
+                })
+                .into_iter()
+                .find(|c| c.state.get("id").and_then(Value::as_str) == Some(ids::SESSION_FOCUS))
+                .unwrap()
+                .state
+        };
+        assert_eq!(focus()["view"]["kind"], "home");
+        store
+            .instances
+            .set(vec![mock_live_instance("boot", "/agent/8", "/agent/8")]);
+        store.open_agent("boot".into(), "/agent/8".into(), false);
+        let first = focus()["view"].clone();
+        assert_eq!(first["kind"], "agent");
+        assert_eq!(first["path"], "/agent/8");
+        store.open_agent("boot".into(), "/agent/8".into(), true);
+        assert_ne!(focus()["view"]["tile_id"], first["tile_id"]);
+        store.browse("boot".into(), "/proc/8".into());
+        let current = focus();
+        assert_eq!(current["agent_path"], "/agent/8");
+        assert_eq!(current["view"]["kind"], "namespace");
+        assert_eq!(current["view"]["boot_id"], "boot");
+        assert_eq!(current["view"]["path"], "/proc/8");
+    });
+}
+
+#[test]
 fn session_focus_publishes_adr_0066_fields_reactively() {
     with_core_bridge(|registry, store| {
         let snap = registry.snapshot(&AgentSnapshotOptions {
@@ -975,6 +1009,16 @@ fn dispatch_confirmed_step(
     action: &str,
     args: Vec<Value>,
 ) -> Value {
+    confirm_after(registry, id, action, args, || {})
+}
+
+fn confirm_after(
+    registry: &AgentRegistry,
+    id: &str,
+    action: &str,
+    args: Vec<Value>,
+    before_confirmation: impl FnOnce(),
+) -> Value {
     let challenge = dispatch_external_ipc_request(
         registry,
         &IpcRequest::new(
@@ -987,6 +1031,7 @@ fn dispatch_confirmed_step(
         .as_str()
         .expect("confirmToken minted")
         .to_string();
+    before_confirmation();
     dispatch_external_ipc_request(
         registry,
         &IpcRequest::new(
@@ -1006,7 +1051,7 @@ fn dispatch_confirmed_step(
     .unwrap()
 }
 
-fn mock_live_instance(key: &str, agent: &str, root: &str) -> crate::state::Instance {
+pub(crate) fn mock_live_instance(key: &str, agent: &str, root: &str) -> crate::state::Instance {
     let cand = crate::discovery::Candidate {
         runtime_dir: PathBuf::from(format!("/tmp/alan-test-{key}")),
         status: crate::discovery::HostStatus {
@@ -1250,22 +1295,22 @@ fn rollback_frame_rejects_stale_snapshot_during_agent_switch() {
             is_command: false,
             rollback_turns: Some(1),
         }];
-        let _ = inst.select_agent("/agent/sub".to_string());
-        assert_eq!(inst.agent_path(), "/agent/sub");
+        let _ = inst.select_agent("/agent/9".to_string());
+        assert_eq!(inst.agent_path(), "/agent/9");
         assert!(!inst.snap_current());
 
         store.instances.set(vec![inst]);
         store.focus.set(Some("boot-rb-1".to_string()));
 
-        // While snap still belongs to `/agent/root`, rollback by frame for `/agent/sub` must reject stale snapshot.
+        // While snap still belongs to `/agent/root`, rollback by frame for `/agent/9` must reject stale snapshot.
         let stale = dispatch_confirmed_step(
             registry,
             ids::STAGE_ROLLBACK,
             "press",
             vec![json!({
                 "instance_key": "boot-rb-1",
-                "agent": "/agent/sub",
-                "frame": 0
+                "agent": "/agent/9",
+                "tape_revision": "0000000000000000", "frame": 0
             })],
         );
         assert_eq!(
@@ -1281,20 +1326,30 @@ fn rollback_frame_rejects_stale_snapshot_during_agent_switch() {
             "expected stale snapshot error, got: {stale:?}"
         );
 
-        // Once snapshot catches up to `/agent/sub`, confirmed frame rollback succeeds.
+        // Once snapshot catches up to `/agent/9`, confirmed frame rollback succeeds.
         store.instances.update(|list| {
             if let Some(i) = list.iter_mut().find(|i| i.key() == "boot-rb-1") {
-                i.snap.agent = "/agent/sub".to_string();
+                i.snap.agent = "/agent/9".to_string();
             }
         });
+        let stale_revision = confirm_after(
+            registry,
+            ids::STAGE_ROLLBACK,
+            "press",
+            vec![
+                json!({"instance_key":"boot-rb-1","agent":"/agent/9","frame":0,"tape_revision":"0000000000000000"}),
+            ],
+            || store.instances.update(|list| list[0].snap.tape_hash = 1),
+        );
+        assert_eq!(stale_revision["ok"], false);
         let fresh = dispatch_confirmed_step(
             registry,
             ids::STAGE_ROLLBACK,
             "press",
             vec![json!({
                 "instance_key": "boot-rb-1",
-                "agent": "/agent/sub",
-                "frame": 0
+                "agent": "/agent/9",
+                "tape_revision": "0000000000000001", "frame": 0
             })],
         );
         assert_eq!(

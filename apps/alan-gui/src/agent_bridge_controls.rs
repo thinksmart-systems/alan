@@ -233,6 +233,19 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
                         Some(Value::Null) | Some(Value::String(_)) => None,
                         _ => return ActionOutcome::Error("expected diff file path or null".into()),
                     };
+                    if let Some(path) = &next
+                        && !untracked(|| store.visible_agent()).is_some_and(|i| {
+                            i.snap
+                                .branches
+                                .iter()
+                                .flat_map(|b| &b.changed_files)
+                                .any(|f| &f.path == path)
+                        })
+                    {
+                        return ActionOutcome::Error(
+                            "File is outside the active Changes view".into(),
+                        );
+                    }
                     let prev = untracked(|| store.viewport_diff_file.try_get()).flatten();
                     store.viewport_diff_file.set(next.clone());
                     if next.is_some() {
@@ -273,7 +286,12 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
                 })
                 .action_with_context("setValue", move |ctx, args| {
                     let next = match args.first() {
-                        Some(Value::Number(n)) => n.as_u64().map(|v| v as usize),
+                        Some(Value::Number(n)) => {
+                            match n.as_u64().and_then(|v| usize::try_from(v).ok()) {
+                                Some(index) => Some(index),
+                                None => return ActionOutcome::Error("Invalid Tape frame".into()),
+                            }
+                        }
                         Some(Value::String(s)) if !s.trim().is_empty() => {
                             match s.trim().parse::<usize>() {
                                 Ok(v) => Some(v),
@@ -291,6 +309,12 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
                             );
                         }
                     };
+                    if let Some(index) = next
+                        && !untracked(|| store.visible_agent())
+                            .is_some_and(|i| i.snap.tape_frames.iter().any(|f| f.index == index))
+                    {
+                        return ActionOutcome::Error("Frame is outside the active Tape".into());
+                    }
                     let prev = untracked(|| store.viewport_tape_frame.try_get()).flatten();
                     store.viewport_tape_frame.set(next);
                     if next.is_some() {

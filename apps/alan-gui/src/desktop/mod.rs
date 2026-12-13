@@ -164,6 +164,58 @@ pub(crate) fn install(store: Store) {
 }
 
 impl Store {
+    /// Presentation identity is separate from the Process selected for attachment.
+    /// A Namespace page can be active while that Process remains selected.
+    pub(crate) fn focus_view(&self) -> serde_json::Value {
+        use nsh_ui_sdk::AgentChoice;
+        use serde_json::json;
+        self.desktop.board.with(|board| {
+            if board.overview {
+                return json!({"kind":"overview","tile_id":null});
+            }
+            let Some(tile) = board
+                .active
+                .and_then(|id| board.tile(id))
+                .filter(|tile| !tile.hidden)
+            else {
+                return json!({"kind":"home","tile_id":null});
+            };
+            let id = tile.id;
+            match &tile.target {
+                Target::Home => json!({"kind":"home","tile_id":id}),
+                Target::Project(project) => {
+                    json!({"kind":"project","tile_id":id,"project_key":project})
+                }
+                Target::Namespace(boot) => self.desktop.pages.with(|pages| {
+                    json!({"kind":"namespace","tile_id":id,"boot_id":boot,
+                    "path":pages.get(boot).map(|p|p.path.as_str())})
+                }),
+                Target::Agent(boot, path) => {
+                    let stage = self.stage_tab.get();
+                    json!({"kind":"agent","tile_id":id,"boot_id":boot,"path":path,
+                        "stage":stage.to_wire()})
+                }
+            }
+        })
+    }
+
+    pub(crate) fn visible_agent(&self) -> Option<Instance> {
+        let i = self.focused()?;
+        if i.link != crate::state::Link::Live || !i.snap_current() || i.snap.child_issue.is_some() {
+            return None;
+        }
+        self.desktop.board.with_untracked(|b| {
+            let t = b.tile(b.active?)?;
+            if b.overview
+                || t.hidden
+                || !matches!(&t.target,Target::Agent(k,p) if k==i.key() && p==&i.snap.agent)
+            {
+                return None;
+            }
+            Some(i)
+        })
+    }
+
     pub(crate) fn stage_obscured(&self) -> bool {
         self.desktop.board.with(|b| {
             b.overview

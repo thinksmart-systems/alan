@@ -41,6 +41,17 @@ pub(crate) fn register_tape_controls(store: Store) {
             else {
                 return ActionOutcome::Error("confirmed rollback requires `agent`".into());
             };
+            let Some(revision) = obj.get("tape_revision").and_then(Value::as_str) else {
+                return ActionOutcome::Error(
+                    "confirmed rollback requires tape_revision from alan.session.focus".into(),
+                );
+            };
+            if let Err(message) = untracked(|| store.confirm_tape(instance_key, agent, revision)) {
+                return ActionOutcome::Error(message);
+            }
+            if obj.contains_key("frame") && obj.contains_key("turns") {
+                return ActionOutcome::Error("expected only one rollback target".into());
+            }
             let res = if let Some(frame_val) = obj.get("frame") {
                 let Some(frame) = frame_val.as_u64() else {
                     return ActionOutcome::Error("invalid `frame` index".into());
@@ -133,6 +144,19 @@ pub fn render(store: Store) -> View {
     let expanded = store.viewport_tape_frame;
     let selected_checkpoint = signal::<Option<RollbackPreview>>(None);
     let confirm_undo_last = signal(false);
+    // Indexes and turn counts are only meaningful within one observed Tape.
+    let previous = signal(None);
+    effect(move || {
+        let scope = store
+            .focused()
+            .filter(|i| i.snap_current() && i.link == crate::state::Link::Live)
+            .map(|i| (i.key().to_owned(), i.agent_path(), i.snap.tape_hash));
+        if previous.get_untracked() != scope {
+            previous.set(scope);
+            confirm_undo_last.set(false);
+            selected_checkpoint.set(None);
+        }
+    });
 
     let all_frames = move || {
         store
@@ -302,7 +326,7 @@ pub fn render(store: Store) -> View {
     let scope_key = move || {
         store
             .focused()
-            .map(|i| format!("{}|{}", i.key(), i.snap.agent))
+            .map(|i| format!("{}|{}|{}", i.key(), i.snap.agent, i.snap.tape_hash))
             .unwrap_or_default()
     };
 
@@ -588,6 +612,25 @@ mod tests {
             (render(store), store)
         });
         harness.with_agent(move |registry| {
+            let mut instance =
+                crate::agent_bridge::tests::mock_live_instance("boot", "/agent/7", "/agent/7");
+            let mut frames = parse_tape_frames(
+                br#"{"kind":"checkpoint","checkpoint_id":"cp-4","content":"ok"}"#,
+                1,
+            );
+            frames[0].index = 4;
+            instance.snap.tape_frames = frames;
+            store.instances.set(vec![instance]);
+            store.open_agent("boot".into(), "/agent/7".into(), false);
+            for value in [-1, 3] {
+                let invalid = crate::control_ipc::apply_ap_viewport_hint(
+                    registry,
+                    ids::VIEWPORT_TAPE_FRAME,
+                    serde_json::json!(value),
+                );
+                assert_eq!(invalid.result.unwrap()["ok"], false);
+                assert_eq!(store.viewport_tape_frame.get_untracked(), None);
+            }
             let res = crate::control_ipc::dispatch_viewport_ipc_request(
                 registry,
                 &nsh_ui_sdk::nsh_ui_agent::IpcRequest::new(
