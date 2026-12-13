@@ -31,6 +31,53 @@ pub(super) async fn wait_for_root_stop(
     }
 }
 
+// Idle can be published between a resumed turn and an already accepted
+// FollowUp. Require the Machine's quiescent boundary for this observation,
+// not merely some earlier turn's completion in the same event stream.
+async fn settled(shell: &alan_shell::Shell, pid: Pid, events: &str, length: u64) -> Result<bool> {
+    use alan_agent_engine::{UiEvent, UiQueueSnapshot};
+
+    let size = length.min(1024);
+    let bytes = shell
+        .read_range_bounded(
+            events,
+            length - size,
+            Some(size),
+            size,
+            Duration::from_secs(1),
+        )
+        .await?;
+    let Some(line) = bytes.rsplit(|c| *c == b'\n').find(|line| !line.is_empty()) else {
+        return Ok(false);
+    };
+    if !matches!(
+        serde_json::from_slice::<UiEvent>(line),
+        Ok(UiEvent::AgentSettled {
+            quiesced: true,
+            pending_requests: 0,
+            ..
+        })
+    ) {
+        return Ok(false);
+    }
+    let queue: UiQueueSnapshot = serde_json::from_slice(
+        &shell
+            .cat(&format!("/agent/{}/machine/ui/queue", pid.0))
+            .await?,
+    )?;
+    // The initial executable Turn can settle before any queued input
+    // establishes a revision. The event proves quiescence. The queue only
+    // vetoes a stale event if newer work or uncertainty is already visible.
+    Ok(queue.is_valid()
+        && (queue.known || queue.revision == 0)
+        && !queue.paused
+        && !queue.deferred
+        && queue.pending_submission_ids.is_empty()
+        && queue.active_submission_ids.is_empty()
+        && queue.uncertain_submission_ids.is_empty()
+        && shell.stat(events).await?.length == length)
+}
+
 pub(super) async fn wait_for_child_terminal(
     root: &InProcessTransport,
     pid: Pid,
@@ -49,8 +96,8 @@ pub(super) async fn wait_for_child_terminal(
             anyhow::bail!("child Agent Machine stopped before publishing a terminal result");
         }
         let stopped = deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
-        let events_started = shell.stat(&events_path).await.map(|stat| stat.length > 0)?;
-        if events_started {
+        let length = shell.stat(&events_path).await?.length;
+        if length > 0 {
             let activity: UiActivitySnapshot =
                 serde_json::from_slice(&shell.cat(&activity_path).await?)?;
             if matches!(
@@ -73,7 +120,10 @@ pub(super) async fn wait_for_child_terminal(
                     notice.kind == UiNoticeKind::Error,
                     stopped,
                 );
-                if terminal == ChildTerminal::Wait {
+                if terminal == ChildTerminal::Wait
+                    || (terminal == ChildTerminal::Completed
+                        && !settled(&shell, pid, &events_path, length).await?)
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     continue;
                 }

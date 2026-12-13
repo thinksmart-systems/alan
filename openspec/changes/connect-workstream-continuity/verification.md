@@ -24,3 +24,24 @@ A scan between creation and the next poll of the recorder previously
 acquired a shared lock on the empty file. Check that the first visible
 name already has a complete header and excludes that lock. A second
 publication to an occupied name must leave the original bytes intact.
+
+### Waiting for a human and for accepted input
+
+An isolated CLI Host with a scripted loopback provider delegated a
+read-only background child. The Root was idle while the child waited
+for structured input. The Project CLI failed to archive the stream
+while its lease was held. After answering the request the owner
+checkpointed, released the lease and allowed archival. Foreground
+handoff to a caller can still yield a request.
+
+A second race appeared when an attached client submitted a follow-up
+to the waiting child. Idle could be visible between the original turn
+and the queued input. Require the trailing Machine settlement event,
+empty queue and unchanged event length before accepting success.
+Revision zero is possible for an executable turn without prior input.
+
+On the local integration branch, seven fresh CLI and aP runs each
+produced a completed input and a matching archived dispatch. The
+scripted provider received the additional task in each run. These
+checks cover input admitted before answering a request. A new write
+racing an already settled Process remains outside this evidence.

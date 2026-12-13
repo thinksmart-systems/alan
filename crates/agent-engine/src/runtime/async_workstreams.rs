@@ -162,7 +162,12 @@ pub(in crate::runtime) fn default_async_child_launch_fn() -> AsyncChildLaunchFn 
                     .await;
             }
             let completion: Pin<Box<dyn Future<Output = Result<ChildRuntimeResult>> + Send>> =
-                Box::pin(async move { controller.join_until_cancelled(&cancel).await });
+                Box::pin(async move {
+                    controller
+                        .wait_for_live_requests()
+                        .join_until_cancelled(&cancel)
+                        .await
+                });
             Ok(LaunchedAsyncChild {
                 child_pid,
                 child_run_id,
