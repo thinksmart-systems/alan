@@ -1513,3 +1513,88 @@ fn desktop_mount_switches_same_pid_across_boots_and_restores_drafts() {
     });
     h.with_agent(move |_| assert!(store.palette_open.get()));
 }
+
+fn idle_boot(boot: &str) -> crate::state::Instance {
+    let mut i = mock_live_instance(boot, "/agent/7", "/agent/7");
+    let s = &mut i.snap;
+    s.activity = crate::model::Activity::Idle;
+    s.requests_complete = true;
+    s.queue.known = true;
+    s.queue.revision = 1;
+    s.observed = Some(std::time::Instant::now());
+    s.peers_observed = s.observed;
+    s.census_complete = true;
+    for pid in [7, 9] {
+        s.processes.push(crate::model::ProcessNode {
+            pid,
+            agent_path: format!("/agent/{pid}"),
+            parent_pid: None,
+            status: "live".into(),
+            isolation: String::new(),
+            title: String::new(),
+        });
+    }
+    s.peers.push(crate::client::Peer {
+        path: "/agent/9".into(),
+        activity: s.activity,
+        queue: s.queue.clone(),
+        requests_complete: true,
+        ..Default::default()
+    });
+    i
+}
+
+#[test]
+fn quit_includes_work_behind_idle_root_but_excludes_terminal_hosts() {
+    with_core_bridge(|_, store| {
+        let mut managed = idle_boot("managed");
+        let mut terminal = idle_boot("external");
+        terminal.managed = false;
+        terminal.snap.activity = crate::model::Activity::Running;
+        managed.snap.peers[0]
+            .queue
+            .pending_submission_ids
+            .push("pending".into());
+        store.instances.set(vec![terminal, managed]);
+        store.request_quit();
+        assert!(store.confirm_quit.get_untracked());
+        let summary = store.stop_summary();
+        assert!(summary.contains("1 waiting"));
+        assert!(!summary.contains("external"));
+        crate::handle_escape(store);
+        assert!(!store.confirm_quit.get_untracked());
+        assert_eq!(store.instances.get_untracked().len(), 2);
+    });
+}
+
+#[test]
+fn stop_confirmation_does_not_follow_focus_or_a_replacement_boot() {
+    with_core_bridge(|_, store| {
+        let mut old = idle_boot("original");
+        old.snap.peers[0].activity = crate::model::Activity::Running;
+        store.instances.set(vec![old, idle_boot("other")]);
+        store.request_stop("original");
+        store.focus.set(Some("other".into()));
+        assert!(store.stop_summary().contains("1 running"));
+        assert!(!store.stop_summary().contains("other"));
+        store.instances.set(vec![idle_boot("other")]);
+        store.confirm_shutdown();
+        assert_eq!(store.instances.get_untracked()[0].key(), "other");
+    });
+}
+
+#[test]
+fn missing_stale_and_uncertain_observations_never_prove_idle() {
+    let mut i = idle_boot("boot");
+    assert!(!i.work().partial);
+    i.snap.peers_observed = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+    assert!(i.work().partial);
+    i.snap.peers_observed = i.snap.observed;
+    i.snap.peers[0]
+        .queue
+        .uncertain_submission_ids
+        .push("unknown".into());
+    assert!(i.work().partial);
+    i.snap.peers.clear();
+    assert!(i.work().partial);
+}

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use alan_agent_protocol::{InputIntent, InputMode, UserInputRecord};
+use alan_agent_protocol::{InputIntent, InputMode, UiQueueSnapshot, UserInputRecord};
 use alan_ap::{ErrorCode, FileKind, ImportedFileServer, InProcessTransport};
 use alan_shell::Shell;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -156,10 +156,9 @@ impl Session {
 
     /// One bounded, coherent-enough read of everything the workbench shows.
     pub async fn snapshot(&self, agent: &str) -> Result<Snapshot> {
-        let root_agent = self
-            .root_agent()
-            .await
-            .unwrap_or_else(|_| agent.to_string());
+        let root = self.root_agent().await;
+        let root_known = root.is_ok();
+        let root_agent = root.unwrap_or_else(|_| agent.to_string());
         let sh = &self.shell;
         let events = sh.cat(&format!("{agent}/events")).await.unwrap_or_default();
         let tape = sh
@@ -167,34 +166,14 @@ impl Session {
             .await
             .map_err(|e| anyhow!("read {agent}/machine/tape: {e:?}"))?;
         let ui = |name: &str| format!("{agent}/machine/ui/{name}");
-        let activity = Activity::parse(&sh.cat(&ui("activity")).await.unwrap_or_default());
+        let (activity, queue) = self.work_state(agent).await;
         let output_offset = sh
             .stat(&format!("{agent}/io/output"))
             .await
             .map(|s| s.length)
             .unwrap_or(0);
-        let queue = sh
-            .cat(&ui("queue"))
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let queue_pending = queue
-            .as_ref()
-            .and_then(|q| q.get("pending_submission_ids"))
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        let queue_paused = queue
-            .as_ref()
-            .and_then(|q| q.get("paused"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let housekeeping = queue
-            .as_ref()
-            .and_then(|q| q.get("deferred"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let notice = parse_notice(&sh.cat(&ui("notice")).await.unwrap_or_default());
-        let processes = self.processes(&root_agent).await;
+        let (processes, census_complete) = self.processes(&root_agent).await;
         let routes = self.routes().await;
         let branches = self.branches().await;
         let llm_summary = self.llm_summary().await;
@@ -202,7 +181,7 @@ impl Session {
         let tape_frames = parse_tape_frames(&tape, MAX_MESSAGES);
         let mut actions = self.actions(agent).await;
         tag_current_turn_actions(&mut actions, &tape, &events);
-        let requests = self.pending_requests(agent).await;
+        let (requests, requests_complete) = self.pending_requests(agent).await;
         let plan = parse_plan(&sh.cat(&ui("plan")).await.unwrap_or_default());
         let usage = parse_usage(&sh.cat(&ui("usage")).await.unwrap_or_default());
         let budget = parse_budget(&sh.cat(&ui("budget")).await.unwrap_or_default());
@@ -217,6 +196,11 @@ impl Session {
         );
         Ok(Snapshot {
             peers: Vec::new(),
+            census_complete: root_known && census_complete,
+            observed: None,
+            peers_observed: None,
+            queue,
+            requests_complete,
             root_agent,
             agent: agent.to_string(),
             activity,
@@ -229,9 +213,6 @@ impl Session {
             usage,
             budget,
             telemetry,
-            queue_pending,
-            queue_paused,
-            housekeeping,
             notice,
             grants,
             processes,
@@ -241,20 +222,30 @@ impl Session {
         })
     }
 
+    async fn work_state(&self, path: &str) -> (Activity, UiQueueSnapshot) {
+        let ui = |name: &str| format!("{path}/machine/ui/{name}");
+        let activity = Activity::parse(&self.shell.cat(&ui("activity")).await.unwrap_or_default());
+        let queue = self
+            .shell
+            .cat(&ui("queue"))
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<UiQueueSnapshot>(&b).ok())
+            .filter(UiQueueSnapshot::is_valid)
+            .unwrap_or_default();
+        (activity, queue)
+    }
+
     // Sibling reads run on the attachment heartbeat, never in the command loop.
-    pub(crate) async fn peers(&self, agent: &str) -> Result<Vec<Peer>> {
+    pub(crate) async fn peers(&self, agent: &str) -> Result<(Vec<Peer>, bool)> {
         let sh = &self.shell;
         let root = self.root_agent().await?;
-        let processes = self.processes(&root).await;
+        let (processes, complete) = self.processes(&root).await;
         let mut peers = Vec::new();
         for p in processes.iter().filter(|p| p.agent_path != agent) {
             let path = &p.agent_path;
-            let activity = Activity::parse(
-                &sh.cat(&format!("{path}/machine/ui/activity"))
-                    .await
-                    .unwrap_or_default(),
-            );
-            let requests = self.pending_requests(path).await;
+            let (activity, queue) = self.work_state(path).await;
+            let (requests, requests_complete) = self.pending_requests(path).await;
             let tape = format!("{path}/machine/tape");
             let messages = match sh.stat(&tape).await {
                 Ok(stat) if stat.length > 0 => {
@@ -274,20 +265,24 @@ impl Session {
             };
             peers.push(Peer {
                 path: path.clone(),
+                queue,
+                requests_complete,
                 activity,
                 requests,
                 messages,
             });
         }
-        Ok(peers)
+        Ok((peers, complete))
     }
 
-    async fn processes(&self, root_agent: &str) -> Vec<ProcessNode> {
+    async fn processes(&self, root_agent: &str) -> (Vec<ProcessNode>, bool) {
         let root_pid = root_agent
             .rsplit('/')
             .next()
             .and_then(|p| p.parse::<u64>().ok());
-        let entries = self.shell.ls("/agent").await.unwrap_or_default();
+        let entries = self.shell.ls("/agent").await;
+        let listed = entries.is_ok();
+        let entries = entries.unwrap_or_default();
         let mut pids: Vec<u64> = entries
             .into_iter()
             .filter_map(|name| name.trim().parse::<u64>().ok())
@@ -302,8 +297,10 @@ impl Session {
             pids.sort_by_key(|&pid| (pid != rp, pid));
         }
 
+        const LIMIT: usize = 32;
+        let complete = listed && pids.len() <= LIMIT;
         let mut nodes = Vec::new();
-        for pid in pids.into_iter().take(32) {
+        for pid in pids.into_iter().take(LIMIT) {
             let base = format!("/proc/{pid}");
             let status = lossy(self.shell.cat(&format!("{base}/status")).await)
                 .trim()
@@ -341,7 +338,7 @@ impl Session {
                 title,
             });
         }
-        nodes
+        (nodes, complete)
     }
 
     async fn routes(&self) -> Vec<RouteEdge> {
@@ -478,7 +475,10 @@ impl Session {
     }
 
     async fn actions(&self, agent: &str) -> Vec<ActionReceipt> {
-        let mut ids = self.numbered(&format!("{agent}/actions"), 'a').await;
+        let mut ids = self
+            .numbered(&format!("{agent}/actions"), 'a')
+            .await
+            .unwrap_or_default();
         if ids.len() > MAX_ACTIONS {
             ids.drain(..ids.len() - MAX_ACTIONS);
         }
@@ -500,12 +500,20 @@ impl Session {
         out
     }
 
-    async fn pending_requests(&self, agent: &str) -> Vec<PendingRequest> {
+    async fn pending_requests(&self, agent: &str) -> (Vec<PendingRequest>, bool) {
         let mut out = Vec::new();
-        for (id, _) in self.numbered(&format!("{agent}/requests"), 'r').await {
+        let Some(entries) = self.numbered(&format!("{agent}/requests"), 'r').await else {
+            return (out, false);
+        };
+        let mut complete = true;
+        for (id, _) in entries {
             let base = format!("{agent}/requests/{id}");
             let sh = &self.shell;
-            if lossy(sh.cat(&format!("{base}/status")).await).trim() != "pending" {
+            let Ok(status) = sh.cat(&format!("{base}/status")).await else {
+                complete = false;
+                continue;
+            };
+            if String::from_utf8_lossy(&status).trim() != "pending" {
                 continue;
             }
             out.push(PendingRequest::from_files(
@@ -518,7 +526,7 @@ impl Session {
                 break;
             }
         }
-        out
+        (out, complete)
     }
 
     /// Visible Host Mount grants as namespace identity only, never host paths.
@@ -555,12 +563,12 @@ impl Session {
     }
 
     /// Directory entries like `a0, a1 …` sorted numerically.
-    async fn numbered(&self, dir: &str, prefix: char) -> Vec<(String, u64)> {
+    async fn numbered(&self, dir: &str, prefix: char) -> Option<Vec<(String, u64)>> {
         let mut ids: Vec<(String, u64)> = self
             .shell
             .ls(dir)
             .await
-            .unwrap_or_default()
+            .ok()?
             .into_iter()
             .filter_map(|name| {
                 let n = name.strip_prefix(prefix)?.parse::<u64>().ok()?;
@@ -568,7 +576,7 @@ impl Session {
             })
             .collect();
         ids.sort_by_key(|(_, n)| *n);
-        ids
+        Some(ids)
     }
 
     pub async fn has_active_grant(
@@ -703,6 +711,8 @@ fn peer_tape_range(size: u64) -> (u64, u64) {
 pub struct Peer {
     pub path: String,
     pub activity: Activity,
+    pub queue: UiQueueSnapshot,
+    pub requests_complete: bool,
     pub messages: Vec<Message>,
     pub requests: Vec<PendingRequest>,
 }
@@ -711,9 +721,14 @@ pub struct Peer {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub peers: Vec<Peer>,
+    pub census_complete: bool,
+    pub observed: Option<std::time::Instant>,
+    pub peers_observed: Option<std::time::Instant>,
     pub root_agent: String,
     pub agent: String,
     pub activity: Activity,
+    pub queue: UiQueueSnapshot,
+    pub requests_complete: bool,
     pub output_offset: u64,
     pub messages: Vec<Message>,
     pub tape_frames: Vec<TapeFrame>,
@@ -723,9 +738,6 @@ pub struct Snapshot {
     pub usage: Option<Usage>,
     pub budget: Option<Budget>,
     pub telemetry: TurnTelemetry,
-    pub queue_pending: usize,
-    pub queue_paused: bool,
-    pub housekeeping: bool,
     pub notice: Option<RuntimeNotice>,
     pub grants: Vec<String>,
     pub processes: Vec<ProcessNode>,

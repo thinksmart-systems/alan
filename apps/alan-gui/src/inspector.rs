@@ -484,7 +484,7 @@ fn project_mounts_section(store: Store) -> View {
                             .child(when(is_managed, move || {
                                 button_sized("Stop host", Tone::Danger, BtnSize::Xs, move || {
                                     if let Some(key) = store.focus.get_untracked() {
-                                        store.detach(&key);
+                                        store.request_stop(&key);
                                     }
                                 })
                             })),
