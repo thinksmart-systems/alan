@@ -51,3 +51,22 @@ resolve this ambiguity. The optional field is internal to a single boot
 whose reader and writer upgrade together. Earlier terminal records remain
 readable. Missing evidence cannot manufacture a checkpoint, even if the
 Ledger still retains one from a previous attempt.
+
+## Interactive checkpoint validation
+
+At settlement, write checkpoint evidence with the stream transition.
+The fingerprint covers the project key, stable stream name, recorder
+filename and bytes. A record can retain an earlier pointer without a
+verified checkpoint for the last attempt. Explicitly mark evidence
+unavailable in that case. The catalog can project the scoped fingerprint
+and opaque references. Neither grants access to the underlying file.
+
+Before interactive continuation, acquire the writer lease and re-read
+the record and current project binding. Check live mounts and budget.
+Verify the selected recorder directly under the configured rollout
+directory before allocating a workspace. Reject missing, legacy or changed
+checkpoint evidence without advancing state. A pre-created idle stream
+with no previous attempt is eligible for a first launch. A Cron rewrite
+that changes the recorded bytes requires new owner evidence. This check
+covers cooperative writers under the stream lease. It does not lock the
+entire Host filesystem through Process startup.

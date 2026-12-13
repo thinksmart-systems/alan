@@ -16,8 +16,7 @@ use super::super::delegated_skill_tool::DelegatedSkillRuntime;
 use super::super::project_startup::ProjectWorkstreamStoreRef;
 use super::super::project_workstreams::{
     StreamLeaseAcquireResult, StreamLeaseGuard, StreamLeaseHolderKind, WorkstreamPersistence,
-    WorkstreamRecord, WorkstreamState, WorkstreamWriteMode, archive_workstream,
-    complete_workstream, idle_workstream, load_workstream_record, pause_workstream_error,
+    WorkstreamRecord, WorkstreamState, WorkstreamWriteMode, load_workstream_record,
     resume_workstream, upsert_workstream,
 };
 use super::super::write_isolation::{
@@ -232,10 +231,10 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
             )
         })?;
 
-    if create_only {
+    if create_only || existing.is_some() {
         // Another boot may have accepted and even archived this request
         // since the initial admission check. Never overwrite its evidence.
-        if existing.is_some() {
+        if create_only && existing.is_some() {
             return Err(prelaunch_err(
                 "workstream_exists",
                 "This creation identity already has a Workstream.",
@@ -251,19 +250,21 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
             .ok_or_else(|| {
                 prelaunch_err("project_not_bound", "Project changed before dispatch.")
             })?;
-        let mount = runtime
-            .tool_execution()
-            .read_only_project_mount(&bound)
-            .map_err(|_| prelaunch_err("project_not_bound", "Project grant unavailable."))?;
-        if mount.as_slice() != request.host_mounts
-            || mount.as_ref().map(|m| &m.target) != request.cwd.as_ref()
-        {
-            return Err(prelaunch_err(
-                "project_not_bound",
-                "Project changed before dispatch.",
-            ));
+        if create_only {
+            let mount = runtime
+                .tool_execution()
+                .read_only_project_mount(&bound)
+                .map_err(|_| prelaunch_err("project_not_bound", "Project grant unavailable."))?;
+            if mount.as_slice() != request.host_mounts
+                || mount.as_ref().map(|m| &m.target) != request.cwd.as_ref()
+            {
+                return Err(prelaunch_err(
+                    "project_not_bound",
+                    "Project changed before dispatch.",
+                ));
+            }
+            revalidate_live_task_budget(runtime).await?;
         }
-        revalidate_live_task_budget(runtime).await?;
     }
     if let Some(existing) = existing {
         match existing.state {
@@ -354,6 +355,12 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
                 }
 
                 revalidate_live_task_budget(runtime).await?;
+                if existing.has_checkpoint_history() {
+                    existing
+                        .verify_checkpoint(&store.project_key, runtime.rollouts_dir())
+                        .await
+                        .map_err(|e| prelaunch_err("checkpoint_unavailable", e.to_string()))?;
+                }
                 let write_isolation = prepare_write_isolation(
                     runtime,
                     request,
@@ -678,49 +685,42 @@ pub(in crate::runtime) async fn finalize_tracked_workstream(
 
     let has_checkpoint = checkpoint_ref.is_some();
     let has_rollout = rollout_ref.is_some();
-    let outcome = match (tracked.persistence, &result.status) {
-        (_, ChildRuntimeStatus::Completed) => complete_workstream(
-            &tracked.store.projects_root,
-            &tracked.store.project_key,
-            &tracked.name,
-            checkpoint_ref,
-            rollout_ref,
-        ),
-        (WorkstreamPersistence::OneOff, _) => archive_workstream(
-            &tracked.store.projects_root,
-            &tracked.store.project_key,
-            &tracked.name,
-            rollout_ref,
-        ),
-        (WorkstreamPersistence::Persistent, ChildRuntimeStatus::Cancelled) => idle_workstream(
-            &tracked.store.projects_root,
-            &tracked.store.project_key,
-            &tracked.name,
-            checkpoint_ref,
-            rollout_ref,
-        ),
-        (WorkstreamPersistence::Persistent, ChildRuntimeStatus::Paused)
+    let state = match (tracked.persistence, &result.status) {
+        (WorkstreamPersistence::OneOff, _) => WorkstreamState::Archived,
+        (_, ChildRuntimeStatus::Completed | ChildRuntimeStatus::Cancelled) => WorkstreamState::Idle,
+        (_, ChildRuntimeStatus::Paused)
             if result
                 .pause
                 .as_ref()
                 .is_some_and(|pause| pause.inherited.is_some()) =>
         {
-            idle_workstream(
-                &tracked.store.projects_root,
-                &tracked.store.project_key,
-                &tracked.name,
-                checkpoint_ref,
-                rollout_ref,
-            )
+            WorkstreamState::Idle
         }
-        (WorkstreamPersistence::Persistent, _) => pause_workstream_error(
-            &tracked.store.projects_root,
-            &tracked.store.project_key,
-            &tracked.name,
-            checkpoint_ref,
-            rollout_ref,
-        ),
+        _ => WorkstreamState::PausedError,
     };
+    let store = &tracked.store;
+    let outcome = async {
+        let mut record =
+            load_workstream_record(&store.projects_root, &store.project_key, &tracked.name)?
+                .ok_or_else(|| anyhow::anyhow!("missing tracked workstream"))?;
+        anyhow::ensure!(
+            record.persistence == tracked.persistence && record.state == WorkstreamState::Running,
+            "workstream changed while running"
+        );
+        record
+            .record_checkpoint(&store.project_key, rollouts_dir, checkpoint_ref.as_deref())
+            .await;
+        if has_checkpoint {
+            record.last_checkpoint_ref = checkpoint_ref;
+        }
+        if has_rollout {
+            record.rollout_ref = rollout_ref;
+        }
+        record.state = state;
+        record.updated_at = chrono::Utc::now().to_rfc3339();
+        upsert_workstream(&store.projects_root, &store.project_key, record)
+    }
+    .await;
 
     match outcome {
         Ok(mut record) => {
