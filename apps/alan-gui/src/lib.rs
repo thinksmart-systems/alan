@@ -839,12 +839,7 @@ pub(crate) fn handle_escape(store: Store) {
 /// The single status word shown in the topbar chip.
 fn current_status_word(store: Store) -> String {
     if let Some(i) = store.focused() {
-        let word = if i.snap.requests.is_empty() {
-            components::status_word(&i.state_text())
-        } else {
-            "needs you"
-        };
-        return word.to_string();
+        return components::status_word(&i.state_text()).to_string();
     }
     if store.is_starting_selected_project() {
         return "starting".to_string();

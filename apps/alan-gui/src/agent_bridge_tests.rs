@@ -60,7 +60,10 @@ fn session_focus_publishes_adr_0066_fields_reactively() {
             agent: Some("/agent/root".to_string()),
             focus_epoch: 1,
             link: Link::Live,
-            snap: crate::client::Snapshot::default(),
+            snap: crate::client::Snapshot {
+                agent: "/agent/root".into(),
+                ..Default::default()
+            },
             live: String::new(),
             output_watermark: 0,
             writes: Vec::new(),
@@ -90,6 +93,32 @@ fn session_focus_publishes_adr_0066_fields_reactively() {
         assert_eq!(focus2.state.get("agent_path"), Some(&json!("/agent/root")));
         assert_eq!(focus2.state.get("boot_id"), Some(&json!("boot-abc")));
         assert_eq!(focus2.state.get("project_key"), Some(&json!("proj_alan")));
+
+        store.instances.update(|list| {
+            let i = &mut list[0];
+            i.agent = Some("/agent/9".into());
+            i.snap.agent = "/agent/9".into();
+            i.snap.child_issue = Some(crate::client::ChildIssue::Exited);
+        });
+        let snapshot = registry.snapshot(&AgentSnapshotOptions {
+            include_off_page: Some(true),
+            limit: Some(0),
+            ..Default::default()
+        });
+        let component = |id: &str| {
+            &snapshot
+                .iter()
+                .find(|c| c.state.get("id") == Some(&json!(id)))
+                .unwrap()
+                .state
+        };
+        assert_eq!(component(ids::SESSION_FOCUS)["link_state"], json!("lost"));
+        assert_eq!(
+            component(ids::SESSION_FOCUS)["agent_path"],
+            json!("/agent/9")
+        );
+        assert_eq!(component(ids::TOPBAR_STATUS)["status"], json!("exited"));
+        assert_eq!(store.focused().unwrap().link, Link::Live);
     });
 }
 
