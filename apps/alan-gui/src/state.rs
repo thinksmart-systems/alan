@@ -1844,6 +1844,25 @@ impl Store {
         self.rollback_to_turns(turns);
     }
 
+    pub(crate) fn confirm_tape(
+        &self,
+        key: &str,
+        agent: &str,
+        revision: &str,
+    ) -> Result<(), String> {
+        let inst = self.live_instance_for_agent(key, agent)?;
+        if self.focus.get_untracked().as_deref() != Some(key)
+            || self.stage_obscured()
+            || !agent
+                .strip_prefix("/agent/")
+                .is_some_and(|pid| pid.parse::<u64>().is_ok())
+            || revision != format!("{:016x}", inst.snap.tape_hash)
+        {
+            return Err("stale rollback target or Tape revision".into());
+        }
+        Ok(())
+    }
+
     pub fn rollback_instance_turns(
         &self,
         key: &str,

@@ -25,6 +25,8 @@ Confirmations answer `{"choice":"<option>"}`; single-question forms answer `{"<i
 `Alan.app` embeds a single `nsh-ui-sdk` `AgentRegistry` (`use_agent_root()`, Headless Parts, `AgentLayerStack`, `RovingFocus`) and binds two isolated `0o600` Unix domain sockets inside a `0o700` per-user runtime directory (`~/Library/Application Support/alan/` on macOS):
 
 - **Channel A (`control.sock` + `app.json`)** — Host-trusted `nsh-agent/0.3` automation surface (`ping`, `snapshot`, `query`, `act`, `observe`/`unobserve`), same-UID peer verification, `alan.session.focus` (`ADR-0066` `runtime_dir` / `agent_path` / `boot_id` / `link_state` discovery), two-phase HMAC `confirmToken` (`fail_closed_confirm_policy()`) on kernel/privilege mutations (`alan.yield.*`, `alan.stage.rollback`, `alan.composer.submit`, `alan.mount.*`, `alan.settings.posture`, `alan.settings.mcp`), and `REDACTED` secret masking.
+  - Read `alan.session.focus.view` for the active tile, view kind and scoped path. Two tiles may share one Process. A Namespace tile retains the separately selected Agent.
+  - For `alan.stage.rollback`, include `instance_key` (the boot ID), concrete `agent`, `tape_revision` from the focus snapshot and exactly one of `frame` or `turns`. Echo the same arguments with the confirmation token. A changed Tape requires a new preview and confirmation.
 - **Channel B (`viewport.sock`)** — Presentation-only choke point (`dispatch_viewport_ipc_request`) strictly allowlisted to read-only `alan.session.focus` and `alan.viewport.*` controls (`AllowDecision::Deny` for all privileged actions; never mounts `control.sock` inside agent sandboxes).
 - **Environment overrides**:
   - `ALAN_GUI_CONTROL_IPC=0` — disable binding both Channel A and Channel B IPC listeners.

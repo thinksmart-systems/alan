@@ -233,6 +233,16 @@ fn register_session_focus(store: Store) {
             let mut map = base_state(ids::SESSION_FOCUS);
             map.insert("view".into(), store.focus_view());
             let focused = store.focused();
+            let revision = focused
+                .as_ref()
+                .filter(|i| {
+                    i.link == Link::Live && i.snap_current() && i.snap.child_issue.is_none()
+                })
+                .map(|i| format!("{:016x}", i.snap.tape_hash));
+            map.insert(
+                "tape_revision".into(),
+                revision.map_or(Value::Null, Value::String),
+            );
             let project = store.focused_project();
             let project_key = project
                 .as_ref()
