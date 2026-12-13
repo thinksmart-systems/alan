@@ -3,6 +3,9 @@
 Status: accepted direction, 2026-09-19; partially delivered. Extends ADR-0024 and
 supersedes the generation-only interpretation of the AI Turing Machine analogy.
 
+For reuse by clients and the continued input qualification boundary see
+[ADR-0068](0068-personal-computing-and-composable-intelligence.md).
+
 Agent Machine advances from events, current state and capability results.
 Deterministic computation, typed evaluation, generation, governed effects and
 waiting are composable operations. System 1 and System 2 describe work modes,

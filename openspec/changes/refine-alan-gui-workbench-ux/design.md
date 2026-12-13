@@ -1,5 +1,10 @@
 # Design: Alan9 Workbench UX Refinement (`apps/alan-gui/`)
 
+> **ADR-0068 scope** · This change owns work presentation, evidence and scoped input.
+> The original workbench milestones below record earlier designs. The current delta
+> supersedes conflicting layout, version and execution assumptions. Checked tasks
+> alone do not establish delivery. Complete the open reconciliation before archive.
+
 ## Context
 
 See `proposal.md` for motivation. `apps/alan-gui/` already runs as a pure-Rust `nsh` client projecting Alan runtime state solely over `aP` (`AgentActorView::Client`, `alan-ap`, `alan-shell`, `alan-agent-protocol`) with `Field` (`Field Silver` / `Field Black`) and `Swiss` editions, deterministic agent `Avatars`, `Tape` checkpoints, and bundled `alan host serve --cwd <dir>` management.

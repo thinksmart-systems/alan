@@ -1,5 +1,10 @@
 # Tasks
 
+> **ADR-0068 scope** · This change owns work presentation, evidence and scoped input.
+> The original workbench milestones below record earlier designs. The current delta
+> supersedes conflicting layout, version and execution assumptions. Checked tasks
+> alone do not establish delivery. Complete the open reconciliation before archive.
+
 ## 1. Root-First Zero-Wake Lifecycle & State Model (`apps/alan-gui/`)
 
 - [x] 1.1 Remove `sleeping` and `Wake` states, labels, avatar moods, and palette actions across `state.rs`, `rail.rs`, `canvas.rs`, `inspector.rs`, `avatar.rs`, and `palette.rs`; unify unlaunched and quiescent app-hosted projects under `idle`, and display the `tty` badge strictly for externally owned terminal instances. Verify with `cargo test --offline --locked` in `apps/alan-gui/` asserting zero `sleeping` UI strings and distinct `idle` vs `tty` projection states.
@@ -22,7 +27,7 @@
 ## 4. Mechanism-First Isolation (`CoW`) & Topology-Adaptive Delivery
 
 - [x] 4.1 Replace Git-centric `Worktree` UI labels and manual `Apply Back` controls (`canvas.rs`, `cli_bridge.rs`, `model.rs`) with `Read-Only`, `Shared`, and `Isolated (CoW)`, backed by native APFS `clonefile(2)` (macOS) / `FICLONE` (Linux) with deterministic fallback to `git worktree` only when CoW is unavailable, surfacing the actual resolved backing in Machine Telemetry. Verify with unit and integration tests covering CoW selection, deterministic fallback, and telemetry reporting.
-- [x] 4.2 Wire autonomous sync, recovery, and topology-adaptive delivery contracts (`cli_bridge.rs` and runtime/host owners where needed): direct persistence for single-writer/personal notes guarded by `Tape` Checkpoints, automatic 3-way sync for clean parallel CoW subagents, best-effort autonomous repair/re-verify before escalating conflicts/failures to `Needs You`, local clean branch merges when no remote exists, and repo-defined remote/PR/review mechanisms without hardcoding GitHub or Codex. Verify with fixture integration tests covering clean auto-sync, bounded conflict escalation, local-only merge, and remote-configured delivery anchors.
+- [ ] 4.2 Reconcile topology-specific receipts with explicit sync, evidence, interruption and recovery in the current delta.
 
 ## 5. Keyboard-First Composer & Zero-Confirmation Host Mount Chips
 
@@ -48,7 +53,9 @@
 - [x] 7.1 Complete initial Root-First, Yield bar, `Chat | Tape | Changes`, `Isolated (CoW)`, and Composer verification gates and native macOS screenshot QA across all four edition-theme combinations (pre-Rack foundation pass).
 - [x] 7.2 Update `apps/alan-gui/README.md` shortcut/UX documentation (`Top | Side` Rack + Split-Drawer Bay, `⌘E`, `⌘⇧M`, `⌘D`, `⌘T`, `⌘\`, `⌘J`, `⌘K`, `⌘,`, Root-First & `Isolated (CoW)` summary), complete PR review + CI checks, and merge.
 
-## Workflow follow-up
 
-- Sync `openspec/changes/refine-alan-gui-workbench-ux/specs/alan-gui-workbench-ux/spec.md` into `openspec/specs/` after implementation merges.
-- Reconcile and archive `openspec/changes/refine-alan-gui-workbench-ux/` (and supersede/archive `add-file-tree-native-alan-gui/` as appropriate) under `openspec/changes/archive/YYYY-MM-DD-refine-alan-gui-workbench-ux/`.
+## ADR-0068 reconciliation
+
+- [ ] 8.1 Implement the remaining work presentation, evidence and scoped input delta against the continuous desktop.
+- [ ] 8.2 Verify an idle Root with a busy child, command provenance after recovery and conflicting candidates with disjoint checks.
+- [ ] 8.3 Verify CI and review on the final commit. After implementation merges, sync only verified requirements and archive.

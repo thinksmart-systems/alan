@@ -283,6 +283,26 @@ Mount. Its identifier carries no authority; access requires explicitly
 projecting the granted file-server handle or mount into a Process namespace.
 _Avoid_: Host path binding, Permission ID
 
+## Personal computing (ADR-0068 direction)
+
+**Personal** — The default environment for work without a selected project.
+Its visible Memory Stores and services determine what it can access.
+_Avoid_: Global Root, implicit access to every project
+
+**Workstream** — Named project work tracked by its Project Ledger. A
+persistent stream can resume on a different Process. A one-off stream can
+archive with evidence. An ad hoc child can run without a named stream.
+
+**View** — A replaceable presentation of a resource or work target. Its
+placement belongs to the client. Multiple views can share an Agent attachment.
+
+**Plumbing** — Rules for resolving a scoped resource and requested operation
+to a handler. Opening a reference never grants the handler additional access.
+
+**System 1 and System 2** — Evaluation and deliberative work modes. The
+LLM role binds select available capabilities within a Process namespace.
+_Avoid_: Kernel Process types, trust levels, mandatory routing stages
+
 ## Terminal presentation
 
 **Renderer-generated role label** — An Alan-authored category label attached to

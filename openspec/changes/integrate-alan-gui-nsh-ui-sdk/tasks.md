@@ -1,5 +1,10 @@
 # Tasks
 
+> **ADR-0068 scope** · This change owns semantic controls and viewport isolation.
+> The original workbench milestones below record earlier designs. The current delta
+> supersedes conflicting layout, version and execution assumptions. Checked tasks
+> alone do not establish delivery. Complete the open reconciliation before archive.
+
 ## Phase 1: `agent_bridge` + `control_ipc` (`AgentRegistry`, Dual-Tier IPC & Guardrails)
 
 - [x] 1.1 Add `nsh-ui-agent`, `nsh-ui-behaviors`, and `nsh-ui-nsh` (`nsh-ui-sdk` `v0.9.0`) dependencies to `apps/alan-gui/Cargo.toml` and update `apps/alan-gui/Cargo.lock` without modifying root `Cargo.toml` or `crates/`.
@@ -22,3 +27,10 @@
 - [x] 3.2 Run live `nsh-agent-mcp` stdio end-to-end verification against an isolated `Alan.app` (`ALAN_GUI_CONTROL_SOCKET` + `ALAN_GUI_VIEWPORT_SOCKET`), testing `nsh_ping`, `nsh_snapshot`, `nsh_query`, `nsh_act` two-phase `confirmToken` flows, `alan.session.focus` → `alan mcp-serve --attach` / `alan rpc --attach` handoff (`ADR-0066`), and Channel B denial of Yield/Posture/Mount/Submit attempts.
 - [x] 3.3 Run full repository quality gates (`cargo fmt --check`, `cargo check --offline --locked`, `cargo test --offline --locked`, `cargo clippy --offline --all-targets -- -D warnings`, `CARGO_NET_OFFLINE=true nsh check`, `openspec validate --changes --strict`, `./scripts/check-openspec-current-surfaces.sh`, `./scripts/check-rust-source-size.sh`, `./scripts/check-rust-architecture.sh`, `./scripts/check-host-source-boundaries.sh`) and capture native macOS visual screenshots across `Field Silver`, `Field Black`, `Swiss Light`, and `Swiss Dark` (`Top` + `Side` rack, closed + open bay) confirming zero visual regression.
 - [ ] 3.4 Complete PR review, CI checks, and merge; then sync `openspec/changes/integrate-alan-gui-nsh-ui-sdk/specs/alan-gui-nsh-ui-sdk/spec.md` into `openspec/specs/` and archive under `openspec/changes/archive/YYYY-MM-DD-integrate-alan-gui-nsh-ui-sdk/`.
+
+
+## ADR-0068 reconciliation
+
+- [ ] 8.1 Implement the remaining semantic controls and viewport isolation delta against the continuous desktop.
+- [ ] 8.2 Test off-page and visible targets, stale confirmations, focus changes and denials through both sockets.
+- [ ] 8.3 Verify CI and review on the final commit. After implementation merges, sync only verified requirements and archive.

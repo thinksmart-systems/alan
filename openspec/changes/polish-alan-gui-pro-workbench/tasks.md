@@ -1,5 +1,10 @@
 # Tasks
 
+> **ADR-0068 scope** · This change owns appearance, navigation and attention.
+> The original workbench milestones below record earlier designs. The current delta
+> supersedes conflicting layout, version and execution assumptions. Checked tasks
+> alone do not establish delivery. Complete the open reconciliation before archive.
+
 ## 1. Specification
 
 - [x] 1.1 Write proposal, design and spec delta for `polish-alan-gui-pro-workbench`.
@@ -49,3 +54,10 @@
   retired controls, and the `text_size` literal guard.
 - [x] 7.3 Capture light/dark screenshots of home, project, Inspector tabs and Settings.
 - [ ] 7.4 PR review; after merge sync the delta into `openspec/specs/` and archive.
+
+
+## ADR-0068 reconciliation
+
+- [ ] 8.1 Implement the remaining appearance, navigation and attention delta against the continuous desktop.
+- [ ] 8.2 Exercise compact navigation with no sidebar, no Namespace window and both running and inactive work.
+- [ ] 8.3 Verify CI and review on the final commit. After implementation merges, sync only verified requirements and archive.

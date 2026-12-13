@@ -14,8 +14,8 @@
 - **WHEN** the user invokes terminal handoff for the active Focus (`/agent/root` or `/agent/<pid>`)
 - **THEN** the GUI prepares `alan attach --runtime-dir <dir> --agent <path>` from validated Host metadata rather than interpolating projected text into a shell or relying on an unsupported socket flag
 
-### Requirement: Workbench organizes three zones plus command palette with honest evidence boundaries
-The `Alan.app` workbench SHALL present a left navigation rail (`Needs You`, `Inbox`, `Projects`), a center `Root + Workstreams` canvas with HITE approval cards, progress plans, and evidence disclosures, a default-collapsed right `alan9` X-Ray inspector, and a `⌘K` command palette that cannot bypass approvals or simulate unsupported mutations.
+### Requirement: Desktop discloses client scope and attention
+The desktop SHALL expose explicit attachment, pending decisions and source-backed evidence without requiring a permanent inspector. Quick Open SHALL preserve all approval gates.
 
 #### Scenario: Live companion lists instances but attaches only on explicit selection
 - **WHEN** `Alan.app` scans for running instances
@@ -26,9 +26,38 @@ The `Alan.app` workbench SHALL present a left navigation rail (`Needs You`, `Inb
 - **WHEN** `Alan.app` renders pending `requests/*`, `inbox/*` digests, and disconnected or unbacked projections
 - **THEN** human approval requests stay separated from passive `Inbox` digests, disconnected projects or missing owner contracts render explicit unavailable/read-only state rather than synthetic zeroes or fake write actions, and credential secrets are never displayed or logged
 
-### Requirement: Standalone nsh 0.8.0 preview package builds offline outside CLI workspace
-The Phase 0 `apps/alan-gui/` Rust package SHALL build and verify offline against pinned `nsh 0.8.0` macOS crates without adding GUI dependencies to Alan's root `Cargo.toml`, `Cargo.lock`, or `crates/`.
+### Requirement: Standalone desktop package builds offline outside CLI workspace
+The `apps/alan-gui/` Rust package SHALL build and verify offline against the package’s pinned `nsh` macOS crates without adding GUI dependencies to Alan's root `Cargo.toml`, `Cargo.lock`, or `crates/`.
 
 #### Scenario: Offline checks pass cleanly on macOS without root workspace changes
 - **WHEN** a developer runs `cargo check --offline --locked`, `cargo test --offline --locked`, and `CARGO_NET_OFFLINE=true nsh check` inside `apps/alan-gui/`
-- **THEN** all checks succeed without QuickJS or network access while Alan's root workspace files and architecture/source-size gates remain unaffected
+- **THEN** all checks succeed with dependencies provisioned and without network access while Alan's root workspace files and architecture/source-size gates remain unaffected
+
+### Requirement: Lifecycle covers all managed work
+
+The desktop SHALL use one activity projection per boot across the system bar, Quit and Stop Host. It SHALL distinguish managed work from independently owned clients.
+
+#### Scenario: Exit while a child works and the main window is hidden
+- **WHEN** a managed Root is idle and a child is running, queued, waiting on a decision or waiting for an event
+- **THEN** Quit or stopping that Host surfaces the affected work even with no visible window
+- **AND** stale or partial peer coverage cannot establish idle, and cancellation leaves the hosts running
+
+#### Scenario: Shutdown cannot prove persistence
+- **WHEN** the user confirms Quit and a managed Host times out, exits unsuccessfully or cannot flush a checkpoint or delivery
+- **THEN** stop admission, request graceful shutdown, retain failure information and report unconfirmed outcomes before exit
+- **AND** neither pending approvals nor queued inputs are promised durable or silently resubmitted
+- **AND** no detached worker remains and external terminal Hosts are only detached
+
+### Requirement: Target identity survives asynchronous operations
+
+The client SHALL pin each submission, response, stop, continue and rollback to its intended boot and concrete Process, preserving request, submission and checkpoint identities where applicable.
+
+#### Scenario: Same directory and PID, different boots
+- **WHEN** another boot becomes live first, the Root changes or the user switches focus before dispatch
+- **THEN** only the original launch operation can claim its pending input and mounts
+- **AND** stale targets fail visibly without retargeting, and rejected input returns to its own draft
+
+#### Scenario: One child exits or observation fails
+- **WHEN** the selected child's tape disappears or peer enumeration is incomplete
+- **THEN** reconcile against Process lifecycle, preserve live siblings and distinguish partial coverage from an empty list
+- **AND** expose pending, active, paused and uncertain submissions by ID without replaying uncertain writes

@@ -33,17 +33,17 @@ haptics.
   speaker grille, finish swatch or texture background is drawn
 - **AND** no click sound or haptic is emitted, while continuity motion honors macOS Reduce Motion
 
-### Requirement: One source-list navigator replaces the Project Rack and Bay
-`Alan.app` SHALL present projects, external terminal sessions and Quick Chat in a single
-collapsible left sidebar, SHALL expand the active project inline into `Root`, Workstreams, live
-child Processes and a `New workstream` entry, and SHALL NOT offer alternative rack orientations,
+### Requirement: Optional navigation complements the spatial Dock
+`Alan.app` SHALL present projects, external terminal sessions and Quick Chat in an optional
+collapsible navigator, SHALL expand the active project inline into `Root`, Workstreams, live
+child Processes and an advanced `New workstream` action, and SHALL NOT offer alternative rack orientations,
 a recessed bay or a pin control.
 
 #### Scenario: Selecting a project lands on Root and reveals its agents inline
 - **WHEN** the user selects a project row
 - **THEN** Stage shows that project's Root with a focused Composer
 - **AND** the row expands to list `Root`, non-archived Workstreams with isolation tags, live child
-  Processes with `#pid`, and `New workstream`, each selectable without opening another panel
+  Processes with `#pid`, and named work creation, each reachable from Quick Open
 
 #### Scenario: Sidebar sections appear only when populated
 - **WHEN** no external terminal instances are discovered
@@ -51,7 +51,7 @@ a recessed bay or a pin control.
 - **AND** when instances are discovered they appear there with their status and are selectable
 
 ### Requirement: Activity home gives a cross-project overview
-With no project or session focused, `Alan.app` SHALL show an Activity overview listing every
+When Activity is requested, `Alan.app` SHALL show an Activity overview listing every
 bound project and attached session with status, current activity, needs-you count and, for
 attached sessions, session tokens and cost, and SHALL NOT place illustrations on the canvas.
 
@@ -113,3 +113,11 @@ confirm-gated and Channel B allowlist guarantees unchanged.
 - **THEN** none of the retired control ids appear
 - **AND** `alan.yield.*`, `alan.stage.rollback`, `alan.composer.submit`, `alan.mount.*`,
   `alan.settings.posture` and `alan.settings.mcp` still require a two-phase `confirmToken`
+
+### Requirement: Work discovery is independent of layout
+Quick Open SHALL find authorized working targets regardless of tile visibility. The Dock SHALL map windows only.
+
+#### Scenario: Multiple background tasks start
+- **WHEN** Root launches children while the user is editing
+- **THEN** inline receipts and Quick Open can reveal each child without stealing focus, multiplying windows or requiring Namespace
+- **AND** a passive digest cannot replace or dismiss a mandatory decision
