@@ -21,7 +21,7 @@ use crate::model::{
 /// Debounce between an owner event and the re-read it triggers.
 const COALESCE: Duration = Duration::from_millis(120);
 /// Safety-net refresh while attached (activity timers, missed hints).
-const HEARTBEAT: Duration = Duration::from_secs(4);
+pub(crate) const HEARTBEAT: Duration = Duration::from_secs(4);
 
 pub type Key = String;
 
@@ -78,6 +78,7 @@ pub enum Update {
         epoch: u64,
         agent: String,
         peers: Vec<crate::client::Peer>,
+        observed: Option<std::time::Instant>,
     },
     Attaching {
         key: Key,
@@ -347,13 +348,15 @@ async fn follow(
     let path = agent.to_owned();
     tails.push(tokio::spawn(async move {
         loop {
-            let peers = background.peers(&path).await.unwrap_or_default();
+            let start = std::time::Instant::now();
+            let (peers, complete) = background.peers(&path).await.unwrap_or_default();
             if tx
                 .send(Update::Peers {
                     key: boot.clone(),
                     epoch: cur_epoch,
                     agent: path.clone(),
                     peers,
+                    observed: complete.then_some(start),
                 })
                 .is_err()
             {
@@ -381,6 +384,7 @@ async fn refresh_loop(
     updates: &mpsc::UnboundedSender<Update>,
 ) -> Follow {
     let mut last: Option<Snapshot> = None;
+    let mut published = std::time::Instant::now();
     loop {
         // Every wakeup (hint, heartbeat or own write) ends in one bounded re-read.
         tokio::time::sleep(COALESCE).await;
@@ -391,9 +395,14 @@ async fn refresh_loop(
                 Err(err) => return Follow::Lost(format!("{err:#}")),
             }
         }
+        let start = std::time::Instant::now();
         match session.snapshot(agent).await {
-            Ok(snapshot) if last.as_ref() != Some(&snapshot) => {
+            Ok(mut snapshot)
+                if last.as_ref() != Some(&snapshot) || published.elapsed() >= HEARTBEAT =>
+            {
                 last = Some(snapshot.clone());
+                published = start;
+                snapshot.observed = Some(start);
                 let _ = updates.send(Update::Snapshot {
                     key: key.to_string(),
                     epoch: *epoch,
@@ -456,7 +465,7 @@ async fn refresh_loop(
                         }
                     }
                     other => {
-                        let queue_paused = last.as_ref().is_some_and(|s| s.queue_paused);
+                        let queue_paused = last.as_ref().is_some_and(|s| s.queue.paused);
                         let root_agent = last.as_ref().map(|s| s.root_agent.as_str());
                         let update = execute(session, agent, root_agent, queue_paused, other).await;
                         let _ = updates.send(update);

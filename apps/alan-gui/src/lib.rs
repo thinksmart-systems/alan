@@ -8,6 +8,7 @@
 //! One scrolling desktop spans attached boots. Agent tiles, on-demand Namespace
 //! views and the Dock share geometry and project only owner-backed state.
 
+mod activity;
 pub mod agent_bridge;
 mod avatar;
 mod canvas;
@@ -36,9 +37,7 @@ use components::*;
 use host_runner::{LaunchMode, Posture};
 use model::{Activity, RequestKind, is_reject, option_label};
 use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
-use nsh_core::element::desktop::{
-    MenuItem, cancel_quit_request, on_quit_request, set_application_menu, window,
-};
+use nsh_core::element::desktop::{MenuItem, on_quit_request, set_application_menu, window};
 use nsh_core::element::input;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
@@ -236,7 +235,14 @@ pub fn App() -> impl IntoElement {
         }
     });
     setup_menu(store);
-    on_quit_request(move || store.request_quit());
+    let opened = signal(true);
+    nsh_core::element::desktop::on_reopen(move || opened.set(true));
+    on_quit_request(move || {
+        store.request_quit();
+        if store.confirm_quit.get_untracked() {
+            opened.set(true);
+        }
+    });
     shortcuts(store);
     let _agent_registry = agent_bridge::install_agent_bridge(store);
     control_ipc::start_control_servers(store);
@@ -251,11 +257,24 @@ pub fn App() -> impl IntoElement {
 
     window()
         .id("main")
+        .open(opened)
+        .on_open_change(move |_| {
+            if store.confirm_quit.get_untracked() {
+                store.cancel_shutdown();
+            }
+            opened.set(false);
+        })
         .title("Alan")
         .attributes(window_attributes())
         .default_size(size(px(1280.0), px(820.0)))
         .restore_bounds(true)
         .content(move || {
+            let desktop = nsh_core::element::desktop::current_window();
+            effect(move || {
+                if store.confirm_quit.get() {
+                    desktop.focus();
+                }
+            });
             view().flex().flex_col().flex_1().child(each(
                 move || vec![store.theme.get().resolve(dark())],
                 |dark_mode: &bool| *dark_mode,
@@ -674,26 +693,34 @@ fn confirm_quit_modal(store: Store) -> View {
         .gap(px(16.0))
         .border_color(ink::line_strong())
         .shadow(components::floating())
-        .child(components::title("Quit while projects are running?"))
-        .child(body(move || {
-            let n = store.running_managed_count();
-            let noun = if n == 1 { "project is" } else { "projects are" };
-            format!(
-                "{n} {noun} hosted by Alan.app. Quitting checkpoints and stops them; sessions started from a terminal keep running."
-            )
+        .child(components::title(move || {
+            if store.stop_target.get().is_some() {
+                "Stop this host?"
+            } else {
+                "Quit Alan?"
+            }
         }))
+        .child(body(move || store.stop_summary()))
         .child(divider_h())
         .child(
             row()
                 .gap(px(8.0))
                 .child(view().flex_1())
                 .child(button("Keep Running", Tone::Quiet, move || {
-                    store.confirm_quit.set(false);
-                    cancel_quit_request();
+                    store.cancel_shutdown();
                 }))
-                .child(button_sized("Stop & Quit", Tone::Danger, BtnSize::Md, move || {
-                    store.quit_now()
-                })),
+                .child(button_sized(
+                    move || {
+                        if store.stop_target.get().is_some() {
+                            "Stop host"
+                        } else {
+                            "Stop & Quit"
+                        }
+                    },
+                    Tone::Danger,
+                    BtnSize::Md,
+                    move || store.confirm_shutdown(),
+                )),
         );
     if let Some(d) = &dialog {
         (sheet, _) = d.bind_content(sheet);
@@ -719,8 +746,7 @@ fn modal_backdrop(store: Store, dialog_parts: Option<DialogParts>, dialog: View)
         backdrop.on_press(move || {
             store.close_open_prompt();
             if store.confirm_quit.get_untracked() {
-                store.confirm_quit.set(false);
-                cancel_quit_request();
+                store.cancel_shutdown();
             }
         })
     };
@@ -1155,9 +1181,8 @@ pub(crate) fn register_confirm_quit_control(store: Store) {
             "Quit Confirmation",
             store.confirm_quit,
             move |open| {
-                store.confirm_quit.set(open);
                 if !open {
-                    cancel_quit_request();
+                    store.cancel_shutdown();
                 }
             },
         )

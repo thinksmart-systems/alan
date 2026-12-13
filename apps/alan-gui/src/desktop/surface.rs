@@ -128,20 +128,10 @@ fn active(store: Store, id: Id) -> bool {
 
 pub(crate) fn bar(store: Store) -> View {
     let d = store.desktop;
-    let running = move || {
-        store.instances.with(|list| {
-            list.iter()
-                .filter(|i| i.link == Link::Live)
-                .map(|i| {
-                    usize::from(i.snap_current() && i.snap.activity == Activity::Running)
-                        + i.snap
-                            .peers
-                            .iter()
-                            .filter(|p| p.activity == Activity::Running)
-                            .count()
-                })
-                .sum::<usize>()
-        })
+    let work = move || {
+        store
+            .instances
+            .with(|list| crate::activity::Work::total(list).summary())
     };
     row()
         .h(px(crate::BAR))
@@ -197,7 +187,7 @@ pub(crate) fn bar(store: Store) -> View {
             view()
                 .cursor_pointer()
                 .on_press(move || store.quick("running"))
-                .child(small(move || format!("▪  {} running", running())).text_color(ink::run())),
+                .child(small(move || format!("▪  {}", work())).text_color(ink::run())),
         )
         .child(
             view()
@@ -428,7 +418,7 @@ fn header(store: Store, id: Id) -> View {
                 active(store, id)
                     && store.focused().is_some_and(|i| {
                         i.snap_current()
-                            && i.snap.queue_paused
+                            && i.snap.queue.paused
                             && i.snap.activity != Activity::Running
                     })
             },

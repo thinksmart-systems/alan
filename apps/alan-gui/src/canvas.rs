@@ -2703,11 +2703,17 @@ fn composer(store: Store) -> View {
                             move |_, _| posture_control(),
                         )))
                         .child(when(
-                            move || store.focused().is_some_and(|i| i.snap.queue_pending > 0),
+                            move || {
+                                store.focused().is_some_and(|i| {
+                                    !i.snap.queue.pending_submission_ids.is_empty()
+                                })
+                            },
                             move || {
                                 caption(move || {
-                                    let q =
-                                        store.focused().map(|i| i.snap.queue_pending).unwrap_or(0);
+                                    let q = store
+                                        .focused()
+                                        .map(|i| i.snap.queue.pending_submission_ids.len())
+                                        .unwrap_or(0);
                                     format!("{q} queued")
                                 })
                             },

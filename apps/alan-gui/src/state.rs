@@ -310,6 +310,8 @@ impl Instance {
 
     pub fn begin_reattach(&mut self) -> u64 {
         self.focus_epoch += 1;
+        self.snap.observed = None;
+        self.snap.peers_observed = None;
         self.agent = None;
         self.live.clear();
         self.output_watermark = 0;
@@ -321,6 +323,8 @@ impl Instance {
             return None;
         }
         self.focus_epoch += 1;
+        self.snap.observed = None;
+        self.snap.peers_observed = None;
         self.agent = Some(agent);
         self.live.clear();
         self.output_watermark = 0;
@@ -369,8 +373,11 @@ impl Instance {
         }
         if !agent_changed {
             snap.peers = std::mem::take(&mut self.snap.peers);
-            snap.peers
-                .retain(|peer| snap.processes.iter().any(|p| p.agent_path == peer.path));
+            snap.peers_observed = self.snap.peers_observed;
+            if snap.census_complete {
+                snap.peers
+                    .retain(|peer| snap.processes.iter().any(|p| p.agent_path == peer.path));
+            }
         }
         self.snap = snap;
     }
@@ -461,6 +468,7 @@ pub struct Store {
     pub open_prompt_open: Signal<bool>,
     /// Quit confirmation modal when managed projects are actively running.
     pub confirm_quit: Signal<bool>,
+    pub(crate) stop_target: Signal<Option<Key>>,
     /// Center stage view tab: Conversation | Tape | Changes.
     pub stage_tab: Signal<StageTab>,
     /// Turing Tape filter (`All | Tools | Checkpoints`).
@@ -554,6 +562,7 @@ impl Store {
             open_prompt: signal(None),
             open_prompt_open: signal(false),
             confirm_quit: signal(false),
+            stop_target: signal(None),
             stage_tab: signal(StageTab::Conversation),
             tape_filter: signal(TapeFilter::All),
             viewport_diff_file: signal(None),
@@ -1066,7 +1075,7 @@ impl Store {
     }
 
     /// Detach an external instance, or gracefully checkpoint & stop a managed one.
-    pub fn detach(&self, key: &str) {
+    pub(super) fn detach(&self, key: &str) {
         self.remove_boot(key);
         self.send(Intent::Detach(key.to_string()));
         if let Some(mount) = self.reified_mounts.with(|map| map.remove(key)) {
@@ -1092,22 +1101,6 @@ impl Store {
             }
         }
         self.scan();
-    }
-
-    pub fn running_managed_count(&self) -> usize {
-        self.instances.with_untracked(|list| {
-            list.iter()
-                .filter(|i| i.managed && i.snap.activity == Activity::Running)
-                .count()
-        })
-    }
-
-    pub fn request_quit(&self) {
-        if self.running_managed_count() > 0 {
-            self.confirm_quit.set(true);
-        } else {
-            self.quit_now();
-        }
     }
 
     pub fn quit_now(&self) {
@@ -1937,9 +1930,18 @@ impl Store {
                 epoch,
                 agent,
                 peers,
+                observed,
             } => self.edit(&key, |i| {
                 if i.focus_epoch == epoch && i.agent_path() == agent && i.link == Link::Live {
-                    i.snap.peers = peers;
+                    i.snap.peers_observed = observed;
+                    if observed.is_some() {
+                        i.snap.peers = peers;
+                    } else {
+                        for peer in peers {
+                            i.snap.peers.retain(|old| old.path != peer.path);
+                            i.snap.peers.push(peer);
+                        }
+                    }
                 }
             }),
             Update::Snapshot { key, epoch, snap } => {
