@@ -131,10 +131,14 @@ impl FlatFileService for WorkCatalog {
             ("unread", false),
             ("new", true),
             ("promote", true),
+            ("resume", true),
         ]
     }
 
     async fn read(&self, name: &str) -> Result<Vec<u8>, ErrorCode> {
+        if name == "resume" {
+            return Ok(b"Resume an idle read-only Workstream at the selected checkpoint. Check the Root input result and dispatch receipt.\n".to_vec());
+        }
         if name == "promote" {
             return Ok(b"Name a completed read-only one-off child. Check the Root input result and re-read the Ledger.\n".to_vec());
         }
@@ -184,6 +188,16 @@ impl FlatFileService for WorkCatalog {
         let (boot, key, root, input) = match name {
             "new" => {
                 let r: alan_agent_engine::NewAgentRequest =
+                    serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
+                (
+                    r.boot_id,
+                    r.project_key.clone(),
+                    r.root_pid,
+                    r.into_submission(),
+                )
+            }
+            "resume" => {
+                let r: alan_agent_engine::ResumeWorkRequest =
                     serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
                 (
                     r.boot_id,
@@ -286,6 +300,9 @@ fn snapshot(
 }
 
 #[cfg(test)]
+mod continuation;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ProcessLaunchContext;
@@ -314,7 +331,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn promotion_requires_the_exact_completed_child_and_does_not_dispatch() {
+    async fn promotion_preserves_evidence_until_explicit_resume() {
         check_one_off(Case::Promote).await;
     }
 
@@ -478,70 +495,6 @@ mod tests {
         );
         assert_eq!(last["streams"].as_array().unwrap().len(), 1);
         if promote {
-            use alan_agent_protocol::{UiEvent, UiInputStatus};
-            use serde_json::json;
-            const KEEP: &str = "/mnt/work/promote";
-            let child = &last["recent"][0];
-            let keep = json!({
-                "version":1,"id":Uuid::new_v4(),"boot_id":manager.boot_id(),"root_pid":manager.root_pid().0,
-                "project_key":binding.project_key,"stream_name":name,
-                "child_run_id":child["child_run_id"],"child_pid":child["child_pid"],
-                "action_id":child["action_id"],"rollout_ref":child["rollout_ref"],"display_name":"Docs review"
-            });
-            assert!(
-                agent
-                    .write(KEEP, keep.to_string().as_bytes())
-                    .await
-                    .is_err()
-            );
-            for (key, bad) in [
-                ("boot_id", json!(Uuid::new_v4())),
-                ("display_name", json!("  ")),
-                ("write_mode", json!("shared_queue")),
-            ] {
-                let mut stale = keep.clone();
-                stale[key] = bad;
-                assert!(
-                    shell
-                        .write(KEEP, stale.to_string().as_bytes())
-                        .await
-                        .is_err()
-                );
-            }
-            let run = async |r: serde_json::Value| {
-                shell.write(KEEP, r.to_string().as_bytes()).await.unwrap();
-                let id = r["id"].as_str().unwrap().to_string();
-                tokio::time::timeout(std::time::Duration::from_secs(8), async {
-                    loop {
-                        let events = shell.cat("/agent/root/machine/ui/events").await.unwrap();
-                        for line in events.split(|b| *b == b'\n') {
-                            if let Ok(UiEvent::InputCompleted {
-                                submission_ids,
-                                status,
-                                ..
-                            }) = serde_json::from_slice(line)
-                                && submission_ids.contains(&id)
-                            {
-                                return status;
-                            }
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                })
-                .await
-                .unwrap()
-            };
-            for (key, bad) in [
-                ("child_run_id", json!(Uuid::new_v4())),
-                ("action_id", json!("a77")),
-                ("rollout_ref", json!(format!("sha256:{}", "a".repeat(64)))),
-            ] {
-                let mut stale = keep.clone();
-                stale[key] = bad;
-                stale["id"] = json!(Uuid::new_v4());
-                assert_eq!(run(stale).await, UiInputStatus::Failed);
-                assert_eq!(read().await["streams"], last["streams"]);
-            }
             let file = alan_agent_engine::load_workstream_record(
                 projects.path(),
                 &binding.project_key,
@@ -552,33 +505,14 @@ mod tests {
             .last_checkpoint_ref
             .unwrap();
             assert!(std::path::Path::new(&file).starts_with(storage.path()));
-            let original = std::fs::read(&file).unwrap();
-            std::fs::write(&file, b"changed").unwrap();
-            let mut changed = keep.clone();
-            changed["id"] = json!(Uuid::new_v4());
-            assert_eq!(run(changed).await, UiInputStatus::Failed);
-            assert_eq!(read().await["streams"], last["streams"]);
-            std::fs::write(&file, original).unwrap();
-            assert_eq!(run(keep.clone()).await, UiInputStatus::Completed);
-            assert_eq!(run(keep).await, UiInputStatus::Completed);
-            let current = read().await;
-            assert_eq!(current["recent"], last["recent"]);
-            assert_eq!(current["active"], json!([]));
-            assert_eq!(current["streams"].as_array().unwrap().len(), 1);
-            let row = &current["streams"][0];
-            assert_eq!(row["display_name"], "Docs review");
-            assert_eq!(row["persistence"], "persistent");
-            assert_eq!(row["state"], "idle");
-            for k in [
-                "name",
-                "scope",
-                "write_mode",
-                "last_checkpoint_ref",
-                "rollout_ref",
-                "checkpoint_evidence",
-            ] {
-                assert_eq!(row[k], last["streams"][0][k], "{k}");
-            }
+            super::continuation::check(
+                &shell,
+                &agent,
+                &request,
+                &last,
+                std::path::Path::new(&file),
+            )
+            .await;
         } else {
             // No recorder was configured here. A PID is never a rollout.
             assert!(last["streams"][0]["last_checkpoint_ref"].is_null());
