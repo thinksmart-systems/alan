@@ -1005,7 +1005,10 @@ pub struct RuntimeNotice {
 pub fn parse_notice(bytes: &[u8]) -> Option<RuntimeNotice> {
     let snap = serde_json::from_slice::<UiNoticeSnapshot>(bytes).ok()?;
     let message = snap.message.trim().to_string();
-    if snap.kind == UiNoticeKind::None || message.is_empty() {
+    if snap.version != alan_agent_protocol::UI_SURFACE_VERSION
+        || snap.kind == UiNoticeKind::None
+        || message.is_empty()
+    {
         return None;
     }
     let (kind, is_error) = match snap.kind {

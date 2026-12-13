@@ -400,6 +400,35 @@ async fn follow(
     .await
 }
 
+/// A warning can replace the rollback snapshot in the same transition.
+/// Consume only newly appended typed notices, coalescing a burst into one
+/// hint. A missing stream, gap or reconnect establishes a fresh baseline.
+async fn rollback_hint(session: &Session, agent: &str, cursor: &mut Option<u64>) -> Option<u64> {
+    use alan_agent_protocol::{UI_SURFACE_VERSION, UiEvent, UiNoticeKind};
+    let path = format!("{agent}/machine/ui/events");
+    let end = session.shell.stat(&path).await.ok().map(|stat| stat.length);
+    let start = std::mem::replace(cursor, end)?;
+    let end = end?;
+    let len = end
+        .checked_sub(start)
+        .filter(|len| *len > 0 && *len <= 64 * 1024)?;
+    let bytes = session
+        .shell
+        .read_range_bounded(&path, start, Some(len), len, Duration::from_secs(1))
+        .await
+        .ok()?;
+    bytes
+        .split(|b| *b == b'\n')
+        .any(|line| {
+            matches!(
+                serde_json::from_slice::<UiEvent>(line),
+                Ok(UiEvent::Notice {snapshot}) if snapshot.version == UI_SURFACE_VERSION
+                    && snapshot.kind == UiNoticeKind::Rollback
+            )
+        })
+        .then_some(end)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn refresh_loop(
     key: &str,
@@ -412,6 +441,7 @@ async fn refresh_loop(
     updates: &mpsc::UnboundedSender<Update>,
 ) -> Follow {
     let mut last: Option<Snapshot> = None;
+    let mut cursor = None;
     let mut published = std::time::Instant::now();
     loop {
         // Every wakeup (hint, heartbeat or own write) ends in one bounded re-read.
@@ -424,21 +454,22 @@ async fn refresh_loop(
             }
         }
         let start = std::time::Instant::now();
-        match session.snapshot(agent).await {
-            Ok(mut snapshot)
-                if last.as_ref() != Some(&snapshot) || published.elapsed() >= HEARTBEAT =>
-            {
-                last = Some(snapshot.clone());
-                published = start;
-                snapshot.observed = Some(start);
-                let _ = updates.send(Update::Snapshot {
-                    key: key.to_string(),
-                    epoch: *epoch,
-                    snap: Box::new(snapshot),
-                });
-            }
-            Ok(_) => {}
+        let mut snapshot = match session.snapshot(agent).await {
+            Ok(snapshot) => snapshot,
             Err(err) => return Follow::Lost(format!("{err:#}")),
+        };
+        snapshot.rollback_event = rollback_hint(session, agent, &mut cursor)
+            .await
+            .or_else(|| last.as_ref().and_then(|s| s.rollback_event));
+        if last.as_ref() != Some(&snapshot) || published.elapsed() >= HEARTBEAT {
+            last = Some(snapshot.clone());
+            published = start;
+            snapshot.observed = Some(start);
+            let _ = updates.send(Update::Snapshot {
+                key: key.to_string(),
+                epoch: *epoch,
+                snap: Box::new(snapshot),
+            });
         }
         tokio::select! {
             _ = dirty.notified() => {}
@@ -781,6 +812,35 @@ async fn output_tail(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn rollback_hint_observes_events_even_when_warning_replaces_notice() {
+        let session = test_session().await;
+        let path = "/agent/7/machine/ui/events";
+        let rollback =
+            r#"{"type":"notice","snapshot":{"version":1,"kind":"rollback","message":"ignore"}}"#;
+        let warning = r#"{"type":"notice","snapshot":{"version":1,"kind":"warning","message":"in memory only"}}"#;
+        let mut cursor = None;
+        session
+            .shell
+            .write(path, rollback.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(rollback_hint(&session, "/agent/7", &mut cursor).await, None);
+        let batch = format!("{rollback}\n{rollback}\n{warning}\n");
+        session.shell.write(path, batch.as_bytes()).await.unwrap();
+        assert_eq!(
+            rollback_hint(&session, "/agent/7", &mut cursor).await,
+            Some(batch.len() as u64)
+        );
+        assert_eq!(rollback_hint(&session, "/agent/7", &mut cursor).await, None);
+        let changed = format!(
+            "{batch}{}\n",
+            rollback.replace("version\":1", "version\":99")
+        );
+        session.shell.write(path, changed.as_bytes()).await.unwrap();
+        assert_eq!(rollback_hint(&session, "/agent/7", &mut cursor).await, None);
+    }
 
     async fn test_session() -> Session {
         use alan_ap::{Fid, FileKind, FileServer, InProcessTransport, reference::MemFs};

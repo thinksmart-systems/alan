@@ -190,6 +190,7 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
     registry.set_two_phase_confirm(true, DEFAULT_CONFIRM_TOKEN_TTL);
     register_session_focus(store);
     controls::register_viewport_presentation_controls(&registry, store);
+    install_notice_hints(&registry, store);
 
     // Register module-owned `use_*_parts` controls and `AgentLayerStack` overlays in deterministic
     // lowest-to-highest LIFO priority order:
@@ -205,6 +206,58 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
     crate::palette::register_mount_picker_controls(store);
     crate::register_confirm_quit_control(store);
     registry
+}
+
+/// Only the typed rollback event in machine/ui/events requests a hint.
+/// Never interpret runtime text as a selector, arguments, or a receipt.
+fn install_notice_hints(registry: &AgentRegistry, store: Store) {
+    use nsh_core::prelude::{effect, signal, untracked};
+    let previous = signal(None::<(String, u64, String, Option<u64>)>);
+    let registry = registry.clone();
+    effect(move || {
+        let focus = store.focus.get();
+        let current = store.instances.with(|list| {
+            let i = list.iter().find(|i| Some(i.key()) == focus.as_deref())?;
+            if i.link != crate::state::Link::Live
+                || !i.snap_current()
+                || i.snap.observed.is_none()
+                || i.snap.child_issue.is_some()
+            {
+                return None;
+            }
+            Some((
+                i.key().to_owned(),
+                i.focus_epoch,
+                i.snap.agent.clone(),
+                i.snap.rollback_event,
+            ))
+        });
+        let prior = previous.get_untracked();
+        if prior == current {
+            return;
+        }
+        previous.set(current.clone());
+        // Establish a baseline on attach, reconnect and focus changes. A
+        // repeated snapshot or an existing notice is not a new event.
+        let Some((boot, epoch, path, Some(_))) = current else {
+            return;
+        };
+        if !matches!(prior, Some((b, e, p, _)) if b == boot && e == epoch && p == path) {
+            return;
+        }
+        untracked(|| {
+            let view = store.focus_view();
+            if view["kind"] == "agent" && view["boot_id"] == boot && view["path"] == path {
+                let _ = crate::control_ipc::apply_ap_viewport_hint(
+                    &registry,
+                    ids::VIEWPORT_NOTICE,
+                    serde_json::json!(
+                        "Tape rollback does not restore files or undo external actions."
+                    ),
+                );
+            }
+        });
+    });
 }
 
 /// Dispatches a Channel A external IPC request with fail-closed two-phase `confirmToken`
