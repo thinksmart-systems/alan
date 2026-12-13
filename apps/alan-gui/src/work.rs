@@ -41,7 +41,7 @@ fn project(bytes: &[u8], boot: &str, root: &str, nodes: &mut [ProcessNode]) -> O
     for node in nodes {
         if node.pid == target.root_pid
             || node.status != "running"
-            || node.parent_pid.is_some_and(|p| p != target.root_pid)
+            || node.parent_pid != Some(target.root_pid)
         {
             continue;
         }
@@ -149,6 +149,12 @@ mod tests {
             assert!(project(cat.to_string().as_bytes(), "b", "/agent/8", &mut nodes).is_some());
             assert_eq!(nodes[0].title, "Subagent");
         }
+        for parent in [None, Some(11)] {
+            nodes[0].parent_pid = parent;
+            project(bytes.as_bytes(), "b", "/agent/8", &mut nodes);
+            assert_eq!(nodes[0].title, "Subagent");
+        }
+        nodes[0].parent_pid = Some(8);
         nodes[0].status = "exited".into();
         project(bytes.as_bytes(), "b", "/agent/8", &mut nodes);
         assert_eq!(nodes[0].title, "Subagent");

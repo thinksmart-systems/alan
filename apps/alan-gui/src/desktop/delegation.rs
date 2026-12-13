@@ -98,16 +98,18 @@ pub(crate) fn render(store: Store) -> View {
             .border_1()
             .border_color(ink::line_strong())
             .child(
-                input()
-                    .multiline(multi)
-                    .auto_focus(!multi)
-                    .placeholder(placeholder)
-                    .text_size(px(ts::BODY))
-                    .value(move || value.get())
-                    .on_change(move |s: &str| {
-                        value.set(s.into());
-                        error.set(String::new());
-                    }),
+                {
+                    let field = input().multiline(multi);
+                    if multi { field.h_full() } else { field }
+                }
+                .auto_focus(!multi)
+                .placeholder(placeholder)
+                .text_size(px(ts::BODY))
+                .value(move || value.get())
+                .on_change(move |s: &str| {
+                    value.set(s.into());
+                    error.set(String::new());
+                }),
             )
     };
     let form = column()
