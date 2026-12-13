@@ -645,6 +645,7 @@ pub(in crate::file_backed) async fn switch_agent_target(
                     pid: target_pid,
                 };
                 if let Err(error) = check_target(shell, project, &name, &target).await {
+                    tails.close().await;
                     app.streams.pending_focus_name = None;
                     app.notice = Some(Notice::warning(format!("{error:#}")));
                     return false;

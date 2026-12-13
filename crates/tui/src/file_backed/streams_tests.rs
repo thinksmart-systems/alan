@@ -372,8 +372,9 @@ async fn focus_and_root_switch_over_agent_pids_preserves_coherent_scrollback_wit
     );
 
     let child_pid = shell.spawn(spec).await.unwrap();
+    let child_files = Arc::new(AgentFs::new());
     agent_root
-        .bind_process(child_pid.clone(), Arc::new(AgentFs::new()))
+        .bind_process(child_pid.clone(), child_files.clone())
         .await;
 
     let root_agent = format!("/agent/{root_pid}");
@@ -466,6 +467,8 @@ async fn focus_and_root_switch_over_agent_pids_preserves_coherent_scrollback_wit
     tx.send(FileBackedEvent::RouteLogLine("keep me".into()))
         .await
         .unwrap();
+    // Each unclosed AgentRootFs fid keeps the child's backing alive.
+    let before_staging = Arc::strong_count(&child_files);
     // The Agent files can still be readable after the resolver's catalog
     // has become invalid. Do not commit the staged UI on stale evidence.
     live.mount(
@@ -493,6 +496,11 @@ async fn focus_and_root_switch_over_agent_pids_preserves_coherent_scrollback_wit
     );
     assert_eq!(app.agent_path, "/agent/root");
     assert!(watchers.recovery.is_some());
+    assert_eq!(
+        Arc::strong_count(&child_files),
+        before_staging,
+        "stale focus retained child stream fids"
+    );
     live.unmount("/mnt/work");
     // Switch to child stream.
     let switched_to_child = switch_agent_target(
