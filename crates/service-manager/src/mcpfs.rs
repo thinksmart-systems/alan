@@ -3,6 +3,7 @@
 mod actor;
 pub(crate) mod binding;
 mod catalog;
+pub mod effects;
 mod tree;
 
 use alan_agent_engine::{
