@@ -391,3 +391,58 @@ fn unbind_removes_binding_by_key_existing_dir_and_deleted_dir() {
 
     assert!(list_project_bindings(&projects_root).unwrap().is_empty());
 }
+
+#[test]
+fn distinct_stream_writers_keep_each_other_in_the_project_ledger() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let key = "proj-shared";
+    let barrier = std::sync::Barrier::new(12);
+    std::thread::scope(|threads| {
+        for i in 0..12 {
+            let start = &barrier;
+            threads.spawn(move || {
+                let record = WorkstreamRecord::new(
+                    format!("task-{i:02}"),
+                    "review",
+                    WorkstreamPersistence::OneOff,
+                );
+                start.wait();
+                upsert_workstream(root, key, record).unwrap();
+            });
+        }
+    });
+    let ledger = load_project_ledger(root, key).unwrap();
+    assert_eq!(ledger.streams.len(), 12);
+    for entry in ledger.streams {
+        assert_eq!(
+            load_workstream_record(root, key, &entry.name)
+                .unwrap()
+                .as_ref(),
+            Some(&entry)
+        );
+    }
+}
+
+#[test]
+fn a_damaged_index_cannot_advance_the_stream_record() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let key = "proj-shared";
+    let record = WorkstreamRecord::new("one", "review", WorkstreamPersistence::OneOff);
+    let before = upsert_workstream(root, key, record).unwrap();
+    let index = ledger_path(root, key).unwrap();
+    let mut future = load_project_ledger(root, key).unwrap();
+    future.version += 1;
+    for bytes in [b"broken".to_vec(), serde_json::to_vec(&future).unwrap()] {
+        fs::write(&index, &bytes).unwrap();
+        let mut update = before.clone();
+        update.state = WorkstreamState::Archived;
+        assert!(upsert_workstream(root, key, update).is_err());
+        assert_eq!(
+            load_workstream_record(root, key, "one").unwrap().as_ref(),
+            Some(&before)
+        );
+        assert_eq!(fs::read(&index).unwrap(), bytes);
+    }
+}

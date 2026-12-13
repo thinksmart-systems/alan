@@ -103,29 +103,29 @@ pub(super) fn ensure_projects_subdir(projects_root: &Path, segments: &[&str]) ->
     let mut cursor = projects_root.to_path_buf();
     for segment in segments {
         cursor.push(segment);
-        match fs::symlink_metadata(&cursor) {
-            Ok(meta) => {
-                ensure!(
-                    meta.is_dir() && !meta.file_type().is_symlink(),
-                    "project store path must be a real directory without symlinks: {}",
-                    cursor.display()
-                );
-                let canonical_cursor = fs::canonicalize(&cursor)
-                    .with_context(|| format!("canonicalize {}", cursor.display()))?;
-                ensure!(
-                    canonical_cursor.starts_with(&canonical_root),
-                    "project store path escapes projects root: {}",
-                    cursor.display()
-                );
+        // Different streams can reach the first project or streams directory
+        // concurrently. Validate the winner even if it beat us to creation.
+        if let Err(err) = fs::symlink_metadata(&cursor) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err).context("inspect project path");
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&cursor)
-                    .with_context(|| format!("create directory {}", cursor.display()))?;
-            }
-            Err(err) => {
-                return Err(err).with_context(|| format!("inspect {}", cursor.display()));
+            match fs::create_dir(&cursor) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("create directory {}", cursor.display()));
+                }
             }
         }
+        ensure_real_dir(&cursor, "project store path")?;
+        let canonical_cursor = fs::canonicalize(&cursor)
+            .with_context(|| format!("canonicalize {}", cursor.display()))?;
+        ensure!(
+            canonical_cursor.starts_with(&canonical_root),
+            "project store path escapes projects root: {}",
+            cursor.display()
+        );
     }
     Ok(cursor)
 }
