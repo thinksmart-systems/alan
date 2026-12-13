@@ -279,7 +279,10 @@ qualify the desktop composer, external providers or file delivery.
 
 The desktop worker opens a child event observer before writing. It
 withholds the write and returns the draft if that subscription fails.
-The observer belongs to the Boot even after focus changes. Reproduce
+The observer belongs to the Boot even after focus changes. The desktop
+retains the latest 128 child results in memory, indexed by Boot, Agent
+and input ID. The originating tile shows these even after child exit.
+Detach drops that Boot's results. Reproduce
 with the standalone GUI tests for a missing child stream, a late child
 completion in another Boot and a split completion record. The smoke
 client and worker share the same decoder. An interrupted observation

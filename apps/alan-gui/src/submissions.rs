@@ -10,6 +10,37 @@ use nsh_core::prelude::*;
 
 use alan_agent_protocol::{UiEvent, UiInputStatus};
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct ChildReceipt {
+    pub boot: String,
+    pub agent: String,
+    pub id: String,
+    pub status: UiInputStatus,
+}
+
+impl ChildReceipt {
+    pub fn label(&self) -> String {
+        let label = match self.status {
+            UiInputStatus::Completed => "completed",
+            UiInputStatus::Cancelled => "cancelled",
+            UiInputStatus::Failed => "failed",
+        };
+        format!("{} · input {label} · {}", self.agent, self.id)
+    }
+}
+
+impl Store {
+    pub(crate) fn child_results(&self, boot: &str, agent: &str) -> Vec<String> {
+        self.receipts.with(|items| {
+            items
+                .iter()
+                .filter(|r| r.boot == boot && r.agent == agent)
+                .map(ChildReceipt::label)
+                .collect()
+        })
+    }
+}
+
 pub fn completion(events: &[u8], id: &str) -> Option<UiInputStatus> {
     events.rsplit(|b| *b == b'\n').find_map(|line| {
         if let UiEvent::InputCompleted {
