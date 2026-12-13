@@ -794,7 +794,7 @@ mod tests {
     async fn test_session() -> Session {
         use alan_ap::{Fid, FileKind, FileServer, InProcessTransport, reference::MemFs};
         let fs = std::sync::Arc::new(MemFs::writable());
-        for (parent, child, name, kind) in [
+        let entries = [
             (Fid::ROOT, Fid(101), "agent", FileKind::Dir),
             (Fid(101), Fid(102), "7", FileKind::Dir),
             (Fid(102), Fid(103), "machine", FileKind::Dir),
@@ -810,8 +810,13 @@ mod tests {
             (Fid(112), Fid(113), "units", FileKind::Dir),
             (Fid(113), Fid(114), "root-agent", FileKind::Dir),
             (Fid(114), Fid(115), "pid", FileKind::File),
-        ] {
+        ];
+        for (parent, child, name, kind) in entries {
             fs.create(parent, child, name, kind).await.unwrap();
+        }
+        // Release fixture fids before Shell allocates from the process-wide sequence.
+        for (_, fid, _, _) in entries {
+            fs.clunk(fid).await.unwrap();
         }
         Session {
             shell: alan_shell::Shell::new(InProcessTransport::new(fs)),

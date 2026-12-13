@@ -1043,7 +1043,7 @@ fn process_receipts(store: Store) -> View {
                 i.snap
                     .processes
                     .into_iter()
-                    .filter(|p| p.agent_path != i.snap.root_agent)
+                    .filter(|p| p.agent_path != i.snap.root_agent && p.status != "exited")
                     .map(|p| (fk.clone(), active_agent.clone(), p))
                     .collect::<Vec<_>>()
             })
@@ -1093,7 +1093,7 @@ fn process_receipts(store: Store) -> View {
                                         ink::clear()
                                     })
                                     .hover(|s| s.bg(ink::hover()))
-                                    .on_press(move || store.focus_agent(&fk, target.clone()))
+                                    .on_press(move || store.reveal_process(&fk, &target))
                                     .child(avatar::agent_avatar(
                                         seed,
                                         AvatarRole::Worker,

@@ -327,8 +327,8 @@ pub fn items(store: Store) -> Vec<Item> {
         });
     }
     store.instances.with(|list| {
-        for i in list {
-            for p in &i.snap.processes {
+        for i in list.iter().filter(|i| i.link == crate::state::Link::Live) {
+            for p in i.snap.processes.iter().filter(|p| p.status != "exited") {
                 let command = Command::Agent(i.key().into(), p.agent_path.clone());
                 if !presented.contains(&(i.key().to_owned(), p.agent_path.clone())) {
                     desktop.push(Item {
@@ -541,7 +541,7 @@ fn run(store: Store, command: &Command) {
                 store.jump_to_yield(&att);
             }
         }
-        Command::Agent(key, path) => store.open_agent(key.clone(), path.clone(), false),
+        Command::Agent(key, path) => store.reveal_process(key, path),
         Command::Namespace(path) => store.browse_active(path),
         Command::Independent => store.independent(None),
         Command::NewAgent => store.delegate(),
@@ -1031,6 +1031,57 @@ pub fn render_mount_picker(store: Store) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_process_reveal_reuses_the_tile_and_refuses_a_stale_choice() {
+        use crate::agent_bridge::tests::mock_live_instance;
+        use nsh_ui_sdk::AgentCoreHarness;
+        let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            (view(), store)
+        });
+        harness.with_agent(move |_| {
+            let mut i = mock_live_instance("first", "/agent/8", "/agent/8");
+            let mut other = mock_live_instance("second", "/agent/8", "/agent/8");
+            let child = crate::model::ProcessNode {
+                pid: 33,
+                agent_path: "/agent/33".into(),
+                parent_pid: Some(8),
+                title: "background".into(),
+                status: "running".into(),
+                isolation: String::new(),
+            };
+            i.snap.processes.push(child.clone());
+            other.snap.processes.push(child);
+            store.instances.set(vec![i, other]);
+            store.open_agent("first".into(), "/agent/8".into(), false);
+            let find = |boot: &str| {
+                items(store)
+                    .into_iter()
+                    .find(|item| {
+                        matches!(&item.command,
+                Command::Agent(k, p) if k == boot && p == "/agent/33")
+                    })
+                    .unwrap()
+                    .command
+            };
+            let stale = find("second");
+            let live = find("first");
+            assert_eq!(crate::desktop::window_commands(store).len(), 1);
+            assert_eq!(store.focused().unwrap().agent_path(), "/agent/8");
+            run(store, &live);
+            assert_eq!(store.focused().unwrap().agent_path(), "/agent/33");
+            store.reveal_process("first", "/agent/33");
+            assert_eq!(crate::desktop::window_commands(store).len(), 2);
+            store
+                .instances
+                .update(|list| list[1].snap.processes[0].status = "exited".into());
+            run(store, &stale);
+            assert_eq!(store.focus.get_untracked().as_deref(), Some("first"));
+            assert_eq!(crate::desktop::window_commands(store).len(), 2);
+            assert!(matches!(store.toast.get_untracked(), Some((_, false))));
+        });
+    }
 
     #[test]
     fn directory_selection_requires_a_boot_and_rejects_a_disappearing_choice() {
