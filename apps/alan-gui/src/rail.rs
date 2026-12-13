@@ -178,7 +178,7 @@ fn process_rows(
                 pid: Some(pr.pid),
                 avatar_seed: pr.agent_path.clone(),
                 avatar_role: AvatarRole::Worker,
-                status: status_word(&pr.status),
+                status: inst.agent_status(&pr.agent_path),
                 is_focused: focused_key == Some(live_key)
                     && focused_agent.is_some_and(|fa| fa == pr.agent_path),
                 isolation_tag: Some(iso_tag),
@@ -216,7 +216,7 @@ fn build_agent_rows_for_project(
     let root_status = if is_starting {
         "starting"
     } else if let Some(inst) = inst_opt {
-        instance_status(inst)
+        inst.agent_status(&root_agent)
     } else if p.counts.paused_error > 0 {
         "error"
     } else {
@@ -313,7 +313,7 @@ fn agent_rows(store: Store) -> Vec<AgentRow> {
         pid: None,
         avatar_seed: format!("root:{k}"),
         avatar_role: AvatarRole::Root,
-        status: instance_status(&inst),
+        status: inst.agent_status(&root_agent),
         is_focused: inst.agent_path() == root_agent,
         isolation_tag: None,
         git_worktree_fallback: false,
@@ -1416,6 +1416,7 @@ mod tests {
         let mut snap = Snapshot {
             root_agent: "/agent/1".into(),
             agent: "/agent/1".into(),
+            observed: Some(std::time::Instant::now()),
             activity,
             ..Snapshot::default()
         };
@@ -1543,6 +1544,12 @@ mod tests {
         let project = test_project(vec![archived_ws, active_ws]);
 
         let mut inst = test_instance(true, false, Activity::Running, 0);
+        inst.snap.peers_observed = Some(std::time::Instant::now());
+        inst.snap.peers.push(crate::client::Peer {
+            path: "/agent/42".into(),
+            activity: Activity::Running,
+            ..Default::default()
+        });
         inst.snap.processes.push(ProcessNode {
             pid: 42,
             agent_path: "/agent/42".into(),

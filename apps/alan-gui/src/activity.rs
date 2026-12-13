@@ -67,7 +67,48 @@ impl Work {
     }
 }
 
+pub(crate) fn fresh(t: Option<std::time::Instant>) -> bool {
+    t.is_some_and(|t| t.elapsed() <= crate::worker::HEARTBEAT * 3)
+}
+
 impl Instance {
+    /// /proc reports Process lifetime. Only the Machine and its requests
+    /// can tell us whether that Process is working or waiting for the user.
+    pub(crate) fn agent_status(&self, path: &str) -> &'static str {
+        use crate::components::status_word;
+        if self.link != Link::Live || !self.snap_current() {
+            return status_word(&self.state_text());
+        }
+        let snap = &self.snap;
+        if snap
+            .processes
+            .iter()
+            .any(|p| p.agent_path == path && p.status == "exited")
+        {
+            return "exited";
+        }
+        if snap.agent == path {
+            return if fresh(snap.observed) || snap.child_issue.is_some() {
+                status_word(&self.state_text())
+            } else {
+                "unknown"
+            };
+        }
+        if !fresh(snap.peers_observed) {
+            return "unknown";
+        }
+        let Some(peer) = snap.peers.iter().find(|peer| peer.path == path) else {
+            return "unknown";
+        };
+        if !peer.requests.is_empty() {
+            "needs you"
+        } else if peer.activity == Activity::Idle && !peer.requests_complete {
+            "unknown"
+        } else {
+            status_word(peer.activity.label())
+        }
+    }
+
     pub(crate) fn work(&self) -> Work {
         let snap = &self.snap;
         let mut work = Work::default();
@@ -76,9 +117,6 @@ impl Instance {
             return work;
         }
         // A missed heartbeat is tolerable. A stalled reader cannot establish idle.
-        let fresh = |t: Option<std::time::Instant>| {
-            t.is_some_and(|t| t.elapsed() <= crate::worker::HEARTBEAT * 3)
-        };
         work.partial = self.writes.iter().any(|w| !w.admitted)
             || !snap.census_complete
             || !fresh(snap.observed)
@@ -200,5 +238,46 @@ impl Store {
         } else {
             self.quit_now();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        agent_bridge::tests::mock_live_instance,
+        client::Peer,
+        model::{Activity, PendingRequest, ProcessNode},
+    };
+    #[test]
+    fn process_lifetime_cannot_claim_the_child_is_working() {
+        let mut i = mock_live_instance("first", "/agent/8", "/agent/8");
+        let path = "/agent/9";
+        i.snap.processes.push(ProcessNode {
+            pid: 9,
+            agent_path: path.into(),
+            status: "running".into(),
+            parent_pid: Some(8),
+            title: "Reviewer".into(),
+            isolation: String::new(),
+        });
+        assert_eq!(i.agent_status(path), "unknown");
+        i.snap.peers_observed = Some(std::time::Instant::now());
+        i.snap.peers.push(Peer {
+            path: path.into(),
+            activity: Activity::Idle,
+            requests_complete: true,
+            ..Default::default()
+        });
+        assert_eq!(i.agent_status(path), "idle");
+        i.snap.peers[0].activity = Activity::Running;
+        assert_eq!(i.agent_status(path), "running");
+        i.snap.peers[0]
+            .requests
+            .push(PendingRequest::from_files("r0", "input", "Ready?", ""));
+        assert_eq!(i.agent_status(path), "needs you");
+        i.snap.peers_observed = Some(std::time::Instant::now() - crate::worker::HEARTBEAT * 4);
+        assert_eq!(i.agent_status(path), "unknown");
+        i.snap.processes.last_mut().unwrap().status = "exited".into();
+        assert_eq!(i.agent_status(path), "exited");
     }
 }

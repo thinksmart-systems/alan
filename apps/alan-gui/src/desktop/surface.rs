@@ -889,16 +889,10 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
                     if let Target::Agent(k, p) = target(store, id)
                         && let Some(i) = instance(store, &k)
                     {
-                        if store.attention().iter().any(|a| a.key == k && a.agent == p) {
-                            return ink::wait();
-                        }
-                        if i.snap.agent == p && i.snap.activity == Activity::Running
-                            || i.snap
-                                .peers
-                                .iter()
-                                .any(|a| a.path == p && a.activity == Activity::Running)
-                        {
-                            return ink::run();
+                        match i.agent_status(&p) {
+                            "needs you" => return ink::wait(),
+                            "running" => return ink::run(),
+                            _ => {}
                         }
                     }
                     ink::clear()

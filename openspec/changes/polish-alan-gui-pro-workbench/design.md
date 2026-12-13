@@ -51,7 +51,9 @@ Colors (light / dark):
 | running / attention / danger | `#16a34a` / `#d97706` / `#dc2626` | `#22c55e` / `#f59e0b` / `#ef4444` |
 
 Status semantics are fixed: `running` green, `needs you` accent-orange (`attention`),
-`starting` attention, `disconnected` / `error` danger, `idle` faint. The accent is not a status.
+`starting` attention, `disconnected` / `unavailable` / `error` danger, `idle` / `exited` /
+`unknown` faint. Read Machine activity and pending requests for each Agent. A running
+Process can be waiting for input. Its parent can be idle at the same time.
 
 Elevation: cards use a 1px line only; floating layers (palette, dialogs, popovers) use one soft
 shadow. No inset highlights or specular chamfers.

@@ -404,6 +404,11 @@ impl Instance {
                 "exited".into()
             }
             Link::Live if self.snap.child_issue.is_some() => "unavailable".into(),
+            Link::Live
+                if self.snap.observed.is_some() && !crate::activity::fresh(self.snap.observed) =>
+            {
+                "unknown".into()
+            }
             Link::Live if !self.snap.requests.is_empty() => "needs you".into(),
             Link::Live => self.snap.activity.label().into(),
         }

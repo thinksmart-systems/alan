@@ -248,19 +248,6 @@ pub struct Item {
     pub command: Command,
 }
 
-fn running(store: Store, key: &str, path: &str) -> bool {
-    store.instances.with(|list| {
-        list.iter().any(|i| {
-            i.key() == key
-                && i.link == crate::state::Link::Live
-                && (i.snap.agent == path && i.snap.activity == crate::model::Activity::Running
-                    || i.snap
-                        .peers
-                        .iter()
-                        .any(|p| p.path == path && p.activity == crate::model::Activity::Running))
-        })
-    })
-}
 pub fn items(store: Store) -> Vec<Item> {
     if let Some(dir) = store.choosing_boot.get() {
         return store.instances.with(|list| {
@@ -308,20 +295,21 @@ pub fn items(store: Store) -> Vec<Item> {
     for (id, label, hidden) in crate::desktop::window_commands(store) {
         let extra = if let Some((boot, path)) = crate::desktop::destination(store, id) {
             presented.insert((boot.clone(), path.clone()));
-            if running(store, &boot, &path) {
-                "Agent · running"
-            } else {
-                "Agent"
-            }
+            store.instances.with(|list| {
+                list.iter()
+                    .find(|i| i.key() == boot)
+                    .map(|i| format!("Agent · {}", i.agent_status(&path)))
+                    .unwrap_or_else(|| "Agent · disconnected".into())
+            })
         } else {
-            "Window"
+            "Window".to_owned()
         };
         desktop.push(Item {
             label,
             hint: if hidden {
                 format!("Restore · {extra}")
             } else {
-                extra.into()
+                extra
             },
             command: Command::Window(id),
         });
@@ -333,11 +321,11 @@ pub fn items(store: Store) -> Vec<Item> {
                 if !presented.contains(&(i.key().to_owned(), p.agent_path.clone())) {
                     desktop.push(Item {
                         label: format!("Agent · {} · {}   {}", i.label(), p.title, p.agent_path),
-                        hint: if running(store, i.key(), &p.agent_path) {
-                            format!("running · {}", i.candidate.short_id())
-                        } else {
+                        hint: format!(
+                            "{} · {}",
+                            i.agent_status(&p.agent_path),
                             i.candidate.short_id()
-                        },
+                        ),
                         command,
                     });
                 }
