@@ -27,6 +27,7 @@ pub(crate) struct StreamableHttpMcpTransport {
 
 impl StreamableHttpMcpTransport {
     pub(crate) fn new(server_id: &str, config: McpHttpTransportConfig) -> Result<Self> {
+        super::transport::validate_safe_http_headers(&config.headers, "MCP server")?;
         let _ = validate_http_endpoint_url(&config.url, "MCP server")?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -65,15 +66,30 @@ impl StreamableHttpMcpTransport {
         Ok(builder)
     }
 
-    async fn record_session_header(&self, headers: &reqwest::header::HeaderMap) {
-        if let Some(value) = headers
-            .get(MCP_SESSION_ID_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+    async fn check_session(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        initialize: bool,
+    ) -> Result<()> {
+        let mut values = headers.get_all(MCP_SESSION_ID_HEADER).iter();
+        let Some(value) = values.next() else {
+            return Ok(());
+        };
+        let id = value.to_str().context("invalid MCP session header")?;
+        if id.is_empty()
+            || id.len() > 4096
+            || !id.bytes().all(|b| b.is_ascii_graphic())
+            || values.next().is_some()
         {
-            *self.session_id.lock().await = Some(value.to_string());
+            bail!("invalid MCP session header");
         }
+        let mut current = self.session_id.lock().await;
+        if initialize && current.is_none() {
+            *current = Some(id.into());
+        } else if current.as_deref() != Some(id) {
+            bail!("MCP session changed");
+        }
+        Ok(())
     }
 
     async fn read_sse_response(
@@ -83,7 +99,17 @@ impl StreamableHttpMcpTransport {
         method: &str,
         timeout: Duration,
     ) -> Result<Value> {
-        let mut events = response.bytes_stream().eventsource();
+        let mut remaining = MAX_JSON_RESPONSE_BYTES;
+        let mut events = response
+            .bytes_stream()
+            .map(move |chunk| {
+                let chunk = chunk.map_err(std::io::Error::other)?;
+                remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| {
+                    std::io::Error::other("MCP event stream exceeded response limit")
+                })?;
+                Ok::<_, std::io::Error>(chunk)
+            })
+            .eventsource();
         tokio::time::timeout(timeout, async {
             while let Some(item) = events.next().await {
                 let event = item.map_err(|error| {
@@ -140,11 +166,9 @@ impl StreamableHttpMcpTransport {
                 self.server_id
             )
         })?;
-        if let Some(id) = rpc.id.as_ref().and_then(Value::as_u64)
-            && id != expected_id
-        {
+        if rpc.id.as_ref().and_then(Value::as_u64) != Some(expected_id) {
             bail!(
-                "MCP HTTP response id mismatch on `{}` (expected {expected_id}, got {id})",
+                "MCP HTTP response id mismatch on `{}` (expected {expected_id})",
                 self.server_id
             );
         }
@@ -178,22 +202,12 @@ impl McpTransport for StreamableHttpMcpTransport {
                     self.server_id
                 )
             })?;
-        self.record_session_header(response.headers()).await;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            let detail = body.trim().chars().take(256).collect::<String>();
-            bail!(
-                "MCP HTTP server `{}` returned status {status} on `{method}`{}",
-                self.server_id,
-                if detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {detail}")
-                }
-            );
+            bail!("MCP HTTP server returned status {status} on `{method}`");
         }
-
+        self.check_session(response.headers(), method == "initialize")
+            .await?;
         let is_sse = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -223,16 +237,11 @@ impl McpTransport for StreamableHttpMcpTransport {
                     self.server_id
                 )
             })?;
-        self.record_session_header(response.headers()).await;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            bail!(
-                "MCP HTTP notification `{method}` failed on `{}` with status {status}: {}",
-                self.server_id,
-                body.trim().chars().take(256).collect::<String>()
-            );
+            bail!("MCP HTTP notification `{method}` failed with status {status}");
         }
+        self.check_session(response.headers(), false).await?;
         Ok(())
     }
 }
@@ -246,4 +255,27 @@ fn extract_rpc_outcome(server_id: &str, rpc: JsonRpcResponse) -> Result<Value> {
         );
     }
     Ok(rpc.result.unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn session_binding_cannot_be_substituted_after_initialize() {
+        let mut config = McpHttpTransportConfig {
+            url: "http://localhost/mcp".into(),
+            headers: Default::default(),
+        };
+        let transport = StreamableHttpMcpTransport::new("fixture", config.clone()).unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(MCP_SESSION_ID_HEADER, "a".parse().unwrap());
+        assert!(transport.check_session(&headers, false).await.is_err());
+        transport.check_session(&headers, true).await.unwrap();
+        transport.check_session(&headers, false).await.unwrap();
+        headers.insert(MCP_SESSION_ID_HEADER, "b".parse().unwrap());
+        assert!(transport.check_session(&headers, false).await.is_err());
+        assert_eq!(transport.session_id.lock().await.as_deref(), Some("a"));
+        config.headers.insert("Mcp-Session-Id".into(), "a".into());
+        assert!(StreamableHttpMcpTransport::new("fixture", config).is_err());
+    }
 }
