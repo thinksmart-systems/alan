@@ -1,5 +1,7 @@
 //! Bounded rollout history discovery, diagnostics, cross-project isolation, and `/agent/history` FS.
 
+#[path = "history_discovery/ownership.rs"]
+mod ownership;
 #[path = "history_discovery/runtime_binding.rs"]
 mod runtime_binding;
 
@@ -78,6 +80,9 @@ impl HistoryProjectScope {
 /// Summary metadata for one authorized, discoverable rollout file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RolloutHistoryEntry {
+    /// True while the recorder holds its writer lock. None means unknown.
+    #[serde(default)]
+    pub live: Option<bool>,
     pub rollout_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
@@ -373,6 +378,7 @@ pub(crate) fn resolve_authorized_rollout_file(
                 cross_project_match = true;
                 continue;
             }
+            entry.require_inactive()?;
             return Ok((path, entry));
         }
     }
@@ -397,7 +403,7 @@ fn parse_rollout_file(
     index_entry: Option<&RolloutProjectIndexEntry>,
 ) -> ParsedRolloutFile {
     let mut diagnostics = Vec::new();
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(file) = ownership::open_regular(path) else {
         diagnostics.push(HistoryDiscoveryDiagnostic {
             file_name: file_name.to_string(),
             message: "unable to open rollout file".to_string(),
@@ -408,6 +414,7 @@ fn parse_rollout_file(
         };
     };
 
+    let live = ownership::live_writer(&file);
     let mut reader = BufReader::new(file);
     let mut meta: Option<AgentMachineMeta> = None;
     let mut updated_at: Option<String> = None;
@@ -572,6 +579,7 @@ fn parse_rollout_file(
 
     ParsedRolloutFile {
         entry: Some(RolloutHistoryEntry {
+            live,
             rollout_id: meta.rollout_id,
             file_name: Some(file_name.to_string()),
             updated_at,
@@ -680,7 +688,7 @@ pub(super) fn check_selected_scope(
         entry_matches_scope(&entry, scope),
         "selected rollout is outside the active project"
     );
-    Ok(())
+    entry.require_inactive()
 }
 
 fn path_prefix_matches(candidate: &str, scope: &str) -> bool {
@@ -960,28 +968,9 @@ impl FlatFileService for HistoryDiscoveryService {
 
 pub(crate) fn current_rollout_id_from_state(state: &RootRolloutState) -> Option<String> {
     match state {
-        RootRolloutState::Durable(path) => read_rollout_id_header(path),
+        RootRolloutState::Durable(path) => ownership::read_rollout_id_header(path),
         RootRolloutState::NotStarted | RootRolloutState::NoDurableRollout => None,
     }
-}
-
-fn read_rollout_id_header(path: &Path) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
-    for _ in 0..8 {
-        let Ok(Some(bytes)) = read_bounded_line(&mut reader, MAX_SCAN_LINE_BYTES) else {
-            break;
-        };
-        let Ok(line) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        if let Ok(RolloutItem::AgentMachineMeta(meta)) =
-            serde_json::from_str::<RolloutItem>(line.trim())
-        {
-            return Some(meta.rollout_id);
-        }
-    }
-    path.file_stem().map(|s| s.to_string_lossy().to_string())
 }
 
 #[cfg(test)]

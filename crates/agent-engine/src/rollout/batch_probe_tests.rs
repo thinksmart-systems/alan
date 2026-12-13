@@ -5,6 +5,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
+use tokio::fs::OpenOptions;
 
 struct FlushFailFile(tokio::fs::File);
 

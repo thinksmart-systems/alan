@@ -578,3 +578,38 @@ fn changing_directory_does_not_transfer_history_to_the_destination() {
         assert!(resolve_authorized_rollout_file(&stores, &other, "session").is_err());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn another_boot_can_discover_but_cannot_resume_a_live_recorder() {
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let scope = HistoryProjectScope::from_cwd(Some("/mnt/repo-a"));
+    let path = stores.rollouts.join("roll-a.jsonl");
+    fs::write(
+        &path,
+        meta_line("roll-a", "/mnt/repo-a", "2026-11-18T10:00:00Z"),
+    )
+    .unwrap();
+    let query = || discover_rollout_history(&stores, &scope, None, None, 10).entries[0].live;
+    let select = || resolve_authorized_rollout_file(&stores, &scope, "roll-a");
+    assert_eq!(query(), Some(false));
+    let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    writer.try_lock().unwrap();
+    assert_eq!(query(), Some(true));
+    assert!(select().unwrap_err().to_string().contains("live owner"));
+    assert!(check_selected_scope(&stores, &path, &scope).is_err());
+    let other = HistoryProjectScope::from_cwd(Some("/mnt/repo-b"));
+    let refusal = || {
+        check_selected_scope(&stores, &path, &other)
+            .unwrap_err()
+            .to_string()
+    };
+    let denied = refusal();
+    assert!(denied.contains("outside the active project"));
+    drop(writer);
+    assert_eq!(denied, refusal());
+    assert_eq!(query(), Some(false));
+    assert_eq!(select().unwrap().0, path);
+    check_selected_scope(&stores, &path, &scope).unwrap();
+}

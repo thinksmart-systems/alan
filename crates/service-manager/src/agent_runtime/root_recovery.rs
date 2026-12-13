@@ -424,6 +424,26 @@ mod tests {
         manager.shutdown().await.unwrap();
     }
 
+    // A previous lifetime has finished flushing. Wait for the async writer
+    // to release the file rather than racing a still-live test recorder.
+    async fn finish_previous(recorder: alan_agent_engine::RolloutRecorder) {
+        let file = fs::File::open(recorder.path()).unwrap();
+        drop(recorder);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match file.try_lock_shared() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn explicit_resume_and_supervised_restart_select_latest_durable_history() {
         use alan_agent_engine::{LlmClient, RolloutItem, RolloutRecorder, tools::ToolRegistry};
@@ -447,7 +467,9 @@ mod tests {
         seed.record_tape_message(&alan_agent_engine::tape::Message::user("previous lifetime"))
             .await
             .unwrap();
-        publish(&config, Some(seed.path())).unwrap();
+        let seed_path = seed.path().clone();
+        publish(&config, Some(&seed_path)).unwrap();
+        finish_previous(seed).await;
         let provider = alan_llm::MockLlmProvider::new();
         let probe = provider.clone();
         let mut manager_config = crate::ServiceManagerConfig::ephemeral(
@@ -459,7 +481,7 @@ mod tests {
         manager_config.resume_root = true;
         let manager = crate::ServiceManager::boot(manager_config).await.unwrap();
         let first = fs::read_to_string(stores.metadata.join(CURRENT)).unwrap();
-        assert_ne!(stores.rollouts.join(&first), *seed.path());
+        assert_ne!(stores.rollouts.join(&first), seed_path);
         let (_, _, namespace) = manager.local_entry().create_and_handoff().await.unwrap();
         let shell = alan_shell::Shell::new(InProcessTransport::new(namespace));
         shell
@@ -672,6 +694,7 @@ mod tests {
             .await
             .unwrap();
         publish(&config, Some(selected.path())).unwrap();
+        finish_previous(selected).await;
         let before = fs::read_to_string(stores.metadata.join(CURRENT)).unwrap();
 
         let one_shot = crate::ServiceManagerConfig::ephemeral(

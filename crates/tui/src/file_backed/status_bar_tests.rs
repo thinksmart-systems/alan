@@ -519,6 +519,7 @@ fn modal_only_mouse_capture_scroll_and_tab_row_clicks_behave_deterministically()
         Ok(RolloutHistoryCatalogView {
             entries: vec![
                 RolloutHistoryItem {
+                    live: Some(false),
                     rollout_id: "r1".into(),
                     file_name: None,
                     updated_at: "2026-11-26T00:00:00Z".into(),
@@ -533,6 +534,7 @@ fn modal_only_mouse_capture_scroll_and_tab_row_clicks_behave_deterministically()
                     corrupt_lines: 0,
                 },
                 RolloutHistoryItem {
+                    live: Some(false),
                     rollout_id: "r2".into(),
                     file_name: None,
                     updated_at: "2026-11-25T00:00:00Z".into(),
