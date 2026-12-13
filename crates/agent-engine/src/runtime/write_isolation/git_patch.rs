@@ -107,18 +107,28 @@ impl Patch {
         Ok(patch)
     }
 
-    pub fn export(&self, dir: &Path, workspace: &str, header: &str) -> Result<Option<String>> {
+    pub fn evidence(
+        &self,
+        dir: &Path,
+        workspace: &str,
+        header: &str,
+        verify_only: bool,
+    ) -> Result<Option<String>> {
         if self.bytes.is_empty() {
             return Ok(None);
         }
-        std::fs::create_dir_all(dir)?;
         let mut file = header.as_bytes().to_vec();
         file.extend_from_slice(&self.bytes);
         let name = format!("{workspace}-{}.patch", hex::encode(Sha256::digest(&file)));
         let path = dir.join(&name);
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(&file)?;
-        tmp.persist(&path)?;
+        if verify_only {
+            ensure!(std::fs::read(path)? == file, "handoff evidence changed");
+        } else {
+            std::fs::create_dir_all(dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            tmp.write_all(&file)?;
+            tmp.persist(&path)?;
+        }
         Ok(Some(format!("evidence://patches/{name}")))
     }
 

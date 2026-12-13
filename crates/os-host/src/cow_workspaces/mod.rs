@@ -517,21 +517,15 @@ impl CowWorkspaceManager {
             .and_then(|r| r.handoff.clone())
     }
 
-    /// Sync the last handoff, or capture one for a direct Host request.
-    /// Preflight conflicts leave the Host untouched. Subsequent interruptions
-    /// retain a journal and require explicit inspection.
-    pub fn sync_back(
+    /// Freeze a preview without writing to the Host. Pass its patch filename to
+    /// sync_expected only after confirming the change.
+    pub fn prepare_handoff(
         &self,
         id: &WorkspaceRef,
         provenance: &IntentProvenance,
-    ) -> std::result::Result<SyncBackReport, CowWorkspaceError> {
-        let prepared = match self.prepared_handoff(id) {
-            Some(e) => e,
-            None => self
-                .deliver(id, provenance, None, false)?
-                .ok_or(CowWorkspaceError::NoChangesToExport)?,
-        };
-        self.sync_expected(id, provenance, &prepared.patch_file_name)
+    ) -> std::result::Result<FlushedWorkspaceEvidence, CowWorkspaceError> {
+        self.deliver(id, provenance, None, false)?
+            .ok_or(CowWorkspaceError::NoChangesToExport)
     }
 
     /// Apply only the specified previously exported handoff filename.
@@ -566,7 +560,7 @@ impl CowWorkspaceManager {
                 || record
                     .handoff
                     .as_ref()
-                    .is_none_or(|e| e.patch_file_name != expected)
+                    .is_none_or(|e| e.patch_file_name != expected || &e.provenance != provenance)
             {
                 return Err(CowWorkspaceError::InvalidInput(
                     "stale or busy handoff".into(),

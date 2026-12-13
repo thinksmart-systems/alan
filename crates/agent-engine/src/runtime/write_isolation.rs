@@ -113,13 +113,12 @@ pub trait WorkspaceIsolationPort: Send + Sync + std::fmt::Debug {
         why: &str,
     ) -> Result<WorkspaceMergeHandoff>;
 
-    /// Apply changes back to the primary Host directory with explicit 3-way conflict checking.
+    /// Apply only the handoff the caller explicitly authorized after preview.
+    /// No implicit collection, upgrade to a newer revision or authority from evidence.
     async fn sync_back(
         &self,
         allocation: &IsolatedWorkspaceAllocation,
-        workstream_name: &str,
-        rollout_ref: Option<&str>,
-        why: &str,
+        approved: &WorkspaceMergeHandoff,
     ) -> Result<WorkspaceMergeHandoff>;
 
     /// Discard an isolated workspace after merge or cancellation.
@@ -387,6 +386,8 @@ struct RegisteredGitGrant {
 struct GitWorktreeRecord {
     source_grant_id: String,
     host_repo_path: PathBuf,
+    namespace_path: PathBuf,
+    reviewed: Option<WorkspaceMergeHandoff>,
     worktree_path: PathBuf,
     branch_ref: String,
     base_commit: String,
@@ -409,6 +410,7 @@ impl GitWorktreeIsolationPort {
         workstream_name: &str,
         rollout_ref: Option<&str>,
         why: &str,
+        verify_only: bool,
     ) -> Result<(WorkspaceMergeHandoff, git_patch::Patch)> {
         let rec = self
             .active
@@ -426,8 +428,12 @@ impl GitWorktreeIsolationPort {
         let header = format!(
             "# Alan-Workstream: {workstream}\n# Alan-Rollout: {rollout}\n# Alan-Why: {reason}\n\n"
         );
-        let patch_evidence_ref =
-            patch.export(&self.evidence_root, &allocation.workspace_ref, &header)?;
+        let patch_evidence_ref = patch.evidence(
+            &self.evidence_root,
+            &allocation.workspace_ref,
+            &header,
+            verify_only,
+        )?;
         let diff_summary = if changed_files.is_empty() {
             "No workspace changes produced.".to_string()
         } else {
@@ -564,6 +570,8 @@ impl WorkspaceIsolationPort for GitWorktreeIsolationPort {
                 GitWorktreeRecord {
                     source_grant_id: request.source_grant_id,
                     host_repo_path: grant.host_repo_path,
+                    namespace_path: grant.namespace_path,
+                    reviewed: None,
                     worktree_path,
                     branch_ref: branch_ref.clone(),
                     base_commit,
@@ -589,30 +597,48 @@ impl WorkspaceIsolationPort for GitWorktreeIsolationPort {
         rollout_ref: Option<&str>,
         why: &str,
     ) -> Result<WorkspaceMergeHandoff> {
-        self.preview(allocation, workstream_name, rollout_ref, why)
-            .map(|(report, _)| report)
+        let (report, _) = self.preview(allocation, workstream_name, rollout_ref, why, false)?;
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&allocation.workspace_ref)
+            .context("workspace closed")?
+            .reviewed = Some(report.clone());
+        Ok(report)
     }
 
     async fn sync_back(
         &self,
         allocation: &IsolatedWorkspaceAllocation,
-        workstream_name: &str,
-        rollout_ref: Option<&str>,
-        why: &str,
+        approved: &WorkspaceMergeHandoff,
     ) -> Result<WorkspaceMergeHandoff> {
-        let (mut handoff, patch) = self.preview(allocation, workstream_name, rollout_ref, why)?;
-        let rec = self
-            .active
-            .lock()
-            .expect("git worktree active mutex poisoned")
+        let (mut handoff, patch) = self.preview(
+            allocation,
+            &approved.workstream_name,
+            approved.rollout_ref.as_deref(),
+            &approved.why,
+            true,
+        )?;
+        ensure!(
+            &handoff == approved && handoff.patch_evidence_ref.is_some(),
+            "missing or stale handoff"
+        );
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = active
             .get(&allocation.workspace_ref)
-            .cloned()
-            .with_context(|| format!("unknown workspace_ref `{}`", allocation.workspace_ref))?;
-
-        if handoff.changed_files.is_empty() {
-            handoff.sync_status = WorkspaceSyncStatus::SyncedBack;
-            return Ok(handoff);
-        }
+            .context("workspace closed")?;
+        ensure!(
+            rec.reviewed.as_ref() == Some(approved),
+            "handoff superseded"
+        );
+        let grants = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            grants
+                .get(&rec.source_grant_id)
+                .is_some_and(|grant| grant.host_repo_path == rec.host_repo_path
+                    && grant.namespace_path == rec.namespace_path),
+            "source grant changed"
+        );
 
         // Explicit 3-way conflict check: fail closed if any changed file was edited on Host
         // since `base_commit`.

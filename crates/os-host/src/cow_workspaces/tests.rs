@@ -272,8 +272,11 @@ fn cross_volume_non_git_errors_unless_sibling_volume_enabled() {
             .clone();
         fs::write(tree.join("notes.txt"), "hello sibling\n").unwrap();
         let prov = IntentProvenance::new("ws-1", "rollout-1", "sibling update").unwrap();
+        let preview = mgr_sibling
+            .prepare_handoff(&summary.workspace_ref, &prov)
+            .unwrap();
         mgr_sibling
-            .sync_back(&summary.workspace_ref, &prov)
+            .sync_expected(&summary.workspace_ref, &prov, &preview.patch_file_name)
             .unwrap();
         assert_eq!(
             fs::read_to_string(non_git.join("notes.txt")).unwrap(),
@@ -326,7 +329,10 @@ fn concurrent_host_edits_fail_sync_back_closed_and_allow_patch_export() {
     fs::remove_file(host_dir.join("ws_mod_host_del.txt")).unwrap();
 
     let prov = IntentProvenance::new("ws-conflict", "rollout-99", "Attempt merge").unwrap();
-    let err = mgr.sync_back(&summary.workspace_ref, &prov).unwrap_err();
+    let preview = mgr.prepare_handoff(&summary.workspace_ref, &prov).unwrap();
+    let err = mgr
+        .sync_expected(&summary.workspace_ref, &prov, &preview.patch_file_name)
+        .unwrap_err();
     match err {
         CowWorkspaceError::SyncConflict { conflicts } => {
             assert_eq!(conflicts.len(), 4);
@@ -470,7 +476,10 @@ fn clean_sync_back_and_patch_export_work_on_non_git_directory_and_git_apply() {
     assert!(!verify_repo.join("remove_me.txt").exists());
 
     // Now sync back to host_dir.
-    let report = mgr.sync_back(&summary.workspace_ref, &prov).unwrap();
+    let preview = mgr.prepare_handoff(&summary.workspace_ref, &prov).unwrap();
+    let report = mgr
+        .sync_expected(&summary.workspace_ref, &prov, &preview.patch_file_name)
+        .unwrap();
     assert_eq!(report.applied_paths, vec!["a.txt", "sub/added.txt"]);
     assert_eq!(report.deleted_paths, vec!["remove_me.txt"]);
     assert_eq!(

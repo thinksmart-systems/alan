@@ -23,7 +23,7 @@ UX audits revealed five structural frictions across `state.rs`, `rail.rs`, `canv
 - Preserve pure `aP` file projection under `AgentActorView::Client` with zero private database and zero standing background daemon.
 - Eliminate `sleeping` and `Wake` completely; unify idle/unlaunched states as `idle`, land directly on Root Stage, and lazy-boot `alan host serve` on first submission.
 - Replace the old Left-Rail tree + Stage Workstreams strip with a dual-orientation **Micro-Skeuomorphic Project Rack + iOS 6 Split-Drawer Recessed Bay (`Top` Form 3 + `Side` Form 4)**, paired with a full-width Stage and default-collapsed 2-tab Right Inspector—enforcing zero cross-pane redundancy and isomorphic parity across `Field` and `Swiss` (Light/Dark).
-- Replace `Worktree` + manual `Apply Back` with mechanism-first `Read-Only` / `Shared` / `Isolated (CoW)` isolation, autonomous conflict/retry handling, and topology-adaptive delivery.
+- Replace `Worktree` + manual `Apply Back` with mechanism-first `Read-Only` / `Shared` / `Isolated (CoW)` isolation, explicit publication of a fixed handoff, and topology-adaptive delivery.
 - Deliver keyboard-first Composer (`Idle` vs. `Running`) and zero-confirmation Mount Chips (`⌘⇧M` / `/mount` / drag-and-drop).
 
 **Non-Goals:**
@@ -96,18 +96,18 @@ Both editions share 100% isomorphic split-drawer structure, blade cadence, notch
 
 - **Isolation Tiers**:
   1. `Read-Only`: Inspect/analyze without workspace mutation.
-  2. `Shared`: Direct single-writer workspace execution (ideal for personal notes, research, or serial edits), guarded by `Tape` Checkpoints for instant rollback.
+  2. `Shared`: Direct single-writer workspace execution (ideal for personal notes, research, or serial edits). Conversation checkpoints leave shared writes intact.
   3. `Isolated (CoW)`: Parallel or speculative execution in an isolated copy-on-write workspace.
 - **Deterministic Tier-3 Backing Selection**:
   - Prefer OS filesystem copy-on-write first: APFS `clonefile(2)` on macOS and `FICLONE` ioctl on Linux.
   - Fall back deterministically to `git worktree` only when filesystem CoW is unavailable (e.g., unsupported filesystem or cross-volume boundary).
   - Never label Tier-3 as Git-only `Worktree` in user-facing UI selectors or Workstream headers; expose the exact physical mechanism (`APFS clonefile`, `FICLONE`, or `git worktree`) truthfully inside the Handoff Receipt Machine Telemetry strip.
-- **Zero Manual `Apply Back` Button**:
-  - Single-writer and personal note tasks persist directly in-place, protected by `Tape` Checkpoints.
-  - Clean parallel `Isolated (CoW)` subagents auto-sync back on 3-way match without requiring the user to press `Apply Back`.
-  - When verification fails or a merge conflict occurs, the Agent runs best-effort autonomous resolution (inspecting conflicts/errors, fixing, and re-verifying) within policy/retry bounds, escalating to the global `Needs You` Yield bar only when retries or authorization boundaries are exhausted.
-- **Topology-Adaptive Delivery**:
-  - **Local Git repository without remotes**: After verification succeeds, merge cleanly into the target branch locally and record the Delivery Anchor in the Handoff Receipt.
+- **Publication authority**
+  - The desktop reads BranchFS delivery status. Selecting a candidate, completing a turn, passing checks, rewinding context and closing the Host never authorize publication.
+  - The caller must present the fixed handoff to the operator and obtain explicit authorization before calling the workspace port. Its input is the approved handoff. A new preview with different content invalidates that decision. Recheck source authority, the exact patch and Host conflicts before writing.
+  - Inspect conflicts and interrupted sync without retrying, discarding evidence or changing files. Show a blocking request only when an owner actually publishes one. Any repair that changes the candidate needs a new review.
+- **Topology-Adaptive Delivery**
+  - **Local project** — Name the applied revision or files only when the owner confirms the corresponding effect. A clean diff alone cannot establish a merge.
   - **Remote-configured repository**: Follow the repository's configured remote/PR/review workflow (push/PR/branch review commands or skills defined in the repo) without hardcoding GitHub, Codex, or any single external provider.
 
 ### 4. Keyboard-First Composer & Zero-Confirmation Host Mounts
