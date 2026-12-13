@@ -168,6 +168,79 @@ fn resolve_effective_write_mode_tiers_and_escalates_on_contention() {
     );
 }
 
+#[test]
+fn git_handoff_rejects_gitlink_creation_updates_and_removal() {
+    let source = TempDir::new().unwrap();
+    let repo = source.path();
+    init_test_git_repo(repo);
+    fs::create_dir(repo.join("dep")).unwrap();
+    let stage_link = || {
+        let id = run_git(repo, &["rev-parse", "HEAD"]).unwrap();
+        run_git(
+            repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},dep", id.trim()),
+            ],
+        )
+        .unwrap();
+    };
+    stage_link();
+    assert!(git_patch::Patch::capture(repo, "HEAD").is_err());
+    run_git(repo, &["commit", "-m", "add link"]).unwrap();
+    assert!(
+        git_patch::Patch::capture(repo, "HEAD")
+            .unwrap()
+            .paths
+            .is_empty()
+    );
+    stage_link();
+    assert!(git_patch::Patch::capture(repo, "HEAD").is_err());
+    run_git(repo, &["config", "diff.ignoreSubmodules", "all"]).unwrap();
+    assert!(git_patch::Patch::capture(repo, "HEAD").is_err());
+    run_git(repo, &["update-index", "--force-remove", "dep"]).unwrap();
+    assert!(git_patch::Patch::capture(repo, "HEAD").is_err());
+}
+
+#[test]
+fn git_handoff_ignores_zero_context_preference() {
+    let source = TempDir::new().unwrap();
+    let host = TempDir::new().unwrap();
+    for dir in [source.path(), host.path()] {
+        init_test_git_repo(dir);
+        fs::write(dir.join("README.md"), "one\ntwo\nthree\n").unwrap();
+        run_git(dir, &["add", "README.md"]).unwrap();
+        run_git(dir, &["commit", "-m", "three lines"]).unwrap();
+    }
+    run_git(source.path(), &["config", "diff.context", "0"]).unwrap();
+    let updated = "one\nchanged\nthree\n";
+    fs::write(source.path().join("README.md"), updated).unwrap();
+    let patch = git_patch::Patch::capture(source.path(), "HEAD").unwrap();
+    patch.apply(host.path()).unwrap();
+    assert_eq!(
+        fs::read_to_string(host.path().join("README.md")).unwrap(),
+        updated
+    );
+}
+
+#[test]
+fn git_handoff_never_reads_stdin_for_a_file_named_dash() {
+    let source = TempDir::new().unwrap();
+    let host = TempDir::new().unwrap();
+    init_test_git_repo(source.path());
+    init_test_git_repo(host.path());
+    let payload = b"literal dash";
+    fs::write(source.path().join("-"), payload).unwrap();
+    assert!(git_patch::Patch::capture(source.path(), "HEAD").is_err());
+    run_git(source.path(), &["add", "--", "-"]).unwrap();
+    let patch = git_patch::Patch::capture(source.path(), "HEAD").unwrap();
+    assert_eq!(patch.paths, ["-"]);
+    patch.apply(host.path()).unwrap();
+    assert_eq!(fs::read(host.path().join("-")).unwrap(), payload);
+}
+
 #[tokio::test]
 async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syncs_cleanly() {
     let temp = TempDir::new().unwrap();
@@ -204,6 +277,31 @@ async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syn
     let wt_host_path = port.host_worktree_path(&alloc.workspace_ref).unwrap();
     fs::write(wt_host_path.join("README.md"), "updated in worktree\n").unwrap();
 
+    let binary = [0, 0xff, 7, 0];
+    fs::write(wt_host_path.join("new file.bin"), binary).unwrap();
+    let preview = port
+        .collect_handoff(
+            &alloc,
+            "feature-a",
+            Some("rollout://r1"),
+            "Implement feature A",
+        )
+        .await
+        .unwrap();
+    assert!(preview.changed_files.contains(&"new file.bin".to_owned()));
+    fs::write(wt_host_path.join("new file.bin"), b"no newline").unwrap();
+    let second = port
+        .collect_handoff(
+            &alloc,
+            "feature-a",
+            Some("rollout://r1"),
+            "Implement feature A",
+        )
+        .await
+        .unwrap();
+    assert_ne!(preview.patch_evidence_ref, second.patch_evidence_ref);
+    fs::write(wt_host_path.join("new file.bin"), binary).unwrap();
+
     // Primary Host repo remains untouched while child edits worktree.
     assert_eq!(
         fs::read_to_string(host_repo.join("README.md")).unwrap(),
@@ -223,6 +321,7 @@ async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syn
         .unwrap();
     assert_eq!(conflicted.sync_status, WorkspaceSyncStatus::ConflictAborted);
     assert_eq!(conflicted.conflicts.len(), 1);
+    assert!(!host_repo.join("new file.bin").exists());
     assert_eq!(conflicted.conflicts[0].path, "README.md");
     assert!(conflicted.patch_evidence_ref.is_some());
     assert_eq!(
@@ -243,6 +342,7 @@ async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syn
         .unwrap();
     assert_eq!(synced.sync_status, WorkspaceSyncStatus::SyncedBack);
     assert!(synced.conflicts.is_empty());
+    assert_eq!(fs::read(host_repo.join("new file.bin")).unwrap(), binary);
     assert_eq!(
         fs::read_to_string(host_repo.join("README.md")).unwrap(),
         "updated in worktree\n"

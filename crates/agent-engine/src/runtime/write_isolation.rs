@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::project_workstreams::WorkstreamWriteMode;
 
+mod git_patch;
+
 /// Backing mechanism used for an isolated write workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -401,6 +403,61 @@ pub struct GitWorktreeIsolationPort {
 }
 
 impl GitWorktreeIsolationPort {
+    fn preview(
+        &self,
+        allocation: &IsolatedWorkspaceAllocation,
+        workstream_name: &str,
+        rollout_ref: Option<&str>,
+        why: &str,
+    ) -> Result<(WorkspaceMergeHandoff, git_patch::Patch)> {
+        let rec = self
+            .active
+            .lock()
+            .expect("git worktree active mutex poisoned")
+            .get(&allocation.workspace_ref)
+            .cloned()
+            .with_context(|| format!("unknown workspace_ref `{}`", allocation.workspace_ref))?;
+
+        let patch = git_patch::Patch::capture(&rec.worktree_path, &rec.base_commit)?;
+        let changed_files = patch.paths.clone();
+        let workstream = workstream_name.replace(['\r', '\n'], " ");
+        let rollout = rollout_ref.unwrap_or("none").replace(['\r', '\n'], " ");
+        let reason = why.replace(['\r', '\n'], " ");
+        let header = format!(
+            "# Alan-Workstream: {workstream}\n# Alan-Rollout: {rollout}\n# Alan-Why: {reason}\n\n"
+        );
+        let patch_evidence_ref =
+            patch.export(&self.evidence_root, &allocation.workspace_ref, &header)?;
+        let diff_summary = if changed_files.is_empty() {
+            "No workspace changes produced.".to_string()
+        } else {
+            format!(
+                "{} file(s) changed in isolated {:?} workspace ({})",
+                changed_files.len(),
+                allocation.backing,
+                changed_files.join(", ")
+            )
+        };
+
+        Ok((
+            WorkspaceMergeHandoff {
+                workspace_ref: allocation.workspace_ref.clone(),
+                backing: allocation.backing,
+                source_grant_id: rec.source_grant_id,
+                workstream_name: workstream_name.to_string(),
+                rollout_ref: rollout_ref.map(str::to_string),
+                why: why.to_string(),
+                branch_ref: Some(rec.branch_ref),
+                changed_files,
+                diff_summary,
+                patch_evidence_ref,
+                sync_status: WorkspaceSyncStatus::PendingMerge,
+                conflicts: Vec::new(),
+            },
+            patch,
+        ))
+    }
+
     /// Create a `git worktree` isolation port storing clones under `staging_root` and `.patch`
     /// handoffs under `evidence_root`.
     pub fn new(staging_root: impl Into<PathBuf>, evidence_root: impl Into<PathBuf>) -> Self {
@@ -532,58 +589,8 @@ impl WorkspaceIsolationPort for GitWorktreeIsolationPort {
         rollout_ref: Option<&str>,
         why: &str,
     ) -> Result<WorkspaceMergeHandoff> {
-        let rec = self
-            .active
-            .lock()
-            .expect("git worktree active mutex poisoned")
-            .get(&allocation.workspace_ref)
-            .cloned()
-            .with_context(|| format!("unknown workspace_ref `{}`", allocation.workspace_ref))?;
-
-        let (changed_files, patch_body) =
-            collect_git_worktree_changes(&rec.worktree_path, &rec.base_commit)?;
-        let patch_evidence_ref = if changed_files.is_empty() {
-            None
-        } else {
-            fs::create_dir_all(&self.evidence_root)?;
-            let patch_path = self
-                .evidence_root
-                .join(format!("{}.patch", allocation.workspace_ref));
-            let header = format!(
-                "# Alan-Workstream: {workstream_name}\n# Alan-Rollout: {}\n# Alan-Why: {why}\n\n",
-                rollout_ref.unwrap_or("none")
-            );
-            fs::write(&patch_path, format!("{header}{patch_body}"))?;
-            Some(format!(
-                "evidence://patches/{}.patch",
-                allocation.workspace_ref
-            ))
-        };
-        let diff_summary = if changed_files.is_empty() {
-            "No workspace changes produced.".to_string()
-        } else {
-            format!(
-                "{} file(s) changed in isolated {:?} workspace ({})",
-                changed_files.len(),
-                allocation.backing,
-                changed_files.join(", ")
-            )
-        };
-
-        Ok(WorkspaceMergeHandoff {
-            workspace_ref: allocation.workspace_ref.clone(),
-            backing: allocation.backing,
-            source_grant_id: rec.source_grant_id,
-            workstream_name: workstream_name.to_string(),
-            rollout_ref: rollout_ref.map(str::to_string),
-            why: why.to_string(),
-            branch_ref: Some(rec.branch_ref),
-            changed_files,
-            diff_summary,
-            patch_evidence_ref,
-            sync_status: WorkspaceSyncStatus::PendingMerge,
-            conflicts: Vec::new(),
-        })
+        self.preview(allocation, workstream_name, rollout_ref, why)
+            .map(|(report, _)| report)
     }
 
     async fn sync_back(
@@ -593,9 +600,7 @@ impl WorkspaceIsolationPort for GitWorktreeIsolationPort {
         rollout_ref: Option<&str>,
         why: &str,
     ) -> Result<WorkspaceMergeHandoff> {
-        let mut handoff = self
-            .collect_handoff(allocation, workstream_name, rollout_ref, why)
-            .await?;
+        let (mut handoff, patch) = self.preview(allocation, workstream_name, rollout_ref, why)?;
         let rec = self
             .active
             .lock()
@@ -630,18 +635,7 @@ impl WorkspaceIsolationPort for GitWorktreeIsolationPort {
             return Ok(handoff);
         }
 
-        for rel in &handoff.changed_files {
-            let src = rec.worktree_path.join(rel);
-            let dst = rec.host_repo_path.join(rel);
-            if src.exists() {
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(&src, &dst).with_context(|| format!("sync back `{rel}` to Host"))?;
-            } else if dst.exists() {
-                fs::remove_file(&dst).with_context(|| format!("remove deleted `{rel}` on Host"))?;
-            }
-        }
+        patch.apply(&rec.host_repo_path)?;
         handoff.sync_status = WorkspaceSyncStatus::SyncedBack;
         Ok(handoff)
     }
@@ -705,38 +699,6 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn collect_git_worktree_changes(
-    worktree_path: &Path,
-    base_commit: &str,
-) -> Result<(Vec<String>, String)> {
-    let mut changed = BTreeSet::new();
-    let tracked = run_git(worktree_path, &["diff", "--name-only", base_commit])?;
-    for line in tracked.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        changed.insert(line.to_string());
-    }
-    let untracked = run_git(
-        worktree_path,
-        &["ls-files", "--others", "--exclude-standard"],
-    )?;
-    for line in untracked.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        changed.insert(line.to_string());
-    }
-    let mut patch = run_git(worktree_path, &["diff", base_commit])?;
-    for rel in untracked.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if let Ok(content) = fs::read_to_string(worktree_path.join(rel)) {
-            patch.push_str(&format!(
-                "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n"
-            ));
-            for line in content.lines() {
-                patch.push('+');
-                patch.push_str(line);
-                patch.push('\n');
-            }
-        }
-    }
-    Ok((changed.into_iter().collect(), patch))
-}
-
 fn is_host_file_modified_since(
     host_repo_path: &Path,
     base_commit: &str,
@@ -744,12 +706,28 @@ fn is_host_file_modified_since(
 ) -> Result<bool> {
     let head_diff = run_git(
         host_repo_path,
-        &["diff", "--name-only", base_commit, "--", rel_path],
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--name-only",
+            base_commit,
+            "--",
+            rel_path,
+        ],
     )?;
     if !head_diff.trim().is_empty() {
         return Ok(true);
     }
-    let status = run_git(host_repo_path, &["status", "--porcelain", "--", rel_path])?;
+    let status = run_git(
+        host_repo_path,
+        &[
+            "--literal-pathspecs",
+            "status",
+            "--porcelain",
+            "--",
+            rel_path,
+        ],
+    )?;
     Ok(!status.trim().is_empty())
 }
 
