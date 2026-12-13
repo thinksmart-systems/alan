@@ -2660,6 +2660,7 @@ fn composer(store: Store) -> View {
         .child(slash_popover)
         .child(mention_popover)
         .child(posture_popover)
+        .child(crate::submissions::status(store))
         .child(
             column()
                 .gap(px(8.0))
@@ -2700,22 +2701,6 @@ fn composer(store: Store) -> View {
                             Clone::clone,
                             move |_, _| posture_control(),
                         )))
-                        .child(when(
-                            move || {
-                                store.focused().is_some_and(|i| {
-                                    !i.snap.queue.pending_submission_ids.is_empty()
-                                })
-                            },
-                            move || {
-                                caption(move || {
-                                    let q = store
-                                        .focused()
-                                        .map(|i| i.snap.queue.pending_submission_ids.len())
-                                        .unwrap_or(0);
-                                    format!("{q} queued")
-                                })
-                            },
-                        ))
                         .child(view().flex_1())
                         .child(
                             mono_small(move || {
@@ -3041,6 +3026,7 @@ mod tests {
                 snap,
                 live: String::new(),
                 output_watermark: 0,
+                writes: Vec::new(),
                 managed: false,
                 ephemeral: false,
                 project_name: None,
@@ -3157,6 +3143,7 @@ mod tests {
             },
             live: String::new(),
             output_watermark: 0,
+            writes: Vec::new(),
             managed: true,
             ephemeral: true,
             project_name: Some("Quick Chat".into()),
@@ -3246,6 +3233,7 @@ mod tests {
                 },
                 live: String::new(),
                 output_watermark: 0,
+                writes: Vec::new(),
                 managed: false,
                 ephemeral: false,
                 project_name: None,

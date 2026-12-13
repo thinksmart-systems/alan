@@ -1449,6 +1449,7 @@ mod tests {
             snap,
             live: String::new(),
             output_watermark: 0,
+            writes: Vec::new(),
             managed,
             ephemeral,
             project_name: Some("alan".into()),

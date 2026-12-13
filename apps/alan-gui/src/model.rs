@@ -842,6 +842,11 @@ pub fn compact_cost(usd: f64) -> String {
 
 /// Tail of the Tape's JSONL messages, ignoring other record kinds.
 pub fn parse_tape(bytes: &[u8], limit: usize) -> Vec<Message> {
+    tape_with_ids(bytes, limit).0
+}
+
+pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<String>) {
+    let mut ids = Vec::new();
     let text = String::from_utf8_lossy(bytes);
     let mut messages: Vec<Message> = text
         .lines()
@@ -860,6 +865,11 @@ pub fn parse_tape(bytes: &[u8], limit: usize) -> Vec<Message> {
                 "assistant" => Role::Assistant,
                 _ => return None,
             };
+            if matches!(role, Role::User | Role::Command)
+                && let Some(id) = v.get("submission_id").and_then(Value::as_str)
+            {
+                ids.push(id.to_owned());
+            }
             Some(Message {
                 role,
                 text: content,
@@ -869,7 +879,7 @@ pub fn parse_tape(bytes: &[u8], limit: usize) -> Vec<Message> {
     if messages.len() > limit {
         messages.drain(..messages.len() - limit);
     }
-    messages
+    (messages, ids)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
