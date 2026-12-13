@@ -165,6 +165,17 @@ pub(super) fn machine_control_submission(command: &str) -> Option<Submission> {
             })
         });
     }
+    if let Some(args) = command.strip_prefix("rollback-if-current ") {
+        let (checkpoint, turns) = args.split_once(' ')?;
+        let hash = checkpoint.strip_prefix("sha256:")?;
+        if hash.len() != 64 || !hash.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+            return None;
+        }
+        return Some(Submission::new(Op::RollbackIfCurrent {
+            turns: turns.parse::<u32>().ok().filter(|n| *n > 0)?,
+            checkpoint: checkpoint.to_owned(),
+        }));
+    }
     if let Some(turns_raw) = command.strip_prefix("rollback") {
         let trimmed = turns_raw.trim();
         if trimmed.is_empty() {

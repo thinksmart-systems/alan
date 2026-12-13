@@ -73,7 +73,8 @@ const MAX_ACTION_OUTPUT_BYTES: usize = 16 << 20; // 16 MiB
 const MACHINE_CTL_HELP: &str = "\
 # machine/ctl — agent-runtime control. Write one UTF-8 command per write, at most 64 KiB; no CR, LF or NUL.
 compact   compact the tape into a checkpoint
-rollback  roll back to the previous checkpoint
+rollback [turns]  remove recent turns from in-memory context
+rollback-if-current <checkpoint> <turns>  require the current Tape content address
 interrupt stop the current turn; the agent process stays alive
 owner-work-v1 {\"id\":\"UUID\",\"request\":{...}} explicitly submit bounded read-only source-owner work through the ordinary queue
 project-cwd-v1 {\"id\":\"UUID\",\"path\":\"/absolute/namespace/path\"} select Process cwd only while settled; queued work stays paused. Engine validates the selector and current authority.

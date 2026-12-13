@@ -213,6 +213,15 @@ async fn reset_session_via_machine_ctl_unpauses_clears_tape_and_rotates_rollout(
 
 #[tokio::test]
 async fn rollback_n_via_machine_ctl_removes_requested_turns() {
+    exercise_machine_rollback(false).await;
+}
+
+#[tokio::test]
+async fn rollback_rejects_reused_checkpoint_even_before_another_input() {
+    exercise_machine_rollback(true).await;
+}
+
+async fn exercise_machine_rollback(guarded: bool) {
     let temp = TempDir::new().unwrap();
     let stores = build_stores(temp.path());
     std::fs::create_dir_all(&stores.rollouts).unwrap();
@@ -276,13 +285,52 @@ async fn rollback_n_via_machine_ctl_removes_requested_turns() {
         wait_for_idle(&shell, "/agent/2").await;
     }
 
+    let current = "/agent/2/machine/checkpoints/current";
+    let checkpoint = String::from_utf8(shell.cat(current).await.unwrap()).unwrap();
+    let command = if guarded {
+        format!("rollback-if-current {} 2", checkpoint.trim())
+    } else {
+        "rollback 2".to_owned()
+    };
     shell
-        .write("/agent/2/machine/ctl", b"rollback 2")
+        .write("/agent/2/machine/ctl", command.as_bytes())
         .await
         .unwrap();
     let notice = wait_for_notice_containing(&shell, "/agent/2", "rolled back 2 turns").await;
     assert_eq!(notice.kind, UiNoticeKind::Rollback);
 
+    let updated = shell.cat(current).await.unwrap();
+    assert_ne!(updated, checkpoint.as_bytes());
+    if guarded {
+        let retry = format!(
+            "ctl-v1 {}",
+            serde_json::json!({"id":"stale","command":command})
+        );
+        shell
+            .write("/agent/2/machine/ctl", retry.as_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let bytes = shell.cat("/agent/2/machine/ui/events").await.unwrap();
+                for line in bytes.split(|b| *b == b'\n') {
+                    if let Ok(alan_agent_protocol::UiEvent::ControlResult {
+                        id, ok, detail, ..
+                    }) = serde_json::from_slice(line)
+                        && id == "stale"
+                    {
+                        assert!(!ok);
+                        assert!(detail.unwrap().contains("Tape changed"));
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("missing rejection for stale checkpoint");
+        assert_eq!(shell.cat(current).await.unwrap(), updated);
+    }
     submit_text(&runtime.handle, "turn after rollback").await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while mock.recorded_requests().len() < 4 {

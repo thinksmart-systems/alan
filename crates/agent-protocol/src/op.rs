@@ -170,6 +170,14 @@ pub enum Op {
         turns: u32,
     },
 
+    /// Roll back in-memory context only if AgentFS still exposes the reviewed Tape.
+    RollbackIfCurrent {
+        /// Positive number of turns selected in the reviewed view.
+        turns: u32,
+        /// Exact content address read from machine/checkpoints/current.
+        checkpoint: String,
+    },
+
     /// Reset the active Agent Process session to an empty tape and fresh rollout boundary.
     ResetSession,
 

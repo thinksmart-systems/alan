@@ -630,15 +630,8 @@ impl AgentMachine {
         Ok(Some(next_recorder))
     }
 
-    /// Roll back the last `num_turns` user turns from in-memory context.
-    ///
-    /// This mutation is intentionally non-durable: recovery from persisted rollout
-    /// history does not re-apply rollback markers to machine state.
-    ///
-    /// A "turn" is approximated as one user message plus any following assistant/tool
-    /// messages until the next user message.
-    #[tracing::instrument(level = "debug", skip(self))]
-    pub fn rollback_last_turns(&mut self, requested_turns: u32) -> RollbackOutcome {
+    /// Plan the exact boundary before publishing it under the AgentFS writer lease.
+    pub(crate) fn preview_rollback(&self, requested_turns: u32) -> RollbackOutcome {
         if requested_turns == 0 {
             return RollbackOutcome {
                 removed_turns: 0,
@@ -677,6 +670,39 @@ impl AgentMachine {
         }
 
         let removed_messages = messages.len().saturating_sub(remove_from);
+        RollbackOutcome {
+            removed_turns: user_turns_seen,
+            removed_messages,
+        }
+    }
+
+    /// Roll back the last `num_turns` user turns from in-memory context.
+    ///
+    /// This mutation is intentionally non-durable: recovery from persisted rollout
+    /// history does not re-apply rollback markers to machine state.
+    ///
+    /// A "turn" is approximated as one user message plus any following assistant/tool
+    /// messages until the next user message.
+    #[tracing::instrument(level = "debug", skip(self))]
+    #[cfg(test)]
+    pub fn rollback_last_turns(&mut self, requested_turns: u32) -> RollbackOutcome {
+        self.apply_rollback(requested_turns, self.preview_rollback(requested_turns))
+    }
+
+    pub(crate) fn apply_rollback(
+        &mut self,
+        requested_turns: u32,
+        outcome: RollbackOutcome,
+    ) -> RollbackOutcome {
+        if outcome.removed_turns == 0 {
+            return outcome;
+        }
+        let RollbackOutcome {
+            removed_turns: user_turns_seen,
+            removed_messages,
+        } = outcome;
+        let messages = self.tape.messages();
+        let remove_from = messages.len() - removed_messages;
         let retained = messages[..remove_from].to_vec();
         self.tape.replace(retained);
         self.tape.clear_summary();
