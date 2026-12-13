@@ -599,9 +599,23 @@ fn tile(store: Store, id: Id) -> View {
                 .filter(|i| i.link == Link::Live && i.snap_current() && active(store, id))
                 .and_then(|i| i.snap.child_issue)
         };
+        // A one-off Agent may have exited. Its canvas and event file can
+        // both be gone by the time the user returns to this tile.
+        let results = move || match target(store, id) {
+            Target::Agent(boot, agent) => store.child_results(&boot, &agent),
+            _ => Vec::new(),
+        };
         content = content
             .child(header(store, id))
             .child(divider_h())
+            .child(when(
+                move || active(store, id) && !results().is_empty(),
+                move || {
+                    scroll()
+                        .h(move || px((results().len().min(2) * 21 + 6) as f32))
+                        .child(mono_small(move || results().join("\n")))
+                },
+            ))
             .child(when(
                 move || active(store, id) && !switching() && issue().is_none(),
                 move || canvas::render(store),

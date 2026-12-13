@@ -479,6 +479,7 @@ pub struct Store {
     pub saved_grants: Signal<Vec<SavedGrantDto>>,
     yield_selection: Signal<Option<String>>,
     pub yield_inspect_open: Signal<bool>,
+    pub(crate) receipts: Signal<Vec<crate::submissions::ChildReceipt>>,
     pub toast: Signal<Option<(String, bool)>>,
     pub viewport_notice: Signal<Option<String>>,
     /// Progressive disclosure: Action receipts and request evidence.
@@ -590,6 +591,7 @@ impl Store {
             saved_grants: signal(Vec::new()),
             yield_selection: signal(None),
             yield_inspect_open: signal(false),
+            receipts: signal(Vec::new()),
             toast: signal(None),
             viewport_notice: signal(None),
             actions_open: signal(false),
@@ -1174,6 +1176,8 @@ impl Store {
     pub(super) fn detach(&self, key: &str) {
         self.release_start_prompts(key, None);
         self.remove_boot(key);
+        self.receipts
+            .update(|items| items.retain(|r| r.boot != key));
         self.send(Intent::Detach(key.to_string()));
         let mounts = self
             .reified_mounts
@@ -2202,6 +2206,45 @@ impl Store {
                     false,
                 )));
             }
+            Update::ChildInputEnded {
+                key,
+                agent,
+                id,
+                status,
+            } => {
+                if !self
+                    .instances
+                    .with_untracked(|l| l.iter().any(|i| i.key() == key))
+                {
+                    return;
+                }
+                self.edit(&key, |i| {
+                    i.writes.retain(|w| w.id != id || w.agent != agent)
+                });
+                let ok = status == alan_agent_protocol::UiInputStatus::Completed;
+                let receipt = crate::submissions::ChildReceipt {
+                    boot: key,
+                    agent,
+                    id,
+                    status,
+                };
+                if self
+                    .focused()
+                    .is_some_and(|i| i.key() == receipt.boot && i.agent_path() == receipt.agent)
+                    && (!ok || self.toast.get_untracked().is_none())
+                {
+                    self.toast.set(Some((receipt.label(), ok)));
+                }
+                // Tape or a queue snapshot may already have retired the write hint.
+                // Retain recent terminal evidence independently of focus and hints.
+                self.receipts.update(|items| {
+                    items.retain(|r| {
+                        r.boot != receipt.boot || r.agent != receipt.agent || r.id != receipt.id
+                    });
+                    items.insert(0, receipt);
+                    items.truncate(128);
+                });
+            }
             Update::InputWritten { key, write } => {
                 let uncertain = write.uncertain;
                 let id = write.id.clone();
@@ -2577,6 +2620,78 @@ mod tests {
             store.step(-1);
         });
         harness.with_agent(move |_| assert_eq!(store.draft.get(), "child draft"));
+    }
+
+    #[test]
+    fn late_child_completion_cannot_settle_or_notify_another_boot() {
+        use crate::submissions::InputWrite;
+        use alan_agent_protocol::UiInputStatus;
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let make = |boot| {
+                let mut i = instance(boot, Link::Live, 0);
+                for (agent, id) in [
+                    ("/agent/7", "mine"),
+                    ("/agent/7", "other"),
+                    ("/agent/9", "mine"),
+                ] {
+                    i.writes
+                        .push(InputWrite::from_result(agent, id.into(), Ok(())).unwrap());
+                }
+                i
+            };
+            store.instances.set(vec![make("old"), make("new")]);
+            store.focus.set(Some("new".into()));
+            let settle = |key: &str| {
+                store.apply(Update::ChildInputEnded {
+                    key: key.into(),
+                    agent: "/agent/7".into(),
+                    id: "mine".into(),
+                    status: UiInputStatus::Cancelled,
+                })
+            };
+            settle("old");
+            assert!(store.toast.get().is_none());
+            assert!(store.child_results("new", "/agent/7").is_empty());
+            assert!(store.child_results("old", "/agent/9").is_empty());
+            assert_eq!(
+                store.child_results("old", "/agent/7"),
+                ["/agent/7 · input cancelled · mine"]
+            );
+            // The original child can exit before the user returns.
+            store.edit("old", |i| {
+                i.snap.child_issue = Some(crate::client::ChildIssue::Exited);
+                i.select_agent("/agent/9".into());
+            });
+            store.focus.set(Some("old".into()));
+            store.apply(Update::ChildInputEnded {
+                key: "old".into(),
+                agent: "/agent/7".into(),
+                id: "late".into(),
+                status: UiInputStatus::Failed,
+            });
+            assert!(store.toast.get().is_none());
+            store.edit("old", |i| {
+                i.select_agent("/agent/7".into());
+            });
+            assert_eq!(
+                store.child_results("old", "/agent/7"),
+                [
+                    "/agent/7 · input failed · late",
+                    "/agent/7 · input cancelled · mine"
+                ]
+            );
+            store.focus.set(Some("new".into()));
+            assert_eq!(store.focused().unwrap().writes.len(), 3);
+            let remaining = store.instances.get()[0].writes.clone();
+            assert_eq!(remaining.len(), 2);
+            assert_eq!(remaining[0].id, "other");
+            assert_eq!(remaining[1].agent, "/agent/9");
+            settle("new");
+            let (message, ok) = store.toast.get().unwrap();
+            assert!(!ok && message.contains("cancelled") && message.contains("mine"));
+        });
     }
 
     #[test]

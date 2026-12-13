@@ -1,27 +1,13 @@
 //! Manual write smoke. Use an explicitly selected runtime and boot.
 //! Prompt submission may incur provider costs. Answer requests separately.
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use alan_agent_protocol::{InputMode, UiEvent, UiInputStatus};
+use alan_agent_protocol::{InputMode, UiInputStatus};
 use alan_gui::{client, discovery, model::parse_submission_intent};
 use anyhow::{Context, Result, bail, ensure};
 
-fn completion(events: &[u8], id: &str) -> Option<UiInputStatus> {
-    events.rsplit(|b| *b == b'\n').find_map(|line| {
-        if let UiEvent::InputCompleted {
-            submission_ids,
-            status,
-            ..
-        } = serde_json::from_slice(line).ok()?
-            && submission_ids.iter().any(|s| s == id)
-        {
-            return Some(status);
-        }
-        None
-    })
-}
-
+use alan_gui::submissions::{observe, wait_for_input};
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -61,6 +47,11 @@ async fn main() -> Result<()> {
         _ => bail!("expected send <prompt> or answer <request-id> <answer>"),
     };
     let (intent, body) = parse_submission_intent(prompt).map_err(anyhow::Error::msg)?;
+    // Hold the original descriptor before writing. A one-off child can
+    // disappear from /agent before the next poll sees its settlement.
+    let events = observe(&session, agent)
+        .await
+        .map_err(|e| anyhow::anyhow!("could not observe Agent before sending ({e:?})"))?;
     let write = session
         .submit(agent, intent, &body, InputMode::FollowUp)
         .await?;
@@ -69,41 +60,41 @@ async fn main() -> Result<()> {
     if write.uncertain {
         eprintln!("Write unconfirmed. Watching for evidence without resubmission.");
     }
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let path = format!("{agent}/machine/ui/events");
-    let mut pending = Vec::new();
-    while Instant::now() < deadline {
-        let events = session
-            .shell
-            .cat(&path)
-            .await
-            .map_err(|e| anyhow::anyhow!("cannot verify {id} ({e:?})"))?;
-        if let Some(status) = completion(&events, &id) {
-            ensure!(
-                status == UiInputStatus::Completed,
-                "input {id} ended with {status:?}"
-            );
-            println!("Input {id} completed");
-            return Ok(());
-        }
-        let snapshot = session.snapshot(agent).await?;
-        for request in snapshot.requests {
-            if !pending.contains(&request.id) {
-                println!(
-                    "Pending request {} on {agent}. Inspect before answering separately.",
-                    request.id
-                );
-                pending.push(request.id);
+    let pending = async {
+        let mut reported = Vec::new();
+        loop {
+            if let Ok(snapshot) = session.snapshot(agent).await {
+                for request in snapshot.requests {
+                    if !reported.contains(&request.id) {
+                        println!(
+                            "Pending request {} on {agent}. Inspect before answering separately.",
+                            request.id
+                        );
+                        reported.push(request.id);
+                    }
+                }
             }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    tokio::select! {
+        result = wait_for_input(events, &id) => {
+            let status = result.context("Lost the input stream. Inspect before retrying.")?;
+            ensure!(status == UiInputStatus::Completed, "input {id} ended with {status:?}");
+            println!("Input {id} completed");
+            Ok(())
+        },
+        _ = pending => unreachable!(),
+        _ = tokio::time::sleep(Duration::from_secs(90)) => {
+            bail!("No confirmed outcome for {id}. Inspect before retrying.")
+        }
     }
-    bail!("No confirmed outcome for {id}. Inspect before retrying.")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alan_gui::submissions::completion;
     #[test]
     fn completion_requires_an_exact_id_and_preserves_terminal_status() {
         let events =
