@@ -52,10 +52,12 @@ impl NamespaceTapeWriter {
     }
 
     async fn append_bytes(&self, bytes: &[u8]) -> Result<()> {
-        self.client
+        let written = self
+            .client
             .write_at(self.guard.fid(), 0, bytes)
             .await
             .context("append tape record")?;
+        anyhow::ensure!(written == bytes.len(), "short Tape record write");
         Ok(())
     }
 
@@ -68,6 +70,17 @@ impl NamespaceTapeWriter {
     ) -> Result<()> {
         let bytes = tape_record_bytes("user", content, Some(submission_id), &[], Some(intent))?;
         self.append_bytes(&bytes).await
+    }
+
+    /// A rollback changes the live context even though prior Tape records remain visible.
+    pub(crate) async fn append_rollback(&self, turns: u32) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "kind": "rollback", "turns": turns, "durable": false
+        }))?;
+        bytes.push(b'\n');
+        self.append_bytes(&bytes)
+            .await
+            .context("publish in-memory rollback boundary")
     }
 
     pub async fn finish(self) -> Result<()> {

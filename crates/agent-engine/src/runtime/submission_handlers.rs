@@ -73,7 +73,7 @@ where
         Op::CompactWithOptions { .. } => {
             anyhow::bail!("manual compaction must enter through the accepted-submission transition")
         }
-        Op::Rollback { turns } => {
+        Op::Rollback { turns } | Op::RollbackIfCurrent { turns, .. } => {
             if turns == 0 {
                 emit(Event::Error {
                     message: "turns must be >= 1".to_string(),
@@ -82,7 +82,28 @@ where
                 .await;
                 return Ok(RuntimeOpAction::NoTurn);
             }
-            let rollback = runtime.machine.rollback_last_turns(turns);
+            // Serialize comparison, context mutation and checkpoint advance with other writers.
+            *tape_writer = Some(runtime.agent_files.begin_tape_generation().await?);
+            let preview = runtime.machine.preview_rollback(turns);
+            if let Op::RollbackIfCurrent { checkpoint, .. } = op {
+                anyhow::ensure!(
+                    runtime.agent_files.current_tape_checkpoint().await? == checkpoint,
+                    "Tape changed before rollback. Review the current checkpoint."
+                );
+                anyhow::ensure!(
+                    preview.removed_turns == turns,
+                    "Requested turns are no longer available."
+                );
+            }
+            if preview.removed_turns > 0 {
+                tape_writer
+                    .as_ref()
+                    .expect("rollback owns the Tape lease")
+                    .append_rollback(preview.removed_turns)
+                    .await?;
+            }
+            // The machine is exclusively borrowed. No suspension between publication and mutation.
+            let rollback = runtime.machine.apply_rollback(turns, preview);
             runtime.machine.clear_plan_snapshot();
             super::ui_surfaces::plan_updated(&runtime.agent_files, None, Vec::new()).await?;
             super::ui_surfaces::rollback(&runtime.agent_files, rollback.removed_turns).await?;
