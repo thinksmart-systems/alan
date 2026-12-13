@@ -212,6 +212,21 @@ pub fn dispatch_external_ipc_request(registry: &AgentRegistry, req: &IpcRequest)
     dispatch_ipc_request(registry, req, Some(&fail_closed_confirm_policy()))
 }
 
+// The Host may still serve siblings when the focused Process disappears.
+fn focus_link(store: Store, focused: Option<&crate::state::Instance>) -> &'static str {
+    match focused {
+        Some(i) => match &i.link {
+            Link::Attaching => "attaching",
+            Link::Lost(_) => "lost",
+            Link::Live if !i.snap_current() => "attaching",
+            Link::Live if i.snap.child_issue.is_some() => "lost",
+            Link::Live => "live",
+        },
+        None if store.is_starting_selected_project() => "starting",
+        None => "unlaunched",
+    }
+}
+
 fn register_session_focus(store: Store) {
     let config = StatusPartsConfig::new(ids::SESSION_FOCUS, "Session Focus", move || {
         untracked(|| {
@@ -227,13 +242,7 @@ fn register_session_focus(store: Store) {
                 .map(|i| i.candidate.runtime_dir.display().to_string());
             let agent_path = focused.as_ref().map(|i| i.agent_path());
             let boot_id = focused.as_ref().map(|i| i.candidate.status.boot_id.clone());
-            let link_state = match focused.as_ref().map(|i| &i.link) {
-                Some(Link::Attaching) => "attaching",
-                Some(Link::Live) => "live",
-                Some(Link::Lost(_)) => "lost",
-                None if store.is_starting_selected_project() => "starting",
-                None => "unlaunched",
-            };
+            let link_state = focus_link(store, focused.as_ref());
             map.insert(
                 "project_key".into(),
                 project_key.map_or(Value::Null, Value::String),
@@ -259,13 +268,7 @@ fn register_session_focus(store: Store) {
                 .focused_project()
                 .map(|p| p.project_key)
                 .unwrap_or_else(|| "none".into());
-            let link_state = match focused.as_ref().map(|i| &i.link) {
-                Some(Link::Attaching) => "attaching",
-                Some(Link::Live) => "live",
-                Some(Link::Lost(_)) => "lost",
-                None if store.is_starting_selected_project() => "starting",
-                None => "unlaunched",
-            };
+            let link_state = focus_link(store, focused.as_ref());
             let agent = focused
                 .map(|i| i.agent_path())
                 .unwrap_or_else(|| "unattached".into());

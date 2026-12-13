@@ -161,10 +161,13 @@ impl Session {
         let root_agent = root.unwrap_or_else(|_| agent.to_string());
         let sh = &self.shell;
         let events = sh.cat(&format!("{agent}/events")).await.unwrap_or_default();
-        let tape = sh
-            .cat(&format!("{agent}/machine/tape"))
-            .await
-            .map_err(|e| anyhow!("read {agent}/machine/tape: {e:?}"))?;
+        let tape = match sh.cat(&format!("{agent}/machine/tape")).await {
+            Ok(bytes) => bytes,
+            Err(_) if root_known && agent != root_agent => {
+                return self.unavailable_child(agent, root_agent).await;
+            }
+            Err(e) => bail!("read {agent}/machine/tape: {e:?}"),
+        };
         let ui = |name: &str| format!("{agent}/machine/ui/{name}");
         let (activity, queue) = self.work_state(agent).await;
         let output_offset = sh
@@ -196,6 +199,7 @@ impl Session {
         );
         Ok(Snapshot {
             peers: Vec::new(),
+            child_issue: None,
             census_complete: root_known && census_complete,
             observed: None,
             peers_observed: None,
@@ -221,6 +225,33 @@ impl Session {
             routes,
             branches,
             llm_summary,
+        })
+    }
+
+    // A missing child Tape says nothing about its siblings or the Host connection.
+    async fn unavailable_child(&self, agent: &str, root_agent: String) -> Result<Snapshot> {
+        let pid = agent
+            .strip_prefix("/agent/")
+            .and_then(|s| s.parse::<u64>().ok())
+            .context("Invalid child identity")?;
+        let (processes, census_complete) = self.processes(&root_agent).await;
+        let status = self.shell.cat(&format!("/proc/{pid}/status")).await;
+        let exited = match status {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).trim() == "exited",
+            Err(ErrorCode::NotFound) => census_complete && !processes.iter().any(|p| p.pid == pid),
+            Err(_) => false,
+        };
+        Ok(Snapshot {
+            agent: agent.into(),
+            root_agent,
+            processes,
+            census_complete,
+            child_issue: Some(if exited {
+                ChildIssue::Exited
+            } else {
+                ChildIssue::Unavailable
+            }),
+            ..Default::default()
         })
     }
 
@@ -742,9 +773,16 @@ pub struct Peer {
     pub requests: Vec<PendingRequest>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildIssue {
+    Exited,
+    Unavailable,
+}
+
 /// Immutable view handed to the UI thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub child_issue: Option<ChildIssue>,
     pub peers: Vec<Peer>,
     pub census_complete: bool,
     pub observed: Option<std::time::Instant>,

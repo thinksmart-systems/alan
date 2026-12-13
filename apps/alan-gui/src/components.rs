@@ -432,12 +432,15 @@ pub fn list_row(selected: impl Fn() -> bool + 'static, action: impl Fn() + 'stat
 
 /// The shared status vocabulary.
 #[cfg(test)]
-pub const STATUS_WORDS: [&str; 6] = [
+pub const STATUS_WORDS: [&str; 9] = [
     "idle",
     "starting",
     "running",
     "needs you",
     "disconnected",
+    "exited",
+    "unavailable",
+    "unknown",
     "error",
 ];
 
@@ -447,6 +450,9 @@ pub fn status_word(raw: &str) -> &'static str {
         "needs you" | "yield" | "paused" | "waiting" => "needs you",
         "working" | "running" | "busy" => "running",
         "attaching" | "switching" | "starting" | "starting…" | "starting..." => "starting",
+        "exited" => "exited",
+        "unavailable" => "unavailable",
+        "unknown" => "unknown",
         "disconnected" | "lost" => "disconnected",
         "error" | "paused_error" | "failed" => "error",
         _ => "idle",
@@ -458,7 +464,7 @@ pub fn status_led(state: &str) -> Hsla {
     match status_word(state) {
         "running" => ink::run(),
         "needs you" | "starting" => ink::wait(),
-        "disconnected" | "error" => ink::danger(),
+        "disconnected" | "unavailable" | "error" => ink::danger(),
         _ => ink::faint(),
     }
 }
@@ -680,6 +686,9 @@ mod tests {
             ("switching", "starting"),
             ("starting…", "starting"),
             ("disconnected", "disconnected"),
+            ("exited", "exited"),
+            ("unavailable", "unavailable"),
+            ("unknown", "unknown"),
             ("paused_error", "error"),
             ("", "idle"),
         ] {

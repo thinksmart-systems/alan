@@ -29,11 +29,7 @@ const AGENT_INDENT: f32 = 22.0;
 
 /// Shared status word for an attached instance.
 fn instance_status(inst: &Instance) -> &'static str {
-    if !inst.snap.requests.is_empty() {
-        "needs you"
-    } else {
-        status_word(&inst.state_text())
-    }
+    status_word(&inst.state_text())
 }
 
 /// Shared status word for a bound project (`missing` when its folder is gone).

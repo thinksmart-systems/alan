@@ -374,11 +374,7 @@ fn latest_activity(i: &Instance) -> String {
 }
 
 fn instance_row(i: &Instance, target: ActivityTarget, name: String, detail: String) -> ActivityRow {
-    let status = if i.snap.requests.is_empty() {
-        status_word(&i.state_text())
-    } else {
-        "needs you"
-    };
+    let status = status_word(&i.state_text());
     ActivityRow {
         target,
         name,
@@ -3251,7 +3247,7 @@ mod tests {
         );
         assert_eq!(multi.len(), 2);
         assert_eq!(multi[0].target, ActivityTarget::Project("p1".into()));
-        assert_eq!(multi[0].status, "idle");
+        assert_eq!(multi[0].status, "unknown");
         assert_eq!(multi[1].target, ActivityTarget::Instance("boot-1".into()));
         assert_eq!(multi[1].status, "disconnected");
     }

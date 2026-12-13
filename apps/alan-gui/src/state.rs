@@ -400,6 +400,10 @@ impl Instance {
             Link::Attaching => "attaching".into(),
             Link::Lost(_) => "disconnected".into(),
             Link::Live if !self.snap_current() => "switching".into(),
+            Link::Live if self.snap.child_issue == Some(crate::client::ChildIssue::Exited) => {
+                "exited".into()
+            }
+            Link::Live if self.snap.child_issue.is_some() => "unavailable".into(),
             Link::Live if !self.snap.requests.is_empty() => "needs you".into(),
             Link::Live => self.snap.activity.label().into(),
         }
@@ -1552,6 +1556,11 @@ impl Store {
         }
         let mounts = self.mount_chips.get_untracked();
         if let Some(instance) = self.focused() {
+            if instance.snap_current() && instance.snap.child_issue.is_some() {
+                self.toast
+                    .set(Some(("Agent unavailable. Draft preserved.".into(), false)));
+                return;
+            }
             if instance.link != Link::Live {
                 self.toast.set(Some((
                     "Cannot send while disconnected; draft preserved".into(),
@@ -1604,6 +1613,9 @@ impl Store {
             .ok_or_else(|| format!("instance `{key}` is no longer active"))?;
         if inst.link != Link::Live {
             return Err(format!("instance `{key}` is disconnected"));
+        }
+        if inst.snap_current() && inst.snap.child_issue.is_some() {
+            return Err("Agent unavailable".into());
         }
         if inst.agent_path() != agent {
             return Err(format!(

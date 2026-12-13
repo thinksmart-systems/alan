@@ -567,12 +567,37 @@ fn tile(store: Store, id: Id) -> View {
                     .focused()
                     .is_some_and(|i| i.link == Link::Live && !i.snap_current())
         };
+        let issue = move || {
+            store
+                .focused()
+                .filter(|i| i.link == Link::Live && i.snap_current() && active(store, id))
+                .and_then(|i| i.snap.child_issue)
+        };
         content = content
             .child(header(store, id))
             .child(divider_h())
             .child(when(
-                move || active(store, id) && !switching(),
+                move || active(store, id) && !switching() && issue().is_none(),
                 move || canvas::render(store),
+            ))
+            .child(when(
+                move || issue().is_some(),
+                move || {
+                    column()
+                        .p(px(20.))
+                        .gap(px(8.))
+                        .child(body(move || match issue() {
+                            Some(crate::client::ChildIssue::Exited) => "This Agent has exited.",
+                            _ => "Agent unavailable. Waiting for its Tape…",
+                        }))
+                        .child(action("Open Root", move || {
+                            if let Some(i) = store.focused()
+                                && issue().is_some()
+                            {
+                                store.open_agent(i.key().to_owned(), i.snap.root_agent, false);
+                            }
+                        }))
+                },
             ))
             .child(when(switching, move || {
                 column().p(px(20.)).child(small("Reading Agent…"))
