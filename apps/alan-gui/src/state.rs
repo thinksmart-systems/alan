@@ -21,7 +21,7 @@ use crate::model::{
     Activity, FsEntry, FsPreview, PendingRequest, parse_submission_intent,
     turns_to_rollback_to_frame,
 };
-use crate::worker::{Bridge, Intent, Key, Update};
+use crate::worker::{Bridge, Control, Intent, Key, Update};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmedSubmitTarget {
@@ -1653,16 +1653,28 @@ impl Store {
         self.answer_draft.set(String::new());
     }
 
-    pub fn interrupt(&self) {
-        if let Some(key) = self.focus.get_untracked() {
-            self.send(Intent::Interrupt(key));
+    fn focused_control(&self, operation: impl FnOnce(&Snapshot) -> Control) {
+        let Some(instance) = self.focused() else {
+            return;
+        };
+        if !instance.snap_current() || instance.link != Link::Live {
+            self.toast
+                .set(Some(("Waiting for the selected Agent".into(), false)));
+            return;
         }
+        self.send(Intent::Control {
+            key: instance.key().to_owned(),
+            agent: instance.agent_path(),
+            operation: operation(&instance.snap),
+        });
+    }
+
+    pub fn interrupt(&self) {
+        self.focused_control(|_| Control::Interrupt);
     }
 
     pub fn continue_queue(&self) {
-        if let Some(key) = self.focus.get_untracked() {
-            self.send(Intent::ContinueQueue(key));
-        }
+        self.focused_control(|_| Control::ContinueQueue);
     }
 
     pub fn focus_agent(&self, key: &str, agent: String) {
@@ -1727,10 +1739,10 @@ impl Store {
                 .set(Some(("Already at the latest checkpoint".into(), true)));
             return;
         }
-        let Some(key) = self.focus.get_untracked() else {
-            return;
-        };
-        self.send(Intent::Rollback { key, turns });
+        self.focused_control(|snap| Control::Rollback {
+            turns,
+            tape: snap.tape_hash,
+        });
     }
 
     pub fn rollback_to_frame(&self, frame_index: usize) {
@@ -1763,10 +1775,14 @@ impl Store {
         if turns == 0 {
             return Err("rollback turns must be at least 1".into());
         }
-        self.live_instance_for_agent(key, agent)?;
-        self.send(Intent::Rollback {
+        let inst = self.live_instance_for_agent(key, agent)?;
+        self.send(Intent::Control {
             key: key.to_string(),
-            turns,
+            agent: agent.to_string(),
+            operation: Control::Rollback {
+                turns,
+                tape: inst.snap.tape_hash,
+            },
         });
         Ok(())
     }
@@ -1780,9 +1796,13 @@ impl Store {
         let inst = self.live_instance_for_agent(key, agent)?;
         let turns = turns_to_rollback_to_frame(&inst.snap.tape_frames, frame_index)
             .ok_or_else(|| format!("no later turns to roll back from frame {frame_index}"))?;
-        self.send(Intent::Rollback {
+        self.send(Intent::Control {
             key: key.to_string(),
-            turns,
+            agent: agent.to_string(),
+            operation: Control::Rollback {
+                turns,
+                tape: inst.snap.tape_hash,
+            },
         });
         Ok(())
     }
