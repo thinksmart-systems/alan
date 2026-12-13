@@ -2679,6 +2679,22 @@ fn composer(store: Store) -> View {
         .child(mention_popover)
         .child(posture_popover)
         .child(crate::submissions::status(store))
+        .child(when(
+            move || store.parked_count() > 0,
+            move || {
+                row()
+                    .gap(px(8.0))
+                    .child(caption(move || {
+                        format!("Saved drafts · {}", store.parked_count())
+                    }))
+                    .child(button_sized(
+                        "Next draft",
+                        Tone::Quiet,
+                        BtnSize::Xs,
+                        move || store.next_draft(),
+                    ))
+            },
+        ))
         .child(
             column()
                 .gap(px(8.0))

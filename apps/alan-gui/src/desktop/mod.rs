@@ -9,7 +9,7 @@ use crate::state::{Instance, StageTab, Store};
 pub(crate) use layout::Target;
 use layout::{Board, Id};
 use nsh_core::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 pub(crate) use surface::{bar, menu, render};
 
 #[derive(Default, Clone, PartialEq)]
@@ -24,6 +24,7 @@ pub(crate) struct Desktop {
     board: Signal<Board>,
     pub menu: Signal<bool>,
     drafts: Signal<HashMap<Target, Draft>>,
+    parked: Signal<HashMap<Target, VecDeque<Draft>>>,
     owner: Signal<Target>,
     reveal: Signal<u64>,
     pub delegation: Signal<bool>,
@@ -36,6 +37,7 @@ impl Desktop {
             board: signal(Board::default()),
             menu: signal(false),
             drafts: signal(HashMap::new()),
+            parked: signal(HashMap::new()),
             owner: signal(Target::Home),
             reveal: signal(0),
             delegation: signal(false),
@@ -62,6 +64,13 @@ fn current(store: Store) -> Target {
 }
 
 impl Desktop {
+    fn park(&self, target: Target, draft: Draft) {
+        if !draft.text.is_empty() || !draft.mounts.is_empty() {
+            self.parked
+                .update(|m| m.entry(target).or_default().push_back(draft));
+        }
+    }
+
     // Migrate the identity of an existing view, including drafts parked while
     // the host was starting in the background. Only aliases are rewritten.
     fn rebind(&self, alias: Target, target: &Target) {
@@ -71,10 +80,19 @@ impl Desktop {
         if self.owner.get_untracked() == alias {
             self.owner.set(target.clone());
         }
+        self.parked.update(|m| {
+            if let Some(drafts) = m.remove(&alias) {
+                m.entry(target.clone()).or_default().extend(drafts);
+            }
+        });
         if self.drafts.with_untracked(|m| m.contains_key(&alias)) {
             self.drafts.update(|m| {
                 if let Some(draft) = m.remove(&alias) {
-                    m.entry(target.clone()).or_insert(draft);
+                    if m.contains_key(target) {
+                        self.park(target.clone(), draft);
+                    } else {
+                        m.insert(target.clone(), draft);
+                    }
                 }
             });
         }
@@ -247,33 +265,74 @@ impl Store {
         self.restore_draft(Target::Agent(key, agent), body, mounts);
     }
 
+    // Never append text to a command or combine mounts from independent submissions.
     pub(crate) fn restore_draft(&self, target: Target, body: String, mounts: Vec<MountChip>) {
+        let draft = Draft {
+            text: body,
+            mounts,
+            ..Default::default()
+        };
         if current(*self) == target {
-            self.draft.update(|d| {
-                if d.is_empty() {
-                    *d = body
-                } else {
-                    *d = format!("{body}\n{d}")
-                }
-            });
-            if self.mount_chips.with_untracked(Vec::is_empty) {
-                self.mount_chips.set(mounts);
+            if self.draft.with_untracked(String::is_empty)
+                && self.mount_chips.with_untracked(Vec::is_empty)
+            {
+                self.draft.set(draft.text);
+                self.mount_chips.set(draft.mounts);
+            } else {
+                self.desktop.park(target, draft);
             }
         } else {
             self.desktop.drafts.update(|m| {
-                let d = m.entry(target).or_default();
-                if d.text.is_empty() {
-                    d.text = body;
+                let saved = m.entry(target.clone()).or_default();
+                if saved.text.is_empty() && saved.mounts.is_empty() {
+                    saved.text = draft.text;
+                    saved.mounts = draft.mounts;
                 } else {
-                    d.text = format!("{body}\n{}", d.text);
-                }
-                if d.mounts.is_empty() {
-                    d.mounts = mounts;
+                    self.desktop.park(target, draft);
                 }
             });
         }
     }
+
+    pub(crate) fn parked_count(&self) -> usize {
+        let target = self.desktop.owner.get();
+        self.desktop
+            .parked
+            .with(|m| m.get(&target).map_or(0, VecDeque::len))
+    }
+
+    pub(crate) fn next_draft(&self) {
+        let target = self.desktop.owner.get_untracked();
+        if current(*self) != target {
+            return;
+        }
+        let mut next = None;
+        self.desktop.parked.update(|m| {
+            if let Some(q) = m.get_mut(&target) {
+                next = q.pop_front();
+                if q.is_empty() {
+                    m.remove(&target);
+                }
+            }
+        });
+        if let Some(draft) = next {
+            self.desktop.park(
+                target,
+                Draft {
+                    text: self.draft.get_untracked(),
+                    mounts: self.mount_chips.get_untracked(),
+                    ..Default::default()
+                },
+            );
+            self.draft.set(draft.text);
+            self.mount_chips.set(draft.mounts);
+        }
+    }
+
     pub(crate) fn remove_boot(&self, key: &str) {
+        self.desktop
+            .parked
+            .update(|m| m.retain(|t, _| t.boot() != Some(key)));
         self.desktop.pages.update(|m| {
             m.remove(key);
         });
