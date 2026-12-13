@@ -1045,7 +1045,10 @@ pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
             let role = v.get("role").and_then(Value::as_str).unwrap_or("");
             let is_command = raw_kind == "message"
                 && role == "user"
-                && v.get("input_intent").and_then(Value::as_str) == Some("command");
+                && v.get("input_intent").and_then(Value::as_str) == Some("command")
+                && v["content"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'));
             let kind = match (raw_kind.as_str(), role) {
                 ("message", "user") => TapeKind::Input,
                 ("message", "assistant") => TapeKind::Output,
