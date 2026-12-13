@@ -65,6 +65,9 @@ pub enum QAction {
         /// Project MCP discovery files on demand instead of registering direct tools.
         #[arg(long,conflicts_with_all=["skills_only","allow_network","access"])]
         mcp2fs: bool,
+        /// Also accept policy-gated file calls on a persistent project Root.
+        #[arg(long, requires = "mcp2fs")]
+        allow_calls: bool,
         /// Attach read-only Skills / Companion Skills only without enabling runtime execution.
         #[arg(long = "skills-only")]
         skills_only: bool,
@@ -196,6 +199,7 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
             access,
             allow_network,
             mcp2fs,
+            allow_calls,
             skills_only,
         } => {
             validate_package_id(&package_id)?;
@@ -205,9 +209,15 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
                     !skills_only && !allow_network && access.is_none(),
                     "unexpected mcp2fs options"
                 );
-                service.bind_for_root(&package_id, RootBindingMode::Mcp2fs, None)?;
+                let mode = if allow_calls {
+                    RootBindingMode::Mcp2fsCalls
+                } else {
+                    RootBindingMode::Mcp2fs
+                };
+                service.bind_for_root(&package_id, mode, None)?;
+                let mode = mode.as_str();
                 return Ok(format!(
-                    "enabled `{package_id}` in `mcp2fs` mode on next launch\n"
+                    "enabled `{package_id}` in `{mode}` mode on next launch\n"
                 ));
             }
             if skills_only {
@@ -687,6 +697,7 @@ mod tests {
                 access,
                 allow_network,
                 mcp2fs: false,
+                allow_calls: false,
                 skills_only: false,
             },
         )

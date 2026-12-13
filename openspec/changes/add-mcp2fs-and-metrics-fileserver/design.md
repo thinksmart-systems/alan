@@ -75,3 +75,43 @@ directories continue to require explicit Host grants. A syntactically valid
 name proves no authority. The parent must have the exact mount, the child
 must be allowed the requested access and the service owner must identify
 the backing as a live delegable service before launch.
+
+## Requesting a tool through the bridge
+
+Enable discovery with `alan q enable fixture --mcp2fs`. To also accept
+requests, explicitly add `--allow-calls` and launch a persistent bound
+project Root. This mode replaces the direct projection on next launch.
+A delegated child or additional interactive session only gets discovery
+on its own connection. A local client submits to the primary Root, never
+to whichever view currently has focus.
+
+1. Read `/mnt/mcp/demo/tools/<entry>/metadata.json` and `schema.json`.
+   Use the original name in metadata, including punctuation. The revision
+   is the lowercase SHA-256 of the exact schema bytes.
+2. Supply one JSON object of at most 64 KiB on stdin to either
+   `alan ns write /mnt/mcp/demo/call` or `alan ns mcp-call demo`.
+   Set `version` to 1, `effect_id` to a fresh non-nil UUID, `tool` to the
+   original name, `schema_revision` to that revision and `arguments` to
+   the input object. Preserve the ID and payload across retries.
+3. Clunk queues one request. A successful write establishes queue
+   admission only. The owning Machine evaluates its budget, policy,
+   review and confirmation rules. A confirmation applies once. Recheck
+   the project, package grant, connection and exact schema before
+   dispatch. Decline ambiguous canonical policy names.
+4. Follow `events` for redacted NDJSON by effect ID. Reopen on a rotation
+   marker and check sequence numbers for gaps. Read the private
+   `results` snapshot on the same attachment for untrusted data. It
+   retains at most 16 recent result rows up to 64 KiB each. An oversized
+   result is indicated on the receipt. Never activate embedded text.
+
+The Host reserves the identity in durable metadata immediately before
+sending. A different principal, grant, revision, tool or payload cannot
+reuse the reservation. A duplicate can recover a terminal receipt
+without replaying the operation or republishing result bytes. An
+ambiguous transport, malformed result or interrupted send leaves
+`unknown`. Seek evidence from the owning service before deciding on
+any new effect. No adapter automatically resends an unknown effect.
+`not_dispatched` only describes a specific rejected submission. It
+cannot clear an earlier reservation. Receipts exclude arguments,
+remote content, credentials and raw error text. Policy review still
+receives the exact tool arguments.
