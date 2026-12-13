@@ -3,7 +3,15 @@ pub(super) const GAP: f32 = 10.;
 pub(super) type Id = u64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Environment {
+    Boot(String),
+    Project(String),
+    Home,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Target {
+    Blank(Environment),
     Agent(String, String),
     Namespace(String),
     Project(String),

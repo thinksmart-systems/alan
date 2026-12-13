@@ -685,6 +685,13 @@ impl Store {
         self.persist_prefs();
     }
 
+    pub(crate) fn queue_first_input(&self, key: String, agent: String, body: String) -> bool {
+        !self.quitting.get_untracked()
+            && self.bridge.with(|b| {
+                b.as_ref()
+                    .is_some_and(|bridge| bridge.try_send(Intent::FirstInput { key, agent, body }))
+            })
+    }
     pub(crate) fn send(&self, intent: Intent) {
         if self.quitting.get_untracked() && !matches!(intent, Intent::Detach(_)) {
             return;
@@ -875,6 +882,7 @@ impl Store {
 
     /// Return to the Landing view while keeping active background/terminal sessions intact.
     pub fn go_home(&self) {
+        self.leave_blank();
         self.settings_open.set(false);
         self.selected_project.set(None);
         self.focus.set(None);
@@ -2522,6 +2530,38 @@ mod tests {
             project_dir: None,
             posture: String::new(),
         }
+    }
+
+    #[test]
+    fn new_view_detaches_both_project_and_process_without_starting_work() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+        let mut rx = harness.with_agent(move |_| {
+            let (bridge, rx) = Bridge::recording();
+            store.bridge.replace(Some(bridge));
+            let mut child = instance("a", Link::Live, 0);
+            child.snap.root_agent = "/agent/8".into();
+            store.instances.set(vec![child]);
+            store.focus.set(Some("a".into()));
+            store.selected_project.set(Some("source".into()));
+            rx
+        });
+        harness.with_agent(move |_| {
+            assert_eq!(store.focus_view()["kind"], "agent");
+            store.draft.set("child draft".into());
+            store.new_view();
+        });
+        harness.with_agent(move |_| {
+            assert_eq!(store.focus_view()["kind"], "blank");
+            assert!(store.focused().is_none() && store.selected_project.get().is_none());
+            assert!(store.draft.get().is_empty());
+            assert!(rx.try_recv().is_err());
+            store.step(-1);
+        });
+        harness.with_agent(move |_| assert_eq!(store.draft.get(), "child draft"));
     }
 
     #[test]

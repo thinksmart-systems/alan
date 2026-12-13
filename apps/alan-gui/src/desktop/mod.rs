@@ -1,5 +1,6 @@
 //! A single scrollable surface. Only the selected tile owns the SDK composer
 //! and keyboard controls. Other tiles are read-only projections of owner files.
+mod blank;
 pub(crate) mod delegation;
 mod layout;
 mod namespace;
@@ -23,6 +24,7 @@ struct Draft {
 pub(crate) struct Desktop {
     board: Signal<Board>,
     pub menu: Signal<bool>,
+    blank_text: Signal<HashMap<Id, String>>,
     drafts: Signal<HashMap<Target, Draft>>,
     parked: Signal<HashMap<Target, VecDeque<Draft>>>,
     owner: Signal<Target>,
@@ -36,6 +38,7 @@ impl Desktop {
         Self {
             board: signal(Board::default()),
             menu: signal(false),
+            blank_text: signal(HashMap::new()),
             drafts: signal(HashMap::new()),
             parked: signal(HashMap::new()),
             owner: signal(Target::Home),
@@ -171,6 +174,7 @@ pub(crate) fn install(store: Store) {
         d.board.update(|b| {
             if let Some(tile) = b.active.and_then(|id| b.tile(id))
                 && (tile.target == next
+                    || (next == Target::Home && matches!(tile.target, Target::Blank(_)))
                     || matches!(&tile.target, Target::Namespace(k) if Some(k.as_str()) == next.boot()))
             {
                 return;
@@ -205,6 +209,7 @@ impl Store {
             };
             let id = tile.id;
             match &tile.target {
+                Target::Blank(env) => blank::identity(id, env),
                 Target::Home => json!({"kind":"home","tile_id":id}),
                 Target::Project(project) => {
                     json!({"kind":"project","tile_id":id,"project_key":project})
@@ -244,7 +249,7 @@ impl Store {
             b.overview
                 || matches!(
                     b.active.and_then(|id| b.tile(id)).map(|t| &t.target),
-                    Some(Target::Namespace(_))
+                    Some(Target::Namespace(_) | Target::Blank(_))
                 )
         })
     }
@@ -379,6 +384,13 @@ impl Store {
                 }
             }
             Some(Target::Project(key)) => self.select_project(&key),
+            Some(Target::Blank(_)) => {
+                // Clear the fallback project first. A synchronous observer must
+                // never select a project tile between the old Agent and New.
+                self.selected_project.set(None);
+                self.focus.set(None);
+                self.project_inbox.set(crate::store_cli::Inbox::Unavailable);
+            }
             _ => self.go_home(),
         }
         d.reveal.update(|n| *n += 1);
@@ -403,6 +415,11 @@ impl Store {
     }
     fn dismiss(&self, id: Id, close: bool) {
         let active = self.desktop.board.with_untracked(|b| b.active == Some(id));
+        if close {
+            self.desktop.blank_text.update(|m| {
+                m.remove(&id);
+            });
+        }
         self.desktop.board.update(|b| b.dismiss(id, close));
         if active {
             self.activate_selected();

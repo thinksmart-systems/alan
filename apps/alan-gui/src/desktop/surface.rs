@@ -42,7 +42,9 @@ fn action(label: &'static str, f: impl Fn() + 'static) -> View {
         .child(mono(label).text_color(ink::text()))
 }
 fn project(store: Store, target: &Target) -> String {
-    if let Some(key) = target.boot() {
+    if let Target::Blank(env) = target {
+        super::blank::label(store, env)
+    } else if let Some(key) = target.boot() {
         instance(store, key).map(|i| i.label()).unwrap_or_default()
     } else if let Target::Project(key) = target {
         store.projects.with(|p| {
@@ -99,6 +101,7 @@ fn topic(store: Store, t: &Target) -> String {
             .unwrap_or_else(|| "Alan Agent".into()),
         Target::Namespace(_) => "Namespace".into(),
         Target::Project(_) => "Project".into(),
+        Target::Blank(_) => "New".into(),
         Target::Home => "Activity".into(),
     }
 }
@@ -270,6 +273,7 @@ pub(crate) fn menu(store: Store) -> View {
                 .border_1()
                 .border_color(ink::line_strong())
                 .shadow(floating())
+                .child(item("New", "Blank view    ⌘N", |s| s.new_view()))
                 .child(item(
                     "New Agent",
                     "Request a delegated task from Root",
@@ -300,6 +304,7 @@ pub(crate) fn menu(store: Store) -> View {
 
 fn tag(store: Store, id: Id) -> View {
     let d = store.desktop;
+    let blank = matches!(target(store, id), Target::Blank(_));
     let ns = matches!(target(store, id), Target::Namespace(_));
     let mut bar = row()
         .h(px(32.))
@@ -349,7 +354,13 @@ fn tag(store: Store, id: Id) -> View {
             view()
                 .cursor_pointer()
                 .on_press(move || store.activate(id))
-                .child(mono(if ns { "/ Namespace" } else { "/ Alan Agent" })),
+                .child(mono(if blank {
+                    "/ New"
+                } else if ns {
+                    "/ Namespace"
+                } else {
+                    "/ Alan Agent"
+                })),
         )
         .child(
             view()
@@ -369,8 +380,11 @@ fn tag(store: Store, id: Id) -> View {
                 ),
         )
         .child(
-            action("Del", move || store.dismiss(id, true))
-                .tooltip(hint("Close view · Agent keeps running")),
+            action("Del", move || store.dismiss(id, true)).tooltip(hint(if blank {
+                "Discard blank view and draft"
+            } else {
+                "Close view · Agent keeps running"
+            })),
         )
         .child(action("Hide", move || store.dismiss(id, false)));
     if ns {
@@ -381,7 +395,7 @@ fn tag(store: Store, id: Id) -> View {
                 }
             }));
         }
-    } else {
+    } else if !blank {
         bar = bar
             .child(mono("|"))
             .child(action("Input", move || {
@@ -570,7 +584,9 @@ fn tile(store: Store, id: Id) -> View {
         .min_w(px(0.))
         .min_h(px(0.))
         .overflow_hidden();
-    if let Target::Namespace(key) = target(store, id) {
+    if let Target::Blank(env) = target(store, id) {
+        content = content.child(super::blank::render(store, id, env));
+    } else if let Target::Namespace(key) = target(store, id) {
         content = content.child(namespace::render(store, key));
     } else {
         let switching = move || {

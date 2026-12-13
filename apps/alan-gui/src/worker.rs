@@ -63,6 +63,11 @@ pub enum Intent {
         path: String,
         seq: u64,
     },
+    FirstInput {
+        key: Key,
+        agent: String,
+        body: String,
+    },
     Submit {
         agent: String,
         key: Key,
@@ -174,7 +179,10 @@ impl Bridge {
     }
 
     pub fn send(&self, intent: Intent) {
-        let _ = self.intents.send(intent);
+        let _ = self.try_send(intent);
+    }
+    pub(crate) fn try_send(&self, intent: Intent) -> bool {
+        self.intents.send(intent).is_ok()
     }
 }
 
@@ -202,6 +210,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
             other => {
                 let key = match &other {
                     Intent::Namespace { key, .. }
+                    | Intent::FirstInput { key, .. }
                     | Intent::Submit { key, .. }
                     | Intent::Respond { key, .. }
                     | Intent::FocusAgent { key, .. }
@@ -228,6 +237,13 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
 fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
     let message = "Agent unavailable. Operation withheld.".to_string();
     let update = match intent {
+        Intent::FirstInput { key, agent, body } => Update::SubmitFailed {
+            key,
+            agent,
+            body,
+            mounts: vec![],
+            message,
+        },
         Intent::Submit {
             key,
             agent,
@@ -576,6 +592,31 @@ pub(crate) fn prepare_submission_payload(
 }
 
 async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
+    let command = match command {
+        Intent::FirstInput {
+            key,
+            agent: target,
+            body,
+        } => {
+            if session.root_agent().await.ok().as_deref() != Some(target.as_str()) {
+                return Update::SubmitFailed {
+                    key,
+                    agent: target,
+                    body,
+                    mounts: vec![],
+                    message: "Root changed before delivery".into(),
+                };
+            }
+            Intent::Submit {
+                key,
+                agent: target,
+                body,
+                steer: false,
+                mounts: vec![],
+            }
+        }
+        other => other,
+    };
     match command {
         Intent::Submit {
             agent: target,
@@ -947,6 +988,44 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn first_input_rechecks_root_and_never_uses_an_alternate_agent() {
+        let session = test_session().await;
+        let active = "/agent/7";
+        let input = || Intent::FirstInput {
+            key: "first".into(),
+            agent: active.into(),
+            body: "!pwd".into(),
+        };
+        let pid = "/mnt/service-manager/units/root-agent/pid";
+        session.shell.write(pid, b"8").await.unwrap();
+        assert!(
+            matches!(execute(&session,active,input()).await,Update::SubmitFailed{body,..} if body=="!pwd")
+        );
+        session.shell.write(pid, b"7").await.unwrap();
+        assert!(matches!(
+            execute(&session, "/agent/8", input()).await,
+            Update::SubmitFailed { .. }
+        ));
+        assert!(
+            session
+                .shell
+                .cat("/agent/7/io/input")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            execute(&session, active, input()).await,
+            Update::InputWritten { .. }
+        ));
+        let bytes = session.shell.cat("/agent/7/io/input").await.unwrap();
+        let record = alan_agent_protocol::UserInputRecord::decode_payload(&bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.intent, InputIntent::Command);
     }
 
     #[tokio::test]
