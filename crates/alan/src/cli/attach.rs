@@ -21,7 +21,7 @@ pub struct AttachArgs {
     /// Runtime directory of the live Alan instance (overrides `ALAN_INSTANCE_RUNTIME_DIR`).
     #[arg(long = "runtime-dir", value_name = "PATH")]
     pub runtime_dir: Option<PathBuf>,
-    /// Require this Host boot and a concrete --agent /agent/<pid> for a copied handoff.
+    /// Require this Host boot and a concrete `--agent /agent/<pid>` for a copied handoff.
     #[arg(long, value_name = "UUID")]
     pub boot_id: Option<uuid::Uuid>,
 }
