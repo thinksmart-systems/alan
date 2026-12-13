@@ -15,6 +15,7 @@ pub(crate) const RESERVED_MNT_ROOTS: &[&str] = &[
     "package",
     "route",
     "service-manager",
+    "work",
 ];
 
 fn reserved_mnt_root(path: &str) -> Option<&'static str> {
@@ -121,6 +122,8 @@ mod tests {
             "/mnt/package",
             "/mnt/route",
             "/mnt/service-manager",
+            "/mnt/work",
+            "/mnt/work/catalog",
             "/mnt/llm/nested",
         ] {
             let mut ns = Namespace::new();
