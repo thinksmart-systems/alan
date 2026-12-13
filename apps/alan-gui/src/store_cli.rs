@@ -153,7 +153,8 @@ impl Store {
         let store = *self;
         Owner::detached().run(move || {
             drop(spawn(async move {
-                let report = blocking(move || list_project_inbox_sync(&dir))
+                let key = p.project_key.clone();
+                let report = blocking(move || list_project_inbox_sync(&dir, &key))
                     .await
                     .ok()
                     .and_then(Result::ok);

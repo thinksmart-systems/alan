@@ -742,13 +742,15 @@ pub fn archive_workstream_sync(dir: &Path, name: &str) -> Result<ProjectStreamsD
     serde_json::from_str(&raw).context("parse `alan project streams --archive --json`")
 }
 
-pub fn list_project_inbox_sync(dir: &Path) -> Result<ProjectInboxDto> {
+pub fn list_project_inbox_sync(dir: &Path, project_key: &str) -> Result<ProjectInboxDto> {
     let dir_str = dir.to_string_lossy();
     let raw = run_alan_sync(&[
         "project",
         "inbox",
         "--path",
         dir_str.as_ref(),
+        "--expect-project",
+        project_key,
         "--all",
         "--json",
     ])?;
