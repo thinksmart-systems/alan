@@ -147,3 +147,48 @@ a create-only request for the same name. The decision under the stream
 lease returns `workstream_exists` without calling spawn or changing the
 archive. This exercises the check after the initial admission race. It
 does not qualify a client submission path.
+
+### Explicit read-only New Agent
+
+A bound primary Root accepts a version 1 document at `/mnt/work/new` through
+the local client namespace. The client uses the catalog's boot, project and
+Root PID and supplies a fresh UUID, role and task. Submission to the queue
+does not prove dispatch or child completion. The child action, run ID and
+live Process come from the Root and catalog. Retry retains the original
+submission ID. The deterministic one-off name links the Ledger record to the
+request without trusting a title or assigning a PID on the client.
+
+With the Root limited to one Tool attempt, the service fixture submitted
+the same UUID twice through aP. The independent child completed and was
+archived. The Root published one matching input completion. With the
+default allowance, an isolated Host also projected the Root's current
+read-write project mount as read-only for the child. A relative
+`read_file` returned only the selected project's marker.
+
+Run the `work_catalog` tests above, including stale boot, project and Root,
+extra authority, duplicate requests and the exact completion event. A second
+exercise used a fresh CLI Host, a separate desktop aP client and a local
+scripted model in an isolated home. The wrong boot was refused. Two writes
+with one UUID created one read-only child. Only the child called the model.
+A second CLI process could not archive the child while it waited for an
+answer. Answering request r0 let the child finish and archive. Repeating the
+same request left the catalog unchanged. Host EOF exited zero.
+
+This covers explicit one-off creation. It does not establish promotion,
+cross-boot resume, fork or live provider behavior.
+
+### Creation retry on another boot
+
+After the first one-off Agent finished, a second CLI Host opened the same
+bound project in a distinct runtime directory. The desktop client sent the
+same UUID with the second boot and Root. The write reached the queue, then
+the second Root emitted a failed `input_completed` for exactly that UUID.
+Both catalogs retained the original archived record and rollout reference.
+Neither gained an active child. Both Hosts exited zero on EOF.
+
+A separate engine regression exercises the later race directly. A create-only
+dispatch reaches launch preparation after another writer has archived the
+name. The interactive lease protects the record read. Preparation returns
+`workstream_exists` without invoking the spawn callback or changing the
+archive. Reproduce with `cargo test --locked --offline -p alan-agent-engine
+--lib one_off_tests`.

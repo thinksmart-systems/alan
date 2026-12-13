@@ -494,6 +494,7 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
     let host_mount_service = HostMountService::new(host_mount_adapter);
     let supervised_handles = create_supervised_handles(&manifest);
     let agent_runtime = AgentRuntimeService::new(
+        boot_id,
         procfs.clone(),
         agent_root.clone(),
         host_mount_service.clone(),
