@@ -215,5 +215,5 @@ Work splits into five sequential implementation slices tracked in `add-file-nati
 
 ## Owning change
 
-- [File-native provider routing OpenSpec proposal](../../openspec/changes/add-file-native-provider-routing/proposal.md)
+- [File-native provider routing OpenSpec proposal](../../openspec/changes/archive/2026-11-29-add-file-native-provider-routing/proposal.md)
 - [Personal daily-use roadmap](../../openspec/changes/qualify-personal-daily-development/roadmap.md)
