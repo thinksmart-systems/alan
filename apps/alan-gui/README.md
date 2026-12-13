@@ -79,7 +79,7 @@ Recovery requires a running managed project and an attributed rollout. Legacy en
 - `⌘T` / `⌘D` — toggle `Tape` / `Changes`
 - `⌘.` — stop the focused run
 - `⌘J` — next decision waiting for you
-- `⌘⇧C` — copy the `alan attach` command for the focused agent
+- `⌘⇧C` — copy the `alan attach` command for the live focused Agent, pinned to its concrete PID and Host boot (requires a CLI with `--boot-id` support)
 - `⌘⇧L` — cycle appearance (`System` → `Light` → `Dark`)
 - `⌘R` — rescan projects and terminal sessions
 - `⌘,` — Settings

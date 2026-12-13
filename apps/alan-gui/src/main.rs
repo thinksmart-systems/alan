@@ -41,7 +41,11 @@ fn probe(dir: Option<String>) -> std::process::ExitCode {
                 println!("  grants: {:?}", snap.grants);
                 println!(
                     "  attach: {}",
-                    discovery::attach_command(&candidate.runtime_dir, &agent)
+                    discovery::attach_command(
+                        &candidate.runtime_dir,
+                        &agent,
+                        &candidate.status.boot_id
+                    )
                 );
             }
             Err(err) => println!("  error: {err:#}"),

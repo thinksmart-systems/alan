@@ -164,7 +164,7 @@ fn process_alive(pid: u32) -> bool {
 }
 
 /// The documented terminal handoff for one Focus, as argv (never a shell string).
-pub fn attach_argv(runtime_dir: &Path, agent_path: &str) -> Vec<String> {
+pub fn attach_argv(runtime_dir: &Path, agent_path: &str, boot_id: &str) -> Vec<String> {
     vec![
         "alan".into(),
         "attach".into(),
@@ -172,12 +172,14 @@ pub fn attach_argv(runtime_dir: &Path, agent_path: &str) -> Vec<String> {
         runtime_dir.display().to_string(),
         "--agent".into(),
         agent_path.into(),
+        "--boot-id".into(),
+        boot_id.into(),
     ]
 }
 
 /// Copyable rendering of [`attach_argv`] with POSIX single-quote escaping.
-pub fn attach_command(runtime_dir: &Path, agent_path: &str) -> String {
-    attach_argv(runtime_dir, agent_path)
+pub fn attach_command(runtime_dir: &Path, agent_path: &str, boot_id: &str) -> String {
+    attach_argv(runtime_dir, agent_path, boot_id)
         .iter()
         .map(|arg| shell_quote(arg))
         .collect::<Vec<_>>()
@@ -276,13 +278,14 @@ mod tests {
 
     #[test]
     fn attach_command_quotes_runtime_paths_with_spaces() {
-        let cmd = attach_command(Path::new("/tmp/alan-1 2"), "/agent/root");
+        let boot = "0b6c1d2e-0000-4000-8000-000000000001";
+        let cmd = attach_command(Path::new("/tmp/alan-1 2"), "/agent/8", boot);
         assert_eq!(
             cmd,
-            "alan attach --runtime-dir '/tmp/alan-1 2' --agent /agent/root"
+            "alan attach --runtime-dir '/tmp/alan-1 2' --agent /agent/8 --boot-id 0b6c1d2e-0000-4000-8000-000000000001"
         );
-        let argv = attach_argv(Path::new("/tmp/x'y"), "/agent/7");
+        let argv = attach_argv(Path::new("/tmp/x'y"), "/agent/7", boot);
         assert_eq!(argv[3], "/tmp/x'y");
-        assert!(attach_command(Path::new("/tmp/x'y"), "/agent/7").contains(r"'/tmp/x'\''y'"));
+        assert!(attach_command(Path::new("/tmp/x'y"), "/agent/7", boot).contains(r"'/tmp/x'\''y'"));
     }
 }
