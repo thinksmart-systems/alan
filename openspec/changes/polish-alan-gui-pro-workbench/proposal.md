@@ -50,9 +50,9 @@ language works against that audience:
   session tokens and cost, plus Open Project / Quick Chat actions. The mascot illustration leaves
   the canvas (it remains the app icon).
 - **Honest, deduplicated state.** One status vocabulary (`idle`, `starting`, `running`,
-  `needs you`, `disconnected`, `error`) used everywhere; the topbar shows the focus breadcrumb and
-  a single status chip; the duplicate stage header is removed; Handoff Receipts render only after
-  user-initiated work in that session.
+  `needs you`, `disconnected`, `error`, `exited`, `unavailable`, `unknown`) across the desktop.
+  Show the focus breadcrumb with a single status chip in the topbar. Remove the duplicate
+  stage header. Render Handoff Receipts only after user-initiated work in that session.
 - **Structured Inspector.** Three tabs: `Context` (host mounts, memory, cron inbox), `Usage`
   (tokens, cost, context window, budget limits as plain tabular rows, LLM connections) and
   `Files`. Budget data renders once.

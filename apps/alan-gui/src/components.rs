@@ -452,10 +452,10 @@ pub fn status_word(raw: &str) -> &'static str {
         "attaching" | "switching" | "starting" | "starting…" | "starting..." => "starting",
         "exited" => "exited",
         "unavailable" => "unavailable",
-        "unknown" => "unknown",
         "disconnected" | "lost" => "disconnected",
         "error" | "paused_error" | "failed" => "error",
-        _ => "idle",
+        "idle" | "sleeping" => "idle",
+        _ => "unknown",
     }
 }
 
@@ -677,7 +677,7 @@ mod tests {
     fn status_word_maps_every_runtime_state_into_the_shared_vocabulary() {
         for (raw, want) in [
             ("idle", "idle"),
-            ("active", "idle"),
+            ("active", "unknown"),
             ("working", "running"),
             ("running", "running"),
             ("needs you", "needs you"),
@@ -690,7 +690,7 @@ mod tests {
             ("unavailable", "unavailable"),
             ("unknown", "unknown"),
             ("paused_error", "error"),
-            ("", "idle"),
+            ("", "unknown"),
         ] {
             assert_eq!(status_word(raw), want, "{raw}");
             assert!(STATUS_WORDS.contains(&status_word(raw)));

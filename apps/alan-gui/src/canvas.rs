@@ -1042,9 +1042,13 @@ fn process_receipts(store: Store) -> View {
                 let active_agent = i.agent_path();
                 i.snap
                     .processes
-                    .into_iter()
+                    .iter()
                     .filter(|p| p.agent_path != i.snap.root_agent && p.status != "exited")
-                    .map(|p| (fk.clone(), active_agent.clone(), p))
+                    .map(|p| {
+                        let mut row = p.clone();
+                        row.status = i.agent_status(&p.agent_path).into();
+                        (fk.clone(), active_agent.clone(), row)
+                    })
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()

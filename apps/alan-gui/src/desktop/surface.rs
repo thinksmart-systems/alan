@@ -168,18 +168,30 @@ pub(crate) fn bar(store: Store) -> View {
         )
         .child(view().flex_1().h_full().window_drag(true))
         .child(when(
-            move || store.toast.get().is_some(),
+            move || store.toast.get().is_some() || store.viewport_notice.get().is_some(),
             move || {
                 view().max_w(px(292.)).child(
-                    small(move || store.toast.get().map(|(m, _)| m).unwrap_or_default())
-                        .text_color(move || {
-                            if store.toast.get().is_some_and(|(_, ok)| !ok) {
-                                ink::danger()
-                            } else {
-                                ink::muted()
-                            }
-                        })
-                        .truncate(),
+                    small(move || {
+                        store
+                            .toast
+                            .get()
+                            .map(|(m, _)| m)
+                            .or_else(|| {
+                                store
+                                    .viewport_notice
+                                    .get()
+                                    .map(|hint| format!("Viewport hint · {hint}"))
+                            })
+                            .unwrap_or_default()
+                    })
+                    .text_color(move || {
+                        if store.toast.get().is_some_and(|(_, ok)| !ok) {
+                            ink::danger()
+                        } else {
+                            ink::muted()
+                        }
+                    })
+                    .truncate(),
                 )
             },
         ))
@@ -889,16 +901,10 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
                     if let Target::Agent(k, p) = target(store, id)
                         && let Some(i) = instance(store, &k)
                     {
-                        if store.attention().iter().any(|a| a.key == k && a.agent == p) {
-                            return ink::wait();
-                        }
-                        if i.snap.agent == p && i.snap.activity == Activity::Running
-                            || i.snap
-                                .peers
-                                .iter()
-                                .any(|a| a.path == p && a.activity == Activity::Running)
-                        {
-                            return ink::run();
+                        match i.agent_status(&p) {
+                            "needs you" => return ink::wait(),
+                            "running" => return ink::run(),
+                            _ => {}
                         }
                     }
                     ink::clear()

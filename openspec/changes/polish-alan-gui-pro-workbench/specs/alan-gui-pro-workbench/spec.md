@@ -67,7 +67,7 @@ attached sessions, session tokens and cost, and SHALL NOT place illustrations on
 
 ### Requirement: Status is shown once with one vocabulary
 `Alan.app` SHALL map runtime state to exactly one status vocabulary (`idle`, `starting`,
-`running`, `needs you`, `disconnected`, `error`) on every surface, SHALL show the focused
+`running`, `needs you`, `disconnected`, `error`, `exited`, `unavailable`, `unknown`) on every surface, SHALL show the focused
 project's name once per screen, and SHALL render a Handoff Receipt only after user-initiated work
 in that session.
 
@@ -75,6 +75,11 @@ in that session.
 - **WHEN** a focused session is idle
 - **THEN** the topbar status chip, the sidebar row and the Activity row all read `idle`
 - **AND** no surface reads `Ready`
+
+#### Scenario: A child needs input while Root is idle
+- **WHEN** a live child has a pending request and its parent is idle
+- **THEN** the child receipt and Quick Open show `needs you` and the Root row remains `idle`
+- **AND** a missing or stale Machine observation cannot establish idle or running from Process lifetime
 
 #### Scenario: Untouched session shows no Handoff Receipt
 - **WHEN** a session has completed boot-time work but the user has not sent a message
