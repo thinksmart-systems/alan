@@ -45,7 +45,10 @@ cargo clippy --offline --all-targets -- -D warnings
 CARGO_NET_OFFLINE=true nsh check
 cargo run --offline                       # launch workbench window
 cargo run --offline -- --probe            # headless projection of listed instances
-cargo run --offline --example live_smoke -- "<prompt>" [answer]   # live write smoke (costs tokens)
+# Select the runtime, full boot ID and concrete Agent from the same session.
+cargo run --offline --example live_smoke -- "$runtime" "$boot" "$agent" send "<prompt>"  # may cost tokens
+# Inspect the pending request before answering. Avoid passing secrets on the command line.
+cargo run --offline --example live_smoke -- "$runtime" "$boot" "$agent" answer "$request_id" "<answer>"
 ```
 
 Supported CLI launch flags:

@@ -6,7 +6,8 @@
 //! the CLI applies; attaching is always a separate, user-selected step. Nothing
 //! here reads System Store backing files or scans home or project directories.
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -73,7 +74,6 @@ pub fn search_roots() -> Vec<PathBuf> {
 
 /// List attachable instances under the given roots, newest boot first by pid.
 pub fn discover(roots: &[PathBuf]) -> Vec<Candidate> {
-    let uid = current_uid();
     let mut found = Vec::new();
     for root in roots {
         let Ok(entries) = std::fs::read_dir(root) else {
@@ -85,7 +85,7 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Candidate> {
             if !name.starts_with("alan-") {
                 continue;
             }
-            if let Ok(candidate) = inspect(&entry.path(), uid, process_alive)
+            if let Ok(candidate) = inspect_live(&entry.path())
                 && !found
                     .iter()
                     .any(|c: &Candidate| c.status.boot_id == candidate.status.boot_id)
@@ -98,23 +98,38 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Candidate> {
     found
 }
 
-/// Validate one runtime directory exactly as the CLI attach path would.
+/// Apply the same checks to discovered, explicitly supplied and reconnected targets.
+pub fn inspect_live(runtime_dir: &Path) -> Result<Candidate, Rejection> {
+    inspect(runtime_dir, current_uid(), process_alive)
+}
+
+/// Validate one runtime directory with an injectable liveness probe.
 pub fn inspect(
     runtime_dir: &Path,
     uid: u32,
     alive: impl Fn(u32) -> bool,
 ) -> Result<Candidate, Rejection> {
     let status_path = runtime_dir.join(HOST_DIR).join(STATUS_FILE);
-    let meta = std::fs::metadata(&status_path).map_err(|_| Rejection::Missing)?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(status_path)
+        .map_err(|_| Rejection::Missing)?;
+    let meta = file.metadata().map_err(|_| Rejection::Missing)?;
+    if !meta.is_file() {
+        return Err(Rejection::Malformed);
+    }
     if meta.uid() != uid {
         return Err(Rejection::NotOwned);
     }
-    if meta.permissions().mode() & 0o077 != 0 {
+    if meta.permissions().mode() & 0o7777 != 0o600 {
         return Err(Rejection::Permissive);
     }
-    let bytes = std::fs::read(&status_path).map_err(|_| Rejection::Missing)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|_| Rejection::Missing)?;
     let status = parse_status(&bytes)?;
-    if !alive(status.pid) {
+    if status.pid == 0 || !alive(status.pid) {
         return Err(Rejection::ProcessGone);
     }
     Ok(Candidate {
@@ -230,6 +245,25 @@ mod tests {
             inspect(&dir, current_uid().wrapping_add(1), |_| true),
             Err(Rejection::NotOwned)
         );
+    }
+
+    #[test]
+    fn explicit_status_requires_live_pid_private_mode_and_regular_file() {
+        let dir = temp_dir("explicit");
+        let ready = READY.replace("4242", &std::process::id().to_string());
+        write_status(&dir, &ready, 0o600);
+        assert!(inspect_live(&dir).is_ok());
+        write_status(&dir, &READY.replace("4242", "0"), 0o600);
+        assert_eq!(inspect_live(&dir), Err(Rejection::ProcessGone));
+        write_status(&dir, &ready, 0o700);
+        assert_eq!(inspect_live(&dir), Err(Rejection::Permissive));
+        write_status(&dir, &ready, 0o600);
+        let status = dir.join(HOST_DIR).join(STATUS_FILE);
+        let other = dir.join("other");
+        std::fs::rename(&status, &other).unwrap();
+        std::os::unix::fs::symlink(other, &status).unwrap();
+        assert!(inspect_live(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -6,17 +6,13 @@
 fn probe(dir: Option<String>) -> std::process::ExitCode {
     use alan_gui::{client, discovery};
     let candidates = match dir {
-        Some(dir) => {
-            match discovery::inspect(std::path::Path::new(&dir), discovery::current_uid(), |_| {
-                true
-            }) {
-                Ok(c) => vec![c],
-                Err(err) => {
-                    eprintln!("not attachable: {err:?}");
-                    return std::process::ExitCode::FAILURE;
-                }
+        Some(dir) => match discovery::inspect_live(std::path::Path::new(&dir)) {
+            Ok(c) => vec![c],
+            Err(err) => {
+                eprintln!("not attachable: {err:?}");
+                return std::process::ExitCode::FAILURE;
             }
-        }
+        },
         None => discovery::discover(&discovery::search_roots()),
     };
     println!("{} candidate(s)", candidates.len());
