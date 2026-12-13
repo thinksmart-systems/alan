@@ -243,36 +243,69 @@ impl ActionReceipt {
             .and_then(|v| v.get("title").and_then(Value::as_str).map(str::to_string))
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| trimmed_name.clone());
-        let command = parsed
-            .as_ref()
-            .and_then(|v| {
-                v.get("command")
-                    .or_else(|| v.get("cmd"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .or_else(|| {
-                let is_shell = matches!(
-                    trimmed_name.as_str(),
-                    "bash" | "exec" | "shell" | "command" | "run_command"
-                );
-                (is_shell && title != trimmed_name && !title.trim().is_empty())
-                    .then(|| title.clone())
-            });
+        // A Bash title can contain just the first line of a longer script.
+        // Use the command presentation or an explicit legacy command only.
+        let command = parsed.as_ref().and_then(|v| {
+            if !matches!(
+                trimmed_name.as_str(),
+                "bash" | "exec" | "shell" | "command" | "run_command"
+            ) {
+                return None;
+            }
+            let presentation = &v["presentation"];
+            let cmd = if presentation["form"] == "command" {
+                presentation.get("cmdline")
+            } else {
+                v.get("command").or_else(|| v.get("cmd"))
+            };
+            cmd.and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let status = status.trim();
+        let contradicted = parsed.as_ref().is_some_and(|v| {
+            v["success"] == false
+                || v["outcome"]["success"] == false
+                || [&v["exit_code"], &v["presentation"]["exit_code"]]
+                    .into_iter()
+                    .any(|code| !code.is_null() && code.as_i64() != Some(0))
+        });
+        let status = if Self::is_success(status) && contradicted {
+            "failed"
+        } else {
+            status
+        };
         Self {
             id: id.to_string(),
             name: trimmed_name,
-            status: status.trim().to_string(),
+            status: status.to_string(),
             title,
             command,
             in_current_turn: true,
         }
     }
 
+    fn is_success(status: &str) -> bool {
+        matches!(status, "ok" | "completed" | "succeeded" | "done")
+    }
+
+    pub fn succeeded(&self) -> bool {
+        Self::is_success(&self.status)
+    }
+
     pub fn running(&self) -> bool {
         self.status == "running"
+    }
+
+    pub fn glyph(&self) -> &'static str {
+        if self.running() {
+            "●"
+        } else if self.succeeded() {
+            "✓"
+        } else {
+            "–"
+        }
     }
 }
 
@@ -1440,6 +1473,34 @@ not json
     }
 
     #[test]
+    fn action_marks_must_not_credit_failed_or_incomplete_attempts() {
+        for status in [
+            "failed",
+            "cancelled",
+            "error",
+            "paused",
+            "unknown",
+            "",
+            "terminated",
+            "timed_out",
+        ] {
+            let item = ActionReceipt::from_files("a1", "bash", status, "{}");
+            assert!(!item.succeeded());
+            assert_ne!(item.glyph(), "✓");
+        }
+        let item = ActionReceipt::from_files(
+            "a1",
+            "bash",
+            "completed",
+            r#"{"exit_code":0,"presentation":{"exit_code":1}}"#,
+        );
+        assert_eq!(item.status, "failed");
+        assert_ne!(item.glyph(), "✓");
+        let done = ActionReceipt::from_files("a1", "read_file", "completed", "{}");
+        assert_eq!(done.glyph(), "✓");
+    }
+
+    #[test]
     fn action_title_falls_back_to_name() {
         let a = ActionReceipt::from_files("a1", "bash\n", "completed\n", r#"{"title":"ls -la"}"#);
         assert_eq!(a.title, "ls -la");
@@ -1590,7 +1651,7 @@ not json
             "a1",
             "bash",
             "completed",
-            r#"{"title":"git status -s"}"#,
+            r#"{"title":"Bash git status -s","presentation":{"form":"command","cmdline":"git status -s","exit_code":0}}"#,
         )];
         let branch = parse_branch_record(
             "cand-1",
