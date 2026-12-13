@@ -21,6 +21,7 @@ pub(crate) mod service_activation;
 pub(crate) mod sessions;
 mod supervisor;
 mod trust;
+mod work_catalog;
 
 pub use config::{InputShadowSelection, LlmClientFactory, ServiceManagerConfig};
 pub use packages::prepare_fileserver_launch_grant;
@@ -711,6 +712,12 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
         &connection_service.role_bindings(),
     );
     let local_entry = local_entry.context("Local Entry Boot Unit did not start")?;
+    if !ephemeral_rollout
+        && !process.ephemeral_context
+        && let Some(context) = &process.project_startup_context
+    {
+        work_catalog::mount(&local_entry, context.store.clone());
+    }
     let root_unit = manifest
         .get("root-agent")
         .cloned()

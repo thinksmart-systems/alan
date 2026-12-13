@@ -54,3 +54,18 @@ produced a completed input and a matching archived dispatch. The
 scripted provider received the additional task in each run. These
 checks cover input admitted before answering a request. A new write
 racing an already settled Process remains outside this evidence.
+
+### Project authority
+
+Use a private home, System Store and runtime directory. Bind two disposable
+directories with `alan project bind`. Start `alan host serve --cwd <A>
+--no-auto-mount`, submit a command to its concrete Root and close stdin.
+After clean shutdown a fresh Host in B with `--resume` refused A's default
+selector. Starting in A with that selector recovered the earlier message
+and action. No grants were restored by this test.
+
+A local GUI client attached over aP to a fresh Host bound to A. Opening
+`/mnt/work/catalog` returned no streams despite an existing stream in B.
+Creating and archiving a stream with `alan project streams` changed the
+next reads to idle and then archived. After unbinding A the next open
+returned `NoAccess`. The client used the existing Namespace preview path.
