@@ -300,6 +300,8 @@ async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syn
         .await
         .unwrap();
     assert_ne!(preview.patch_evidence_ref, second.patch_evidence_ref);
+    assert!(port.sync_back(&alloc, &preview).await.is_err());
+    assert!(!host_repo.join("new file.bin").exists());
     fs::write(wt_host_path.join("new file.bin"), binary).unwrap();
 
     // Primary Host repo remains untouched while child edits worktree.
@@ -308,10 +310,12 @@ async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syn
         "initial\n"
     );
 
-    // Concurrent Host edit causes fail-closed 3-way conflict abort without overwriting Host.
-    fs::write(host_repo.join("README.md"), "concurrent host edit\n").unwrap();
-    let conflicted = port
-        .sync_back(
+    assert!(
+        port.sync_back(&alloc, &preview).await.is_err(),
+        "superseded preview"
+    );
+    let preview = port
+        .collect_handoff(
             &alloc,
             "feature-a",
             Some("rollout://r1"),
@@ -319,6 +323,13 @@ async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syn
         )
         .await
         .unwrap();
+    port.register_grant("proj-rw", &host_repo, "/mnt/other");
+    assert!(port.sync_back(&alloc, &preview).await.is_err());
+    assert!(!host_repo.join("new file.bin").exists());
+    port.register_grant("proj-rw", &host_repo, "/mnt/proj");
+    // Concurrent Host edit causes fail-closed 3-way conflict abort without overwriting Host.
+    fs::write(host_repo.join("README.md"), "concurrent host edit\n").unwrap();
+    let conflicted = port.sync_back(&alloc, &preview).await.unwrap();
     assert_eq!(conflicted.sync_status, WorkspaceSyncStatus::ConflictAborted);
     assert_eq!(conflicted.conflicts.len(), 1);
     assert!(!host_repo.join("new file.bin").exists());
@@ -331,15 +342,7 @@ async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syn
 
     // Restore Host file to clean base -> sync_back succeeds cleanly.
     fs::write(host_repo.join("README.md"), "initial\n").unwrap();
-    let synced = port
-        .sync_back(
-            &alloc,
-            "feature-a",
-            Some("rollout://r1"),
-            "Implement feature A",
-        )
-        .await
-        .unwrap();
+    let synced = port.sync_back(&alloc, &preview).await.unwrap();
     assert_eq!(synced.sync_status, WorkspaceSyncStatus::SyncedBack);
     assert!(synced.conflicts.is_empty());
     assert_eq!(fs::read(host_repo.join("new file.bin")).unwrap(), binary);

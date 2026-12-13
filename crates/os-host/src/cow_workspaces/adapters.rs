@@ -625,24 +625,24 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
     async fn sync_back(
         &self,
         allocation: &IsolatedWorkspaceAllocation,
-        workstream_name: &str,
-        rollout_ref: Option<&str>,
-        why: &str,
+        approved: &WorkspaceMergeHandoff,
     ) -> Result<WorkspaceMergeHandoff> {
         let mut handoff = self
-            .describe_handoff(allocation, workstream_name, rollout_ref, why, true)
+            .describe_handoff(
+                allocation,
+                &approved.workstream_name,
+                approved.rollout_ref.as_deref(),
+                &approved.why,
+                true,
+            )
             .await?;
-        if handoff.changed_files.is_empty() {
-            handoff.sync_status = WorkspaceSyncStatus::SyncedBack;
-            return Ok(handoff);
-        }
-
+        anyhow::ensure!(&handoff == approved, "stale or mismatched handoff");
         let ws_ref = WorkspaceRef::parse(&allocation.workspace_ref)?;
         let provenance = build_single_line_provenance(
-            Some(workstream_name),
-            rollout_ref,
-            Some(why),
-            "Isolated M8.3 CoW workstream sync-back",
+            Some(&approved.workstream_name),
+            approved.rollout_ref.as_deref(),
+            Some(&approved.why),
+            "Isolated M8.3 CoW workstream delta",
         )
         .map_err(anyhow::Error::msg)?;
 

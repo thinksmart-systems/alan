@@ -547,8 +547,8 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
     assert_eq!(handoff.changed_files, vec!["src/lib.rs".to_string()]);
     assert!(handoff.patch_evidence_ref.is_some());
 
-    let synced = adapter
-        .sync_back(
+    let fresh = adapter
+        .collect_handoff(
             &alloc1,
             "ws-clean",
             Some("rollout-m83-1"),
@@ -556,6 +556,14 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
         )
         .await
         .unwrap();
+    assert_ne!(fresh.patch_evidence_ref, handoff.patch_evidence_ref);
+    assert!(adapter.sync_back(&alloc1, &handoff).await.is_err());
+    assert!(
+        !fs::read_to_string(canonical_repo.join("src/lib.rs"))
+            .unwrap()
+            .contains("77")
+    );
+    let synced = adapter.sync_back(&alloc1, &fresh).await.unwrap();
     assert_eq!(synced.sync_status, WorkspaceSyncStatus::SyncedBack);
     assert_eq!(
         fs::read_to_string(canonical_repo.join("src/lib.rs")).unwrap(),
@@ -607,8 +615,8 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
     )
     .unwrap();
 
-    let conflicted = adapter
-        .sync_back(
+    let preview = adapter
+        .collect_handoff(
             &alloc2,
             "ws-conflict",
             Some("rollout-m83-2"),
@@ -616,6 +624,7 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
         )
         .await
         .unwrap();
+    let conflicted = adapter.sync_back(&alloc2, &preview).await.unwrap();
     assert_eq!(conflicted.sync_status, WorkspaceSyncStatus::ConflictAborted);
     assert_eq!(conflicted.conflicts.len(), 1);
     assert_eq!(conflicted.conflicts[0].path, "src/lib.rs");
@@ -627,10 +636,7 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
 
     // Existing evidence does not confer authority after revocation.
     host_mount.revoke(&source_grant.id, "test").unwrap();
-    let err = adapter
-        .sync_back(&alloc2, "ws-conflict", None, "Retry")
-        .await
-        .unwrap_err();
+    let err = adapter.sync_back(&alloc2, &preview).await.unwrap_err();
     assert!(err.to_string().contains("source grant is not writable"));
     assert_eq!(
         fs::read_to_string(canonical_repo.join("src/lib.rs")).unwrap(),

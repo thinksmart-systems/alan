@@ -22,9 +22,10 @@ impl CowWorkspaceIsolationAdapter {
         let ws_ref_clone = ws_ref.clone();
         let provenance_clone = provenance.clone();
         let (diff, patch_evidence_ref) = tokio::task::spawn_blocking(move || {
-            let evidence = match manager.prepared_handoff(&ws_ref_clone) {
-                Some(e) if reuse => Some(e),
-                _ => manager.deliver(&ws_ref_clone, &provenance_clone, None, false)?,
+            let evidence = if reuse {
+                manager.prepared_handoff(&ws_ref_clone)
+            } else {
+                manager.deliver(&ws_ref_clone, &provenance_clone, None, false)?
             };
             Ok::<_, CowWorkspaceError>(match evidence {
                 Some(e) => (

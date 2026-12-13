@@ -103,15 +103,20 @@ async fn stale_handoff_is_refused_and_branch_status_is_read_only() {
         .unwrap();
     let original = branches.open(Fid(2), OpenMode::Read).await.unwrap();
     fs::write(record.tree_path.join("a"), "changed after review").unwrap();
-    assert!(manager.sync_back(id, &prov).is_err());
+    let old = manager.prepared_handoff(id).unwrap().patch_file_name;
+    assert!(manager.sync_expected(id, &prov, &old).is_err());
     let bytes = branches.read(Fid(2), 0, 4096).await.unwrap();
     let branch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(branch["delivery"], "recovery_required");
     assert!(!String::from_utf8_lossy(&bytes).contains(&*temp.path().to_string_lossy()));
     assert_ne!(branches.stat(Fid(2)).await.unwrap().qid, original);
     assert_eq!(fs::read(record.host_root.join("a")).unwrap(), b"old");
-    manager.deliver(id, &prov, None, false).unwrap();
-    manager.sync_back(id, &prov).unwrap();
+    let new = manager.prepare_handoff(id, &prov).unwrap();
+    assert!(manager.sync_expected(id, &prov, &old).is_err());
+    assert_eq!(fs::read(record.host_root.join("a")).unwrap(), b"old");
+    manager
+        .sync_expected(id, &prov, &new.patch_file_name)
+        .unwrap();
     let report = manager
         .inspect_sync(id, &record.host_root)
         .unwrap()
@@ -139,14 +144,22 @@ fn competing_publishers_cannot_both_replace_the_same_host_version() {
         .tree_path
         .clone();
     fs::write(second_tree.join("a"), "peer").unwrap();
+    let left_patch = manager
+        .prepare_handoff(&first.workspace_ref, &prov)
+        .unwrap()
+        .patch_file_name;
+    let right_patch = other
+        .prepare_handoff(&second, &prov)
+        .unwrap()
+        .patch_file_name;
     let barrier = std::sync::Barrier::new(2);
     let (left, right) = std::thread::scope(|scope| {
         let task = scope.spawn(|| {
             barrier.wait();
-            manager.sync_back(&first.workspace_ref, &prov)
+            manager.sync_expected(&first.workspace_ref, &prov, &left_patch)
         });
         barrier.wait();
-        let right = other.sync_back(&second, &prov);
+        let right = other.sync_expected(&second, &prov, &right_patch);
         (task.join().unwrap(), right)
     });
     let (winner, conflict) = match (left, right) {

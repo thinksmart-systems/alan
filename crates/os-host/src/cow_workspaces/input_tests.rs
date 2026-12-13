@@ -63,11 +63,12 @@ async fn nested_fork_delivers_inherited_and_local_edits_to_original_host() {
         manager
             .discard_workspace(&parent.workspace_ref, None, "test")
             .unwrap();
+        let prov = IntentProvenance::new("work", "rollout", "apply").unwrap();
+        let preview = manager
+            .prepare_handoff(&child.workspace_ref, &prov)
+            .unwrap();
         manager
-            .sync_back(
-                &child.workspace_ref,
-                &IntentProvenance::new("work", "rollout", "apply").unwrap(),
-            )
+            .sync_expected(&child.workspace_ref, &prov, &preview.patch_file_name)
             .unwrap();
         assert_eq!(fs::read(host.join("file")).unwrap(), b"parent");
         assert_eq!(fs::read(host.join("new")).unwrap(), b"child");
