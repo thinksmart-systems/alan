@@ -202,12 +202,22 @@ fn env_opt_out_and_socket_overrides_are_respected() {
 #[test]
 fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
     with_core_bridge(|registry, store| {
+        let receipt = Some(("private delivery error".to_string(), false));
+        store.toast.set(receipt.clone());
         // 1. Snapshot over Channel B contains ONLY alan.session.focus + 9 alan.viewport.*
         let snap_resp = dispatch_viewport_ipc_request(
             registry,
             &IpcRequest::new("s1", "snapshot", json!({ "includeOffPage": true })),
         );
         assert!(snap_resp.ok);
+        assert!(
+            !snap_resp
+                .result
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("private delivery error")
+        );
         let snap: SnapshotResult = serde_json::from_value(snap_resp.result.unwrap()).unwrap();
         assert_eq!(snap.components.len(), 10);
         for comp in &snap.components {
@@ -257,10 +267,28 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
         assert!(vp_draft.ok);
         assert_eq!(vp_draft.result.unwrap()["ok"], json!(true));
         assert_eq!(store.draft.get_untracked(), "draft only");
+        assert_eq!(store.toast.get_untracked(), receipt);
         assert_eq!(
-            store.toast.get_untracked(),
-            Some(("Hint received".to_string(), true))
+            store.viewport_notice.get_untracked().as_deref(),
+            Some("Hint received")
         );
+        for value in [
+            json!({"message":"Delivered","ok":true}),
+            json!("x".repeat(257)),
+            json!("bad\nline"),
+        ] {
+            let denied = apply_ap_viewport_hint(registry, ids::VIEWPORT_NOTICE, value);
+            assert_ne!(denied.result.unwrap_or_default()["ok"], true);
+            assert_eq!(store.toast.get_untracked(), receipt);
+            assert_eq!(
+                store.viewport_notice.get_untracked().as_deref(),
+                Some("Hint received")
+            );
+        }
+        let clear = apply_ap_viewport_hint(registry, ids::VIEWPORT_NOTICE, json!(""));
+        assert_eq!(clear.result.unwrap()["ok"], true);
+        assert!(store.viewport_notice.get_untracked().is_none());
+        assert_eq!(store.toast.get_untracked(), receipt);
 
         // 4. Negative security tests: Channel B MUST deny all non-viewport & read-only controls
         let full_snap = registry.snapshot(&AgentSnapshotOptions {

@@ -480,6 +480,7 @@ pub struct Store {
     yield_selection: Signal<Option<String>>,
     pub yield_inspect_open: Signal<bool>,
     pub toast: Signal<Option<(String, bool)>>,
+    pub viewport_notice: Signal<Option<String>>,
     /// Progressive disclosure: Action receipts and request evidence.
     pub actions_open: Signal<bool>,
     pub details_open: Signal<Option<String>>,
@@ -590,6 +591,7 @@ impl Store {
             yield_selection: signal(None),
             yield_inspect_open: signal(false),
             toast: signal(None),
+            viewport_notice: signal(None),
             actions_open: signal(false),
             details_open: signal(None),
             theme: signal(ThemeMode::System),

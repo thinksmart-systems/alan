@@ -252,11 +252,22 @@ pub fn App() -> impl IntoElement {
     shortcuts(store);
     let _agent_registry = agent_bridge::install_agent_bridge(store);
     control_ipc::start_control_servers(store);
-    // Receipts fade; they are acknowledgements, not history.
+    // A previous timer must never clear a more recent, different receipt.
     effect(move || {
-        if store.toast.get().is_some() {
+        if let Some(receipt) = store.toast.get() {
             drop(set_timeout(std::time::Duration::from_secs(4), move || {
-                store.toast.set(None)
+                if store.toast.get_untracked().as_ref() == Some(&receipt) {
+                    store.toast.set(None);
+                }
+            }));
+        }
+    });
+    effect(move || {
+        if let Some(hint) = store.viewport_notice.get() {
+            drop(set_timeout(std::time::Duration::from_secs(4), move || {
+                if store.viewport_notice.get_untracked().as_ref() == Some(&hint) {
+                    store.viewport_notice.set(None);
+                }
             }));
         }
     });

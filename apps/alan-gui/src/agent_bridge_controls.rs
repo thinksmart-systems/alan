@@ -398,36 +398,40 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
             .controlled_keys(["value"])
             .state_fn(move || {
                 let mut map = base_state(ids::VIEWPORT_NOTICE);
-                let msg = untracked(|| store.toast.try_get())
+                let msg = untracked(|| store.viewport_notice.try_get())
                     .flatten()
-                    .map(|(m, _)| m)
                     .unwrap_or_default();
                 map.insert("value".into(), Value::String(msg));
                 map
             })
             .action_with_context("setValue", move |ctx, args| {
-                let (message, ok) = match args.first() {
-                    Some(Value::String(s)) => (s.clone(), true),
-                    Some(Value::Object(obj)) => (
-                        obj.get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                        obj.get("ok").and_then(Value::as_bool).unwrap_or(true),
-                    ),
-                    _ => return ActionOutcome::Error("expected notice string or object".into()),
+                // A presentation hint has no authority to read, replace or
+                // acknowledge the outcome of an operation.
+                let message = match args.first() {
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(Value::Object(obj))
+                        if obj.len() == 1 && obj.get("message").is_some_and(Value::is_string) =>
+                    {
+                        obj["message"].as_str().unwrap_or_default()
+                    }
+                    _ => {
+                        return ActionOutcome::Error(
+                            "Expected notice text without outcome fields".into(),
+                        );
+                    }
                 };
-                let prev = untracked(|| store.toast.try_get())
+                if message.chars().any(char::is_control) || message.chars().count() > 256 {
+                    return ActionOutcome::Error(
+                        "Expected a single-line notice up to 256 characters".into(),
+                    );
+                }
+                let prev = untracked(|| store.viewport_notice.try_get())
                     .flatten()
-                    .map(|(m, _)| m)
                     .unwrap_or_default();
-                let next_val = if message.trim().is_empty() {
-                    store.toast.set(None);
-                    String::new()
-                } else {
-                    store.toast.set(Some((message.clone(), ok)));
-                    message
-                };
+                let next_val = message.trim().to_owned();
+                store
+                    .viewport_notice
+                    .set((!next_val.is_empty()).then(|| next_val.clone()));
                 emit_change_if_diff(ctx, "value", json!(prev), json!(next_val));
                 ActionOutcome::Ok
             }),

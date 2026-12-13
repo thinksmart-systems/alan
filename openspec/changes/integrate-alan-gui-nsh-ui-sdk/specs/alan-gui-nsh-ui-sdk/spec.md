@@ -78,3 +78,8 @@ The registry SHALL distinguish tile identity, view kind and current scoped resou
 #### Scenario: Confirmation outlives its target
 - **WHEN** trusted UI automation presents a confirmation after the boot, target, action arguments or request identity changed
 - **THEN** reject the stale action without falling back to current focus
+
+#### Scenario: An operation receipt and a viewport hint coexist
+- **WHEN** a caller reads, posts or clears a viewport notice while an operation receipt is present
+- **THEN** expose only the separate hint value and retain the operation receipt with display priority
+- **AND** label hints by source, reject outcome fields and never treat a hint as delivery evidence

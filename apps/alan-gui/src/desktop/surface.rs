@@ -168,18 +168,30 @@ pub(crate) fn bar(store: Store) -> View {
         )
         .child(view().flex_1().h_full().window_drag(true))
         .child(when(
-            move || store.toast.get().is_some(),
+            move || store.toast.get().is_some() || store.viewport_notice.get().is_some(),
             move || {
                 view().max_w(px(292.)).child(
-                    small(move || store.toast.get().map(|(m, _)| m).unwrap_or_default())
-                        .text_color(move || {
-                            if store.toast.get().is_some_and(|(_, ok)| !ok) {
-                                ink::danger()
-                            } else {
-                                ink::muted()
-                            }
-                        })
-                        .truncate(),
+                    small(move || {
+                        store
+                            .toast
+                            .get()
+                            .map(|(m, _)| m)
+                            .or_else(|| {
+                                store
+                                    .viewport_notice
+                                    .get()
+                                    .map(|hint| format!("Viewport hint · {hint}"))
+                            })
+                            .unwrap_or_default()
+                    })
+                    .text_color(move || {
+                        if store.toast.get().is_some_and(|(_, ok)| !ok) {
+                            ink::danger()
+                        } else {
+                            ink::muted()
+                        }
+                    })
+                    .truncate(),
                 )
             },
         ))
