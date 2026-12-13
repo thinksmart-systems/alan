@@ -754,13 +754,72 @@ impl Session {
             .await
     }
 
-    pub async fn rollback(&self, agent: &str, turns: usize) -> Result<()> {
-        ensure!(turns > 0, "rollback requires at least 1 turn");
-        self.write(
-            &format!("{agent}/machine/ctl"),
-            format!("rollback {turns}").as_bytes(),
-        )
+    pub async fn rollback(&self, agent: &str, turns: usize, tape_hash: u64) -> Result<()> {
+        ensure!(
+            (1..=u32::MAX as usize).contains(&turns),
+            "Invalid rollback count"
+        );
+        // Read the checkpoint first. A later append either changes the reviewed bytes
+        // or invalidates the checkpoint under the engine's exclusive writer lease.
+        let root = self
+            .shell
+            .cat(&format!("{agent}/machine/checkpoints/current"))
+            .await
+            .map_err(|e| anyhow!("Cannot read current Tape checkpoint ({e:?})"))?;
+        let checkpoint = std::str::from_utf8(&root)?.trim();
+        ensure!(
+            checkpoint
+                .strip_prefix("sha256:")
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+            "Invalid Tape checkpoint"
+        );
+        let current = self
+            .shell
+            .cat(&format!("{agent}/machine/tape"))
+            .await
+            .map_err(|e| anyhow!("Cannot verify rollback target ({e:?})"))?;
+        ensure!(
+            crate::model::content_hash(&current) == tape_hash,
+            "Tape changed before rollback. Review the current checkpoint."
+        );
+
+        let id = fresh_uuid_v4();
+        let command = format!("rollback-if-current {checkpoint} {turns}");
+        let envelope = serde_json::json!({"id": id, "command": command});
+        let unknown = "Rollback unconfirmed. Check the Tape before trying again.";
+        tokio::time::timeout(Duration::from_secs(3), async {
+            self.write(
+                &format!("{agent}/machine/ctl"),
+                format!("ctl-v1 {envelope}").as_bytes(),
+            )
+            .await
+            .context(unknown)?;
+            let events = format!("{agent}/machine/ui/events");
+            loop {
+                let bytes = self
+                    .shell
+                    .cat(&events)
+                    .await
+                    .map_err(|_| anyhow!(unknown))?;
+                for line in bytes.rsplit(|b| *b == b'\n') {
+                    if let Ok(alan_agent_protocol::UiEvent::ControlResult {
+                        id: result_id,
+                        command: result_command,
+                        ok,
+                        detail,
+                    }) = serde_json::from_slice(line)
+                        && result_id == id
+                        && result_command == command
+                    {
+                        ensure!(ok, "{}", detail.as_deref().unwrap_or("Rollback rejected"));
+                        return Ok(());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
         .await
+        .context(unknown)?
     }
 
     async fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
