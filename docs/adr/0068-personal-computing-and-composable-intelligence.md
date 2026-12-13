@@ -64,17 +64,17 @@ Use these phase numbers in place of earlier local desktop numbering. Deliver
 each slice through its owners and clients with positive, denied, stale and
 recovery cases. Keep the existing personal daily-use qualification gates.
 
-| Phase | OpenSpec owner or planned change ID | Observable exit condition |
+| Phase | OpenSpec owner | Observable exit condition |
 |---|---|---|
 | 0 | Architecture alignment | Decision conflicts resolved and obligations assigned |
-| 1 | `add-file-tree-native-alan-gui`, `refine-alan-gui-workbench-ux`, `polish-alan-gui-pro-workbench`, `integrate-alan-gui-nsh-ui-sdk` | Correct targets, truthful evidence and safe exit across boots |
-| 2 | `connect-workstream-continuity` | Follow one job from New through delivery, wait, recovery or fork |
-| 3 | `add-personal-environment` | Return to work across domains without copying grants |
-| 4 | `add-namespace-plumbing` | Open the same scoped resource from multiple clients |
-| 5 | `compose-intelligence-capabilities` | Bounded advice with deterministic fallback and auditable cost |
+| 1 | [`add-file-tree-native-alan-gui`](../../openspec/changes/add-file-tree-native-alan-gui/proposal.md), [`refine-alan-gui-workbench-ux`](../../openspec/changes/refine-alan-gui-workbench-ux/proposal.md), [`polish-alan-gui-pro-workbench`](../../openspec/changes/polish-alan-gui-pro-workbench/proposal.md), [`integrate-alan-gui-nsh-ui-sdk`](../../openspec/changes/integrate-alan-gui-nsh-ui-sdk/proposal.md) | Correct targets, truthful evidence and safe exit across boots |
+| 2 | [`connect-workstream-continuity`](../../openspec/changes/connect-workstream-continuity/proposal.md) | Follow one job from New through delivery, wait, recovery or fork |
+| 3 | [`add-personal-environment`](../../openspec/changes/add-personal-environment/proposal.md) | Return to work across domains without copying grants |
+| 4 | [`add-namespace-plumbing`](../../openspec/changes/add-namespace-plumbing/proposal.md) | Open the same scoped resource from multiple clients |
+| 5 | [`compose-intelligence-capabilities`](../../openspec/changes/compose-intelligence-capabilities/proposal.md) | Bounded advice with deterministic fallback and auditable cost |
 | 6 | `add-mcp2fs-and-metrics-fileserver` | Discover only visible tools and correlate effects and usage |
-| 7 | `add-container-execution-arena` | Demonstrate actual isolation or refuse launch |
-| 8 | `add-nsh-live-apps-runtime` | Verify, run, inspect and promote a scoped app |
+| 7 | [`add-container-execution-arena`](../../openspec/changes/add-container-execution-arena/proposal.md) | Demonstrate actual isolation or refuse launch |
+| 8 | [`add-nsh-live-apps-runtime`](../../openspec/changes/add-nsh-live-apps-runtime/proposal.md) | Verify, run, inspect and promote a scoped app |
 
 The continuous tiled desktop already precedes the guest runtime. Phase 8 owns
 its window contract. Earlier phases build on that baseline. Fusion and guest
