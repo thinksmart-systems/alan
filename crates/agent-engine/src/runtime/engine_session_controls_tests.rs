@@ -302,34 +302,49 @@ async fn exercise_machine_rollback(guarded: bool) {
     let updated = shell.cat(current).await.unwrap();
     assert_ne!(updated, checkpoint.as_bytes());
     if guarded {
-        let retry = format!(
-            "ctl-v1 {}",
-            serde_json::json!({"id":"stale","command":command})
-        );
-        shell
-            .write("/agent/2/machine/ctl", retry.as_bytes())
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let bytes = shell.cat("/agent/2/machine/ui/events").await.unwrap();
-                for line in bytes.split(|b| *b == b'\n') {
-                    if let Ok(alan_agent_protocol::UiEvent::ControlResult {
-                        id, ok, detail, ..
-                    }) = serde_json::from_slice(line)
-                        && id == "stale"
-                    {
-                        assert!(!ok);
-                        assert!(detail.unwrap().contains("Tape changed"));
-                        return;
+        // Only one turn remains. Neither a stale checkpoint nor an excessive
+        // depth against the new checkpoint may cause a partial rollback.
+        let current_checkpoint = std::str::from_utf8(&updated).unwrap().trim();
+        for (request, command, reason) in [
+            ("stale", command, "Tape changed"),
+            (
+                "too-deep",
+                format!("rollback-if-current {current_checkpoint} 2"),
+                "no longer available",
+            ),
+        ] {
+            let retry = format!(
+                "ctl-v1 {}",
+                serde_json::json!({"id":request,"command":command})
+            );
+            shell
+                .write("/agent/2/machine/ctl", retry.as_bytes())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let bytes = shell.cat("/agent/2/machine/ui/events").await.unwrap();
+                    for line in bytes.split(|b| *b == b'\n') {
+                        if let Ok(alan_agent_protocol::UiEvent::ControlResult {
+                            id,
+                            ok,
+                            detail,
+                            ..
+                        }) = serde_json::from_slice(line)
+                            && id == request
+                        {
+                            assert!(!ok);
+                            assert!(detail.unwrap().contains(reason));
+                            return;
+                        }
                     }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        })
-        .await
-        .expect("missing rejection for stale checkpoint");
-        assert_eq!(shell.cat(current).await.unwrap(), updated);
+            })
+            .await
+            .expect("missing rejection for invalid rollback");
+            assert_eq!(shell.cat(current).await.unwrap(), updated);
+        }
     }
     submit_text(&runtime.handle, "turn after rollback").await;
     tokio::time::timeout(Duration::from_secs(5), async {
