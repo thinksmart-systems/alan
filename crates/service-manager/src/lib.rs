@@ -18,6 +18,7 @@ pub mod githubfs;
 mod host_mount;
 mod local_entry;
 pub mod manpages;
+pub mod mcpfs;
 mod package;
 mod process_launch;
 mod process_runner;
