@@ -12,10 +12,9 @@ use std::{
     time::SystemTime,
 };
 
-use alan_agent_engine::HistoryCoverage;
 use alan_agent_engine::{
-    AgentMachineMeta, AgentRuntimeStoreBindings, EffectStatus, MessageRecord, RolloutItem,
-    RolloutMessageRole, redact_secret_tokens,
+    AgentMachineMeta, AgentRuntimeStoreBindings, EffectStatus, HistoryCoverage, MessageRecord,
+    RolloutItem, RolloutMessageRole, redact_secret_tokens,
 };
 use alan_ap::ErrorCode;
 use anyhow::{Context, Result, bail, ensure};
@@ -248,10 +247,8 @@ pub(crate) fn discover_rollout_history(
             continue;
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            catalog.diagnostics.push(HistoryDiscoveryDiagnostic {
-                file_name: name,
-                message: "ignored symlink or non-regular entry in rollout store".to_string(),
-            });
+            // Non-files have no trustworthy project provenance.
+            catalog.coverage = HistoryCoverage::Partial;
             continue;
         }
         if !name.ends_with(".jsonl") || !is_safe_leaf_filename(&name) {
@@ -280,14 +277,19 @@ pub(crate) fn discover_rollout_history(
             mtime,
             project_index.entries.get(&file_name),
         );
-        catalog.diagnostics.extend(parsed.diagnostics);
         let Some(entry) = parsed.entry else {
+            catalog.coverage = HistoryCoverage::Partial;
             continue;
         };
         if !entry_matches_scope(&entry, scope) {
             catalog.excluded_cross_project_count += 1;
             continue;
         }
+        // A diagnostic includes the filename. Apply the same boundary as the entry.
+        let remaining = MAX_DISCOVERY_FILES.saturating_sub(catalog.diagnostics.len());
+        catalog
+            .diagnostics
+            .extend(parsed.diagnostics.into_iter().take(remaining));
         if !seen_ids.insert(entry.rollout_id.clone()) {
             catalog.coverage = HistoryCoverage::Partial;
             continue;

@@ -137,7 +137,7 @@ fn discovery_enforces_strict_cross_project_isolation_and_ignores_symlinks() {
     fs::write(
         &repo_b_file,
         format!(
-            "{}\n{}\n",
+            "{}\n{}\ntorn\n",
             meta_line("roll-b", "/mnt/project", "2026-11-18T10:00:00Z"),
             user_line("Beta private plan", "2026-11-18T10:01:00Z")
         ),
@@ -172,6 +172,15 @@ fn discovery_enforces_strict_cross_project_isolation_and_ignores_symlinks() {
     assert_eq!(catalog_a.entries.len(), 1);
     assert_eq!(catalog_a.entries[0].rollout_id, "roll-a");
     assert_eq!(catalog_a.excluded_cross_project_count, 1);
+    assert!(
+        catalog_a.diagnostics.is_empty(),
+        "{:?}",
+        catalog_a.diagnostics
+    );
+    let catalog_b = discover_rollout_history(&stores, &scope_b, None, None, 10);
+    assert_eq!(catalog_b.diagnostics.len(), 1);
+    assert_eq!(catalog_b.diagnostics[0].file_name, "b.jsonl");
+    assert_eq!(catalog_b.coverage, HistoryCoverage::Partial);
 
     let err = resolve_authorized_rollout_file(&stores, &scope_a, "roll-b").unwrap_err();
     assert!(err.to_string().contains("another project"));
