@@ -36,6 +36,8 @@ pub(in crate::file_backed) struct RolloutHistoryCatalogView {
 /// One discoverable retained rollout within the active project boundary.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(in crate::file_backed) struct RolloutHistoryItem {
+    #[serde(default)]
+    pub live: Option<bool>,
     pub rollout_id: String,
     #[serde(default)]
     pub file_name: Option<String>,
@@ -174,6 +176,10 @@ impl ResumePicker {
             return catalog
                 .entries
                 .get(entry_idx)
+                .filter(|entry| {
+                    entry.live == Some(false)
+                        && catalog.current_rollout_id.as_ref() != Some(&entry.rollout_id)
+                })
                 .map(|entry| Some(entry.rollout_id.clone()));
         }
         if self.selected == self.filtered.len() {
@@ -266,7 +272,12 @@ impl FileBackedApp {
                 self.resume_picker.recompute_filter();
             }
             KeyCode::Enter => {
-                let target = self.resume_picker.selected_target()?;
+                let Some(target) = self.resume_picker.selected_target() else {
+                    if !self.resume_picker.loading {
+                        self.notice = Some("Cannot resume live or unverified history. Focus the owner or reload /resume.".into());
+                    }
+                    return None;
+                };
                 self.resume_picker.close();
                 self.notice = Some(match target.as_deref() {
                     Some(id) => format!("Switching Root Agent to rollout {id}…").into(),
@@ -456,7 +467,11 @@ pub(in crate::file_backed) fn render_lines(
             let current_tag = if catalog.current_rollout_id.as_deref() == Some(&entry.rollout_id) {
                 " · active"
             } else {
-                ""
+                match entry.live {
+                    Some(true) => " · live elsewhere",
+                    None => " · owner unknown",
+                    Some(false) => "",
+                }
             };
             let project = entry
                 .project_label
@@ -624,6 +639,7 @@ mod tests {
             excluded_cross_project_count: 2,
             entries: vec![
                 RolloutHistoryItem {
+                    live: Some(false),
                     rollout_id: "rollout-2".to_string(),
                     file_name: Some("rollout-2.jsonl".to_string()),
                     updated_at: "2026-11-19T09:00:00Z".to_string(),
@@ -638,6 +654,7 @@ mod tests {
                     corrupt_lines: 0,
                 },
                 RolloutHistoryItem {
+                    live: Some(false),
                     rollout_id: "rollout-1".to_string(),
                     file_name: Some("rollout-1.jsonl".to_string()),
                     updated_at: "2026-11-18T18:00:00Z".to_string(),
@@ -711,6 +728,24 @@ mod tests {
         });
         assert!(app.handle_key(KeyEvent::from(KeyCode::Esc)).is_none());
         assert!(!app.resume_picker.active);
+    }
+
+    #[test]
+    fn live_or_unverified_rows_stay_visible_without_switching_root() {
+        for live in [Some(true), None] {
+            let mut catalog = sample_catalog();
+            catalog.entries[1].live = live;
+            let mut app = FileBackedApp::new("/agent/root".into());
+            app.handle_command("/resume auth");
+            app.dispatch(FileBackedEvent::HistoryCatalogLoaded {
+                generation: app.resume_picker.generation,
+                result: Ok(catalog),
+            });
+            assert_eq!(app.resume_picker.filtered, vec![1]);
+            assert_eq!(app.resume_picker.selected_target(), None);
+            assert!(app.handle_key(KeyEvent::from(KeyCode::Enter)).is_none());
+            assert!(app.resume_picker.active);
+        }
     }
 
     #[test]

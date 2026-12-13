@@ -11,3 +11,17 @@ Separate dialogue rollback, fork, previewed file restore and explicit external c
 ## Migration
 
 Keep old history readable with explicit missing fields. Disable operations lacking identity or provenance. No GUI database or transcript copy.
+
+## Rollout writer ownership
+
+On Unix the recorder exclusively locks the newly created file until its
+writer drains. The history reader uses a nonblocking shared lock on the
+file it is reading. A live recorder can still be inspected. Ownership
+errors yield an unknown observation. Clients must withhold continuation
+for live or unknown rows. The Host checks again when resolving a request
+and when loading the selected path, including the default selector.
+
+This is a cooperative writer protocol. It cannot identify an older Host
+that never took a lock. A reader talking to an older catalog treats an
+absent field as unknown. Do not equate an available recorder with authority
+over the corresponding work, mounted files or effects.

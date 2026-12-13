@@ -496,3 +496,34 @@ async fn test_load_history_file_not_found() {
     let result = RolloutRecorder::load_history(&file_path).await;
     assert!(result.is_err());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recorder_owns_its_history_until_the_final_writer_drains() {
+    let dir = TempDir::new().unwrap();
+    let recorder = RolloutRecorder::new_in_dir("/proc/8", "model", dir.path())
+        .await
+        .unwrap();
+    let observer = std::fs::File::open(recorder.path()).unwrap();
+    let retained = recorder.clone();
+    drop(recorder);
+    assert!(matches!(
+        observer.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    assert!(
+        !RolloutRecorder::load_history(retained.path())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(retained);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while let Err(std::fs::TryLockError::WouldBlock) = observer.try_lock_shared() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    observer.unlock().unwrap();
+}

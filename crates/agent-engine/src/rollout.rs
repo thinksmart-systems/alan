@@ -342,13 +342,19 @@ impl RolloutRecorder {
         cwd: Option<&std::path::Path>,
         reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
     ) -> anyhow::Result<Self> {
-        // Create the file
+        // A recorder owns its unique file until the writer finishes draining.
+        // Another Host can observe this even when both Roots have the same PID.
         let file = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .open(&rollout_path)
             .await?;
+        #[cfg(unix)]
+        let file = {
+            let file = file.into_std().await;
+            file.try_lock()?;
+            fs::File::from_std(file)
+        };
 
         let (tx, rx) = mpsc::unbounded_channel::<RolloutCmd>();
         let _path = rollout_path.clone();

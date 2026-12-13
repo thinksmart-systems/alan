@@ -23,6 +23,7 @@ pub struct Catalog {
 }
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 struct Entry {
+    live: Option<bool>,
     rollout_id: String,
     goal_snippet: String,
     updated_at: String,
@@ -47,8 +48,13 @@ impl Entry {
         } else {
             "turns"
         };
+        let owner = match self.live {
+            Some(true) => "Live elsewhere · ",
+            None => "Owner unknown · ",
+            Some(false) => "",
+        };
         format!(
-            "{date}    {} {unit}    {}",
+            "{owner}{date}    {} {unit}    {}",
             self.turn_count, self.last_status
         )
     }
@@ -84,7 +90,9 @@ impl Catalog {
                 .as_deref()
                 .is_some_and(|fp| fp.starts_with("bound-"))
             && self.entries.iter().any(|e| {
-                e.rollout_id == id && e.project_fingerprint == self.active_project_fingerprint
+                e.live == Some(false)
+                    && e.rollout_id == id
+                    && e.project_fingerprint == self.active_project_fingerprint
             })
     }
 }
@@ -478,7 +486,15 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
                         .text_color(ink::wait()),
                     );
                 }
-                if available {
+                if e.live == Some(true) {
+                    v.child(small(
+                        "This session is still live. Use Quick Open to find its Agent.",
+                    ))
+                } else if e.live.is_none() {
+                    v.child(small(
+                        "Cannot verify the owner. Refresh history before continuing.",
+                    ))
+                } else if available {
                     v.child(small(
                         "The current Agent stays open. Additional mounts are not forwarded.",
                     ))
@@ -519,6 +535,11 @@ mod tests {
             ..Default::default()
         };
         assert!(c.entries[0].matches("tape 12-08 OLD"));
+        assert!(!c.resumable("old"));
+        c.entries[0].live = Some(true);
+        assert!(c.entries[0].summary().contains("Live elsewhere"));
+        assert!(!c.resumable("old"));
+        c.entries[0].live = Some(false);
         assert!(c.resumable("old"));
         let legacy: Catalog = serde_json::from_str(r#"{"entries":[]}"#).unwrap();
         assert_eq!(legacy.coverage, HistoryCoverage::Unknown);
