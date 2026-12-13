@@ -35,6 +35,7 @@ mod history_discovery;
 mod pause_answer;
 mod pause_record;
 mod process_cleanup;
+mod project_work;
 mod resume_content;
 #[path = "agent_runtime/root_recovery.rs"]
 mod root_recovery;
@@ -56,6 +57,7 @@ pub(crate) use template::{RootAgentProcess, RootAgentTemplate};
 const AGENT_EXECUTABLE: &str = "/bin/alan-agent";
 
 pub(crate) struct AgentRuntimeService {
+    boot_id: uuid::Uuid,
     procfs: alan_kernel::ProcFs,
     agent_root: Arc<alan_agentfs::AgentRootFs>,
     host_mount: Arc<HostMountService>,
@@ -96,6 +98,7 @@ struct AgentLaunch {
 
 impl AgentRuntimeService {
     pub(crate) fn new(
+        boot_id: uuid::Uuid,
         procfs: alan_kernel::ProcFs,
         agent_root: Arc<alan_agentfs::AgentRootFs>,
         host_mount: Arc<HostMountService>,
@@ -103,6 +106,7 @@ impl AgentRuntimeService {
         tool_runner: ToolProcessRunner,
     ) -> Arc<Self> {
         Arc::new(Self {
+            boot_id,
             procfs,
             agent_root,
             host_mount,
@@ -120,39 +124,6 @@ impl AgentRuntimeService {
             service_activation: std::sync::OnceLock::new(),
             workspace_isolation_port: std::sync::OnceLock::new(),
         })
-    }
-
-    /// Keep a Root's registry paired with its own launch binding. A different
-    /// session under the same boot may lack that binding.
-    pub(crate) fn project_workstreams(
-        &self,
-        store: &alan_agent_engine::ProjectWorkstreamStoreRef,
-    ) -> Vec<(u64, alan_agent_engine::AsyncWorkstreamInfo)> {
-        let mut roots: Vec<_> = self
-            .process_templates
-            .lock()
-            .expect("process templates mutex poisoned")
-            .iter()
-            .filter(|(_, t)| {
-                !t.ephemeral_rollout
-                    && !t.process.ephemeral_context
-                    && t.process
-                        .project_startup_context
-                        .as_ref()
-                        .is_some_and(|c| c.store == *store)
-            })
-            .map(|(&pid, _)| pid)
-            .collect();
-        roots.sort_unstable();
-        let handles = self
-            .root_runtime_handles
-            .lock()
-            .expect("Root runtime handles mutex poisoned");
-        roots
-            .into_iter()
-            .filter_map(|pid| Some((pid, handles.get(&pid)?.active_workstreams())))
-            .flat_map(|(pid, entries)| entries.into_iter().map(move |entry| (pid, entry)))
-            .collect()
     }
 
     fn process_runner(self: &Arc<Self>) -> Arc<SystemProcessRunner> {
@@ -538,6 +509,12 @@ impl AgentRuntimeService {
         ))
         .with_namespace_cwd(&launch.template.launch_context.cwd)
         .with_tool_process_context(pid.0, self.tool_runner.clone());
+        if launch.is_primary_root
+            && !launch.template.ephemeral_rollout
+            && !launch.template.process.ephemeral_context
+        {
+            environment = environment.with_primary_boot(self.boot_id);
+        }
         if role_generation {
             environment = environment.with_default_generation_role();
         }

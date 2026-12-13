@@ -38,7 +38,7 @@ pub(super) fn mount(
     local_entry.mount_service(
         "/mnt/work",
         InProcessTransport::new(Arc::new(fs)),
-        Access::ReadOnly,
+        Access::ReadWrite,
     );
 }
 
@@ -54,6 +54,7 @@ struct Catalog {
     #[serde(flatten)]
     ledger: alan_agent_engine::ProjectLedger,
     boot_id: Uuid,
+    root_pid: Option<u64>,
     active: Vec<ActiveChild>,
     leases: BTreeMap<String, StreamLeaseObservation>,
 }
@@ -102,10 +103,13 @@ impl WorkCatalog {
 #[async_trait::async_trait]
 impl FlatFileService for WorkCatalog {
     fn files(&self) -> &'static [(&'static str, bool)] {
-        &[("catalog", false)]
+        &[("catalog", false), ("new", true)]
     }
 
     async fn read(&self, name: &str) -> Result<Vec<u8>, ErrorCode> {
+        if name == "new" {
+            return Ok(b"New Agent v1: submit a read-only child request to this project Root. Check submission ID and dispatch receipt.\n".to_vec());
+        }
         if name != "catalog" {
             return Err(ErrorCode::NotFound);
         }
@@ -116,15 +120,57 @@ impl FlatFileService for WorkCatalog {
         serde_json::to_vec(&Catalog {
             ledger,
             boot_id: self.boot_id,
+            root_pid: self
+                .runtime
+                .upgrade()
+                .and_then(|runtime| runtime.project_root(&self.store).map(|(pid, _)| pid)),
             active: self.active()?,
             leases,
         })
         .map_err(|_| ErrorCode::Io)
     }
 
-    async fn commit(&self, _: &str, _: &[u8]) -> Result<(), ErrorCode> {
-        Err(ErrorCode::NoAccess)
+    fn max_write_bytes(&self) -> usize {
+        16 * 1024
     }
+
+    async fn commit(&self, name: &str, bytes: &[u8]) -> Result<(), ErrorCode> {
+        if name != "new" {
+            return Err(ErrorCode::NoAccess);
+        }
+        let request: alan_agent_engine::NewAgentRequest =
+            serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
+        if request.boot_id != self.boot_id || request.project_key != self.store.project_key {
+            return Err(ErrorCode::NoAccess);
+        }
+        let root = request.root_pid;
+        let input = request
+            .into_submission()
+            .map_err(|_| ErrorCode::BadRequest)?;
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || verify_binding(&store))
+            .await
+            .map_err(|_| ErrorCode::Io)??;
+        let runtime = self.runtime.upgrade().ok_or(ErrorCode::Io)?;
+        let (_, handle) = runtime
+            .project_root(&self.store)
+            .filter(|(pid, _)| *pid == root)
+            .ok_or(ErrorCode::NoAccess)?;
+        handle.submission_tx.try_send(input).map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => ErrorCode::RateLimited,
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => ErrorCode::Io,
+        })
+    }
+}
+
+fn verify_binding(store: &ProjectWorkstreamStoreRef) -> Result<(), ErrorCode> {
+    let binding = load_project_binding(&store.projects_root, &store.project_key)
+        .map_err(|_| ErrorCode::Io)?
+        .ok_or(ErrorCode::NoAccess)?;
+    if binding.version != PROJECT_BINDING_VERSION || binding.grant_ref != store.grant_ref {
+        return Err(ErrorCode::NoAccess);
+    }
+    Ok(())
 }
 
 fn snapshot(
@@ -136,12 +182,7 @@ fn snapshot(
     ),
     ErrorCode,
 > {
-    let binding = load_project_binding(&store.projects_root, &store.project_key)
-        .map_err(|_| ErrorCode::Io)?
-        .ok_or(ErrorCode::NoAccess)?;
-    if binding.version != PROJECT_BINDING_VERSION || binding.grant_ref != store.grant_ref {
-        return Err(ErrorCode::NoAccess);
-    }
+    verify_binding(store)?;
     let mut ledger =
         load_project_ledger(&store.projects_root, &store.project_key).map_err(|_| ErrorCode::Io)?;
     if ledger.version != PROJECT_LEDGER_VERSION {
@@ -241,6 +282,142 @@ mod tests {
         fn provider_name(&self) -> &'static str {
             "mock"
         }
+    }
+
+    #[tokio::test]
+    async fn new_agent_targets_one_project_root_and_retries_keep_the_same_child() {
+        let projects = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = bind_project_dir(projects.path(), dir.path(), None).unwrap();
+        let mut process = AgentProcessConfig::default();
+        process.set_project_startup_context(Some(
+            ProjectStartupContext::load_read_only(projects.path(), &binding).unwrap(),
+        ));
+        process.agent_config.core_config.memory.enabled = false;
+        let launch = ProcessLaunchContext::root().with_descriptor(
+            alan_agent_engine::AGENT_DEFINITION_DESCRIPTOR,
+            alan_agent_engine::ProcessDescriptor::with_file_tree(
+                "/lib/agents/root",
+                alan_agent_engine::ProcessFileTree::new(Default::default()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let manager = ServiceManager::boot(ServiceManagerConfig::ephemeral(
+            process,
+            launch,
+            LlmClient::new(Dispatch {
+                sent: true,
+                asked: false,
+            }),
+            ToolRegistry::new(),
+        ))
+        .await
+        .unwrap();
+        let shell = Shell::new(InProcessTransport::new(
+            manager.local_entry().namespace_for_local_client(),
+        ));
+        let read = async || -> serde_json::Value {
+            serde_json::from_slice(&shell.cat(PATH).await.unwrap()).unwrap()
+        };
+        let catalog = read().await;
+        let id = Uuid::new_v4();
+        let name = format!("agent-{}", id.simple());
+        let request = serde_json::json!({"version":1,"id":id,"boot_id":manager.boot_id(),"root_pid":manager.root_pid().0,
+            "project_key":binding.project_key,"role":"researcher","task":"review docs"});
+        assert_eq!(catalog["root_pid"], request["root_pid"]);
+        const NEW: &str = "/mnt/work/new";
+        let agent = Shell::new(manager.root_namespace.clone());
+        assert!(
+            agent
+                .write(NEW, request.to_string().as_bytes())
+                .await
+                .is_err()
+        );
+        assert!(shell.write(PATH, b"{}").await.is_err());
+        for (key, bad) in [
+            ("boot_id", serde_json::json!(Uuid::new_v4())),
+            ("project_key", serde_json::json!("another")),
+            ("root_pid", serde_json::json!(999999)),
+            ("host_mounts", serde_json::json!([])),
+        ] {
+            let mut stale = request.clone();
+            stale[key] = bad;
+            assert!(
+                shell
+                    .write(NEW, stale.to_string().as_bytes())
+                    .await
+                    .is_err(),
+                "{key}"
+            );
+        }
+        assert_eq!(read().await["streams"], serde_json::json!([]));
+        let submit = async || {
+            shell
+                .write(NEW, request.to_string().as_bytes())
+                .await
+                .unwrap()
+        };
+        submit().await;
+        submit().await;
+        let mut last = read().await;
+        let wait = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                last = read().await;
+                if let Some(pid) = last["active"][0]["child_pid"].as_u64() {
+                    let path = format!("/agent/{pid}/requests");
+                    if let Some(req) = shell
+                        .ls(&path)
+                        .await
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|s| s.starts_with('r'))
+                    {
+                        assert_eq!(last["active"][0]["stream_name"], name);
+                        assert_eq!(last["active"].as_array().unwrap().len(), 1);
+                        assert_eq!(last["streams"][0]["write_mode"], "read_only");
+                        submit().await;
+                        shell
+                            .write(&format!("{path}/{req}/response"), br#"{"scope":"README"}"#)
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            loop {
+                last = read().await;
+                if last["active"] == serde_json::json!([])
+                    && last["streams"][0]["state"] == "archived"
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        })
+        .await;
+        assert!(wait.is_ok(), "{last}");
+        let events =
+            String::from_utf8(shell.cat("/agent/root/machine/ui/events").await.unwrap()).unwrap();
+        let completed: Vec<_> = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<alan_agent_protocol::UiEvent>(line).ok())
+            .filter_map(|event| match event {
+                alan_agent_protocol::UiEvent::InputCompleted {
+                    submission_ids,
+                    status,
+                    ..
+                } if submission_ids.contains(&id.to_string()) => Some(status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            completed,
+            [alan_agent_protocol::UiInputStatus::Completed],
+            "{events}"
+        );
+        assert_eq!(last["streams"].as_array().unwrap().len(), 1);
+        manager.shutdown().await.unwrap();
     }
 
     #[tokio::test]
