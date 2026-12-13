@@ -85,17 +85,22 @@ impl Desktop {
                 m.entry(target.clone()).or_default().extend(drafts);
             }
         });
-        if self.drafts.with_untracked(|m| m.contains_key(&alias)) {
-            self.drafts.update(|m| {
-                if let Some(draft) = m.remove(&alias) {
-                    if m.contains_key(target) {
-                        self.park(target.clone(), draft);
-                    } else {
-                        m.insert(target.clone(), draft);
-                    }
+        // When the active alias acquires a concrete PID the composer stays
+        // live. A previously saved draft for that PID must leave the map
+        // before the next focus change can overwrite it.
+        let active = self.owner.get_untracked() == *target;
+        self.drafts.update(|m| {
+            if active && let Some(saved) = m.remove(target) {
+                self.park(target.clone(), saved);
+            }
+            if let Some(draft) = m.remove(&alias) {
+                if active || m.contains_key(target) {
+                    self.park(target.clone(), draft);
+                } else {
+                    m.insert(target.clone(), draft);
                 }
-            });
-        }
+            }
+        });
         if self
             .board
             .with_untracked(|b| b.tiles.iter().any(|t| t.target == alias))
@@ -483,3 +488,33 @@ pub(crate) fn restore(store: Store, id: Id) {
 }
 pub use namespace::PageContent;
 pub(crate) use namespace::{HISTORY, read_page};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_root_alias_preserves_a_previously_saved_concrete_draft() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let alias = Target::Agent("a".into(), "/agent/root".into());
+            let pid = Target::Agent("a".into(), "/agent/8".into());
+            let d = store.desktop;
+            d.owner.set(alias.clone());
+            store.draft.set("still typing".into());
+            store.restore_draft(
+                pid.clone(),
+                "!pwd".into(),
+                vec![MountChip::new("/project".into(), false)],
+            );
+            d.rebind(alias, &pid);
+            assert_eq!(store.draft.get(), "still typing");
+            assert_eq!(store.parked_count(), 1);
+            assert!(!d.drafts.get().contains_key(&pid));
+            let saved = &d.parked.get()[&pid][0];
+            assert_eq!(saved.text, "!pwd");
+            assert_eq!(saved.mounts[0].path, std::path::PathBuf::from("/project"));
+        });
+    }
+}
