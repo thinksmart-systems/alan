@@ -2,18 +2,7 @@ use super::*;
 use alan_agent_engine::{CheckpointRecord, EffectRecord, EventRecord};
 use tempfile::TempDir;
 
-fn test_stores(dir: &Path) -> AgentRuntimeStoreBindings {
-    let stores = AgentRuntimeStoreBindings {
-        rollouts: dir.join("rollouts"),
-        metadata: dir.join("metadata"),
-        checkpoints: dir.join("checkpoints"),
-        cache: dir.join("cache"),
-        tmp: dir.join("tmp"),
-    };
-    fs::create_dir_all(&stores.rollouts).unwrap();
-    fs::create_dir_all(&stores.metadata).unwrap();
-    stores
-}
+use crate::temporary_store::test_stores;
 
 fn meta_line(rollout_id: &str, cwd: &str, started_at: &str) -> String {
     serde_json::to_string(&RolloutItem::AgentMachineMeta(AgentMachineMeta {

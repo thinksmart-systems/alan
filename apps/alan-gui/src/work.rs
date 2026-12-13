@@ -10,6 +10,7 @@ pub use keep::Completion;
 pub struct ProjectRoot {
     pub boot_id: String,
     pub root_pid: u64,
+    pub root_rollout_id: Option<String>,
     pub project_key: String,
 }
 

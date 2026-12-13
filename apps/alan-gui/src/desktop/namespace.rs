@@ -368,6 +368,45 @@ pub(super) fn render(store: Store, key: String) -> View {
     ))
 }
 
+/// Only attached, freshly observed project Roots can claim a history row.
+/// Never infer the owner from a path or a reused Process number.
+fn owner(store: Store, key: &str, id: &str) -> Option<(String, String)> {
+    if id.trim().is_empty() {
+        return None;
+    }
+    store.instances.with(|list| {
+        let valid = |i: &crate::state::Instance| {
+            i.link == Link::Live
+                && i.snap_current()
+                && crate::activity::fresh(i.snap.observed)
+                && i.snap.project_root.as_ref().is_some_and(|p| {
+                    p.boot_id == i.key() && i.snap.root_agent == format!("/agent/{}", p.root_pid)
+                })
+        };
+        let origin = list
+            .iter()
+            .find(|i| i.key() == key && valid(i))?
+            .snap
+            .project_root
+            .as_ref()?;
+        let mut owners = list.iter().filter(|i| {
+            valid(i)
+                && i.snap.project_root.as_ref().is_some_and(|p| {
+                    p.project_key == origin.project_key && p.root_rollout_id.as_deref() == Some(id)
+                })
+                && i.snap
+                    .processes
+                    .iter()
+                    .any(|p| p.agent_path == i.snap.root_agent && p.status == "running")
+        });
+        let i = owners.next()?;
+        if owners.next().is_some() {
+            return None;
+        }
+        Some((i.key().into(), i.snap.root_agent.clone()))
+    })
+}
+
 fn history(store: Store, key: String, catalog: Catalog) -> View {
     let query = signal(String::new());
     let selected = signal(None::<String>);
@@ -460,16 +499,18 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
                                 let available = instance(store, &key)
                                     .and_then(|i| i.project_dir)
                                     .is_some_and(|dir| store.can_resume(&key, &dir, &e.rollout_id));
-                                (e.clone(), available)
+                                (e.clone(), available, owner(store, &key, &e.rollout_id))
                             })
                             .into_iter()
                             .collect::<Vec<_>>()
                     })
                 }
             },
-            |(e, available): &(Entry, bool)| (e.rollout_id.clone(), *available),
+            |(e, available, target): &(Entry, bool, Option<(String, String)>)| {
+                (e.rollout_id.clone(), *available, target.clone())
+            },
             move |entry, _| {
-                let (e, available) = entry.get();
+                let (e, available, target) = entry.get();
                 let key = key.clone();
                 let mut v = column()
                     .p(px(16.))
@@ -486,7 +527,18 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
                         .text_color(ink::wait()),
                     );
                 }
-                if e.live == Some(true) {
+                if let Some(target) = target {
+                    v.child(button("Focus running Agent", Tone::Primary, move || {
+                        if owner(store, &key, &e.rollout_id).as_ref() == Some(&target) {
+                            store.reveal_process(&target.0, &target.1);
+                        } else {
+                            store.toast.set(Some((
+                                "Session owner changed. Refresh history.".into(),
+                                false,
+                            )));
+                        }
+                    }))
+                } else if e.live == Some(true) {
                     v.child(small(
                         "This session is still live. Use Quick Open to find its Agent.",
                     ))
@@ -521,6 +573,50 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_focus_matches_one_fresh_root_even_with_duplicate_pids() {
+        use crate::agent_bridge::tests::mock_live_instance;
+        use nsh_ui_sdk::AgentCoreHarness;
+        let live = |boot: &str, project: &str, id: &str| {
+            let mut i = mock_live_instance(boot, "/agent/8", "/agent/8");
+            i.snap.observed = Some(std::time::Instant::now());
+            i.snap.project_root = Some(crate::work::ProjectRoot {
+                boot_id: boot.into(),
+                project_key: project.into(),
+                root_pid: 8,
+                root_rollout_id: Some(id.into()),
+            });
+            i.snap.processes.push(crate::model::ProcessNode {
+                pid: 8,
+                agent_path: "/agent/8".into(),
+                status: "running".into(),
+                title: "Root".into(),
+                isolation: "root".into(),
+                parent_pid: None,
+            });
+            i
+        };
+        let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            store.instances.set(vec![
+                live("a", "p", "first"),
+                live("b", "p", "second"),
+                live("c", "other", "second"),
+            ]);
+            assert_eq!(
+                owner(store, "a", "second"),
+                Some(("b".into(), "/agent/8".into()))
+            );
+            store.instances.update(|v| v.push(live("d", "p", "second")));
+            assert!(owner(store, "a", "second").is_none());
+            store.instances.update(|v| {
+                v.pop();
+                v[1].snap.observed = None;
+            });
+            assert!(owner(store, "a", "second").is_none());
+        });
+    }
+
     #[test]
     fn history_filters_and_refuses_other_projects_or_current_rollout() {
         let mut c = Catalog {

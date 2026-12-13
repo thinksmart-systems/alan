@@ -95,6 +95,14 @@ pub struct RuntimeHandle {
 }
 
 impl RuntimeHandle {
+    /// Recorder identity for matching an authorized history row to this Process.
+    pub fn rollout_id(&self) -> Option<&str> {
+        self.recorder
+            .get()?
+            .as_ref()
+            .map(RolloutRecorder::rollout_id)
+    }
+
     fn new(submission_tx: mpsc::Sender<Submission>, shutdown_tx: Option<mpsc::Sender<()>>) -> Self {
         Self {
             submission_tx,

@@ -54,6 +54,7 @@ struct Catalog {
     ledger: alan_agent_engine::ProjectLedger,
     boot_id: Uuid,
     root_pid: Option<u64>,
+    root_rollout_id: Option<String>,
     active: Vec<ActiveChild>,
     recent: Vec<DispatchReceipt>,
     leases: BTreeMap<String, StreamLeaseObservation>,
@@ -157,13 +158,17 @@ impl FlatFileService for WorkCatalog {
             .await
             .map_err(|_| ErrorCode::Io)??;
         let (active, recent) = self.dispatches()?;
+        let owner = self
+            .runtime
+            .upgrade()
+            .and_then(|runtime| runtime.project_root(&self.store));
         serde_json::to_vec(&Catalog {
             ledger,
             boot_id: self.boot_id,
-            root_pid: self
-                .runtime
-                .upgrade()
-                .and_then(|runtime| runtime.project_root(&self.store).map(|(pid, _)| pid)),
+            root_pid: owner.as_ref().map(|(pid, _)| *pid),
+            root_rollout_id: owner
+                .as_ref()
+                .and_then(|(_, handle)| handle.rollout_id().map(String::from)),
             active,
             recent,
             leases,
@@ -364,6 +369,15 @@ mod tests {
             serde_json::from_slice(&shell.cat(PATH).await.unwrap()).unwrap()
         };
         let catalog = read().await;
+        if promote {
+            let history: serde_json::Value =
+                serde_json::from_slice(&shell.cat("/agent/history/catalog").await.unwrap())
+                    .unwrap();
+            assert!(catalog["root_rollout_id"].is_string());
+            assert_eq!(catalog["root_rollout_id"], history["current_rollout_id"]);
+        } else {
+            assert!(catalog["root_rollout_id"].is_null());
+        }
         let id = Uuid::new_v4();
         let name = format!("agent-{}", id.simple());
         let request = serde_json::json!({"version":1,"id":id,"boot_id":manager.boot_id(),"root_pid":manager.root_pid().0,
@@ -583,17 +597,7 @@ mod tests {
         check_dispatch(false).await;
     }
 
-    fn test_stores(path: &std::path::Path) -> alan_agent_engine::AgentRuntimeStoreBindings {
-        let stores = alan_agent_engine::AgentRuntimeStoreBindings {
-            rollouts: path.join("rollouts"),
-            metadata: path.join("metadata"),
-            checkpoints: path.join("checkpoints"),
-            cache: path.join("cache"),
-            tmp: path.join("tmp"),
-        };
-        std::fs::create_dir_all(&stores.tmp).unwrap();
-        stores
-    }
+    use crate::temporary_store::test_stores;
 
     async fn check_dispatch(with_definition: bool) {
         let projects = tempfile::tempdir().unwrap();
