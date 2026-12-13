@@ -224,3 +224,26 @@ seven extra AgentFS backing references in the regression fixture. Close
 the entire staged watcher set, including the Process output tail, before
 returning. The original watchers remain usable and the child reference
 count returns to its pre-switch value.
+
+### Attached terminal and a live job
+
+On macOS arm64 with the same scripted model, the desktop client wrote
+a New Agent request to a fresh CLI Host. A real `alan attach` terminal used the same boot ID
+and `/streams` displayed the actual Workstream name, child PID and interactive
+lease hint. The earlier PID-only fallback could not supply a usable name.
+`/focus <name>` reached the waiting child. After an independent answer and
+automatic archive, retrying creation left the catalog unchanged. Returning
+with `/root` worked and a second focus of the stale name was refused.
+The terminal and Host both exited zero.
+
+An attached terminal reads `/mnt/work/unread` on demand. Only the count,
+project and boot are exposed. A mismatched count cannot be displayed as
+zero or attributed to another project. The terminal does not advertise
+store edits without a local workstream control handler. The foreground
+handler refuses to follow a replacement project at the same path.
+
+Regression coverage lives in the `work_catalog` service tests, the
+`alan-terminal-ui` library and `pty_e2e_workstreams` suite, and the CLI
+`foreground_workstream` test. The scripted run covers a live wait in one
+boot. It does not qualify restoration after a crash or resumption of a
+scheduled job.

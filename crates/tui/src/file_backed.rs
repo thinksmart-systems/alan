@@ -83,7 +83,7 @@ pub use settings::{
 pub use streams::{
     WorkstreamControl, WorkstreamControlFuture, WorkstreamControlHandler, WorkstreamControlResult,
     WorkstreamCountsDto, WorkstreamEntryDto, WorkstreamFocusTarget, WorkstreamInboxEntryDto,
-    WorkstreamOverviewDto, WorkstreamPersistenceKind, WorkstreamStatusKind,
+    WorkstreamLease, WorkstreamOverviewDto, WorkstreamPersistenceKind, WorkstreamStatusKind,
 };
 pub use work_catalog::live_workstream_pids;
 mod budget;

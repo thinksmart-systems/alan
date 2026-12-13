@@ -101,11 +101,37 @@ pub struct WorkstreamCountsDto {
     pub unread_inbox: usize,
 }
 
+/// Advisory observation, never authority to start a second writer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WorkstreamLease {
+    Available,
+    Held { holder_hint: Option<String> },
+    Unknown,
+}
+impl WorkstreamLease {
+    pub(super) fn suffix(&self) -> &'static str {
+        match self {
+            Self::Available => "",
+            Self::Unknown => " · lease unknown",
+            Self::Held { holder_hint } => match holder_hint.as_deref() {
+                Some("cron") => " · lease held (Cron)",
+                Some("interactive") => " · lease held (interactive)",
+                _ => " · lease held",
+            },
+        }
+    }
+}
+
 /// Bounded snapshot of project workstreams and unread inbox digests.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkstreamOverviewDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_key: Option<String>,
+    #[serde(default)]
+    pub leases: BTreeMap<String, WorkstreamLease>,
+    #[serde(default)]
+    pub read_only: bool,
     pub counts: WorkstreamCountsDto,
     #[serde(default)]
     pub streams: Vec<WorkstreamEntryDto>,
@@ -171,13 +197,11 @@ impl StreamsState {
     pub(in crate::file_backed) fn apply_overview(&mut self, overview: WorkstreamOverviewDto) {
         let mut live_pids = BTreeMap::new();
         for entry in &overview.streams {
-            if entry.state == WorkstreamStatusKind::Running
-                && let Some(pid) = entry.child_pid
-            {
+            if let Some(pid) = entry.child_pid.filter(|p| *p > 0) {
                 live_pids.insert(entry.name.clone(), pid);
             }
         }
-        // Retain any live child PIDs discovered directly from ActionSnapshot / /agent/root/children
+        // Only legacy unbound views retain live child PIDs discovered directly from ActionSnapshot / /agent/root/children
         // when the overview omits runtime PIDs.
         for (name, pid) in &self.live_stream_pids {
             let still_running = overview
@@ -185,7 +209,7 @@ impl StreamsState {
                 .iter()
                 .find(|entry| &entry.name == name)
                 .is_none_or(|entry| entry.state == WorkstreamStatusKind::Running);
-            if still_running {
+            if overview.project_key.is_none() && still_running {
                 live_pids.entry(name.clone()).or_insert(*pid);
             }
         }
@@ -460,8 +484,13 @@ pub(in crate::file_backed) fn format_streams_overview_lines(
             };
             let pid_suffix = entry
                 .child_pid
-                .filter(|pid| *pid > 0 && entry.state == WorkstreamStatusKind::Running)
+                .filter(|pid| *pid > 0)
                 .map(|pid| format!(" · pid {pid}"))
+                .unwrap_or_default();
+            let lease = overview
+                .leases
+                .get(&entry.name)
+                .map(WorkstreamLease::suffix)
                 .unwrap_or_default();
             let scope = clean_text(&entry.scope);
             let scope_suffix = if scope.is_empty() {
@@ -481,7 +510,7 @@ pub(in crate::file_backed) fn format_streams_overview_lines(
                 Span::styled(clean_text(&entry.name), name_style),
                 Span::styled(
                     format!(
-                        "  {} · {}{}{scope_suffix}",
+                        "  {} · {}{}{lease}{scope_suffix}",
                         entry.state.label(),
                         entry.persistence.label(),
                         pid_suffix
@@ -540,7 +569,7 @@ pub(in crate::file_backed) fn format_streams_overview_lines(
     }
 
     lines.push(Line::styled(
-        "  actions: /focus <name> · /root · /streams archive <name> · /streams clear-inbox · /streams resume <name>",
+        if overview.read_only { "  actions: /focus <name> · /root" } else { "  actions: /focus <name> · /root · /streams archive <name> · /streams clear-inbox · /streams resume <name>" },
         metadata_style(theme),
     ));
 

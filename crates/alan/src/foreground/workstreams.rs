@@ -40,10 +40,12 @@ pub(super) fn build_workstream_control_handler(
     projects_root: Option<PathBuf>,
     candidate_cwd: Option<PathBuf>,
     root_transport: alan_ap::InProcessTransport,
+    expected_project: Option<String>,
     ephemeral: bool,
 ) -> WorkstreamControlHandler {
     Arc::new(move |control| {
         let projects_root = projects_root.clone();
+        let expected_project = expected_project.clone();
         let candidate_cwd = candidate_cwd.clone();
         let root_transport = root_transport.clone();
         Box::pin(async move {
@@ -58,6 +60,9 @@ pub(super) fn build_workstream_control_handler(
                 None
             };
 
+            if bound.as_ref().map(|(_, key)| key) != expected_project.as_ref() {
+                bail!("Workstream project changed. Reopen this environment before continuing.");
+            }
             let catalog = if let Some((_, key)) = &bound {
                 alan_tui::live_workstream_pids(&shell, Some(key)).await?
             } else {
@@ -236,6 +241,33 @@ fn build_overview(
         .collect::<Vec<_>>();
 
     Ok(WorkstreamOverviewDto {
+        leases: ledger
+            .streams
+            .iter()
+            .map(|record| {
+                use alan_agent_engine::{
+                    StreamLeaseGuard, StreamLeaseHolderKind as Kind,
+                    runtime::StreamLeaseObservation as State,
+                };
+                use alan_tui::WorkstreamLease as Lease;
+                let lease =
+                    match StreamLeaseGuard::observe(projects_root, project_key, &record.name) {
+                        State::Available => Lease::Available,
+                        State::Unknown => Lease::Unknown,
+                        State::Held { holder_hint } => Lease::Held {
+                            holder_hint: holder_hint.map(|k| {
+                                match k {
+                                    Kind::Interactive => "interactive",
+                                    Kind::Cron => "cron",
+                                }
+                                .into()
+                            }),
+                        },
+                    };
+                (record.name.clone(), lease)
+            })
+            .collect(),
+        read_only: false,
         project_key: Some(project_key.to_string()),
         counts: WorkstreamCountsDto {
             running: counts.running,
@@ -286,6 +318,8 @@ async fn build_ephemeral_overview(
         }
     }
     WorkstreamOverviewDto {
+        leases: Default::default(),
+        read_only: false,
         project_key: None,
         counts: WorkstreamCountsDto {
             running: streams.len(),

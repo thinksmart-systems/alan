@@ -103,12 +103,21 @@ impl WorkCatalog {
 #[async_trait::async_trait]
 impl FlatFileService for WorkCatalog {
     fn files(&self) -> &'static [(&'static str, bool)] {
-        &[("catalog", false), ("new", true)]
+        &[("catalog", false), ("unread", false), ("new", true)]
     }
 
     async fn read(&self, name: &str) -> Result<Vec<u8>, ErrorCode> {
         if name == "new" {
             return Ok(b"New Agent v1: submit a read-only child request to this project Root. Check submission ID and dispatch receipt.\n".to_vec());
+        }
+        // Count digests only when explicitly requested. Process discovery
+        // should not scan the Inbox on every GUI refresh.
+        if name == "unread" {
+            let store = self.store.clone();
+            let boot = self.boot_id;
+            return tokio::task::spawn_blocking(move || unread_count(&store, boot))
+                .await
+                .map_err(|_| ErrorCode::Io)?;
         }
         if name != "catalog" {
             return Err(ErrorCode::NotFound);
@@ -161,6 +170,20 @@ impl FlatFileService for WorkCatalog {
             tokio::sync::mpsc::error::TrySendError::Closed(_) => ErrorCode::Io,
         })
     }
+}
+
+fn unread_count(store: &ProjectWorkstreamStoreRef, boot: Uuid) -> Result<Vec<u8>, ErrorCode> {
+    verify_binding(store)?;
+    let count =
+        alan_agent_engine::list_unread_inbox_digests(&store.projects_root, &store.project_key)
+            .map_err(|_| ErrorCode::Io)?
+            .len();
+    serde_json::to_vec(&serde_json::json!({
+        "project_key":store.project_key,
+        "boot_id":boot,
+        "count":count
+    }))
+    .map_err(|_| ErrorCode::Io)
 }
 
 fn verify_binding(store: &ProjectWorkstreamStoreRef) -> Result<(), ErrorCode> {
@@ -686,6 +709,30 @@ mod tests {
         upsert_workstream(root, &other.project_key, record.clone()).unwrap();
         let empty: ProjectLedger = serde_json::from_slice(&shell.cat(PATH).await.unwrap()).unwrap();
         assert_eq!(empty.project_key, first.project_key);
+        const UNREAD: &str = "/mnt/work/unread";
+        assert_eq!(agent.cat(UNREAD).await, Err(ErrorCode::NotFound));
+        for key in [&other.project_key, &first.project_key] {
+            alan_agent_engine::write_inbox_digest(
+                root,
+                key,
+                alan_agent_engine::InboxDigestEntry::new(
+                    "private-run",
+                    "private-workflow",
+                    None,
+                    alan_agent_engine::InboxDigestStatus::Warning,
+                    "private summary",
+                    "/private/result",
+                ),
+            )
+            .unwrap();
+        }
+        let count: serde_json::Value =
+            serde_json::from_slice(&shell.cat(UNREAD).await.unwrap()).unwrap();
+        assert_eq!(
+            count,
+            serde_json::json!({"project_key":first.project_key,"boot_id":manager.boot_id(),"count":1})
+        );
+        assert_eq!(shell.write(UNREAD, b"{}").await, Err(ErrorCode::NoAccess));
         assert!(empty.streams.is_empty());
         assert!(
             !alan_agent_engine::ledger_path(root, &first.project_key)
@@ -734,6 +781,7 @@ mod tests {
         assert_eq!(shell.cat(PATH).await, Err(ErrorCode::Io));
         std::fs::write(&path, &original).unwrap();
         unbind_project_dir(root, a.path()).unwrap();
+        assert_eq!(shell.cat(UNREAD).await, Err(ErrorCode::NoAccess));
         assert_eq!(shell.cat(PATH).await, Err(ErrorCode::NoAccess));
         manager.shutdown().await.unwrap();
     }

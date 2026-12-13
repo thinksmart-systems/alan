@@ -322,6 +322,8 @@ async fn run_host_pty_child() -> Result<()> {
     install_routefs_rule(&attachment.root, "reroute", &serde_json::to_vec(&rule)?).await?;
 
     let initial_overview = WorkstreamOverviewDto {
+        leases: Default::default(),
+        read_only: false,
         project_key: Some("proj-host-pty".into()),
         counts: WorkstreamCountsDto {
             running: 1,

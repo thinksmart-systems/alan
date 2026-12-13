@@ -544,8 +544,9 @@ async fn foreground_workstream_adapter_loads_overview_and_handles_controls() {
 
     let handler = workstreams::build_workstream_control_handler(
         Some(projects_root.clone()),
-        Some(repo),
+        Some(repo.clone()),
         root_transport,
+        Some(binding.project_key.clone()),
         false,
     );
 
@@ -566,6 +567,14 @@ async fn foreground_workstream_adapter_loads_overview_and_handles_controls() {
             .unwrap()
             .state,
         WorkstreamState::PausedError
+    );
+    let WorkstreamControlResult::Overview(observed) =
+        handler(WorkstreamControl::Inspect).await.unwrap()
+    else {
+        panic!("expected overview");
+    };
+    assert!(
+        matches!(&observed.leases["cron-audit"],alan_tui::WorkstreamLease::Held{holder_hint:Some(h)} if h=="interactive")
     );
     drop(held);
     // Resume paused_error stream -> transitions to idle and resets consecutive_failures.
@@ -610,5 +619,30 @@ async fn foreground_workstream_adapter_loads_overview_and_handles_controls() {
             .streams
             .iter()
             .any(|s| s.name == "ui-polish" && s.state == WorkstreamStatusKind::Archived)
+    );
+
+    alan_agent_engine::unbind_project_dir(&projects_root, &repo)
+        .unwrap()
+        .unwrap();
+    assert!(handler(WorkstreamControl::Inspect).await.is_err());
+    let replacement = bind_project_dir(&projects_root, &repo, None).unwrap();
+    let fresh = WorkstreamRecord::new(
+        "ui-polish",
+        "Other project",
+        WorkstreamPersistence::Persistent,
+    );
+    upsert_workstream(&projects_root, &replacement.project_key, fresh).unwrap();
+    let err = handler(WorkstreamControl::Archive {
+        name: "ui-polish".into(),
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("project changed"));
+    assert_ne!(
+        load_workstream_record(&projects_root, &replacement.project_key, "ui-polish")
+            .unwrap()
+            .unwrap()
+            .state,
+        WorkstreamState::Archived
     );
 }
