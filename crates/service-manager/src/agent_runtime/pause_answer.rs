@@ -191,7 +191,11 @@ mod host_behaviour_tests {
             provider_response_id: None,
             provider_response_status: None,
         };
-        MockLlmProvider::new().with_responses(vec![ask, answer])
+        let follow_up = GenerationResponse {
+            content: "follow-up handled".into(),
+            ..answer.clone()
+        };
+        MockLlmProvider::new().with_responses(vec![ask, answer, follow_up])
     }
 
     async fn paused_runtime(
@@ -304,6 +308,43 @@ mod host_behaviour_tests {
             result.status,
             alan_agent_engine::AgentExecutableStatus::Completed
         );
+    }
+
+    #[tokio::test]
+    async fn a_child_stays_alive_for_a_follow_up_admitted_during_a_wait() {
+        use alan_agent_protocol::{InputMode, UiEvent, UiInputStatus, UiQueueSnapshot};
+        let temp = TempDir::new().unwrap();
+        let (pid, controller, root, shell) = paused_runtime(&temp).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let request = loop {
+                if let Some(id) = pending_request(&shell).await { break id; }
+                tokio::task::yield_now().await;
+            };
+            let follow_up = Submission::new(Op::Input {
+                parts: vec![ContentPart::text("check docs only")],
+                mode: InputMode::FollowUp,
+            });
+            let expected = follow_up.id.clone();
+            controller.handle.submission_tx.send(follow_up).await.unwrap();
+            loop {
+                let queue: UiQueueSnapshot = serde_json::from_slice(
+                    &shell.cat("/agent/1/machine/ui/queue").await.unwrap()).unwrap();
+                if queue.pending_submission_ids.contains(&expected) { break; }
+                tokio::task::yield_now().await;
+            }
+            controller.handle.submission_tx.send(Submission::new(Op::Resume {
+                request_id: request,
+                content: vec![ContentPart::structured(serde_json::json!({"choice":"approve"}))],
+            })).await.unwrap();
+            let result = wait_for_child_terminal(&root, pid, &controller, None).await.unwrap();
+            assert!(result.output_text.contains("follow-up handled"), "{result:?}");
+            let events = shell.cat("/agent/1/machine/ui/events").await.unwrap();
+            assert!(events.split(|c| *c == b'\n').any(|line| matches!(
+                serde_json::from_slice::<UiEvent>(line),
+                Ok(UiEvent::InputCompleted { submission_ids, status: UiInputStatus::Completed, .. }) if submission_ids.contains(&expected)
+            )));
+        }).await.expect("child must publish settlement after the queued input");
+        controller.shutdown().await.unwrap();
     }
 
     #[tokio::test]

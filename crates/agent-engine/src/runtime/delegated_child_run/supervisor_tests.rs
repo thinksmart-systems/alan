@@ -173,6 +173,51 @@ async fn supervisor_wakes_from_agent_events_on_pause_without_sleep_polling() {
 }
 
 #[tokio::test]
+async fn background_pause_keeps_ownership_and_still_observes_process_exit() {
+    let (fixture, supervisor) = setup_fixture(Some(Duration::from_secs(10))).await;
+    let supervisor = supervisor.wait_for_live_requests();
+    let files = fixture.env.agent_files();
+    files
+        .write_request(NamespaceRequestRecord::new(
+            "structured_input",
+            "select scope",
+        ))
+        .await
+        .unwrap();
+    files
+        .write_ui_activity_snapshot(&UiActivitySnapshot::paused(Some(1)))
+        .await
+        .unwrap();
+    let live = supervisor.observe_files().await.unwrap();
+    assert!(live.pending_request_id.is_some());
+    assert!(
+        supervisor
+            .evaluate_observation(&live, &mut Vec::new())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let join = tokio::spawn(async move {
+        supervisor
+            .join_until_cancelled(&CancellationToken::new())
+            .await
+    });
+    fixture
+        .env
+        .process_files()
+        .write_process_control_for_pid(&fixture.child_pid, "cancel")
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), join)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.status, ChildRuntimeStatus::Terminated);
+}
+
+#[tokio::test]
 async fn idle_snapshot_before_process_exit_does_not_finalize_child_output() {
     let (fixture, supervisor) = setup_fixture(Some(Duration::from_secs(10))).await;
     let files = fixture.env.agent_files();

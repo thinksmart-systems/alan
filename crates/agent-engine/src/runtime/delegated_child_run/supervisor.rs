@@ -84,6 +84,7 @@ pub(crate) struct DelegatedChildRunSupervisor {
     process_files: NamespaceProcessFiles,
     process_pid: String,
     resume_target: Option<String>,
+    wait_for_live_requests: bool,
 }
 
 impl DelegatedChildRunSupervisor {
@@ -97,7 +98,16 @@ impl DelegatedChildRunSupervisor {
             process_files: input.process_files,
             process_pid: input.process_pid,
             resume_target: input.resume_target,
+            wait_for_live_requests: false,
         }
+    }
+
+    /// A background dispatch has already returned to Root. Keep its registry
+    /// entry and lease until the child finishes, even when it needs a human.
+    /// Foreground delegation instead returns the pending request to its caller.
+    pub(crate) fn wait_for_live_requests(mut self) -> Self {
+        self.wait_for_live_requests = true;
+        self
     }
 
     pub(crate) fn process_pid(&self) -> &str {
@@ -597,7 +607,8 @@ impl DelegatedChildRunSupervisor {
             )));
         }
 
-        if observation.activity.state == alan_agent_protocol::UiActivityState::Paused
+        if !self.wait_for_live_requests
+            && observation.activity.state == alan_agent_protocol::UiActivityState::Paused
             && let Some(request_id) = observation.pending_request_id.as_ref()
         {
             let kind = self.agent_files.read_request_kind(request_id).await?;

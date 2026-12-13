@@ -297,13 +297,32 @@ pub(super) fn is_runtime_quiescent(
             .any(|item| matches!(item, QueuedRuntimeItem::Deferred(_)))
 }
 
+/// Before the first turn, a posture change alone must not complete a child.
+/// Once idle has been published, a control receipt can displace that event.
+/// Recheck actual quiescence after draining the batch, never on an idle tick.
+pub(super) enum Settlement {
+    Initial,
+    Pending,
+    Published,
+}
+
+impl Settlement {
+    pub(super) fn invalidate(&mut self) {
+        if matches!(self, Self::Published) {
+            *self = Self::Pending;
+        }
+    }
+}
+
 pub(super) async fn maybe_emit_agent_settled(
     state: &RuntimeLoopState,
     queues: &RuntimeSubmissionQueues,
     namespace_ready_empty: bool,
-    unsettled_work: &mut bool,
+    settlement: &mut Settlement,
 ) {
-    if !*unsettled_work || !is_runtime_quiescent(state, queues, namespace_ready_empty) {
+    if !matches!(settlement, Settlement::Pending)
+        || !is_runtime_quiescent(state, queues, namespace_ready_empty)
+    {
         return;
     }
     let files = state.agent_files();
@@ -323,5 +342,5 @@ pub(super) async fn maybe_emit_agent_settled(
         warn!(%error, "Failed to publish AgentSettled event");
         return;
     }
-    *unsettled_work = false;
+    *settlement = Settlement::Published;
 }

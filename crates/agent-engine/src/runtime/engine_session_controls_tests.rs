@@ -581,37 +581,48 @@ async fn ctl_v1_emits_correlated_control_result_and_agent_settled() {
 
     // 2. Test ctl-v1 correlated commands: valid, unknown, malformed with recoverable id, and unsafe-host-account.
     let ctl_path = format!("{agent_path}/machine/ctl");
-    for payload in [
+    let mut final_events = Vec::new();
+    for (n, payload) in [
         r#"ctl-v1 {"id":"ctl-ok","command":"trust-posture confined-smart"}"#,
         r#"ctl-v1 {"id":"ctl-bad-cmd","command":"rollback 0"}"#,
         r#"ctl-v1 {"id":"ctl-unsafe","command":"unsafe-host-account"}"#,
         r#"ctl-v1 {"id":"ctl-malformed","command":123}"#,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         shell.write(&ctl_path, payload.as_bytes()).await.unwrap();
-    }
-
-    let final_events = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(bytes) = shell.cat(&events_path).await {
-                let events: Vec<alan_agent_protocol::UiEvent> = String::from_utf8_lossy(&bytes)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .map(|l| serde_json::from_str(l).unwrap())
-                    .collect();
-                let count = events
-                    .iter()
-                    .filter(|e| matches!(e, alan_agent_protocol::UiEvent::ControlResult { .. }))
-                    .count();
-                if count >= 4 {
-                    return events;
+        final_events = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(bytes) = shell.cat(&events_path).await {
+                    let events: Vec<alan_agent_protocol::UiEvent> = String::from_utf8_lossy(&bytes)
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(|l| serde_json::from_str(l).unwrap())
+                        .collect();
+                    let count = events
+                        .iter()
+                        .filter(|e| matches!(e, alan_agent_protocol::UiEvent::ControlResult { .. }))
+                        .count();
+                    if count > n
+                        && matches!(
+                            events.last(),
+                            Some(alan_agent_protocol::UiEvent::AgentSettled {
+                                quiesced: true,
+                                pending_requests: 0,
+                                ..
+                            })
+                        )
+                    {
+                        return events;
+                    }
                 }
+                tokio::time::sleep(Duration::from_millis(15)).await;
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .expect("timed out waiting for ControlResult events");
-
+        })
+        .await
+        .expect("timed out waiting for renewed settlement after a control result");
+    }
     assert!(final_events.iter().any(|e| matches!(
         e,
         alan_agent_protocol::UiEvent::ControlResult {
