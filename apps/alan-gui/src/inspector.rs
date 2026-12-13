@@ -232,42 +232,15 @@ fn isolation_policy_labels(backing: IsolationBacking) -> (&'static str, Option<&
         IsolationBacking::ReadOnly => ("Read-Only", None),
         IsolationBacking::Shared => ("Shared", None),
         IsolationBacking::Cow => ("Isolated (CoW)", None),
-        IsolationBacking::GitWorktree => ("Isolated (CoW)", Some("backing: git-worktree")),
-    }
-}
-
-fn isolation_from_write_mode(raw: &str) -> IsolationBacking {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "git_worktree" | "git-worktree" => IsolationBacking::GitWorktree,
-        "worktree" | "cow" | "native_cow" | "clonefile" | "ficlone" | "isolated_cow"
-        | "isolated" => IsolationBacking::Cow,
-        "shared_queue" | "shared" | "rw" | "read_write" => IsolationBacking::Shared,
-        _ => IsolationBacking::ReadOnly,
+        IsolationBacking::GitWorktree => ("Git worktree", Some("fallback")),
     }
 }
 
 fn active_isolation_policy(store: Store) -> Option<IsolationBacking> {
-    if let Some(inst) = store.focused() {
-        if let Some(backing) = inst.snap.telemetry.isolation {
-            return Some(backing);
-        }
-        if let Some(backing) = inst
-            .snap
-            .branches
-            .iter()
-            .find(|b| b.status == "selected")
-            .and_then(|b| b.backing_kind)
-            .or_else(|| inst.snap.branches.iter().find_map(|b| b.backing_kind))
-        {
-            return Some(backing);
-        }
-    }
-    store.focused_project().and_then(|p| {
-        p.streams
-            .iter()
-            .find(|s| s.state != "archived")
-            .map(|s| isolation_from_write_mode(&s.write_mode))
-    })
+    store
+        .focused()
+        .filter(|i| i.snap_current() && i.link == crate::state::Link::Live)
+        .and_then(|i| i.snap.telemetry.isolation)
 }
 
 fn parse_grant_row(raw: &str) -> (String, String) {
@@ -1157,20 +1130,7 @@ mod tests {
         );
         assert_eq!(
             isolation_policy_labels(IsolationBacking::GitWorktree),
-            ("Isolated (CoW)", Some("backing: git-worktree"))
-        );
-        assert_eq!(isolation_from_write_mode("worktree"), IsolationBacking::Cow);
-        assert_eq!(
-            isolation_from_write_mode("git-worktree"),
-            IsolationBacking::GitWorktree
-        );
-        assert_eq!(
-            isolation_from_write_mode("shared_queue"),
-            IsolationBacking::Shared
-        );
-        assert_eq!(
-            isolation_from_write_mode("read-only"),
-            IsolationBacking::ReadOnly
+            ("Git worktree", Some("fallback"))
         );
     }
 
