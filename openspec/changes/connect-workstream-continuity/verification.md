@@ -40,6 +40,15 @@ and the queued input. Require the trailing Machine settlement event,
 empty queue and unchanged event length before accepting success.
 Revision zero is possible for an executable turn without prior input.
 
+A further engine regression submitted a correlated posture change and
+three rejected controls after the first settled turn. Before the fix,
+all replies arrived but the wait for a new terminal event timed out.
+The test now waits for each receipt and a new trailing `AgentSettled`
+before sending the next command. This covers valid controls and
+immediate failures. An untouched runtime has no settlement to renew.
+All renewed markers still depend on the queue, interaction and idle
+checks. The Host does not skip over arbitrary trailing events.
+
 On the local integration branch, seven fresh CLI and aP runs each
 produced a completed input and a matching archived dispatch. The
 scripted provider received the additional task in each run. These

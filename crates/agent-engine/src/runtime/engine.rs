@@ -411,7 +411,8 @@ fn spawn_with_prepared_runtime_environment(
         let mut namespace_ready: VecDeque<Result<super::transition::RuntimeControlEvent>> =
             VecDeque::new();
         let mut namespace_batch_admitted = false;
-        let mut unsettled_work = false;
+        use control_plane::Settlement;
+        let mut settlement = Settlement::Initial;
         loop {
             queues.publish_directory_actions(&state.agent_files()).await;
             queues.observe_budget_wait_model(&state);
@@ -438,6 +439,7 @@ fn spawn_with_prepared_runtime_environment(
                     Ok(super::transition::RuntimeControlEvent::ImmediateControlFailure(
                         ui_event,
                     )) => {
+                        settlement.invalidate();
                         control_plane::emit_immediate_control_failure(
                             &state.agent_files(),
                             ui_event,
@@ -483,7 +485,7 @@ fn spawn_with_prepared_runtime_environment(
                     &state,
                     &queues,
                     namespace_ready.is_empty(),
-                    &mut unsettled_work,
+                    &mut settlement,
                 )
                 .await;
                 namespace_batch_admitted = false;
@@ -500,6 +502,7 @@ fn spawn_with_prepared_runtime_environment(
                                 Some(QueuedRuntimeItem::Submission(submission))
                             }
                             Some(Ok(super::transition::RuntimeControlEvent::ImmediateControlFailure(ui_event))) => {
+                                settlement.invalidate();
                                 control_plane::emit_immediate_control_failure(&namespace_control, ui_event).await;
                                 None
                             }
@@ -549,6 +552,9 @@ fn spawn_with_prepared_runtime_environment(
 
             match queued_item {
                 QueuedRuntimeItem::Submission(mut submission) => {
+                    // Directory, session and duplicate controls can all publish
+                    // an event and return before ordinary turn admission.
+                    settlement.invalidate();
                     if queues
                         .handle_directory_selection(&mut state, &submission)
                         .await
@@ -566,7 +572,7 @@ fn spawn_with_prepared_runtime_environment(
                     .await
                     {
                         if matches!(submission.op, alan_agent_protocol::Op::ResetSession) {
-                            unsettled_work = true;
+                            settlement = Settlement::Pending;
                             namespace_batch_admitted = false;
                         }
                         continue;
@@ -602,7 +608,7 @@ fn spawn_with_prepared_runtime_environment(
                                     Some(error.to_string()),
                                 )
                                 .await;
-                            unsettled_work = true;
+                            settlement = Settlement::Pending;
                             namespace_batch_admitted = false;
                             continue;
                         }
@@ -628,7 +634,7 @@ fn spawn_with_prepared_runtime_environment(
                                 warn!(%error, "Failed to publish queue activity");
                             }
                         }
-                        unsettled_work = true;
+                        settlement = Settlement::Pending;
                         namespace_batch_admitted = false;
                         continue;
                     }
@@ -673,7 +679,7 @@ fn spawn_with_prepared_runtime_environment(
                                 Some(error.to_string()),
                             )
                             .await;
-                        unsettled_work = true;
+                        settlement = Settlement::Pending;
                         namespace_batch_admitted = false;
                         continue;
                     }
@@ -701,7 +707,7 @@ fn spawn_with_prepared_runtime_environment(
                                 Some(reason.to_owned()),
                             )
                             .await;
-                        unsettled_work = true;
+                        settlement = Settlement::Pending;
                         namespace_batch_admitted = false;
                         continue;
                     }
@@ -832,7 +838,7 @@ fn spawn_with_prepared_runtime_environment(
                             &outcome.result,
                         )
                         .await;
-                    unsettled_work = true;
+                    settlement = Settlement::Pending;
                     namespace_batch_admitted = false;
                     queues
                         .outer_queue
@@ -914,7 +920,7 @@ fn spawn_with_prepared_runtime_environment(
                     if should_requeue_deferred_action(requeue_if_cancelled, exit) {
                         queues.push_outer_deferred(action_for_requeue);
                     }
-                    unsettled_work = true;
+                    settlement = Settlement::Pending;
                     namespace_batch_admitted = false;
                 }
             }
