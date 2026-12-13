@@ -33,6 +33,7 @@ pub use inbox::{
 };
 pub use lease::{
     StreamLeaseAcquireResult, StreamLeaseGuard, StreamLeaseHolderKind, StreamLeaseMetadata,
+    StreamLeaseObservation,
 };
 pub use ledger::{
     CronStreamPolicy, PROJECT_LEDGER_VERSION, ProjectLedger, WORKSTREAM_RECORD_VERSION,
