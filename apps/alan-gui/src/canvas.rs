@@ -1594,6 +1594,7 @@ fn telemetry_cells(t: &TurnTelemetry) -> Vec<(&'static str, String)> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct HandoffReceiptData {
     source_key: String,
+    tape_hash: u64,
     agent_path: String,
     verdict: String,
     activity: Activity,
@@ -1607,6 +1608,7 @@ struct HandoffReceiptData {
 fn build_handoff_receipt(i: &Instance) -> Option<HandoffReceiptData> {
     if i.link != Link::Live
         || !i.snap_current()
+        || i.snap.child_issue.is_some()
         || !matches!(i.snap.activity, Activity::Idle | Activity::Paused)
         || !i.live.is_empty()
         || user_messages(i) == 0
@@ -1636,6 +1638,7 @@ fn build_handoff_receipt(i: &Instance) -> Option<HandoffReceiptData> {
         .iter()
         .any(|f| f.kind == crate::model::TapeKind::Input && f.rollback_turns.is_some());
     Some(HandoffReceiptData {
+        tape_hash: i.snap.tape_hash,
         source_key: i.key().to_string(),
         agent_path: i.agent_path(),
         verdict,
@@ -1669,6 +1672,9 @@ fn handoff_receipt(store: Store) -> View {
         handoff_receipt_key,
         move |item, _| {
             let HandoffReceiptData {
+                source_key,
+                agent_path,
+                tape_hash,
                 verdict,
                 activity,
                 proofs,
@@ -1820,6 +1826,8 @@ fn handoff_receipt(store: Store) -> View {
                     .child(when(
                         move || confirm_rollback.get(),
                         move || {
+                            let boot = source_key.clone();
+                            let agent = agent_path.clone();
                             row()
                                 .gap(px(4.0))
                                 .child(button_sized(
@@ -1828,7 +1836,16 @@ fn handoff_receipt(store: Store) -> View {
                                     BtnSize::Xs,
                                     move || {
                                         confirm_rollback.set(false);
-                                        store.rollback_to_turns(1);
+                                        let target = store.confirm_tape(
+                                            &boot,
+                                            &agent,
+                                            &format!("{tape_hash:016x}"),
+                                        );
+                                        if let Err(reason) = target.and_then(|_| {
+                                            store.rollback_instance_turns(&boot, &agent, 1)
+                                        }) {
+                                            store.toast.set(Some((reason, false)));
+                                        }
                                     },
                                 ))
                                 .child(button_sized(
@@ -3041,6 +3058,15 @@ mod tests {
         let ra = build_handoff_receipt(&a).expect("receipt A");
         let rb = build_handoff_receipt(&b).expect("receipt B");
         assert_ne!(handoff_receipt_key(&ra), handoff_receipt_key(&rb));
+
+        // A new turn can produce an identical verdict, proof set and telemetry.
+        // Its receipt must not inherit the previous Rewind confirmation.
+        let mut changed = mk_instance("boot-a", "/agent/1", "Done A");
+        changed.snap.tape_hash = 42;
+        let newer = build_handoff_receipt(&changed).unwrap();
+        assert_ne!(handoff_receipt_key(&ra), handoff_receipt_key(&newer));
+        changed.snap.child_issue = Some(crate::client::ChildIssue::Exited);
+        assert!(build_handoff_receipt(&changed).is_none());
 
         let mut same_boot_other_agent = mk_instance("boot-a", "/agent/2", "Done A");
         let r_other_agent =
