@@ -401,6 +401,8 @@ async fn run_workstreams_child() -> Result<()> {
     );
 
     let initial_overview = WorkstreamOverviewDto {
+        leases: Default::default(),
+        read_only: false,
         project_key: Some("proj-pty".to_string()),
         counts: WorkstreamCountsDto {
             running: 1,

@@ -128,6 +128,8 @@ fn populated_app() -> FileBackedApp {
         }),
     );
     app.streams.apply_overview(WorkstreamOverviewDto {
+        leases: Default::default(),
+        read_only: false,
         project_key: Some("alan".into()),
         counts: WorkstreamCountsDto {
             running: 1,
@@ -299,6 +301,8 @@ fn unsandboxed_badge_and_semantic_threshold_colors_match_contract() {
         }),
     );
     app.streams.apply_overview(WorkstreamOverviewDto {
+        leases: Default::default(),
+        read_only: false,
         project_key: Some("alan".into()),
         counts: WorkstreamCountsDto {
             running: 1,

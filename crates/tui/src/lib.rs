@@ -29,8 +29,9 @@ pub use file_backed::{
     SettingsResetScope, SettingsResult, StdioTaskOptions, WorkstreamControl,
     WorkstreamControlFuture, WorkstreamControlHandler, WorkstreamControlResult,
     WorkstreamCountsDto, WorkstreamEntryDto, WorkstreamFocusTarget, WorkstreamInboxEntryDto,
-    WorkstreamOverviewDto, WorkstreamPersistenceKind, WorkstreamStatusKind, YIELD_EXIT_CODE,
-    live_workstream_pids, run as run_file_backed, run_stdio_task, run_stdio_task_with_options,
+    WorkstreamLease, WorkstreamOverviewDto, WorkstreamPersistenceKind, WorkstreamStatusKind,
+    YIELD_EXIT_CODE, live_workstream_pids, run as run_file_backed, run_stdio_task,
+    run_stdio_task_with_options,
 };
 
 /// Configuration for rendering an Agent Process through a mounted file-backed surface.

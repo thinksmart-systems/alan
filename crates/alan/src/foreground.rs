@@ -247,6 +247,7 @@ pub(super) async fn run_bare_in_foreground_instance(
                         store.projects().ok(),
                         candidate_cwd,
                         workstream_root,
+                        config.initial_workstream_overview.as_ref().and_then(|o|o.project_key.clone()),
                         ephemeral,
                     ));
                     config.update_notice =

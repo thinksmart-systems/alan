@@ -47,6 +47,8 @@ impl TestActionSnapshotExt for ActionSnapshot {
 
 fn sample_overview() -> WorkstreamOverviewDto {
     WorkstreamOverviewDto {
+        leases: Default::default(),
+        read_only: false,
         project_key: Some("proj-alan".to_string()),
         counts: WorkstreamCountsDto {
             running: 2,

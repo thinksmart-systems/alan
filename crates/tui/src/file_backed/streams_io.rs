@@ -514,7 +514,20 @@ async fn execute_namespace_fallback(
 ) -> Result<WorkstreamControlResult, String> {
     match control {
         WorkstreamControl::Inspect => {
+            let expected = fallback_overview
+                .as_ref()
+                .and_then(|o| o.project_key.as_deref());
+            if let Some(overview) = super::work_catalog::overview(shell, expected)
+                .await
+                .map_err(|e| format!("{e:#}"))?
+            {
+                return Ok(WorkstreamControlResult::Overview(overview));
+            }
+            if expected.is_some() {
+                return Err("Workstream catalog unavailable".into());
+            }
             let mut overview = fallback_overview.unwrap_or_default();
+            overview.read_only = true;
             let children = shell.ls("/agent/root/children").await.unwrap_or_default();
             for (name, pid) in live_pids {
                 if !overview.streams.iter().any(|entry| &entry.name == name) {
