@@ -15,6 +15,7 @@ pub struct InputWrite {
     pub preview: String,
     pub uncertain: bool,
     pub admitted: bool,
+    pub creation: Option<Box<alan_agent_protocol::NewAgentRequest>>,
 }
 
 impl InputWrite {
@@ -35,6 +36,7 @@ impl InputWrite {
             preview: String::new(),
             uncertain,
             admitted: false,
+            creation: None,
         })
     }
 }
@@ -56,6 +58,7 @@ pub(crate) fn reconcile(writes: &mut Vec<InputWrite>, snap: &Snapshot) {
                 || q.active_submission_ids.contains(&w.id)
             {
                 w.admitted = true;
+                w.creation = None;
                 w.uncertain = false;
             } else if w.admitted {
                 // No longer in the queue. This does not establish completion.

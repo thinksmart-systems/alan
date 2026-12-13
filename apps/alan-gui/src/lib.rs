@@ -31,6 +31,7 @@ mod store_cli;
 pub mod submissions;
 pub mod tactile;
 mod tape_view;
+pub mod work;
 pub mod worker;
 
 use agent_bridge::{base_state, ids, record_parts_handle};

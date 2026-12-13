@@ -79,7 +79,7 @@ pub async fn attach(candidate: &Candidate) -> Result<Session> {
     .context("timed out attaching")?
 }
 
-fn fresh_uuid_v4() -> String {
+pub(crate) fn fresh_uuid_v4() -> String {
     let mut bytes = [0u8; 16];
     let read_ok = std::fs::File::open("/dev/urandom")
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
@@ -177,7 +177,12 @@ impl Session {
             .map(|s| s.length)
             .unwrap_or(0);
         let notice = parse_notice(&sh.cat(&ui("notice")).await.unwrap_or_default());
-        let (processes, census_complete) = self.processes(&root_agent).await;
+        let (mut processes, census_complete) = self.processes(&root_agent).await;
+        let project_root = if root_known {
+            self.project_root(&root_agent, &mut processes).await
+        } else {
+            None
+        };
         let routes = self.routes().await;
         let branches = self.branches().await;
         let llm_summary = self.llm_summary().await;
@@ -200,6 +205,7 @@ impl Session {
         );
         Ok(Snapshot {
             peers: Vec::new(),
+            project_root,
             child_issue: None,
             census_complete: root_known && census_complete,
             observed: None,
@@ -860,6 +866,7 @@ pub enum ChildIssue {
 /// Immutable view handed to the UI thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub project_root: Option<crate::work::ProjectRoot>,
     pub child_issue: Option<ChildIssue>,
     pub peers: Vec<Peer>,
     pub census_complete: bool,

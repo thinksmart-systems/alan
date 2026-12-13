@@ -2191,10 +2191,25 @@ impl Store {
                 self.release_start_prompts(&key, None);
             }
             Update::Detached(_) => {}
+            Update::CreationFailed { request, message } => {
+                self.desktop.failed_creations.update(|list| {
+                    if !list.contains(&request) {
+                        list.push(request);
+                    }
+                });
+                self.toast.set(Some((
+                    format!("New Agent · {message} · Reopen New Agent to edit"),
+                    false,
+                )));
+            }
             Update::InputWritten { key, write } => {
                 let uncertain = write.uncertain;
                 let id = write.id.clone();
-                self.edit(&key, |i| i.writes.push(write));
+                self.edit(&key, |i| {
+                    i.writes
+                        .retain(|w| w.agent != write.agent || w.id != write.id);
+                    i.writes.push(write);
+                });
                 if uncertain {
                     self.toast.set(Some((
                         format!("Write unconfirmed · {id} · Check before retrying"),

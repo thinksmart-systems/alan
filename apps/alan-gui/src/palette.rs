@@ -361,7 +361,7 @@ pub fn items(store: Store) -> Vec<Item> {
         }
         desktop.push(Item {
             label: "New Agent".into(),
-            hint: "Delegate via Root".into(),
+            hint: "Read-only background task".into(),
             command: Command::NewAgent,
         });
         desktop.push(Item {

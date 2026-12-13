@@ -30,6 +30,7 @@ pub(crate) struct Desktop {
     owner: Signal<Target>,
     reveal: Signal<u64>,
     pub delegation: Signal<bool>,
+    pub failed_creations: Signal<Vec<alan_agent_protocol::NewAgentRequest>>,
     pages: Signal<HashMap<String, namespace::Page>>,
 }
 
@@ -44,6 +45,7 @@ impl Desktop {
             owner: signal(Target::Home),
             reveal: signal(0),
             delegation: signal(false),
+            failed_creations: signal(vec![]),
             pages: signal(HashMap::new()),
         }
     }
