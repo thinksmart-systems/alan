@@ -425,3 +425,52 @@ fn bound_history_survives_mount_changes_without_matching_another_root_slash() {
         assert!(resolve_authorized_rollout_file(&stores, &other, "run-a").is_err());
     }
 }
+
+#[test]
+fn catalog_coverage_distinguishes_empty_limited_and_offline_history() {
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let scope = HistoryProjectScope::from_cwd(Some("/mnt/repo-a"));
+    let query = |limit| discover_rollout_history(&stores, &scope, None, None, limit);
+    assert_eq!(query(1).coverage, HistoryCoverage::Complete);
+    for id in 0..=MAX_DISCOVERY_FILES {
+        let key = format!("r-{id}");
+        fs::write(
+            stores.rollouts.join(format!("{key}.jsonl")),
+            meta_line(&key, "/mnt/repo-a", "2026-11-18T10:00:00Z"),
+        )
+        .unwrap();
+        if id == 0 {
+            assert_eq!(query(1).coverage, HistoryCoverage::Complete);
+        }
+        if id == 1 {
+            assert_eq!(query(1).coverage, HistoryCoverage::Partial);
+        }
+    }
+    let limited = query(usize::MAX);
+    assert_eq!(limited.entries.len(), MAX_DISCOVERY_FILES);
+    assert_eq!(limited.coverage, HistoryCoverage::Partial);
+    fs::rename(&stores.rollouts, temp.path().join("offline")).unwrap();
+    assert_eq!(query(1).coverage, HistoryCoverage::Unavailable);
+}
+
+#[test]
+fn unreadable_project_provenance_cannot_be_reset_by_discovery_or_registration() {
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let scope = HistoryProjectScope::from_cwd(Some("/mnt/repo-a"));
+    let path = stores.rollouts.join("r-1.jsonl");
+    fs::write(
+        &path,
+        meta_line("r-1", "/mnt/repo-a", "2026-11-18T10:00:00Z"),
+    )
+    .unwrap();
+    let index = stores.metadata.join(PROJECT_INDEX_FILENAME);
+    fs::write(&index, b"{").unwrap();
+    let catalog = discover_rollout_history(&stores, &scope, None, None, 1);
+    assert_eq!(catalog.coverage, HistoryCoverage::Unavailable);
+    assert!(catalog.entries.is_empty());
+    assert!(resolve_authorized_rollout_file(&stores, &scope, "r-1").is_err());
+    assert!(record_rollout_project_index(&stores, &path, &scope).is_err());
+    assert_eq!(fs::read(index).unwrap(), b"{");
+}

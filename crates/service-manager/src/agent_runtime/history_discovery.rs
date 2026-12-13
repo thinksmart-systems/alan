@@ -12,6 +12,7 @@ use std::{
     time::SystemTime,
 };
 
+use alan_agent_engine::HistoryCoverage;
 use alan_agent_engine::{
     AgentMachineMeta, AgentRuntimeStoreBindings, EffectStatus, MessageRecord, RolloutItem,
     RolloutMessageRole, redact_secret_tokens,
@@ -103,9 +104,11 @@ pub struct HistoryDiscoveryDiagnostic {
     pub message: String,
 }
 
-/// Complete catalog projected at `/agent/history/catalog`.
+/// Scoped catalog projected at `/agent/history/catalog`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RolloutHistoryCatalog {
+    #[serde(default)]
+    pub coverage: HistoryCoverage,
     pub current_rollout_id: Option<String>,
     pub active_project_cwd: Option<String>,
     pub active_project_fingerprint: Option<String>,
@@ -167,7 +170,7 @@ pub(crate) fn record_rollout_project_index(
         .open(stores.metadata.join("rollout-projects.lock"))?;
     lock.lock()?;
     let index_path = stores.metadata.join(PROJECT_INDEX_FILENAME);
-    let mut index = read_project_index(stores);
+    let mut index = read_project_index(stores)?;
     index.entries.insert(
         file_name.to_string(),
         RolloutProjectIndexEntry {
@@ -198,12 +201,12 @@ pub(crate) fn record_rollout_project_index(
     Ok(())
 }
 
-fn read_project_index(stores: &AgentRuntimeStoreBindings) -> RolloutProjectIndex {
-    let path = stores.metadata.join(PROJECT_INDEX_FILENAME);
-    let Ok(bytes) = fs::read(path) else {
-        return RolloutProjectIndex::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+fn read_project_index(stores: &AgentRuntimeStoreBindings) -> Result<RolloutProjectIndex> {
+    match fs::read(stores.metadata.join(PROJECT_INDEX_FILENAME)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("invalid rollout project index"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(err) => Err(err).context("unreadable rollout project index"),
+    }
 }
 
 /// Discover authorized, project-isolated rollouts under `stores.rollouts`.
@@ -215,28 +218,33 @@ pub(crate) fn discover_rollout_history(
     limit: usize,
 ) -> RolloutHistoryCatalog {
     let mut catalog = RolloutHistoryCatalog {
+        coverage: HistoryCoverage::Complete,
         current_rollout_id: current_rollout_id.map(str::to_string),
         active_project_cwd: scope.project_cwd.clone(),
         active_project_fingerprint: scope.project_fingerprint.clone(),
-        excluded_cross_project_count: 0,
-        entries: Vec::new(),
-        diagnostics: Vec::new(),
+        ..Default::default()
     };
 
-    let Ok(read_dir) = fs::read_dir(&stores.rollouts) else {
+    let (Ok(read_dir), Ok(project_index)) =
+        (fs::read_dir(&stores.rollouts), read_project_index(stores))
+    else {
+        catalog.coverage = HistoryCoverage::Unavailable;
         return catalog;
     };
 
-    let project_index = read_project_index(stores);
     let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
     for item in read_dir {
-        let Ok(entry) = item else { continue };
+        let Ok(entry) = item else {
+            catalog.coverage = HistoryCoverage::Partial;
+            continue;
+        };
         let path = entry.path();
         let Some(name_os) = path.file_name() else {
             continue;
         };
         let name = name_os.to_string_lossy().to_string();
         let Ok(meta) = fs::symlink_metadata(&path) else {
+            catalog.coverage = HistoryCoverage::Partial;
             continue;
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -261,7 +269,11 @@ pub(crate) fn discover_rollout_history(
         .map(|q| q.trim().to_ascii_lowercase())
         .filter(|q| !q.is_empty());
 
-    for (mtime, file_name, path) in candidates.into_iter().take(MAX_DISCOVERY_FILES) {
+    for (index, (mtime, file_name, path)) in candidates.into_iter().enumerate() {
+        if index >= MAX_DISCOVERY_FILES || catalog.entries.len() >= effective_limit {
+            catalog.coverage = HistoryCoverage::Partial;
+            break;
+        }
         let parsed = parse_rollout_file(
             &file_name,
             &path,
@@ -272,24 +284,27 @@ pub(crate) fn discover_rollout_history(
         let Some(entry) = parsed.entry else {
             continue;
         };
-        if !seen_ids.insert(entry.rollout_id.clone()) {
-            continue;
-        }
         if !entry_matches_scope(&entry, scope) {
             catalog.excluded_cross_project_count += 1;
+            continue;
+        }
+        if !seen_ids.insert(entry.rollout_id.clone()) {
+            catalog.coverage = HistoryCoverage::Partial;
             continue;
         }
         if let Some(q) = normalized_query.as_deref()
             && !entry_matches_query(&entry, q)
         {
+            // Clients may apply a second local filter to this shared projection.
+            catalog.coverage = HistoryCoverage::Partial;
             continue;
         }
         catalog.entries.push(entry);
-        if catalog.entries.len() >= effective_limit {
-            break;
-        }
     }
 
+    if !catalog.diagnostics.is_empty() {
+        catalog.coverage = HistoryCoverage::Partial;
+    }
     catalog.entries.sort_by(|a, b| {
         b.updated_at
             .cmp(&a.updated_at)
@@ -319,7 +334,7 @@ pub(crate) fn resolve_authorized_rollout_file(
             stores.rollouts.display()
         )
     })?;
-    let project_index = read_project_index(stores);
+    let project_index = read_project_index(stores)?;
     let mut cross_project_match = false;
     let mut candidates = Vec::new();
     for item in read_dir {
@@ -836,6 +851,7 @@ impl FlatFileService for HistoryDiscoveryService {
         }
         if ephemeral {
             return serde_json::to_vec(&RolloutHistoryCatalog {
+                coverage: HistoryCoverage::Disabled,
                 current_rollout_id: current_id,
                 active_project_cwd: scope.project_cwd,
                 active_project_fingerprint: scope.project_fingerprint,
@@ -849,8 +865,11 @@ impl FlatFileService for HistoryDiscoveryService {
             .map_err(|_| ErrorCode::Io);
         }
         let Some(stores) = stores else {
-            return serde_json::to_vec(&RolloutHistoryCatalog::default())
-                .map_err(|_| ErrorCode::Io);
+            return serde_json::to_vec(&RolloutHistoryCatalog {
+                coverage: HistoryCoverage::Unavailable,
+                ..Default::default()
+            })
+            .map_err(|_| ErrorCode::Io);
         };
         let query = self
             .query_filter

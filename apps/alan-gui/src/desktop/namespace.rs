@@ -6,6 +6,7 @@ use crate::host_runner::ManagedHost;
 use crate::model::{FsEntry, FsPreview};
 use crate::state::{Link, Store, preview};
 use crate::worker::Intent;
+use alan_agent_protocol::HistoryCoverage;
 use nsh_core::{element::input, prelude::*};
 use serde::Deserialize;
 use std::{path::Path, time::Duration};
@@ -14,6 +15,8 @@ pub(crate) const HISTORY: &str = "/agent/history/catalog";
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 pub struct Catalog {
+    #[serde(default)]
+    coverage: HistoryCoverage,
     current_rollout_id: Option<String>,
     active_project_fingerprint: Option<String>,
     entries: Vec<Entry>,
@@ -61,8 +64,21 @@ impl Entry {
     }
 }
 impl Catalog {
+    fn title(&self) -> &'static str {
+        match self.coverage {
+            HistoryCoverage::Complete => "Session history",
+            HistoryCoverage::Partial => "Session history · Partial results",
+            HistoryCoverage::Unavailable => "Session history unavailable",
+            HistoryCoverage::Disabled => "Session history disabled",
+            HistoryCoverage::Unknown => "Session history · Coverage unknown",
+        }
+    }
+
     fn resumable(&self, id: &str) -> bool {
-        self.current_rollout_id.as_deref() != Some(id)
+        !matches!(
+            self.coverage,
+            HistoryCoverage::Unavailable | HistoryCoverage::Disabled
+        ) && self.current_rollout_id.as_deref() != Some(id)
             && self
                 .active_project_fingerprint
                 .as_deref()
@@ -347,6 +363,7 @@ pub(super) fn render(store: Store, key: String) -> View {
 fn history(store: Store, key: String, catalog: Catalog) -> View {
     let query = signal(String::new());
     let selected = signal(None::<String>);
+    let heading = catalog.title();
     let entries = signal(catalog.entries);
     let current = catalog.current_rollout_id;
     let visible = move || {
@@ -370,7 +387,7 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
             column()
                 .p(px(16.))
                 .gap(px(12.))
-                .child(title("Session history"))
+                .child(title(heading))
                 .child(
                     input()
                         .placeholder("Search by goal, date, status or ID")
@@ -391,7 +408,7 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
                         || {
                             column()
                                 .p(px(18.))
-                                .child(small("No other matching sessions in this project."))
+                                .child(small("No other matches in the listed sessions."))
                         },
                     ))
                     .child(each(
@@ -502,6 +519,13 @@ mod tests {
             ..Default::default()
         };
         assert!(c.entries[0].matches("tape 12-08 OLD"));
+        assert!(c.resumable("old"));
+        let legacy: Catalog = serde_json::from_str(r#"{"entries":[]}"#).unwrap();
+        assert_eq!(legacy.coverage, HistoryCoverage::Unknown);
+        c.coverage = HistoryCoverage::Unavailable;
+        assert!(!c.resumable("old"));
+        c.coverage = HistoryCoverage::Partial;
+        assert!(c.title().contains("Partial results"));
         assert!(c.resumable("old"));
         assert!(!c.resumable("unknown"));
         c.current_rollout_id = Some("old".into());

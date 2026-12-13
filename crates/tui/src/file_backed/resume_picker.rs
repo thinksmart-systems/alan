@@ -18,6 +18,8 @@ pub(in crate::file_backed) const HISTORY_CTL_PATH: &str = "/agent/history/ctl";
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub(in crate::file_backed) struct RolloutHistoryCatalogView {
     #[serde(default)]
+    pub coverage: alan_agent_protocol::HistoryCoverage,
+    #[serde(default)]
     pub current_rollout_id: Option<String>,
     #[serde(default)]
     pub active_project_cwd: Option<String>,
@@ -371,6 +373,14 @@ pub(in crate::file_backed) fn render_lines(
             clean_text(&picker.query)
         )
     };
+    use alan_agent_protocol::HistoryCoverage;
+    let header_title = match picker.catalog.as_ref().map(|c| c.coverage) {
+        Some(HistoryCoverage::Partial) => format!("Partial results · {header_title}"),
+        Some(HistoryCoverage::Unavailable) => "Session history unavailable".into(),
+        Some(HistoryCoverage::Disabled) => "Session history disabled".into(),
+        Some(HistoryCoverage::Unknown) => format!("Coverage unknown · {header_title}"),
+        _ => header_title,
+    };
     let hint = if width >= 60 {
         "↑↓ select · Type to filter · Backspace · Enter switch · Esc cancel"
     } else {
@@ -427,7 +437,10 @@ pub(in crate::file_backed) fn render_lines(
         }
         if !picker.query.is_empty() && picker.filtered.is_empty() {
             rows.push(Line::styled(
-                format!("No rollouts match \"{}\".", clean_text(&picker.query)),
+                format!(
+                    "No listed rollouts match \"{}\".",
+                    clean_text(&picker.query)
+                ),
                 theme.muted_style(),
             ));
         }
@@ -604,6 +617,7 @@ mod tests {
 
     fn sample_catalog() -> RolloutHistoryCatalogView {
         RolloutHistoryCatalogView {
+            coverage: alan_agent_protocol::HistoryCoverage::Partial,
             current_rollout_id: Some("rollout-2".to_string()),
             active_project_cwd: Some("/mnt/project".to_string()),
             active_project_fingerprint: Some("fp-123".to_string()),
@@ -713,6 +727,7 @@ mod tests {
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
+        assert!(text.contains("Partial results"));
         assert!(text.contains("excluded 2 rollout(s)"));
         assert!(text.contains("Diagnostic (rollout-1.jsonl)"));
         assert!(text.contains("pending-checkpoint"));
