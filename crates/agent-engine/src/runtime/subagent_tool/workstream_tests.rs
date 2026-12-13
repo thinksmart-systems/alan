@@ -786,6 +786,22 @@ async fn running_workstream_rejects_concurrent_resume() {
             "persistence": "persistent"
         }),
     };
+    // The durable state cannot diagnose contention until we own the lease.
+    let guard = crate::runtime::project_workstreams::StreamLeaseGuard::try_acquire(
+        &projects_root,
+        &binding.project_key,
+        "auth",
+        crate::runtime::project_workstreams::StreamLeaseHolderKind::Cron,
+        Some("nightly"),
+    )
+    .unwrap();
+    let request = parse_subagent_spawn_request(&call.arguments).unwrap();
+    let err = super::prepare_workstream_launch(&runtime_from_harness(&mut harness), &request)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.error_kind, "workstream_locked");
+    drop(guard);
     handle_spawn_subagent_with_spawn(
         runtime_from_harness(&mut harness),
         true,
@@ -802,6 +818,20 @@ async fn running_workstream_rejects_concurrent_resume() {
         last_tool_payload(&harness.machine, "call_busy")["error_kind"],
         "workstream_running"
     );
+    crate::runtime::project_workstreams::archive_workstream_with_lease(
+        &projects_root,
+        &binding.project_key,
+        "auth",
+        None,
+    )
+    .unwrap();
+    let mut fresh = request;
+    fresh.persistence = Some(WorkstreamPersistence::OneOff);
+    let err = super::prepare_workstream_launch(&runtime_from_harness(&mut harness), &fresh)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.error_kind, "workstream_archived");
 }
 
 #[tokio::test]

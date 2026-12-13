@@ -218,6 +218,10 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
         });
     };
 
+    // A competing Cron run or another Host can replace the record between a
+    // speculative read and lock acquisition. Resolve all launch inputs under
+    // the same lease that the child will retain.
+    let lease = acquire_interactive_stream_lease(&store, stream_name)?;
     let existing = load_workstream_record(&store.projects_root, &store.project_key, stream_name)
         .map_err(|err| {
             prelaunch_err(
@@ -259,7 +263,6 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
                         ));
                     }
 
-                    let lease = acquire_interactive_stream_lease(&store, stream_name)?;
                     let write_isolation = prepare_write_isolation(
                         runtime,
                         request,
@@ -316,7 +319,6 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
                 }
 
                 revalidate_live_task_budget(runtime).await?;
-                let lease = acquire_interactive_stream_lease(&store, stream_name)?;
                 let write_isolation = prepare_write_isolation(
                     runtime,
                     request,
@@ -377,9 +379,7 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
                 });
             }
             WorkstreamState::Archived => {
-                if existing.persistence == WorkstreamPersistence::Persistent
-                    && request.persistence == Some(WorkstreamPersistence::Persistent)
-                {
+                if existing.persistence == WorkstreamPersistence::Persistent {
                     return Err(prelaunch_err(
                         "workstream_archived",
                         format!(
@@ -396,7 +396,6 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
     if persistence == WorkstreamPersistence::Persistent {
         revalidate_live_task_budget(runtime).await?;
     }
-    let lease = Some(acquire_interactive_stream_lease(&store, stream_name)?);
     let write_isolation = prepare_write_isolation(runtime, request, None, None).await?;
 
     let scope = request
@@ -424,7 +423,7 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
             store,
             name: persisted.name,
             persistence,
-            lease,
+            lease: Some(lease),
         }),
         checkpoint_resume: None,
         effective_model: request.model.clone(),
