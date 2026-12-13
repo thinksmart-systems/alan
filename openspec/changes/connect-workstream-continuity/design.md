@@ -14,8 +14,10 @@ Keep old history readable with explicit missing fields. Disable operations lacki
 
 ## Rollout writer ownership
 
-On Unix the recorder exclusively locks the newly created file until its
-writer drains. The history reader uses a nonblocking shared lock on the
+Stage each rollout privately in the same directory. Take the exclusive
+writer lock on Unix and flush the header before publishing the JSONL
+name without replacement. Retain the same open file until the writer
+drains. The history reader uses a nonblocking shared lock on the
 file it is reading. A live recorder can still be inspected. Ownership
 errors yield an unknown observation. Clients must withhold continuation
 for live or unknown rows. The Host checks again when resolving a request

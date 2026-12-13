@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::fs::{self, OpenOptions};
+use tokio::fs;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
@@ -342,31 +342,6 @@ impl RolloutRecorder {
         cwd: Option<&std::path::Path>,
         reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
     ) -> anyhow::Result<Self> {
-        // A recorder owns its unique file until the writer finishes draining.
-        // Another Host can observe this even when both Roots have the same PID.
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&rollout_path)
-            .await?;
-        #[cfg(unix)]
-        let file = {
-            let file = file.into_std().await;
-            file.try_lock()?;
-            fs::File::from_std(file)
-        };
-
-        let (tx, rx) = mpsc::unbounded_channel::<RolloutCmd>();
-        let _path = rollout_path.clone();
-
-        let task = tokio::spawn(writer::run_writer(BufWriter::new(file), rx));
-
-        let recorder = Self {
-            writer: Arc::new(RolloutWriter::new(tx, task)),
-            rollout_id: rollout_id.to_string(),
-            rollout_path: rollout_path.clone(),
-        };
-
         let meta = AgentMachineMeta {
             rollout_id: rollout_id.to_string(),
             process_path: process_path.to_string(),
@@ -377,10 +352,32 @@ impl RolloutRecorder {
             model: model.to_string(),
             reasoning_effort,
         };
-        recorder
-            .persist_batch(vec![RolloutItem::AgentMachineMeta(meta)])
-            .await?;
-
+        // A scan can take a shared lock as soon as the .jsonl name exists.
+        // Publish the locked file with its first complete record, and keep
+        // that very descriptor until the writer finishes draining.
+        let destination = rollout_path.clone();
+        let file = tokio::task::spawn_blocking(move || -> Result<_> {
+            use std::io::Write;
+            let parent = destination.parent().context("missing rollout directory")?;
+            let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+            #[cfg(unix)]
+            pending.as_file().try_lock()?;
+            let header = serde_json::to_string(&RolloutItem::AgentMachineMeta(meta))?;
+            writeln!(pending, "{header}")?;
+            pending.flush()?;
+            Ok(pending.persist_noclobber(destination)?)
+        })
+        .await??;
+        let (tx, rx) = mpsc::unbounded_channel::<RolloutCmd>();
+        let task = tokio::spawn(writer::run_writer(
+            BufWriter::new(fs::File::from_std(file)),
+            rx,
+        ));
+        let recorder = Self {
+            writer: Arc::new(RolloutWriter::new(tx, task)),
+            rollout_id: rollout_id.to_string(),
+            rollout_path: rollout_path.clone(),
+        };
         debug!(?rollout_path, "RolloutRecorder created");
         Ok(recorder)
     }

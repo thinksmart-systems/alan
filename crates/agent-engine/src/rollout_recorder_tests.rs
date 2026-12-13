@@ -527,3 +527,49 @@ async fn recorder_owns_its_history_until_the_final_writer_drains() {
     .unwrap();
     observer.unlock().unwrap();
 }
+
+/// Drive each async step separately so a directory scan can run between
+/// creation and the next poll of the recorder, even on a single thread.
+#[cfg(unix)]
+#[tokio::test]
+async fn first_history_scan_can_only_see_an_owned_initialized_recorder() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("rollout-first.jsonl");
+    let open = |id| {
+        RolloutRecorder::new_with_rollout_path(id, "/proc/8", "model", path.clone(), None, None)
+    };
+    let opening = open("first");
+    tokio::pin!(opening);
+    let mut observer = None;
+    let recorder = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let progress = futures::poll!(&mut opening);
+            // Give the filesystem worker time to complete while the creator
+            // has not yet been polled again.
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            if observer.is_none() && path.exists() {
+                let reader = std::fs::File::open(&path).unwrap();
+                assert!(matches!(
+                    reader.try_lock_shared(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                assert!(
+                    matches!(RolloutRecorder::load_history(&path).await.unwrap().as_slice(),
+                    [RolloutItem::AgentMachineMeta(meta)] if meta.rollout_id == "first")
+                );
+                observer = Some(reader);
+            }
+            if let std::task::Poll::Ready(result) = progress {
+                break result.unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(observer.is_some());
+    let saved = std::fs::read(&path).unwrap();
+    recorder.close().await.unwrap();
+    assert!(open("another").await.is_err());
+    assert_eq!(std::fs::read(path).unwrap(), saved);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

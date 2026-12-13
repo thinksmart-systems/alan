@@ -19,3 +19,8 @@ The engine regression checks that dropping a recorder clone cannot
 release the writer lock prematurely. The service test changes ownership
 after a successful lookup and checks both ID and exact path. This tests
 cooperating Unix binaries, without proving ownership for older binaries.
+
+A scan between creation and the next poll of the recorder previously
+acquired a shared lock on the empty file. Check that the first visible
+name already has a complete header and excludes that lock. A second
+publication to an occupied name must leave the original bytes intact.
