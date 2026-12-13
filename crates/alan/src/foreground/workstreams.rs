@@ -48,7 +48,6 @@ pub(super) fn build_workstream_control_handler(
         let root_transport = root_transport.clone();
         Box::pin(async move {
             let shell = alan_shell::Shell::new(root_transport);
-            let live_pids = discover_live_stream_pids(&shell).await;
             let bound = if !ephemeral
                 && let (Some(root), Some(cwd)) =
                     (projects_root.as_deref(), candidate_cwd.as_deref())
@@ -59,6 +58,16 @@ pub(super) fn build_workstream_control_handler(
                 None
             };
 
+            let catalog = if let Some((_, key)) = &bound {
+                alan_tui::live_workstream_pids(&shell, Some(key)).await?
+            } else {
+                None
+            };
+            let use_legacy = catalog.is_none();
+            let live_pids = match catalog {
+                Some(owners) => owners,
+                None => discover_live_stream_pids(&shell).await,
+            };
             match control {
                 WorkstreamControl::Inspect => {
                     if let Some((root, project_key)) = bound {
@@ -83,7 +92,9 @@ pub(super) fn build_workstream_control_handler(
                             ));
                         }
                     }
-                    if let Some(target) = scan_live_children_by_name(&shell, &name).await {
+                    if use_legacy
+                        && let Some(target) = scan_live_children_by_name(&shell, &name).await
+                    {
                         return Ok(WorkstreamControlResult::FocusResolved(target));
                     }
                     if let Some((root, project_key)) = bound
