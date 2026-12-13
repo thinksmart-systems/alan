@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     STREAMS_DIR_NAME, ensure_projects_subdir, validate_identifier, validate_project_key,
-    validate_projects_root, verify_existing_regular_file,
+    validate_projects_root, verify_existing_regular_file, verify_existing_subdir,
 };
 
 const STREAM_LEASE_VERSION: u16 = 1;
@@ -38,6 +38,17 @@ pub struct StreamLeaseMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_id: Option<String>,
     pub acquired_at: String,
+}
+
+/// Point-in-time discovery only. A writer must still acquire its own lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum StreamLeaseObservation {
+    Available,
+    Held {
+        holder_hint: Option<StreamLeaseHolderKind>,
+    },
+    Unknown,
 }
 
 /// Result of attempting to acquire `streams/<stream_name>.lock`.
@@ -66,6 +77,50 @@ impl StreamLeaseGuard {
             .join(project_key)
             .join(STREAMS_DIR_NAME)
             .join(format!("{name}.lock")))
+    }
+
+    /// Inspect the advisory lock without creating storage or trusting leftover
+    /// metadata. The holder kind can race a release or takeover, so it is only
+    /// a hint. Never project the OS pid as an Alan Process identity.
+    pub fn observe(projects_root: &Path, project_key: &str, name: &str) -> StreamLeaseObservation {
+        Self::probe(projects_root, project_key, name).unwrap_or(StreamLeaseObservation::Unknown)
+    }
+
+    fn probe(
+        projects_root: &Path,
+        project_key: &str,
+        name: &str,
+    ) -> Result<StreamLeaseObservation> {
+        let path = Self::lock_path(projects_root, project_key, name)?;
+        let Some(dir) = verify_existing_subdir(projects_root, &[project_key, STREAMS_DIR_NAME])?
+        else {
+            return Ok(StreamLeaseObservation::Available);
+        };
+        if !verify_existing_regular_file(&dir, &path)? {
+            return Ok(StreamLeaseObservation::Available);
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = options.open(&path)?;
+        ensure!(file.metadata()?.is_file(), "invalid lease file");
+        match file.try_lock_shared() {
+            Ok(()) => {
+                file.unlock()?;
+                Ok(StreamLeaseObservation::Available)
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                let holder_hint = read_lock_metadata_best_effort(&mut file)
+                    .filter(|m| m.version == STREAM_LEASE_VERSION && m.stream_name == name)
+                    .map(|m| m.holder_kind);
+                Ok(StreamLeaseObservation::Held { holder_hint })
+            }
+            Err(fs::TryLockError::Error(err)) => Err(err.into()),
+        }
     }
 
     /// Non-blockingly try to acquire the exclusive lease lock for `stream_name`.
@@ -198,6 +253,52 @@ fn in_process_leases() -> &'static Mutex<HashMap<PathBuf, StreamLeaseMetadata>> 
 fn read_lock_metadata_best_effort(file: &mut File) -> Option<StreamLeaseMetadata> {
     let mut raw = String::new();
     let _ = file.seek(SeekFrom::Start(0));
-    let _ = file.read_to_string(&mut raw);
+    file.take(8192).read_to_string(&mut raw).ok()?;
     serde_json::from_str::<StreamLeaseMetadata>(raw.trim()).ok()
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn lock_state_outlives_neither_the_guard_nor_its_foreign_owner() {
+        use StreamLeaseObservation::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let key = "proj-demo";
+        let path = StreamLeaseGuard::lock_path(root, key, "docs").unwrap();
+        let probe = || StreamLeaseGuard::observe(root, key, "docs");
+        assert_eq!(probe(), Available);
+        assert!(!path.parent().unwrap().exists());
+        let lease = StreamLeaseGuard::try_acquire(
+            root,
+            key,
+            "docs",
+            StreamLeaseHolderKind::Cron,
+            Some("nightly"),
+        )
+        .unwrap();
+        assert!(matches!(&lease, StreamLeaseAcquireResult::Acquired(_)));
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(
+            probe(),
+            Held {
+                holder_hint: Some(StreamLeaseHolderKind::Cron)
+            }
+        );
+        drop(lease);
+        assert_eq!(probe(), Available);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::write(&path, b"{").unwrap();
+        let foreign = File::options().write(true).open(&path).unwrap();
+        foreign.try_lock().unwrap();
+        assert_eq!(probe(), Held { holder_hint: None });
+        drop(foreign);
+        assert_eq!(probe(), Available);
+        assert_eq!(StreamLeaseGuard::observe(root, key, "../docs"), Unknown);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(probe(), Unknown);
+    }
 }

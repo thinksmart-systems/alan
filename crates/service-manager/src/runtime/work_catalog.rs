@@ -2,8 +2,10 @@
 //! a child (including an isolated Arena contender) has its own mount table.
 
 use crate::agent_runtime::AgentRuntimeService;
+use alan_agent_engine::{StreamLeaseGuard, runtime::StreamLeaseObservation};
 use alan_kernel::{Pid, ProcFs, Status};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
@@ -53,6 +55,7 @@ struct Catalog {
     ledger: alan_agent_engine::ProjectLedger,
     boot_id: Uuid,
     active: Vec<ActiveChild>,
+    leases: BTreeMap<String, StreamLeaseObservation>,
 }
 
 #[derive(Serialize)]
@@ -107,13 +110,14 @@ impl FlatFileService for WorkCatalog {
             return Err(ErrorCode::NotFound);
         }
         let store = self.store.clone();
-        let ledger = tokio::task::spawn_blocking(move || snapshot(&store))
+        let (ledger, leases) = tokio::task::spawn_blocking(move || snapshot(&store))
             .await
             .map_err(|_| ErrorCode::Io)??;
         serde_json::to_vec(&Catalog {
             ledger,
             boot_id: self.boot_id,
             active: self.active()?,
+            leases,
         })
         .map_err(|_| ErrorCode::Io)
     }
@@ -125,7 +129,13 @@ impl FlatFileService for WorkCatalog {
 
 fn snapshot(
     store: &ProjectWorkstreamStoreRef,
-) -> Result<alan_agent_engine::ProjectLedger, ErrorCode> {
+) -> Result<
+    (
+        alan_agent_engine::ProjectLedger,
+        BTreeMap<String, StreamLeaseObservation>,
+    ),
+    ErrorCode,
+> {
     let binding = load_project_binding(&store.projects_root, &store.project_key)
         .map_err(|_| ErrorCode::Io)?
         .ok_or(ErrorCode::NoAccess)?;
@@ -137,10 +147,15 @@ fn snapshot(
     if ledger.version != PROJECT_LEDGER_VERSION {
         return Err(ErrorCode::Unsupported);
     }
+    let mut leases = BTreeMap::new();
     for stream in &mut ledger.streams {
         if stream.version != WORKSTREAM_RECORD_VERSION {
             return Err(ErrorCode::Unsupported);
         }
+        leases.insert(
+            stream.name.clone(),
+            StreamLeaseGuard::observe(&store.projects_root, &store.project_key, &stream.name),
+        );
         // Legacy records contain Host paths and bare /proc/<pid> strings.
         // Expose equality within this project, never a path to open or a live identity.
         for reference in [
@@ -160,7 +175,7 @@ fn snapshot(
                 });
         }
     }
-    Ok(ledger)
+    Ok((ledger, leases))
 }
 
 #[cfg(test)]
@@ -304,6 +319,8 @@ mod tests {
                                 shell.cat(&format!("{path}/kind")).await.unwrap(),
                                 b"structured_input"
                             );
+                            assert_eq!(observed["leases"]["docs"]["state"], "held");
+                            assert_eq!(observed["leases"]["docs"]["holder_hint"], "interactive");
                             let conflict = alan_agent_engine::archive_workstream_with_lease(
                                 projects.path(),
                                 &binding.project_key,
@@ -356,6 +373,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cron_and_client_contend_across_processes() {
+        use alan_agent_engine::{
+            CronStreamExecutionSpec, CronStreamPrepareResult, StreamLeaseAcquireResult,
+            StreamLeaseHolderKind, prepare_stateful_cron_stream_run,
+        };
+        use std::{
+            process::{Command, Stdio},
+            time::Duration,
+        };
+        const FIXTURE: &str = "ALAN_CATALOG_CRON_FIXTURE";
+        if let Some(dir) = std::env::var_os(FIXTURE) {
+            let spec = CronStreamExecutionSpec {
+                workflow_id: "daily".into(),
+                project_key: std::env::var("ALAN_CATALOG_CRON_KEY").unwrap(),
+                stream_name: "docs".into(),
+                scope: None,
+                max_consecutive_failures: 2,
+                compaction_threshold_tokens: None,
+                per_run_budget_usd: None,
+            };
+            let CronStreamPrepareResult::Ready { lease, .. } = prepare_stateful_cron_stream_run(
+                std::path::Path::new(&dir),
+                &spec,
+                "run-one",
+                "evidence",
+                || Ok(()),
+            )
+            .await
+            .unwrap() else {
+                panic!("missing Cron lease")
+            };
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            // Simulate leaving without a completion record.
+            drop(lease);
+            return;
+        }
+
+        let projects = tempfile::tempdir().unwrap();
+        let root = projects.path();
+        let repo = tempfile::tempdir().unwrap();
+        let binding = bind_project_dir(root, repo.path(), None).unwrap();
+        let manager = boot(
+            Some(ProjectStartupContext::load_read_only(root, &binding).unwrap()),
+            false,
+        )
+        .await;
+        let shell = Shell::new(InProcessTransport::new(
+            manager.local_entry().namespace_for_local_client(),
+        ));
+        let mut cron = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::work_catalog::tests::cron_and_client_contend_across_processes",
+            ])
+            .env(FIXTURE, root)
+            .env("ALAN_CATALOG_CRON_KEY", &binding.project_key)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let observed = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let catalog: serde_json::Value =
+                    serde_json::from_slice(&shell.cat(PATH).await.unwrap()).unwrap();
+                if catalog["leases"]["docs"]["holder_hint"] == "cron" {
+                    break catalog;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let acquire = || {
+            StreamLeaseGuard::try_acquire(
+                root,
+                &binding.project_key,
+                "docs",
+                StreamLeaseHolderKind::Interactive,
+                None,
+            )
+            .unwrap()
+        };
+        let attempt = acquire();
+        drop(cron.stdin.take());
+        assert!(cron.wait().unwrap().success());
+        assert_eq!(observed.unwrap()["leases"]["docs"]["state"], "held");
+        assert!(matches!(
+            attempt,
+            StreamLeaseAcquireResult::Contention { .. }
+        ));
+        let after: serde_json::Value =
+            serde_json::from_slice(&shell.cat(PATH).await.unwrap()).unwrap();
+        assert_eq!(after["streams"][0]["state"], "running");
+        assert_eq!(after["leases"]["docs"]["state"], "available");
+        assert_eq!(after["active"], serde_json::json!([]));
+        assert!(matches!(acquire(), StreamLeaseAcquireResult::Acquired(_)));
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn local_clients_open_current_ledger_only_for_bound_project() {
         let projects = tempfile::tempdir().unwrap();
         let a = tempfile::tempdir().unwrap();
@@ -392,6 +507,25 @@ mod tests {
         let catalog: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(catalog["boot_id"], manager.boot_id().to_string());
         assert_eq!(catalog["active"], serde_json::json!([]));
+        assert_eq!(catalog["leases"]["one"]["state"], "available");
+        let lease = StreamLeaseGuard::try_acquire(
+            root,
+            &first.project_key,
+            "one",
+            alan_agent_engine::StreamLeaseHolderKind::Cron,
+            Some("private-workflow"),
+        )
+        .unwrap();
+        let held: serde_json::Value =
+            serde_json::from_slice(&shell.cat(PATH).await.unwrap()).unwrap();
+        assert_eq!(
+            held["leases"]["one"],
+            serde_json::json!({"state":"held","holder_hint":"cron"})
+        );
+        drop(lease);
+        let after: serde_json::Value =
+            serde_json::from_slice(&shell.cat(PATH).await.unwrap()).unwrap();
+        assert_eq!(after["leases"]["one"]["state"], "available");
         let ledger: ProjectLedger = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(ledger.streams.len(), 1);
         let stream = &ledger.streams[0];

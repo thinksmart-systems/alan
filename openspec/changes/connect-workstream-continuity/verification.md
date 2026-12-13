@@ -84,3 +84,20 @@ Run the service `work_catalog` and engine `delegated_child_run` tests.
 The first exercises a pending question and competing archive. The
 second covers cancellation and foreground handoff. This evidence
 covers local discovery only.
+
+### Lease observation on macOS arm64
+
+Run `cargo test --locked --offline -p alan-agent-engine --lib lease` and
+`cargo test --locked --offline -p alan-service-manager --lib work_catalog`.
+The cross-process case starts a Stateful Cron preparation in a child test
+process. Its grant callback is a fixture. An independent live Host reads
+`/mnt/work/catalog` and observes the advisory lock held with a Cron hint.
+An interactive writer gets contention. Closing the fixture's stdin releases
+the lease without a finalization record. The Ledger still says running, the
+lock is now available and there is no active Process. Only a fresh interactive
+acquisition admits the next writer.
+
+A probe creates no directory or lock file and never publishes a Host PID.
+Missing metadata under contention cannot establish the holder. An invalid
+lock path produces unknown. Holder kind is a hint because the lock may change
+during observation. This does not qualify the scheduler or authorize resume.
