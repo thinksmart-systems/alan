@@ -224,7 +224,9 @@ where
     if matches!(submission.op, Op::Resume { .. }) && state.machine.task_budget_wait.is_none() {
         state.observe_input_shadow(&submission, cancel).await?;
     }
-    if owner_work::handle(state, &submission, emit, cancel).await? {
+    if new_agent::handle(state, &submission, emit, cancel).await?
+        || owner_work::handle(state, &submission, emit, cancel).await?
+    {
         return Ok(());
     }
 

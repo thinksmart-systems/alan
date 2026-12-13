@@ -12,6 +12,7 @@ mod content;
 mod event;
 mod host_auth;
 mod memory;
+mod new_agent;
 mod op;
 mod owner_work;
 mod process;
@@ -67,5 +68,6 @@ pub use ui_surface::{
     UiSystem1Calibration, UiSystem1Snapshot, UiThinkingSnapshot, UiThinkingState, UiUsageSnapshot,
 };
 
+pub use new_agent::NewAgentRequest;
 pub use owner_work::{OwnerCandidate, OwnerSourceRange, OwnerWorkControl, OwnerWorkRequest};
 pub use user_input::{InputIntent, UserInputRecord, parse_input_prefix};
