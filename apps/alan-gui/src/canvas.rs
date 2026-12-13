@@ -2864,11 +2864,11 @@ mod tests {
     fn proof_chips_scope_to_current_turn_and_invalidate_superseded_checks() {
         use crate::model::tag_current_turn_actions;
 
-        let u1 = br#"{"version":1,"kind":"message","role":"user","content":"run tests"}
+        let u1 = br#"{"version":1,"kind":"message","role":"user","submission_id":"s1","content":"run tests"}
 "#;
         let a1 = br#"{"version":1,"kind":"message","role":"assistant","content":"all green"}
 "#;
-        let u2 = br#"{"version":1,"kind":"message","role":"user","content":"update code"}
+        let u2 = br#"{"version":1,"kind":"message","role":"user","submission_id":"s2","content":"update code"}
 "#;
         let a2 = br#"{"version":1,"kind":"message","role":"assistant","content":"updated"}
 "#;

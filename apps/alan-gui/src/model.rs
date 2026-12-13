@@ -276,10 +276,14 @@ impl ActionReceipt {
     }
 }
 
-fn is_tape_user_input_line(line: &str) -> bool {
-    serde_json::from_str::<Value>(line).ok().is_some_and(|v| {
-        v.get("kind").and_then(Value::as_str) == Some("message")
-            && v.get("role").and_then(Value::as_str) == Some("user")
+// A recovered dialogue has display-only user messages without submission IDs.
+// Restored action receipts are republished after them, independently of turn order.
+fn user_input_admitted(line: &str) -> Option<bool> {
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    (v["kind"] == "message" && v["role"] == "user").then(|| {
+        v["submission_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
     })
 }
 
@@ -291,11 +295,15 @@ pub fn tag_current_turn_actions(
     tape_bytes: &[u8],
     events_bytes: &[u8],
 ) {
-    let total_inputs = String::from_utf8_lossy(tape_bytes)
-        .lines()
-        .filter(|line| is_tape_user_input_line(line))
-        .count();
-    if total_inputs == 0 {
+    let mut total_inputs = 0usize;
+    let mut admitted = false;
+    for line in String::from_utf8_lossy(tape_bytes).lines() {
+        if let Some(live) = user_input_admitted(line) {
+            total_inputs += 1;
+            admitted = live;
+        }
+    }
+    if !admitted {
         for action in actions {
             action.in_current_turn = false;
         }
@@ -322,7 +330,7 @@ pub fn tag_current_turn_actions(
             }
             let slice = String::from_utf8_lossy(&tape_bytes[tape_cursor..end]);
             for tape_line in slice.lines() {
-                if is_tape_user_input_line(tape_line) {
+                if user_input_admitted(tape_line).is_some() {
                     seen_inputs += 1;
                 }
             }
@@ -1686,12 +1694,43 @@ not json
     }
 
     #[test]
+    fn restored_actions_are_not_checks_for_the_latest_turn() {
+        let recovered =
+            br#"{"kind":"message","role":"user","content":"cargo test","input_intent":"command"}
+{"kind":"message","role":"user","content":"summarize"}
+"#;
+        let mut actions = vec![ActionReceipt::from_files(
+            "a0",
+            "bash",
+            "completed",
+            r#"{"command":"cargo test"}"#,
+        )];
+        let events = format!("tape:{}\naction:a0\n", recovered.len());
+        tag_current_turn_actions(&mut actions, recovered, events.as_bytes());
+        assert!(!actions[0].in_current_turn);
+
+        let input = br#"{"kind":"message","role":"user","submission_id":"s4","content":"run tests"}
+"#;
+        let tape = [recovered.as_slice(), input.as_slice()].concat();
+        let events = format!("{events}tape:{}\naction:a1\n", input.len());
+        actions.push(ActionReceipt::from_files(
+            "a1",
+            "bash",
+            "failed",
+            r#"{"command":"cargo test"}"#,
+        ));
+        tag_current_turn_actions(&mut actions, &tape, events.as_bytes());
+        assert!(!actions[0].in_current_turn);
+        assert!(actions[1].in_current_turn);
+    }
+
+    #[test]
     fn tag_current_turn_actions_scopes_to_latest_user_input() {
-        let u1 = br#"{"version":1,"kind":"message","role":"user","content":"run tests"}
+        let u1 = br#"{"version":1,"kind":"message","role":"user","submission_id":"s1","content":"run tests"}
 "#;
         let a1 = br#"{"version":1,"kind":"message","role":"assistant","content":"tests passed"}
 "#;
-        let u2 = br#"{"version":1,"kind":"message","role":"user","content":"edit file"}
+        let u2 = br#"{"version":1,"kind":"message","role":"user","submission_id":"s2","content":"edit file"}
 "#;
         let a2 = br#"{"version":1,"kind":"message","role":"assistant","content":"edited"}
 "#;
@@ -1719,7 +1758,7 @@ not json
         assert!(actions[2].in_current_turn);
 
         // Turn with no actions in the latest turn excludes earlier turn's check.
-        let u3 = br#"{"version":1,"kind":"message","role":"user","content":"summarize"}
+        let u3 = br#"{"version":1,"kind":"message","role":"user","submission_id":"s3","content":"summarize"}
 "#;
         tape.extend_from_slice(u3);
         let events_no_new_action = format!("{events}tape:{}\n", u3.len());
