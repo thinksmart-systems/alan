@@ -54,6 +54,13 @@ pub async fn live_workstream_pids(
         .context("Root unavailable")?;
     ensure!(cat.root_pid == Some(root), "Workstream Root changed");
 
+    // A single Process must not be reachable under two dispatch identities.
+    let mut seen = BTreeSet::new();
+    let duplicates: BTreeSet<_> = cat
+        .active
+        .iter()
+        .filter_map(|c| (!seen.insert(c.child_pid)).then_some(c.child_pid))
+        .collect();
     let mut names = BTreeSet::new();
     let mut map = BTreeMap::new();
     for child in cat.active {
@@ -71,6 +78,13 @@ pub async fn live_workstream_pids(
             && child.child_pid > 0
             && child.child_pid != root
             && !child.child_run_id.trim().is_empty()
+            && !duplicates.contains(&child.child_pid)
+            && shell
+                .cat(&format!("/proc/{}/parent", child.child_pid))
+                .await
+                .ok()
+                .and_then(|b| std::str::from_utf8(&b).ok()?.trim().parse::<u64>().ok())
+                == Some(root)
         {
             map.insert(name, child.child_pid);
         }
@@ -107,6 +121,8 @@ mod tests {
             ),
             ("agent/9/machine/tape".into(), vec![]),
             ("agent/10/machine/tape".into(), vec![]),
+            ("proc/9/parent".into(), b"8\n".to_vec()),
+            ("proc/11/parent".into(), b"7\n".to_vec()),
             ("proc/9/status".into(), b"running".to_vec()),
             ("proc/10/status".into(), b"exited".to_vec()),
         ]);
@@ -138,7 +154,16 @@ mod tests {
             stale[key] = value;
             assert!(live_workstream_pids(&session(stale), None).await.is_err());
         }
+        let mut alias = child.clone();
+        alias["stream_name"] = json!("alias");
+        let mut wrong_parent = child.clone();
+        wrong_parent["child_pid"] = json!(11);
+        let mut absent_parent = child.clone();
+        absent_parent["child_pid"] = json!(12);
         for active in [
+            json!([wrong_parent]),
+            json!([absent_parent]),
+            json!([child, alias]),
             json!([child, child]),
             json!([child, child, child]),
             json!([]),
