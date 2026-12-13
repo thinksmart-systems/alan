@@ -404,7 +404,12 @@ fn build_activity_rows(
             continue;
         }
         let streams = p.streams.iter().filter(|s| s.state != "archived").count();
-        let (status, activity) = if is_starting(&p.canonical_root_path) {
+        let (status, activity) = if instances
+            .iter()
+            .any(|i| i.belongs_to(&p.canonical_root_path))
+        {
+            ("multiple", "Choose an instance".to_string())
+        } else if is_starting(&p.canonical_root_path) {
             ("starting", "Starting session".to_string())
         } else if !p.path_exists() {
             ("error", "Folder no longer exists".to_string())
@@ -1038,7 +1043,7 @@ fn process_receipts(store: Store) -> View {
                 i.snap
                     .processes
                     .into_iter()
-                    .filter(|p| p.agent_path != i.snap.root_agent)
+                    .filter(|p| p.agent_path != i.snap.root_agent && p.status != "exited")
                     .map(|p| (fk.clone(), active_agent.clone(), p))
                     .collect::<Vec<_>>()
             })
@@ -1088,7 +1093,7 @@ fn process_receipts(store: Store) -> View {
                                         ink::clear()
                                     })
                                     .hover(|s| s.bg(ink::hover()))
-                                    .on_press(move || store.focus_agent(&fk, target.clone()))
+                                    .on_press(move || store.reveal_process(&fk, &target))
                                     .child(avatar::agent_avatar(
                                         seed,
                                         AvatarRole::Worker,

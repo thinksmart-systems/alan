@@ -27,6 +27,11 @@ fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
 
 /// Registers Command Palette (`PALETTE_OPEN` + revealed `PALETTE_QUERY` combobox).
 pub(crate) fn register_palette_controls(store: Store) {
+    effect(move || {
+        if !store.palette_open.get() && store.choosing_boot.get_untracked().is_some() {
+            store.choosing_boot.set(None);
+        }
+    });
     let palette_open = use_dialog_parts(
         DialogPartsConfig::new(
             ids::PALETTE_OPEN,
@@ -257,6 +262,18 @@ fn running(store: Store, key: &str, path: &str) -> bool {
     })
 }
 pub fn items(store: Store) -> Vec<Item> {
+    if let Some(dir) = store.choosing_boot.get() {
+        return store.instances.with(|list| {
+            list.iter()
+                .filter(|i| i.belongs_to(&dir))
+                .map(|i| Item {
+                    label: format!("{} · {}", i.label(), i.candidate.short_id()),
+                    hint: format!("{} · {}", i.agent_path(), i.state_text()),
+                    command: Command::Focus(i.key().to_owned()),
+                })
+                .collect()
+        });
+    }
     let mut out = vec![
         Item {
             label: "Go to Activity".into(),
@@ -310,8 +327,8 @@ pub fn items(store: Store) -> Vec<Item> {
         });
     }
     store.instances.with(|list| {
-        for i in list {
-            for p in &i.snap.processes {
+        for i in list.iter().filter(|i| i.link == crate::state::Link::Live) {
+            for p in i.snap.processes.iter().filter(|p| p.status != "exited") {
                 let command = Command::Agent(i.key().into(), p.agent_path.clone());
                 if !presented.contains(&(i.key().to_owned(), p.agent_path.clone())) {
                     desktop.push(Item {
@@ -377,6 +394,8 @@ pub fn items(store: Store) -> Vec<Item> {
         for p in list {
             let state = if let Some(inst) = store.instance_for_project(p) {
                 crate::components::status_word(&inst.state_text()).to_string()
+            } else if store.has_project_boot(&p.canonical_root_path) {
+                "choose instance".into()
             } else if store.is_starting_project(&p.canonical_root_path) {
                 "starting".into()
             } else {
@@ -398,7 +417,7 @@ pub fn items(store: Store) -> Vec<Item> {
                 word.to_string()
             };
             out.push(Item {
-                label: format!("Go to session {}", i.label()),
+                label: format!("Go to session {} · {}", i.label(), i.candidate.short_id()),
                 hint,
                 command: Command::Focus(i.key().to_string()),
             });
@@ -522,7 +541,7 @@ fn run(store: Store, command: &Command) {
                 store.jump_to_yield(&att);
             }
         }
-        Command::Agent(key, path) => store.open_agent(key.clone(), path.clone(), false),
+        Command::Agent(key, path) => store.reveal_process(key, path),
         Command::Namespace(path) => store.browse_active(path),
         Command::Independent => store.independent(None),
         Command::NewAgent => store.delegate(),
@@ -548,8 +567,29 @@ fn run(store: Store, command: &Command) {
             return;
         }
         Command::OpenSettings => store.open_settings(),
-        Command::SelectProject(project_key) => store.select_project(project_key),
-        Command::Focus(key) => store.select_instance(key),
+        Command::SelectProject(project_key) => {
+            store.select_project(project_key);
+            if store.choosing_boot.get_untracked().is_some() {
+                return;
+            }
+        }
+        Command::Focus(key) => {
+            let dir = store.choosing_boot.get_untracked();
+            if store.instances.with_untracked(|list| {
+                list.iter()
+                    .any(|i| i.key() == key && dir.as_ref().is_none_or(|d| i.belongs_to(d)))
+            }) {
+                store.select_instance(key);
+                if dir.is_some() {
+                    store.persist_prefs();
+                }
+            } else {
+                store
+                    .toast
+                    .set(Some(("Session no longer available".into(), false)));
+                return;
+            }
+        }
         Command::Attach(boot) => {
             store.settings_open.set(false);
             let candidate = store
@@ -991,6 +1031,127 @@ pub fn render_mount_picker(store: Store) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_process_reveal_reuses_the_tile_and_refuses_a_stale_choice() {
+        use crate::agent_bridge::tests::mock_live_instance;
+        use nsh_ui_sdk::AgentCoreHarness;
+        let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            (view(), store)
+        });
+        harness.with_agent(move |_| {
+            let mut i = mock_live_instance("first", "/agent/8", "/agent/8");
+            let mut other = mock_live_instance("second", "/agent/8", "/agent/8");
+            let child = crate::model::ProcessNode {
+                pid: 33,
+                agent_path: "/agent/33".into(),
+                parent_pid: Some(8),
+                title: "background".into(),
+                status: "running".into(),
+                isolation: String::new(),
+            };
+            i.snap.processes.push(child.clone());
+            other.snap.processes.push(child);
+            store.instances.set(vec![i, other]);
+            store.open_agent("first".into(), "/agent/8".into(), false);
+            let find = |boot: &str| {
+                items(store)
+                    .into_iter()
+                    .find(|item| {
+                        matches!(&item.command,
+                Command::Agent(k, p) if k == boot && p == "/agent/33")
+                    })
+                    .unwrap()
+                    .command
+            };
+            let stale = find("second");
+            let live = find("first");
+            assert_eq!(crate::desktop::window_commands(store).len(), 1);
+            assert_eq!(store.focused().unwrap().agent_path(), "/agent/8");
+            run(store, &live);
+            assert_eq!(store.focused().unwrap().agent_path(), "/agent/33");
+            store.reveal_process("first", "/agent/33");
+            assert_eq!(crate::desktop::window_commands(store).len(), 2);
+            store
+                .instances
+                .update(|list| list[1].snap.processes[0].status = "exited".into());
+            run(store, &stale);
+            assert_eq!(store.focus.get_untracked().as_deref(), Some("first"));
+            assert_eq!(crate::desktop::window_commands(store).len(), 2);
+            assert!(matches!(store.toast.get_untracked(), Some((_, false))));
+        });
+    }
+
+    #[test]
+    fn directory_selection_requires_a_boot_and_rejects_a_disappearing_choice() {
+        use crate::agent_bridge::tests::mock_live_instance;
+        use crate::cli_bridge::ProjectRecordDto;
+        use nsh_ui_sdk::AgentCoreHarness;
+        let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            (view(), store)
+        });
+        harness.with_agent(move |_| {
+            let root = PathBuf::from("/fixture/same");
+            let project = ProjectRecordDto {
+                project_key: "project".into(),
+                canonical_root_path: root.clone(),
+                grant_ref: None,
+                counts: Default::default(),
+                active_non_archived: 0,
+                unread_inbox_count: 0,
+                streams: vec![],
+            };
+            let make = |key| {
+                let mut i = mock_live_instance(key, "/agent/8", "/agent/8");
+                i.project_dir = Some(root.clone());
+                i
+            };
+            let mut chat = make("ephemeral");
+            chat.ephemeral = true;
+            chat.project_dir = None;
+            store.projects.set(vec![project.clone()]);
+            store
+                .instances
+                .set(vec![make("boot-one"), make("boot-two"), chat]);
+            store.focus.set(Some("boot-two".into()));
+            assert_eq!(
+                store.instance_for_project(&project).unwrap().key(),
+                "boot-two"
+            );
+            store.focus.set(None);
+            store.draft.set("keep".into());
+            assert!(store.instance_for_project(&project).is_none());
+            run(store, &Command::SelectProject("project".into()));
+            assert!(store.palette_open.get_untracked());
+            let choices = items(store);
+            assert_eq!(choices.len(), 2);
+            assert!(choices[1].label.contains("boot-two"));
+            assert!(
+                store
+                    .submit_confirmed(
+                        crate::state::ConfirmedSubmitTarget::Project {
+                            project_key: "project".into()
+                        },
+                        "hello".into(),
+                        false,
+                        vec![]
+                    )
+                    .is_err()
+            );
+            store.instances.update(|rows| {
+                rows.remove(1);
+            });
+            run(store, &choices[1].command);
+            assert_eq!(store.focus.get_untracked(), None);
+            assert_eq!(store.draft.get_untracked(), "keep");
+            assert_eq!(
+                store.instance_for_project(&project).unwrap().key(),
+                "boot-one"
+            );
+        });
+    }
 
     fn item(label: &str) -> Item {
         Item {

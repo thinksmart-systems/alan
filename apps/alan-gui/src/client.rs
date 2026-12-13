@@ -275,7 +275,11 @@ impl Session {
         let root = self.root_agent().await?;
         let (processes, complete) = self.processes(&root).await;
         let mut peers = Vec::new();
-        for p in processes.iter().filter(|p| p.agent_path != agent) {
+        for p in processes
+            .iter()
+            .take(PROCESS_DETAIL_LIMIT)
+            .filter(|p| p.agent_path != agent)
+        {
             let path = &p.agent_path;
             let (activity, queue) = self.work_state(path).await;
             let (requests, requests_complete) = self.pending_requests(path).await;
@@ -330,10 +334,22 @@ impl Session {
             pids.sort_by_key(|&pid| (pid != rp, pid));
         }
 
-        const LIMIT: usize = 32;
-        let complete = listed && pids.len() <= LIMIT;
+        // The /agent listing is already scoped to this client. Bound the extra
+        // per-process reads without dropping discoverable targets from Quick Open.
+        let complete = listed && pids.len() <= PROCESS_DETAIL_LIMIT;
         let mut nodes = Vec::new();
-        for pid in pids.into_iter().take(LIMIT) {
+        for (index, pid) in pids.into_iter().enumerate() {
+            if index >= PROCESS_DETAIL_LIMIT {
+                nodes.push(ProcessNode {
+                    pid,
+                    agent_path: format!("/agent/{pid}"),
+                    parent_pid: None,
+                    status: "unknown".into(),
+                    isolation: String::new(),
+                    title: "Agent".into(),
+                });
+                continue;
+            }
             let base = format!("/proc/{pid}");
             let status = lossy(self.shell.cat(&format!("{base}/status")).await)
                 .trim()
@@ -754,6 +770,7 @@ impl Session {
     }
 }
 
+const PROCESS_DETAIL_LIMIT: usize = 32;
 const PEER_TAPE_LIMIT: u64 = 128 * 1024;
 
 // Pin the range to the observed EOF. A concurrent append belongs to the next refresh.
@@ -816,17 +833,50 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn an_oversized_listing_preserves_every_target_without_claiming_full_coverage() {
+        use alan_ap::{Fid, FileServer, reference::MemFs};
+        let fs = Arc::new(MemFs::writable());
+        fs.create(Fid::ROOT, Fid(101), "agent", FileKind::Dir)
+            .await
+            .unwrap();
+        for pid in 1..=34 {
+            fs.create(Fid(101), Fid(101 + pid), &pid.to_string(), FileKind::Dir)
+                .await
+                .unwrap();
+            fs.clunk(Fid(101 + pid)).await.unwrap();
+        }
+        fs.clunk(Fid(101)).await.unwrap();
+        let session = Session {
+            shell: Shell::new(InProcessTransport::new(fs)),
+            boot_id: "test".into(),
+            runtime_dir: PathBuf::new(),
+        };
+        let (nodes, complete) = session.processes("/agent/34").await;
+        assert!(!complete);
+        assert_eq!(nodes.len(), 34);
+        assert_eq!(nodes[0].agent_path, "/agent/34");
+        assert_eq!(nodes[33].agent_path, "/agent/33");
+        assert_eq!(nodes[33].status, "unknown");
+        assert!(nodes[33].isolation.is_empty());
+    }
+
+    #[tokio::test]
     async fn selected_requires_the_same_branch_workspace_and_revision() {
         use alan_ap::{Fid, FileServer, reference::MemFs};
         let fs = Arc::new(MemFs::writable());
-        for (base, id, name, kind) in [
+        let entries = [
             (Fid::ROOT, Fid(101), "mnt", FileKind::Dir),
             (Fid(101), Fid(102), "branch", FileKind::Dir),
             (Fid(102), Fid(103), "branches", FileKind::Dir),
             (Fid(103), Fid(104), "a", FileKind::File),
             (Fid(102), Fid(105), "selected", FileKind::File),
-        ] {
+        ];
+        for (base, id, name, kind) in entries {
             fs.create(base, id, name, kind).await.unwrap();
+        }
+        // Release fixture fids before Shell allocates from the process-wide sequence.
+        for (_, fid, _, _) in entries {
+            fs.clunk(fid).await.unwrap();
         }
         let session = Session {
             shell: Shell::new(InProcessTransport::new(fs)),

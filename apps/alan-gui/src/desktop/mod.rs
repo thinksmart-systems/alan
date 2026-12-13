@@ -357,6 +357,25 @@ impl Store {
             self.activate(id);
         }
     }
+    /// Both the inline receipt and Quick Open can outlive the observed Process.
+    pub(crate) fn reveal_process(&self, key: &str, path: &str) {
+        if self.instances.with_untracked(|list| {
+            list.iter().any(|i| {
+                i.key() == key
+                    && i.link == crate::state::Link::Live
+                    && i.snap
+                        .processes
+                        .iter()
+                        .any(|p| p.agent_path == path && p.status != "exited")
+            })
+        }) {
+            self.open_agent(key.to_owned(), path.to_owned(), false);
+        } else {
+            self.toast
+                .set(Some(("Agent no longer available".into(), false)));
+        }
+    }
+
     pub(crate) fn open_agent(&self, key: String, path: String, another: bool) {
         self.open_tile(Target::Agent(key, path), another);
     }

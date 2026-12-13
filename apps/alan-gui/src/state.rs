@@ -447,6 +447,7 @@ pub struct Store {
     pub drawer_open: Signal<bool>,
     pub drawer_pinned: Signal<bool>,
     pub palette_open: Signal<bool>,
+    pub(crate) choosing_boot: Signal<Option<PathBuf>>,
     pub palette_query: Signal<String>,
     pub mount_chips: Signal<Vec<MountChip>>,
     pub mount_picker_open: Signal<bool>,
@@ -556,6 +557,7 @@ impl Store {
             drawer_open: signal(false),
             drawer_pinned: signal(false),
             palette_open: signal(false),
+            choosing_boot: signal(None),
             palette_query: signal(String::new()),
             mount_chips: signal(Vec::new()),
             mount_picker_open: signal(false),
@@ -786,16 +788,8 @@ impl Store {
                             store.refresh_projects();
                             return;
                         }
-                        store.selected_project.set(Some(pk));
-                        store.project_inbox.set(None);
-                        if let Some(inst) = store.instance_for_project(&record) {
-                            store.focus.set(Some(inst.key().to_string()));
-                        } else {
-                            store.focus.set(None);
-                        }
-                        store.refresh_project_inbox(root);
+                        store.select_project(&pk);
                         store.refresh_projects();
-                        store.persist_prefs();
                         store.toast.set(Some((format!("Opened {name}"), true)));
                     }
                     Ok(Err(err)) => {
@@ -899,14 +893,8 @@ impl Store {
         if self.quitting.get_untracked() {
             return;
         }
-        if mode == LaunchMode::Fresh
-            && let Some(inst) = self.instances.with_untracked(|list| {
-                primary_instance_for_dir(list, &project_dir)
-                    .filter(|i| !i.ephemeral)
-                    .cloned()
-            })
-        {
-            self.select_instance(inst.key());
+        if mode == LaunchMode::Fresh && !scratchpad && self.has_project_boot(&project_dir) {
+            self.choose_project_boot(&project_dir);
             return;
         }
         let mut started_new = false;
@@ -1265,26 +1253,53 @@ impl Store {
         })
     }
 
-    pub fn instance_for_project(&self, project: &ProjectRecordDto) -> Option<Instance> {
+    pub(crate) fn has_project_boot(&self, dir: &Path) -> bool {
         self.instances
-            .with(|list| primary_instance_for_dir(list, &project.canonical_root_path).cloned())
+            .with(|list| list.iter().any(|i| i.belongs_to(dir)))
+    }
+
+    fn project_boot(&self, dir: &Path) -> Option<Instance> {
+        let focus = self.focus.get();
+        self.instances.with(|list| {
+            list.iter()
+                .find(|i| Some(i.key()) == focus.as_deref() && i.belongs_to(dir))
+                .or_else(|| primary_instance_for_dir(list, dir))
+                .cloned()
+        })
+    }
+
+    pub fn instance_for_project(&self, project: &ProjectRecordDto) -> Option<Instance> {
+        self.project_boot(&project.canonical_root_path)
+    }
+
+    fn choose_project_boot(&self, dir: &Path) {
+        if let Some(inst) = self.project_boot(dir) {
+            self.select_instance(inst.key());
+        } else {
+            self.choosing_boot.set(Some(dir.to_owned()));
+            self.quick("");
+        }
     }
 
     pub fn select_project(&self, project_key: &str) {
+        let Some(project) = self
+            .projects
+            .with_untracked(|list| list.iter().find(|p| p.project_key == project_key).cloned())
+        else {
+            return;
+        };
         self.settings_open.set(false);
+        if self.has_project_boot(&project.canonical_root_path) {
+            self.choose_project_boot(&project.canonical_root_path);
+            if self.choosing_boot.get_untracked().is_none() {
+                self.persist_prefs();
+            }
+            return;
+        }
         self.selected_project.set(Some(project_key.to_string()));
         self.project_inbox.set(None);
-        let project = self
-            .projects
-            .with_untracked(|list| list.iter().find(|p| p.project_key == project_key).cloned());
-        if let Some(p) = project {
-            if let Some(inst) = self.instance_for_project(&p) {
-                self.focus.set(Some(inst.key().to_string()));
-            } else {
-                self.focus.set(None);
-            }
-            self.refresh_project_inbox(p.canonical_root_path);
-        }
+        self.focus.set(None);
+        self.refresh_project_inbox(project.canonical_root_path);
         self.persist_prefs();
     }
 
@@ -1532,8 +1547,8 @@ impl Store {
         let Some(p) = self.focused_project() else {
             return;
         };
-        if let Some(inst) = self.instance_for_project(&p) {
-            self.select_instance(inst.key());
+        if self.has_project_boot(&p.canonical_root_path) {
+            self.choose_project_boot(&p.canonical_root_path);
             return;
         }
         let mode = self.default_mode.get_untracked();
@@ -1678,7 +1693,7 @@ impl Store {
                         list.iter().find(|p| p.project_key == project_key).cloned()
                     })
                     .ok_or_else(|| format!("project `{project_key}` not found"))?;
-                if self.instance_for_project(&project).is_some() {
+                if self.has_project_boot(&project.canonical_root_path) {
                     return Err(format!(
                         "project `{project_key}` already has an active instance; specify `instance_key` and `agent`"
                     ));
@@ -1696,7 +1711,7 @@ impl Store {
         mounts: Vec<MountChip>,
     ) -> Result<(), String> {
         let dir = &project.canonical_root_path;
-        if self.instance_for_project(project).is_some() {
+        if self.has_project_boot(dir) {
             return Err("Select the running instance before sending".into());
         }
         if self.is_starting_project(dir)
@@ -2217,13 +2232,25 @@ pub fn preview(text: &str, max: usize) -> String {
     }
 }
 
-/// Prefer the first non-disconnected instance bound to `dir`, falling back to any match.
+impl Instance {
+    pub(crate) fn belongs_to(&self, dir: &Path) -> bool {
+        self.project_dir
+            .as_deref()
+            .is_some_and(|path| same_dir(path, dir))
+    }
+}
+
+/// A directory is sufficient only when it has one possible boot.
 pub fn primary_instance_for_dir<'a>(instances: &'a [Instance], dir: &Path) -> Option<&'a Instance> {
-    let matches_dir = |i: &&Instance| i.project_dir.as_deref().is_some_and(|d| same_dir(d, dir));
-    instances
-        .iter()
-        .find(|i| matches_dir(i) && !matches!(i.link, Link::Lost(_)))
-        .or_else(|| instances.iter().find(matches_dir))
+    let mut matching = instances.iter().filter(|i| i.belongs_to(dir));
+    let mut connected = matching
+        .clone()
+        .filter(|i| !matches!(i.link, Link::Lost(_)));
+    if let Some(only) = connected.next() {
+        return connected.next().is_none().then_some(only);
+    }
+    let only = matching.next()?;
+    matching.next().is_none().then_some(only)
 }
 
 pub fn same_dir(a: &Path, b: &Path) -> bool {
