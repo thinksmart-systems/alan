@@ -80,7 +80,7 @@ where
         &state.environment.host_mount_requests(),
     )
     .await?;
-    state.machine.add_user_message_parts(parts);
+    state.machine.add_command_message(parts);
     let agent_files = state.agent_files();
     writer
         .append_input_record(

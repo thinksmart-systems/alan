@@ -83,7 +83,12 @@ impl ToolResponse {
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum Message {
     /// User input (can contain text, attachments, structured data).
-    User { parts: Vec<ContentPart> },
+    User {
+        parts: Vec<ContentPart>,
+        /// Historical route only. Restoring a message never dispatches its contents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_intent: Option<alan_agent_protocol::InputIntent>,
+    },
 
     /// Assistant output (content + optional tool call requests).
     Assistant {
@@ -120,14 +125,15 @@ impl Message {
 
     /// Create a user message with text content.
     pub fn user(text: impl Into<String>) -> Self {
-        Message::User {
-            parts: vec![ContentPart::text(text)],
-        }
+        Self::user_parts(vec![ContentPart::text(text)])
     }
 
     /// Create a user message with multiple content parts.
     pub fn user_parts(parts: Vec<ContentPart>) -> Self {
-        Message::User { parts }
+        Message::User {
+            parts,
+            input_intent: None,
+        }
     }
 
     /// Create an assistant message with text content.
@@ -196,7 +202,7 @@ impl Message {
     /// For Tool messages, returns an empty slice (use `tool_responses()` instead).
     pub fn parts(&self) -> &[ContentPart] {
         match self {
-            Message::User { parts }
+            Message::User { parts, .. }
             | Message::Assistant { parts, .. }
             | Message::System { parts }
             | Message::Context { parts } => parts,
@@ -225,7 +231,7 @@ impl Message {
     /// For Tool messages, concatenates all response text.
     pub fn text_content(&self) -> String {
         match self {
-            Message::User { parts }
+            Message::User { parts, .. }
             | Message::Assistant { parts, .. }
             | Message::System { parts }
             | Message::Context { parts } => parts
@@ -711,7 +717,7 @@ fn is_non_control_user_turn_boundary(message: &Message) -> bool {
 
 fn is_internal_control_message(message: &Message) -> bool {
     match message {
-        Message::User { parts } => parts.iter().any(is_internal_control_part),
+        Message::User { parts, .. } => parts.iter().any(is_internal_control_part),
         _ => false,
     }
 }

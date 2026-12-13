@@ -222,3 +222,55 @@ async fn engine_writers_use_write_exclusive_and_reject_non_exclusive_or_contendi
         String::from_utf8(shell.cat("/agent/1/machine/ui/events").await.unwrap()).unwrap();
     assert_eq!(ui_events.lines().count(), 2);
 }
+
+#[tokio::test]
+async fn recovered_dialogue_preserves_command_intent_without_requeueing_or_new_receipts() {
+    use crate::agent_machine::AgentMachine;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut source = AgentMachine::new_with_recorder_in_dir("/proc/1", "mock", temp.path())
+        .await
+        .unwrap();
+    source.add_user_message("!pwd");
+    source.add_command_message(vec![crate::tape::ContentPart::text("pwd")]);
+    source.flush().await;
+    let path = source.rollout_path().unwrap().clone();
+    drop(source);
+    let recovered = AgentMachine::load_from_rollout_in_dir(&path, "/proc/2", "mock", temp.path())
+        .await
+        .unwrap();
+    let agentfs = Arc::new(AgentFs::new());
+    let mut ns = Namespace::new();
+    ns.mount(
+        "/agent/1",
+        InProcessTransport::new(agentfs),
+        Access::ReadWrite,
+    );
+    let root = InProcessTransport::new(Arc::new(MountFs::new(ns)));
+    let shell = Shell::new(root.clone());
+    let environment = NamespaceRuntimeEnvironment::new(root, "/agent/1", "default");
+    let agent_files = environment.agent_files();
+
+    for _ in 0..2 {
+        agent_files
+            .restore_dialogue(recovered.messages())
+            .await
+            .unwrap();
+    }
+    let tape = String::from_utf8(shell.cat("/agent/1/machine/tape").await.unwrap()).unwrap();
+    let records: Vec<serde_json::Value> = tape
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["content"], "!pwd");
+    assert!(records[0].get("input_intent").is_none());
+    assert_eq!(records[1]["content"], "pwd");
+    assert_eq!(records[1]["input_intent"], "command");
+    assert!(
+        records
+            .iter()
+            .all(|record| record.get("submission_id").is_none())
+    );
+    assert!(recovered.input_queue().lock().unwrap().pending.is_empty());
+}

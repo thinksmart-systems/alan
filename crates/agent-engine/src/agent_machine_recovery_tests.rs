@@ -333,6 +333,7 @@ fn test_load_from_rollout_does_not_count_runtime_confirmation_control_messages_a
                 content: Some("run task".to_string()),
                 tool_name: None,
                 message: Some(Message::User {
+ input_intent:None,
                     parts: vec![ContentPart::text("run task")],
                 }),
                 timestamp: "2026-01-29T14:30:53Z".to_string(),
@@ -344,6 +345,7 @@ fn test_load_from_rollout_does_not_count_runtime_confirmation_control_messages_a
                 ),
                 tool_name: None,
                 message: Some(Message::User {
+ input_intent:None,
                     parts: vec![ContentPart::structured(serde_json::json!({
                         "checkpoint_id": "tool_escalation_call-1",
                         "checkpoint_type": "tool_escalation",
@@ -462,6 +464,7 @@ fn test_load_from_rollout_excludes_current_runtime_control_from_turn_ordinal() {
                 ),
                 tool_name: None,
                 message: Some(Message::User {
+ input_intent:None,
                     parts: vec![ContentPart::structured(serde_json::json!({
                         "checkpoint_id": "tool_escalation_call-11",
                         "checkpoint_type": "tool_escalation",
@@ -524,6 +527,7 @@ fn test_load_from_rollout_counts_user_payloads_without_internal_control_marker()
                 ),
                 tool_name: None,
                 message: Some(Message::User {
+ input_intent:None,
                     parts: vec![ContentPart::structured(serde_json::json!({
                         "checkpoint_id": "custom-id",
                         "checkpoint_type": "tool_escalation",

@@ -21,6 +21,7 @@ fn project_messages_maps_roles_and_content() {
 #[test]
 fn project_messages_preserves_rich_attachment_parts() {
     let messages = vec![MachineMessage::User {
+        input_intent: None,
         parts: vec![
             ContentPart::text("What is in this image?"),
             ContentPart::Attachment {
@@ -52,6 +53,7 @@ fn project_messages_preserves_rich_attachment_parts() {
 fn project_messages_preserves_structured_input_without_attachment() {
     let data = json!({"resume_id": "resume-123", "section": "experience"});
     let messages = vec![MachineMessage::User {
+        input_intent: None,
         parts: vec![ContentPart::Structured { data: data.clone() }],
     }];
 
