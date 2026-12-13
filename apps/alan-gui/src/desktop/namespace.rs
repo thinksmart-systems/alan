@@ -181,7 +181,7 @@ impl Store {
 
     pub(crate) fn launch_independent_in(&self, dir: std::path::PathBuf, resume: Option<String>) {
         let store = *self;
-        if store.is_starting_project(&dir) {
+        if store.quitting.get_untracked() || store.is_starting_project(&dir) {
             return;
         }
         store.waking_projects.update(|set| {
@@ -203,6 +203,7 @@ impl Store {
                     Ok(Err(e)) => store.toast.set(Some((e.to_string(), false))),
                     Err(_) => store.toast.set(Some(("Host launch failed".into(), false))),
                 }
+                store.finish_shutdown();
             }))
         });
     }

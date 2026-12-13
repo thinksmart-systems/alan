@@ -469,6 +469,10 @@ pub struct Store {
     /// Quit confirmation modal when managed projects are actively running.
     pub confirm_quit: Signal<bool>,
     pub(crate) stop_target: Signal<Option<Key>>,
+    pub(crate) quitting: Signal<bool>,
+    pub(crate) stopping: Signal<usize>,
+    pub(crate) stop_failures: Signal<Vec<String>>,
+    mounting: Signal<HashSet<Key>>,
     /// Center stage view tab: Conversation | Tape | Changes.
     pub stage_tab: Signal<StageTab>,
     /// Turing Tape filter (`All | Tools | Checkpoints`).
@@ -563,6 +567,10 @@ impl Store {
             open_prompt_open: signal(false),
             confirm_quit: signal(false),
             stop_target: signal(None),
+            quitting: signal(false),
+            stopping: signal(0),
+            stop_failures: signal(Vec::new()),
+            mounting: signal(HashSet::new()),
             stage_tab: signal(StageTab::Conversation),
             tape_filter: signal(TapeFilter::All),
             viewport_diff_file: signal(None),
@@ -642,6 +650,9 @@ impl Store {
     }
 
     pub(crate) fn send(&self, intent: Intent) {
+        if self.quitting.get_untracked() && !matches!(intent, Intent::Detach(_)) {
+            return;
+        }
         self.bridge.with(|bridge| {
             if let Some(bridge) = bridge {
                 bridge.send(intent);
@@ -875,6 +886,9 @@ impl Store {
         mounts: Vec<MountChip>,
         scratchpad: bool,
     ) {
+        if self.quitting.get_untracked() {
+            return;
+        }
         if mode == LaunchMode::Fresh
             && let Some(inst) = self.instances.with_untracked(|list| {
                 primary_instance_for_dir(list, &project_dir)
@@ -949,6 +963,7 @@ impl Store {
                     Ok(Err(err)) => store.handle_open_failure(&project_dir, format!("{err:#}")),
                     Err(err) => store.handle_open_failure(&project_dir, format!("{err}")),
                 }
+                store.finish_shutdown();
             }));
         });
     }
@@ -1020,6 +1035,10 @@ impl Store {
         ephemeral: bool,
         scratchpad: bool,
     ) {
+        if self.quitting.get_untracked() {
+            self.drain_resources(vec![], vec![host]);
+            return;
+        }
         let candidate = host.candidate.clone();
         let key = candidate.status.boot_id.clone();
         let (name, dir) =
@@ -1078,16 +1097,20 @@ impl Store {
     pub(super) fn detach(&self, key: &str) {
         self.remove_boot(key);
         self.send(Intent::Detach(key.to_string()));
-        if let Some(mount) = self.reified_mounts.with(|map| map.remove(key)) {
-            self.mounted_paths.update(|m| {
-                m.remove(key);
-            });
-            drop(blocking(move || mount.unmount()));
-        }
-        let managed = self.managed_hosts.with(|map| map.remove(key));
-        if let Some(host) = managed {
-            drop(blocking(move || host.shutdown()));
-        }
+        let mounts = self
+            .reified_mounts
+            .with(|map| map.remove(key))
+            .into_iter()
+            .collect();
+        self.mounted_paths.update(|m| {
+            m.remove(key);
+        });
+        let hosts = self
+            .managed_hosts
+            .with(|map| map.remove(key))
+            .into_iter()
+            .collect();
+        self.drain_resources(mounts, hosts);
         self.instances
             .update(|list| list.retain(|i| i.key() != key));
         if self.focus.get_untracked().as_deref() == Some(key) {
@@ -1103,7 +1126,11 @@ impl Store {
         self.scan();
     }
 
-    pub fn quit_now(&self) {
+    pub(crate) fn quit_now(&self) {
+        if self.quitting.get_untracked() {
+            return;
+        }
+        self.quitting.set(true);
         self.confirm_quit.set(false);
         crate::control_ipc::shutdown_control_servers();
         let keys: Vec<Key> = self
@@ -1119,23 +1146,44 @@ impl Store {
             .reified_mounts
             .with(|map| map.drain().map(|(_, m)| m).collect());
         self.mounted_paths.update(HashMap::clear);
-        if hosts.is_empty() && mounts.is_empty() {
+        self.drain_resources(mounts, hosts);
+        self.finish_shutdown();
+    }
+
+    fn drain_resources(&self, mounts: Vec<ReifiedMount>, hosts: Vec<ManagedHost>) {
+        if mounts.is_empty() && hosts.is_empty() {
+            return;
+        }
+        let store = *self;
+        self.stopping.update(|count| *count += 1);
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let result =
+                    blocking(move || crate::host_runner::shutdown_all(mounts, hosts)).await;
+                let errors = result.unwrap_or_else(|_| vec!["Shutdown worker failed".into()]);
+                if !errors.is_empty() {
+                    store
+                        .stop_failures
+                        .update(|failures| failures.extend(errors));
+                }
+                store.stopping.update(|count| *count -= 1);
+                store.finish_shutdown();
+            }));
+        });
+    }
+
+    pub(crate) fn shutdown_pending(&self) -> bool {
+        self.stopping.get() > 0
+            || !self.waking_projects.with(HashSet::is_empty)
+            || !self.mounting.with(HashSet::is_empty)
+    }
+
+    pub(crate) fn finish_shutdown(&self) {
+        if self.quitting.get_untracked()
+            && !self.shutdown_pending()
+            && self.stop_failures.with_untracked(Vec::is_empty)
+        {
             nsh_core::element::desktop::quit();
-        } else {
-            Owner::detached().run(move || {
-                drop(spawn(async move {
-                    let _ = blocking(move || {
-                        for mount in mounts {
-                            mount.unmount();
-                        }
-                        for host in hosts {
-                            host.shutdown();
-                        }
-                    })
-                    .await;
-                    nsh_core::element::desktop::quit();
-                }));
-            });
         }
     }
 
@@ -1438,6 +1486,9 @@ impl Store {
     }
 
     pub fn submit(&self, steer: bool) {
+        if self.quitting.get_untracked() {
+            return;
+        }
         let body = self.draft.get_untracked();
         match evaluate_draft_submit(&body) {
             DraftSubmitGate::IgnoreEmpty => return,
@@ -1529,6 +1580,9 @@ impl Store {
         steer: bool,
         mounts: Vec<MountChip>,
     ) -> Result<(), String> {
+        if self.quitting.get_untracked() {
+            return Err("Alan is stopping".into());
+        }
         match evaluate_draft_submit(&body) {
             DraftSubmitGate::IgnoreEmpty => return Err("composer prompt cannot be empty".into()),
             DraftSubmitGate::Reject(msg) => return Err(msg),
@@ -1750,17 +1804,16 @@ impl Store {
     }
 
     pub fn toggle_finder_mount(&self, key: &str) {
+        if self.quitting.get_untracked() || self.mounting.with_untracked(|m| m.contains(key)) {
+            return;
+        }
         if let Some(mount) = self.reified_mounts.with(|map| map.remove(key)) {
             self.mounted_paths.update(|m| {
                 m.remove(key);
             });
             self.toast
                 .set(Some(("Unmounting Finder view…".into(), true)));
-            Owner::detached().run(move || {
-                drop(spawn(async move {
-                    let _ = blocking(move || mount.unmount()).await;
-                }));
-            });
+            self.drain_resources(vec![mount], vec![]);
             return;
         }
         let Some(instance) = self
@@ -1769,6 +1822,9 @@ impl Store {
         else {
             return;
         };
+        self.mounting.update(|m| {
+            m.insert(key.to_owned());
+        });
         let mount_dir =
             std::env::temp_dir().join(format!("alan-finder-{}", instance.candidate.short_id()));
         let runtime_dir = instance.candidate.runtime_dir;
@@ -1780,7 +1836,18 @@ impl Store {
             drop(spawn(async move {
                 let target = mount_dir.clone();
                 let mounted = blocking(move || ReifiedMount::spawn(&runtime_dir, &target)).await;
+                store.mounting.update(|m| {
+                    m.remove(&k);
+                });
                 match mounted {
+                    Ok(Ok(mount))
+                        if store.quitting.get_untracked()
+                            || !store
+                                .instances
+                                .with_untracked(|list| list.iter().any(|i| i.key() == k)) =>
+                    {
+                        store.drain_resources(vec![mount], vec![]);
+                    }
                     Ok(Ok(mount)) => {
                         let shown = mount.mount_dir.clone();
                         store.reified_mounts.with(|map| {
@@ -1801,6 +1868,7 @@ impl Store {
                         .toast
                         .set(Some((format!("Mount failed: {err}"), false))),
                 }
+                store.finish_shutdown();
             }));
         });
     }

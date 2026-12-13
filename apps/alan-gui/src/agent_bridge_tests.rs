@@ -1598,3 +1598,44 @@ fn missing_stale_and_uncertain_observations_never_prove_idle() {
     i.snap.peers.clear();
     assert!(i.work().partial);
 }
+
+#[test]
+fn quit_during_startup_warns_and_stopping_rejects_new_work() {
+    with_core_bridge(|_, store| {
+        let dir = PathBuf::from("/fixture/starting");
+        store.waking_projects.update(|paths| {
+            paths.insert(dir.clone());
+        });
+        store.request_quit();
+        assert!(store.confirm_quit.get_untracked());
+        assert!(store.stop_summary().contains("1 starting"));
+        store.cancel_shutdown();
+        assert!(store.is_starting_project(&dir));
+        assert!(!store.quitting.get_untracked());
+
+        store.quitting.set(true);
+        store.draft.set("unfinished".into());
+        store.submit(false);
+        assert_eq!(store.draft.get_untracked(), "unfinished");
+        assert!(
+            store
+                .submit_confirmed(
+                    crate::state::ConfirmedSubmitTarget::Instance {
+                        instance_key: "boot".into(),
+                        agent: "/agent/8".into()
+                    },
+                    "do not dispatch".into(),
+                    false,
+                    Vec::new()
+                )
+                .unwrap_err()
+                .contains("stopping")
+        );
+        store.launch_independent_in(PathBuf::from("/fixture/another"), None);
+        assert!(store.shutdown_pending());
+        store.waking_projects.update(|paths| {
+            paths.remove(&dir);
+        });
+        assert!(!store.shutdown_pending());
+    });
+}

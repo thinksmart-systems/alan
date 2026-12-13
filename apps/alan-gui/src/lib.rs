@@ -236,10 +236,15 @@ pub fn App() -> impl IntoElement {
     });
     setup_menu(store);
     let opened = signal(true);
+    effect(move || {
+        if !store.stop_failures.with(Vec::is_empty) || store.quitting.get() {
+            opened.set(true);
+        }
+    });
     nsh_core::element::desktop::on_reopen(move || opened.set(true));
     on_quit_request(move || {
         store.request_quit();
-        if store.confirm_quit.get_untracked() {
+        if store.confirm_quit.get_untracked() || store.quitting.get_untracked() {
             opened.set(true);
         }
     });
@@ -271,7 +276,10 @@ pub fn App() -> impl IntoElement {
         .content(move || {
             let desktop = nsh_core::element::desktop::current_window();
             effect(move || {
-                if store.confirm_quit.get() {
+                if store.confirm_quit.get()
+                    || store.quitting.get()
+                    || !store.stop_failures.with(Vec::is_empty)
+                {
                     desktop.focus();
                 }
             });
@@ -457,6 +465,11 @@ fn workbench_root(store: Store) -> View {
                     store,
                     move || store.confirm_quit.get(),
                     confirm_quit_modal,
+                ))
+                .child(overlay(
+                    store,
+                    move || store.quitting.get() || !store.stop_failures.with(Vec::is_empty),
+                    shutdown_status,
                 )),
         )
 }
@@ -682,6 +695,33 @@ fn open_prompt_modal(store: Store) -> View {
         dialog,
         tactile::reveal(sheet, 0.0, -6.0, Some(0.97), tactile::PALETTE_MS, false),
     )
+}
+
+fn shutdown_status(store: Store) -> View {
+    let content = card()
+        .w(px(430.0))
+        .p(px(20.0))
+        .gap(px(16.0))
+        .child(components::title(move || {
+            if store.stop_failures.with(Vec::is_empty) { "Stopping Alan…" }
+            else { "Shutdown could not be verified" }
+        }))
+        .child(body(move || {
+            if store.stop_failures.with(Vec::is_empty) {
+                "Waiting for hosts and mounts to finish.".to_string()
+            } else {
+                let details = store.stop_failures.with(|rows| rows.join("\n"));
+                format!("{details}\nCheck saved work before resuming. Delivery or checkpoints may be incomplete.")
+            }
+        }))
+        .child(when(move || !store.stop_failures.with(Vec::is_empty)
+            && (!store.quitting.get() || !store.shutdown_pending()), move || {
+            button(move || if store.quitting.get() {"Quit Alan"} else {"Dismiss"},Tone::Danger,move || {
+                store.stop_failures.set(Vec::new());
+                store.finish_shutdown();
+            })
+        }));
+    centered_layer(backdrop_view(), content)
 }
 
 fn confirm_quit_modal(store: Store) -> View {
