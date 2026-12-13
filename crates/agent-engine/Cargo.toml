@@ -25,6 +25,7 @@ futures.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 hex.workspace = true
 dunce.workspace = true
 include_dir.workspace = true
@@ -47,7 +48,6 @@ libc.workspace = true
 [dev-dependencies]
 alan-kernel = { path = "../kernel" }
 tracing-subscriber.workspace = true
-tempfile.workspace = true
 alan-llm = { workspace = true, features = ["mock", "all-providers"] }
 alan-agentfs = { path = "../agentfs" }
 alan-llmfs = { path = "../llmfs" }

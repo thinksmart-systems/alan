@@ -204,6 +204,31 @@ async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syn
     let wt_host_path = port.host_worktree_path(&alloc.workspace_ref).unwrap();
     fs::write(wt_host_path.join("README.md"), "updated in worktree\n").unwrap();
 
+    let binary = [0, 0xff, 7, 0];
+    fs::write(wt_host_path.join("new file.bin"), binary).unwrap();
+    let preview = port
+        .collect_handoff(
+            &alloc,
+            "feature-a",
+            Some("rollout://r1"),
+            "Implement feature A",
+        )
+        .await
+        .unwrap();
+    assert!(preview.changed_files.contains(&"new file.bin".to_owned()));
+    fs::write(wt_host_path.join("new file.bin"), b"no newline").unwrap();
+    let second = port
+        .collect_handoff(
+            &alloc,
+            "feature-a",
+            Some("rollout://r1"),
+            "Implement feature A",
+        )
+        .await
+        .unwrap();
+    assert_ne!(preview.patch_evidence_ref, second.patch_evidence_ref);
+    fs::write(wt_host_path.join("new file.bin"), binary).unwrap();
+
     // Primary Host repo remains untouched while child edits worktree.
     assert_eq!(
         fs::read_to_string(host_repo.join("README.md")).unwrap(),
@@ -223,6 +248,7 @@ async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syn
         .unwrap();
     assert_eq!(conflicted.sync_status, WorkspaceSyncStatus::ConflictAborted);
     assert_eq!(conflicted.conflicts.len(), 1);
+    assert!(!host_repo.join("new file.bin").exists());
     assert_eq!(conflicted.conflicts[0].path, "README.md");
     assert!(conflicted.patch_evidence_ref.is_some());
     assert_eq!(
@@ -243,6 +269,7 @@ async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syn
         .unwrap();
     assert_eq!(synced.sync_status, WorkspaceSyncStatus::SyncedBack);
     assert!(synced.conflicts.is_empty());
+    assert_eq!(fs::read(host_repo.join("new file.bin")).unwrap(), binary);
     assert_eq!(
         fs::read_to_string(host_repo.join("README.md")).unwrap(),
         "updated in worktree\n"
