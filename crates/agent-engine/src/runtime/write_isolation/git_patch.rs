@@ -30,9 +30,42 @@ impl Patch {
             ]);
             git
         };
-        let tracked = diff().arg(base).arg("--").output()?;
+        let tracked = diff()
+            .args([
+                "--raw",
+                "-z",
+                "--patch",
+                "--ignore-submodules=none",
+                "--submodule=short",
+            ])
+            .arg(base)
+            .arg("--")
+            .output()?;
         ensure!(tracked.status.success(), "cannot capture tracked changes");
         let mut bytes = tracked.stdout;
+        if !bytes.is_empty() {
+            // --raw -z --no-renames precedes the patch with pairs of
+            // metadata and path, terminated by an extra NUL. Inspect both
+            // modes in that same capture: worktree-only apply ignores gitlinks.
+            let end = bytes
+                .windows(2)
+                .position(|w| w == [0, 0])
+                .context("missing Git raw diff")?;
+            let mut rows = bytes[..end].split(|b| *b == 0);
+            while let Some(header) = rows.next() {
+                let meta = header.strip_prefix(b":").context("invalid Git raw diff")?;
+                let mut fields = meta.split(|b| *b == b' ');
+                let old = fields.next().context("missing old Git mode")?;
+                let new = fields.next().context("missing new Git mode")?;
+                ensure!(
+                    old != b"160000" && new != b"160000",
+                    "submodule changes cannot be synced"
+                );
+                rows.next().context("missing Git raw path")?;
+            }
+            bytes.drain(..end + 2);
+            ensure!(!bytes.is_empty(), "missing tracked patch");
+        }
         let new = Command::new("git")
             .arg("-C")
             .arg(tree)

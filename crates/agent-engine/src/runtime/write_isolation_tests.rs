@@ -169,6 +169,42 @@ fn resolve_effective_write_mode_tiers_and_escalates_on_contention() {
 }
 
 #[test]
+fn git_handoff_rejects_gitlink_creation_updates_and_removal() {
+    let source = TempDir::new().unwrap();
+    let repo = source.path();
+    init_test_git_repo(repo);
+    fs::create_dir(repo.join("dep")).unwrap();
+    let stage_link = || {
+        let id = run_git(repo, &["rev-parse", "HEAD"]).unwrap();
+        run_git(
+            repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},dep", id.trim()),
+            ],
+        )
+        .unwrap();
+    };
+    stage_link();
+    assert!(git_patch::Patch::capture(repo, "HEAD").is_err());
+    run_git(repo, &["commit", "-m", "add link"]).unwrap();
+    assert!(
+        git_patch::Patch::capture(repo, "HEAD")
+            .unwrap()
+            .paths
+            .is_empty()
+    );
+    stage_link();
+    assert!(git_patch::Patch::capture(repo, "HEAD").is_err());
+    run_git(repo, &["config", "diff.ignoreSubmodules", "all"]).unwrap();
+    assert!(git_patch::Patch::capture(repo, "HEAD").is_err());
+    run_git(repo, &["update-index", "--force-remove", "dep"]).unwrap();
+    assert!(git_patch::Patch::capture(repo, "HEAD").is_err());
+}
+
+#[test]
 fn git_handoff_ignores_zero_context_preference() {
     let source = TempDir::new().unwrap();
     let host = TempDir::new().unwrap();
