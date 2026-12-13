@@ -107,6 +107,9 @@ impl Instance {
 
 impl Store {
     pub(crate) fn request_stop(&self, key: &str) {
+        if self.quitting.get_untracked() {
+            return;
+        }
         if self.confirm_quit.get_untracked() {
             return;
         }
@@ -125,6 +128,9 @@ impl Store {
     }
 
     pub fn request_quit(&self) {
+        if self.quitting.get_untracked() {
+            return;
+        }
         if self.confirm_quit.get_untracked() {
             if self.stop_target.get_untracked().is_some() {
                 nsh_core::element::desktop::cancel_quit_request();
@@ -132,10 +138,14 @@ impl Store {
             return;
         }
         self.stop_target.set(None);
-        if self.instances.with_untracked(|list| {
-            list.iter()
-                .any(|i| i.managed && i.work().needs_confirmation())
-        }) {
+        if !self
+            .waking_projects
+            .with_untracked(std::collections::HashSet::is_empty)
+            || self.instances.with_untracked(|list| {
+                list.iter()
+                    .any(|i| i.managed && i.work().needs_confirmation())
+            })
+        {
             self.confirm_quit.set(true);
         } else {
             self.quit_now();
@@ -155,6 +165,10 @@ impl Store {
             }).collect();
             if affected.len() > 4 {
                 rows.push(format!("+ {} more hosts", affected.len() - 4));
+            }
+            let launching = self.waking_projects.with(std::collections::HashSet::len);
+            if target.is_none() && launching != 0 {
+                rows.push(format!("{launching} starting"));
             }
             rows.push("Alan will request a checkpoint and stop. Pending inputs may be lost. Terminal sessions keep running.".into());
             rows.join("\n")

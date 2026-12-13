@@ -17,7 +17,9 @@ use serde::Deserialize;
 use crate::discovery::{Candidate, HostStatus, MIN_CLIENT_PROTOCOL};
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(15);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+// Session shutdown alone may wait twelve seconds for process exit.
+// Allow time for checkpoint and delivery after that before forced cleanup.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -334,7 +336,12 @@ impl ManagedHost {
             .ok();
 
         let line = match rx.recv_timeout(BOOT_TIMEOUT) {
-            Ok(res) => res?,
+            Ok(Ok(value)) => value,
+            Ok(Err(err)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -365,19 +372,63 @@ impl ManagedHost {
     }
 
     /// Close stdin EOF so `alan host serve` checkpoints and shuts down cleanly.
-    pub fn shutdown(mut self) {
-        drop(self.stdin.take());
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-        while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(_) => break,
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    fn shutdown(mut self, deadline: Instant) -> Result<()> {
+        await_exit(
+            &mut self.child,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .with_context(|| format!("Host {}", self.candidate.short_id()))
     }
+}
+
+/// Release Finder first. Signal each group together so one slow process
+/// does not delay EOF for other instances or multiply the grace period.
+pub(crate) fn shutdown_all(
+    mut mounts: Vec<ReifiedMount>,
+    mut hosts: Vec<ManagedHost>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut collect = |result: Result<()>| {
+        if let Err(err) = result {
+            failures.push(format!("{err:#}"));
+        }
+    };
+    for mount in &mut mounts {
+        drop(mount.stdin.take());
+    }
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    for mount in mounts {
+        collect(mount.unmount(deadline));
+    }
+    for host in &mut hosts {
+        drop(host.stdin.take());
+    }
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    for host in hosts {
+        collect(host.shutdown(deadline));
+    }
+    failures
+}
+
+fn await_exit(child: &mut Child, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let reason = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => bail!("unsuccessful exit ({status})"),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => break "shutdown timed out".to_owned(),
+            Err(e) => break format!("could not read exit status ({e})"),
+        }
+    };
+    // A timeout can race a natural exit. Always reap, but never claim a checkpoint.
+    if let Err(e) = child.kill()
+        && child.try_wait()?.is_none()
+    {
+        bail!("{reason}, could not stop child ({e})");
+    }
+    child.wait().context("reap child")?;
+    bail!("{reason}")
 }
 
 /// One live read-only macOS Finder mount managed via `alan ns reify`.
@@ -459,7 +510,12 @@ impl ReifiedMount {
             .ok();
 
         let mounted_at = match rx.recv_timeout(BOOT_TIMEOUT) {
-            Ok(res) => res?,
+            Ok(Ok(value)) => value,
+            Ok(Err(err)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -477,24 +533,47 @@ impl ReifiedMount {
         })
     }
 
-    pub fn unmount(mut self) {
-        drop(self.stdin.take());
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-        while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(_) => break,
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    fn unmount(mut self, deadline: Instant) -> Result<()> {
+        await_exit(
+            &mut self.child,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .context("Finder mount")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_distinguishes_clean_exit_error_and_forced_cleanup() {
+        let start = |script: &str| {
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("fixture child")
+        };
+        let mut ok = start("cat >/dev/null");
+        drop(ok.stdin.take());
+        await_exit(&mut ok, Duration::from_secs(3)).expect("clean EOF");
+        let mut failed = start("exit 23");
+        assert!(
+            await_exit(&mut failed, Duration::from_secs(3))
+                .unwrap_err()
+                .to_string()
+                .contains("23")
+        );
+        let mut stuck = start("exec sleep 60");
+        assert!(
+            await_exit(&mut stuck, Duration::ZERO)
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+        assert!(stuck.try_wait().unwrap().is_some());
+    }
 
     #[test]
     fn new_instance_keeps_the_chosen_folder_without_resuming_or_replacing_the_pointer() {
