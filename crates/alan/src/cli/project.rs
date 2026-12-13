@@ -359,9 +359,20 @@ pub fn run_with_projects_root(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow::anyhow!("--scope is required with --create"))?;
+                let _lease = alan_agent_engine::StreamLeaseGuard::for_interactive_edit(
+                    projects_root,
+                    &binding.project_key,
+                    name,
+                )?;
                 let existing = load_project_ledger(projects_root, &binding.project_key)?;
                 ensure!(
-                    !existing.active_streams().iter().any(|s| s.name == name),
+                    existing.find_stream(name).is_none()
+                        && alan_agent_engine::load_workstream_record(
+                            projects_root,
+                            &binding.project_key,
+                            name
+                        )?
+                        .is_none(),
                     "workstream `{name}` already exists in project `{}`",
                     binding.project_key
                 );

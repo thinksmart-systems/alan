@@ -433,6 +433,20 @@ fn archiving_workstream_respects_active_stream_lease() {
         StreamLeaseAcquireResult::Contention { .. } => panic!("expected lease"),
     };
 
+    let create_cmd = || ProjectArgs {
+        action: ProjectAction::Streams {
+            path: None,
+            create: Some("nightly".to_string()),
+            scope: Some("replace".into()),
+            persistence: CliWorkstreamPersistence::OneOff,
+            write_mode: CliWorkstreamWriteMode::ReadOnly,
+            archive: None,
+            all: false,
+            json: true,
+        },
+    };
+    let err = run_with_projects_root(&projects_root, &repo, create_cmd()).unwrap_err();
+    assert!(format!("{err:#}").contains("locked by"));
     let archive_cmd = || ProjectArgs {
         action: ProjectAction::Streams {
             path: None,
@@ -455,6 +469,12 @@ fn archiving_workstream_respects_active_stream_lease() {
     let ledger = load_project_ledger(&projects_root, &binding.project_key).unwrap();
     assert_eq!(ledger.active_streams().len(), 0);
     assert_eq!(ledger.archived_streams().len(), 1);
+    let err = run_with_projects_root(&projects_root, &repo, create_cmd()).unwrap_err();
+    assert!(format!("{err:#}").contains("already exists"));
+    assert_eq!(
+        load_project_ledger(&projects_root, &binding.project_key).unwrap(),
+        ledger
+    );
 }
 
 #[test]

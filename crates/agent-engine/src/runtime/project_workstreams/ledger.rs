@@ -1,6 +1,7 @@
 //! System Store Project Ledger and per-stream `WorkstreamRecord` persistence.
 //!
 //! Layout under `<projects_root>/<opaque_project_key>/`:
+//! - `ledger.lock` — serializes short updates across independent stream leases
 //! - `ledger.json` — bounded index of streams and latest state
 //! - `streams/<stream_name>.json` — individual `WorkstreamRecord` metadata
 
@@ -283,7 +284,28 @@ pub fn load_workstream_record(
     Ok(Some(record))
 }
 
-/// Atomically persist `record` to `streams/<name>.json` and update `ledger.json`.
+// A stream lease does not serialize two different names. The index itself is
+// replaced by rename, so locking its inode would let later writers bypass us.
+fn ledger_writer(dir: &Path) -> Result<fs::File> {
+    let path = dir.join("ledger.lock");
+    verify_existing_regular_file(dir, &path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).context("open project ledger lock")?;
+    ensure!(file.metadata()?.is_file(), "invalid project ledger lock");
+    file.lock().context("lock project ledger")?;
+    Ok(file)
+}
+
+/// Serialize project updates. Each replacement is atomic individually. A
+/// crash between files can still leave a record newer than the index.
 pub fn upsert_workstream(
     projects_root: &Path,
     project_key: &str,
@@ -291,7 +313,10 @@ pub fn upsert_workstream(
 ) -> Result<WorkstreamRecord> {
     validate_project_key(project_key)?;
     validate_identifier("stream_name", &record.name)?;
-    record.version = WORKSTREAM_RECORD_VERSION;
+    ensure!(
+        record.version == WORKSTREAM_RECORD_VERSION,
+        "unsupported workstream version"
+    );
     record.scope = sanitize_scope(&record.scope);
     if record.updated_at.trim().is_empty() {
         record.updated_at = Utc::now().to_rfc3339();
@@ -300,9 +325,13 @@ pub fn upsert_workstream(
     let proj_dir = ensure_projects_subdir(projects_root, &[project_key])?;
     let s_dir = ensure_projects_subdir(projects_root, &[project_key, STREAMS_DIR_NAME])?;
     let s_path = s_dir.join(format!("{}.json", record.name));
-    atomic_write_json(&s_dir, &s_path, &record)?;
-
+    let _writer = ledger_writer(&proj_dir)?;
     let mut ledger = load_project_ledger(projects_root, project_key)?;
+    ensure!(
+        ledger.version == PROJECT_LEDGER_VERSION,
+        "unsupported project ledger version"
+    );
+    atomic_write_json(&s_dir, &s_path, &record)?;
     if let Some(slot) = ledger
         .streams
         .iter_mut()
@@ -386,6 +415,37 @@ pub fn archive_workstream(
     upsert_workstream(projects_root, project_key, record)
 }
 
+impl StreamLeaseGuard {
+    /// Serializes short CLI and TUI edits with Cron and interactive launches.
+    /// Read mutable state only after taking this guard.
+    pub fn for_interactive_edit(
+        projects_root: &Path,
+        project_key: &str,
+        name: &str,
+    ) -> Result<Self> {
+        match StreamLeaseGuard::try_acquire(
+            projects_root,
+            project_key,
+            name,
+            StreamLeaseHolderKind::Interactive,
+            None,
+        )? {
+            StreamLeaseAcquireResult::Acquired(guard) => Ok(guard),
+            StreamLeaseAcquireResult::Contention { holder } => {
+                let holder_desc = holder
+                    .map(|h| match h.workflow_id {
+                        Some(wf) => format!("{:?} workflow `{wf}` (pid {})", h.holder_kind, h.pid),
+                        None => format!("{:?} (pid {})", h.holder_kind, h.pid),
+                    })
+                    .unwrap_or_else(|| "another active execution".to_string());
+                bail!(
+                    "cannot edit workstream `{name}` while locked by {holder_desc}; wait for it to finish and retry"
+                );
+            }
+        }
+    }
+}
+
 /// Acquire the exclusive per-stream lease lock and transition a workstream to `Archived`.
 ///
 /// Interactive callers (`alan project streams --archive`, `/streams archive`) must use this so
@@ -398,26 +458,7 @@ pub fn archive_workstream_with_lease(
 ) -> Result<WorkstreamRecord> {
     load_workstream_record(projects_root, project_key, name)?
         .with_context(|| format!("workstream `{name}` not found in project `{project_key}`"))?;
-    let _lease = match StreamLeaseGuard::try_acquire(
-        projects_root,
-        project_key,
-        name,
-        StreamLeaseHolderKind::Interactive,
-        None,
-    )? {
-        StreamLeaseAcquireResult::Acquired(guard) => guard,
-        StreamLeaseAcquireResult::Contention { holder } => {
-            let holder_desc = holder
-                .map(|h| match h.workflow_id {
-                    Some(wf) => format!("{:?} workflow `{wf}` (pid {})", h.holder_kind, h.pid),
-                    None => format!("{:?} (pid {})", h.holder_kind, h.pid),
-                })
-                .unwrap_or_else(|| "another active execution".to_string());
-            bail!(
-                "cannot archive workstream `{name}` while locked by {holder_desc}; wait for it to finish and retry"
-            );
-        }
-    };
+    let _lease = StreamLeaseGuard::for_interactive_edit(projects_root, project_key, name)?;
     archive_workstream(projects_root, project_key, name, rollout_ref)
 }
 
