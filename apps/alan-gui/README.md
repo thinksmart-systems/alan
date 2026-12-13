@@ -28,6 +28,7 @@ Confirmations answer `{"choice":"<option>"}`; single-question forms answer `{"<i
   - Read `alan.session.focus.view` for the active tile, view kind and scoped path. Two tiles may share one Process. A Namespace tile retains the separately selected Agent.
   - For `alan.stage.rollback`, include `instance_key` (the boot ID), concrete `agent`, `tape_revision` from the focus snapshot and exactly one of `frame` or `turns`. Echo the same arguments with the confirmation token. A changed Tape requires a new preview and confirmation.
 - **Channel B (`viewport.sock`)** — Presentation-only choke point (`dispatch_viewport_ipc_request`) strictly allowlisted to read-only `alan.session.focus` and `alan.viewport.*` controls (`AllowDecision::Deny` for all privileged actions; never mounts `control.sock` inside agent sandboxes).
+  - Press `alan.viewport.namespace_location` with the previously observed Namespace `view` from `alan.session.focus`. The open tile, boot and loaded path must still match. This only scrolls to the existing tile and selects it. It cannot open another path or switch the selected Process.
 - **Environment overrides**:
   - `ALAN_GUI_CONTROL_IPC=0` — disable binding both Channel A and Channel B IPC listeners.
   - `ALAN_GUI_CONTROL_SOCKET=<path>` — override Channel A `control.sock` path (companion `app.json` is written beside it).

@@ -296,7 +296,7 @@ pub fn is_viewport_allowlisted_id(id: &str) -> bool {
     id == ids::SESSION_FOCUS || is_viewport_mutable_id(id)
 }
 
-/// Returns `true` iff `id` is one of the 10 mutable `alan.viewport.*` presentation controls.
+/// Returns `true` iff `id` is one of the mutable `alan.viewport.*` presentation controls.
 pub fn is_viewport_mutable_id(id: &str) -> bool {
     matches!(
         id,
@@ -307,6 +307,7 @@ pub fn is_viewport_mutable_id(id: &str) -> bool {
             | ids::VIEWPORT_DIFF_FILE
             | ids::VIEWPORT_TAPE_FRAME
             | ids::VIEWPORT_COMPOSER_DRAFT
+            | ids::VIEWPORT_NAMESPACE
             | ids::VIEWPORT_NOTICE
     )
 }
@@ -442,6 +443,7 @@ pub fn apply_ap_viewport_hint(
     value: Value,
 ) -> IpcResponse {
     let action = match control_id {
+        ids::VIEWPORT_NAMESPACE => "press",
         ids::VIEWPORT_BAY_OPEN | ids::VIEWPORT_INSPECTOR_OPEN if value.is_boolean() => "setOpen",
         _ => "setValue",
     };

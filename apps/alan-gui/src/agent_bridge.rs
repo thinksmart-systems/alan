@@ -105,6 +105,7 @@ pub mod ids {
     pub const VIEWPORT_DIFF_FILE: &str = "alan.viewport.diff_file";
     pub const VIEWPORT_TAPE_FRAME: &str = "alan.viewport.tape_frame";
     pub const VIEWPORT_COMPOSER_DRAFT: &str = "alan.viewport.composer_draft";
+    pub const VIEWPORT_NAMESPACE: &str = "alan.viewport.namespace_location";
     pub const VIEWPORT_NOTICE: &str = "alan.viewport.notice";
 }
 

@@ -114,6 +114,36 @@ pub(crate) async fn read_page(s: &Session, path: &str) -> PageContent {
 }
 
 impl Store {
+    /// Reveal only an already displayed page. Never browse a path supplied by
+    /// the caller, switch the selected Process, or dismiss an overlay.
+    pub(crate) fn reveal_namespace_page(&self, boot: &str, tile: u64, path: &str) -> bool {
+        if self.focus.get_untracked().as_deref() != Some(boot)
+            || !instance(*self, boot).is_some_and(|i| i.link == Link::Live)
+            || !self.desktop.board.with_untracked(|board| {
+                !board.overview
+                    && board.tile(tile).is_some_and(|t| {
+                        !t.hidden && matches!(&t.target, Target::Namespace(key) if key == boot)
+                    })
+            })
+            || !self.desktop.pages.with_untracked(|pages| {
+                pages.get(boot).is_some_and(|page| {
+                    page.path == path
+                        && matches!(
+                            page.content,
+                            PageContent::Directory(_)
+                                | PageContent::File(_)
+                                | PageContent::History(_)
+                        )
+                })
+            })
+        {
+            return false;
+        }
+        self.desktop.board.update(|board| board.select(tile));
+        self.desktop.reveal.update(|n| *n += 1);
+        true
+    }
+
     pub(crate) fn browse(&self, key: String, path: String) {
         if !instance(*self, &key).is_some_and(|i| i.link == Link::Live) {
             self.toast

@@ -96,7 +96,7 @@ All controls register into the single root `AgentRegistry` created by `use_agent
 | Composer & Mounts | `alan.composer.draft`, `alan.composer.submit`, `alan.composer.steer`, `alan.composer.interrupt`, `alan.composer.continue_queue`, `alan.mount.picker_open`, `alan.mount.picker_query`, `alan.mount.chip_toggle`, `alan.mount.chip_remove` | `alan.composer.submit` (`confirm` + `confirmToken` when launching/mutating), `alan.mount.*` (`confirm` + `confirmToken` for RW/grant persistence; routed via Host Command Plane) |
 | Yield Triage | `alan.yield.current`, `alan.yield.next`, `alan.yield.prev`, `alan.yield.inspect_open`, `alan.yield.jump`, `alan.yield.answer_draft`, `alan.yield.approve`, `alan.yield.deny`, `alan.yield.answer` | `alan.yield.approve`, `alan.yield.deny`, `alan.yield.answer` MUST declare `confirm` + enforce `confirmToken` (`aP` `requests/<id>/response`) |
 | Settings & Overlays | `alan.settings.open`, `alan.settings.tab`, `alan.settings.theme`, `alan.settings.style`, `alan.settings.sound`, `alan.settings.launch_mode`, `alan.settings.posture`, `alan.settings.mcp`, `alan.settings.skills`, `alan.settings.memory`, `alan.settings.routing`, `alan.palette.open`, `alan.palette.query` | `alan.settings.posture` and `alan.settings.mcp` (`confirm` + `confirmToken`); any secret credential fields set `secret: true` and mask values with `nsh_ui_agent::REDACTED` (`[redacted]`) |
-| Viewport Aliases | `alan.viewport.{stage_tab,rack_layout,bay_open,bay_pinned,inspector_open,inspector_tab,diff_file,tape_frame,composer_draft,notice}` | Side-effect-free presentation controls shared with Channel B (`composer_draft` prefill only, never submits) |
+| Viewport Aliases | `alan.viewport.{stage_tab,bay_open,namespace_location,inspector_open,inspector_tab,diff_file,tape_frame,composer_draft,notice}` | Side-effect-free presentation controls shared with Channel B (`composer_draft` prefill only, never submits) |
 
 #### Channel A: `control.sock` + `app.json` (Host-Trusted Control Plane)
 - **Paths & Opt-Out**:
@@ -123,9 +123,8 @@ All controls register into the single root `AgentRegistry` created by `use_agent
     2. **`snapshot` / `query`**: Calls `registry.snapshot_page` / `registry.query` and strictly filters the returned `components` to the Channel B allowlist:
        - Read-only `alan.session.focus`
        - `alan.viewport.stage_tab`
-       - `alan.viewport.rack_layout`
        - `alan.viewport.bay_open`
-       - `alan.viewport.bay_pinned`
+       - `alan.viewport.namespace_location` (press with one existing view from `alan.session.focus`, including `tile_id`, `boot_id` and `path`)
        - `alan.viewport.inspector_open`
        - `alan.viewport.inspector_tab`
        - `alan.viewport.diff_file`
@@ -135,7 +134,7 @@ All controls register into the single root `AgentRegistry` created by `use_agent
        Recomputes `total` / `returned` counts after filtering so non-allowlisted control IDs, labels, and state never cross the Channel B boundary.
     3. **`observe`**: Wraps `ObserveOptions` / event emission with the identical allowlist filter (`alan.session.focus` + `alan.viewport.*`), dropping any change event for non-allowlisted controls.
     4. **`act`**: Invokes `dispatch_ipc_request(registry, req, Some(&viewport_allow_policy()))` where `viewport_allow_policy` resolves each step's target control ID and returns:
-       - `AllowDecision::Allow` **only** if the target control is one of the 10 mutable `alan.viewport.*` presentation IDs above (`composer_draft` sets draft text only and never submits);
+       - `AllowDecision::Allow` **only** if the target control is one of the nine mutable `alan.viewport.*` presentation IDs above (`composer_draft` sets draft text only and never submits);
        - `AllowDecision::Deny` for **every other control**—including `alan.session.focus` (read-only), `alan.yield.*`, `alan.settings.posture`, `alan.settings.mcp`, `alan.mount.*`, `alan.stage.rollback`, and `alan.composer.submit`.
        Because `AllowDecision::Deny` executes before any action handler runs, self-approval of Yields, Posture escalation, Host Mount mutation, and self-submission are physically impossible on Channel B.
 - **`aP`-Native Viewport Hint Roadmap (Zero Cross-Sandbox Socket Exposure)**:
