@@ -549,6 +549,25 @@ async fn foreground_workstream_adapter_loads_overview_and_handles_controls() {
         false,
     );
 
+    let held = alan_agent_engine::StreamLeaseGuard::for_interactive_edit(
+        &projects_root,
+        &binding.project_key,
+        "cron-audit",
+    )
+    .unwrap();
+    let blocked = handler(WorkstreamControl::Resume {
+        name: "cron-audit".into(),
+    })
+    .await;
+    assert!(blocked.is_err());
+    assert_eq!(
+        load_workstream_record(&projects_root, &binding.project_key, "cron-audit")
+            .unwrap()
+            .unwrap()
+            .state,
+        WorkstreamState::PausedError
+    );
+    drop(held);
     // Resume paused_error stream -> transitions to idle and resets consecutive_failures.
     let WorkstreamControlResult::ActionCompleted { overview, .. } =
         handler(WorkstreamControl::Resume {

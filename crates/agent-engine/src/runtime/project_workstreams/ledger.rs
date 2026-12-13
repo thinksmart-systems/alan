@@ -415,6 +415,37 @@ pub fn archive_workstream(
     upsert_workstream(projects_root, project_key, record)
 }
 
+impl StreamLeaseGuard {
+    /// Serializes short CLI and TUI edits with Cron and interactive launches.
+    /// Read mutable state only after taking this guard.
+    pub fn for_interactive_edit(
+        projects_root: &Path,
+        project_key: &str,
+        name: &str,
+    ) -> Result<Self> {
+        match StreamLeaseGuard::try_acquire(
+            projects_root,
+            project_key,
+            name,
+            StreamLeaseHolderKind::Interactive,
+            None,
+        )? {
+            StreamLeaseAcquireResult::Acquired(guard) => Ok(guard),
+            StreamLeaseAcquireResult::Contention { holder } => {
+                let holder_desc = holder
+                    .map(|h| match h.workflow_id {
+                        Some(wf) => format!("{:?} workflow `{wf}` (pid {})", h.holder_kind, h.pid),
+                        None => format!("{:?} (pid {})", h.holder_kind, h.pid),
+                    })
+                    .unwrap_or_else(|| "another active execution".to_string());
+                bail!(
+                    "cannot edit workstream `{name}` while locked by {holder_desc}; wait for it to finish and retry"
+                );
+            }
+        }
+    }
+}
+
 /// Acquire the exclusive per-stream lease lock and transition a workstream to `Archived`.
 ///
 /// Interactive callers (`alan project streams --archive`, `/streams archive`) must use this so
@@ -427,26 +458,7 @@ pub fn archive_workstream_with_lease(
 ) -> Result<WorkstreamRecord> {
     load_workstream_record(projects_root, project_key, name)?
         .with_context(|| format!("workstream `{name}` not found in project `{project_key}`"))?;
-    let _lease = match StreamLeaseGuard::try_acquire(
-        projects_root,
-        project_key,
-        name,
-        StreamLeaseHolderKind::Interactive,
-        None,
-    )? {
-        StreamLeaseAcquireResult::Acquired(guard) => guard,
-        StreamLeaseAcquireResult::Contention { holder } => {
-            let holder_desc = holder
-                .map(|h| match h.workflow_id {
-                    Some(wf) => format!("{:?} workflow `{wf}` (pid {})", h.holder_kind, h.pid),
-                    None => format!("{:?} (pid {})", h.holder_kind, h.pid),
-                })
-                .unwrap_or_else(|| "another active execution".to_string());
-            bail!(
-                "cannot archive workstream `{name}` while locked by {holder_desc}; wait for it to finish and retry"
-            );
-        }
-    };
+    let _lease = StreamLeaseGuard::for_interactive_edit(projects_root, project_key, name)?;
     archive_workstream(projects_root, project_key, name, rollout_ref)
 }
 

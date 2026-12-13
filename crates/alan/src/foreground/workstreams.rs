@@ -138,6 +138,11 @@ pub(super) fn build_workstream_control_handler(
                     let Some((root, project_key)) = bound else {
                         bail!("resuming workstreams requires an explicitly bound project");
                     };
+                    let _lease = alan_agent_engine::StreamLeaseGuard::for_interactive_edit(
+                        &root,
+                        &project_key,
+                        &name,
+                    )?;
                     let mut record = load_workstream_record(&root, &project_key, &name)?
                         .with_context(|| format!("workstream '{name}' not found"))?;
                     let message = match record.state {
