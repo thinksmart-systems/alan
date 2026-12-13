@@ -581,6 +581,7 @@ impl AgentRuntimeService {
                 30_000,
             )?;
         }
+        let inbox = environment.mcp_inbox();
         let mut controller = spawn_with_namespace_environment(
             launch.template.process.clone(),
             environment,
@@ -605,6 +606,12 @@ impl AgentRuntimeService {
             .context("Agent Machine failed to start")?;
         if launch.is_primary_root {
             if !launch.template.ephemeral_rollout {
+                crate::mcpfs::binding::attach(
+                    &launch.template.launch_context,
+                    &launch.template.process,
+                    inbox,
+                    &controller.handle,
+                );
                 if !launch.template.no_resume_update {
                     root_recovery::publish(
                         &launch.template.process,

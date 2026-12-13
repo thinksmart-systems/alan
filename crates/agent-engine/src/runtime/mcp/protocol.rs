@@ -135,7 +135,6 @@ pub(crate) struct CallToolParams {
 #[serde(rename_all = "camelCase")]
 pub struct McpToolCallOutput {
     /// Structured or textual content blocks emitted by the MCP server.
-    #[serde(default)]
     pub content: Vec<Value>,
     /// Optional structured result payload (MCP 2025-03-26+).
     #[serde(default, skip_serializing_if = "Option::is_none")]

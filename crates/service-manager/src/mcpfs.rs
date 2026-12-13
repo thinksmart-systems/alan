@@ -4,6 +4,8 @@ mod actor;
 pub(crate) mod binding;
 mod catalog;
 pub mod effects;
+mod invoke;
+mod journal;
 mod tree;
 
 use alan_agent_engine::{
@@ -35,6 +37,7 @@ pub struct McpFileServer {
     session: watch::Sender<Option<Arc<Session>>>,
     snapshot: watch::Sender<Option<Arc<Tree>>>,
     actor: ActorFileServer,
+    calls: bool,
 }
 
 impl McpFileServer {
@@ -45,8 +48,19 @@ impl McpFileServer {
         sandbox: Sandbox,
         current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Self {
+        Self::configured(config, sandbox, current, None)
+    }
+
+    fn configured(
+        config: McpServerConfig,
+        sandbox: Sandbox,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        port: Option<Arc<invoke::Port>>,
+    ) -> Self {
         let (snapshot, rx) = watch::channel(None);
-        let (actor, _) = ActorFileServer::spawn(actor::Discovery::new(rx), 64);
+        let (session, clients) = watch::channel(None);
+        let calls = port.is_some();
+        let (actor, _) = ActorFileServer::spawn(actor::Discovery::new(rx, clients, port), 64);
         Self {
             config,
             sandbox,
@@ -54,7 +68,8 @@ impl McpFileServer {
             revoked: AtomicBool::new(false),
             refresh: Semaphore::new(1),
             generation: AtomicU32::new(1),
-            session: watch::channel(None).0,
+            session,
+            calls,
             snapshot,
             actor,
         }
@@ -125,7 +140,7 @@ impl McpFileServer {
             .generation
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| ErrorCode::Io)?;
-        let tree = Arc::new(Tree::new(catalog, version).map_err(|_| ErrorCode::Io)?);
+        let tree = Arc::new(Tree::new(catalog, version, self.calls).map_err(|_| ErrorCode::Io)?);
         self.snapshot.send_replace(Some(tree.clone()));
         Ok((tree, client))
     }
@@ -156,7 +171,7 @@ impl FileServer for McpFileServer {
         Ok(qid)
     }
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        if mode != OpenMode::Read {
+        if mode != OpenMode::Read && !self.calls {
             return Err(ErrorCode::NoAccess);
         }
         // Opening an already walked static entry confers no bytes. Only
@@ -172,6 +187,9 @@ impl FileServer for McpFileServer {
         // earlier failed open into a readable handle.
         let qid = self.actor.stat(fid).await?.qid;
         self.same(&tree)?;
+        if mode != OpenMode::Read && tree.entries.get("call").is_none_or(|e| e.qid != qid) {
+            return Err(ErrorCode::NoAccess);
+        }
         if tree.needs_body(qid) {
             let (current, client) = self.discover().await?;
             self.same(&tree)?;
@@ -196,7 +214,17 @@ impl FileServer for McpFileServer {
             Some(tree) => tree,
             None => self.discover().await?.0,
         };
-        let bytes = self.actor.read(fid, offset, count).await?;
+        let read = self.actor.read(fid, offset, count);
+        tokio::pin!(read);
+        let bytes = loop {
+            tokio::select! {
+                bytes = &mut read => break bytes?,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    self.check().await?;
+                    self.same(&tree)?;
+                }
+            }
+        };
         if offset == 0 {
             self.discover().await?;
         }
@@ -212,8 +240,12 @@ impl FileServer for McpFileServer {
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.actor.clunk(fid).await
     }
-    async fn write(&self, _: Fid, _: u64, _: &[u8]) -> Result<u32, ErrorCode> {
-        Err(ErrorCode::NoAccess)
+    async fn write(&self, fid: Fid, offset: u64, data: &[u8]) -> Result<u32, ErrorCode> {
+        if !self.calls {
+            return Err(ErrorCode::NoAccess);
+        }
+        self.check().await?;
+        self.actor.write(fid, offset, data).await
     }
     async fn create(&self, _: Fid, _: Fid, _: &str, _: FileKind) -> Result<Qid, ErrorCode> {
         Err(ErrorCode::NoAccess)

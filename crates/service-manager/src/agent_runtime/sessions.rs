@@ -165,6 +165,9 @@ impl AgentRuntimeService {
         self.ensure_history_service_bound().await;
         let mut template = template.clone();
         template.task_budget_binding = Default::default();
+        for bridge in template.launch_context.mcp_mounts.values_mut() {
+            bridge.discovery_only();
+        }
         let source = namespace_with_package_references(
             system_namespace.snapshot(),
             &mut template.launch_context,
