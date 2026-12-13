@@ -581,11 +581,9 @@ pub struct InboxDigestDto {
     pub run_id: String,
     pub workflow_id: String,
     #[serde(default)]
-    pub schedule_name: Option<String>,
+    pub stream_name: Option<String>,
     pub status: String,
     pub summary: String,
-    #[serde(default)]
-    pub evidence_ref: String,
     pub created_at: String,
     #[serde(default)]
     pub digested_at: Option<String>,
@@ -594,11 +592,9 @@ pub struct InboxDigestDto {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct ProjectInboxDto {
     pub project_key: String,
-    #[serde(default)]
     pub unread_count: usize,
     #[serde(default)]
     pub acknowledged_count: Option<usize>,
-    #[serde(default)]
     pub entries: Vec<InboxDigestDto>,
 }
 
@@ -746,26 +742,30 @@ pub fn archive_workstream_sync(dir: &Path, name: &str) -> Result<ProjectStreamsD
     serde_json::from_str(&raw).context("parse `alan project streams --archive --json`")
 }
 
-pub fn list_project_inbox_sync(dir: &Path) -> Result<ProjectInboxDto> {
+pub fn list_project_inbox_sync(dir: &Path, project_key: &str) -> Result<ProjectInboxDto> {
     let dir_str = dir.to_string_lossy();
     let raw = run_alan_sync(&[
         "project",
         "inbox",
         "--path",
         dir_str.as_ref(),
+        "--expect-project",
+        project_key,
         "--all",
         "--json",
     ])?;
     serde_json::from_str(&raw).context("parse `alan project inbox --all --json`")
 }
 
-pub fn ack_project_inbox_sync(dir: &Path) -> Result<ProjectInboxDto> {
+pub fn ack_project_inbox_sync(dir: &Path, project_key: &str) -> Result<ProjectInboxDto> {
     let dir_str = dir.to_string_lossy();
     let raw = run_alan_sync(&[
         "project",
         "inbox",
         "--path",
         dir_str.as_ref(),
+        "--expect-project",
+        project_key,
         "--ack-all",
         "--json",
     ])?;
@@ -821,14 +821,19 @@ mod tests {
             "entries": [{
                 "run_id": "run-1",
                 "workflow_id": "nightly",
+                "stream_name": "audit",
+                "evidence_ref": "/private/store/trace",
                 "status": "ok",
                 "summary": "Clean pass",
                 "created_at": "2026-12-04T00:00:00Z"
             }]
         }"#;
         let inbox: ProjectInboxDto = serde_json::from_str(inbox_json).unwrap();
+        assert!(serde_json::from_str::<ProjectInboxDto>(r#"{"project_key":"proj_abc"}"#).is_err());
+        assert_eq!(inbox.entries[0].stream_name.as_deref(), Some("audit"));
         assert_eq!(inbox.unread_count, 1);
         assert_eq!(inbox.entries[0].workflow_id, "nightly");
+        assert!(!format!("{inbox:?}").contains("/private/store"));
     }
 
     #[test]

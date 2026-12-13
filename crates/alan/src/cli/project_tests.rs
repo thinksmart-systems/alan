@@ -134,6 +134,8 @@ fn project_inbox_list_and_ack_transitions() {
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
 
+    let old = bind_project_dir(&projects_root, &repo, None).unwrap();
+    unbind_project_dir(&projects_root, &repo).unwrap().unwrap();
     let binding = bind_project_dir(&projects_root, &repo, None).unwrap();
     let key = &binding.project_key;
 
@@ -153,6 +155,26 @@ fn project_inbox_list_and_ack_transitions() {
         .unwrap();
     }
 
+    // A window opened before this path was rebound must never digest the new project's runs.
+    for ack_all in [false, true] {
+        let err = run_with_projects_root(
+            &projects_root,
+            &repo,
+            ProjectArgs {
+                action: ProjectAction::Inbox {
+                    path: None,
+                    expect_project: Some(old.project_key.clone()),
+                    ack: None,
+                    ack_all,
+                    all: false,
+                    json: true,
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Inbox project changed"));
+    }
+
     // List unread shows both.
     let list_out = run_with_projects_root(
         &projects_root,
@@ -160,6 +182,7 @@ fn project_inbox_list_and_ack_transitions() {
         ProjectArgs {
             action: ProjectAction::Inbox {
                 path: None,
+                expect_project: None,
                 ack: None,
                 ack_all: false,
                 all: false,
@@ -179,6 +202,7 @@ fn project_inbox_list_and_ack_transitions() {
         ProjectArgs {
             action: ProjectAction::Inbox {
                 path: None,
+                expect_project: None,
                 ack: Some("wf-run-1".to_string()),
                 ack_all: false,
                 all: false,
@@ -199,6 +223,7 @@ fn project_inbox_list_and_ack_transitions() {
         ProjectArgs {
             action: ProjectAction::Inbox {
                 path: None,
+                expect_project: Some(key.clone()),
                 ack: None,
                 ack_all: true,
                 all: false,
@@ -220,6 +245,7 @@ fn project_inbox_list_and_ack_transitions() {
         ProjectArgs {
             action: ProjectAction::Inbox {
                 path: None,
+                expect_project: None,
                 ack: None,
                 ack_all: false,
                 all: false,
@@ -238,6 +264,7 @@ fn project_inbox_list_and_ack_transitions() {
         ProjectArgs {
             action: ProjectAction::Inbox {
                 path: None,
+                expect_project: None,
                 ack: None,
                 ack_all: false,
                 all: true,

@@ -10,8 +10,8 @@ use nsh_core::prelude::*;
 use nsh_ui_sdk::{AgentChoice, AgentItem};
 
 use crate::cli_bridge::{
-    MemoryListReport, MemoryShowReport, PackageEntry, ProjectInboxDto, ProjectRecordDto,
-    RoutingOverview, SavedGrantDto, canonical_grant_id_for_path, save_host_grant_sync,
+    MemoryListReport, MemoryShowReport, PackageEntry, ProjectRecordDto, RoutingOverview,
+    SavedGrantDto, canonical_grant_id_for_path, save_host_grant_sync,
 };
 use crate::client::Snapshot;
 use crate::discovery::{Candidate, attach_command, discover, search_roots};
@@ -515,7 +515,7 @@ pub struct Store {
     /// Saved last project key loaded on startup so valid projects restore cleanly.
     pub last_saved_project: Signal<Option<String>>,
     /// Workflow inbox digests for the currently selected project.
-    pub project_inbox: Signal<Option<ProjectInboxDto>>,
+    pub(crate) project_inbox: Signal<crate::store_cli::Inbox>,
     /// Inline `+ New Workstream` form disclosure inside the Project Bay.
     pub workstream_form_open: Signal<bool>,
     /// Inline `+ New Workstream` name draft.
@@ -607,7 +607,7 @@ impl Store {
             projects: signal(Vec::new()),
             selected_project: signal(None),
             last_saved_project: signal(None),
-            project_inbox: signal(None),
+            project_inbox: signal(crate::store_cli::Inbox::Unavailable),
             workstream_form_open: signal(false),
             workstream_name: signal(String::new()),
             workstream_scope: signal(String::new()),
@@ -842,7 +842,9 @@ impl Store {
                             == Some(project_key.as_str())
                         {
                             store.selected_project.set(None);
-                            store.project_inbox.set(None);
+                            store
+                                .project_inbox
+                                .set(crate::store_cli::Inbox::Unavailable);
                             if let Some(dir) = removed_dir
                                 && store
                                     .focused()
@@ -869,7 +871,7 @@ impl Store {
         self.settings_open.set(false);
         self.selected_project.set(None);
         self.focus.set(None);
-        self.project_inbox.set(None);
+        self.project_inbox.set(crate::store_cli::Inbox::Unavailable);
         self.stage_tab.set(StageTab::Conversation);
         self.persist_prefs();
     }
@@ -1314,7 +1316,7 @@ impl Store {
             return;
         }
         self.selected_project.set(Some(project_key.to_string()));
-        self.project_inbox.set(None);
+        self.project_inbox.set(crate::store_cli::Inbox::Unavailable);
         self.focus.set(None);
         self.refresh_project_inbox(project.canonical_root_path);
         self.persist_prefs();
@@ -1339,7 +1341,7 @@ impl Store {
     pub(crate) fn bind_instance(&self, key: &str) {
         self.settings_open.set(false);
         self.focus.set(Some(key.to_string()));
-        self.project_inbox.set(None);
+        self.project_inbox.set(crate::store_cli::Inbox::Unavailable);
         if let Some(p) = self.matched_project_for_instance(key) {
             self.selected_project.set(Some(p.project_key));
             self.refresh_project_inbox(p.canonical_root_path);

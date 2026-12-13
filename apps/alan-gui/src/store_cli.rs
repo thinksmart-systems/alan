@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use nsh_core::prelude::*;
 
 use crate::cli_bridge::{
-    ProjectRecordDto, ack_project_inbox_sync, archive_workstream_sync, create_workstream_sync,
-    disable_package_sync, enable_package_sync, install_mcp_json_sync, list_host_grants_sync,
-    list_memory_sync, list_packages_sync, list_project_inbox_sync, list_projects_sync,
-    load_routing_sync, show_memory_sync, uninstall_package_sync,
+    ProjectInboxDto, ProjectRecordDto, ack_project_inbox_sync, archive_workstream_sync,
+    create_workstream_sync, disable_package_sync, enable_package_sync, install_mcp_json_sync,
+    list_host_grants_sync, list_memory_sync, list_packages_sync, list_project_inbox_sync,
+    list_projects_sync, load_routing_sync, show_memory_sync, uninstall_package_sync,
 };
 use crate::state::{Store, same_dir};
 
@@ -18,7 +18,53 @@ fn inbox_matches_project(focused: Option<&ProjectRecordDto>, dir: &Path, report_
     focused.is_some_and(|p| p.project_key == report_key && same_dir(&p.canonical_root_path, dir))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Inbox {
+    Unavailable,
+    Loading(u64),
+    Ready(ProjectInboxDto),
+}
+
 impl Store {
+    pub(crate) fn inbox_report(&self) -> Option<ProjectInboxDto> {
+        let Inbox::Ready(report) = self.project_inbox.get() else {
+            return None;
+        };
+        self.focused_project()
+            .filter(|p| p.project_key == report.project_key)
+            .map(|_| report)
+    }
+
+    pub(crate) fn inbox_caption(&self) -> &'static str {
+        if self.focused_project().is_none() {
+            "Inbox unavailable · select a bound project."
+        } else if self.project_inbox.with(|i| matches!(i, Inbox::Loading(_))) {
+            "Loading Inbox…"
+        } else if self.inbox_report().is_none() {
+            "Inbox unavailable · refresh to retry."
+        } else {
+            "No scheduled runs have reported yet."
+        }
+    }
+
+    fn finish_inbox_read(&self, seq: u64, dir: &Path, key: &str, report: Option<ProjectInboxDto>) {
+        if self.project_inbox.get_untracked() != Inbox::Loading(seq) {
+            return;
+        }
+        let current = inbox_matches_project(self.focused_project().as_ref(), dir, key);
+        self.project_inbox.set(
+            report
+                .filter(|r| {
+                    current
+                        && r.project_key == key
+                        && r.acknowledged_count.is_none()
+                        && r.unread_count
+                            == r.entries.iter().filter(|e| e.digested_at.is_none()).count()
+                })
+                .map_or(Inbox::Unavailable, Inbox::Ready),
+        );
+    }
+
     pub fn refresh_host_grants(&self) {
         let store = *self;
         Owner::detached().run(move || {
@@ -82,13 +128,7 @@ impl Store {
                             }
                             store.selected_project.set(None);
                         } else if let Some(project) = store.focused_project() {
-                            let loaded_for_same = store
-                                .project_inbox
-                                .get_untracked()
-                                .is_some_and(|box_dto| box_dto.project_key == project.project_key);
-                            if !loaded_for_same {
-                                store.refresh_project_inbox(project.canonical_root_path);
-                            }
+                            store.refresh_project_inbox(project.canonical_root_path);
                         }
                     }
                     Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
@@ -99,44 +139,61 @@ impl Store {
     }
 
     pub fn refresh_project_inbox(&self, dir: PathBuf) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let Some(p) = self
+            .focused_project()
+            .filter(|p| same_dir(&p.canonical_root_path, &dir))
+        else {
+            self.project_inbox.set(Inbox::Unavailable);
+            return;
+        };
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.project_inbox.set(Inbox::Loading(seq));
         let store = *self;
         Owner::detached().run(move || {
             drop(spawn(async move {
-                let target = dir.clone();
-                let res = blocking(move || list_project_inbox_sync(&dir)).await;
-                if let Ok(Ok(report)) = res {
-                    let focused = store.focused_project();
-                    if inbox_matches_project(focused.as_ref(), &target, &report.project_key) {
-                        store.project_inbox.set(Some(report));
-                    }
-                }
+                let key = p.project_key.clone();
+                let report = blocking(move || list_project_inbox_sync(&dir, &key))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                store.finish_inbox_read(seq, &p.canonical_root_path, &p.project_key, report);
             }));
         });
     }
 
-    pub fn ack_project_inbox(&self, dir: PathBuf) {
+    pub(crate) fn ack_project_inbox(&self, key: &str) {
+        let Some(p) = self.focused_project().filter(|p| p.project_key == key) else {
+            return;
+        };
+        if self.cli_busy.get_untracked() || !self.inbox_report().is_some_and(|r| r.unread_count > 0)
+        {
+            return;
+        }
         let store = *self;
         store.cli_busy.set(true);
+        store.project_inbox.set(Inbox::Unavailable);
         Owner::detached().run(move || {
             drop(spawn(async move {
-                let target = dir.clone();
-                let res = blocking(move || ack_project_inbox_sync(&dir)).await;
+                let key = p.project_key.clone();
+                let dir = p.canonical_root_path;
+                let res = blocking(move || ack_project_inbox_sync(&dir, &key)).await;
                 store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(report)) => {
-                        let acked = report.acknowledged_count.unwrap_or(0);
-                        let focused = store.focused_project();
-                        if inbox_matches_project(focused.as_ref(), &target, &report.project_key) {
-                            store.project_inbox.set(Some(report));
-                        }
-                        store.refresh_projects();
-                        store
-                            .toast
-                            .set(Some((format!("Acknowledged {acked} inbox item(s)"), true)));
-                    }
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
+                // Ack returns only changed entries. Re-read all digests, including already read ones.
+                store.refresh_projects();
+                let receipt = res
+                    .ok()
+                    .and_then(Result::ok)
+                    .filter(|r| r.project_key == p.project_key)
+                    .and_then(|r| r.acknowledged_count);
+                store.toast.set(Some(match receipt {
+                    Some(count) => (format!("Acknowledged {count} inbox item(s)"), true),
+                    None => (
+                        "Inbox acknowledgement unverified. Refresh before retrying.".into(),
+                        false,
+                    ),
+                }));
             }));
         });
     }
@@ -362,6 +419,70 @@ impl Store {
 mod tests {
     use super::*;
     use crate::cli_bridge::ProjectCountsDto;
+
+    #[test]
+    fn only_a_current_complete_read_can_publish_an_empty_inbox_or_enable_ack() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let path = Path::new("/tmp/project");
+            let project = |key: &str| ProjectRecordDto {
+                project_key: key.into(),
+                canonical_root_path: path.into(),
+                grant_ref: None,
+                counts: ProjectCountsDto::default(),
+                active_non_archived: 0,
+                unread_inbox_count: 7,
+                streams: Vec::new(),
+            };
+            store.projects.set(vec![project("a"), project("b")]);
+            store.selected_project.set(Some("a".into()));
+            assert!(store.inbox_caption().contains("unavailable"));
+            let empty = ProjectInboxDto {
+                project_key: "a".into(),
+                ..Default::default()
+            };
+            store.project_inbox.set(Inbox::Loading(2));
+            store.finish_inbox_read(1, path, "a", Some(empty.clone()));
+            assert!(store.inbox_caption().contains("Loading"));
+            store.finish_inbox_read(2, path, "a", None);
+            assert!(store.inbox_caption().contains("unavailable"));
+            for bad in [
+                ProjectInboxDto {
+                    acknowledged_count: Some(0),
+                    ..empty.clone()
+                },
+                ProjectInboxDto {
+                    unread_count: 1,
+                    ..empty.clone()
+                },
+                ProjectInboxDto {
+                    project_key: "b".into(),
+                    ..empty.clone()
+                },
+            ] {
+                store.project_inbox.set(Inbox::Loading(3));
+                store.finish_inbox_read(3, path, "a", Some(bad));
+                assert!(store.inbox_report().is_none());
+            }
+            store.project_inbox.set(Inbox::Loading(4));
+            store.finish_inbox_read(4, path, "a", Some(empty));
+            assert!(store.inbox_caption().contains("No scheduled runs"));
+            let report = serde_json::from_str(
+                r#"{"project_key":"a","unread_count":1,"entries":[
+                {"run_id":"r","workflow_id":"w","status":"ok","summary":"ok","created_at":"t"}
+            ]}"#,
+            )
+            .unwrap();
+            store.project_inbox.set(Inbox::Loading(5));
+            store.finish_inbox_read(5, path, "a", Some(report));
+            assert_eq!(store.inbox_report().unwrap().unread_count, 1);
+            store.selected_project.set(Some("b".into()));
+            assert!(store.inbox_report().is_none());
+            store.ack_project_inbox("a");
+            assert!(!store.cli_busy.get_untracked());
+        });
+    }
 
     #[test]
     fn stale_inbox_response_for_previous_project_is_rejected() {
