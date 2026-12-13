@@ -61,3 +61,15 @@ Defines the `nsh-ui-sdk v0.9.0` semantic automation, dual-tier IPC capability su
 #### Scenario: Unified AgentLayerStack Escape cascade and RovingFocus preserve keyboard behavior
 - **WHEN** the user opens layered overlays and navigates sidebar project and agent rows with arrow keys
 - **THEN** `AgentLayerStack` dismisses the top-most dismissible layer in deterministic LIFO order on `Esc`, and `RovingFocus` navigates sidebar rows without mouse-cadence regressions
+
+### Requirement: Semantic focus distinguishes a view from its target
+The registry SHALL distinguish tile identity, view kind and current scoped resource from the selected Process. Viewport hints SHALL remain presentation-only.
+
+#### Scenario: Navigate without delegated authority
+- **WHEN** an internal caller requests an allowed reveal of a visible diff, Tape frame or Namespace location
+- **THEN** resolve the intended view without exposing a new resource or altering a pending approval
+- **AND** reject attempts to submit, restore work, answer a decision or widen a grant through the viewport
+
+#### Scenario: Confirmation outlives its target
+- **WHEN** trusted UI automation presents a confirmation after the boot, target, action arguments or request identity changed
+- **THEN** reject the stale action without falling back to current focus

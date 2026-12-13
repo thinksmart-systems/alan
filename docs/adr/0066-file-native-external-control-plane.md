@@ -1,6 +1,8 @@
 # File-Native External Control Plane (Layered aP, Host Serve, RPC, and MCP)
 
-Status: proposed 2026-12-02 (active implementation on `feat/external-control-plane`).
+Status: external control design. See the owning change for closure status.
+ADR-0068 preserves this boundary. The desktop and Live Apps cannot use
+presentation controls as a privileged route to this command plane.
 Refines [ADR-0024](0024-plan9-kernel-model.md),
 [ADR-0028](0028-remote-attachment-model.md),
 [ADR-0036](0036-separate-host-and-alan-os-command-planes.md),

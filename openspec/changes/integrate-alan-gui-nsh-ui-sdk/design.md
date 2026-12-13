@@ -1,5 +1,10 @@
 # Design: Integrate `nsh-ui-sdk v0.9.0` into `Alan.app` (`apps/alan-gui/`)
 
+> **ADR-0068 scope** · This change owns semantic controls and viewport isolation.
+> The original workbench milestones below record earlier designs. The current delta
+> supersedes conflicting layout, version and execution assumptions. Checked tasks
+> alone do not establish delivery. Complete the open reconciliation before archive.
+
 ## Context
 
 `apps/alan-gui/` is an independent pure-Rust `nsh` (`=0.8.0`) macOS desktop workbench (`Alan.app`, bundle ID `systems.thinksmart.alan`) that projects Alan runtime state strictly over `aP` (`AgentActorView::Client` via `alan-ap`, `alan-shell`, and `alan-agent-protocol`) and launches per-project `alan host serve` hosts via the bundled `alan` binary. Its visual design (`Field` Silver/Black and `Swiss` Light/Dark, Canvas primitives in `hardware.rs`, dual-orientation `Top | Side` 1U Project Rack + Split-Drawer Recessed Bay, Global `Needs You` Yield bar, Stage `Chat | Tape | Changes`, and 2-tab Right Inspector) is defined by [refine-alan-gui-workbench-ux](../refine-alan-gui-workbench-ux/design.md). Its kernel external control surface is defined by [ADR-0066 / add-file-native-external-control-plane](../add-file-native-external-control-plane/design.md).

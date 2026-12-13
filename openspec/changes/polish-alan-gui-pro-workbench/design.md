@@ -1,5 +1,10 @@
 # Design: Professional Agent Workbench Polish (`apps/alan-gui/`)
 
+> **ADR-0068 scope** · This change owns appearance, navigation and attention.
+> The original workbench milestones below record earlier designs. The current delta
+> supersedes conflicting layout, version and execution assumptions. Checked tasks
+> alone do not establish delivery. Complete the open reconciliation before archive.
+
 ## Context
 
 See `proposal.md`. The audit screenshots and findings are summarized there; this document fixes
@@ -90,8 +95,8 @@ legacy `style` / `rack_layout` keys are ignored.
   (with `+` to open a folder), `Terminal sessions` (only when external instances exist),
   `Quick Chat`. A project row shows a status dot, the name, a needs-you count and an unread inbox
   count. The active project expands inline into `Root`, Workstreams (name, isolation tag, cron
-  marker, state) and live child Processes (`title`, `#pid`, state) followed by `New workstream`,
-  which opens the existing inline creation form. `⌘1–9` select projects; arrow keys move through
+  marker, state) and live child Processes (`title`, `#pid`, state) with an advanced
+  `New workstream` action for explicit naming. Normal New opens a blank view. `⌘1–9` select projects; arrow keys move through
   rows via `RovingFocus`.
 - **Stage.** No separate stage header: the breadcrumb lives in the topbar. Reading column is
   centered with a 760px max width. The empty state of a project shows the project name, path,

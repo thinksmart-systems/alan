@@ -1,6 +1,6 @@
-# File-tree-native Alan GUI direction (Calm HITE Workbench on nsh)
+# File-tree-native Alan GUI direction (native nsh companion)
 
-Status: proposed 2026-11-28 (post-Qualification horizon; not implemented).
+Status: partially implemented. ADRs 0067 and 0068 amend the original layout and sequencing.
 Expands [ADR-0062](0062-project-workstreams-ledger-and-stateful-cron-streams.md) §8 while
 preserving [ADR-0027](0027-north-star-capability-map.md),
 [ADR-0045](0045-local-hosts-attach-over-ap-unix-sockets.md),
@@ -8,8 +8,7 @@ preserving [ADR-0027](0027-north-star-capability-map.md),
 [ADR-0054](0054-retire-desktop-client-prefer-terminal-hosts.md),
 [ADR-0061](0061-terminal-native-os-boundary-quartermaster-and-first-party-providers.md), and
 [ADR-0063](0063-actor-fileserver-multi-writer-and-event-supervision.md).
-Planning and architectural direction only; no GUI or new runtime behavior is claimed shipped
-until its owning OpenSpec change lands, passes review, and syncs into canonical specs.
+The standalone implementation lives in [apps/alan-gui](../../apps/alan-gui/).
 
 ## Context
 
@@ -55,7 +54,7 @@ anthropomorphic chat room.
 
 ### 1. Calm HITE Control Plane on `nsh`, not a Terminal Shell or Group-Chat Room
 
-Future `Alan.app` is a pure-Rust `nsh` desktop workbench centered on exception-driven human
+`Alan.app` is a pure-Rust `nsh` desktop workbench centered on exception-driven human
 oversight, boundary ergonomics, and evidence verification.
 
 - **Not a terminal host**: `Alan.app` does not embed a PTY emulator, tab manager, or split-pane
@@ -79,8 +78,8 @@ zero private business database and uses zero side-channel RPC APIs:
   waits (`/proc/<pid>/wait`, `/agent/<pid>/events`).
 - **App-Hosted Multi-Root without a background daemon**: `Alan.app` bundles the official
   `alan` CLI alongside `Alan.app/Contents/MacOS/Alan` (`install-app.sh` links `~/.local/bin/alan`
-  to the bundled binary, mirroring M3's one-step install). Opening a project folder in `Alan.app`
-  spawns an isolated `alan host serve --cwd <dir>` child process (keeping its stdin pipe open
+  to the bundled binary, mirroring M3's one-step install). An explicit launch or first submission
+  starts an isolated `alan host serve --cwd <dir>` child process (keeping its stdin pipe open
   for graceful checkpoint & shutdown on stop or `⌘Q`, without pulling `alan-os-host` into the
   App's Cargo graph) and attaches over `aP`. Closing a GUI window (`⌘W` / red button) hides the
   window while keeping App-hosted projects running (`keep_alive_on_close: true`); quitting (`⌘Q`)
@@ -92,49 +91,15 @@ zero private business database and uses zero side-channel RPC APIs:
   terminal can `alan attach` into the exact same live Root or child Agent Process as a
   non-owning client.
 
-### 3. Attention-First Information Architecture (3-Zone Layout + `⌘K` Command Palette)
+### 3. One desktop with independent views
 
-The workbench adopts a calm three-zone layout (with the right inspector collapsed by default)
-plus a `⌘K` command palette:
-
-- **Left Rail (Attention Priority)**:
-  - `Needs You`: unified HITE commit-boundary and exception queue aggregating pending
-    `requests/*` across active projects (action approvals, Host Mount requests, agent
-    Yields, and Tier-3 CoW/worktree sync-back reviews).
-  - `Inbox`: quiet digests emitted by Stateful Cron Streams along with budget and
-    auto-pause alerts.
-  - `Projects`: explicitly bound domain-isolated Multi-Root list displaying read-only Project
-    Ledger badges (active/idle stream counts, unread `inbox/` count) with on-demand instance
-    launch, plus a clean `--ephemeral` scratchpad entry.
-- **Center Canvas (Unified Root + Workstreams + Process/Tape/Graph Views)**:
-  - Compact Project Ledger strip showing `persistent` and `one_off` workstreams, current
-    Approval Posture, and budget gauge, with Process Dive-In breadcrumb (`Root #8 ▸ #42 [CoW]`)
-    and 3-way view switcher **`Conversation | Tape | Graph`** (`⌘T` / `⌘G`) revealing Alan's
-    Turing Machine execution frames (`Tape`), Rollback, and live `routefs` topology (`Graph`).
-  - Single authoritative Project Root conversation (`/agent/root`) emitting calm live inline
-    Process Receipt cards for `routefs`-mediated child workstreams (PID, Tier-1/2/3 CoW badge,
-    status, elapsed time, token budget). Clicking a card or sidebar Process Tree node dives into
-    `/agent/<pid>` directly; because Root and child workstreams share `/proc`, Project Ledger,
-    `routefs/log`, and `memfs`, there is no chat-vs-task split brain.
-  - Commit-Boundary Evidence & Diff Review view for Tier-3 CoW / `branchfs` runs: structured
-    file diffs, Checkpointed Reasoning provenance (policy decisions, executed commands,
-    rollout evidence), and direct actions (`Sync-back / Merge`, `Reject & Steer`, `Rollback`,
-    or content-addressed `Checkpoint Fork`).
-- **Right Inspector (Collapsed by Default — `Namespace` / `alan9` X-Ray)**:
-  - Dual-tab **`Overview | Files`** inspector: live `/proc` process tree, `/mnt/route/log`,
-    `branchfs` CoW branches, `llmfs` quotas, `hostfs` grants (`Boundaries & Mounts`), budget
-    caps, on-demand read-only `aP` tree explorer (`/proc`, `/agent`, `/mnt/*`), and an explicit
-    on-demand `Mount in Finder` action backed by `alan ns reify` (`ReifiedMountHandle`).
-  - `Terminal Handoff`: one-click `alan attach` socket handoff to any standard terminal.
-- **Tactile Macintosh Material & Continuity Motion**:
-  - Subtle `1px` keycap bevel travel, Force Touch haptics, synthesized 18ms mechanical click
-    acoustics (soft default ON on explicit clicks/toggles with one-click mute), and
-    compositor-only continuity motion (`cubic-bezier(0.32, 0.72, 0, 1)` + spring `0.84`
-    damping, `reduce_motion()` 150ms fade fallback).
-- **Dedicated `Settings & Extensions` Hub (`⌘,`)**:
-  - Multi-tab workbench sheet (**`MCP Servers` · `Connections & Routing` · `Skills` · `Memory` · `General & Sound`**)
-    delegating configuration, `q` packages, credentials, routing, and `memfs` operations to the
-    bundled `alan` CLI without cluttering the daily sidebar.
+Use one continuous horizontally scrolling tiled desktop. The system bar
+exposes activity and blocking decisions, the Dock maps window positions,
+and Quick Open discovers work even without a tile. Let users open Namespace
+on demand. The Agent view focuses on its task, pending input, results and
+evidence. Keep Settings and administrative actions out of the conversation.
+Preserve aP ownership, symmetric terminal attachment and the separate
+presentation and trusted control channels. See [ADR-0068](0068-personal-computing-and-composable-intelligence.md).
 
 ### 4. Coexistence with Vertical Alan Apps
 
@@ -144,21 +109,14 @@ personal computing workbench for cross-project workstreams, explicit boundaries,
 Stores, Quartermaster `q` packages, LLM Connections, and HITE exception triage—never forcing
 vertical domain workflows into generic chat.
 
-### 5. Phased Delivery and Sequencing Guardrails
+### 5. Delivery
 
-1. **Phase 0 (Prerequisite)**: Complete terminal-native `Qualification` (`>=50` real daily
-   tasks in [the personal daily-use roadmap](../../openspec/changes/qualify-personal-daily-development/roadmap.md))
-   and dogfood M8 workstreams in CLI/TUI before starting GUI implementation.
-2. **Phase 1 (`Alan.app` v0.1 — Thin HITE Companion)**: App-Hosted Multi-Root + `aP` Unix
-   socket export; `Needs You` (Yield/approval + drag-and-drop Host Mount) + `Inbox`; Root &
-   Workstream inline-receipt canvas; Tier-3 CoW Diff & Rollout Evidence review.
-3. **Phase 2 (`Alan.app` v0.2 — `alan9` Differentiators)**: visual `memfs` proposal review and
-   rollback, Checkpoint branching/forking, Quartermaster `q` & Connection management, and
-   lightweight federation with vertical Alan Apps.
+Follow the ADR-0068 delivery map. Desktop progress cannot establish the
+separate observation or qualification gates in the personal daily-use roadmap.
 
 ## Explicit Non-Goals
 
-- No embedded PTY terminal emulator, tab bar, or window/pane manager.
+- No embedded PTY terminal emulator or management of unrelated Host windows.
 - No always-on background `aland` daemon.
 - No anthropomorphic multi-agent group chat rooms or `@mention` coordination theater.
 - No machine-wide God Root or cross-project "Captain" supervisor.

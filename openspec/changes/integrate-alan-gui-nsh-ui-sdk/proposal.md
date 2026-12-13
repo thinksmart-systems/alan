@@ -1,5 +1,10 @@
 # Proposal
 
+> **ADR-0068 scope** · This change owns semantic controls and viewport isolation.
+> The original workbench milestones below record earlier designs. The current delta
+> supersedes conflicting layout, version and execution assumptions. Checked tasks
+> alone do not establish delivery. Complete the open reconciliation before archive.
+
 ## Why
 
 `Alan.app` (`apps/alan-gui/`) currently renders a custom pure-Rust NSH workbench (`Field` Silver/Black and `Swiss` Light/Dark, dual-orientation Project Rack + Split-Drawer Recessed Bay, Root-First lazy boot, and `aP` client projection), yet its UI controls are opaque to external orchestrators (`nsh-agent-mcp`, `alan mcp-serve`, `alan rpc`) and internal Alan agents have no safe, scoped way to inspect or adjust presentation state without risking kernel privilege boundaries. Integrating `nsh-ui-sdk v0.9.0` (`nsh-ui-agent`, `nsh-ui-behaviors`, `nsh-ui-nsh`) gives `Alan.app` a machine-inspectable `nsh-agent/0.3` semantic tree, composable Headless Parts and keyboard/overlay behaviors (`AgentLayerStack`, `RovingFocus`, `RevealedScope`), and a strict dual-tier IPC capability surface while keeping Alan's `aP` External Control Plane (`ADR-0066`) as the sole kernel execution authority.

@@ -1,5 +1,10 @@
 # Proposal: Polish Alan.app into a professional agent workbench
 
+> **ADR-0068 scope** · This change owns appearance, navigation and attention.
+> The original workbench milestones below record earlier designs. The current delta
+> supersedes conflicting layout, version and execution assumptions. Checked tasks
+> alone do not establish delivery. Complete the open reconciliation before archive.
+
 ## Why
 
 `Alan.app` (`apps/alan-gui/`) targets professional users who run several agents across several

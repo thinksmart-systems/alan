@@ -1,6 +1,6 @@
 # Project workstreams, read-only ledger auto-load, routefs handoff and stateful cron streams
 
-Status: proposed 2026-11-24 (post-Qualification / M8 planning; not implemented).
+Status: M8 workstream contracts archived. See ADR-0068 for desktop follow-up.
 Refines [ADR-0056](0056-bare-alan-attaches-to-root-agent.md) and
 [ADR-0060](0060-explicit-delegation-separates-approval-and-isolation.md) for
 explicitly bound project directories and opt-in stateful scheduled streams,
@@ -8,9 +8,7 @@ while preserving [ADR-0054](0054-retire-desktop-client-prefer-terminal-hosts.md)
 [ADR-0058](0058-unify-command-and-agent-interaction.md),
 [ADR-0061](0061-terminal-native-os-boundary-quartermaster-and-first-party-providers.md),
 [ADR-0006](0006-agent-memory-kind-and-authority-are-separate-axes.md), and
-[ADR-0050](0050-host-mount-service-owns-host-file-grants.md). Planning and
-documentation only; no behavior below is claimed shipped until its owning change
-lands, passes review, and syncs into canonical specs.
+[ADR-0050](0050-host-mount-service-owns-host-file-grants.md). See canonical child-run-lifecycle and message-routing for delivered behavior.
 
 ## Context
 
@@ -99,7 +97,7 @@ isolation rule:
   single-writer queue over the primary working tree so small edits incur zero
   Git branch or merge overhead.
 - **Concurrent long-running writes**: prefer a native OS Copy-on-Write workspace
-  (`openspec/changes/add-cow-workspaces-and-executable-arena/`, cloning the full
+  (`openspec/changes/archive/2026-11-25-add-cow-workspaces-and-executable-arena/`, cloning the full
   tree including build caches and protecting Host `.git/`), falling back to an
   isolated `git worktree` when CoW cloning is unavailable, bind the child
   workstream to a narrowed Host Mount covering only that workspace, and hand the
@@ -151,32 +149,14 @@ workspace manager, or desktop shell. The inline terminal UI adds:
   `/agent/<child_pid>` and `/agent/root` while preserving terminal scrollback
   and narrow-pane reflow.
 
-### 8. Future Multi-Root and `nsh` App-Hosted GUI Alignment (Post-M8 / M9 Horizon)
+### 8. Multiple bounded Roots
 
-M8 delivers these workstream capabilities purely through the CLI and standard
-terminal TUI without introducing a background daemon or desktop client. At the
-same time, M8's System Store and file-surface contracts are deliberately shaped
-to support a future pure-Rust `nsh` `Alan.app` (tentatively M9, unimplemented
-and subject to its own ADR/OpenSpec when scheduled):
-
-- **Multi-Root by Project Domain**: M8's per-project isolation
-  (`projects/<opaque_project_key>/`, independent `memfs`, independent Host
-  Mount grants, and per-stream lease locks) establishes a bounded-domain
-  Multi-Root model—avoiding both a machine-wide God Root and stateless one-off
-  isolation.
-- **App-Hosted Runtime instead of a separate `aland` daemon**: a future `nsh`
-  `Alan.app` can host multiple isolated `alan9` Project instances in-process
-  via `alan-os-host` (`EmbeddedAlan V2`) and expose local aP Unix sockets
-  ([ADR-0045](0045-local-hosts-attach-over-ap-unix-sockets.md)) so terminal
-  `alan` can attach as a non-owning file client when the app is open, while
-  remaining completely standalone when the app is closed. Closing a GUI window
-  detaches views ([ADR-0047](0047-closing-an-agent-view-only-detaches.md));
-  quitting the app flushes checkpoints and stops all hosted instances cleanly.
-- **File-Tree-Native GUI Iron Law ([ADR-0027](0027-north-star-capability-map.md))**:
-  any future `nsh` GUI projects directly from aP file surfaces (`/agent/root`,
-  `/agent/<pid>`, `requests/*`, `/mnt/mem`, `/mnt/route/log`, `inbox/*`) with
-  symmetric human editing and zero private business state or side-channel RPC
-  APIs, while the terminal TUI remains a first-class client.
+Each foreground boot owns one Root. A single desktop can attach to multiple
+boots, including several for the same project. Grants remain local to each
+launch. Ledger identity and exclusive stream leases survive view changes.
+[ADR-0068](0068-personal-computing-and-composable-intelligence.md) supersedes the embedded desktop sketch.
+The optional companion launches child Hosts on request and attaches over aP.
+Cross-project cooperation needs explicit handoff under both owners' policies.
 
 ## Alternatives and consequences
 
@@ -194,5 +174,5 @@ and subject to its own ADR/OpenSpec when scheduled):
 
 ## Owning changes
 
-- [Project workstreams OpenSpec proposal](../../openspec/changes/add-project-workstreams/proposal.md)
+- [Project workstreams OpenSpec proposal](../../openspec/changes/archive/2026-11-25-add-project-workstreams/proposal.md)
 - [Personal daily-use roadmap](../../openspec/changes/qualify-personal-daily-development/roadmap.md)

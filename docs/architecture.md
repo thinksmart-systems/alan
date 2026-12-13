@@ -3,6 +3,8 @@
 Alan separates file-system substrate, Process lifecycle, agent computation,
 and rendering into explicit owners.
 
+For the personal environment and delivery boundaries see [ADR-0068](adr/0068-personal-computing-and-composable-intelligence.md).
+
 ## Layering
 
 ```text

@@ -1,5 +1,10 @@
 # Tasks
 
+> **ADR-0068 scope** · This change owns Host lifecycle, attachment and explicit client writes.
+> The original workbench milestones below record earlier designs. The current delta
+> supersedes conflicting layout, version and execution assumptions. Checked tasks
+> alone do not establish delivery. Complete the open reconciliation before archive.
+
 ## 1. Phase 0 — OpenSpec Design & Offline `nsh 0.8.0` Static Preview (`apps/alan-gui/`)
 - [x] 1.1 Read `docs/adr/0064-file-tree-native-alan-gui-direction.md`, M3 (`apps/m3-nsh/`), Slowpage (`spikes/shell/`), and installed `nsh 0.8.0 (9a8afff)` CLI templates.
 - [x] 1.2 Author `openspec/changes/add-file-tree-native-alan-gui/` (`proposal.md`, `design.md`, `tasks.md`, `specs/file-tree-native-alan-gui/spec.md`) capturing ownership invariants, three-zone + `⌘K` mapping, `aP` state-bridge contract, runtime gaps, and Phase 0–3 gates.
@@ -15,3 +20,10 @@
 ## 3. Phase 2 & Phase 3 — Alan-Native Views, Settings Hub & Release Gate
 - [x] 3.1 Milestone 2: `alan ns reify` Finder mount command + `Conversation | Tape | Graph` 3-way switcher, collapsible sidebar Process Tree, inline Process Receipt dive-in, and `Namespace` (`Overview | Files`) drawer.
 - [x] 3.2 Milestone 3: Dedicated `Settings & Extensions` Hub (`⌘,`) with `MCP Servers`, `Connections & Routing`, `Skills`, `Memory`, and `General & Sound` backed by the bundled `alan` CLI (`q`, `connection`, `account`, `pool`, `role`, `memory --json`), plus native macOS screenshot verification across all three milestones.
+
+
+## ADR-0068 reconciliation
+
+- [ ] 8.1 Implement the remaining Host lifecycle, attachment and explicit client writes delta against the continuous desktop.
+- [ ] 8.2 Exercise hidden windows, same-PID boots, missing peers, external tty and failed Host shutdown through the native app.
+- [ ] 8.3 Verify CI and review on the final commit. After implementation merges, sync only verified requirements and archive.

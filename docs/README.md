@@ -36,14 +36,13 @@ durable contract.
 
 These are accepted plans, not claims of shipped trust modes or daily-use qualification.
 
-## Proposed Post-Qualification Direction (M8)
+## Personal computing and desktop direction
 
-- [Project workstreams, read-only ledger auto-load, routefs handoff and stateful cron streams (proposed)](./adr/0062-project-workstreams-ledger-and-stateful-cron-streams.md)
-- [Project workstreams OpenSpec change (`add-project-workstreams`, proposed/unimplemented)](../openspec/changes/add-project-workstreams/proposal.md)
-
-## Proposed Future Direction (Post-Qualification)
-
-- [File-tree-native Alan GUI direction (Calm HITE Workbench on nsh) (proposed)](./adr/0064-file-tree-native-alan-gui-direction.md)
+- [ADR-0068 · Personal computing, composable intelligence and delivery map](adr/0068-personal-computing-and-composable-intelligence.md)
+- [ADR-0062 · Project workstreams](adr/0062-project-workstreams-ledger-and-stateful-cron-streams.md) and [archived change](../openspec/changes/archive/2026-11-25-add-project-workstreams/proposal.md)
+- [ADR-0064 · File-native desktop](adr/0064-file-tree-native-alan-gui-direction.md)
+- [ADR-0066 · External control](adr/0066-file-native-external-control-plane.md)
+- [ADR-0067 · File services, execution arenas and Live Apps](adr/0067-plan9-fileserver-containers-and-nsh-live-apps.md)
 
 ## Current Behavior And Guides
 

@@ -1,5 +1,10 @@
 # Proposal
 
+> **ADR-0068 scope** · This change owns work presentation, evidence and scoped input.
+> The original workbench milestones below record earlier designs. The current delta
+> supersedes conflicting layout, version and execution assumptions. Checked tasks
+> alone do not establish delivery. Complete the open reconciliation before archive.
+
 ## Why
 
 The initial `add-file-tree-native-alan-gui` foundation and `Alan9 OS workbench` (`Field`/`Swiss` editions, Project Rack, Avatars) established live `aP` projection in `apps/alan-gui/`, but still carry friction from earlier prototypes: `sleeping`/`Wake` gates before seeing Root context, cross-pane duplication between an inline left-rail project tree, a Stage Header Workstreams strip, and a `/proc` inspector tab, Git-specific `Worktree` labels and manual `Apply Back` steps, and modal mount confirmations. `Alan.app` needs a finalized, cohesive UX contract tailored to 3–6+ concurrent personal computing projects (engineering, writing/research, and cron automation) without turning into a heavy IDE, embedded PTY, or anthropomorphic group-chat room.
