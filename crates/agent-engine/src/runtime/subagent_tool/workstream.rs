@@ -171,16 +171,26 @@ pub(in crate::runtime) async fn revalidate_live_task_budget(
     Ok(())
 }
 
+/// Additional caller preconditions can only narrow an otherwise valid spawn.
+#[derive(Clone, Copy)]
+pub(super) enum LaunchGuard<'a> {
+    Normal,
+    Create,
+    Resume(&'a str),
+}
+
 /// Validate and transition/prepare a named workstream before spawning its child Agent Process.
-pub(in crate::runtime) async fn prepare_workstream_launch(
+pub(super) async fn prepare_workstream_launch(
     runtime: &DelegatedSkillRuntime<'_>,
     request: &SubagentSpawnRequest,
-    create_only: bool,
+    guard: LaunchGuard<'_>,
 ) -> std::result::Result<PreparedWorkstreamLaunch, Box<PrelaunchFailure>> {
     revalidate_live_host_mounts(runtime, &request.host_mounts).await?;
 
+    let create_only = matches!(guard, LaunchGuard::Create);
+    let explicit = !matches!(guard, LaunchGuard::Normal);
     let Some(stream_name) = request.stream_name.as_deref() else {
-        if create_only || request.persistence == Some(WorkstreamPersistence::Persistent) {
+        if explicit || request.persistence == Some(WorkstreamPersistence::Persistent) {
             return Err(prelaunch_err(
                 "invalid_request",
                 "Persistent workstreams require a non-empty stream_name.",
@@ -203,7 +213,7 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
     }
 
     let Some(store) = runtime.workstream_store().cloned() else {
-        if create_only || request.persistence == Some(WorkstreamPersistence::Persistent) {
+        if explicit || request.persistence == Some(WorkstreamPersistence::Persistent) {
             return Err(prelaunch_err(
                 "project_not_bound",
                 "Persistent named workstreams require an explicitly bound non-ephemeral project.",
@@ -231,6 +241,30 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
             )
         })?;
 
+    // The catalog observed by a client can be arbitrarily old by the
+    // time this queued input owns the lease. Never implicitly start over.
+    if let LaunchGuard::Resume(expected) = guard
+        && !existing.as_ref().is_some_and(|row| {
+            row.version == crate::runtime::WORKSTREAM_RECORD_VERSION
+                && row.name == stream_name
+                && row.persistence == WorkstreamPersistence::Persistent
+                && row.state == WorkstreamState::Idle
+                && row.write_mode == WorkstreamWriteMode::ReadOnly
+                && row.worktree_ref.is_none()
+                && row.last_checkpoint_ref.is_some()
+                && row.last_checkpoint_ref == row.rollout_ref
+                && row.checkpoint_sha256() == Some(expected)
+                && request.read_only
+                && request.scope.is_none()
+                && request.write_mode == Some(WorkstreamWriteMode::ReadOnly)
+                && request.persistence == Some(WorkstreamPersistence::Persistent)
+        })
+    {
+        return Err(prelaunch_err(
+            "checkpoint_changed",
+            "Selected work is no longer available at that read-only checkpoint.",
+        ));
+    }
     if create_only || existing.is_some() {
         // Another boot may have accepted and even archived this request
         // since the initial admission check. Never overwrite its evidence.
@@ -250,7 +284,7 @@ pub(in crate::runtime) async fn prepare_workstream_launch(
             .ok_or_else(|| {
                 prelaunch_err("project_not_bound", "Project changed before dispatch.")
             })?;
-        if create_only {
+        if explicit {
             let mount = runtime
                 .tool_execution()
                 .read_only_project_mount(&bound)

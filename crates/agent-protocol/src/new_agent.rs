@@ -114,9 +114,100 @@ impl PromoteAgentRequest {
     }
 }
 
+/// Resume one explicitly selected, read-only workstream at the revision the
+/// caller saw. A checkpoint digest is a precondition, never a path or grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeWorkRequest {
+    pub version: u8,
+    pub id: Uuid,
+    pub boot_id: Uuid,
+    pub project_key: String,
+    pub root_pid: u64,
+    pub stream_name: String,
+    pub checkpoint_sha256: String,
+    pub task: String,
+}
+
+impl ResumeWorkRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.version != 1
+            || self.id.is_nil()
+            || self.boot_id.is_nil()
+            || self.root_pid == 0
+            || self.project_key.trim().is_empty()
+            || self.project_key.len() > 128
+            || self.stream_name.is_empty()
+            || self.stream_name.trim() != self.stream_name
+            || self.stream_name.chars().count() > 128
+            || self.stream_name.contains(['/', '\\'])
+            || self.stream_name.chars().any(char::is_control)
+            || matches!(self.stream_name.as_str(), "." | "..")
+            || self.task.trim().is_empty()
+            || self.task.chars().count() > 1000
+            || self.task.contains('\0')
+            || self.checkpoint_sha256.len() != 64
+            || !self
+                .checkpoint_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err("invalid resume target or task");
+        }
+        Ok(())
+    }
+
+    pub fn into_submission(self) -> Result<crate::Submission, &'static str> {
+        self.validate()?;
+        Ok(crate::Submission {
+            id: self.id.to_string(),
+            intent: crate::InputIntent::ForceAgent,
+            op: crate::Op::Input {
+                parts: vec![crate::ContentPart::structured(
+                    serde_json::json!({"resume_work_v1":self}),
+                )],
+                mode: crate::InputMode::FollowUp,
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continuation_requires_a_revision_and_cannot_supply_a_path_or_grant() {
+        let mut req = ResumeWorkRequest {
+            version: 1,
+            id: Uuid::new_v4(),
+            boot_id: Uuid::new_v4(),
+            project_key: "p".into(),
+            root_pid: 8,
+            stream_name: "review".into(),
+            checkpoint_sha256: "f".repeat(64),
+            task: "Continue".into(),
+        };
+        let input = req.clone().into_submission().unwrap();
+        assert_eq!(input.id, req.id.to_string());
+        for key in [
+            "path",
+            "host_mounts",
+            "read_only",
+            "role",
+            "scope",
+            "write_mode",
+        ] {
+            let mut r = serde_json::to_value(&req).unwrap();
+            r[key] = serde_json::json!("x");
+            assert!(serde_json::from_value::<ResumeWorkRequest>(r).is_err());
+        }
+        req.stream_name = "../ref".into();
+        assert!(req.validate().is_err());
+        req.stream_name = "review".into();
+        req.checkpoint_sha256.clear();
+        assert!(req.validate().is_err());
+    }
+
     #[test]
     fn delegation_cannot_choose_a_mount_or_escalate_to_a_writer() {
         let mut req = NewAgentRequest {

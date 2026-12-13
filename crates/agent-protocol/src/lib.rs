@@ -68,6 +68,6 @@ pub use ui_surface::{
     UiSystem1Calibration, UiSystem1Snapshot, UiThinkingSnapshot, UiThinkingState, UiUsageSnapshot,
 };
 
-pub use new_agent::{NewAgentRequest, PromoteAgentRequest};
+pub use new_agent::{NewAgentRequest, PromoteAgentRequest, ResumeWorkRequest};
 pub use owner_work::{OwnerCandidate, OwnerSourceRange, OwnerWorkControl, OwnerWorkRequest};
 pub use user_input::{InputIntent, UserInputRecord, parse_input_prefix};
