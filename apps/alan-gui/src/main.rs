@@ -26,7 +26,9 @@ fn probe(dir: Option<String>) -> std::process::ExitCode {
         let result = runtime.block_on(async {
             let session = client::attach(&candidate).await?;
             let agent = session.root_agent().await?;
-            anyhow::Ok((agent.clone(), session.snapshot(&agent).await?))
+            let snapshot = session.snapshot(&agent).await?;
+            anyhow::ensure!(snapshot.child_issue.is_none(), "Agent unavailable");
+            anyhow::Ok((agent, snapshot))
         });
         match result {
             Ok((agent, snap)) => {

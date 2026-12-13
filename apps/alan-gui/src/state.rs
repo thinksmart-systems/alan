@@ -410,7 +410,7 @@ impl Instance {
     }
 
     pub fn attach_command(&self) -> Option<String> {
-        if self.link != Link::Live || !self.snap_current() {
+        if self.link != Link::Live || !self.snap_current() || self.snap.child_issue.is_some() {
             return None;
         }
         let agent = &self.snap.agent;
@@ -2553,6 +2553,9 @@ mod tests {
             i.attach_command().unwrap(),
             format!("alan attach --runtime-dir /tmp/alan-x --agent /agent/7 --boot-id {boot}")
         );
+        i.snap.child_issue = Some(crate::client::ChildIssue::Unavailable);
+        assert!(i.attach_command().is_none());
+        i.snap.child_issue = None;
         i.agent = Some("/agent/9".into());
         assert!(i.attach_command().is_none());
         i.agent = Some("/agent/7".into());

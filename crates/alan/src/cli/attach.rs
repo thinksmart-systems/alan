@@ -89,6 +89,7 @@ pub(crate) async fn connect_for_attach(
 ) -> Result<(AttachedNamespace, String)> {
     let normalized = validate_agent_path(agent_path)?;
     let attached = LocalAttachment::new(paths).connect().await?;
+    let shell = Shell::new(attached.root.clone());
     if let Some(boot_id) = boot_id {
         let pid = normalized
             .strip_prefix("/agent/")
@@ -96,8 +97,15 @@ pub(crate) async fn connect_for_attach(
             .filter(|pid| *pid > 0 && normalized == format!("/agent/{pid}"))
             .context("--boot-id requires a concrete --agent /agent/<pid>")?;
         alan_os_host::HostProcessReference { boot_id, pid }.validate(&attached)?;
+        let status = shell
+            .cat(&format!("/proc/{pid}/status"))
+            .await
+            .with_context(|| format!("cannot verify Process {pid}"))?;
+        anyhow::ensure!(
+            status.trim_ascii() == b"running",
+            "Process {pid} is no longer running"
+        );
     }
-    let shell = Shell::new(attached.root.clone());
     shell
         .ls(&normalized)
         .await
@@ -221,6 +229,11 @@ mod tests {
         assert_eq!(client.boot_id, boot);
         assert_eq!(selected, target);
         drop(client);
+        let unavailable = connect_for_attach(paths.clone(), "/agent/999999", Some(boot))
+            .await
+            .err()
+            .unwrap();
+        assert!(unavailable.to_string().contains("cannot verify Process"));
         let stale = connect_for_attach(paths.clone(), &target, Some(uuid::Uuid::new_v4()))
             .await
             .err()
