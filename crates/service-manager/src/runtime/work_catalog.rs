@@ -1,7 +1,11 @@
 //! Project Ledger discovery for local clients. Lives in the login namespace only:
 //! a child (including an isolated Arena contender) has its own mount table.
 
-use std::sync::Arc;
+use crate::agent_runtime::AgentRuntimeService;
+use alan_kernel::{Pid, ProcFs, Status};
+use serde::Serialize;
+use std::sync::{Arc, Weak};
+use uuid::Uuid;
 
 use alan_agent_engine::{
     ProjectWorkstreamStoreRef, load_project_binding, load_project_ledger,
@@ -16,8 +20,19 @@ use crate::{
     flat_fs::{FlatFileService, FlatServiceFs},
 };
 
-pub(super) fn mount(local_entry: &LocalEntryService, store: ProjectWorkstreamStoreRef) {
-    let fs = FlatServiceFs::new(Arc::new(WorkCatalog(store)));
+pub(super) fn mount(
+    local_entry: &LocalEntryService,
+    store: ProjectWorkstreamStoreRef,
+    boot_id: Uuid,
+    runtime: &Arc<AgentRuntimeService>,
+    procfs: ProcFs,
+) {
+    let fs = FlatServiceFs::new(Arc::new(WorkCatalog {
+        store,
+        boot_id,
+        runtime: Arc::downgrade(runtime),
+        procfs,
+    }));
     local_entry.mount_service(
         "/mnt/work",
         InProcessTransport::new(Arc::new(fs)),
@@ -25,7 +40,61 @@ pub(super) fn mount(local_entry: &LocalEntryService, store: ProjectWorkstreamSto
     );
 }
 
-struct WorkCatalog(ProjectWorkstreamStoreRef);
+struct WorkCatalog {
+    store: ProjectWorkstreamStoreRef,
+    boot_id: Uuid,
+    runtime: Weak<AgentRuntimeService>,
+    procfs: ProcFs,
+}
+
+#[derive(Serialize)]
+struct Catalog {
+    #[serde(flatten)]
+    ledger: alan_agent_engine::ProjectLedger,
+    boot_id: Uuid,
+    active: Vec<ActiveChild>,
+}
+
+#[derive(Serialize)]
+struct ActiveChild {
+    root_pid: u64,
+    child_pid: u64,
+    child_run_id: String,
+    action_id: Option<String>,
+    stream_name: Option<String>,
+    role: String,
+    started_at_ms: u64,
+    // None means process observation was unavailable. Never infer a live
+    // target from the Ledger or a registry entry waiting for cleanup.
+    running: Option<bool>,
+}
+
+impl WorkCatalog {
+    fn active(&self) -> Result<Vec<ActiveChild>, ErrorCode> {
+        let runtime = self.runtime.upgrade().ok_or(ErrorCode::Io)?;
+        runtime
+            .project_workstreams(&self.store)
+            .into_iter()
+            .map(|(root_pid, entry)| {
+                let child_pid = entry.child_pid.parse().map_err(|_| ErrorCode::Io)?;
+                let running = self
+                    .procfs
+                    .try_observe_process_lifecycle(Pid(child_pid))
+                    .map(|(status, _)| status == Status::Running);
+                Ok(ActiveChild {
+                    root_pid,
+                    child_pid,
+                    child_run_id: entry.child_run_id,
+                    action_id: entry.action_id,
+                    stream_name: entry.stream_name,
+                    role: entry.role,
+                    started_at_ms: entry.started_at_ms,
+                    running,
+                })
+            })
+            .collect()
+    }
+}
 
 #[async_trait::async_trait]
 impl FlatFileService for WorkCatalog {
@@ -37,10 +106,16 @@ impl FlatFileService for WorkCatalog {
         if name != "catalog" {
             return Err(ErrorCode::NotFound);
         }
-        let store = self.0.clone();
-        tokio::task::spawn_blocking(move || snapshot(&store))
+        let store = self.store.clone();
+        let ledger = tokio::task::spawn_blocking(move || snapshot(&store))
             .await
-            .map_err(|_| ErrorCode::Io)?
+            .map_err(|_| ErrorCode::Io)??;
+        serde_json::to_vec(&Catalog {
+            ledger,
+            boot_id: self.boot_id,
+            active: self.active()?,
+        })
+        .map_err(|_| ErrorCode::Io)
     }
 
     async fn commit(&self, _: &str, _: &[u8]) -> Result<(), ErrorCode> {
@@ -48,7 +123,9 @@ impl FlatFileService for WorkCatalog {
     }
 }
 
-fn snapshot(store: &ProjectWorkstreamStoreRef) -> Result<Vec<u8>, ErrorCode> {
+fn snapshot(
+    store: &ProjectWorkstreamStoreRef,
+) -> Result<alan_agent_engine::ProjectLedger, ErrorCode> {
     let binding = load_project_binding(&store.projects_root, &store.project_key)
         .map_err(|_| ErrorCode::Io)?
         .ok_or(ErrorCode::NoAccess)?;
@@ -83,7 +160,7 @@ fn snapshot(store: &ProjectWorkstreamStoreRef) -> Result<Vec<u8>, ErrorCode> {
                 });
         }
     }
-    serde_json::to_vec(&ledger).map_err(|_| ErrorCode::Io)
+    Ok(ledger)
 }
 
 #[cfg(test)]
@@ -100,6 +177,170 @@ mod tests {
     use alan_shell::Shell;
 
     const PATH: &str = "/mnt/work/catalog";
+
+    #[derive(Default)]
+    struct Dispatch {
+        sent: bool,
+        asked: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl alan_llm::LlmProvider for Dispatch {
+        async fn generate(
+            &mut self,
+            req: alan_llm::GenerationRequest,
+        ) -> anyhow::Result<alan_llm::GenerationResponse> {
+            let child = req.messages.iter().any(|m| {
+                m.role == alan_llm::MessageRole::User && m.content.contains("review docs")
+            });
+            let mut response = MockLlmProvider::new().generate(req).await?;
+            if !self.sent {
+                self.sent = true;
+                response.content.clear();
+                response.tool_calls.push(alan_llm::ToolCall {
+                    id: Some("delegate".into()),
+                    name: "spawn_subagent".into(),
+                    arguments: serde_json::json!({"role":"researcher","task":"review docs","read_only":true,"background":true,"stream_name":"docs","persistence":"persistent"}),
+                });
+            } else if child && !self.asked {
+                self.asked = true;
+                response.content.clear();
+                response.tool_calls.push(alan_llm::ToolCall {
+                    id: Some("question".into()),
+                    name: "request_user_input".into(),
+                    arguments: serde_json::json!({"title":"Review","prompt":"Choose scope","questions":[{"id":"scope","label":"Scope","prompt":"Which docs?"}]}),
+                });
+            }
+            Ok(response)
+        }
+        async fn generate_stream(
+            &mut self,
+            req: alan_llm::GenerationRequest,
+        ) -> anyhow::Result<tokio::sync::mpsc::Receiver<alan_llm::StreamChunk>> {
+            let response = self.generate(req.clone()).await?;
+            MockLlmProvider::new()
+                .with_response(response)
+                .generate_stream(req)
+                .await
+        }
+        fn provider_name(&self) -> &'static str {
+            "mock"
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_is_addressable_only_while_registered_in_this_boot() {
+        check_dispatch(true).await;
+    }
+
+    #[tokio::test]
+    async fn failed_child_start_does_not_leave_a_live_target() {
+        check_dispatch(false).await;
+    }
+
+    async fn check_dispatch(with_definition: bool) {
+        let projects = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = bind_project_dir(projects.path(), dir.path(), None).unwrap();
+        let context = ProjectStartupContext::load_read_only(projects.path(), &binding).unwrap();
+        let mut process = AgentProcessConfig::default();
+        process.set_project_startup_context(Some(context));
+        process.agent_config.core_config.memory.enabled = false;
+        let mut launch = ProcessLaunchContext::root();
+        if with_definition {
+            launch = launch.with_descriptor(
+                alan_agent_engine::AGENT_DEFINITION_DESCRIPTOR,
+                alan_agent_engine::ProcessDescriptor::with_file_tree(
+                    "/lib/agents/root",
+                    alan_agent_engine::ProcessFileTree::new(Default::default()).unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        let config = ServiceManagerConfig::ephemeral(
+            process,
+            launch,
+            LlmClient::new(Dispatch::default()),
+            ToolRegistry::new(),
+        );
+        let manager = ServiceManager::boot(config).await.unwrap();
+        let shell = Shell::new(InProcessTransport::new(
+            manager.local_entry().namespace_for_local_client(),
+        ));
+        shell
+            .write("/agent/root/io/input", b"delegate")
+            .await
+            .unwrap();
+        let mut seen = false;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let observed: serde_json::Value =
+                    serde_json::from_slice(&shell.cat(PATH).await.unwrap()).unwrap();
+                let active = observed["active"].as_array().unwrap();
+                if !with_definition
+                    && active.is_empty()
+                    && observed["streams"][0]["state"] == "paused_error"
+                {
+                    assert_eq!(observed["streams"][0]["name"], "docs");
+                    return;
+                }
+                if let Some(child) = active.first() {
+                    if !seen && child["running"] == true {
+                        assert_eq!(observed["boot_id"], manager.boot_id().to_string());
+                        assert_eq!(child["stream_name"], "docs");
+                        assert!(child["action_id"].is_string());
+                        assert_ne!(child["child_pid"], child["root_pid"]);
+                        assert!(!child["child_run_id"].as_str().unwrap().is_empty());
+                        let pid = child["child_pid"].as_u64().unwrap();
+                        assert!(shell.cat(&format!("/proc/{pid}/status")).await.is_ok());
+                        let requests = format!("/agent/{pid}/requests");
+                        let pending = shell.ls(&requests).await.unwrap_or_default();
+                        if let Some(request) = pending
+                            .iter()
+                            .find(|id| !matches!(id.as_str(), "" | "events" | "clone"))
+                        {
+                            let path = format!("{requests}/{request}");
+                            assert_eq!(
+                                shell.cat(&format!("{path}/kind")).await.unwrap(),
+                                b"structured_input"
+                            );
+                            let conflict = alan_agent_engine::archive_workstream_with_lease(
+                                projects.path(),
+                                &binding.project_key,
+                                "docs",
+                                None,
+                            )
+                            .unwrap_err();
+                            assert!(
+                                conflict.to_string().contains("locked by Interactive"),
+                                "{conflict}"
+                            );
+                            shell
+                                .write(&format!("{path}/response"), br#"{"scope":"README"}"#)
+                                .await
+                                .unwrap();
+                            seen = true;
+                        }
+                    }
+                } else if with_definition && seen && observed["streams"][0]["state"] == "idle" {
+                    assert_eq!(observed["streams"][0]["name"], "docs");
+                    assert!(observed["streams"][0]["rollout_ref"].is_string());
+                    alan_agent_engine::archive_workstream_with_lease(
+                        projects.path(),
+                        &binding.project_key,
+                        "docs",
+                        None,
+                    )
+                    .unwrap();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        manager.shutdown().await.unwrap();
+    }
 
     async fn boot(context: Option<ProjectStartupContext>, ephemeral: bool) -> ServiceManager {
         let mut process = AgentProcessConfig::default();
@@ -148,6 +389,9 @@ mod tests {
         upsert_workstream(root, &first.project_key, record.clone()).unwrap();
         let bytes = shell.cat(PATH).await.unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("/private/"));
+        let catalog: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(catalog["boot_id"], manager.boot_id().to_string());
+        assert_eq!(catalog["active"], serde_json::json!([]));
         let ledger: ProjectLedger = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(ledger.streams.len(), 1);
         let stream = &ledger.streams[0];

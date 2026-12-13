@@ -69,3 +69,18 @@ A local GUI client attached over aP to a fresh Host bound to A. Opening
 Creating and archiving a stream with `alan project streams` changed the
 next reads to idle and then archived. After unbinding A the next open
 returned `NoAccess`. The client used the existing Namespace preview path.
+
+### Live identity in the project catalog
+
+During the waiting-child exercise, the original supervisor lost the
+active row while Process 9 still reported running. The corrected
+catalog showed the Host boot, Root 8 and child 9, run ID, action ID
+and stream name `review` alongside the Ledger. After answering,
+the active list emptied and the persistent stream became idle.
+Process lifecycle observation can be unavailable. A missing observation
+never establishes liveness from an old Ledger PID.
+
+Run the service `work_catalog` and engine `delegated_child_run` tests.
+The first exercises a pending question and competing archive. The
+second covers cancellation and foreground handoff. This evidence
+covers local discovery only.

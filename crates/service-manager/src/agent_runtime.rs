@@ -122,6 +122,39 @@ impl AgentRuntimeService {
         })
     }
 
+    /// Keep a Root's registry paired with its own launch binding. A different
+    /// session under the same boot may lack that binding.
+    pub(crate) fn project_workstreams(
+        &self,
+        store: &alan_agent_engine::ProjectWorkstreamStoreRef,
+    ) -> Vec<(u64, alan_agent_engine::AsyncWorkstreamInfo)> {
+        let mut roots: Vec<_> = self
+            .process_templates
+            .lock()
+            .expect("process templates mutex poisoned")
+            .iter()
+            .filter(|(_, t)| {
+                !t.ephemeral_rollout
+                    && !t.process.ephemeral_context
+                    && t.process
+                        .project_startup_context
+                        .as_ref()
+                        .is_some_and(|c| c.store == *store)
+            })
+            .map(|(&pid, _)| pid)
+            .collect();
+        roots.sort_unstable();
+        let handles = self
+            .root_runtime_handles
+            .lock()
+            .expect("Root runtime handles mutex poisoned");
+        roots
+            .into_iter()
+            .filter_map(|pid| Some((pid, handles.get(&pid)?.active_workstreams())))
+            .flat_map(|(pid, entries)| entries.into_iter().map(move |entry| (pid, entry)))
+            .collect()
+    }
+
     fn process_runner(self: &Arc<Self>) -> Arc<SystemProcessRunner> {
         Arc::new(SystemProcessRunner::new(
             Some(Arc::downgrade(self)),
