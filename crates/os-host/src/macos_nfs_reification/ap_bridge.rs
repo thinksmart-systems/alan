@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use alan_ap::{ErrorCode, Fid, FileKind, FileServer, OpenMode, Stat};
@@ -54,9 +53,6 @@ pub const ACCESS3_MODIFY: u32 = 0x0004;
 pub const ACCESS3_EXTEND: u32 = 0x0008;
 pub const ACCESS3_DELETE: u32 = 0x0010;
 pub const ACCESS3_EXECUTE: u32 = 0x0020;
-
-/// High fid range to avoid colliding with `alan_shell`'s low process-global fid sequence.
-static NEXT_NFS_FID: AtomicU64 = AtomicU64::new(0x4000_0000_0000_0000);
 
 /// Configuration for [`super::nfs_server::NfsLoopbackServer`] and [`super::nfs_server::NfsService`].
 #[derive(Debug, Clone)]
@@ -210,7 +206,7 @@ impl ApSnapshotReader {
     }
 
     fn alloc_fid() -> Fid {
-        Fid(NEXT_NFS_FID.fetch_add(1, Ordering::Relaxed))
+        Fid::fresh()
     }
 
     async fn clunk_quietly(&self, fid: Fid) {

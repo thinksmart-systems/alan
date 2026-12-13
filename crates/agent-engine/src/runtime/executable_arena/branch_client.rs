@@ -1,7 +1,5 @@
 //! `aP` protocol client for `/mnt/branch` (`alan-branchfs`) without crate coupling.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use alan_ap::{Fid, FileKind, InProcessTransport, OpenMode, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,8 +8,6 @@ use super::{
     ArenaWorkspaceBackingKind, BRANCH_MOUNT_PATH, ExecutableArenaError, validate_no_raw_host_path,
     validate_opaque_workspace_ref,
 };
-
-static NEXT_BRANCH_FID: AtomicU64 = AtomicU64::new(50_000);
 
 /// Branch record view read back from `/mnt/branch/branches/<id>` over `aP`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -267,7 +263,7 @@ impl BranchFsApClient {
         {
             names.push(segment.to_string());
         }
-        let fid = Fid(NEXT_BRANCH_FID.fetch_add(1, Ordering::Relaxed));
+        let fid = Fid::fresh();
         match self
             .transport
             .call(Request::Walk {

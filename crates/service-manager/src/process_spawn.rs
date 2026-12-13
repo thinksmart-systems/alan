@@ -1,9 +1,6 @@
 //! Shared `/proc/clone` helpers for Service Manager and its system services.
 
-use std::{
-    collections::BTreeMap,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::collections::BTreeMap;
 
 use alan_ap::{ErrorCode, Fid, FileServer, OpenMode};
 use alan_kernel::{Access, Credentials, LiveNamespace, Pid};
@@ -11,7 +8,6 @@ use anyhow::{Context, Result, ensure};
 
 use crate::BootUnit;
 
-static NEXT_BOOT_FID: AtomicU64 = AtomicU64::new(800_000);
 const MAX_NAMESPACE_SPAWN_ATTEMPTS: usize = 3;
 
 pub(crate) async fn spawn_process(
@@ -102,7 +98,7 @@ async fn spawn_process_with_descriptors(
     let spawner = procfs.for_live_spawner(parent, namespace.clone(), credentials);
     for _ in 0..MAX_NAMESPACE_SPAWN_ATTEMPTS {
         let (namespace_snapshot, generation) = namespace.snapshot_with_generation();
-        let fid = Fid(NEXT_BOOT_FID.fetch_add(1, Ordering::Relaxed));
+        let fid = Fid::fresh();
         spawner
             .walk(Fid::ROOT, fid, &["clone".to_string()])
             .await

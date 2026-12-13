@@ -1,6 +1,6 @@
 //! Real tagged export acceptance versus fid reservation and clunk.
 use super::*;
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::atomic::AtomicU64, time::Duration};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     sync::Notify,

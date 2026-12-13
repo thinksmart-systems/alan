@@ -2,20 +2,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
 use async_trait::async_trait;
 
-/// A process-global allocator for fids bound in the wrapped inner tree.
-///
-/// Two [`SubtreeFs`] views over the same shared `LlmFs` must never send the same
-/// `newfid` into the inner server; a high, monotonically increasing base keeps
-/// them disjoint from the kernel's own backing-fid allocator.
-static NEXT_INNER: AtomicU64 = AtomicU64::new(1 << 40);
-
 fn alloc_inner() -> Fid {
-    Fid(NEXT_INNER.fetch_add(1, Ordering::Relaxed))
+    Fid::fresh()
 }
 
 /// `/mnt/llm/<role>`: a callable subtree re-rooted from a shared `LlmFs`.

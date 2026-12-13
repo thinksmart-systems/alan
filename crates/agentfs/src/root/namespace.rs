@@ -3,12 +3,12 @@
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex},
 };
 
 use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid};
 
-use super::{NEXT_BACKING_FID, Node};
+use super::Node;
 use crate::actor_view::ResolvedTarget;
 
 pub(super) fn resolved_target_of(node: Node) -> ResolvedTarget {
@@ -40,9 +40,8 @@ pub(super) async fn rollback_created_fid(server: &Arc<dyn FileServer>, fid: Fid)
 pub(super) async fn read_file_text(
     server: Arc<dyn FileServer>,
     names: &[String],
-    raw_fid: u64,
 ) -> Result<String, ErrorCode> {
-    let fid = Fid(raw_fid);
+    let fid = Fid::fresh();
     server.walk(Fid::ROOT, fid, names).await?;
     let result = match server.open(fid, OpenMode::Read).await {
         Ok(_) => {
@@ -77,7 +76,7 @@ pub(super) async fn read_listing(
     server: Arc<dyn FileServer>,
     names: &[String],
 ) -> Result<Vec<String>, ErrorCode> {
-    let fid = Fid(NEXT_BACKING_FID.fetch_add(1, Ordering::Relaxed));
+    let fid = Fid::fresh();
     server.walk(Fid::ROOT, fid, names).await?;
     server.open(fid, OpenMode::Read).await?;
     let length = server.stat(fid).await?.length;

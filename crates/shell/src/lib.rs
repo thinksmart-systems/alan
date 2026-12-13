@@ -13,7 +13,6 @@
 #![deny(unsafe_code)]
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use alan_ap::{
     ErrorCode, Fid, FileKind, InProcessTransport, Offset, OpenMode, Qid, Request, Response, Stat,
@@ -24,11 +23,6 @@ use tokio::task::JoinHandle;
 
 mod bounded_read;
 
-/// A process-global fid allocator. aP fid state lives in the server keyed only by
-/// [`Fid`], so two shells over the same transport (two tabs on one namespace) must
-/// never draw the same number or one would clobber the other's open file. A single
-/// global sequence guarantees uniqueness across every shell in the process.
-static NEXT_FID: AtomicU64 = AtomicU64::new(1);
 const MAX_NAMESPACE_SPAWN_ATTEMPTS: usize = 3;
 
 struct ProcessNamespaceSnapshot {
@@ -49,9 +43,8 @@ impl Shell {
         Self { fs }
     }
 
-    /// Draw a fresh fid unique across the whole process (see [`NEXT_FID`]).
     fn alloc_fid(&self) -> Fid {
-        Fid(NEXT_FID.fetch_add(1, Ordering::Relaxed))
+        Fid::fresh()
     }
 
     /// Walk an absolute path, binding a fresh fid at its target and returning that

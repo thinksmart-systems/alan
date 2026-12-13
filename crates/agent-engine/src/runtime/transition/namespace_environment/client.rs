@@ -1,9 +1,5 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use alan_ap::{ErrorCode, Fid, FileKind, InProcessTransport, OpenMode, Request, Response, Stat};
 use anyhow::{Context, Result, bail};
-
-static NEXT_FID: AtomicU64 = AtomicU64::new(10_000);
 
 #[derive(Debug, thiserror::Error)]
 #[error("clone allocation was not opened")]
@@ -102,7 +98,7 @@ impl NamespaceClient {
     }
 
     pub(super) async fn walk_to(&self, path: &str) -> Result<Fid> {
-        let fid = Fid(NEXT_FID.fetch_add(1, Ordering::Relaxed));
+        let fid = Fid::fresh();
         match self
             .fs
             .call(Request::Walk {
@@ -198,7 +194,7 @@ impl NamespaceClient {
     }
 
     pub(super) async fn try_read_directory_names(&self, path: &str) -> Result<Option<Vec<String>>> {
-        let fid = Fid(NEXT_FID.fetch_add(1, Ordering::Relaxed));
+        let fid = Fid::fresh();
         match self
             .fs
             .call(Request::Walk {
@@ -241,7 +237,7 @@ impl NamespaceClient {
     }
 
     async fn try_read(&self, path: &str, extent: ReadExtent) -> Result<Option<Vec<u8>>> {
-        let fid = Fid(NEXT_FID.fetch_add(1, Ordering::Relaxed));
+        let fid = Fid::fresh();
         match self
             .fs
             .call(Request::Walk {
@@ -272,7 +268,7 @@ impl NamespaceClient {
         path: &str,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>> {
-        let fid = Fid(NEXT_FID.fetch_add(1, Ordering::Relaxed));
+        let fid = Fid::fresh();
         match self
             .fs
             .call(Request::Walk {
@@ -551,4 +547,29 @@ fn split_path(path: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+#[tokio::test]
+async fn shell_polling_cannot_reuse_a_live_engine_fid() {
+    use alan_kernel::{Access, MountFs, Namespace};
+    use std::sync::Arc;
+    let mut ns = Namespace::new();
+    ns.mount(
+        "/agent/9",
+        InProcessTransport::new(Arc::new(alan_agentfs::AgentFs::new())),
+        Access::ReadWrite,
+    );
+    let fs = InProcessTransport::new(Arc::new(MountFs::new(ns)));
+    let client = NamespaceClient::new(fs.clone());
+    let shell = alan_shell::Shell::new(fs);
+    let fid = client.walk_to("/agent/9/io/input").await.unwrap();
+    client.open(fid, OpenMode::Read).await.unwrap();
+    // Two waiting children can produce this many probes in seconds.
+    for probe in 1..=12_000 {
+        shell
+            .stat("/agent/9/machine/ui/activity")
+            .await
+            .unwrap_or_else(|e| panic!("probe {probe} failed with {fid:?} open: {e:?}"));
+    }
+    client.clunk(fid).await.unwrap();
 }

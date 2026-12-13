@@ -5,21 +5,13 @@
 
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
 use async_trait::async_trait;
 
 use crate::{AgentFs, AgentRootFs};
-
-// Distinct fid namespace above direct `MountFs` (`1..`) and `AgentRootFs`
-// internal backing (`1_000_000..`) / proc (`2_000_000..`) ranges so multiple
-// actor views sharing one `AgentRootFs` or `AgentFs` never collide on fids.
-static NEXT_VIEW_FID: AtomicU64 = AtomicU64::new(10_000_000);
 
 /// Mount-time actor identity projection controlling write authority over `/agent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,7 +174,7 @@ impl FileServer for AgentRootView {
                 fids.get(&fid).ok_or(ErrorCode::NotFound)?.inner_fid
             }
         };
-        let inner_newfid = Fid(NEXT_VIEW_FID.fetch_add(1, Ordering::Relaxed));
+        let inner_newfid = Fid::fresh();
         let qid = self.root.walk(base_inner_fid, inner_newfid, names).await?;
         let target = match self.root.target_of(inner_newfid).await {
             Ok(target) => target,
@@ -270,7 +262,7 @@ impl FileServer for AgentRootView {
         if !self.view.allows_create(&base.target) {
             return Err(ErrorCode::NoAccess);
         }
-        let inner_newfid = Fid(NEXT_VIEW_FID.fetch_add(1, Ordering::Relaxed));
+        let inner_newfid = Fid::fresh();
         let qid = self
             .root
             .create(base.inner_fid, inner_newfid, name, kind)
@@ -421,7 +413,7 @@ impl FileServer for AgentFsView {
                 fids.get(&fid).cloned().ok_or(ErrorCode::NotFound)?
             }
         };
-        let inner_newfid = Fid(NEXT_VIEW_FID.fetch_add(1, Ordering::Relaxed));
+        let inner_newfid = Fid::fresh();
         let qid = self.fs.walk(base.inner_fid, inner_newfid, names).await?;
         let mut full_names = base.names;
         full_names.extend_from_slice(names);
