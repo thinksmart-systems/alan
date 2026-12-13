@@ -182,6 +182,8 @@ struct Projection {
 }
 
 struct Grant {
+    // Opaque identity for this approval only. Request IDs and mount names can repeat.
+    history_id: uuid::Uuid,
     public: HostMountGrantRecord,
     owner: Pid,
     export: Arc<dyn HostMountExport>,
@@ -377,6 +379,7 @@ impl HostMountService {
         state.grants.insert(
             record.id.clone(),
             Grant {
+                history_id: uuid::Uuid::new_v4(),
                 public: record.clone(),
                 owner: Pid(request.requesting_pid),
                 export,
@@ -778,6 +781,19 @@ impl HostMountService {
             })
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Only a live projection in the caller's namespace can scope its history.
+    pub(crate) fn history_projection(&self, pid: u64, cwd: &Path) -> Option<(uuid::Uuid, String)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.grants.values().find_map(|grant| {
+            (grant.public.active
+                && grant
+                    .projections
+                    .iter()
+                    .any(|p| p.pid.0 == pid && cwd.starts_with(&p.namespace_path)))
+            .then(|| (grant.history_id, grant.public.label.clone()))
+        })
     }
 
     /// Read current logical grant authority, including retained revoked grants.

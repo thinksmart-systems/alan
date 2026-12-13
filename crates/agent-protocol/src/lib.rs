@@ -62,8 +62,8 @@ pub use ui_models::{
     UiModelControlSource, UiModelSnapshot, UiPoolChoice, UiProfileModelCatalog,
 };
 pub use ui_surface::{
-    UI_SURFACE_VERSION, UiActivitySnapshot, UiActivityState, UiBudgetSnapshot, UiEvent,
-    UiInputStatus, UiNoticeKind, UiNoticeSnapshot, UiPlanSnapshot, UiQueueSnapshot,
+    HistoryCoverage, UI_SURFACE_VERSION, UiActivitySnapshot, UiActivityState, UiBudgetSnapshot,
+    UiEvent, UiInputStatus, UiNoticeKind, UiNoticeSnapshot, UiPlanSnapshot, UiQueueSnapshot,
     UiSystem1Calibration, UiSystem1Snapshot, UiThinkingSnapshot, UiThinkingState, UiUsageSnapshot,
 };
 

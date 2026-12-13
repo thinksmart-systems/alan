@@ -137,7 +137,7 @@ fn discovery_enforces_strict_cross_project_isolation_and_ignores_symlinks() {
     fs::write(
         &repo_b_file,
         format!(
-            "{}\n{}\n",
+            "{}\n{}\ntorn\n",
             meta_line("roll-b", "/mnt/project", "2026-11-18T10:00:00Z"),
             user_line("Beta private plan", "2026-11-18T10:01:00Z")
         ),
@@ -172,6 +172,15 @@ fn discovery_enforces_strict_cross_project_isolation_and_ignores_symlinks() {
     assert_eq!(catalog_a.entries.len(), 1);
     assert_eq!(catalog_a.entries[0].rollout_id, "roll-a");
     assert_eq!(catalog_a.excluded_cross_project_count, 1);
+    assert!(
+        catalog_a.diagnostics.is_empty(),
+        "{:?}",
+        catalog_a.diagnostics
+    );
+    let catalog_b = discover_rollout_history(&stores, &scope_b, None, None, 10);
+    assert_eq!(catalog_b.diagnostics.len(), 1);
+    assert_eq!(catalog_b.diagnostics[0].file_name, "b.jsonl");
+    assert_eq!(catalog_b.coverage, HistoryCoverage::Partial);
 
     let err = resolve_authorized_rollout_file(&stores, &scope_a, "roll-b").unwrap_err();
     assert!(err.to_string().contains("another project"));
@@ -423,5 +432,149 @@ fn bound_history_survives_mount_changes_without_matching_another_root_slash() {
                 .is_empty()
         );
         assert!(resolve_authorized_rollout_file(&stores, &other, "run-a").is_err());
+    }
+}
+
+#[test]
+fn catalog_coverage_distinguishes_empty_limited_and_offline_history() {
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let scope = HistoryProjectScope::from_cwd(Some("/mnt/repo-a"));
+    let query = |limit| discover_rollout_history(&stores, &scope, None, None, limit);
+    assert_eq!(query(1).coverage, HistoryCoverage::Complete);
+    for id in 0..=MAX_DISCOVERY_FILES {
+        let key = format!("r-{id}");
+        fs::write(
+            stores.rollouts.join(format!("{key}.jsonl")),
+            meta_line(&key, "/mnt/repo-a", "2026-11-18T10:00:00Z"),
+        )
+        .unwrap();
+        if id == 0 {
+            assert_eq!(query(1).coverage, HistoryCoverage::Complete);
+        }
+        if id == 1 {
+            assert_eq!(query(1).coverage, HistoryCoverage::Partial);
+        }
+    }
+    let limited = query(usize::MAX);
+    assert_eq!(limited.entries.len(), MAX_DISCOVERY_FILES);
+    assert_eq!(limited.coverage, HistoryCoverage::Partial);
+    fs::rename(&stores.rollouts, temp.path().join("offline")).unwrap();
+    assert_eq!(query(1).coverage, HistoryCoverage::Unavailable);
+}
+
+#[test]
+fn unreadable_project_provenance_cannot_be_reset_by_discovery_or_registration() {
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let scope = HistoryProjectScope::from_cwd(Some("/mnt/repo-a"));
+    let path = stores.rollouts.join("r-1.jsonl");
+    fs::write(
+        &path,
+        meta_line("r-1", "/mnt/repo-a", "2026-11-18T10:00:00Z"),
+    )
+    .unwrap();
+    let index = stores.metadata.join(PROJECT_INDEX_FILENAME);
+    fs::write(&index, b"{").unwrap();
+    let catalog = discover_rollout_history(&stores, &scope, None, None, 1);
+    assert_eq!(catalog.coverage, HistoryCoverage::Unavailable);
+    assert!(catalog.entries.is_empty());
+    assert!(resolve_authorized_rollout_file(&stores, &scope, "r-1").is_err());
+    assert!(record_rollout_project_index(&stores, &path, &scope).is_err());
+    assert_eq!(fs::read(index).unwrap(), b"{");
+}
+
+#[test]
+fn latest_selection_cannot_bypass_an_explicit_project_boundary() {
+    use crate::agent_runtime::root_recovery::select_with_rollout_id;
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let file = stores.rollouts.join("first.jsonl");
+    fs::write(&file, meta_line("session", "/", "2026-11-18T09:00:00Z")).unwrap();
+    fs::write(stores.metadata.join("root-rollout"), "first.jsonl").unwrap();
+    let root = HistoryProjectScope::from_cwd(Some("/"));
+    let project = root.clone().bound("project-a");
+    record_rollout_project_index(&stores, &file, &project).unwrap();
+    let mut config = alan_agent_engine::AgentProcessConfig {
+        store_bindings: Some(stores),
+        ..Default::default()
+    };
+    let mut current = RootRolloutState::NotStarted;
+    for scope in [root.clone(), root.clone().bound("project-b")] {
+        assert!(
+            select_with_rollout_id(&mut config, true, None, Some(&scope), &mut current).is_err()
+        );
+        assert!(config.recovery_rollout_path.is_none());
+        assert!(matches!(current, RootRolloutState::NotStarted));
+    }
+    select_with_rollout_id(&mut config, true, None, Some(&project), &mut current).unwrap();
+    assert_eq!(config.recovery_rollout_path.as_ref(), Some(&file));
+    config.recovery_rollout_path = None;
+    assert!(select_with_rollout_id(&mut config, false, None, Some(&root), &mut current).is_err());
+    assert!(config.recovery_rollout_path.is_none());
+}
+
+#[test]
+fn an_unbound_mount_cannot_resume_a_previous_grant_at_the_same_path() {
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let file = stores.rollouts.join("grant.jsonl");
+    fs::write(
+        &file,
+        meta_line("session", "/mnt/project", "2026-11-18T09:00:00Z"),
+    )
+    .unwrap();
+    let root = HistoryProjectScope::from_cwd(Some("/mnt/project"));
+    let first = root.clone().with_fingerprint(Some("grant-one".into()));
+    assert!(resolve_authorized_rollout_file(&stores, &first, "session").is_err());
+    record_rollout_project_index(&stores, &file, &first).unwrap();
+    assert!(resolve_authorized_rollout_file(&stores, &first, "session").is_ok());
+    for scope in [
+        root.clone(),
+        root.with_fingerprint(Some("grant-two".into())),
+        HistoryProjectScope::default(),
+    ] {
+        assert!(
+            discover_rollout_history(&stores, &scope, None, None, 10)
+                .entries
+                .is_empty()
+        );
+        assert!(resolve_authorized_rollout_file(&stores, &scope, "session").is_err());
+    }
+}
+
+#[test]
+fn changing_directory_does_not_transfer_history_to_the_destination() {
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let root = HistoryProjectScope::from_cwd(Some("/"));
+    let other = HistoryProjectScope::from_cwd(Some("/mnt/project"));
+    let file = stores.rollouts.join("session.jsonl");
+    let time = "2026-11-18T10:00:00Z";
+    for name in ["project-cwd-v1", "cd"] {
+        let action = RolloutItem::Event(EventRecord {
+            event_type: "agent_action_v1".into(),
+            timestamp: time.into(),
+            payload: serde_json::json!({"record":{"name":name,"result":r#"{"outcome":{"cwd":"/mnt/project/src"}}"#}}),
+        });
+        fs::write(
+            &file,
+            format!(
+                "{}\n{}\n",
+                meta_line("session", "/", time),
+                serde_json::to_string(&action).unwrap()
+            ),
+        )
+        .unwrap();
+        check_selected_scope(&stores, &file, &root).unwrap();
+        assert!(resolve_authorized_rollout_file(&stores, &other, "session").is_err());
+        assert!(
+            discover_rollout_history(&stores, &other, None, None, 10)
+                .entries
+                .is_empty()
+        );
+        record_rollout_project_index(&stores, &file, &root).unwrap();
+        check_selected_scope(&stores, &file, &root).unwrap();
+        assert!(resolve_authorized_rollout_file(&stores, &other, "session").is_err());
     }
 }

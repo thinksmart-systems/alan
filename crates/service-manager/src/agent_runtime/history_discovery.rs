@@ -13,8 +13,8 @@ use std::{
 };
 
 use alan_agent_engine::{
-    AgentMachineMeta, AgentRuntimeStoreBindings, EffectStatus, MessageRecord, RolloutItem,
-    RolloutMessageRole, redact_secret_tokens,
+    AgentMachineMeta, AgentRuntimeStoreBindings, EffectStatus, HistoryCoverage, MessageRecord,
+    RolloutItem, RolloutMessageRole, redact_secret_tokens,
 };
 use alan_ap::ErrorCode;
 use anyhow::{Context, Result, bail, ensure};
@@ -103,9 +103,11 @@ pub struct HistoryDiscoveryDiagnostic {
     pub message: String,
 }
 
-/// Complete catalog projected at `/agent/history/catalog`.
+/// Scoped catalog projected at `/agent/history/catalog`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RolloutHistoryCatalog {
+    #[serde(default)]
+    pub coverage: HistoryCoverage,
     pub current_rollout_id: Option<String>,
     pub active_project_cwd: Option<String>,
     pub active_project_fingerprint: Option<String>,
@@ -167,7 +169,7 @@ pub(crate) fn record_rollout_project_index(
         .open(stores.metadata.join("rollout-projects.lock"))?;
     lock.lock()?;
     let index_path = stores.metadata.join(PROJECT_INDEX_FILENAME);
-    let mut index = read_project_index(stores);
+    let mut index = read_project_index(stores)?;
     index.entries.insert(
         file_name.to_string(),
         RolloutProjectIndexEntry {
@@ -198,12 +200,12 @@ pub(crate) fn record_rollout_project_index(
     Ok(())
 }
 
-fn read_project_index(stores: &AgentRuntimeStoreBindings) -> RolloutProjectIndex {
-    let path = stores.metadata.join(PROJECT_INDEX_FILENAME);
-    let Ok(bytes) = fs::read(path) else {
-        return RolloutProjectIndex::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+fn read_project_index(stores: &AgentRuntimeStoreBindings) -> Result<RolloutProjectIndex> {
+    match fs::read(stores.metadata.join(PROJECT_INDEX_FILENAME)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("invalid rollout project index"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(err) => Err(err).context("unreadable rollout project index"),
+    }
 }
 
 /// Discover authorized, project-isolated rollouts under `stores.rollouts`.
@@ -215,35 +217,38 @@ pub(crate) fn discover_rollout_history(
     limit: usize,
 ) -> RolloutHistoryCatalog {
     let mut catalog = RolloutHistoryCatalog {
+        coverage: HistoryCoverage::Complete,
         current_rollout_id: current_rollout_id.map(str::to_string),
         active_project_cwd: scope.project_cwd.clone(),
         active_project_fingerprint: scope.project_fingerprint.clone(),
-        excluded_cross_project_count: 0,
-        entries: Vec::new(),
-        diagnostics: Vec::new(),
+        ..Default::default()
     };
 
-    let Ok(read_dir) = fs::read_dir(&stores.rollouts) else {
+    let (Ok(read_dir), Ok(project_index)) =
+        (fs::read_dir(&stores.rollouts), read_project_index(stores))
+    else {
+        catalog.coverage = HistoryCoverage::Unavailable;
         return catalog;
     };
 
-    let project_index = read_project_index(stores);
     let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
     for item in read_dir {
-        let Ok(entry) = item else { continue };
+        let Ok(entry) = item else {
+            catalog.coverage = HistoryCoverage::Partial;
+            continue;
+        };
         let path = entry.path();
         let Some(name_os) = path.file_name() else {
             continue;
         };
         let name = name_os.to_string_lossy().to_string();
         let Ok(meta) = fs::symlink_metadata(&path) else {
+            catalog.coverage = HistoryCoverage::Partial;
             continue;
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            catalog.diagnostics.push(HistoryDiscoveryDiagnostic {
-                file_name: name,
-                message: "ignored symlink or non-regular entry in rollout store".to_string(),
-            });
+            // Non-files have no trustworthy project provenance.
+            catalog.coverage = HistoryCoverage::Partial;
             continue;
         }
         if !name.ends_with(".jsonl") || !is_safe_leaf_filename(&name) {
@@ -261,35 +266,47 @@ pub(crate) fn discover_rollout_history(
         .map(|q| q.trim().to_ascii_lowercase())
         .filter(|q| !q.is_empty());
 
-    for (mtime, file_name, path) in candidates.into_iter().take(MAX_DISCOVERY_FILES) {
+    for (index, (mtime, file_name, path)) in candidates.into_iter().enumerate() {
+        if index >= MAX_DISCOVERY_FILES || catalog.entries.len() >= effective_limit {
+            catalog.coverage = HistoryCoverage::Partial;
+            break;
+        }
         let parsed = parse_rollout_file(
             &file_name,
             &path,
             mtime,
             project_index.entries.get(&file_name),
         );
-        catalog.diagnostics.extend(parsed.diagnostics);
         let Some(entry) = parsed.entry else {
+            catalog.coverage = HistoryCoverage::Partial;
             continue;
         };
-        if !seen_ids.insert(entry.rollout_id.clone()) {
-            continue;
-        }
         if !entry_matches_scope(&entry, scope) {
             catalog.excluded_cross_project_count += 1;
+            continue;
+        }
+        // A diagnostic includes the filename. Apply the same boundary as the entry.
+        let remaining = MAX_DISCOVERY_FILES.saturating_sub(catalog.diagnostics.len());
+        catalog
+            .diagnostics
+            .extend(parsed.diagnostics.into_iter().take(remaining));
+        if !seen_ids.insert(entry.rollout_id.clone()) {
+            catalog.coverage = HistoryCoverage::Partial;
             continue;
         }
         if let Some(q) = normalized_query.as_deref()
             && !entry_matches_query(&entry, q)
         {
+            // Clients may apply a second local filter to this shared projection.
+            catalog.coverage = HistoryCoverage::Partial;
             continue;
         }
         catalog.entries.push(entry);
-        if catalog.entries.len() >= effective_limit {
-            break;
-        }
     }
 
+    if !catalog.diagnostics.is_empty() {
+        catalog.coverage = HistoryCoverage::Partial;
+    }
     catalog.entries.sort_by(|a, b| {
         b.updated_at
             .cmp(&a.updated_at)
@@ -319,7 +336,7 @@ pub(crate) fn resolve_authorized_rollout_file(
             stores.rollouts.display()
         )
     })?;
-    let project_index = read_project_index(stores);
+    let project_index = read_project_index(stores)?;
     let mut cross_project_match = false;
     let mut candidates = Vec::new();
     for item in read_dir {
@@ -510,20 +527,9 @@ fn parse_rollout_file(
             }
             RolloutItem::Event(ev) => {
                 updated_at = Some(ev.timestamp);
-                if ev.event_type == "agent_action_v1"
-                    && let Some(record) = ev.payload.get("record")
-                {
-                    let name = record.get("name").and_then(|v| v.as_str());
-                    if matches!(name, Some("project-cwd-v1" | "cd"))
-                        && let Some(result_str) = record.get("result").and_then(|v| v.as_str())
-                        && let Ok(result_json) =
-                            serde_json::from_str::<serde_json::Value>(result_str)
-                        && let Some(cwd) =
-                            result_json.pointer("/outcome/cwd").and_then(|v| v.as_str())
-                    {
-                        project_cwd = Some(normalize_scope_path(cwd));
-                    }
-                } else if ev.event_type.contains("completed") || ev.event_type == "turn_completed" {
+                // A cd action changes execution state, never the project
+                // that owns this history (launch index or metadata).
+                if ev.event_type.contains("completed") || ev.event_type == "turn_completed" {
                     saw_turn_completed = true;
                 } else if ev.event_type.contains("cancelled") || ev.event_type.contains("failed") {
                     saw_error_or_cancelled = true;
@@ -644,35 +650,37 @@ fn sanitize_goal_snippet(raw: &str) -> String {
 }
 
 fn entry_matches_scope(entry: &RolloutHistoryEntry, scope: &HistoryProjectScope) -> bool {
-    let bound = |fp: &str| fp.starts_with("bound-");
-    if scope.project_fingerprint.as_deref().is_some_and(bound)
-        || entry.project_fingerprint.as_deref().is_some_and(bound)
-    {
+    if scope.project_fingerprint.is_some() || entry.project_fingerprint.is_some() {
         return scope.project_fingerprint == entry.project_fingerprint;
     }
-    if let Some(expected_fp) = scope.project_fingerprint.as_deref() {
-        if let Some(entry_fp) = entry.project_fingerprint.as_deref() {
-            return entry_fp == expected_fp;
-        }
-        // An entry without a fingerprint only matches if scope also names a distinct path != "/"
-        // that does not look like a generic shared mount point.
-        return matches!(
-            (entry.project_cwd.as_deref(), scope.project_cwd.as_deref()),
-            (Some(entry_cwd), Some(scope_cwd))
-                if scope_cwd != "/" && path_prefix_matches(entry_cwd, scope_cwd)
-        );
+    match (scope.project_cwd.as_deref(), entry.project_cwd.as_deref()) {
+        (Some("/"), Some(path)) => path == "/",
+        (Some(cwd), Some(path)) => path_prefix_matches(path, cwd),
+        _ => false,
     }
+}
 
-    let Some(scope_cwd) = scope.project_cwd.as_deref() else {
-        return true;
-    };
-    let Some(entry_cwd) = entry.project_cwd.as_deref() else {
-        return scope_cwd == "/";
-    };
-    if scope_cwd == "/" {
-        return entry_cwd == "/";
-    }
-    path_prefix_matches(entry_cwd, scope_cwd)
+/// The latest selector and an in-flight switch must check the exact file.
+/// Looking up its stem by ID can resolve a different file.
+pub(super) fn check_selected_scope(
+    stores: &AgentRuntimeStoreBindings,
+    path: &Path,
+    scope: &HistoryProjectScope,
+) -> Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid rollout filename")?;
+    let index = read_project_index(stores)?;
+    let parsed = parse_rollout_file(name, path, SystemTime::UNIX_EPOCH, index.entries.get(name));
+    let entry = parsed
+        .entry
+        .context("selected rollout has no readable identity")?;
+    ensure!(
+        entry_matches_scope(&entry, scope),
+        "selected rollout is outside the active project"
+    );
+    Ok(())
 }
 
 fn path_prefix_matches(candidate: &str, scope: &str) -> bool {
@@ -836,6 +844,7 @@ impl FlatFileService for HistoryDiscoveryService {
         }
         if ephemeral {
             return serde_json::to_vec(&RolloutHistoryCatalog {
+                coverage: HistoryCoverage::Disabled,
                 current_rollout_id: current_id,
                 active_project_cwd: scope.project_cwd,
                 active_project_fingerprint: scope.project_fingerprint,
@@ -849,8 +858,11 @@ impl FlatFileService for HistoryDiscoveryService {
             .map_err(|_| ErrorCode::Io);
         }
         let Some(stores) = stores else {
-            return serde_json::to_vec(&RolloutHistoryCatalog::default())
-                .map_err(|_| ErrorCode::Io);
+            return serde_json::to_vec(&RolloutHistoryCatalog {
+                coverage: HistoryCoverage::Unavailable,
+                ..Default::default()
+            })
+            .map_err(|_| ErrorCode::Io);
         };
         let query = self
             .query_filter

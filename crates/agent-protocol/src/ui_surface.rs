@@ -2,6 +2,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::PlanItem;
 
+/// Coverage of the scoped history query, independent of how many rows matched.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryCoverage {
+    Complete,
+    Partial,
+    Unavailable,
+    Disabled,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 /// Payload-free authoritative admission receipt. Missing or invalid documents are unknown.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

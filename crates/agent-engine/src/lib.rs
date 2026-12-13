@@ -38,10 +38,11 @@ pub use agent_machine::{
 pub use alan_agent_protocol::{
     AGENT_DEFINITION_DESCRIPTOR as AGENT_DEFINITION_FD,
     AGENT_DEFINITION_DESCRIPTOR_NAME as AGENT_DEFINITION_DESCRIPTOR, AgentExecutablePause,
-    AgentExecutableRequest, AgentExecutableResult, AgentExecutableStatus, ContentPart, InputIntent,
-    InputMode, MEMORY_STORE_DESCRIPTOR as MEMORY_STORE_FD, Op, OwnerWorkControl, OwnerWorkRequest,
-    SpawnHandle, SpawnHostMount, SpawnMountAccess, SpawnTarget, Submission, UiActivitySnapshot,
-    UiActivityState, UiNoticeKind, UiNoticeSnapshot, UserInputRecord, YieldKind,
+    AgentExecutableRequest, AgentExecutableResult, AgentExecutableStatus, ContentPart,
+    HistoryCoverage, InputIntent, InputMode, MEMORY_STORE_DESCRIPTOR as MEMORY_STORE_FD, Op,
+    OwnerWorkControl, OwnerWorkRequest, SpawnHandle, SpawnHostMount, SpawnMountAccess, SpawnTarget,
+    Submission, UiActivitySnapshot, UiActivityState, UiNoticeKind, UiNoticeSnapshot,
+    UserInputRecord, YieldKind,
 };
 #[cfg(feature = "mock")]
 pub use alan_llm::MockLlmProvider;
