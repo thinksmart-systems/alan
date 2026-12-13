@@ -169,6 +169,27 @@ fn resolve_effective_write_mode_tiers_and_escalates_on_contention() {
 }
 
 #[test]
+fn git_handoff_ignores_zero_context_preference() {
+    let source = TempDir::new().unwrap();
+    let host = TempDir::new().unwrap();
+    for dir in [source.path(), host.path()] {
+        init_test_git_repo(dir);
+        fs::write(dir.join("README.md"), "one\ntwo\nthree\n").unwrap();
+        run_git(dir, &["add", "README.md"]).unwrap();
+        run_git(dir, &["commit", "-m", "three lines"]).unwrap();
+    }
+    run_git(source.path(), &["config", "diff.context", "0"]).unwrap();
+    let updated = "one\nchanged\nthree\n";
+    fs::write(source.path().join("README.md"), updated).unwrap();
+    let patch = git_patch::Patch::capture(source.path(), "HEAD").unwrap();
+    patch.apply(host.path()).unwrap();
+    assert_eq!(
+        fs::read_to_string(host.path().join("README.md")).unwrap(),
+        updated
+    );
+}
+
+#[test]
 fn git_handoff_never_reads_stdin_for_a_file_named_dash() {
     let source = TempDir::new().unwrap();
     let host = TempDir::new().unwrap();

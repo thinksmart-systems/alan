@@ -19,6 +19,8 @@ impl Patch {
             git.arg("-C").arg(tree).args([
                 "diff",
                 "--binary",
+                // git apply expects context even when a user prefers -U0.
+                "--unified=3",
                 "--no-color",
                 "--no-renames",
                 "--no-ext-diff",
