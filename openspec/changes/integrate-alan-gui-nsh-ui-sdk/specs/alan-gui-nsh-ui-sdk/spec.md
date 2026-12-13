@@ -51,6 +51,11 @@ Defines the `nsh-ui-sdk v0.9.0` semantic automation, dual-tier IPC capability su
 - **WHEN** a sandboxed Alan agent emits a file-native `aP` viewport hint without access to `control.sock` or `viewport.sock`
 - **THEN** `Alan.app` dispatches the hint exclusively through `dispatch_viewport_ipc_request`, preserving the exact same allowlist and `AllowDecision::Deny` invariant
 
+#### Scenario: The focused Machine publishes a typed aP rollback notice
+- **WHEN** the current live Agent tile observes a newly appended rollback notice of a supported version in `machine/ui/events`
+- **THEN** dispatch a fixed non-blocking reminder exclusively through `dispatch_viewport_ipc_request` under the same allowlist and `AllowDecision::Deny` invariant without granting either socket
+- **AND** never forward raw runtime text, replay an existing notice on attach or focus change, or attribute successful file restoration to the hint
+
 ### Requirement: Incremental Headless Parts and Behaviors migration preserves keyboard and overlay behavior
 `Alan.app` SHALL adopt `nsh-ui-sdk v0.9.0` Headless Parts (`use_*_parts`), `use_revealed_scope_unit`, `AgentLayerStack`, and `RovingFocus` in owning view modules without regressing keyboard, overlay or agent-discovery behavior. Visual presentation (design system, navigator layout, appearance modes) is owned by `polish-alan-gui-pro-workbench`, which supersedes the earlier `Field` / `Swiss` and `hardware.rs` parity clause.
 

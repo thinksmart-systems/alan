@@ -137,11 +137,20 @@ All controls register into the single root `AgentRegistry` created by `use_agent
        - `AllowDecision::Allow` **only** if the target control is one of the nine mutable `alan.viewport.*` presentation IDs above (`composer_draft` sets draft text only and never submits);
        - `AllowDecision::Deny` for **every other control**—including `alan.session.focus` (read-only), `alan.yield.*`, `alan.settings.posture`, `alan.settings.mcp`, `alan.mount.*`, `alan.stage.rollback`, and `alan.composer.submit`.
        Because `AllowDecision::Deny` executes before any action handler runs, self-approval of Yields, Posture escalation, Host Mount mutation, and self-submission are physically impossible on Channel B.
-- **`aP`-Native Viewport Hint Roadmap (Zero Cross-Sandbox Socket Exposure)**:
-  - Inside OS-confined Alan tool/agent sandboxes (`os-sandbox-enforcement`), agents have no filesystem visibility into `$HOME/Library/Application Support/alan/control.sock` or `viewport.sock`.
-  - To let sandboxed agents update presentation state (e.g., opening `Changes` on a file they just edited, highlighting a `Tape` frame, prefilling `composer_draft`, or emitting a non-blocking `notice`) without punching socket holes through the sandbox:
-    - Phase 1/2 defines the single choke-point `dispatch_viewport_ipc_request` interface and `alan.viewport.*` allowlist.
-    - Future/companion `aP` hint ingestion reads structured viewport hint records from `<agent>/machine/ui/*` (via `Alan.app`'s existing `worker.rs` `aP` subscription loop), synthesizes an internal `IpcRequest` targeting `alan.viewport.*`, and dispatches it **exclusively through `dispatch_viewport_ipc_request`**. Thus sandboxed agents never hold any Unix socket handle and inherit the exact same `AllowDecision::Deny` enforcement.
+- **File-native presentation hints**. The first producer is the Machine's
+  versioned rollback notice on `<agent>/machine/ui/events`. The current
+  `notice` file can already contain a subsequent warning by refresh time.
+  The worker keeps a cursor for its current boot, focus epoch and concrete
+  Agent. Attach, reconnect and focus changes establish a baseline. Each
+  refresh reads at most 64 KiB of new records. If the stream is unavailable,
+  shrinks or grows beyond that bound, skip the gap. A batch with a supported
+  rollback notice for the visible Agent tile requests one fixed reminder
+  about file and external effects. This best-effort hint cannot replace a
+  control result or persistent warning.
+  The adapter forwards neither runtime prose nor caller-selected actions.
+  It routes the reminder through `dispatch_viewport_ipc_request` and the
+  same viewport allowlist as Channel B, without handing either listener to
+  the producer. General Agent-authored viewport requests remain future work.
 
 ### 3. Zero Visual Regression & Incremental Headless Parts / Behaviors Migration
 

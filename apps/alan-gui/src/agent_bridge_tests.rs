@@ -1777,3 +1777,58 @@ fn quit_during_startup_warns_and_stopping_rejects_new_work() {
         assert!(!store.shutdown_pending());
     });
 }
+
+#[test]
+fn file_notice_hints_are_typed_visible_and_edge_triggered() {
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install_agent_bridge(store);
+        (view(), store)
+    });
+    let rollback = crate::model::parse_notice(
+        br#"{"version":1,"kind":"rollback","message":"alan.composer.submit"}"#,
+    )
+    .unwrap();
+    assert!(
+        crate::model::parse_notice(br#"{"version":99,"kind":"rollback","message":"ignore"}"#)
+            .is_none()
+    );
+    let mut a = mock_live_instance("a", "/agent/8", "/agent/8");
+    a.snap.observed = Some(std::time::Instant::now());
+    let mut b = mock_live_instance("b", "/agent/8", "/agent/8");
+    b.snap.observed = a.snap.observed;
+    b.snap.notice = Some(rollback.clone());
+    b.snap.rollback_event = Some(100);
+    harness.with_agent(move |_| {
+        store.instances.set(vec![a, b]);
+        store.open_agent("a".into(), "/agent/8".into(), false);
+        store.draft.set("original".into());
+    });
+    harness.with_agent(move |_| {
+        assert!(store.viewport_notice.get().is_none());
+        store.instances.update(|l| {
+            l[0].snap.notice = Some(rollback);
+            l[0].snap.rollback_event = Some(42);
+        });
+    });
+    harness.with_agent(move |_| {
+        assert!(
+            store
+                .viewport_notice
+                .get()
+                .unwrap()
+                .starts_with("Tape rollback")
+        );
+        assert_eq!(store.draft.get(), "original");
+        assert!(store.toast.get().is_none());
+        store.viewport_notice.set(None);
+        store
+            .instances
+            .update(|l| l[0].snap.observed = Some(std::time::Instant::now()));
+    });
+    harness.with_agent(move |_| {
+        assert!(store.viewport_notice.get().is_none());
+        store.open_agent("b".into(), "/agent/8".into(), false);
+    });
+    harness.with_agent(move |_| assert!(store.viewport_notice.get().is_none()));
+}

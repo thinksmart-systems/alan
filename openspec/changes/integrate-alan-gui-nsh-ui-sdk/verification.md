@@ -19,3 +19,25 @@ redaction, off-page reveal, keyboard navigation and Escape order. It runs with
 in-memory state and does not issue model calls. The internal hint adapter is
 tested through the same dispatcher. This does not qualify a separate producer
 of file-native hints or direct sandbox access to either listener.
+
+## Machine rollback hint
+
+On macOS arm64, start a fresh isolated Alan Dev process on a bound
+project with a managed Host. Wait for a live concrete Root. From an
+independent attached aP client, submit a command, wait for the Tape and
+queue, then request rollback against the observed checkpoint. Compare
+`machine/ui/events`, `machine/ui/notice` and the registry value of
+`alan.viewport.notice` over subsequent refreshes.
+
+With a snapshot-only adapter the hint was absent. The Machine published
+a typed rollback event followed by a warning about in-memory recovery
+before the GUI refreshed. With the event cursor, the fixed reminder
+appeared, then cleared. The warning stayed intact. The original control
+result succeeded, a stale retry was refused and the managed Host exited
+on Quit. The worker regression also checks an existing notice at attach,
+duplicate observations and unsupported versions. Registry tests cover a
+focus switch to the same PID on a different boot and preserve the draft.
+
+This exercises the Machine producer over aP and the internal viewport
+dispatcher. It does not grant a socket to a sandbox or qualify an arbitrary
+Agent-authored request format.
