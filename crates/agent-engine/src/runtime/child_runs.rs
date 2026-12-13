@@ -57,6 +57,8 @@ pub struct ChildRunRecord {
     pub parent_process_path: String,
     pub child_process_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_id: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -98,6 +100,7 @@ impl ChildRunRecord {
             id,
             parent_process_path,
             child_process_path,
+            rollout_id: None,
             agent_path,
             role: None,
             state_ref: None,
@@ -214,6 +217,14 @@ impl ChildRunRegistry {
             record.child_process_path
         ));
         record.updated_at_ms = now_ms();
+    }
+
+    pub(super) fn record_rollout(&self, run: &str, process_path: &str, id: uuid::Uuid) {
+        self.update(run, |record, _| {
+            if record.child_process_path == process_path && !record.status.is_terminal() {
+                record.rollout_id.get_or_insert(id);
+            }
+        });
     }
 
     pub fn set_state_ref(

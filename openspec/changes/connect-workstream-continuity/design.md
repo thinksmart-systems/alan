@@ -42,3 +42,12 @@ Compare the project-scoped opaque rollout reference with the Ledger when
 available. Neither source substitutes for the other. The Ledger may advance
 between observations, and a terminal attempt can lack a checkpoint. Do not
 expose summaries, workspace paths or merge handoffs in the dispatch index.
+
+For a child executed through Process, use the recorder UUID returned by
+that executable. The supervisor associates it with the matching child run.
+Resolve a unique local recorder with that UUID and verify the header and
+Process path. Other boots can reuse the same PID. Timestamp ordering cannot
+resolve this ambiguity. The optional field is internal to a single boot
+whose reader and writer upgrade together. Earlier terminal records remain
+readable. Missing evidence cannot manufacture a checkpoint, even if the
+Ledger still retains one from a previous attempt.

@@ -287,3 +287,21 @@ with the standalone GUI tests for a missing child stream, a late child
 completion in another Boot and a split completion record. The smoke
 client and worker share the same decoder. An interrupted observation
 cannot establish a terminal outcome.
+
+### Recorder identity across reused PIDs
+
+Run the protocol library tests, the engine library tests filtered by
+`workstream` and the service manager library tests filtered by
+`work_catalog`. A temporary store supplies the recorder for a persistent
+child. The unrecorded child has no rollout reference. Fixtures also cover
+duplicate UUIDs, mismatched headers and a cancelled attempt after a
+previous checkpoint.
+
+On macOS arm64, pause a scripted child in an isolated CLI Host. Add a
+synthetic rollout with the same Process path, a separate UUID and a later
+timestamp to that temporary store. Send direct input, answer the request
+and compare the resulting Ledger reference with both project-scoped
+references. Before the fix the later file won. After the fix only the
+child's own recorder matched. The action completed and the Host exited
+zero. This tests a colliding file alongside a live recorder. It does not
+exercise restoration from the checkpoint.

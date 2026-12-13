@@ -530,6 +530,13 @@ impl DelegatedChildRunSupervisor {
         warnings: &mut Vec<String>,
     ) -> Result<Option<ChildRuntimeWaitOutcome>> {
         if let Some(result) = observation.process_result.as_ref() {
+            if let Some(id) = result.rollout_id {
+                self.child_run_registry.record_rollout(
+                    &self.child_run_id,
+                    &self.startup.process_path,
+                    id,
+                );
+            }
             for warning in &result.warnings {
                 push_bounded_child_warning(warnings, warning.clone());
             }

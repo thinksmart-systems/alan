@@ -126,6 +126,9 @@ pub struct AgentExecutablePause {
 pub struct AgentExecutableResult {
     pub version: u16,
     pub status: AgentExecutableStatus,
+    /// Recorder identity issued at startup, never a Host path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_id: Option<uuid::Uuid>,
     #[serde(default)]
     pub output_text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -140,6 +143,7 @@ impl AgentExecutableResult {
     pub fn completed(output_text: impl Into<String>, warnings: Vec<String>) -> Self {
         Self {
             version: AGENT_EXECUTABLE_RESULT_VERSION,
+            rollout_id: None,
             status: AgentExecutableStatus::Completed,
             output_text: output_text.into(),
             warnings,
@@ -155,6 +159,7 @@ impl AgentExecutableResult {
     ) -> Self {
         Self {
             version: AGENT_EXECUTABLE_RESULT_VERSION,
+            rollout_id: None,
             status: AgentExecutableStatus::Paused,
             output_text: output_text.into(),
             warnings,
@@ -175,6 +180,7 @@ impl AgentExecutableResult {
         let message = message.into();
         Self {
             version: AGENT_EXECUTABLE_RESULT_VERSION,
+            rollout_id: None,
             status: AgentExecutableStatus::Failed,
             output_text: output_text.into(),
             warnings,
@@ -351,6 +357,29 @@ mod tests {
             serde_json::from_slice::<AgentExecutableRequest>(&encoded).unwrap(),
             request
         );
+    }
+
+    #[test]
+    fn terminal_rollout_is_an_optional_identity_not_a_path() {
+        let mut result = AgentExecutableResult::completed("done", vec![]);
+        let encode = |r: &AgentExecutableResult| r.to_process_output_record().unwrap();
+        assert!(
+            !String::from_utf8(encode(&result))
+                .unwrap()
+                .contains("rollout_id")
+        );
+        assert_eq!(
+            AgentExecutableResult::from_process_output(&encode(&result)).unwrap(),
+            result
+        );
+        result.rollout_id = Some(uuid::Uuid::new_v4());
+        assert_eq!(
+            AgentExecutableResult::from_process_output(&encode(&result)).unwrap(),
+            result
+        );
+        let mut invalid = serde_json::to_value(result).unwrap();
+        invalid["rollout_id"] = serde_json::json!("/proc/9");
+        assert!(serde_json::from_value::<AgentExecutableResult>(invalid).is_err());
     }
 
     #[test]
