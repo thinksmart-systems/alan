@@ -744,37 +744,16 @@ pub fn build_turn_telemetry(
     tape_frames: &[TapeFrame],
     actions: &[ActionReceipt],
     branches: &[BranchInfo],
-    grants: &[String],
+    _grants: &[String],
 ) -> TurnTelemetry {
     let elapsed_ms = budget
         .filter(|b| b.elapsed_secs > 0)
         .and_then(|b| b.elapsed_secs.checked_mul(1000));
-    let input_tokens = usage.and_then(|u| {
-        if u.input_tokens > 0 {
-            Some(u.input_tokens)
-        } else if u.session_input_tokens > 0 {
-            Some(u.session_input_tokens)
-        } else {
-            None
-        }
-    });
-    let output_tokens = usage.and_then(|u| {
-        if u.output_tokens > 0 {
-            Some(u.output_tokens)
-        } else if u.session_output_tokens > 0 {
-            Some(u.session_output_tokens)
-        } else {
-            None
-        }
-    });
-    let cache_tokens = usage.and_then(|u| {
-        u.cached_input_tokens
-            .or(u.session_cached_input_tokens)
-            .filter(|&n| n > 0)
-    });
-    let cost_usd = usage
-        .and_then(|u| u.cost_usd.or(u.session_cost_usd))
-        .filter(|&c| c > 0.0);
+    // Per-turn fields never inherit session totals.
+    let input_tokens = usage.map(|u| u.input_tokens).filter(|n| *n > 0);
+    let output_tokens = usage.map(|u| u.output_tokens).filter(|n| *n > 0);
+    let cache_tokens = usage.and_then(|u| u.cached_input_tokens).filter(|n| *n > 0);
+    let cost_usd = usage.and_then(|u| u.cost_usd).filter(|c| *c > 0.0);
 
     let turn_count = tape_frames
         .iter()
@@ -793,27 +772,8 @@ pub fn build_turn_telemetry(
     };
     let tool_count = tool_from_budget.or(tool_from_actions).or(tool_from_tape);
 
-    let isolation = branches
-        .iter()
-        .find(|b| b.status == "selected")
-        .and_then(|b| b.backing_kind)
-        .or_else(|| branches.iter().find_map(|b| b.backing_kind))
-        .or_else(|| {
-            if grants.is_empty() {
-                None
-            } else if grants.iter().any(|g| {
-                g.contains("read_write") || g.contains("ReadWrite") || g.ends_with(" · rw")
-            }) {
-                Some(IsolationBacking::Shared)
-            } else if grants
-                .iter()
-                .any(|g| g.contains("read_only") || g.contains("ReadOnly") || g.ends_with(" · ro"))
-            {
-                Some(IsolationBacking::ReadOnly)
-            } else {
-                None
-            }
-        });
+    // A mount grant describes access, never the execution backing.
+    let isolation = selected_candidate(branches).and_then(|b| b.backing_kind);
 
     let mut executed_commands = Vec::new();
     for frame in tape_frames {
@@ -968,9 +928,42 @@ pub struct ChangedFile {
     pub path: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Delivery {
+    #[default]
+    Unknown,
+    Prepared,
+    Applying,
+    Applied,
+    Conflict,
+    RecoveryRequired,
+}
+impl Delivery {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prepared => "Prepared",
+            Self::Applying => "Applying",
+            Self::Applied => "Applied",
+            Self::Conflict => "Conflict",
+            Self::RecoveryRequired => "Recovery required",
+            Self::Unknown => "Delivery unknown",
+        }
+    }
+}
+pub(crate) fn selected_candidate(branches: &[BranchInfo]) -> Option<&BranchInfo> {
+    let mut selected = branches.iter().filter(|b| b.status == "selected");
+    let b = selected.next()?;
+    (selected.next().is_none()
+        && b.root.is_some()
+        && (b.base.is_some() || b.workspace_ref.is_some()))
+    .then_some(b)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BranchInfo {
     pub name: String,
+    pub root: Option<String>,
+    pub delivery: Delivery,
     pub status: String,
     pub base: Option<String>,
     pub backing_kind: Option<IsolationBacking>,
@@ -1161,6 +1154,8 @@ pub fn parse_branch_record(fallback_id: &str, bytes: &[u8]) -> BranchInfo {
     let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
         return BranchInfo {
             name: fallback.to_string(),
+            root: None,
+            delivery: Delivery::Unknown,
             status: "unknown".into(),
             base: None,
             backing_kind: None,
@@ -1193,8 +1188,27 @@ pub fn parse_branch_record(fallback_id: &str, bytes: &[u8]) -> BranchInfo {
         .map(parse_changed_files_from_diff_summary)
         .unwrap_or_default();
     let diff_lines = parse_diff_lines(diff_summary.as_deref(), patch_text.as_deref());
+    let root = opt_str("root").filter(|s| {
+        s.strip_prefix("sha256:")
+            .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
+    let delivery =
+        if root.is_some() && workspace_ref.is_some() && v["version"] == 1 && v["id"] == fallback {
+            match v["delivery"].as_str() {
+                Some("prepared") => Delivery::Prepared,
+                Some("applying") => Delivery::Applying,
+                Some("applied") => Delivery::Applied,
+                Some("conflict") => Delivery::Conflict,
+                Some("recovery_required") => Delivery::RecoveryRequired,
+                _ => Delivery::Unknown,
+            }
+        } else {
+            Delivery::Unknown
+        };
     BranchInfo {
         name,
+        root,
+        delivery,
         status,
         base,
         backing_kind,
@@ -1523,7 +1537,7 @@ not json
         )];
         let branch = parse_branch_record(
             "cand-1",
-            br#"{"id":"cand-1","status":"selected","backing_kind":"git_worktree"}"#,
+            br#"{"id":"cand-1","status":"selected","base":"base","root":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","backing_kind":"git_worktree"}"#,
         );
         let telemetry = build_turn_telemetry(
             Some(&usage),
@@ -1563,6 +1577,17 @@ not json
         .unwrap();
         let zero_tel = build_turn_telemetry(Some(&zero_usage), None, &[], &[], &[], &[]);
         assert_eq!(zero_tel.cost_usd, None);
+        let totals=parse_usage(br#"{"version":1,"session_input_tokens":300,"session_output_tokens":450,"session_cost_usd":1.0,"session_cached_input_tokens":200}"#).unwrap();
+        let turn = build_turn_telemetry(
+            Some(&totals),
+            None,
+            &[],
+            &[],
+            &[],
+            &["/mnt/code · rw".into()],
+        );
+        assert_eq!(turn, TurnTelemetry::default());
+        assert_eq!(totals.session_tokens, 750);
     }
 
     #[test]

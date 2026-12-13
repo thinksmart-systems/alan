@@ -213,19 +213,11 @@ fn empty_changes_card(store: Store) -> View {
         .child(
             row()
                 .gap(px(8.0))
-                .child(
-                    view()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded(px(3.0))
-                        .bg(ink::run()),
-                )
-                .child(body("No isolated branch diff active").font_weight(FontWeight::SEMIBOLD)),
+                .child(view().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(ink::run()))
+                .child(body("No branch diff to display").font_weight(FontWeight::SEMIBOLD)),
         )
         .child(small(
-            "Single-writer changes apply directly to your workspace (in-place edits). \
-             When Root delegates parallel Isolated (CoW) workstreams or subagents, clean 3-way merges \
-             auto-sync without any manual Apply Back step.",
+            "No branch evidence is available. Check Tape for actions on this Agent.",
         ))
         .child(
             row()
@@ -302,6 +294,13 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
     head_row = head_row.child(view().flex_1());
 
     let mut out = card().p(px(14.0)).gap(px(10.0)).child(head_row);
+    if branch.workspace_ref.is_some() || branch.base.is_some() {
+        let revision = branch.root.as_deref().unwrap_or("revision unavailable");
+        out = out.child(mono_small(format!(
+            "{} · {revision}",
+            branch.delivery.label()
+        )));
+    }
 
     if branch.summary.is_some() || branch.diff_summary.is_some() || branch.checks_summary.is_some()
     {
@@ -504,6 +503,8 @@ mod tests {
     #[test]
     fn sorted_branches_puts_selected_first() {
         let mk = |name: &str, status: &str| BranchInfo {
+            root: Some("fixture".into()),
+            delivery: Default::default(),
             name: name.into(),
             status: status.into(),
             base: None,
@@ -523,6 +524,8 @@ mod tests {
     #[test]
     fn branch_card_key_invalidates_when_checks_or_summary_change() {
         let base = BranchInfo {
+            root: Some("fixture".into()),
+            delivery: Default::default(),
             name: "cand-1".into(),
             status: "active".into(),
             base: Some("main".into()),

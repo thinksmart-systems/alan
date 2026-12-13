@@ -350,33 +350,52 @@ impl Session {
     }
 
     async fn branches(&self) -> Vec<BranchInfo> {
+        let selected_path = "/mnt/branch/selected";
+        let before = self.shell.cat(selected_path).await.ok();
+        let selected = before
+            .as_deref()
+            .map(|bytes| parse_branch_record("", bytes));
+        let mut ids = self
+            .shell
+            .ls("/mnt/branch/branches")
+            .await
+            .unwrap_or_default();
+        if let Some(s) = &selected {
+            ids.insert(0, s.name.clone());
+        }
         let mut out = Vec::new();
-        if let Ok(entries) = self.shell.ls("/mnt/branch/branches").await {
-            for id in entries
-                .iter()
-                .map(|e| e.trim())
-                .filter(|e| !e.is_empty())
-                .take(16)
-            {
-                if let Ok(bytes) = self.shell.cat(&format!("/mnt/branch/branches/{id}")).await {
-                    out.push(parse_branch_record(id, &bytes));
+        let mut seen = std::collections::HashSet::new();
+        for id in ids
+            .iter()
+            .filter(|id| {
+                !id.is_empty()
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    && seen.insert(*id)
+            })
+            .take(16)
+        {
+            if let Ok(bytes) = self.shell.cat(&format!("/mnt/branch/branches/{id}")).await {
+                let b = parse_branch_record(id, &bytes);
+                if b.name == *id {
+                    out.push(b);
                 }
             }
         }
-        if let Ok(selected_bytes) = self.shell.cat("/mnt/branch/selected").await {
-            let selected = parse_branch_record("selected", &selected_bytes);
-            if let Some(existing) = out.iter_mut().find(|b| b.name == selected.name) {
-                if existing.diff_summary.is_none() {
-                    existing.diff_summary = selected.diff_summary;
-                    existing.changed_files = selected.changed_files;
-                    existing.diff_lines = selected.diff_lines;
-                }
-                if existing.checks_summary.is_none() {
-                    existing.checks_summary = selected.checks_summary;
-                }
-                existing.status = "selected".into();
-            } else if selected.status != "unknown" || selected.diff_summary.is_some() {
-                out.push(selected);
+        // selected lacks delivery. Never merge fields from different revisions.
+        let after = self.shell.cat(selected_path).await.ok();
+        let stable = selected.as_ref().filter(|_| before == after);
+        for b in &mut out {
+            if b.status == "selected"
+                && !stable.is_some_and(|s| {
+                    s.name == b.name
+                        && s.root.is_some()
+                        && s.root == b.root
+                        && s.workspace_ref == b.workspace_ref
+                })
+            {
+                b.status = "selection unknown".into();
             }
         }
         out
@@ -751,6 +770,56 @@ pub struct Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn selected_requires_the_same_branch_workspace_and_revision() {
+        use alan_ap::{Fid, FileServer, reference::MemFs};
+        let fs = Arc::new(MemFs::writable());
+        for (base, id, name, kind) in [
+            (Fid::ROOT, Fid(101), "mnt", FileKind::Dir),
+            (Fid(101), Fid(102), "branch", FileKind::Dir),
+            (Fid(102), Fid(103), "branches", FileKind::Dir),
+            (Fid(103), Fid(104), "a", FileKind::File),
+            (Fid(102), Fid(105), "selected", FileKind::File),
+        ] {
+            fs.create(base, id, name, kind).await.unwrap();
+        }
+        let session = Session {
+            shell: Shell::new(InProcessTransport::new(fs)),
+            boot_id: "test".into(),
+            runtime_dir: PathBuf::new(),
+        };
+        let sha = |c: &str| format!("sha256:{}", c.repeat(64));
+        let record = serde_json::json!({"version":1,"status":"selected","id":"a","workspace_ref":"w","root":sha("a"),"delivery":"conflict"});
+        session
+            .shell
+            .write(
+                "/mnt/branch/branches/a",
+                &serde_json::to_vec(&record).unwrap(),
+            )
+            .await
+            .unwrap();
+        for (root, workspace, matched) in [
+            (sha("b"), "w", false),
+            (sha("a"), "x", false),
+            (sha("a"), "w", true),
+        ] {
+            let selected = serde_json::json!({"id":"a","root":root,"workspace_ref":workspace,"checks_summary":"cargo test ok"});
+            session
+                .shell
+                .write(
+                    "/mnt/branch/selected",
+                    &serde_json::to_vec(&selected).unwrap(),
+                )
+                .await
+                .unwrap();
+            let rows = session.branches().await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(crate::model::selected_candidate(&rows).is_some(), matched);
+            assert_eq!(rows[0].delivery, crate::model::Delivery::Conflict);
+            assert!(rows[0].checks_summary.is_none());
+        }
+    }
 
     #[test]
     fn short_and_growing_sibling_tapes_keep_the_latest_complete_message() {

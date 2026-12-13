@@ -839,7 +839,7 @@ fn stage_conversation(store: Store) -> View {
 fn normalize_isolation_badge(raw: &str) -> String {
     match IsolationBacking::parse(raw) {
         Some(IsolationBacking::Cow) => "CoW".into(),
-        Some(IsolationBacking::GitWorktree) => "CoW · git".into(),
+        Some(IsolationBacking::GitWorktree) => "Git worktree".into(),
         Some(IsolationBacking::Shared) => "Shared".into(),
         Some(IsolationBacking::ReadOnly) => "RO".into(),
         None => raw.trim().to_string(),
@@ -1516,18 +1516,23 @@ fn normalize_check_command(cmd: &str) -> String {
 
 fn collect_proof_chips(branches: &[BranchInfo], actions: &[ActionReceipt]) -> Vec<String> {
     let mut proofs = Vec::new();
-    for b in branches {
-        if let Some(checks) = &b.checks_summary {
-            for part in checks.split(['·', ';', '\n']) {
-                let trimmed = part.trim();
-                if !trimmed.is_empty()
-                    && is_passing_branch_check(trimmed)
-                    && !proofs.iter().any(|p| p == trimmed)
-                {
-                    proofs.push(trimmed.to_string());
-                }
+    if let Some(b) = crate::model::selected_candidate(branches)
+        && let Some(checks) = &b.checks_summary
+    {
+        for part in checks.split(['·', ';', '\n']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty()
+                && is_passing_branch_check(trimmed)
+                && !proofs.iter().any(|p| p == trimmed)
+            {
+                proofs.push(trimmed.to_string());
             }
         }
+    }
+
+    if !branches.is_empty() {
+        proofs.truncate(4);
+        return proofs;
     }
 
     // Track current-turn check outcomes chronologically so a newer non-ok result
@@ -1562,16 +1567,16 @@ fn telemetry_cells(t: &TurnTelemetry) -> Vec<(&'static str, String)> {
         cells.push(("elapsed", compact_ms(ms)));
     }
     if let Some(in_tok) = t.input_tokens {
-        cells.push(("in", compact_tokens(in_tok)));
+        cells.push(("turn in", compact_tokens(in_tok)));
     }
     if let Some(out_tok) = t.output_tokens {
-        cells.push(("out", compact_tokens(out_tok)));
+        cells.push(("turn out", compact_tokens(out_tok)));
     }
     if let Some(cache_tok) = t.cache_tokens {
-        cells.push(("cache", compact_tokens(cache_tok)));
+        cells.push(("turn cache", compact_tokens(cache_tok)));
     }
     if let Some(cost) = t.cost_usd {
-        cells.push(("cost", compact_cost(cost)));
+        cells.push(("turn cost", compact_cost(cost)));
     }
     if let Some(turns) = t.turns {
         cells.push(("turns", turns.to_string()));
@@ -1580,7 +1585,7 @@ fn telemetry_cells(t: &TurnTelemetry) -> Vec<(&'static str, String)> {
         cells.push(("tools", tools.to_string()));
     }
     if let Some(iso) = t.isolation {
-        cells.push(("isolation", iso.label().to_string()));
+        cells.push(("backing", iso.label().to_string()));
     }
     cells
 }
@@ -1599,20 +1604,16 @@ struct HandoffReceiptData {
 }
 
 fn build_handoff_receipt(i: &Instance) -> Option<HandoffReceiptData> {
-    if i.snap.activity == Activity::Running
+    if i.link != Link::Live
+        || !i.snap_current()
+        || !matches!(i.snap.activity, Activity::Idle | Activity::Paused)
         || !i.live.is_empty()
         || user_messages(i) == 0
         || !has_completed_work(i)
     {
         return None;
     }
-    let primary_branch = i
-        .snap
-        .branches
-        .iter()
-        .find(|b| b.status == "selected")
-        .or_else(|| i.snap.branches.first())
-        .cloned();
+    let primary_branch = crate::model::selected_candidate(&i.snap.branches).cloned();
     let verdict = primary_branch
         .as_ref()
         .and_then(|b| b.summary.clone())
@@ -1624,7 +1625,7 @@ fn build_handoff_receipt(i: &Instance) -> Option<HandoffReceiptData> {
                 .find(|m| m.role == Role::Assistant)
                 .map(|m| preview(&m.text, 92))
         })
-        .unwrap_or_else(|| "Turn completed".into());
+        .unwrap_or_else(|| "Turn activity".into());
     let proofs = collect_proof_chips(&i.snap.branches, &i.snap.actions);
     let cells = telemetry_cells(&i.snap.telemetry);
     let commands = i.snap.telemetry.executed_commands.clone();
@@ -1685,7 +1686,7 @@ fn handoff_receipt(store: Store) -> View {
             };
             let status_label = match activity {
                 Activity::Paused => "Paused",
-                _ => "Done",
+                _ => "Turn idle",
             };
 
             let mut receipt = card().p(px(16.0)).gap(px(12.0)).child(
@@ -1716,7 +1717,7 @@ fn handoff_receipt(store: Store) -> View {
                 Some(b) => {
                     let mut anchor_row = row()
                         .gap(px(8.0))
-                        .child(caption("Delivered to"))
+                        .child(caption(format!("Selected · {}", b.delivery.label())))
                         .child(mono_small(b.name.clone()).text_color(ink::text()));
                     if let Some(base) = &b.base {
                         anchor_row = anchor_row.child(caption(format!("from {base}")));
@@ -1738,10 +1739,7 @@ fn handoff_receipt(store: Store) -> View {
                     }
                     anchor_row
                 }
-                None => row()
-                    .gap(px(8.0))
-                    .child(caption("Delivered to"))
-                    .child(small("Workspace (in place)")),
+                None => row().gap(px(8.0)).child(caption("No confirmed delivery")),
             };
             receipt = receipt.child(anchor);
 
@@ -2268,10 +2266,10 @@ fn usage_readout(i: &Instance) -> Option<String> {
         parts.push(format!("ctx {pct:.0}%"));
     }
     if u.session_tokens > 0 {
-        parts.push(format!("{} tok", compact_tokens(u.session_tokens)));
+        parts.push(format!("session {} tok", compact_tokens(u.session_tokens)));
     }
     if let Some(cost) = u.session_cost_usd {
-        parts.push(compact_cost(cost));
+        parts.push(format!("session {}", compact_cost(cost)));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -2800,6 +2798,8 @@ mod tests {
         assert_eq!(workstream_mode_badge(&cow_ws, &[]), ("CoW", false));
 
         let fallback_branch = BranchInfo {
+            root: Some("fixture".into()),
+            delivery: Default::default(),
             name: "feat".into(),
             status: "selected".into(),
             base: None,
@@ -2936,9 +2936,11 @@ mod tests {
 
         // 5) Branch checks_summary must only produce proof chips on explicit passing summaries.
         let mk_branch = |checks: &str| BranchInfo {
+            root: Some("fixture".into()),
+            delivery: Default::default(),
             name: "cand".into(),
             status: "selected".into(),
-            base: None,
+            base: Some("base".into()),
             backing_kind: None,
             workspace_ref: None,
             summary: None,
@@ -2963,6 +2965,43 @@ mod tests {
                 "cargo clippy: 0 failed, 3 passed".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn selected_conflict_never_borrows_a_siblings_proof() {
+        let record = |id: &str, status: &str, checks: &str, delivery: &str| {
+            let row = serde_json::json!({"id":id,"version":1,"base":"base","status":status,
+                "workspace_ref":format!("work-{id}"),"root":format!("sha256:{}","a".repeat(64)),
+                "checks_summary":checks,"delivery":delivery});
+            crate::model::parse_branch_record(id, &serde_json::to_vec(&row).unwrap())
+        };
+        let a = record("a", "selected", "cargo check failed", "conflict");
+        let b = record("b", "active", "cargo test ok", "applied");
+        let mut actions = vec![ActionReceipt::from_files(
+            "a1",
+            "bash",
+            "completed",
+            r#"{"command":"cargo test"}"#,
+        )];
+        actions[0].in_current_turn = true;
+        assert_eq!(a.delivery.label(), "Conflict");
+        assert_eq!(b.delivery.label(), "Applied");
+        assert!(collect_proof_chips(&[b.clone(), a.clone()], &actions).is_empty());
+        assert!(crate::model::selected_candidate(std::slice::from_ref(&b)).is_none());
+        for (state, label) in [
+            ("prepared", "Prepared"),
+            ("applying", "Applying"),
+            ("recovery_required", "Recovery required"),
+            ("done", "Delivery unknown"),
+        ] {
+            let selected = record("s", "selected", "cargo check ok", state);
+            assert_eq!(selected.delivery.label(), label);
+            assert_eq!(
+                collect_proof_chips(&[selected.clone(), b.clone()], &actions),
+                ["cargo check ok"]
+            );
+            assert!(collect_proof_chips(&[selected, a.clone()], &actions).is_empty());
+        }
     }
 
     #[test]
