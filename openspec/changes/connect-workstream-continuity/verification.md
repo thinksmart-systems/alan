@@ -158,6 +158,13 @@ live Process come from the Root and catalog. Retry retains the original
 submission ID. The deterministic one-off name links the Ledger record to the
 request without trusting a title or assigning a PID on the client.
 
+With the Root limited to one Tool attempt, the service fixture submitted
+the same UUID twice through aP. The independent child completed and was
+archived. The Root published one matching input completion. With the
+default allowance, an isolated Host also projected the Root's current
+read-write project mount as read-only for the child. A relative
+`read_file` returned only the selected project's marker.
+
 Run the `work_catalog` tests above, including stale boot, project and Root,
 extra authority, duplicate requests and the exact completion event. A second
 exercise used a fresh CLI Host, a separate desktop aP client and a local

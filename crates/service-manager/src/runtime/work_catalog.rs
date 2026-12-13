@@ -286,6 +286,15 @@ mod tests {
 
     #[tokio::test]
     async fn new_agent_targets_one_project_root_and_retries_keep_the_same_child() {
+        check_new_agent(true).await;
+    }
+
+    #[tokio::test]
+    async fn one_tool_attempt_can_start_and_archive_an_independent_child() {
+        check_new_agent(false).await;
+    }
+
+    async fn check_new_agent(wait_for_answer: bool) {
         let projects = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let binding = bind_project_dir(projects.path(), dir.path(), None).unwrap();
@@ -294,6 +303,10 @@ mod tests {
             ProjectStartupContext::load_read_only(projects.path(), &binding).unwrap(),
         ));
         process.agent_config.core_config.memory.enabled = false;
+        if !wait_for_answer {
+            process.agent_config.core_config.task_budget.tool_calls =
+                std::num::NonZeroU64::new(1).unwrap();
+        }
         let launch = ProcessLaunchContext::root().with_descriptor(
             alan_agent_engine::AGENT_DEFINITION_DESCRIPTOR,
             alan_agent_engine::ProcessDescriptor::with_file_tree(
@@ -307,7 +320,7 @@ mod tests {
             launch,
             LlmClient::new(Dispatch {
                 sent: true,
-                asked: false,
+                asked: !wait_for_answer,
             }),
             ToolRegistry::new(),
         ))
@@ -361,29 +374,31 @@ mod tests {
         submit().await;
         let mut last = read().await;
         let wait = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            loop {
-                last = read().await;
-                if let Some(pid) = last["active"][0]["child_pid"].as_u64() {
-                    let path = format!("/agent/{pid}/requests");
-                    if let Some(req) = shell
-                        .ls(&path)
-                        .await
-                        .unwrap_or_default()
-                        .iter()
-                        .find(|s| s.starts_with('r'))
-                    {
-                        assert_eq!(last["active"][0]["stream_name"], name);
-                        assert_eq!(last["active"].as_array().unwrap().len(), 1);
-                        assert_eq!(last["streams"][0]["write_mode"], "read_only");
-                        submit().await;
-                        shell
-                            .write(&format!("{path}/{req}/response"), br#"{"scope":"README"}"#)
+            if wait_for_answer {
+                loop {
+                    last = read().await;
+                    if let Some(pid) = last["active"][0]["child_pid"].as_u64() {
+                        let path = format!("/agent/{pid}/requests");
+                        if let Some(req) = shell
+                            .ls(&path)
                             .await
-                            .unwrap();
-                        break;
+                            .unwrap_or_default()
+                            .iter()
+                            .find(|s| s.starts_with('r'))
+                        {
+                            assert_eq!(last["active"][0]["stream_name"], name);
+                            assert_eq!(last["active"].as_array().unwrap().len(), 1);
+                            assert_eq!(last["streams"][0]["write_mode"], "read_only");
+                            submit().await;
+                            shell
+                                .write(&format!("{path}/{req}/response"), br#"{"scope":"README"}"#)
+                                .await
+                                .unwrap();
+                            break;
+                        }
                     }
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             }
             loop {
                 last = read().await;
