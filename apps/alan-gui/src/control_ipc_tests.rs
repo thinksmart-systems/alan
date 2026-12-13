@@ -546,3 +546,95 @@ fn slow_observer_overflow_disconnects_without_blocking_engine_thread() {
         let _ = fs::remove_dir_all(&dir);
     });
 }
+
+#[test]
+fn viewport_cannot_spend_a_control_confirmation_and_focus_changes_invalidate_it() {
+    with_core_bridge(|registry, store| {
+        let (dir, paths) = temp_ipc_paths("rollback");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ControlEnvelope>();
+        let mut handle = start_control_servers_for_paths(&paths, registry.clone(), tx).unwrap();
+        let mut instances = Vec::new();
+        for boot in ["original", "other"] {
+            let mut inst =
+                crate::agent_bridge::tests::mock_live_instance(boot, "/agent/7", "/agent/7");
+            inst.snap.tape_frames = crate::model::parse_tape_frames(
+                br#"{"kind":"checkpoint","checkpoint_id":"cp-0","content":"ok"}"#,
+                1,
+            );
+            instances.push(inst);
+        }
+        store.instances.set(instances);
+        store.open_agent("original".into(), "/agent/7".into(), false);
+
+        let client_thread = thread::spawn(move || {
+            let mut ctl =
+                IpcClient::connect(&paths.control_socket, Duration::from_secs(2)).unwrap();
+            let mut vp =
+                IpcClient::connect(&paths.viewport_socket, Duration::from_secs(2)).unwrap();
+            let reveal = vp
+                .send(&IpcRequest::new(
+                    "reveal",
+                    "act",
+                    json!({
+                        "steps": [{"ref":ids::VIEWPORT_TAPE_FRAME,"action":"setValue","args":[1]}]
+                    }),
+                ))
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(reveal["ok"], true, "{reveal}");
+            let mut step = json!({
+                "ref":ids::STAGE_ROLLBACK, "action":"press",
+                "args":[{"instance_key":"original","agent":"/agent/7","turns":1,"tape_revision":"0000000000000000"}]
+            });
+            let challenge = ctl
+                .send(&IpcRequest::new(
+                    "challenge",
+                    "act",
+                    json!({"steps":[step]}),
+                ))
+                .unwrap()
+                .result
+                .unwrap();
+            let token = challenge["results"][0]["confirmToken"].as_str().unwrap();
+            step["confirmToken"] = json!(token);
+            let denied = vp
+                .send(&IpcRequest::new("deny", "act", json!({"steps":[step]})))
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(denied["ok"], false, "{denied}");
+            let stale = ctl
+                .send(&IpcRequest::new("confirm", "act", json!({"steps":[step]})))
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(stale["ok"], false, "{stale}");
+            assert!(
+                stale["results"][0]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("stale rollback"),
+                "{stale}"
+            );
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !client_thread.is_finished() && std::time::Instant::now() < deadline {
+            if let Ok(env) = rx.try_recv() {
+                let resp = dispatch_for_channel(registry, env.channel, &env.request);
+                if env.request.id == "deny".into() {
+                    assert_eq!(store.viewport_tape_frame.get_untracked(), Some(1));
+                    store.open_agent("other".into(), "/agent/7".into(), false);
+                }
+                let _ = env.reply_tx.send(resp);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        client_thread.join().unwrap();
+
+        assert_eq!(store.focus.get_untracked().as_deref(), Some("other"));
+        handle.shutdown();
+        fs::remove_dir_all(dir).unwrap();
+    });
+}
