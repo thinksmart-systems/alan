@@ -582,23 +582,21 @@ fn memory_section(store: Store) -> View {
         ))
 }
 
+// The digest is the outcome of a scheduled run, independent of Process state.
+fn inbox_outcome(status: &str) -> &'static str {
+    match status {
+        "ok" => "ok",
+        "warning" => "warning",
+        "paused_error" => "paused · error",
+        _ => "unknown",
+    }
+}
+
 fn inbox_section(store: Store) -> View {
-    let unread_count = move || {
-        store
-            .project_inbox
-            .get()
-            .map(|r| r.unread_count)
-            .unwrap_or_else(|| {
-                store
-                    .focused_project()
-                    .map(|p| p.unread_inbox_count)
-                    .unwrap_or(0)
-            })
-    };
+    let unread_count = move || store.inbox_report().map_or(0, |r| r.unread_count);
     let entries = move || {
         store
-            .project_inbox
-            .get()
+            .inbox_report()
             .map(|r| {
                 let pk = r.project_key.clone();
                 r.entries
@@ -634,20 +632,27 @@ fn inbox_section(store: Store) -> View {
                         })
                     },
                 ))
-                .child(when(
-                    move || unread_count() > 0 && store.focused_project().is_some(),
+                .child(each(
                     move || {
+                        store
+                            .inbox_report()
+                            .filter(|r| r.unread_count > 0 && !store.cli_busy.get())
+                            .map(|r| r.project_key)
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                    },
+                    |key| key.clone(),
+                    move |key, _| {
+                        let target = key.get();
                         button_sized("Ack all", Tone::Plain, BtnSize::Xs, move || {
-                            if let Some(p) = store.focused_project() {
-                                store.ack_project_inbox(p.canonical_root_path);
-                            }
+                            store.ack_project_inbox(&target);
                         })
                     },
                 )),
         )
         .child(when(
             move || entries().is_empty(),
-            || caption("No scheduled runs have reported yet."),
+            move || caption(move || store.inbox_caption().to_string()),
         ))
         .child(each(
             entries,
@@ -655,12 +660,16 @@ fn inbox_section(store: Store) -> View {
             move |entry, idx| {
                 let (_, e) = entry.get();
                 let is_unread = e.digested_at.is_none();
-                let meta = match (&e.schedule_name, e.evidence_ref.trim().is_empty()) {
-                    (Some(sched), false) => format!("{sched} · {}", e.evidence_ref),
-                    (Some(sched), true) => sched.clone(),
-                    (None, false) => e.evidence_ref.clone(),
-                    (None, true) => e.created_at.clone(),
-                };
+                let meta = [
+                    e.stream_name.as_deref(),
+                    Some(e.run_id.as_str()),
+                    Some(e.created_at.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
                 let meta_check = meta.clone();
                 view()
                     .flex()
@@ -677,7 +686,7 @@ fn inbox_section(store: Store) -> View {
                                 row()
                                     .gap(px(6.0))
                                     .child(small(e.workflow_id).font_weight(FontWeight::MEDIUM))
-                                    .child(status(move || e.status.clone()))
+                                    .child(tag(inbox_outcome(&e.status)))
                                     .child(view().flex_1())
                                     .child(if is_unread {
                                         caption("unread").text_color(ink::accent())
@@ -1113,6 +1122,14 @@ fn parent_ns_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passive_run_outcomes_are_never_relabelled_as_idle() {
+        assert_eq!(inbox_outcome("warning"), "warning");
+        assert_eq!(inbox_outcome("paused_error"), "paused · error");
+        assert_eq!(inbox_outcome("ok"), "ok");
+        assert_eq!(inbox_outcome("new"), "unknown");
+    }
 
     #[test]
     fn isolation_labels_use_mechanism_first_terms_and_fallback_subtag() {
