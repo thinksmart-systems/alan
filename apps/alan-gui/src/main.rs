@@ -6,17 +6,13 @@
 fn probe(dir: Option<String>) -> std::process::ExitCode {
     use alan_gui::{client, discovery};
     let candidates = match dir {
-        Some(dir) => {
-            match discovery::inspect(std::path::Path::new(&dir), discovery::current_uid(), |_| {
-                true
-            }) {
-                Ok(c) => vec![c],
-                Err(err) => {
-                    eprintln!("not attachable: {err:?}");
-                    return std::process::ExitCode::FAILURE;
-                }
+        Some(dir) => match discovery::inspect_live(std::path::Path::new(&dir)) {
+            Ok(c) => vec![c],
+            Err(err) => {
+                eprintln!("not attachable: {err:?}");
+                return std::process::ExitCode::FAILURE;
             }
-        }
+        },
         None => discovery::discover(&discovery::search_roots()),
     };
     println!("{} candidate(s)", candidates.len());
@@ -30,7 +26,9 @@ fn probe(dir: Option<String>) -> std::process::ExitCode {
         let result = runtime.block_on(async {
             let session = client::attach(&candidate).await?;
             let agent = session.root_agent().await?;
-            anyhow::Ok((agent.clone(), session.snapshot(&agent).await?))
+            let snapshot = session.snapshot(&agent).await?;
+            anyhow::ensure!(snapshot.child_issue.is_none(), "Agent unavailable");
+            anyhow::Ok((agent, snapshot))
         });
         match result {
             Ok((agent, snap)) => {
@@ -45,7 +43,11 @@ fn probe(dir: Option<String>) -> std::process::ExitCode {
                 println!("  grants: {:?}", snap.grants);
                 println!(
                     "  attach: {}",
-                    discovery::attach_command(&candidate.runtime_dir, &agent)
+                    discovery::attach_command(
+                        &candidate.runtime_dir,
+                        &agent,
+                        &candidate.status.boot_id
+                    )
                 );
             }
             Err(err) => println!("  error: {err:#}"),

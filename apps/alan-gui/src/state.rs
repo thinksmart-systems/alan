@@ -409,8 +409,26 @@ impl Instance {
         }
     }
 
-    pub fn attach_command(&self) -> String {
-        attach_command(&self.candidate.runtime_dir, &self.agent_path())
+    pub fn attach_command(&self) -> Option<String> {
+        if self.link != Link::Live || !self.snap_current() || self.snap.child_issue.is_some() {
+            return None;
+        }
+        let agent = &self.snap.agent;
+        let pid = agent.strip_prefix("/agent/")?.parse::<u64>().ok()?;
+        if pid == 0
+            || !self
+                .snap
+                .processes
+                .iter()
+                .any(|p| p.pid == pid && p.agent_path == *agent && p.status != "exited")
+        {
+            return None;
+        }
+        Some(attach_command(
+            &self.candidate.runtime_dir,
+            agent,
+            self.key(),
+        ))
     }
 }
 
@@ -2006,10 +2024,15 @@ impl Store {
     }
 
     pub fn copy_attach(&self) {
-        if let Some(instance) = self.focused() {
-            drop(set_clipboard_text(instance.attach_command()));
+        if let Some(command) = self.focused().and_then(|i| i.attach_command()) {
+            drop(set_clipboard_text(command));
             self.toast
                 .set(Some(("Copied alan attach command".into(), true)));
+        } else {
+            self.toast.set(Some((
+                "Select a live Agent to copy its attach command.".into(),
+                false,
+            )));
         }
     }
 
@@ -2511,6 +2534,36 @@ mod tests {
             project_dir: None,
             posture: String::new(),
         }
+    }
+
+    #[test]
+    fn terminal_handoff_requires_a_live_concrete_target() {
+        let boot = "0b6c1d2e-0000-4000-8000-000000000001";
+        let mut i = instance(boot, Link::Live, 0);
+        assert!(i.attach_command().is_none());
+        i.snap.processes.push(crate::model::ProcessNode {
+            pid: 7,
+            agent_path: "/agent/7".into(),
+            parent_pid: None,
+            status: "running".into(),
+            isolation: String::new(),
+            title: String::new(),
+        });
+        assert_eq!(
+            i.attach_command().unwrap(),
+            format!("alan attach --runtime-dir /tmp/alan-x --agent /agent/7 --boot-id {boot}")
+        );
+        i.snap.child_issue = Some(crate::client::ChildIssue::Unavailable);
+        assert!(i.attach_command().is_none());
+        i.snap.child_issue = None;
+        i.agent = Some("/agent/9".into());
+        assert!(i.attach_command().is_none());
+        i.agent = Some("/agent/7".into());
+        i.snap.processes[0].status = "exited".into();
+        assert!(i.attach_command().is_none());
+        i.snap.processes[0].status = "running".into();
+        i.link = Link::Lost("disconnected".into());
+        assert!(i.attach_command().is_none());
     }
 
     #[test]

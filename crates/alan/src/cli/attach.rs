@@ -21,6 +21,9 @@ pub struct AttachArgs {
     /// Runtime directory of the live Alan instance (overrides `ALAN_INSTANCE_RUNTIME_DIR`).
     #[arg(long = "runtime-dir", value_name = "PATH")]
     pub runtime_dir: Option<PathBuf>,
+    /// Require this Host boot and a concrete `--agent /agent/<pid>` for a copied handoff.
+    #[arg(long, value_name = "UUID")]
+    pub boot_id: Option<uuid::Uuid>,
 }
 
 /// Validate and normalize an in-namespace `--agent` target path.
@@ -82,10 +85,27 @@ fn resolve_runtime_paths_with_env(
 pub(crate) async fn connect_for_attach(
     paths: HostEndpointPaths,
     agent_path: &str,
+    boot_id: Option<uuid::Uuid>,
 ) -> Result<(AttachedNamespace, String)> {
     let normalized = validate_agent_path(agent_path)?;
     let attached = LocalAttachment::new(paths).connect().await?;
     let shell = Shell::new(attached.root.clone());
+    if let Some(boot_id) = boot_id {
+        let pid = normalized
+            .strip_prefix("/agent/")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|pid| *pid > 0 && normalized == format!("/agent/{pid}"))
+            .context("--boot-id requires a concrete --agent /agent/<pid>")?;
+        alan_os_host::HostProcessReference { boot_id, pid }.validate(&attached)?;
+        let status = shell
+            .cat(&format!("/proc/{pid}/status"))
+            .await
+            .with_context(|| format!("cannot verify Process {pid}"))?;
+        anyhow::ensure!(
+            status.trim_ascii() == b"running",
+            "Process {pid} is no longer running"
+        );
+    }
     shell
         .ls(&normalized)
         .await
@@ -97,7 +117,7 @@ pub(crate) async fn connect_for_attach(
 pub async fn run(args: AttachArgs) -> Result<()> {
     let agent_path = validate_agent_path(&args.agent)?;
     let paths = resolve_runtime_paths(args.runtime_dir.as_deref())?;
-    let (attached, normalized_agent) = connect_for_attach(paths, &agent_path).await?;
+    let (attached, normalized_agent) = connect_for_attach(paths, &agent_path, args.boot_id).await?;
     let config = alan_tui::FileBackedRunConfig::new(attached.root, normalized_agent);
     alan_tui::run_file_backed(config).await
 }
@@ -172,6 +192,8 @@ mod tests {
             ToolRegistry::new(),
         );
         let host = AlanOsHost::boot(config, paths.clone()).await.unwrap();
+        let target = format!("/agent/{}", host.root_pid().0);
+        let boot = host.status().boot_id;
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             host.serve_until(async move {
@@ -180,7 +202,7 @@ mod tests {
             .await
         });
 
-        let (attached, agent_path) = connect_for_attach(paths.clone(), "/agent/root")
+        let (attached, agent_path) = connect_for_attach(paths.clone(), "/agent/root", None)
             .await
             .unwrap();
         assert_eq!(agent_path, "/agent/root");
@@ -201,8 +223,32 @@ mod tests {
         let second = LocalAttachment::new(paths.clone()).connect().await.unwrap();
         assert!(Shell::new(second.root).ls("/agent/root").await.is_ok());
 
-        // Invalid agent target fails cleanly.
-        assert!(connect_for_attach(paths, "/agent/999999").await.is_err());
+        let (client, selected) = connect_for_attach(paths.clone(), &target, Some(boot))
+            .await
+            .unwrap();
+        assert_eq!(client.boot_id, boot);
+        assert_eq!(selected, target);
+        drop(client);
+        let unavailable = connect_for_attach(paths.clone(), "/agent/999999", Some(boot))
+            .await
+            .err()
+            .unwrap();
+        assert!(unavailable.to_string().contains("cannot verify Process"));
+        let stale = connect_for_attach(paths.clone(), &target, Some(uuid::Uuid::new_v4()))
+            .await
+            .err()
+            .expect("a valid PID on the wrong boot must not open");
+        assert!(stale.to_string().contains("earlier Alan OS boot"));
+        assert!(
+            connect_for_attach(paths.clone(), "/agent/root", Some(boot))
+                .await
+                .is_err()
+        );
+        assert!(
+            connect_for_attach(paths, "/agent/999999", Some(boot))
+                .await
+                .is_err()
+        );
 
         let _ = shutdown_tx.send(());
         server.await.unwrap().unwrap();

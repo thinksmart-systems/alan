@@ -166,7 +166,7 @@ pub fn App() -> impl IntoElement {
     desktop::install(store);
     store.start();
     if let Some(dir) = LAUNCH_ATTACH.get() {
-        match discovery::inspect(dir, discovery::current_uid(), |_| true) {
+        match discovery::inspect_live(dir) {
             Ok(candidate) => store.attach(candidate),
             Err(err) => store.toast.set(Some((
                 format!("{} is not attachable ({err:?})", dir.display()),

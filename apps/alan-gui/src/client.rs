@@ -19,7 +19,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use crate::discovery::{Candidate, HOST_DIR, parse_status};
+use crate::discovery::{Candidate, HOST_DIR, inspect_live};
 use crate::model::{
     ActionReceipt, Activity, BranchInfo, Budget, FsEntry, FsPreview, MAX_ACTIONS, MAX_MESSAGES,
     Message, MountedGrantRef, PendingRequest, PlanStep, ProcessNode, RouteEdge, RuntimeNotice,
@@ -50,10 +50,11 @@ pub async fn attach(candidate: &Candidate) -> Result<Session> {
             .await
             .context("connect to the instance socket")?;
         // Re-read status after connecting so a replaced Host is never trusted.
-        let status = parse_status(&std::fs::read(host.join("host.json"))?)
-            .map_err(|r| anyhow!("instance is not attachable ({r:?})"))?;
+        let status = inspect_live(&candidate.runtime_dir)
+            .map_err(|r| anyhow!("instance is not attachable ({r:?})"))?
+            .status;
         ensure!(
-            status.boot_id == candidate.status.boot_id,
+            status.boot_id == candidate.status.boot_id && status.pid == candidate.status.pid,
             "instance restarted since it was listed"
         );
         let request = br#"{"op":"attach_client"}"#;
