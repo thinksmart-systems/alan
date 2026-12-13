@@ -604,16 +604,16 @@ async fn revoked_grant_and_exhausted_budget_refuse_persistent_resume_prelaunch()
         "grant_revoked"
     );
 
-    // Case 3: Exhausted live task_budget prevents resume
+    // Case 3: An exhausted model allowance still prevents resume.
     let mut harness_budget = build_harness(Some(store), None, None);
     let limits = TaskBudgetLimits {
-        tool_calls: std::num::NonZeroU64::new(1).unwrap(),
+        model_calls: std::num::NonZeroU64::new(1).unwrap(),
         ..Default::default()
     };
     let budget = TaskBudget::start("task-1".to_string(), limits, None)
         .await
         .unwrap();
-    budget.reserve(Admission::Tool).await.unwrap();
+    budget.reserve(Admission::Model).await.unwrap();
     harness_budget.machine.task_budget = Some(budget);
 
     let call_budget = NormalizedToolCall {

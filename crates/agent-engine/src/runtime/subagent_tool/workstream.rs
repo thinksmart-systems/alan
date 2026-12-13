@@ -139,8 +139,9 @@ pub(in crate::runtime) async fn revalidate_live_host_mounts(
     Ok(())
 }
 
-/// Revalidate that the live `task_budget` has remaining allowance before resuming or starting
-/// a persistent workstream.
+/// Recheck launch conditions under the lease. The orchestrator has already
+/// charged this Tool attempt, so equality at the Tool limit is valid. The
+/// next admission must still go through TaskBudget::reserve.
 pub(in crate::runtime) async fn revalidate_live_task_budget(
     runtime: &DelegatedSkillRuntime<'_>,
 ) -> std::result::Result<(), Box<PrelaunchFailure>> {
@@ -159,7 +160,7 @@ pub(in crate::runtime) async fn revalidate_live_task_budget(
     let time_limit_ms = snapshot.limits.execution_seconds.get().saturating_mul(1000);
     if matches!(snapshot.phase, Phase::Paused | Phase::Completed)
         || snapshot.elapsed_millis >= time_limit_ms
-        || snapshot.tool_calls >= snapshot.limits.tool_calls.get()
+        || snapshot.tool_calls > snapshot.limits.tool_calls.get()
         || snapshot.model_calls >= snapshot.limits.model_calls.get()
     {
         return Err(prelaunch_err(

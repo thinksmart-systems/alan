@@ -131,6 +131,9 @@ still start a child with no Host files. Never infer a grant from task text.
 - `project_mount_follows_live_exact_grant_without_changing_parent_cwd`
   exercises another cwd, a broader mount, a conflicting reference and
   loss of the active grant.
+- `new_agent_can_use_the_last_reserved_tool_attempt` admits a launch
+  at 1/1 and verifies the next attempt is refused. Budgeted child batches
+  use individual admission so a parallel prefix cannot bypass reservation.
 - `new_agent_budget_extension_replays_exact_creation_without_generation`
   exhausts the last Tool attempt, approves the correlated budget request
   and checks that the original create-only call is still governed, with

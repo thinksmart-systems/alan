@@ -107,3 +107,45 @@ async fn one_off_workstream_auto_collapses_to_archived_while_retaining_rollout_e
         archived
     );
 }
+
+#[tokio::test]
+async fn new_agent_can_use_the_last_reserved_tool_attempt() {
+    let temp = TempDir::new().unwrap();
+    let projects_root = temp.path().join("projects");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let binding = bind_project_dir(&projects_root, &repo, None).unwrap();
+    let mut harness = build_harness(
+        Some(ProjectWorkstreamStoreRef {
+            projects_root,
+            project_key: binding.project_key,
+            grant_ref: None,
+        }),
+        None,
+        None,
+    );
+    let limits = TaskBudgetLimits {
+        tool_calls: std::num::NonZeroU64::new(1).unwrap(),
+        ..Default::default()
+    };
+    let budget = TaskBudget::start("new".into(), limits, None).await.unwrap();
+    // The orchestrator reserves once before invoking spawn_subagent.
+    budget.reserve(Admission::Tool).await.unwrap();
+    harness.machine.task_budget = Some(budget.clone());
+    let request = parse_subagent_spawn_request(&json!({
+        "role":"review", "task":"inspect", "background":true, "read_only":true,
+        "stream_name":"agent-test", "persistence":"one_off", "write_mode":"read_only"
+    }))
+    .unwrap();
+    let launch = super::super::prepare_workstream_launch(
+        &runtime_from_harness(&mut harness),
+        &request,
+        true,
+    )
+    .await;
+    if let Err(error) = launch {
+        panic!("reserved dispatch failed: {}", error.error_kind);
+    }
+    assert_eq!(budget.snapshot().await.tool_calls, 1);
+    assert!(budget.reserve(Admission::Tool).await.is_err());
+}

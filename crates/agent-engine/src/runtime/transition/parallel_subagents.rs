@@ -141,7 +141,13 @@ where
     F: Future<Output = ()>,
 {
     let slice = &tool_calls[start_idx..];
-    if slice.len() < 2 || inputs.explicit_command || inputs.cancel.is_cancelled() {
+    // A budgeted launch must pass through orchestrate_tool_call for its
+    // reservation, deadline and exact continuation on exhaustion.
+    if state.machine.task_budget.is_some()
+        || slice.len() < 2
+        || inputs.explicit_command
+        || inputs.cancel.is_cancelled()
+    {
         return Ok(None);
     }
 
@@ -409,6 +415,52 @@ mod tests {
             pause: None,
             child_run: None,
         }
+    }
+
+    #[tokio::test]
+    async fn budgeted_subagents_fall_back_to_individual_admission() {
+        let (mut state, _root) = test_state_with_capabilities(true);
+        state.machine.task_budget = Some(
+            crate::agent_machine::task_budget::TaskBudget::start(
+                "budgeted".into(),
+                Default::default(),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let calls = ["review", "inspect"].map(|role| NormalizedToolCall {
+            id: role.into(),
+            name: "spawn_subagent".into(),
+            arguments: json!({"role": role, "task": "Check", "read_only":true}),
+        });
+        let outcome = try_run_parallel_subagent_prefix_with_spawn(
+            &mut ToolLoopGuard::new(None, 2),
+            &mut state,
+            &calls,
+            0,
+            ToolOrchestratorInputs {
+                explicit_command: false,
+                cancel: &CancellationToken::new(),
+                steering_broker: None,
+            },
+            &mut |_| async {},
+            Arc::new(|_, _, _, _, _| Box::pin(async { unreachable!("unreserved launch") })),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(
+            state
+                .machine
+                .task_budget
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .await
+                .tool_calls,
+            0
+        );
     }
 
     #[tokio::test]
