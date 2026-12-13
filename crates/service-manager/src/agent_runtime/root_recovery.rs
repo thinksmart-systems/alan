@@ -82,6 +82,10 @@ pub(super) fn select_with_rollout_id(
         !meta.file_type().is_symlink() && meta.file_type().is_file(),
         "selected Root Agent rollout is not a regular file"
     );
+    if let Some(scope) = scope {
+        super::history_discovery::check_selected_scope(stores, &path, scope)
+            .context("Failed to recover selected Root Agent rollout")?;
+    }
     config.recovery_rollout_path = Some(path.clone());
     if pin_instance_state {
         *current_rollout = RootRolloutState::Durable(path);

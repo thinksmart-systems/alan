@@ -761,3 +761,49 @@ fn child_mount_targets_must_be_unique_normal_paths_below_mnt() {
         assert!(validate_child_mount_requests(&requested).is_err());
     }
 }
+
+#[test]
+fn history_follows_the_active_projection_instead_of_grant_order_or_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service();
+    register(&service, 7);
+    register(&service, 8);
+    for (id, path) in [("a", "/mnt/other"), ("b", "/mnt/workspace")] {
+        approve(
+            &service,
+            7,
+            id,
+            path,
+            HostMountAccess::ReadOnly,
+            dir.path().into(),
+        );
+    }
+    let path = Path::new("/mnt/workspace/src");
+    let (initial, label) = service.history_projection(7, path).unwrap();
+    assert_eq!(label, "b");
+    assert_eq!(
+        service
+            .history_projection(7, Path::new("/mnt/workspace"))
+            .unwrap()
+            .0,
+        initial
+    );
+    assert!(service.history_projection(8, path).is_none());
+    assert!(
+        service
+            .history_projection(7, Path::new("/mnt/workspace-other"))
+            .is_none()
+    );
+    assert!(service.history_projection(7, Path::new("/")).is_none());
+    service.revoke("b", "test").unwrap();
+    assert!(service.history_projection(7, path).is_none());
+    approve(
+        &service,
+        8,
+        "c",
+        "/mnt/workspace",
+        HostMountAccess::ReadOnly,
+        dir.path().into(),
+    );
+    assert_ne!(service.history_projection(8, path).unwrap().0, initial);
+}

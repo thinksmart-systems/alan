@@ -73,6 +73,7 @@ impl HostMountService {
         state.grants.insert(
             id.clone(),
             Grant {
+                history_id: uuid::Uuid::new_v4(),
                 public: record.clone(),
                 owner: pid,
                 export,

@@ -659,35 +659,37 @@ fn sanitize_goal_snippet(raw: &str) -> String {
 }
 
 fn entry_matches_scope(entry: &RolloutHistoryEntry, scope: &HistoryProjectScope) -> bool {
-    let bound = |fp: &str| fp.starts_with("bound-");
-    if scope.project_fingerprint.as_deref().is_some_and(bound)
-        || entry.project_fingerprint.as_deref().is_some_and(bound)
-    {
+    if scope.project_fingerprint.is_some() || entry.project_fingerprint.is_some() {
         return scope.project_fingerprint == entry.project_fingerprint;
     }
-    if let Some(expected_fp) = scope.project_fingerprint.as_deref() {
-        if let Some(entry_fp) = entry.project_fingerprint.as_deref() {
-            return entry_fp == expected_fp;
-        }
-        // An entry without a fingerprint only matches if scope also names a distinct path != "/"
-        // that does not look like a generic shared mount point.
-        return matches!(
-            (entry.project_cwd.as_deref(), scope.project_cwd.as_deref()),
-            (Some(entry_cwd), Some(scope_cwd))
-                if scope_cwd != "/" && path_prefix_matches(entry_cwd, scope_cwd)
-        );
+    match (scope.project_cwd.as_deref(), entry.project_cwd.as_deref()) {
+        (Some("/"), Some(path)) => path == "/",
+        (Some(cwd), Some(path)) => path_prefix_matches(path, cwd),
+        _ => false,
     }
+}
 
-    let Some(scope_cwd) = scope.project_cwd.as_deref() else {
-        return true;
-    };
-    let Some(entry_cwd) = entry.project_cwd.as_deref() else {
-        return scope_cwd == "/";
-    };
-    if scope_cwd == "/" {
-        return entry_cwd == "/";
-    }
-    path_prefix_matches(entry_cwd, scope_cwd)
+/// The latest selector and an in-flight switch must check the exact file.
+/// Looking up its stem by ID can resolve a different file.
+pub(super) fn check_selected_scope(
+    stores: &AgentRuntimeStoreBindings,
+    path: &Path,
+    scope: &HistoryProjectScope,
+) -> Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid rollout filename")?;
+    let index = read_project_index(stores)?;
+    let parsed = parse_rollout_file(name, path, SystemTime::UNIX_EPOCH, index.entries.get(name));
+    let entry = parsed
+        .entry
+        .context("selected rollout has no readable identity")?;
+    ensure!(
+        entry_matches_scope(&entry, scope),
+        "selected rollout is outside the active project"
+    );
+    Ok(())
 }
 
 fn path_prefix_matches(candidate: &str, scope: &str) -> bool {

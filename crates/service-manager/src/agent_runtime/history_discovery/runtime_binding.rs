@@ -13,10 +13,7 @@ use alan_ap::ErrorCode;
 use anyhow::Result;
 use serde::Deserialize;
 
-use super::{
-    HistoryDiscoveryService, HistoryProjectScope, current_rollout_id_from_state,
-    fingerprint_project_boundary, path_prefix_matches,
-};
+use super::{HistoryDiscoveryService, HistoryProjectScope, current_rollout_id_from_state};
 use crate::agent_runtime::root_recovery::RootRolloutState;
 
 /// Action requested for the next Root Agent launch after `/agent/history/ctl`.
@@ -60,49 +57,25 @@ impl crate::agent_runtime::AgentRuntimeService {
             .await;
     }
 
-    pub(in crate::agent_runtime) async fn resolve_active_project_scope(
+    pub(in crate::agent_runtime) fn resolve_active_project_scope(
         &self,
         pid: Option<u64>,
         fallback_cwd: &Path,
         binding: Option<&str>,
     ) -> HistoryProjectScope {
-        let mut scope = HistoryProjectScope::from_cwd(Some(&fallback_cwd.to_string_lossy()));
+        let scope = HistoryProjectScope::from_cwd(Some(&fallback_cwd.to_string_lossy()));
         if let Some(key) = binding {
             return scope.bound(key);
         }
-        let Some(pid) = pid else {
+        let Some((id, label)) = pid
+            .zip(scope.project_cwd.as_deref())
+            .and_then(|(pid, cwd)| self.host_mount.history_projection(pid, Path::new(cwd)))
+        else {
             return scope;
         };
-        let shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(
-            self.host_mount.file_server_for_process(pid),
-        ));
-        let Ok(grant_ids) = shell.ls("/grants").await else {
-            return scope;
-        };
-        for grant_id in grant_ids {
-            let Some(grant) = self.host_mount.grant_record(&grant_id) else {
-                continue;
-            };
-            if !grant.active {
-                continue;
-            }
-            if scope
-                .project_cwd
-                .as_deref()
-                .is_some_and(|cwd| path_prefix_matches(cwd, &grant.namespace_path))
-                || grant_id == grant.id
-            {
-                let fp = fingerprint_project_boundary(&format!(
-                    "{}:{}",
-                    grant.label, grant.namespace_path
-                ));
-                scope = scope
-                    .with_fingerprint(Some(fp))
-                    .with_label(Some(grant.label));
-                break;
-            }
-        }
         scope
+            .with_fingerprint(Some(format!("grant-{id}")))
+            .with_label(Some(label))
     }
 
     pub(in crate::agent_runtime) async fn current_history_context(
@@ -135,9 +108,7 @@ impl crate::agent_runtime::AgentRuntimeService {
             .active_root_pid
             .lock()
             .expect("active root pid mutex poisoned");
-        let scope = self
-            .resolve_active_project_scope(root_pid, &cwd, binding.as_deref())
-            .await;
+        let scope = self.resolve_active_project_scope(root_pid, &cwd, binding.as_deref());
         let current_id = {
             let state = self
                 .current_root_rollout
@@ -165,17 +136,15 @@ impl crate::agent_runtime::AgentRuntimeService {
             .active_root_pid
             .lock()
             .expect("active root pid mutex poisoned");
-        let scope = self
-            .resolve_active_project_scope(
-                active_pid,
-                &template.process.namespace_cwd,
-                template
-                    .process
-                    .project_startup_context
-                    .as_ref()
-                    .map(|c| c.store.project_key.as_str()),
-            )
-            .await;
+        let scope = self.resolve_active_project_scope(
+            active_pid,
+            &template.process.namespace_cwd,
+            template
+                .process
+                .project_startup_context
+                .as_ref()
+                .map(|c| c.store.project_key.as_str()),
+        );
 
         let mut current = self
             .current_root_rollout
