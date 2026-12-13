@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, oneshot};
 
@@ -255,19 +255,40 @@ impl McpTransport for StdioMcpTransport {
     }
 }
 
+// Bound the allocation even when a peer never sends a newline.
+async fn read_frame(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    max: usize,
+) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
+    if reader.take((max + 2) as u64).read_line(&mut line).await? == 0 {
+        return Ok(None);
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    if line.len() > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "MCP stdio response exceeded maximum frame size",
+        ));
+    }
+    Ok(Some(line))
+}
+
 async fn read_stdout_responses(
     server_id: String,
     stdout: ChildStdout,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = BufReader::new(stdout);
     let reason = loop {
-        match lines.next_line().await {
+        match read_frame(&mut lines, MAX_LINE_BYTES).await {
             Ok(Some(line)) => {
-                if line.len() > MAX_LINE_BYTES {
-                    break "MCP stdio response exceeded maximum frame size".to_string();
-                }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -314,8 +335,8 @@ async fn read_stdout_responses(
 }
 
 async fn drain_stderr(stderr: ChildStderr, sink: Arc<Mutex<VecDeque<String>>>) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut lines = BufReader::new(stderr);
+    while let Ok(Some(line)) = read_frame(&mut lines, MAX_LINE_BYTES).await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -337,5 +358,19 @@ fn format_stderr_suffix(stderr: &str) -> String {
         String::new()
     } else {
         format!(" (stderr: {})", stderr.trim())
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    #[tokio::test]
+    async fn bounds_unterminated_lines_before_buffering_the_whole_frame() {
+        let mut bytes = &b"abc\r\n1234567890"[..];
+        assert_eq!(
+            super::read_frame(&mut bytes, 3).await.unwrap().as_deref(),
+            Some("abc")
+        );
+        assert!(super::read_frame(&mut bytes, 3).await.is_err());
+        assert_eq!(bytes, b"67890");
     }
 }

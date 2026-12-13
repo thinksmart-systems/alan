@@ -104,14 +104,22 @@ fn default_input_schema() -> Value {
     serde_json::json!({ "type": "object", "properties": {} })
 }
 
-/// Paginated `tools/list` response.
-#[derive(Debug, Clone, Deserialize)]
+/// Untrusted metadata. The URI is an opaque key at this server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ListToolsResult {
-    #[serde(default)]
-    pub tools: Vec<McpRemoteToolDefinition>,
-    #[serde(default)]
-    pub next_cursor: Option<String>,
+pub struct McpResource {
+    pub uri: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub mime_type: Option<String>,
+    pub size: Option<u64>,
+}
+
+/// Exactly one resource. Decode binary payloads at the consuming boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub enum McpResourceBody {
+    Text(String),
+    Base64(String),
 }
 
 /// Parameters for MCP `tools/call`.
