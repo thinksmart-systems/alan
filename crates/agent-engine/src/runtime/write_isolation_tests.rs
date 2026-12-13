@@ -168,6 +168,22 @@ fn resolve_effective_write_mode_tiers_and_escalates_on_contention() {
     );
 }
 
+#[test]
+fn git_handoff_never_reads_stdin_for_a_file_named_dash() {
+    let source = TempDir::new().unwrap();
+    let host = TempDir::new().unwrap();
+    init_test_git_repo(source.path());
+    init_test_git_repo(host.path());
+    let payload = b"literal dash";
+    fs::write(source.path().join("-"), payload).unwrap();
+    assert!(git_patch::Patch::capture(source.path(), "HEAD").is_err());
+    run_git(source.path(), &["add", "--", "-"]).unwrap();
+    let patch = git_patch::Patch::capture(source.path(), "HEAD").unwrap();
+    assert_eq!(patch.paths, ["-"]);
+    patch.apply(host.path()).unwrap();
+    assert_eq!(fs::read(host.path().join("-")).unwrap(), payload);
+}
+
 #[tokio::test]
 async fn git_worktree_isolation_port_narrows_grant_checks_3way_conflicts_and_syncs_cleanly() {
     let temp = TempDir::new().unwrap();

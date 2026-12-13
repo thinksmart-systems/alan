@@ -38,6 +38,15 @@ impl Patch {
             .output()?;
         ensure!(new.status.success(), "cannot list new files");
         for path in std::str::from_utf8(&new.stdout)?.split_terminator('\0') {
+            // In --no-index mode a bare "-" reads stdin even after "--".
+            // A directory (including an embedded repo) would recursively
+            // capture names outside the selected untracked file list.
+            ensure!(path != "-", "stage the file named '-' before preview");
+            let kind = std::fs::symlink_metadata(tree.join(path))?.file_type();
+            ensure!(
+                kind.is_file() || kind.is_symlink(),
+                "unsupported untracked entry"
+            );
             let added = diff()
                 .args(["--no-index", "--", "/dev/null", path])
                 .output()?;
