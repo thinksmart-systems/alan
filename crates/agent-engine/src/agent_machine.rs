@@ -267,11 +267,15 @@ impl AgentMachine {
         &mut self,
         parts: Vec<crate::tape::ContentPart>,
         count_as_turn: bool,
+        input_intent: Option<alan_agent_protocol::InputIntent>,
     ) {
         if count_as_turn {
             self.user_turn_ordinal = self.user_turn_ordinal.saturating_add(1);
         }
-        let message = Message::User { parts };
+        let message = Message::User {
+            parts,
+            input_intent,
+        };
         self.tape.push(message.clone());
 
         // Record to persistence if available (enqueue to recorder writer queue)
@@ -284,12 +288,21 @@ impl AgentMachine {
 
     /// Add a user message with rich content parts to the machine
     pub fn add_user_message_parts(&mut self, parts: Vec<crate::tape::ContentPart>) {
-        self.add_user_message_parts_internal(parts, true);
+        self.add_user_message_parts_internal(parts, true, None);
+    }
+
+    /// Retain explicit command provenance across rollout and checkpoint recovery.
+    pub(crate) fn add_command_message(&mut self, parts: Vec<crate::tape::ContentPart>) {
+        self.add_user_message_parts_internal(
+            parts,
+            true,
+            Some(alan_agent_protocol::InputIntent::Command),
+        );
     }
 
     /// Add a synthetic user control message without incrementing turn ordinal.
     pub fn add_user_control_message_parts(&mut self, parts: Vec<crate::tape::ContentPart>) {
-        self.add_user_message_parts_internal(parts, false);
+        self.add_user_message_parts_internal(parts, false, None);
     }
 
     /// Add an assistant message to the machine

@@ -48,8 +48,12 @@ impl NamespaceTapeWriter {
         related_submission_ids: &[String],
     ) -> Result<()> {
         let bytes = tape_record_bytes(role, content, submission_id, related_submission_ids, None)?;
+        self.append_bytes(&bytes).await
+    }
+
+    async fn append_bytes(&self, bytes: &[u8]) -> Result<()> {
         self.client
-            .write_at(self.guard.fid(), 0, &bytes)
+            .write_at(self.guard.fid(), 0, bytes)
             .await
             .context("append tape record")?;
         Ok(())
@@ -63,11 +67,7 @@ impl NamespaceTapeWriter {
         intent: alan_agent_protocol::InputIntent,
     ) -> Result<()> {
         let bytes = tape_record_bytes("user", content, Some(submission_id), &[], Some(intent))?;
-        self.client
-            .write_at(self.guard.fid(), 0, &bytes)
-            .await
-            .context("append input tape record")?;
-        Ok(())
+        self.append_bytes(&bytes).await
     }
 
     pub async fn finish(self) -> Result<()> {
@@ -159,7 +159,12 @@ impl super::NamespaceAgentFiles {
             };
             let content = message.non_thinking_text_content();
             if !content.trim().is_empty() {
-                writer.append_record(role, &content, None, &[]).await?;
+                let intent = match message {
+                    crate::tape::Message::User { input_intent, .. } => *input_intent,
+                    _ => None,
+                };
+                let bytes = tape_record_bytes(role, &content, None, &[], intent)?;
+                writer.append_bytes(&bytes).await?;
             }
         }
         writer.finish().await
