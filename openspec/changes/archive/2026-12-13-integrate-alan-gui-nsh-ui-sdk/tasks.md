@@ -3,7 +3,7 @@
 > **ADR-0068 scope** · This change owns semantic controls and viewport isolation.
 > The original workbench milestones below record earlier designs. The current delta
 > supersedes conflicting layout, version and execution assumptions. Checked tasks
-> alone do not establish delivery. Complete the open reconciliation before archive.
+> alone do not establish delivery. See [verification](verification.md) for the merged work and its limits.
 
 ## Phase 1: `agent_bridge` + `control_ipc` (`AgentRegistry`, Dual-Tier IPC & Guardrails)
 
@@ -26,11 +26,13 @@
 - [x] 3.1 Add `AgentCoreHarness` headless test suites in `apps/alan-gui/` exercising `assert_parts_parity`, `assert_off_page_auto_reveal` (closing/opening `Settings`, `Palette`, `Mount Picker`, `Project Bay`, `Inspector`), `assert_confirm_token_guardrail`, `assert_ipc_socket_contract`, `RovingFocus` navigation, and `AgentLayerStack` LIFO `Esc` cascade.
 - [x] 3.2 Run live `nsh-agent-mcp` stdio end-to-end verification against an isolated `Alan.app` (`ALAN_GUI_CONTROL_SOCKET` + `ALAN_GUI_VIEWPORT_SOCKET`), testing `nsh_ping`, `nsh_snapshot`, `nsh_query`, `nsh_act` two-phase `confirmToken` flows, `alan.session.focus` → `alan mcp-serve --attach` / `alan rpc --attach` handoff (`ADR-0066`), and Channel B denial of Yield/Posture/Mount/Submit attempts.
 - [x] 3.3 Run full repository quality gates (`cargo fmt --check`, `cargo check --offline --locked`, `cargo test --offline --locked`, `cargo clippy --offline --all-targets -- -D warnings`, `CARGO_NET_OFFLINE=true nsh check`, `openspec validate --changes --strict`, `./scripts/check-openspec-current-surfaces.sh`, `./scripts/check-rust-source-size.sh`, `./scripts/check-rust-architecture.sh`, `./scripts/check-host-source-boundaries.sh`) and capture native macOS visual screenshots across `Field Silver`, `Field Black`, `Swiss Light`, and `Swiss Dark` (`Top` + `Side` rack, closed + open bay) confirming zero visual regression.
-- [ ] 3.4 Complete PR review, CI checks, and merge; then sync `openspec/changes/integrate-alan-gui-nsh-ui-sdk/specs/alan-gui-nsh-ui-sdk/spec.md` into `openspec/specs/` and archive under `openspec/changes/archive/YYYY-MM-DD-integrate-alan-gui-nsh-ui-sdk/`.
+- [x] 3.4 Complete PR review, CI checks, and merge; then sync `openspec/changes/integrate-alan-gui-nsh-ui-sdk/specs/alan-gui-nsh-ui-sdk/spec.md` into `openspec/specs/` and archive under `openspec/changes/archive/YYYY-MM-DD-integrate-alan-gui-nsh-ui-sdk/`.
 
 
 ## ADR-0068 reconciliation
 
-- [ ] 8.1 Implement the remaining semantic controls and viewport isolation delta against the continuous desktop.
-- [ ] 8.2 Test off-page and visible targets, stale confirmations, focus changes and denials through both sockets.
-- [ ] 8.3 Verify CI and review on the final commit. After implementation merges, sync only verified requirements and archive.
+See [verification](verification.md) for the exercised paths, fixtures and limits.
+
+- [x] 8.1 Implement the remaining semantic controls and viewport isolation delta against the continuous desktop.
+- [x] 8.2 Test off-page and visible targets, stale confirmations, focus changes and denials through both sockets.
+- [x] 8.3 Verify CI and review on the final commit. After implementation merges, sync only verified requirements and archive.

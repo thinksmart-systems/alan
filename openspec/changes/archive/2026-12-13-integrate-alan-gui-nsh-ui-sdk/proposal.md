@@ -3,7 +3,17 @@
 > **ADR-0068 scope** · This change owns semantic controls and viewport isolation.
 > The original workbench milestones below record earlier designs. The current delta
 > supersedes conflicting layout, version and execution assumptions. Checked tasks
-> alone do not establish delivery. Complete the open reconciliation before archive.
+> alone do not establish delivery. See [verification](verification.md) for the merged work and its limits.
+
+## Current desktop contract
+
+The standalone GUI uses the `nsh-ui-sdk` facade. Its lockfile resolves SDK
+0.11.0, agent and behavior crates 0.10.0, and NSH core 0.9.0. The dependency
+and layout descriptions in the original migration below are historical.
+Use the [current requirements](specs/alan-gui-nsh-ui-sdk/spec.md) for focus,
+confirmation and viewport capabilities. The continuous desktop removed rack
+orientation and pinning. Namespace reveal selects a matching loaded page.
+See [verification](verification.md) for exercised paths and remaining limits.
 
 ## Why
 

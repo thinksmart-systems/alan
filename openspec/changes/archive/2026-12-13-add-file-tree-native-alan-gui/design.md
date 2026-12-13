@@ -3,7 +3,7 @@
 > **ADR-0068 scope** · This change owns Host lifecycle, attachment and explicit client writes.
 > The original workbench milestones below record earlier designs. The current delta
 > supersedes conflicting layout, version and execution assumptions. Checked tasks
-> alone do not establish delivery. Complete the open reconciliation before archive.
+> alone do not establish delivery. See [verification](verification.md) for the merged work and its limits.
 
 **Status**: App-first HITE workbench in active delivery (`apps/alan-gui/` v0.2): live attachment over `aP`, isolated per-project `alan host serve --cwd <dir>` lifecycle hosting (via the bundled `alan` CLI binary so `alan-os-host` stays out of `apps/alan-gui`'s Cargo graph), tactile Macintosh material/acoustics + continuity motion, and phased `Namespace` / `Tape` / `Graph` + `Settings & Extensions` surfaces (see `tasks.md`). It is distinct from the retired Alan for macOS terminal host.
 

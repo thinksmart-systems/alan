@@ -3,7 +3,7 @@
 > **ADR-0068 scope** · This change owns Host lifecycle, attachment and explicit client writes.
 > The original workbench milestones below record earlier designs. The current delta
 > supersedes conflicting layout, version and execution assumptions. Checked tasks
-> alone do not establish delivery. Complete the open reconciliation before archive.
+> alone do not establish delivery. See [verification](verification.md) for the merged work and its limits.
 
 ## 1. Phase 0 — OpenSpec Design & Offline `nsh 0.8.0` Static Preview (`apps/alan-gui/`)
 - [x] 1.1 Read `docs/adr/0064-file-tree-native-alan-gui-direction.md`, M3 (`apps/m3-nsh/`), Slowpage (`spikes/shell/`), and installed `nsh 0.8.0 (9a8afff)` CLI templates.
@@ -24,6 +24,8 @@
 
 ## ADR-0068 reconciliation
 
-- [ ] 8.1 Implement the remaining Host lifecycle, attachment and explicit client writes delta against the continuous desktop.
-- [ ] 8.2 Exercise hidden windows, same-PID boots, missing peers, external tty and failed Host shutdown through the native app.
-- [ ] 8.3 Verify CI and review on the final commit. After implementation merges, sync only verified requirements and archive.
+See [verification](verification.md) for the exercised paths, fixtures and limits.
+
+- [x] 8.1 Implement the remaining Host lifecycle, attachment and explicit client writes delta against the continuous desktop.
+- [x] 8.2 Exercise hidden windows, same-PID boots, missing peers, external tty and failed Host shutdown through the native app.
+- [x] 8.3 Verify CI and review on the final commit. After implementation merges, sync only verified requirements and archive.

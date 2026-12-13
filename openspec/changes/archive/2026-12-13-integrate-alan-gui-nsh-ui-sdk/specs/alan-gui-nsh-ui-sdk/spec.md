@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the `nsh-ui-sdk v0.9.0` semantic automation, dual-tier IPC capability surface (`control.sock` + `app.json` and allowlisted `viewport.sock`), `ADR-0066` `alan.session.focus` discovery, and Headless Parts / Behaviors integration contract for `Alan.app` (`apps/alan-gui/`).
+Defines the `nsh-ui-sdk` semantic automation, dual-tier IPC capability surface (`control.sock` + `app.json` and allowlisted `viewport.sock`), `ADR-0066` `alan.session.focus` discovery, and Headless Parts / Behaviors integration contract for `Alan.app` (`apps/alan-gui/`).
 
 ## ADDED Requirements
 
@@ -19,7 +19,7 @@ Defines the `nsh-ui-sdk v0.9.0` semantic automation, dual-tier IPC capability su
 - **THEN** `Alan.app` routes the operation strictly through its existing `aP` `AgentActorView::Client` and Host Command Plane handlers (`worker::Intent`, `host_runner`, `cli_bridge`) without introducing a side-channel kernel RPC
 
 ### Requirement: Single AgentRegistry serves Channel A control.sock with app.json discovery and fail-closed guardrails
-`Alan.app` SHALL initialize a single root `nsh-ui-sdk v0.9.0` `AgentRegistry` (`use_agent_root()`) and expose Channel A (`control.sock` + `app.json`) with `0o600` permissions, same-UID verification, owner and live-PID verification, exit cleanup, `ALAN_GUI_CONTROL_IPC=0` opt-out, two-phase `confirmToken` enforcement, and secret redaction.
+`Alan.app` SHALL initialize a single root `nsh-ui-sdk` `AgentRegistry` (`use_agent_root()`) and expose Channel A (`control.sock` + `app.json`) with `0o600` permissions, same-UID verification, owner and live-PID verification, exit cleanup, `ALAN_GUI_CONTROL_IPC=0` opt-out, two-phase `confirmToken` enforcement, and secret redaction.
 
 #### Scenario: Channel A binds control.sock and writes owner-verified app.json unless opted out
 - **WHEN** `Alan.app` starts with `ALAN_GUI_CONTROL_IPC` unset or enabled versus `ALAN_GUI_CONTROL_IPC=0`
@@ -57,7 +57,7 @@ Defines the `nsh-ui-sdk v0.9.0` semantic automation, dual-tier IPC capability su
 - **AND** never forward raw runtime text, replay an existing notice on attach or focus change, or attribute successful file restoration to the hint
 
 ### Requirement: Incremental Headless Parts and Behaviors migration preserves keyboard and overlay behavior
-`Alan.app` SHALL adopt `nsh-ui-sdk v0.9.0` Headless Parts (`use_*_parts`), `use_revealed_scope_unit`, `AgentLayerStack`, and `RovingFocus` in owning view modules without regressing keyboard, overlay or agent-discovery behavior. Visual presentation (design system, navigator layout, appearance modes) is owned by `polish-alan-gui-pro-workbench`, which supersedes the earlier `Field` / `Swiss` and `hardware.rs` parity clause.
+`Alan.app` SHALL adopt `nsh-ui-sdk` Headless Parts (`use_*_parts`), `use_revealed_scope_unit`, `AgentLayerStack`, and `RovingFocus` in owning view modules without regressing keyboard, overlay or agent-discovery behavior. Visual presentation (design system, navigator layout, appearance modes) is owned by `polish-alan-gui-pro-workbench`, which supersedes the earlier `Field` / `Swiss` and `hardware.rs` parity clause.
 
 #### Scenario: Closed overlays remain offPage-discoverable and auto-reveal on act
 - **WHEN** `Settings`, `Command Palette`, `Host Mount Picker`, the collapsed project agent list, or `Right Inspector` is closed and an `nsh-agent/0.3` caller snapshots with `includeOffPage: true` or acts on a nested child control

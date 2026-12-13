@@ -1,0 +1,84 @@
+# alan-gui-workbench-ux Specification
+
+## Purpose
+
+Covers scoped work, keyboard input and evidence on the continuous desktop.
+
+## Requirements
+
+### Requirement: Lazy project entry and explicit attachment
+A project selection SHALL make the project Root accessible without a Wake step. A first submission MAY launch its Host. A terminal remains externally owned.
+
+#### Scenario: More than one instance is available
+- **WHEN** the user selects a project with multiple live instances
+- **THEN** preserve explicit binding or disambiguate by boot, never silently choose the first directory match
+- **AND** keep ephemeral Quick Chat separate from the persistent project Ledger
+
+### Requirement: Global Needs You Yield bar separates blocking decisions from Inbox
+`Alan.app` SHALL render a global blocking `Needs You` Yield bar in system chrome for cross-project human approvals and escalations, keeping non-blocking Cron Inbox digests out of the blocking bar.
+
+#### Scenario: Yield bar cycles across projects and supports inline triage
+- **WHEN** one or more attached projects have pending human approval or Yield requests
+- **THEN** the Yield bar shows `[1/N]` cycling controls (`⌘J`), inline `Approve` and `Deny` actions, expandable inline `Inspect`, and `Jump ↗` to focus the requesting project and Process
+
+#### Scenario: Cron Inbox digests remain non-blocking in project navigation
+- **WHEN** an autonomous Cron run produces an informational digest without requiring human intervention
+- **THEN** the digest increments the quiet unread indicator on the navigator project row and surfaces in the Root Inbox summary and the Inspector `Context` tab without triggering the blocking `Needs You` bar
+
+### Requirement: Stage presents Chat, Tape checkpoints, Changes diff, and Handoff Receipts
+Center Stage SHALL render clean `Chat` narrative with collapsed read-only `Action Summary` disclosures, Inline Live Process Receipt Cards, structured Handoff Receipt Cards, per-Checkpoint `Tape` rollback without a `Graph` view (Checkpoint Fork deferred pending runtime support), full-width `Changes` (`⌘D`), and exact external handoff.
+
+#### Scenario: Chat displays clean narrative, collapsed Action Summary, and live Process Receipts
+- **WHEN** Root delegates work to child Agent Processes during a turn
+- **THEN** `Chat` renders clean narrative with read-only `Action Summary` blocks collapsed by default and Inline Live Process Receipt Cards that dive directly into `/agent/<pid>` on click
+
+#### Scenario: Structured Handoff Receipt surfaces verdict, proofs, telemetry, and discreet actions
+- **WHEN** Root or a Workstream completes a task
+- **THEN** Stage renders a Handoff Receipt Card containing a 1-line verdict, honest Proof Chips derived from observed checks, a topology-agnostic Delivery Anchor, a tabular Machine Telemetry strip (elapsed, tokens, cache, cost, turns, tools, isolation backing, and expandable commands), and quiet `Diff`, `Rewind context` and `Open ↗` actions where supported
+
+#### Scenario: Tape Checkpoints support click-to-rollback without a Graph view
+- **WHEN** the user switches to `Tape` (`⌘T`)
+- **THEN** each eligible checkpoint offers context rewind against the selected boot, Process and Tape revision. A stale selection or unsupported conditional rollback leaves the Tape untouched. Fork requires a supported recovery contract. There is no separate `Graph` mode
+
+#### Scenario: Diff switches Stage to full-width Changes view and Esc returns
+- **WHEN** the user triggers `Diff` or presses `⌘D`
+- **THEN** Stage switches to a full-width `Changes` diff view, and pressing `Esc` returns cleanly to `Chat`
+
+#### Scenario: Discreet external handoff targets the exact Agent Process
+- **WHEN** the user invokes `Terminal ↗` or `Editor / Finder ↗`
+- **THEN** `Terminal ↗` targets `alan attach` with the selected runtime, boot and concrete `/agent/<pid>` and `Editor / Finder ↗` opens the focused workspace without embedding a PTY or code editor
+
+### Requirement: Receipts preserve delivery provenance
+
+The desktop SHALL separate turn completion, selected candidate, verified work and applied delivery. It SHALL use domain evidence for the actual target and revision.
+
+#### Scenario: Selected A conflicts while B passed
+- **WHEN** branches expose independent checks and BranchFS delivery states
+- **THEN** show only A's checks on A and distinguish prepared, applying, applied, conflict, recovery_required and unknown
+- **AND** label usage by turn or session, distinguish effective isolation from mount access and never infer success from base or missing data
+
+#### Scenario: Command completion has limited scope
+- **WHEN** a local command, failed action or recovered action appears on the Tape
+- **THEN** preserve its actual outcome and distinguish it from a check for the selected branch
+- **AND** never award proof from a display title, earlier submission or successful input admission alone
+
+#### Scenario: Inspect interrupted work
+- **WHEN** a retained workspace needs recovery
+- **THEN** inspection preserves its evidence without retrying or deleting it
+- **AND** any sync requires explicit authorization for the fixed change and fresh conflict checks, independently of conversational rollback
+
+### Requirement: Keyboard-first Composer and zero-confirmation Mount Chips govern input and mounts
+The Composer SHALL distinguish Idle and Running keyboard semantics (`Enter`, `!` `CMD` badge, `@`, `/`, `⌘Enter`/`Steer`, `Stop (Esc)`) and create `RO`-default, toggleable Mount Chips directly from `⌘⇧M` (`mod+shift+m`), `/mount`, or folder drag-and-drop without secondary confirmation dialogs.
+
+#### Scenario: Idle Composer supports Enter, CMD badge, file mentions, and slash commands
+- **WHEN** the focused Agent Process is idle and the user interacts with the Composer
+- **THEN** `Enter` submits the prompt, typing `!` activates a visible `CMD` badge for governed command execution, `@` opens project file/context completion, and `/` opens slash command completion
+
+#### Scenario: Running Composer separates queuing, mid-flight steering, and Stop
+- **WHEN** the focused Agent Process is actively running
+- **THEN** `Enter` queues the next prompt, `⌘Enter` or `Steer` injects mid-flight steering, and a tactile `Stop (Esc)` control cancels the active turn
+
+#### Scenario: Fuzzy mount picker and drag-and-drop create toggleable Mount Chips without confirmation
+- **WHEN** the user selects a directory via `⌘⇧M` or `/mount` fuzzy picker, or drags a folder onto the Composer
+- **THEN** a Mount Chip appears immediately above the input with `RO` selected by default and zero second confirmation modal
+- **AND** clicking the chip or pressing `Tab` toggles its access mode between `RO` and `RW` prior to Host Mount Service grant issuance

@@ -34,11 +34,11 @@ Center Stage SHALL render clean `Chat` narrative with collapsed read-only `Actio
 
 #### Scenario: Structured Handoff Receipt surfaces verdict, proofs, telemetry, and discreet actions
 - **WHEN** Root or a Workstream completes a task
-- **THEN** Stage renders a Handoff Receipt Card containing a 1-line verdict, honest Proof Chips derived from observed checks, a topology-agnostic Delivery Anchor, a tabular Machine Telemetry strip (elapsed, tokens, cache, cost, turns, tools, isolation backing, and expandable commands), and quiet `Diff`, `Rollback`, and `Open ↗` actions
+- **THEN** Stage renders a Handoff Receipt Card containing a 1-line verdict, honest Proof Chips derived from observed checks, a topology-agnostic Delivery Anchor, a tabular Machine Telemetry strip (elapsed, tokens, cache, cost, turns, tools, isolation backing, and expandable commands), and quiet `Diff`, `Rewind context` and `Open ↗` actions where supported
 
 #### Scenario: Tape Checkpoints support click-to-rollback without a Graph view
 - **WHEN** the user switches to `Tape` (`⌘T`)
-- **THEN** each Checkpoint offers click-to-rollback actions targeting that checkpoint turn, Fork requires a supported recovery contract, and no separate `Graph` mode is presented
+- **THEN** each eligible checkpoint offers context rewind against the selected boot, Process and Tape revision. A stale selection or unsupported conditional rollback leaves the Tape untouched. Fork requires a supported recovery contract. There is no separate `Graph` mode
 
 #### Scenario: Diff switches Stage to full-width Changes view and Esc returns
 - **WHEN** the user triggers `Diff` or presses `⌘D`
@@ -46,7 +46,7 @@ Center Stage SHALL render clean `Chat` narrative with collapsed read-only `Actio
 
 #### Scenario: Discreet external handoff targets the exact Agent Process
 - **WHEN** the user invokes `Terminal ↗` or `Editor / Finder ↗`
-- **THEN** `Terminal ↗` targets `alan attach` at the active `/agent/root` or `/agent/<pid>` endpoint and `Editor / Finder ↗` opens the focused workspace without embedding a PTY or code editor
+- **THEN** `Terminal ↗` targets `alan attach` with the selected runtime, boot and concrete `/agent/<pid>` and `Editor / Finder ↗` opens the focused workspace without embedding a PTY or code editor
 
 ### Requirement: Receipts preserve delivery provenance
 
@@ -56,6 +56,11 @@ The desktop SHALL separate turn completion, selected candidate, verified work an
 - **WHEN** branches expose independent checks and BranchFS delivery states
 - **THEN** show only A's checks on A and distinguish prepared, applying, applied, conflict, recovery_required and unknown
 - **AND** label usage by turn or session, distinguish effective isolation from mount access and never infer success from base or missing data
+
+#### Scenario: Command completion has limited scope
+- **WHEN** a local command, failed action or recovered action appears on the Tape
+- **THEN** preserve its actual outcome and distinguish it from a check for the selected branch
+- **AND** never award proof from a display title, earlier submission or successful input admission alone
 
 #### Scenario: Inspect interrupted work
 - **WHEN** a retained workspace needs recovery

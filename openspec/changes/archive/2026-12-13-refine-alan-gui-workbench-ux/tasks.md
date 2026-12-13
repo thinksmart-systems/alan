@@ -3,7 +3,7 @@
 > **ADR-0068 scope** · This change owns work presentation, evidence and scoped input.
 > The original workbench milestones below record earlier designs. The current delta
 > supersedes conflicting layout, version and execution assumptions. Checked tasks
-> alone do not establish delivery. Complete the open reconciliation before archive.
+> alone do not establish delivery. See the [verification record](verification.md).
 
 ## 1. Root-First Zero-Wake Lifecycle & State Model (`apps/alan-gui/`)
 
@@ -27,7 +27,7 @@
 ## 4. Mechanism-First Isolation (`CoW`) & Topology-Adaptive Delivery
 
 - [x] 4.1 Replace Git-centric `Worktree` UI labels and manual `Apply Back` controls (`canvas.rs`, `cli_bridge.rs`, `model.rs`) with `Read-Only`, `Shared`, and `Isolated (CoW)`, backed by native APFS `clonefile(2)` (macOS) / `FICLONE` (Linux) with deterministic fallback to `git worktree` only when CoW is unavailable, surfacing the actual resolved backing in Machine Telemetry. Verify with unit and integration tests covering CoW selection, deterministic fallback, and telemetry reporting.
-- [ ] 4.2 Reconcile topology-specific receipts with explicit sync, evidence, interruption and recovery in the current delta.
+- [x] 4.2 Reconcile topology-specific receipts with explicit sync, evidence, interruption and recovery in the current delta.
 
 ## 5. Keyboard-First Composer & Zero-Confirmation Host Mount Chips
 
@@ -56,6 +56,8 @@
 
 ## ADR-0068 reconciliation
 
-- [ ] 8.1 Implement the remaining work presentation, evidence and scoped input delta against the continuous desktop.
-- [ ] 8.2 Verify an idle Root with a busy child, command provenance after recovery and conflicting candidates with disjoint checks.
-- [ ] 8.3 Verify CI and review on the final commit. After implementation merges, sync only verified requirements and archive.
+See [verification](verification.md) for the exercised paths, fixtures and limits.
+
+- [x] 8.1 Implement the remaining work presentation, evidence and scoped input delta against the continuous desktop.
+- [x] 8.2 Verify an idle Root with a busy child, command provenance after recovery and conflicting candidates with disjoint checks.
+- [x] 8.3 Verify CI and review on the final commit. After implementation merges, sync only verified requirements and archive.

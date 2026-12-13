@@ -3,11 +3,11 @@
 > **ADR-0068 scope** · This change owns Host lifecycle, attachment and explicit client writes.
 > The original workbench milestones below record earlier designs. The current delta
 > supersedes conflicting layout, version and execution assumptions. Checked tasks
-> alone do not establish delivery. Complete the open reconciliation before archive.
+> alone do not establish delivery. See [verification](verification.md) for the merged work and its limits.
 
 ## Why
 
-[ADR-0064](../../../docs/adr/0064-file-tree-native-alan-gui-direction.md) defines `Alan.app` as a File-Tree-Native macOS HITE workbench on `nsh` over `aP`, keeping terminal workflows first-class without private databases, embedded PTYs, or ambient background daemons. Before wiring live host integration (`EmbeddedAlan`, `AgentActorView::Client`, `alan attach`), the team needs one owning OpenSpec change capturing the desktop architecture, `aP` state-bridge protocol, `nsh 0.8.0` pure-Rust toolchain rationale (informed by M3 and Slowpage), and a verified fixture-only UI preview package (`apps/alan-gui/`).
+[ADR-0064](../../../../docs/adr/0064-file-tree-native-alan-gui-direction.md) defines `Alan.app` as a File-Tree-Native macOS HITE workbench on `nsh` over `aP`, keeping terminal workflows first-class without private databases, embedded PTYs, or ambient background daemons. Before wiring live host integration (`EmbeddedAlan`, `AgentActorView::Client`, `alan attach`), the team needs one owning OpenSpec change capturing the desktop architecture, `aP` state-bridge protocol, `nsh 0.8.0` pure-Rust toolchain rationale (informed by M3 and Slowpage), and a verified fixture-only UI preview package (`apps/alan-gui/`).
 
 ## What Changes
 
