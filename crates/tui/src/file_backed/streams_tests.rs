@@ -372,8 +372,9 @@ async fn focus_and_root_switch_over_agent_pids_preserves_coherent_scrollback_wit
     );
 
     let child_pid = shell.spawn(spec).await.unwrap();
+    let child_files = Arc::new(AgentFs::new());
     agent_root
-        .bind_process(child_pid.clone(), Arc::new(AgentFs::new()))
+        .bind_process(child_pid.clone(), child_files.clone())
         .await;
 
     let root_agent = format!("/agent/{root_pid}");
@@ -403,6 +404,104 @@ async fn focus_and_root_switch_over_agent_pids_preserves_coherent_scrollback_wit
     let mut jobs = tokio::task::JoinSet::new();
     let readers = observation_io::Readers::start(shell.clone(), tx.clone(), &mut jobs);
 
+    // An exited target leaves the original watchers and input untouched.
+    assert!(
+        !switch_agent_target(
+            &shell,
+            &mut watchers,
+            &mut app,
+            &mut rx,
+            &mut pending_turns,
+            &tx,
+            &readers,
+            Some("old".into()),
+            "/agent/9999".into(),
+            Some(9999)
+        )
+        .await
+    );
+    assert_eq!(app.agent_path, "/agent/root");
+    assert!(watchers.recovery.is_some());
+    app.composer.set_text("keep here");
+    assert!(
+        !switch_agent_target(
+            &shell,
+            &mut watchers,
+            &mut app,
+            &mut rx,
+            &mut pending_turns,
+            &tx,
+            &readers,
+            Some("worker".into()),
+            child_agent.clone(),
+            Some(child_pid.parse().unwrap())
+        )
+        .await
+    );
+    assert_eq!(app.composer.text(), "keep here");
+    app.composer.set_text("");
+    tx.send(FileBackedEvent::Terminal(crossterm::event::Event::Paste(
+        "original".into(),
+    )))
+    .await
+    .unwrap();
+    assert!(
+        !switch_agent_target(
+            &shell,
+            &mut watchers,
+            &mut app,
+            &mut rx,
+            &mut pending_turns,
+            &tx,
+            &readers,
+            Some("worker".into()),
+            child_agent.clone(),
+            Some(child_pid.parse().unwrap())
+        )
+        .await
+    );
+    assert_eq!(app.agent_path, "/agent/root");
+    assert!(watchers.recovery.is_some());
+    assert!(watchers.pending_terminal_events.iter().any(|e|matches!(e,FileBackedEvent::Terminal(crossterm::event::Event::Paste(s)) if s=="original")));
+    watchers.pending_terminal_events.clear();
+    tx.send(FileBackedEvent::RouteLogLine("keep me".into()))
+        .await
+        .unwrap();
+    // Each unclosed AgentRootFs fid keeps the child's backing alive.
+    let before_staging = Arc::strong_count(&child_files);
+    // The Agent files can still be readable after the resolver's catalog
+    // has become invalid. Do not commit the staged UI on stale evidence.
+    live.mount(
+        "/mnt/work",
+        InProcessTransport::new(Arc::new(MemFs::with_read_only_file(
+            "catalog",
+            b"{}".to_vec(),
+        ))),
+        Access::ReadOnly,
+    );
+    assert!(
+        !switch_agent_target(
+            &shell,
+            &mut watchers,
+            &mut app,
+            &mut rx,
+            &mut pending_turns,
+            &tx,
+            &readers,
+            Some("worker".into()),
+            child_agent.clone(),
+            Some(child_pid.parse().unwrap())
+        )
+        .await
+    );
+    assert_eq!(app.agent_path, "/agent/root");
+    assert!(watchers.recovery.is_some());
+    assert_eq!(
+        Arc::strong_count(&child_files),
+        before_staging,
+        "stale focus retained child stream fids"
+    );
+    live.unmount("/mnt/work");
     // Switch to child stream.
     let switched_to_child = switch_agent_target(
         &shell,
@@ -418,6 +517,12 @@ async fn focus_and_root_switch_over_agent_pids_preserves_coherent_scrollback_wit
     )
     .await;
     assert!(switched_to_child);
+    assert!(
+        watchers
+            .pending_terminal_events
+            .iter()
+            .any(|e| matches!(e,FileBackedEvent::RouteLogLine(s) if s=="keep me"))
+    );
     assert_eq!(app.agent_path, child_agent);
     assert_eq!(app.streams.focused_stream.as_deref(), Some("worker"));
     assert!(app.context_line(80).to_string().contains("focus:worker"));

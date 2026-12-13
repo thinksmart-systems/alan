@@ -408,41 +408,65 @@ async fn resolve_focus_target(
     live_pids: &BTreeMap<String, u64>,
     name: &str,
 ) -> Result<WorkstreamFocusTarget, String> {
-    if let Some(&pid) = live_pids.get(name) {
-        let agent_path = format!("/agent/{pid}");
-        if shell.ls(&agent_path).await.is_ok() {
-            return Ok(WorkstreamFocusTarget {
-                stream_name: name.to_string(),
-                agent_path,
-                pid: Some(pid),
-            });
-        }
-    }
-
     if let Some(handler) = handler {
         match handler(WorkstreamControl::ResolveFocus {
             name: name.to_string(),
         })
         .await
         {
-            Ok(WorkstreamControlResult::FocusResolved(target)) => return Ok(target),
-            Ok(WorkstreamControlResult::FocusUnavailable { message, .. }) => {
-                if let Some(target) = scan_children_for_stream(shell, name).await {
-                    return Ok(target);
-                }
-                return Err(message);
+            Ok(WorkstreamControlResult::FocusResolved(target)) if target.stream_name == name => {
+                return Ok(target);
             }
-            Ok(_) => {}
+            Ok(WorkstreamControlResult::FocusUnavailable { message, .. }) => return Err(message),
+            Ok(_) => return Err("Mismatched Workstream focus response".into()),
             Err(err) => return Err(format!("{err:#}")),
         }
     }
 
+    let owners = super::work_catalog::live_workstream_pids(shell, None)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    if let Some(&pid) = owners.as_ref().unwrap_or(live_pids).get(name) {
+        super::work_catalog::require_live(shell, pid)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        return Ok(WorkstreamFocusTarget {
+            stream_name: name.into(),
+            agent_path: format!("/agent/{pid}"),
+            pid: Some(pid),
+        });
+    }
+    if owners.is_some() {
+        return Err(format!("No unique live Agent for Workstream '{name}'"));
+    }
     if let Some(target) = scan_children_for_stream(shell, name).await {
         return Ok(target);
     }
     Err(format!(
         "stream '{name}' has no live /agent/<pid> process to focus"
     ))
+}
+
+async fn check_target(
+    shell: &alan_shell::Shell,
+    project: Option<&str>,
+    name: &str,
+    target: &WorkstreamFocusTarget,
+) -> anyhow::Result<()> {
+    let Some(pid) = target.pid else {
+        anyhow::bail!("Missing Process identity for '{name}'")
+    };
+    anyhow::ensure!(
+        target.stream_name == name && target.agent_path == format!("/agent/{pid}"),
+        "Mismatched focus target"
+    );
+    if let Some(owners) = super::work_catalog::live_workstream_pids(shell, project).await? {
+        anyhow::ensure!(
+            owners.get(name) == Some(&pid),
+            "Workstream '{name}' changed owner"
+        );
+    }
+    super::work_catalog::require_live(shell, pid).await
 }
 
 async fn scan_children_for_stream(
@@ -585,21 +609,81 @@ pub(in crate::file_backed) async fn switch_agent_target(
     target_agent_path: String,
     target_pid: Option<u64>,
 ) -> bool {
+    // Resolution runs asynchronously. A draft or confirmation opened while
+    // waiting still belongs to the current Agent.
+    if !app.focus_switch_boundary_available()
+        || !app.composer.text().is_empty()
+        || !app.pending_attachments.is_empty()
+    {
+        app.streams.pending_focus_name = None;
+        app.notice = Some(Notice::warning(
+            "Focus unchanged. Finish the current draft or decision first.",
+        ));
+        return false;
+    }
+    let mut next_app = app.clone();
     let prev_key = super::streams::StreamsState::target_key(&app.agent_path);
-    app.streams
+    next_app
+        .streams
         .tape_offsets_by_target
         .insert(prev_key, app.tape_consumed_offset);
-
-    watchers.stop().await;
-    drain_stale_attachment_events(rx, &mut watchers.pending_terminal_events);
-
-    let mut next_app = app.clone();
-    next_app.reset_for_focus_switch(target_name, target_agent_path.clone(), target_pid);
+    next_app.reset_for_focus_switch(target_name.clone(), target_agent_path.clone(), target_pid);
 
     match hydrate_focus_target(shell, &target_agent_path, &mut next_app).await {
         Ok(tails) => {
+            // Ownership may change while the transcript and watchers load.
+            // Retain the original attachment until this last check passes.
+            if let Some(name) = target_name {
+                let project = app
+                    .streams
+                    .overview
+                    .as_ref()
+                    .and_then(|o| o.project_key.as_deref());
+                let target = WorkstreamFocusTarget {
+                    stream_name: name.clone(),
+                    agent_path: target_agent_path.clone(),
+                    pid: target_pid,
+                };
+                if let Err(error) = check_target(shell, project, &name, &target).await {
+                    tails.close().await;
+                    app.streams.pending_focus_name = None;
+                    app.notice = Some(Notice::warning(format!("{error:#}")));
+                    return false;
+                }
+            }
+            // Keep the old tails live until the new target is fully readable.
+            // Input typed during hydration must stay with the original owner.
+            let pending = &mut watchers.pending_terminal_events;
+            for _ in 0..rx.len() {
+                if let Ok(event) = rx.try_recv() {
+                    pending.push_back(event);
+                }
+            }
+            if pending.iter().any(|e| {
+                matches!(
+                    e,
+                    FileBackedEvent::Terminal(
+                        crossterm::event::Event::Key(crossterm::event::KeyEvent {
+                            kind: crossterm::event::KeyEventKind::Press
+                                | crossterm::event::KeyEventKind::Repeat,
+                            ..
+                        }) | crossterm::event::Event::Paste(_)
+                    )
+                )
+            }) {
+                tails.close().await;
+                app.streams.pending_focus_name = None;
+                app.notice = Some(Notice::warning(
+                    "Focus unchanged. New input arrived while switching.",
+                ));
+                return false;
+            }
+            watchers.stop().await;
+            let mut retained = std::mem::take(&mut watchers.pending_terminal_events);
+            drain_stale_attachment_events(rx, &mut retained);
             *app = next_app;
             *watchers = AgentWatchers::start(tails, &target_agent_path, tx.clone());
+            watchers.pending_terminal_events = retained;
             pending_root_agent_turns.clear();
             readers.refresh_all(app);
             true
@@ -674,6 +758,16 @@ pub(in crate::file_backed) async fn handle_focus_target_resolved(
     }
     match result {
         Ok(target) => {
+            let project = app
+                .streams
+                .overview
+                .as_ref()
+                .and_then(|o| o.project_key.as_deref());
+            if let Err(error) = check_target(shell, project, &requested_name, &target).await {
+                app.streams.pending_focus_name = None;
+                app.notice = Some(Notice::warning(format!("{error:#}")));
+                return;
+            }
             switch_agent_target(
                 shell,
                 watchers,
@@ -762,15 +856,16 @@ fn drain_stale_attachment_events(
     pending_terminal_events: &mut VecDeque<FileBackedEvent>,
 ) {
     while let Ok(event) = rx.try_recv() {
-        match event {
-            event @ FileBackedEvent::Terminal(_)
-            | event @ FileBackedEvent::RouteLogLine(_)
-            | event @ FileBackedEvent::WorkstreamControlCompleted { .. } => {
-                pending_terminal_events.push_back(event);
-            }
-            _ => {}
-        }
+        pending_terminal_events.push_back(event);
     }
+    pending_terminal_events.retain(|e| {
+        matches!(
+            e,
+            FileBackedEvent::Terminal(_)
+                | FileBackedEvent::RouteLogLine(_)
+                | FileBackedEvent::WorkstreamControlCompleted { .. }
+        )
+    });
 }
 
 pub(in crate::file_backed) fn spawn_control_write(

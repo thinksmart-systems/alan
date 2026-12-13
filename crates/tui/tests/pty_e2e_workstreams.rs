@@ -555,7 +555,8 @@ fn pty_e2e_workstreams_focus_routing_receipts_scrollback_and_narrow_resize() -> 
         master_fd,
         "pty_e2e_workstreams_child_runner",
         "workstreams",
-        &[],
+        // This xterm fixture asserts the Unicode footer even under a monochrome parent.
+        &[("NO_COLOR", std::ffi::OsStr::new(""))],
     )?;
     drop(slave);
     let mut child = ChildGuard::new(child);

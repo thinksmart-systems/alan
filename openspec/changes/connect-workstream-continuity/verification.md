@@ -218,3 +218,9 @@ matching task and UUID. A different Root or edited task cannot inherit it.
 Submitting rechecks outstanding writes even if the form opened before the
 project was ready. Queue admission retires the retry while retaining the
 normal pending input hint.
+
+When the catalog changed during attachment, the rejected child retained
+seven extra AgentFS backing references in the regression fixture. Close
+the entire staged watcher set, including the Process output tail, before
+returning. The original watchers remain usable and the child reference
+count returns to its pre-switch value.

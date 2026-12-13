@@ -75,6 +75,7 @@ mod settings;
 mod settings_flow;
 mod streams;
 mod streams_io;
+mod work_catalog;
 pub use settings::{
     SettingsControl, SettingsControlFuture, SettingsControlHandler, SettingsResetScope,
     SettingsResult,
@@ -84,6 +85,7 @@ pub use streams::{
     WorkstreamCountsDto, WorkstreamEntryDto, WorkstreamFocusTarget, WorkstreamInboxEntryDto,
     WorkstreamOverviewDto, WorkstreamPersistenceKind, WorkstreamStatusKind,
 };
+pub use work_catalog::live_workstream_pids;
 mod budget;
 mod modal_view;
 #[cfg(test)]
