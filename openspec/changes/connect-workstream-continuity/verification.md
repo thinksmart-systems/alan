@@ -247,3 +247,17 @@ Regression coverage lives in the `work_catalog` service tests, the
 `foreground_workstream` test. The scripted run covers a live wait in one
 boot. It does not qualify restoration after a crash or resumption of a
 scheduled job.
+
+### Dispatch linkage through settlement
+
+The service regression `dispatch_is_addressable_only_while_registered_in_this_boot`
+first failed when the child disappeared and the catalog retained only the
+Ledger. It now matches the previous active dispatch by Root, child PID,
+action, child run and name. The receipt has a terminal timestamp and the
+same opaque rollout reference as the idle Ledger.
+
+A separate isolated CLI Host with a scripted child confirmed the archived
+one-off case. The completed child appeared only in `recent` and the Root
+action result reported the same run. One repetition also showed a queued
+FollowUp being cancelled at the initial turn boundary. The completed
+dispatch is therefore insufficient evidence of individual input success.

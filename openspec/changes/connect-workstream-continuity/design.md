@@ -27,3 +27,18 @@ This is a cooperative writer protocol. It cannot identify an older Host
 that never took a lock. A reader talking to an older catalog treats an
 absent field as unknown. Do not equate an available recorder with authority
 over the corresponding work, mounted files or effects.
+
+## Dispatch evidence
+
+Read `active` and `recent` in one registry observation per project Root
+at `/mnt/work/catalog`. Match boot, Root PID, child run and action before
+linking an operation. The active set also needs a fresh Process observation
+before focus. Terminal rows include the historical child PID only for
+correlation. They never offer focus or prove delivery. The Root registry
+retains up to 64 recent terminal rows, so eviction, shutdown or a missing
+row cannot establish failure or authorize another dispatch.
+
+Compare the project-scoped opaque rollout reference with the Ledger when
+available. Neither source substitutes for the other. The Ledger may advance
+between observations, and a terminal attempt can lack a checkpoint. Do not
+expose summaries, workspace paths or merge handoffs in the dispatch index.

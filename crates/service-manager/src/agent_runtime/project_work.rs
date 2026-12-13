@@ -26,7 +26,7 @@ impl AgentRuntimeService {
     pub(crate) fn project_workstreams(
         &self,
         store: &alan_agent_engine::ProjectWorkstreamStoreRef,
-    ) -> Vec<(u64, alan_agent_engine::AsyncWorkstreamInfo)> {
+    ) -> Vec<(u64, alan_agent_engine::runtime::DispatchObservation)> {
         let mut roots: Vec<_> = self
             .process_templates
             .lock()
@@ -49,7 +49,7 @@ impl AgentRuntimeService {
             .expect("Root runtime handles mutex poisoned");
         roots
             .into_iter()
-            .filter_map(|pid| Some((pid, handles.get(&pid)?.active_workstreams())))
+            .filter_map(|pid| Some((pid, handles.get(&pid)?.dispatch_observations())))
             .flat_map(|(pid, entries)| entries.into_iter().map(move |entry| (pid, entry)))
             .collect()
     }

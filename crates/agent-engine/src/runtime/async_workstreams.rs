@@ -116,6 +116,20 @@ pub struct AsyncWorkstreamInfo {
     pub finished_at_ms: Option<u64>,
 }
 
+/// Lightweight registry observation for local project discovery.
+/// Excludes transcripts, summaries, worktrees and merge handoffs.
+pub struct DispatchObservation {
+    pub stream_name: Option<String>,
+    pub role: String,
+    pub child_run_id: String,
+    pub child_pid: String,
+    pub action_id: Option<String>,
+    pub state: AsyncWorkstreamStatus,
+    pub rollout_ref: Option<String>,
+    pub started_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+}
+
 /// Phase-1 child Process launch result returned before Phase-2 background completion runs.
 pub(in crate::runtime) struct LaunchedAsyncChild {
     pub(in crate::runtime) child_pid: String,
@@ -252,6 +266,39 @@ impl AsyncWorkstreamRegistry {
             .map(|entry| entry.info.clone())
             .collect::<Vec<_>>();
         sort_workstream_infos(&mut items);
+        items
+    }
+
+    pub(super) fn dispatches(&self) -> Vec<DispatchObservation> {
+        let state = self
+            .inner
+            .lock()
+            .expect("async workstream registry poisoned");
+        let mut items: Vec<_> = state
+            .active
+            .values()
+            .map(|e| &e.info)
+            .chain(&state.recent_terminal)
+            .map(|info| DispatchObservation {
+                stream_name: info.stream_name.clone(),
+                role: info.role.clone(),
+                child_run_id: info.child_run_id.clone(),
+                child_pid: info.child_pid.clone(),
+                action_id: info.action_id.clone(),
+                state: info.state,
+                rollout_ref: info.rollout_ref.clone(),
+                started_at_ms: info.started_at_ms,
+                finished_at_ms: info.finished_at_ms,
+            })
+            .collect();
+        drop(state);
+        items.sort_by(|a, b| {
+            (a.started_at_ms, &a.stream_name, &a.child_run_id).cmp(&(
+                b.started_at_ms,
+                &b.stream_name,
+                &b.child_run_id,
+            ))
+        });
         items
     }
 
