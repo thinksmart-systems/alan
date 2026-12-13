@@ -70,3 +70,20 @@ with no previous attempt is eligible for a first launch. A Cron rewrite
 that changes the recorded bytes requires new owner evidence. This check
 covers cooperative writers under the stream lease. It does not lock the
 entire Host filesystem through Process startup.
+
+## Keep completed work
+
+An authorized local client writes a typed request to `/mnt/work/promote`.
+Use the current project Root, one completed dispatch from its recent
+registry, its opaque rollout reference and a new display name. Root
+validates the boot, project, Root and child PIDs, action ID, child run and
+stream key. It checks the archived read-only one-off record, matching
+checkpoint bytes and binding under the writer lease. A live, unavailable,
+superseded, scheduled or isolated workspace is ineligible for this operation.
+
+Promotion changes one archived record to persistent and idle with a
+display name. The stable stream key still identifies its lease and history.
+No grant, tool execution, child or model call is required. Match the Root
+input completion by submission ID and refresh the Ledger. An accepted write
+alone cannot confirm promotion. Losing the recent dispatch leaves the old
+history readable without offering this action.

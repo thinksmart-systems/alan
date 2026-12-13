@@ -16,6 +16,7 @@ mod new_agent;
 pub(crate) mod owner_work;
 mod parallel_read_tools;
 mod parallel_subagents;
+mod promote_agent;
 mod turn_execution;
 mod virtual_dispatch;
 use turn_execution::finalize_replayed_tool_end_turn_best_effort;

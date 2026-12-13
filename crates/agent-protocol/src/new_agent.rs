@@ -53,6 +53,67 @@ impl NewAgentRequest {
     }
 }
 
+/// Keep a completed child under a user-visible name. The original stream,
+/// dispatch and recorder remain the identities used for continuation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteAgentRequest {
+    pub version: u8,
+    pub id: Uuid,
+    pub boot_id: Uuid,
+    pub project_key: String,
+    pub root_pid: u64,
+    pub stream_name: String,
+    pub child_run_id: Uuid,
+    pub child_pid: u64,
+    pub action_id: String,
+    pub rollout_ref: String,
+    pub display_name: String,
+}
+
+impl PromoteAgentRequest {
+    /// Promotion cannot supply a path, grant, new task, or execution policy.
+    pub fn into_submission(self) -> Result<crate::Submission, &'static str> {
+        if self.version != 1
+            || self.id.is_nil()
+            || self.boot_id.is_nil()
+            || self.child_run_id.is_nil()
+            || self.child_pid == 0
+            || self.root_pid == 0
+            || self.child_pid == self.root_pid
+            || [
+                &self.project_key,
+                &self.stream_name,
+                &self.action_id,
+                &self.display_name,
+            ]
+            .iter()
+            .any(|v| {
+                v.is_empty()
+                    || v.trim() != *v
+                    || v.chars().count() > 128
+                    || v.chars().any(char::is_control)
+            })
+            || !self
+                .rollout_ref
+                .strip_prefix("sha256:")
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("invalid promotion identity or name");
+        }
+        Ok(crate::Submission {
+            id: self.id.to_string(),
+            intent: crate::InputIntent::ForceAgent,
+            op: crate::Op::Input {
+                parts: vec![crate::ContentPart::structured(
+                    serde_json::json!({"promote_agent_v1":self}),
+                )],
+                mode: crate::InputMode::FollowUp,
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
