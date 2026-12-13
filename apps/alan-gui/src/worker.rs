@@ -210,39 +210,12 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                     | Intent::Control { key, .. } => key.clone(),
                     _ => continue,
                 };
-                if let Some((tx, _)) = sessions.get(&key) {
-                    if let Err(err) = tx.send(other)
-                        && let Intent::Submit {
-                            key,
-                            agent,
-                            body,
-                            mounts,
-                            ..
-                        } = err.0
-                    {
-                        let _ = updates.send(Update::SubmitFailed {
-                            agent,
-                            key,
-                            body,
-                            mounts,
-                            message: "Attachment session ended; draft preserved".into(),
-                        });
-                    }
-                } else if let Intent::Submit {
-                    key,
-                    agent,
-                    body,
-                    mounts,
-                    ..
-                } = other
-                {
-                    let _ = updates.send(Update::SubmitFailed {
-                        agent,
-                        key,
-                        body,
-                        mounts,
-                        message: "Instance not attached; draft preserved".into(),
-                    });
+                let rejected = match sessions.get(&key) {
+                    Some((tx, _)) => tx.send(other).err().map(|e| e.0),
+                    None => Some(other),
+                };
+                if let Some(intent) = rejected {
+                    reject_write(intent, &updates);
                 }
             }
         }
@@ -252,12 +225,53 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
     }
 }
 
+fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
+    let message = "Agent unavailable. Operation withheld.".to_string();
+    let update = match intent {
+        Intent::Submit {
+            key,
+            agent,
+            body,
+            mounts,
+            ..
+        } => Update::SubmitFailed {
+            key,
+            agent,
+            body,
+            mounts,
+            message,
+        },
+        Intent::Control { key, .. } | Intent::Respond { key, .. } => Update::Receipt {
+            key,
+            message,
+            ok: false,
+        },
+        _ => return,
+    };
+    let _ = updates.send(update);
+}
+
 /// Supervises one attachment; reconnects only while the same boot is listed.
 async fn instance(
     candidate: Candidate,
     initial_epoch: u64,
     mut commands: mpsc::UnboundedReceiver<Intent>,
     updates: mpsc::UnboundedSender<Update>,
+) {
+    supervise(candidate, initial_epoch, &mut commands, &updates).await;
+    // The sender may have enqueued writes during a failed refresh. Close before
+    // draining so concurrent sends either land here or fail at the router.
+    commands.close();
+    while let Ok(intent) = commands.try_recv() {
+        reject_write(intent, &updates);
+    }
+}
+
+async fn supervise(
+    candidate: Candidate,
+    initial_epoch: u64,
+    commands: &mut mpsc::UnboundedReceiver<Intent>,
+    updates: &mpsc::UnboundedSender<Update>,
 ) {
     let key = candidate.status.boot_id.clone();
     let mut epoch = initial_epoch;
@@ -297,8 +311,8 @@ async fn instance(
             &active,
             &mut epoch,
             &mut target_agent,
-            &mut commands,
-            &updates,
+            commands,
+            updates,
         )
         .await
         {
@@ -477,6 +491,9 @@ async fn refresh_loop(
                                 });
                             }
                         }
+                    }
+                    other if last.as_ref().is_some_and(|s|s.child_issue.is_some())=>{
+                        reject_write(other,updates);
                     }
                     other => {
                         let update = execute(session, agent, other).await;
@@ -785,6 +802,14 @@ mod tests {
             (Fid(103), Fid(105), "tape", FileKind::File),
             (Fid(102), Fid(106), "io", FileKind::Dir),
             (Fid(106), Fid(107), "input", FileKind::File),
+            (Fid::ROOT, Fid(108), "proc", FileKind::Dir),
+            (Fid(108), Fid(109), "8", FileKind::Dir),
+            (Fid(109), Fid(110), "status", FileKind::File),
+            (Fid::ROOT, Fid(111), "mnt", FileKind::Dir),
+            (Fid(111), Fid(112), "service-manager", FileKind::Dir),
+            (Fid(112), Fid(113), "units", FileKind::Dir),
+            (Fid(113), Fid(114), "root-agent", FileKind::Dir),
+            (Fid(114), Fid(115), "pid", FileKind::File),
         ] {
             fs.create(parent, child, name, kind).await.unwrap();
         }
@@ -794,6 +819,76 @@ mod tests {
             runtime_dir: PathBuf::new(),
         }
     }
+    #[tokio::test]
+    async fn missing_child_tape_does_not_disconnect_a_live_sibling() {
+        use crate::client::ChildIssue;
+        let session = test_session().await;
+        session
+            .shell
+            .write("/mnt/service-manager/units/root-agent/pid", b"7")
+            .await
+            .unwrap();
+        session
+            .shell
+            .write("/proc/8/status", b"running")
+            .await
+            .unwrap();
+        let child = "/agent/8";
+        let snap = session.snapshot(child).await.unwrap();
+        assert_eq!(snap.child_issue, Some(ChildIssue::Unavailable));
+        assert!(snap.processes.iter().any(|p| p.pid == 7));
+        session
+            .shell
+            .write("/proc/8/status", b"exited")
+            .await
+            .unwrap();
+        let (tx, mut commands) = mpsc::unbounded_channel();
+        let (updates, mut rx) = mpsc::unbounded_channel();
+        tx.send(Intent::Submit {
+            key: "first".into(),
+            agent: child.into(),
+            body: "keep me".into(),
+            mounts: vec![],
+            steer: false,
+        })
+        .unwrap();
+        tx.send(Intent::FocusAgent {
+            key: "first".into(),
+            agent: "/agent/7".into(),
+            epoch: 1,
+        })
+        .unwrap();
+        let mut epoch = 0;
+        let mut target = Some(child.to_string());
+        let result = refresh_loop(
+            "first",
+            &session,
+            child,
+            &mut epoch,
+            &mut target,
+            &Notify::new(),
+            &mut commands,
+            &updates,
+        )
+        .await;
+        assert!(matches!(result, Follow::AgentChanged));
+        assert_eq!(target.as_deref(), Some("/agent/7"));
+        assert!(
+            matches!(rx.try_recv(),Ok(Update::Snapshot{snap,..}) if snap.child_issue==Some(ChildIssue::Exited))
+        );
+        assert!(
+            matches!(rx.try_recv(),Ok(Update::SubmitFailed{agent,body,..}) if agent==child && body=="keep me")
+        );
+        assert!(
+            session
+                .shell
+                .cat("/agent/7/io/input")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn input_receipt_keeps_wire_identity_without_continuing_the_queue() {
         let session = test_session().await;
