@@ -79,7 +79,8 @@ impl Instance {
         let fresh = |t: Option<std::time::Instant>| {
             t.is_some_and(|t| t.elapsed() <= crate::worker::HEARTBEAT * 3)
         };
-        work.partial = !snap.census_complete
+        work.partial = self.writes.iter().any(|w| !w.admitted)
+            || !snap.census_complete
             || !fresh(snap.observed)
             || !fresh(snap.peers_observed)
             || snap.processes.len() != snap.peers.len() + 1

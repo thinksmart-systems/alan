@@ -177,7 +177,7 @@ impl Session {
         let routes = self.routes().await;
         let branches = self.branches().await;
         let llm_summary = self.llm_summary().await;
-        let messages = parse_tape(&tape, MAX_MESSAGES);
+        let (messages, tape_inputs) = crate::model::tape_with_ids(&tape, MAX_MESSAGES);
         let tape_frames = parse_tape_frames(&tape, MAX_MESSAGES);
         let mut actions = self.actions(agent).await;
         tag_current_turn_actions(&mut actions, &tape, &events);
@@ -207,6 +207,7 @@ impl Session {
             output_offset,
             messages,
             tape_frames,
+            tape_inputs,
             tape_hash: crate::model::content_hash(&tape),
             actions,
             requests,
@@ -675,10 +676,14 @@ impl Session {
         intent: InputIntent,
         body: &str,
         mode: InputMode,
-    ) -> Result<()> {
+    ) -> Result<crate::submissions::InputWrite> {
         let record = UserInputRecord::new(intent, mode, body);
         let payload = record.encode_payload()?;
-        self.write(&format!("{agent}/io/input"), &payload).await
+        let result = self
+            .shell
+            .write(&format!("{agent}/io/input"), &payload)
+            .await;
+        crate::submissions::InputWrite::from_result(agent, record.submission_id, result)
     }
 
     /// Answer a pending request; the owner rejects stale or terminal requests.
@@ -753,6 +758,7 @@ pub struct Snapshot {
     pub messages: Vec<Message>,
     pub tape_frames: Vec<TapeFrame>,
     pub tape_hash: u64,
+    pub tape_inputs: Vec<String>,
     pub actions: Vec<ActionReceipt>,
     pub requests: Vec<PendingRequest>,
     pub plan: Vec<PlanStep>,

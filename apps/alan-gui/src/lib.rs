@@ -28,6 +28,7 @@ pub mod rail;
 mod settings;
 pub mod state;
 mod store_cli;
+pub mod submissions;
 pub mod tactile;
 mod tape_view;
 pub mod worker;

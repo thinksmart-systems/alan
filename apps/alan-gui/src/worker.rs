@@ -132,6 +132,10 @@ pub enum Update {
         seq: u64,
         page: crate::desktop::PageContent,
     },
+    InputWritten {
+        key: Key,
+        write: crate::submissions::InputWrite,
+    },
     SubmitFailed {
         agent: String,
         key: Key,
@@ -475,8 +479,7 @@ async fn refresh_loop(
                         }
                     }
                     other => {
-                        let queue_paused = last.as_ref().is_some_and(|s| s.queue.paused);
-                        let update = execute(session, agent, queue_paused, other).await;
+                        let update = execute(session, agent, other).await;
                         let _ = updates.send(update);
                     }
                 }
@@ -524,7 +527,7 @@ pub(crate) fn prepare_submission_payload(
     Ok((intent, mode, effective_body))
 }
 
-async fn execute(session: &Session, agent: &str, queue_paused: bool, command: Intent) -> Update {
+async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
     match command {
         Intent::Submit {
             agent: target,
@@ -609,15 +612,9 @@ async fn execute(session: &Session, agent: &str, queue_paused: bool, command: In
                     }
                 };
             match session.submit(agent, intent, &effective_body, mode).await {
-                Ok(()) => {
-                    if queue_paused {
-                        let _ = session.continue_queue(agent).await;
-                    }
-                    Update::Receipt {
-                        key,
-                        message: "Sent".into(),
-                        ok: true,
-                    }
+                Ok(mut write) => {
+                    write.preview = crate::state::preview(&body, 80);
+                    Update::InputWritten { key, write }
                 }
                 Err(err) => Update::SubmitFailed {
                     agent: target,
@@ -777,8 +774,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    #[tokio::test]
-    async fn controls_never_follow_focus_or_reuse_a_changed_tape() {
+    async fn test_session() -> Session {
         use alan_ap::{Fid, FileKind, FileServer, InProcessTransport, reference::MemFs};
         let fs = std::sync::Arc::new(MemFs::writable());
         for (parent, child, name, kind) in [
@@ -787,14 +783,54 @@ mod tests {
             (Fid(102), Fid(103), "machine", FileKind::Dir),
             (Fid(103), Fid(104), "ctl", FileKind::File),
             (Fid(103), Fid(105), "tape", FileKind::File),
+            (Fid(102), Fid(106), "io", FileKind::Dir),
+            (Fid(106), Fid(107), "input", FileKind::File),
         ] {
             fs.create(parent, child, name, kind).await.unwrap();
         }
-        let session = Session {
+        Session {
             shell: alan_shell::Shell::new(InProcessTransport::new(fs)),
             boot_id: "first".into(),
             runtime_dir: PathBuf::new(),
+        }
+    }
+    #[tokio::test]
+    async fn input_receipt_keeps_wire_identity_without_continuing_the_queue() {
+        let session = test_session().await;
+        let active = "/agent/7";
+        let submit = |agent: &str| Intent::Submit {
+            key: "first".into(),
+            agent: agent.into(),
+            body: "next".into(),
+            steer: false,
+            mounts: vec![],
         };
+        let Update::InputWritten { write, .. } = execute(&session, active, submit(active)).await
+        else {
+            panic!("write missing")
+        };
+        let bytes = session.shell.cat("/agent/7/io/input").await.unwrap();
+        let record = alan_agent_protocol::UserInputRecord::decode_payload(&bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.submission_id, write.id);
+        assert!(!write.admitted);
+        assert!(
+            session
+                .shell
+                .cat("/agent/7/machine/ctl")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            matches!(execute(&session,active,submit("/agent/8")).await,Update::SubmitFailed{agent,..} if agent=="/agent/8")
+        );
+        assert_eq!(session.shell.cat("/agent/7/io/input").await.unwrap(), bytes);
+    }
+    #[tokio::test]
+    async fn controls_never_follow_focus_or_reuse_a_changed_tape() {
+        let session = test_session().await;
         let ctl = "/agent/7/machine/ctl";
         let active = "/agent/7";
         let tape = "/agent/7/machine/tape";

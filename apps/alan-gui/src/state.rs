@@ -263,6 +263,7 @@ pub struct Instance {
     /// Assistant text streamed since the last Tape commit.
     pub live: String,
     pub output_watermark: u64,
+    pub writes: Vec<crate::submissions::InputWrite>,
     pub managed: bool,
     pub ephemeral: bool,
     pub project_name: Option<String>,
@@ -379,6 +380,7 @@ impl Instance {
                     .retain(|peer| snap.processes.iter().any(|p| p.agent_path == peer.path));
             }
         }
+        crate::submissions::reconcile(&mut self.writes, &snap);
         self.snap = snap;
     }
 
@@ -707,6 +709,7 @@ impl Store {
                     snap: Snapshot::default(),
                     live: String::new(),
                     output_watermark: 0,
+                    writes: Vec::new(),
                     managed: false,
                     ephemeral: false,
                     project_name: None,
@@ -1108,6 +1111,7 @@ impl Store {
                     snap: Snapshot::default(),
                     live: String::new(),
                     output_watermark: 0,
+                    writes: Vec::new(),
                     managed: true,
                     ephemeral,
                     project_name: Some(name.clone()),
@@ -2102,6 +2106,17 @@ impl Store {
                 self.release_start_prompts(&key, None);
             }
             Update::Detached(_) => {}
+            Update::InputWritten { key, write } => {
+                let uncertain = write.uncertain;
+                let id = write.id.clone();
+                self.edit(&key, |i| i.writes.push(write));
+                if uncertain {
+                    self.toast.set(Some((
+                        format!("Write unconfirmed · {id} · Check before retrying"),
+                        false,
+                    )));
+                }
+            }
             Update::Receipt { message, ok, .. } => self.toast.set(Some((message, ok))),
             Update::Namespace { key, seq, page } => self.apply_page(key, seq, page),
             Update::SubmitFailed {
@@ -2431,6 +2446,7 @@ mod tests {
             snap,
             live: String::new(),
             output_watermark: 0,
+            writes: Vec::new(),
             managed: false,
             ephemeral: false,
             project_name: None,
