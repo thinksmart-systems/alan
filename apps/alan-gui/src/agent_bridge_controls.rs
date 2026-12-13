@@ -111,6 +111,30 @@ fn register_choice(
 }
 
 pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, store: Store) {
+    register_bridge_control(
+        registry,
+        "Viewport",
+        ComponentDescriptor::new("button")
+            .id(ids::VIEWPORT_NAMESPACE)
+            .label("Reveal visible Namespace location")
+            .state_fn(|| base_state(ids::VIEWPORT_NAMESPACE))
+            .action_with_context("press", move |_, args| {
+                let [target] = args else {
+                    return ActionOutcome::Error("expected one Namespace target".into());
+                };
+                if let (Some(boot), Some(tile), Some(path)) = (
+                    target["boot_id"].as_str(),
+                    target["tile_id"].as_u64(),
+                    target["path"].as_str(),
+                ) && store.reveal_namespace_page(boot, tile, path)
+                {
+                    ActionOutcome::Ok
+                } else {
+                    ActionOutcome::Error("Namespace location is not visible".into())
+                }
+            }),
+    );
+
     register_choice(
         registry,
         ids::VIEWPORT_STAGE_TAB,

@@ -202,14 +202,14 @@ fn env_opt_out_and_socket_overrides_are_respected() {
 #[test]
 fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
     with_core_bridge(|registry, store| {
-        // 1. Snapshot over Channel B contains ONLY alan.session.focus + 8 alan.viewport.*
+        // 1. Snapshot over Channel B contains ONLY alan.session.focus + 9 alan.viewport.*
         let snap_resp = dispatch_viewport_ipc_request(
             registry,
             &IpcRequest::new("s1", "snapshot", json!({ "includeOffPage": true })),
         );
         assert!(snap_resp.ok);
         let snap: SnapshotResult = serde_json::from_value(snap_resp.result.unwrap()).unwrap();
-        assert_eq!(snap.components.len(), 9);
+        assert_eq!(snap.components.len(), 10);
         for comp in &snap.components {
             let cid = comp
                 .state
@@ -634,6 +634,95 @@ fn viewport_cannot_spend_a_control_confirmation_and_focus_changes_invalidate_it(
         client_thread.join().unwrap();
 
         assert_eq!(store.focus.get_untracked().as_deref(), Some("other"));
+        handle.shutdown();
+        fs::remove_dir_all(dir).unwrap();
+    });
+}
+
+#[test]
+fn namespace_reveal_uses_only_loaded_tiles_and_off_page_controls_remain_trusted() {
+    with_core_bridge(|registry, store| {
+        let inst = crate::agent_bridge::tests::mock_live_instance("boot", "/agent/7", "/agent/7");
+        store.instances.set(vec![inst]);
+        store.open_agent("boot".into(), "/agent/7".into(), false);
+        store.browse_active("/mnt/work");
+        let target = store.focus_view();
+        assert_eq!(target["kind"], "namespace");
+        store.open_agent("boot".into(), "/agent/7".into(), false);
+        let hint = |value| {
+            apply_ap_viewport_hint(registry, ids::VIEWPORT_NAMESPACE, value)
+                .result
+                .unwrap()["ok"]
+                .clone()
+        };
+        assert_eq!(hint(target.clone()), false, "still loading");
+        store.apply_page(
+            "boot".into(),
+            1,
+            crate::desktop::PageContent::Error("unavailable".into()),
+        );
+        assert_eq!(hint(target.clone()), false, "failed page");
+        store.answer_draft.set("unsubmitted".into());
+        store.yield_inspect_open.set(true);
+        store.apply_page(
+            "boot".into(),
+            1,
+            crate::desktop::PageContent::Directory(vec![]),
+        );
+        for (field, invalid) in [
+            ("boot_id", json!("other")),
+            ("tile_id", json!(999)),
+            ("path", json!("/mnt/secret")),
+        ] {
+            let mut other = target.clone();
+            other[field] = invalid;
+            assert_eq!(hint(other), false);
+            assert_eq!(store.focus_view()["kind"], "agent");
+        }
+        let (dir, paths) = temp_ipc_paths("namespace");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ControlEnvelope>();
+        let mut handle = start_control_servers_for_paths(&paths, registry.clone(), tx).unwrap();
+        let client_thread = thread::spawn(move || {
+            let mut ctl =
+                IpcClient::connect(&paths.control_socket, Duration::from_secs(2)).unwrap();
+            let mut vp =
+                IpcClient::connect(&paths.viewport_socket, Duration::from_secs(2)).unwrap();
+            let act = |client: &mut IpcClient, id: &str, step: Value| {
+                let response = client
+                    .send(&IpcRequest::new(id, "act", json!({"steps":[step]})))
+                    .unwrap();
+                response.result.unwrap()["ok"].clone()
+            };
+            assert_eq!(
+                act(
+                    &mut vp,
+                    "location",
+                    json!({"ref":ids::VIEWPORT_NAMESPACE,"action":"press","args":[target]})
+                ),
+                true
+            );
+            let query = json!({"ref":ids::PALETTE_QUERY,"action":"setQuery","args":["docs"]});
+            assert_eq!(act(&mut vp, "deny", query.clone()), false);
+            assert_eq!(act(&mut ctl, "reveal", query), true);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !client_thread.is_finished() && std::time::Instant::now() < deadline {
+            if let Ok(env) = rx.try_recv() {
+                let resp = dispatch_for_channel(registry, env.channel, &env.request);
+                if env.request.id == "deny".into() {
+                    assert_eq!(store.focus_view()["path"], "/mnt/work");
+                    assert_eq!(store.answer_draft.get_untracked(), "unsubmitted");
+                    assert!(store.yield_inspect_open.get_untracked());
+                    assert!(!store.palette_open.get_untracked());
+                }
+                let _ = env.reply_tx.send(resp);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        client_thread.join().unwrap();
+        assert!(store.palette_open.get_untracked());
+        assert_eq!(store.palette_query.get_untracked(), "docs");
         handle.shutdown();
         fs::remove_dir_all(dir).unwrap();
     });

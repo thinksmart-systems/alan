@@ -40,7 +40,7 @@ Defines the `nsh-ui-sdk v0.9.0` semantic automation, dual-tier IPC capability su
 
 #### Scenario: Channel B snapshot, query, and observe hide non-viewport controls
 - **WHEN** a caller issues `snapshot`, `query`, or `observe` over `viewport.sock`
-- **THEN** `dispatch_viewport_ipc_request` returns only `alan.session.focus` and allowlisted `alan.viewport.*` controls (`stage_tab`, `rack_layout`, `bay_open`, `bay_pinned`, `inspector_open`, `inspector_tab`, `diff_file`, `tape_frame`, `composer_draft`, `notice`), stripping all `alan.yield.*`, `alan.mount.*`, `alan.settings.*`, and `alan.composer.submit` entries
+- **THEN** `dispatch_viewport_ipc_request` returns only `alan.session.focus` and allowlisted `alan.viewport.*` controls (`stage_tab`, `bay_open`, `namespace_location`, `inspector_open`, `inspector_tab`, `diff_file`, `tape_frame`, `composer_draft`, `notice`), stripping all `alan.yield.*`, `alan.mount.*`, `alan.settings.*`, and `alan.composer.submit` entries
 
 #### Scenario: Channel B act allows only presentation controls and denies privileged mutations
 - **WHEN** a caller issues `act` over `viewport.sock` targeting `alan.viewport.stage_tab` or `alan.viewport.composer_draft` versus targeting `alan.yield.approve`, `alan.settings.posture`, `alan.mount.*`, `alan.stage.rollback`, or `alan.composer.submit`
@@ -69,6 +69,11 @@ The registry SHALL distinguish tile identity, view kind and current scoped resou
 - **WHEN** an internal caller requests an allowed reveal of a visible diff, Tape frame or Namespace location
 - **THEN** resolve the intended view without exposing a new resource or altering a pending approval
 - **AND** reject attempts to submit, restore work, answer a decision or widen a grant through the viewport
+
+#### Scenario: Reveal an existing Namespace page
+- **WHEN** a caller presses `alan.viewport.namespace_location` with the tile ID, boot ID and path from a previously observed Namespace view
+- **THEN** select only an open, unhidden tile on the focused live boot whose loaded page still matches that exact path
+- **AND** reject missing, loading, failed, hidden or stale pages without opening a location, issuing a read, switching Process or dismissing a pending decision
 
 #### Scenario: Confirmation outlives its target
 - **WHEN** trusted UI automation presents a confirmation after the boot, target, action arguments or request identity changed
