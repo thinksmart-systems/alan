@@ -106,9 +106,9 @@ impl RuntimeHandle {
         }
     }
 
-    /// Snapshot of this runtime's active background children, without registry controls.
-    pub fn active_workstreams(&self) -> Vec<super::AsyncWorkstreamInfo> {
-        self.async_workstreams.active()
+    /// One registry cut across running and recently terminal dispatches.
+    pub fn dispatch_observations(&self) -> Vec<super::DispatchObservation> {
+        self.async_workstreams.dispatches()
     }
 
     /// Journal an AgentFS output expiry before the storing server removes its bytes.

@@ -67,7 +67,9 @@ mod virtual_tools;
 pub mod workstream_handoff;
 pub mod write_isolation;
 
-pub use async_workstreams::{AsyncWorkstreamInfo, AsyncWorkstreamRegistry, AsyncWorkstreamStatus};
+pub use async_workstreams::{
+    AsyncWorkstreamInfo, AsyncWorkstreamRegistry, AsyncWorkstreamStatus, DispatchObservation,
+};
 pub use child_runs::{
     ChildRunRecord, ChildRunRegistryError, ChildRunStatus, ChildRunTerminationMode,
     ChildRunTerminationRequest,

@@ -56,11 +56,12 @@ struct Catalog {
     boot_id: Uuid,
     root_pid: Option<u64>,
     active: Vec<ActiveChild>,
+    recent: Vec<DispatchReceipt>,
     leases: BTreeMap<String, StreamLeaseObservation>,
 }
 
 #[derive(Serialize)]
-struct ActiveChild {
+struct Dispatch {
     root_pid: u64,
     child_pid: u64,
     child_run_id: String,
@@ -68,36 +69,67 @@ struct ActiveChild {
     stream_name: Option<String>,
     role: String,
     started_at_ms: u64,
-    // None means process observation was unavailable. Never infer a live
-    // target from the Ledger or a registry entry waiting for cleanup.
+}
+
+#[derive(Serialize)]
+struct ActiveChild {
+    #[serde(flatten)]
+    dispatch: Dispatch,
+    // Only a current process observation can establish a live target.
     running: Option<bool>,
 }
 
+#[derive(Serialize)]
+struct DispatchReceipt {
+    #[serde(flatten)]
+    dispatch: Dispatch,
+    state: alan_agent_engine::AsyncWorkstreamStatus,
+    finished_at_ms: Option<u64>,
+    rollout_ref: Option<String>,
+}
+
 impl WorkCatalog {
-    fn active(&self) -> Result<Vec<ActiveChild>, ErrorCode> {
+    fn dispatches(&self) -> Result<(Vec<ActiveChild>, Vec<DispatchReceipt>), ErrorCode> {
         let runtime = self.runtime.upgrade().ok_or(ErrorCode::Io)?;
-        runtime
-            .project_workstreams(&self.store)
-            .into_iter()
-            .map(|(root_pid, entry)| {
-                let child_pid = entry.child_pid.parse().map_err(|_| ErrorCode::Io)?;
+        let mut active = Vec::new();
+        let mut recent = Vec::new();
+        for (root_pid, entry) in runtime.project_workstreams(&self.store) {
+            let child_pid = entry.child_pid.parse().map_err(|_| ErrorCode::Io)?;
+            let dispatch = Dispatch {
+                root_pid,
+                child_pid,
+                child_run_id: entry.child_run_id,
+                action_id: entry.action_id,
+                stream_name: entry.stream_name,
+                role: entry.role,
+                started_at_ms: entry.started_at_ms,
+            };
+            if entry.state.is_terminal() {
+                recent.push(DispatchReceipt {
+                    dispatch,
+                    state: entry.state,
+                    finished_at_ms: entry.finished_at_ms,
+                    rollout_ref: opaque_reference(&self.store, entry.rollout_ref.as_deref()),
+                });
+            } else {
                 let running = self
                     .procfs
                     .try_observe_process_lifecycle(Pid(child_pid))
                     .map(|(status, _)| status == Status::Running);
-                Ok(ActiveChild {
-                    root_pid,
-                    child_pid,
-                    child_run_id: entry.child_run_id,
-                    action_id: entry.action_id,
-                    stream_name: entry.stream_name,
-                    role: entry.role,
-                    started_at_ms: entry.started_at_ms,
-                    running,
-                })
-            })
-            .collect()
+                active.push(ActiveChild { dispatch, running });
+            }
+        }
+        Ok((active, recent))
     }
+}
+
+fn opaque_reference(store: &ProjectWorkstreamStoreRef, value: Option<&str>) -> Option<String> {
+    let value = value.filter(|s| !s.trim().is_empty())?;
+    let mut digest = Sha256::new();
+    digest.update(store.project_key.as_bytes());
+    digest.update([0]);
+    digest.update(value.as_bytes());
+    Some(format!("sha256:{}", hex::encode(digest.finalize())))
 }
 
 #[async_trait::async_trait]
@@ -126,6 +158,7 @@ impl FlatFileService for WorkCatalog {
         let (ledger, leases) = tokio::task::spawn_blocking(move || snapshot(&store))
             .await
             .map_err(|_| ErrorCode::Io)??;
+        let (active, recent) = self.dispatches()?;
         serde_json::to_vec(&Catalog {
             ledger,
             boot_id: self.boot_id,
@@ -133,7 +166,8 @@ impl FlatFileService for WorkCatalog {
                 .runtime
                 .upgrade()
                 .and_then(|runtime| runtime.project_root(&self.store).map(|(pid, _)| pid)),
-            active: self.active()?,
+            active,
+            recent,
             leases,
         })
         .map_err(|_| ErrorCode::Io)
@@ -227,16 +261,7 @@ fn snapshot(
             &mut stream.rollout_ref,
             &mut stream.worktree_ref,
         ] {
-            *reference = reference
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|value| {
-                    let mut digest = Sha256::new();
-                    digest.update(store.project_key.as_bytes());
-                    digest.update([0]);
-                    digest.update(value.as_bytes());
-                    format!("sha256:{}", hex::encode(digest.finalize()))
-                });
+            *reference = opaque_reference(store, reference.as_deref());
         }
     }
     Ok((ledger, leases))
@@ -501,7 +526,7 @@ mod tests {
             .write("/agent/root/io/input", b"delegate")
             .await
             .unwrap();
-        let mut seen = false;
+        let mut seen = None;
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let observed: serde_json::Value =
@@ -515,7 +540,7 @@ mod tests {
                     return;
                 }
                 if let Some(child) = active.first() {
-                    if !seen && child["running"] == true {
+                    if seen.is_none() && child["running"] == true {
                         assert_eq!(observed["boot_id"], manager.boot_id().to_string());
                         assert_eq!(child["stream_name"], "docs");
                         assert!(child["action_id"].is_string());
@@ -551,12 +576,42 @@ mod tests {
                                 .write(&format!("{path}/response"), br#"{"scope":"README"}"#)
                                 .await
                                 .unwrap();
-                            seen = true;
+                            seen = Some(child.clone());
                         }
                     }
-                } else if with_definition && seen && observed["streams"][0]["state"] == "idle" {
+                } else if with_definition
+                    && let Some(prior) = &seen
+                    && observed["streams"][0]["state"] == "idle"
+                {
                     assert_eq!(observed["streams"][0]["name"], "docs");
                     assert!(observed["streams"][0]["rollout_ref"].is_string());
+                    let recent = observed["recent"].as_array().unwrap();
+                    assert_eq!(recent.len(), 1);
+                    let receipt = &recent[0];
+                    for key in [
+                        "root_pid",
+                        "child_pid",
+                        "action_id",
+                        "child_run_id",
+                        "stream_name",
+                    ] {
+                        assert_eq!(receipt[key], prior[key], "{key}");
+                    }
+                    assert_eq!(receipt["state"], "completed");
+                    assert_eq!(
+                        receipt["rollout_ref"],
+                        observed["streams"][0]["rollout_ref"]
+                    );
+                    assert!(receipt["finished_at_ms"].is_u64());
+                    for key in [
+                        "summary",
+                        "worktree_ref",
+                        "merge_handoff",
+                        "running",
+                        "agent_path",
+                    ] {
+                        assert!(receipt.get(key).is_none());
+                    }
                     alan_agent_engine::archive_workstream_with_lease(
                         projects.path(),
                         &binding.project_key,
