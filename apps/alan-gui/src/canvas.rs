@@ -1472,7 +1472,7 @@ fn actions(store: Store) -> View {
                         .child(when(is_open, move || {
                             let mut inner = column().gap(px(4.0));
                             for a in &items_for_list {
-                                let glyph = if a.running() { "●" } else { "✓" };
+                                let glyph = a.glyph();
                                 inner = inner.child(
                                     row()
                                         .gap(px(8.0))
@@ -1504,15 +1504,25 @@ fn has_completed_work(i: &Instance) -> bool {
 }
 
 fn is_check_or_test_command(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    lower.contains("test")
-        || lower.contains("clippy")
-        || lower.contains("check")
-        || lower.contains("fmt")
-        || lower.contains("lint")
-        || lower.contains("pytest")
-        || lower.contains("vitest")
-        || lower.contains("jest")
+    // Only label simple invocations. A successful compound shell script
+    // says nothing about an individual check it mentioned or recovered from.
+    if !cmd
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" -_./:=".contains(&b))
+    {
+        return false;
+    }
+    let mut args = cmd.split_ascii_whitespace();
+    matches!(
+        (args.next(), args.next()),
+        (Some("cargo"), Some("test" | "check" | "clippy"))
+            | (
+                Some("just" | "make"),
+                Some("test" | "check" | "lint" | "quality")
+            )
+            | (Some("npm" | "pnpm" | "yarn" | "go" | "swift"), Some("test"))
+            | (Some("pytest" | "vitest" | "jest"), _)
+    )
 }
 
 fn normalize_check_command(cmd: &str) -> String {
@@ -1544,16 +1554,19 @@ fn collect_proof_chips(branches: &[BranchInfo], actions: &[ActionReceipt]) -> Ve
     // invalidates any earlier ok result for the same check command.
     let mut latest_checks: Vec<(String, String)> = Vec::new();
     for a in actions.iter().filter(|a| a.in_current_turn) {
-        let Some(cmd) = &a.command else {
+        let Some(cmd) = a
+            .command
+            .as_deref()
+            .filter(|cmd| is_check_or_test_command(cmd))
+        else {
+            if !is_read_only_action(&a.name) {
+                latest_checks.clear();
+            }
             continue;
         };
-        if !is_check_or_test_command(cmd) {
-            continue;
-        }
         let key = normalize_check_command(cmd);
         latest_checks.retain(|(existing, _)| existing != &key);
-        let ok = matches!(a.status.as_str(), "ok" | "completed" | "succeeded" | "done");
-        if ok {
+        if a.succeeded() {
             latest_checks.push((key, preview(cmd, 36)));
         }
     }
@@ -1717,8 +1730,12 @@ fn handoff_receipt(store: Store) -> View {
             if !proofs.is_empty() {
                 let mut proof_row = row().gap(px(6.0));
                 for p in proofs {
-                    proof_row =
-                        proof_row.child(tag_toned(format!("✓ {p}"), ink::run(), ink::run_wash()));
+                    let label = if branch.is_some() {
+                        format!("✓ {p}")
+                    } else {
+                        format!("Local command · {p} · completed")
+                    };
+                    proof_row = proof_row.child(tag_toned(label, ink::run(), ink::run_wash()));
                 }
                 receipt = receipt.child(proof_row);
             }
@@ -2862,6 +2879,30 @@ mod tests {
             replace_active_at_mention("hello\u{3000}@src", "src/lib.rs"),
             "hello\u{3000}@src/lib.rs "
         );
+    }
+
+    #[test]
+    fn only_observed_local_commands_survive_until_the_next_possible_edit() {
+        let local = |raw| ActionReceipt::from_files("a0", "bash", "completed", raw);
+        let passing = local(
+            r#"{"title":"Bash cargo test","exit_code":0,"presentation":{"form":"command","cmdline":"cargo test","exit_code":0}}"#,
+        );
+        assert_eq!(
+            collect_proof_chips(&[], std::slice::from_ref(&passing)),
+            ["cargo test"]
+        );
+        for raw in [
+            r#"{"title":"Bash cargo test"}"#,
+            r#"{"title":"Bash cargo test","presentation":{"form":"command","cmdline":"cargo test\ntrue","exit_code":0}}"#,
+            r#"{"command":"echo 'cargo test ok'"}"#,
+            r#"{"command":"cargo test || true"}"#,
+            r#"{"command":"cargo test","exit_code":101}"#,
+            r#"{"command":"cargo test","success":false}"#,
+        ] {
+            assert!(collect_proof_chips(&[], &[local(raw)]).is_empty(), "{raw}");
+        }
+        let edit = ActionReceipt::from_files("a1", "write_file", "completed", "{}");
+        assert!(collect_proof_chips(&[], &[passing, edit]).is_empty());
     }
 
     #[test]
