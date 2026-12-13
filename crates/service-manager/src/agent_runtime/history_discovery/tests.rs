@@ -542,3 +542,39 @@ fn an_unbound_mount_cannot_resume_a_previous_grant_at_the_same_path() {
         assert!(resolve_authorized_rollout_file(&stores, &scope, "session").is_err());
     }
 }
+
+#[test]
+fn changing_directory_does_not_transfer_history_to_the_destination() {
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let root = HistoryProjectScope::from_cwd(Some("/"));
+    let other = HistoryProjectScope::from_cwd(Some("/mnt/project"));
+    let file = stores.rollouts.join("session.jsonl");
+    let time = "2026-11-18T10:00:00Z";
+    for name in ["project-cwd-v1", "cd"] {
+        let action = RolloutItem::Event(EventRecord {
+            event_type: "agent_action_v1".into(),
+            timestamp: time.into(),
+            payload: serde_json::json!({"record":{"name":name,"result":r#"{"outcome":{"cwd":"/mnt/project/src"}}"#}}),
+        });
+        fs::write(
+            &file,
+            format!(
+                "{}\n{}\n",
+                meta_line("session", "/", time),
+                serde_json::to_string(&action).unwrap()
+            ),
+        )
+        .unwrap();
+        check_selected_scope(&stores, &file, &root).unwrap();
+        assert!(resolve_authorized_rollout_file(&stores, &other, "session").is_err());
+        assert!(
+            discover_rollout_history(&stores, &other, None, None, 10)
+                .entries
+                .is_empty()
+        );
+        record_rollout_project_index(&stores, &file, &root).unwrap();
+        check_selected_scope(&stores, &file, &root).unwrap();
+        assert!(resolve_authorized_rollout_file(&stores, &other, "session").is_err());
+    }
+}

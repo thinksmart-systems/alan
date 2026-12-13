@@ -527,20 +527,9 @@ fn parse_rollout_file(
             }
             RolloutItem::Event(ev) => {
                 updated_at = Some(ev.timestamp);
-                if ev.event_type == "agent_action_v1"
-                    && let Some(record) = ev.payload.get("record")
-                {
-                    let name = record.get("name").and_then(|v| v.as_str());
-                    if matches!(name, Some("project-cwd-v1" | "cd"))
-                        && let Some(result_str) = record.get("result").and_then(|v| v.as_str())
-                        && let Ok(result_json) =
-                            serde_json::from_str::<serde_json::Value>(result_str)
-                        && let Some(cwd) =
-                            result_json.pointer("/outcome/cwd").and_then(|v| v.as_str())
-                    {
-                        project_cwd = Some(normalize_scope_path(cwd));
-                    }
-                } else if ev.event_type.contains("completed") || ev.event_type == "turn_completed" {
+                // A cd action changes execution state, never the project
+                // that owns this history (launch index or metadata).
+                if ev.event_type.contains("completed") || ev.event_type == "turn_completed" {
                     saw_turn_completed = true;
                 } else if ev.event_type.contains("cancelled") || ev.event_type.contains("failed") {
                     saw_error_or_cancelled = true;
