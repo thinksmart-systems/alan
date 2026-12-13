@@ -6,6 +6,7 @@
 pub(crate) mod accepted_submission;
 pub(crate) mod directory_control;
 mod explicit_command;
+mod mcp_file;
 mod submission;
 pub(crate) use submission::{
     handle_submission_with_cancel, handle_submission_with_cancel_and_steering,
@@ -17,6 +18,7 @@ pub(crate) mod owner_work;
 mod parallel_read_tools;
 mod parallel_subagents;
 mod promote_agent;
+mod tool_target;
 mod turn_execution;
 mod virtual_dispatch;
 use turn_execution::finalize_replayed_tool_end_turn_best_effort;
@@ -318,51 +320,10 @@ where
     .await
 }
 
-pub(super) fn tool_resolution_runtime(
-    state: &mut RuntimeLoopState,
-) -> super::tool_resolution::ToolResolutionRuntime<'_> {
-    let tool_execution = state.tool_execution();
-    super::tool_resolution::ToolResolutionRuntime::new(&mut state.machine, tool_execution)
-}
-
-pub(super) fn tool_authorization_runtime(
-    state: &mut RuntimeLoopState,
-) -> super::tool_authorization::ToolAuthorizationRuntime<'_> {
-    let generation = state.namespace_generation();
-    let agent_files = state.agent_files();
-    let authority = state.tool_authorization();
-    let llm_request_timeout_secs = state.runtime_config.llm_request_timeout_secs;
-    super::tool_authorization::ToolAuthorizationRuntime::new(
-        &mut state.machine,
-        &state.runtime_config.policy_engine,
-        &state.runtime_config.governance,
-        generation,
-        agent_files,
-        llm_request_timeout_secs,
-    )
-    .with_trust_posture(state.runtime_config.trust_posture)
-    .with_guardian_profile(state.runtime_config.guardian_profile.as_deref())
-    .with_smart_evaluator_profile(state.runtime_config.smart_evaluator_profile.as_deref())
-    .with_guardian_config(state.runtime_config.guardian.clone())
-    .with_tool_policy_hook(state.runtime_config.tool_policy_hook.clone())
-    .with_authority(authority)
-}
-
-pub(super) fn tool_execution_runtime(
-    state: &mut RuntimeLoopState,
-) -> super::tool_execution::ToolExecutionRuntime<'_> {
-    let agent_files = state.agent_files();
-    let host_mount_requests = state.environment.host_mount_requests();
-    let tool_execution = state.tool_execution();
-    let process_path = state.process_path();
-    super::tool_execution::ToolExecutionRuntime::new(
-        &mut state.machine,
-        agent_files,
-        host_mount_requests,
-        tool_execution,
-        process_path,
-    )
-}
+mod tool_inputs;
+pub(super) use tool_inputs::{
+    tool_authorization_runtime, tool_execution_runtime, tool_resolution_runtime,
+};
 
 pub(super) fn turn_memory_runtime(
     state: &mut RuntimeLoopState,
@@ -578,7 +539,9 @@ where
         approved_execution;
     let tool_arguments = tool_call.arguments.clone();
 
-    if inputs.explicit_command
+    let bridge = mcp_file::is_call(tool_call);
+    if !bridge
+        && inputs.explicit_command
         && let Some(outcome) =
             explicit_command::try_standalone_cd(state, tool_call, emit, inputs.cancel, task_cancel)
                 .await?
@@ -620,28 +583,20 @@ where
         VirtualToolOutcome::EndTurn => return Ok(ToolOrchestratorOutcome::EndTurn),
     }
 
-    let resolution_runtime = tool_resolution_runtime(state);
-    let resolution_request = ToolResolutionRequest {
-        tool_call,
-        tool_arguments: &tool_arguments,
+    let Some(target) = tool_target::resolve(state, tool_call, emit).await? else {
+        return Ok(ToolOrchestratorOutcome::ContinueToolBatch {
+            refresh_context: false,
+        });
     };
-    let resolved_tool =
-        match resolve_tool_call(resolution_runtime, resolution_request, emit).await? {
-            ToolResolutionOutcome::Resolved(resolved) => resolved,
-            ToolResolutionOutcome::Unavailable => {
-                return Ok(ToolOrchestratorOutcome::ContinueToolBatch {
-                    refresh_context: false,
-                });
-            }
-        };
+    let (capability, cwd) = target.policy_inputs();
 
     let authorization_runtime = tool_authorization_runtime(state);
     let authorization_request = ToolAuthorizationRequest {
-        explicit_command: inputs.explicit_command,
+        explicit_command: !bridge && inputs.explicit_command,
         tool_call,
         tool_arguments: &tool_arguments,
-        tool_capability: resolved_tool.capability,
-        current_tool_cwd: resolved_tool.current_cwd.as_deref(),
+        tool_capability: capability,
+        current_tool_cwd: cwd,
         allow_approved_tool_escalation_execution,
         cancel: inputs.cancel,
     };
@@ -659,10 +614,17 @@ where
             });
         }
         ToolAuthorizationOutcome::PauseTurn => {
+            target.pause(state, &tool_call.id)?;
             return Ok(ToolOrchestratorOutcome::PauseTurn);
         }
     };
 
+    let resolved_tool = match target {
+        tool_target::Target::File(p) => {
+            return mcp_file::dispatch(state, tool_call, p, tool_audit, inputs.cancel, emit).await;
+        }
+        tool_target::Target::Mounted(tool) => tool,
+    };
     let execution_runtime = tool_execution_runtime(state);
     let execution_request = ToolExecutionRequest {
         task_cancel,

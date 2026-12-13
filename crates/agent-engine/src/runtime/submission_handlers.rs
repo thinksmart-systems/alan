@@ -312,6 +312,16 @@ where
                         .and_then(|v| v.as_str())
                         .map(String::from);
 
+                    if pending.checkpoint_type == crate::approval::TOOL_ESCALATION_CHECKPOINT_TYPE
+                        && parse_replay_tool_call_from_confirmation_details(&pending.details)
+                            .is_some_and(|call| super::mcp::inbox::is_call(&call))
+                    {
+                        anyhow::ensure!(
+                            matches!(choice_str, "approve" | "reject") && modifications.is_none(),
+                            "an MCP file operation needs an exact one-time decision"
+                        );
+                    }
+
                     let rejects_explicit_command = !is_approved_confirmation_choice(choice_str)
                         && replays_tool_calls(&pending.checkpoint_type)
                         && runtime

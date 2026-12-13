@@ -240,6 +240,10 @@ async fn record_missing_command_action(
     emitted_error: Option<&str>,
     approval: Option<&str>,
 ) -> Result<()> {
+    if mcp_file::is_call(tool_call) {
+        state.environment.mcp_inbox.discard(&tool_call.id);
+        return Ok(());
+    }
     let payload = state.machine.tool_payload_by_call_id(&tool_call.id);
     if payload.is_some()
         && tool_call

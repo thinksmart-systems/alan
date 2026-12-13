@@ -105,9 +105,13 @@ where
     }
     if let ToolPolicyDecision::Escalate { audit, .. } = &policy_decision {
         let cap_label = super::tool_policy::capability_label(tool_capability);
-        if runtime
-            .machine
-            .is_tool_allowed_for_session(&tool_call.name, cap_label, tool_arguments)
+        // A session allowlist does not identify a schema or a package grant.
+        if !super::mcp::inbox::is_call(tool_call)
+            && runtime.machine.is_tool_allowed_for_session(
+                &tool_call.name,
+                cap_label,
+                tool_arguments,
+            )
         {
             let mut allowed_audit = audit.clone();
             allowed_audit.action = "allow".to_string();
@@ -256,11 +260,15 @@ where
                 checkpoint_type: TOOL_ESCALATION_CHECKPOINT_TYPE.to_string(),
                 summary,
                 details,
-                options: vec![
-                    "approve".to_string(),
-                    "allow_session".to_string(),
-                    "reject".to_string(),
-                ],
+                options: if super::mcp::inbox::is_call(tool_call) {
+                    vec!["approve".to_string(), "reject".to_string()]
+                } else {
+                    vec![
+                        "approve".to_string(),
+                        "allow_session".to_string(),
+                        "reject".to_string(),
+                    ]
+                },
             };
             let request_id = runtime
                 .agent_files

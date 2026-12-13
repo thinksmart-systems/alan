@@ -151,7 +151,9 @@ async fn observe_input_shadow(
     };
     // Explicit typed work has its own evaluation identity; input classification cannot reserve it.
     if let Op::Input { parts, .. } = &submission.op
-        && matches!(parts.as_slice(), [ContentPart::Structured { data }] if data.get("owner_work_v1").is_some() || data.get("new_agent_v1").is_some() || data.get("promote_agent_v1").is_some())
+        && matches!(parts.as_slice(), [ContentPart::Structured { data }] if [
+            "owner_work_v1", "new_agent_v1", "promote_agent_v1", "handoff_v1", "mcp2fs_v1"
+        ].iter().any(|key| data.get(*key).is_some()))
     {
         return Ok(());
     }

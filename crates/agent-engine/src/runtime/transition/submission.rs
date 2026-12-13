@@ -226,6 +226,7 @@ where
     }
     if promote_agent::handle(state, &submission, cancel).await?
         || new_agent::handle(state, &submission, emit, cancel).await?
+        || mcp_file::handle(state, &submission, emit, cancel).await?
         || owner_work::handle(state, &submission, emit, cancel).await?
     {
         return Ok(());
