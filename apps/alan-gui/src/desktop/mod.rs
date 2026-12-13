@@ -192,7 +192,10 @@ impl Store {
         body: String,
         mounts: Vec<MountChip>,
     ) {
-        let target = Target::Agent(key, agent);
+        self.restore_draft(Target::Agent(key, agent), body, mounts);
+    }
+
+    pub(crate) fn restore_draft(&self, target: Target, body: String, mounts: Vec<MountChip>) {
         if current(*self) == target {
             self.draft.update(|d| {
                 if d.is_empty() {

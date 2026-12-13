@@ -146,6 +146,11 @@ pub struct Bridge {
 }
 
 impl Bridge {
+    #[cfg(test)]
+    pub(crate) fn recording() -> (Self, mpsc::UnboundedReceiver<Intent>) {
+        let (intents, rx) = mpsc::unbounded_channel();
+        (Self { intents }, rx)
+    }
     /// Start the worker thread; updates arrive on the returned receiver.
     pub fn start() -> (Self, mpsc::UnboundedReceiver<Update>) {
         let (intent_tx, intent_rx) = mpsc::unbounded_channel();

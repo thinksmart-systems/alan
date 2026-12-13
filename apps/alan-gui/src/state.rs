@@ -526,7 +526,9 @@ pub struct Store {
     bridge: Stored<Option<Bridge>>,
     managed_hosts: Stored<HashMap<Key, ManagedHost>>,
     reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
+    // Only the callback owning this launch can promote its prompts to a boot.
     pending_start_prompts: Stored<HashMap<PathBuf, Vec<PendingStartPrompt>>>,
+    awaiting_root: Stored<HashMap<Key, BoundPrompts>>,
     pub(crate) waking_projects: Signal<HashSet<PathBuf>>,
 }
 
@@ -607,6 +609,7 @@ impl Store {
             managed_hosts: stored(HashMap::new()),
             reified_mounts: stored(HashMap::new()),
             pending_start_prompts: stored(HashMap::new()),
+            awaiting_root: stored(HashMap::new()),
             waking_projects: signal(HashSet::new()),
         }
     }
@@ -906,6 +909,11 @@ impl Store {
         if !started_new {
             return;
         }
+        let draft_key = self.projects.with_untracked(|list| {
+            list.iter()
+                .find(|p| p.canonical_root_path == project_dir)
+                .map(|p| p.project_key.clone())
+        });
         let store = *self;
         let label = if scratchpad {
             "Quick Chat".to_string()
@@ -951,6 +959,21 @@ impl Store {
                             });
                             store.refresh_host_grants();
                         }
+                        let inputs = store
+                            .pending_start_prompts
+                            .with(|map| take_start_prompts(map, &project_dir));
+                        if !inputs.is_empty() {
+                            store.awaiting_root.with(|pending| {
+                                pending.insert(
+                                    host.candidate.status.boot_id.clone(),
+                                    BoundPrompts {
+                                        project: draft_key,
+                                        root: host.root_agent.clone(),
+                                        inputs,
+                                    },
+                                );
+                            });
+                        }
                         store.attach_managed_with_options(
                             host,
                             mode == LaunchMode::Ephemeral,
@@ -960,8 +983,12 @@ impl Store {
                             store.refresh_projects();
                         }
                     }
-                    Ok(Err(err)) => store.handle_open_failure(&project_dir, format!("{err:#}")),
-                    Err(err) => store.handle_open_failure(&project_dir, format!("{err}")),
+                    Ok(Err(err)) => {
+                        store.handle_open_failure(&project_dir, draft_key, format!("{err:#}"))
+                    }
+                    Err(err) => {
+                        store.handle_open_failure(&project_dir, draft_key, format!("{err}"))
+                    }
                 }
                 store.finish_shutdown();
             }));
@@ -993,40 +1020,49 @@ impl Store {
         );
     }
 
-    fn handle_open_failure(&self, dir: &Path, err: String) {
-        let focused_match = self
-            .selected_project
-            .get_untracked()
-            .and_then(|key| {
-                self.projects.with_untracked(|list| {
-                    list.iter()
-                        .find(|p| p.project_key == key)
-                        .map(|p| same_dir(&p.canonical_root_path, dir))
-                })
-            })
-            .unwrap_or(false);
-        if focused_match {
-            let drained = self
-                .pending_start_prompts
-                .with(|map| take_start_prompts(map, dir));
-            if !drained.is_empty() {
-                let current = self.draft.get_untracked();
-                self.draft.set(merge_restored_draft(&current, &drained));
-                if self.mount_chips.with_untracked(Vec::is_empty)
-                    && let Some((_, _, mounts)) = drained.last()
-                    && !mounts.is_empty()
-                {
-                    self.mount_chips.set(mounts.clone());
-                }
-                self.toast.set(Some((
-                    format!("Start failed (draft restored): {err}"),
-                    false,
-                )));
-                return;
-            }
-        }
+    fn handle_open_failure(&self, dir: &Path, project: Option<String>, err: String) {
+        let inputs = self
+            .pending_start_prompts
+            .with(|map| map.remove(dir).unwrap_or_default());
+        self.restore_launch(project, inputs);
         self.toast
             .set(Some((format!("Start failed: {err}"), false)));
+    }
+
+    fn restore_launch(&self, project: Option<String>, inputs: Vec<PendingStartPrompt>) {
+        if inputs.is_empty() {
+            return;
+        }
+        if let Some(project) = project {
+            self.restore_draft(
+                crate::desktop::Target::Project(project),
+                merge_restored_draft("", &inputs),
+                common_mounts(inputs),
+            );
+        }
+    }
+
+    fn release_start_prompts(&self, key: &str, active: Option<&str>) {
+        let Some(pending) = self.awaiting_root.with(|map| map.remove(key)) else {
+            return;
+        };
+        if active == Some(&pending.root) {
+            for (body, steer, mounts) in pending.inputs {
+                self.send(Intent::Submit {
+                    key: key.to_owned(),
+                    agent: pending.root.clone(),
+                    body,
+                    steer,
+                    mounts,
+                });
+            }
+        } else {
+            self.restore_launch(pending.project, pending.inputs);
+            self.toast.set(Some((
+                "Start target changed. Input withheld.".into(),
+                false,
+            )));
+        }
     }
 
     pub(crate) fn attach_managed_with_options(
@@ -1050,10 +1086,18 @@ impl Store {
         self.candidates
             .update(|list| list.retain(|c| c.status.boot_id != key));
         let mut attach_epoch = None;
+        let mut already_live = None;
         self.instances.update(|list| {
             if let Some(existing) = list.iter_mut().find(|i| i.key() == key) {
+                existing.managed = true;
+                existing.ephemeral = ephemeral;
+                existing.project_dir = dir;
+                existing.project_name = Some(name.clone());
+                existing.posture = posture;
                 if matches!(existing.link, Link::Lost(_)) {
                     attach_epoch = Some(existing.begin_reattach());
+                } else if existing.link == Link::Live {
+                    already_live = Some(existing.agent_path());
                 }
             } else {
                 list.push(Instance {
@@ -1078,6 +1122,9 @@ impl Store {
             self.send(Intent::Attach { candidate, epoch });
         }
         self.toast.set(Some((format!("{name} ready"), true)));
+        if let Some(agent) = already_live {
+            self.release_start_prompts(&key, Some(&agent));
+        }
     }
 
     pub fn reattach(&self, key: &str) {
@@ -1095,6 +1142,7 @@ impl Store {
 
     /// Detach an external instance, or gracefully checkpoint & stop a managed one.
     pub(super) fn detach(&self, key: &str) {
+        self.release_start_prompts(key, None);
         self.remove_boot(key);
         self.send(Intent::Detach(key.to_string()));
         let mounts = self
@@ -1531,18 +1579,12 @@ impl Store {
             return;
         }
         if let Some(project) = self.focused_project() {
-            let dir = project.canonical_root_path.clone();
-            self.pending_start_prompts
-                .with(|map| enqueue_start_prompt(map, &dir, body, steer, mounts.clone()));
+            if let Err(message) = self.start_with_input(&project, body, steer, mounts) {
+                self.toast.set(Some((message, false)));
+                return;
+            }
             self.draft.set(String::new());
             self.mount_chips.set(Vec::new());
-            if let Some(inst) = self.instance_for_project(&project) {
-                self.select_instance(inst.key());
-            } else {
-                let mode = self.default_mode.get_untracked();
-                let posture = self.default_posture.get_untracked();
-                self.open_project_with_grants(dir, mode, posture, mounts);
-            }
             return;
         }
         self.toast.set(Some((
@@ -1625,16 +1667,36 @@ impl Store {
                         "project `{project_key}` already has an active instance; specify `instance_key` and `agent`"
                     ));
                 }
-                let dir = project.canonical_root_path.clone();
-                self.pending_start_prompts.with(|map| {
-                    enqueue_start_prompt(map, &dir, body, steer, mounts.clone());
-                });
-                let mode = self.default_mode.get_untracked();
-                let posture = self.default_posture.get_untracked();
-                self.open_project_with_grants(dir, mode, posture, mounts);
-                Ok(())
+                self.start_with_input(&project, body, steer, mounts)
             }
         }
+    }
+
+    fn start_with_input(
+        &self,
+        project: &ProjectRecordDto,
+        body: String,
+        steer: bool,
+        mounts: Vec<MountChip>,
+    ) -> Result<(), String> {
+        let dir = &project.canonical_root_path;
+        if self.instance_for_project(project).is_some() {
+            return Err("Select the running instance before sending".into());
+        }
+        if self.is_starting_project(dir)
+            && !self.pending_start_prompts.with(|m| m.contains_key(dir))
+        {
+            return Err("A separate instance is starting. Select it before sending".into());
+        }
+        self.pending_start_prompts
+            .with(|m| enqueue_start_prompt(m, dir, body, steer, mounts.clone()));
+        self.open_project_with_grants(
+            dir.clone(),
+            self.default_mode.get_untracked(),
+            self.default_posture.get_untracked(),
+            mounts,
+        );
+        Ok(())
     }
 
     pub fn respond(&self, attention: &Attention, answer: &str) {
@@ -1984,25 +2046,7 @@ impl Store {
                 let mut accepted = false;
                 self.edit(&key, |i| accepted = i.apply_live(agent.clone(), epoch));
                 if accepted {
-                    let project_dir = self.instances.with_untracked(|list| {
-                        list.iter()
-                            .find(|i| i.key() == key)
-                            .and_then(|i| i.project_dir.clone())
-                    });
-                    if let Some(dir) = project_dir {
-                        let queued = self
-                            .pending_start_prompts
-                            .with(|map| take_start_prompts(map, &dir));
-                        for (start_body, steer, mounts) in queued {
-                            self.send(Intent::Submit {
-                                agent: agent.clone(),
-                                key: key.clone(),
-                                body: start_body,
-                                steer,
-                                mounts,
-                            });
-                        }
-                    }
+                    self.release_start_prompts(&key, Some(&agent));
                 }
                 if accepted
                     && self.drawer_tab.get_untracked() == DrawerTab::Fs
@@ -2053,7 +2097,10 @@ impl Store {
                     self.fs_preview.set(Some(preview));
                 }
             }
-            Update::Lost { key, reason } => self.edit(&key, |i| i.link = Link::Lost(reason)),
+            Update::Lost { key, reason } => {
+                self.edit(&key, |i| i.link = Link::Lost(reason));
+                self.release_start_prompts(&key, None);
+            }
             Update::Detached(_) => {}
             Update::Receipt { message, ok, .. } => self.toast.set(Some((message, ok))),
             Update::Namespace { key, seq, page } => self.apply_page(key, seq, page),
@@ -2191,6 +2238,11 @@ fn should_sync_instance_for_focus(
 }
 
 type PendingStartPrompt = (String, bool, Vec<MountChip>);
+struct BoundPrompts {
+    project: Option<String>,
+    root: String,
+    inputs: Vec<PendingStartPrompt>,
+}
 
 fn enqueue_start_prompt(
     map: &mut HashMap<PathBuf, Vec<PendingStartPrompt>>,
@@ -2199,10 +2251,20 @@ fn enqueue_start_prompt(
     steer: bool,
     mounts: Vec<MountChip>,
 ) {
-    if let Some((_, queue)) = map.iter_mut().find(|(k, _)| same_dir(k, dir)) {
-        queue.push((body, steer, mounts));
+    map.entry(dir.to_owned())
+        .or_default()
+        .push((body, steer, mounts));
+}
+
+// A restored draft must never combine independent mount grants.
+fn common_mounts(mut inputs: Vec<PendingStartPrompt>) -> Vec<MountChip> {
+    let Some((_, _, mounts)) = inputs.pop() else {
+        return vec![];
+    };
+    if inputs.iter().all(|(_, _, chips)| chips == &mounts) {
+        mounts
     } else {
-        map.insert(dir.to_path_buf(), vec![(body, steer, mounts)]);
+        Vec::new()
     }
 }
 
@@ -2210,8 +2272,7 @@ fn take_start_prompts(
     map: &mut HashMap<PathBuf, Vec<PendingStartPrompt>>,
     dir: &Path,
 ) -> Vec<PendingStartPrompt> {
-    let matched_key = map.keys().find(|k| same_dir(k, dir)).cloned();
-    matched_key.and_then(|k| map.remove(&k)).unwrap_or_default()
+    map.remove(dir).unwrap_or_default()
 }
 
 fn mark_waking(set: &mut HashSet<PathBuf>, dir: &Path) -> bool {
@@ -2239,7 +2300,7 @@ fn update_queued_mount_grants(
     dir: &Path,
     resolved: &[MountChip],
 ) {
-    let Some((_, queue)) = map.iter_mut().find(|(k, _)| same_dir(k, dir)) else {
+    let Some(queue) = map.get_mut(dir) else {
         return;
     };
     for (_, _, mounts) in queue {
@@ -2582,6 +2643,65 @@ mod tests {
         tty_inst.agent = Some("/agent/1".into());
         assert!(!tty_inst.is_tty());
         assert!(tty_inst.pid_badge().is_none());
+    }
+
+    #[test]
+    fn only_the_launch_boot_and_original_root_can_consume_input() {
+        use nsh_ui_sdk::AgentCoreHarness;
+        let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            (view(), store)
+        });
+        harness.with_agent(move |_| {
+            let (bridge, mut rx) = Bridge::recording();
+            store.bridge.replace(Some(bridge));
+            let dir = PathBuf::from("/fixture/same");
+            let make = |boot| {
+                let mut i = instance(boot, Link::Attaching, 0);
+                i.project_dir = Some(dir.clone());
+                i.managed = true;
+                i
+            };
+            store.instances.set(vec![make("wanted"), make("another")]);
+            let chip = MountChip::new(dir.clone(), false);
+            let bind = || {
+                store.awaiting_root.with(|map| {
+                    map.insert(
+                        "wanted".into(),
+                        BoundPrompts {
+                            root: "/agent/7".into(),
+                            project: Some("source".into()),
+                            inputs: vec![("first".into(), false, vec![chip.clone()])],
+                        },
+                    );
+                })
+            };
+            let live = |key: &str, agent: &str| {
+                store.apply(Update::Live {
+                    key: key.into(),
+                    agent: agent.into(),
+                    epoch: 0,
+                })
+            };
+            bind();
+            live("another", "/agent/7");
+            assert!(rx.try_recv().is_err());
+            live("wanted", "/agent/7");
+            assert!(
+                matches!(rx.try_recv(),Ok(Intent::Submit{key,agent,mounts,body,..}) if
+                key=="wanted" && agent=="/agent/7" && mounts==vec![chip.clone()] && body=="first")
+            );
+            live("wanted", "/agent/7");
+            assert!(rx.try_recv().is_err());
+            bind();
+            store.selected_project.set(Some("source".into()));
+            live("wanted", "/agent/10");
+            assert_eq!(store.draft.get_untracked(), "first");
+            assert_eq!(store.mount_chips.get_untracked(), vec![chip]);
+            live("wanted", "/agent/7");
+            assert!(rx.try_recv().is_err());
+            assert!(store.awaiting_root.with(|map| map.is_empty()));
+        });
     }
 
     #[test]
