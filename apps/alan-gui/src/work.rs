@@ -3,7 +3,10 @@
 use crate::{client::Session, model::ProcessNode};
 use serde::Deserialize;
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+mod keep;
+pub use keep::Completion;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
 pub struct ProjectRoot {
     pub boot_id: String,
     pub root_pid: u64,
@@ -16,6 +19,12 @@ struct Catalog {
     #[serde(flatten)]
     root: ProjectRoot,
     active: Vec<Child>,
+    #[serde(default)]
+    recent: Vec<serde_json::Value>,
+    #[serde(default)]
+    streams: Vec<serde_json::Value>,
+    #[serde(default)]
+    leases: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -27,9 +36,9 @@ struct Child {
     role: String,
 }
 
-fn project(bytes: &[u8], boot: &str, root: &str, nodes: &mut [ProcessNode]) -> Option<ProjectRoot> {
+fn project(bytes: &[u8], boot: &str, root: &str, nodes: &mut [ProcessNode]) -> Option<Catalog> {
     let catalog: Catalog = serde_json::from_slice(bytes).ok()?;
-    let target = catalog.root;
+    let target = &catalog.root;
     if catalog.version != 1
         || target.boot_id != boot
         || target.project_key.trim().is_empty()
@@ -57,7 +66,7 @@ fn project(bytes: &[u8], boot: &str, root: &str, nodes: &mut [ProcessNode]) -> O
             node.title = crate::state::preview(&c.role, 64);
         }
     }
-    Some(target)
+    Some(catalog)
 }
 
 impl Session {
@@ -67,7 +76,7 @@ impl Session {
         nodes: &mut [ProcessNode],
     ) -> Option<ProjectRoot> {
         let bytes = self.shell.cat("/mnt/work/catalog").await.ok()?;
-        project(&bytes, &self.boot_id, root, nodes)
+        project(&bytes, &self.boot_id, root, nodes).map(|c| c.root)
     }
 }
 
@@ -170,7 +179,7 @@ mod tests {
         assert_eq!(nodes[0].title, "Subagent");
         nodes[0].status = "running".into();
         let target = project(bytes.as_bytes(), "b", "/agent/8", &mut nodes).unwrap();
-        assert_eq!(target.project_key, "p");
+        assert_eq!(target.root.project_key, "p");
         assert_eq!(nodes[0].title, "Reviewer");
     }
 }

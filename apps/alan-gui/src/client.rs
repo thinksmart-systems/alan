@@ -178,17 +178,20 @@ impl Session {
             .unwrap_or(0);
         let notice = parse_notice(&sh.cat(&ui("notice")).await.unwrap_or_default());
         let (mut processes, census_complete) = self.processes(&root_agent).await;
-        let project_root = if root_known {
-            self.project_root(&root_agent, &mut processes).await
+        let (project_root, mut completed) = if root_known {
+            self.project_work(&root_agent, &mut processes).await
         } else {
-            None
+            Default::default()
         };
+        if root_agent != agent {
+            completed.clear();
+        }
         let routes = self.routes().await;
         let branches = self.branches().await;
         let llm_summary = self.llm_summary().await;
         let (messages, tape_inputs) = crate::model::tape_with_ids(&tape, MAX_MESSAGES);
         let tape_frames = parse_tape_frames(&tape, MAX_MESSAGES);
-        let mut actions = self.actions(agent).await;
+        let mut actions = self.actions(agent, &mut completed).await;
         tag_current_turn_actions(&mut actions, &tape, &events);
         let (requests, requests_complete) = self.pending_requests(agent).await;
         let plan = parse_plan(&sh.cat(&ui("plan")).await.unwrap_or_default());
@@ -206,6 +209,7 @@ impl Session {
         Ok(Snapshot {
             peers: Vec::new(),
             project_root,
+            completed,
             child_issue: None,
             census_complete: root_known && census_complete,
             observed: None,
@@ -550,7 +554,12 @@ impl Session {
         })
     }
 
-    async fn actions(&self, agent: &str) -> Vec<ActionReceipt> {
+    async fn actions(
+        &self,
+        agent: &str,
+        completed: &mut Vec<crate::work::Completion>,
+    ) -> Vec<ActionReceipt> {
+        let candidates = std::mem::take(completed);
         let mut ids = self
             .numbered(&format!("{agent}/actions"), 'a')
             .await
@@ -566,11 +575,19 @@ impl Session {
             if status.is_empty() {
                 continue;
             }
+            let result = lossy(sh.cat(&format!("{base}/result")).await);
+            if status.trim() == "completed"
+                && let Some(item) = candidates
+                    .iter()
+                    .find(|c| c.action_id == id && c.matches_action(&result))
+            {
+                completed.push(item.clone());
+            }
             out.push(ActionReceipt::from_files(
                 &id,
                 &lossy(sh.cat(&format!("{base}/name")).await),
                 &status,
-                &lossy(sh.cat(&format!("{base}/result")).await),
+                &result,
             ));
         }
         out
@@ -867,6 +884,7 @@ pub enum ChildIssue {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub project_root: Option<crate::work::ProjectRoot>,
+    pub completed: Vec<crate::work::Completion>,
     pub child_issue: Option<ChildIssue>,
     pub peers: Vec<Peer>,
     pub census_complete: bool,

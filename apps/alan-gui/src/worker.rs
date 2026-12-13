@@ -68,6 +68,10 @@ pub enum Intent {
         agent: String,
         body: String,
     },
+    Keep {
+        key: Key,
+        request: Box<alan_agent_protocol::PromoteAgentRequest>,
+    },
     NewAgent {
         key: Key,
         request: alan_agent_protocol::NewAgentRequest,
@@ -225,6 +229,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                 let key = match &other {
                     Intent::Namespace { key, .. }
                     | Intent::FirstInput { key, .. }
+                    | Intent::Keep { key, .. }
                     | Intent::NewAgent { key, .. }
                     | Intent::Submit { key, .. }
                     | Intent::Respond { key, .. }
@@ -273,11 +278,13 @@ fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
             mounts,
             message,
         },
-        Intent::Control { key, .. } | Intent::Respond { key, .. } => Update::Receipt {
-            key,
-            message,
-            ok: false,
-        },
+        Intent::Keep { key, .. } | Intent::Control { key, .. } | Intent::Respond { key, .. } => {
+            Update::Receipt {
+                key,
+                message,
+                ok: false,
+            }
+        }
         _ => return,
     };
     let _ = updates.send(update);
@@ -667,6 +674,21 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
         other => other,
     };
     match command {
+        Intent::Keep { key, request } => {
+            let result = if key == session.boot_id {
+                session.keep(agent, &request).await
+            } else {
+                Err(anyhow::anyhow!("Host changed"))
+            };
+            match result {
+                Ok(write) => Update::InputWritten { key, write },
+                Err(error) => Update::Receipt {
+                    key,
+                    ok: false,
+                    message: format!("Keep · {error:#}"),
+                },
+            }
+        }
         Intent::NewAgent { key, request } => {
             let result = if key == session.boot_id {
                 session.new_agent(&request).await
