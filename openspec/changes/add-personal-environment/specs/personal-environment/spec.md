@@ -35,3 +35,24 @@ Clients SHALL distinguish ambient state, progress, passive Inbox, Needs You and 
 #### Scenario: A hidden project blocks on approval
 - **WHEN** ordinary progress is muted
 - **THEN** retain an actionable Needs You count and a direct path to the original request. Revalidate before answering and never treat silence as consent
+
+### Requirement: Memory follows the selected environment
+
+A bound product Root SHALL use the same project-keyed domain for its
+Memory Store descriptor, recall backing and continuity summary. A
+temporary session SHALL have no durable memory backing. Legacy default
+memory SHALL NOT be imported into a project based on its directory name
+or a shared namespace path.
+
+#### Scenario: Two projects start at slash
+- **WHEN** A edits its summary through the Client history controls and B boots at the same namespace path
+- **THEN** B cannot read or overwrite A's summary through its own history controls
+- **AND** an explicit return to A retains A's revision
+
+#### Scenario: Ephemeral use in a bound directory
+- **WHEN** the user starts a temporary session in a bound directory
+- **THEN** its memory is transient and it cannot modify a persistent summary
+
+#### Scenario: A control file is opened through AgentFS
+- **WHEN** the Client walks a history control before writing
+- **THEN** metadata lookup succeeds without committing a request and the service still checks the scope and revision of the eventual write

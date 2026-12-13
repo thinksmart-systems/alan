@@ -835,6 +835,11 @@ impl FlatFileService for HistoryDiscoveryService {
     }
 
     async fn read(&self, name: &str) -> std::result::Result<Vec<u8>, ErrorCode> {
+        // AgentRootFs stats the backing fid while walking. A control
+        // document is empty between writes, including for a fresh client.
+        if matches!(name, "ctl" | "summary_ctl") {
+            return Ok(Vec::new());
+        }
         let (stores, scope, current_id, ephemeral) = (self.context_provider)().await;
         if name == "summary" {
             let memory_dir = self
