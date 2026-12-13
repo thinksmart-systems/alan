@@ -1043,15 +1043,14 @@ impl Store {
     }
 
     fn restore_launch(&self, project: Option<String>, inputs: Vec<PendingStartPrompt>) {
-        if inputs.is_empty() {
-            return;
-        }
         if let Some(project) = project {
-            self.restore_draft(
-                crate::desktop::Target::Project(project),
-                merge_restored_draft("", &inputs),
-                common_mounts(inputs),
-            );
+            for (body, _, mounts) in inputs {
+                self.restore_draft(
+                    crate::desktop::Target::Project(project.clone()),
+                    body,
+                    mounts,
+                );
+            }
         }
     }
 
@@ -2352,18 +2351,6 @@ fn enqueue_start_prompt(
         .push((body, steer, mounts));
 }
 
-// A restored draft must never combine independent mount grants.
-fn common_mounts(mut inputs: Vec<PendingStartPrompt>) -> Vec<MountChip> {
-    let Some((_, _, mounts)) = inputs.pop() else {
-        return vec![];
-    };
-    if inputs.iter().all(|(_, _, chips)| chips == &mounts) {
-        mounts
-    } else {
-        Vec::new()
-    }
-}
-
 fn take_start_prompts(
     map: &mut HashMap<PathBuf, Vec<PendingStartPrompt>>,
     dir: &Path,
@@ -2381,14 +2368,6 @@ fn mark_waking(set: &mut HashSet<PathBuf>, dir: &Path) -> bool {
 
 fn clear_waking(set: &mut HashSet<PathBuf>, dir: &Path) {
     set.retain(|p| !same_dir(p, dir));
-}
-
-fn merge_restored_draft(current: &str, drained: &[PendingStartPrompt]) -> String {
-    let mut parts: Vec<&str> = drained.iter().map(|(body, _, _)| body.as_str()).collect();
-    if !current.trim().is_empty() {
-        parts.push(current);
-    }
-    parts.join("\n\n")
 }
 
 fn update_queued_mount_grants(
@@ -2866,21 +2845,6 @@ mod tests {
         assert!(mark_waking(&mut waking, &dir_b));
         clear_waking(&mut waking, &dir_a);
         assert!(mark_waking(&mut waking, &dir_a));
-
-        assert_eq!(
-            merge_restored_draft(
-                "",
-                &[
-                    ("p1".into(), false, Vec::new()),
-                    ("p2".into(), true, Vec::new()),
-                ]
-            ),
-            "p1\n\np2"
-        );
-        assert_eq!(
-            merge_restored_draft("typing", &[("p1".into(), false, Vec::new())]),
-            "p1\n\ntyping"
-        );
     }
 
     #[test]

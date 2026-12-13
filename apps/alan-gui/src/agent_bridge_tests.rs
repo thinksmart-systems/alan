@@ -1552,6 +1552,56 @@ fn desktop_keeps_project_follow_up_across_boot_and_root_reattachment() {
 }
 
 #[test]
+fn recovered_commands_never_absorb_another_draft_or_its_mounts() {
+    let (mut h, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        (view(), store)
+    });
+    h.with_agent(move |_| {
+        store.instances.set(vec![
+            mock_live_instance("a", "/agent/7", "/agent/7"),
+            mock_live_instance("b", "/agent/7", "/agent/7"),
+        ]);
+        store.select_instance("a");
+    });
+    h.with_agent(move |_| {
+        store.draft.set("typing".into());
+        store.add_mount_chip("/current".into(), false);
+        store.select_instance("b");
+    });
+    h.with_agent(move |_| {
+        for (text, path) in [("!pwd", "/first"), ("!ls", "/second")] {
+            store.recover_prompt(
+                "a".into(),
+                "/agent/7".into(),
+                text.into(),
+                vec![crate::model::MountChip::new(path.into(), false)],
+            );
+        }
+        assert_eq!(store.parked_count(), 0);
+        assert!(store.draft.get().is_empty());
+        store.select_instance("a");
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.parked_count(), 2);
+        assert_eq!(store.draft.get(), "typing");
+        for (text, path) in [
+            ("!pwd", "/first"),
+            ("!ls", "/second"),
+            ("typing", "/current"),
+        ] {
+            store.next_draft();
+            assert_eq!(store.draft.get(), text);
+            assert_eq!(store.mount_chips.get().len(), 1);
+            assert_eq!(store.mount_chips.get()[0].path, PathBuf::from(path));
+        }
+        store.remove_boot("a");
+        assert_eq!(store.parked_count(), 0);
+    });
+}
+
+#[test]
 fn desktop_mount_switches_same_pid_across_boots_and_restores_drafts() {
     let (mut h, store) = AgentCoreHarness::mount_with(|| {
         let store = Store::new();

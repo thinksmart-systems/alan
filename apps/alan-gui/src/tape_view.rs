@@ -140,6 +140,40 @@ fn turn_word(turns: usize) -> &'static str {
     if turns == 1 { "turn" } else { "turns" }
 }
 
+fn tape_scope(i: &crate::state::Instance) -> String {
+    format!("{}|{}|{}", i.key(), i.snap.agent, i.snap.tape_hash)
+}
+
+// A recovered Command is text for review. Only normal Composer submit creates an input.
+fn edit_command(store: Store, scope: &str, index: usize) -> Result<(), &'static str> {
+    let i = store
+        .visible_agent()
+        .filter(|i| store.stage_tab.get_untracked() == StageTab::Tape && tape_scope(i) == scope)
+        .ok_or("Tape changed. Select the command again.")?;
+    let frame = i
+        .snap
+        .tape_frames
+        .iter()
+        .find(|f| f.index == index && f.kind == TapeKind::Input && f.is_command)
+        .ok_or("Command unavailable")?;
+    if !store.draft.with_untracked(String::is_empty)
+        || !store.mount_chips.with_untracked(Vec::is_empty)
+    {
+        return Err("Clear the current draft and mounts first.");
+    }
+    store.draft.set(format!("!{}", frame.body));
+    store.stage_tab.set(StageTab::Conversation);
+    store.toast.set(Some((
+        format!(
+            "Draft from {} · {} · Tape #{index}",
+            i.candidate.short_id(),
+            i.snap.agent
+        ),
+        true,
+    )));
+    Ok(())
+}
+
 pub fn render(store: Store) -> View {
     let filter_parts = use_part::<TabsParts>(ids::STAGE_TAPE_FILTER);
     let rollback_parts = use_part::<ButtonParts>(ids::STAGE_ROLLBACK);
@@ -325,12 +359,7 @@ pub fn render(store: Store) -> View {
         },
     );
 
-    let scope_key = move || {
-        store
-            .focused()
-            .map(|i| format!("{}|{}|{}", i.key(), i.snap.agent, i.snap.tape_hash))
-            .unwrap_or_default()
-    };
+    let scope_key = move || store.focused().map(|i| tape_scope(&i)).unwrap_or_default();
 
     let scoped_frames = move || {
         let prefix = scope_key();
@@ -377,12 +406,13 @@ pub fn render(store: Store) -> View {
                 (prefix.clone(), f.index, *cp_turns, content_hash(f))
             },
             move |item, idx| {
-                let (_, cp_turns, frame) = item.get();
+                let (scope, cp_turns, frame) = item.get();
                 column()
                     .gap(px(0.0))
                     .child(when(move || idx.get() > 0, hairline))
                     .child(frame_row(
                         store,
+                        scope,
                         frame,
                         cp_turns,
                         expanded,
@@ -402,6 +432,7 @@ pub fn render(store: Store) -> View {
 
 fn frame_row(
     store: Store,
+    scope: String,
     frame: TapeFrame,
     cp_turns: Option<usize>,
     expanded: Signal<Option<usize>>,
@@ -549,6 +580,20 @@ fn frame_row(
                 .bg(ink::well())
                 .child(mono(payload.clone()));
 
+            if frame.is_command {
+                let scope = scope.clone();
+                box_view = box_view.child(button_sized(
+                    "Edit in Composer",
+                    Tone::Quiet,
+                    BtnSize::Sm,
+                    move || {
+                        if let Err(msg) = edit_command(store, &scope, idx) {
+                            store.toast.set(Some((msg.into(), false)));
+                        }
+                    },
+                ));
+            }
+
             if is_checkpoint && let Some(turns) = cp_turns {
                 let cp_meta = checkpoint_id
                     .as_deref()
@@ -602,6 +647,50 @@ mod tests {
         assert_eq!(checkpoint_rollback_turns(&frames, &frames[3]), Some(1));
         assert_eq!(checkpoint_rollback_turns(&frames, &frames[6]), None);
         assert_eq!(checkpoint_rollback_turns(&frames, &frames[1]), None);
+    }
+
+    #[test]
+    fn only_explicit_command_text_on_the_visible_tape_can_fill_an_empty_draft() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::agent_bridge::install_agent_bridge(store);
+            (render(store), store)
+        });
+        harness.with_agent(move |_| {
+            let mut i =
+                crate::agent_bridge::tests::mock_live_instance("boot-a", "/agent/7", "/agent/7");
+            i.snap.tape_frames = parse_tape_frames(
+                br#"{"kind":"message","role":"user","content":"!pwd"}
+{"kind":"message","role":"user","input_intent":"command"}
+{"kind":"message","role":"assistant","content":"pwd","input_intent":"command"}
+{"kind":"message","role":"user","content":"!pwd","input_intent":"command"}"#,
+                8,
+            );
+            let scope = tape_scope(&i);
+            store.instances.set(vec![i]);
+            store.open_agent("boot-a".into(), "/agent/7".into(), false);
+            store.stage_tab.set(StageTab::Tape);
+            for n in 1..4 {
+                assert!(edit_command(store, &scope, n).is_err());
+            }
+            assert!(edit_command(store, "boot-b|/agent/7|0", 4).is_err());
+            assert!(edit_command(store, "boot-a|/agent/7|1", 4).is_err());
+            store.draft.set("typing".into());
+            assert!(edit_command(store, &scope, 4).is_err());
+            assert_eq!(store.draft.get(), "typing");
+            store.draft.set(String::new());
+            store.add_mount_chip("/work".into(), false);
+            assert!(edit_command(store, &scope, 4).is_err());
+            store.mount_chips.set(Vec::new());
+            edit_command(store, &scope, 4).unwrap();
+            assert_eq!(store.stage_tab.get(), StageTab::Conversation);
+            assert_eq!(store.draft.get(), "!!pwd");
+            assert_eq!(
+                crate::model::parse_submission_intent(&store.draft.get()).unwrap(),
+                (alan_agent_protocol::InputIntent::Command, "!pwd".into())
+            );
+            assert!(store.toast.get().unwrap().0.contains("/agent/7 · Tape #4"));
+        });
     }
 
     #[test]
