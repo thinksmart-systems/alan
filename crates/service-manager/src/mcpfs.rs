@@ -1,6 +1,7 @@
 //! On-demand MCP discovery. One instance belongs to one principal, package
 //! revision, connection and grant. Do not copy it into another authority.
 mod actor;
+pub(crate) mod binding;
 mod catalog;
 mod tree;
 
@@ -157,16 +158,46 @@ impl FileServer for McpFileServer {
         if mode != OpenMode::Read {
             return Err(ErrorCode::NoAccess);
         }
-        let (tree, client) = self.discover().await?;
-        let qid = self.actor.open(fid, mode).await?;
-        tree.load(qid, &client).await?;
+        // Opening an already walked static entry confers no bytes. Only
+        // resource opens perform an RPC, so those need a fresh catalog.
         self.check().await?;
+        let current = self.snapshot.borrow().clone();
+        let tree = match current {
+            Some(tree) => tree,
+            None => self.discover().await?.0,
+        };
+        // Keep the fid unopened until every fallible resource read succeeds.
+        // Otherwise another handle filling the same cache cell can turn an
+        // earlier failed open into a readable handle.
+        let qid = self.actor.stat(fid).await?.qid;
         self.same(&tree)?;
-        Ok(qid)
+        if tree.needs_body(qid) {
+            let (current, client) = self.discover().await?;
+            self.same(&tree)?;
+            current.load(qid, &client).await?;
+            self.check().await?;
+            self.same(&tree)?;
+        }
+        let opened = self.actor.open(fid, mode).await?;
+        self.same(&tree)?;
+        if opened != qid {
+            return Err(ErrorCode::NotFound);
+        }
+        Ok(opened)
     }
     async fn read(&self, fid: Fid, offset: u64, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        let (tree, _) = self.discover().await?;
+        // Do not reload two catalogs just to return EOF. A read that
+        // releases data still verifies the current remote view and grant.
+        self.check().await?;
+        let current = self.snapshot.borrow().clone();
+        let tree = match current {
+            Some(tree) => tree,
+            None => self.discover().await?.0,
+        };
         let bytes = self.actor.read(fid, offset, count).await?;
+        if !bytes.is_empty() || offset == 0 {
+            self.discover().await?;
+        }
         self.same(&tree)?;
         Ok(bytes)
     }
@@ -191,3 +222,44 @@ impl FileServer for McpFileServer {
 }
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn server_config(
+    lease: &crate::PackageReferenceLease,
+    mcp_export: &crate::McpPackageExport,
+    scratch: &std::path::Path,
+) -> anyhow::Result<McpServerConfig> {
+    use crate::McpTransportSpec;
+    use alan_agent_engine::runtime::mcp::{
+        McpHttpTransportConfig, McpStdioTransportConfig, McpTransportKind,
+    };
+    let scratch_dir = scratch.to_owned();
+    let transport = match &mcp_export.transport {
+        McpTransportSpec::Stdio {
+            command,
+            args,
+            env,
+            allow_network,
+        } => McpTransportKind::Stdio(McpStdioTransportConfig {
+            executable: lease.content_file_path(command)?,
+            args: args.clone(),
+            env: env.clone(),
+            cwd: scratch_dir.clone(),
+            scratch_dir,
+            allow_network: *allow_network,
+        }),
+        McpTransportSpec::StreamableHttp { url, headers } => {
+            McpTransportKind::StreamableHttp(McpHttpTransportConfig {
+                url: url.clone(),
+                headers: headers.clone(),
+            })
+        }
+    };
+    let server_config = McpServerConfig {
+        server_id: mcp_export.server_id.clone(),
+        description: mcp_export.description.clone(),
+        transport,
+        capability: mcp_export.capability,
+        timeout: Duration::from_secs(mcp_export.timeout_secs.max(1) as u64),
+    };
+    Ok(server_config)
+}

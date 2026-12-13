@@ -150,7 +150,7 @@ impl AgentRuntimeService {
         self.prepare_root_template_recovery(&mut template).await?;
         let source = namespace_with_package_references(
             system_namespace.snapshot(),
-            &template.launch_context,
+            &mut template.launch_context,
         )?;
         let namespace = project_boot_unit_namespace(&source.snapshot(), unit)?;
         let live_namespace = LiveNamespace::new(namespace);
@@ -326,20 +326,23 @@ impl AgentRuntimeService {
                 "read-only child received a writable service"
             );
             let mounts = invocation.namespace.union_at(&path);
-            let owned = self
-                .service_activation
-                .get()
-                .is_some_and(|d| matches!(mounts.as_slice(), [one] if d.fileserver_manager.owns_mount(&path, one)));
+            let owned = matches!(mounts.as_slice(), [one] if if path.starts_with("/mnt/mcp/") {
+                parent.launch_context.mcp_mounts.get(&path).is_some_and(|b| b.owns(one))
+            } else {
+                self.service_activation.get().is_some_and(|d| d.fileserver_manager.owns_mount(&path, one))
+            });
             ensure!(owned, "service binding unavailable for delegation");
         }
-        ensure!(
-            remaining.is_empty(),
-            "requested service mount missing from child namespace"
-        );
-        let template = child_template(&parent, invocation, &request)?;
+        ensure!(remaining.is_empty(), "requested service mount missing from child namespace");
+        let mut template = child_template(&parent, invocation, &request)?;
+        let namespace = crate::mcpfs::binding::delegated(
+            &mut template.launch_context,
+            &invocation.namespace,
+            &policy.allowed_mounts,
+        )?;
         Ok(AgentLaunch {
             template,
-            namespace: LiveNamespace::new(invocation.namespace.clone()),
+            namespace: LiveNamespace::new(namespace),
             request: Some(request),
             ready: None,
             stop: None,

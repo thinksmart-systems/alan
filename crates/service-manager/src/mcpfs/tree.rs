@@ -119,6 +119,12 @@ impl Tree {
         Ok(())
     }
 
+    pub fn needs_body(&self, qid: Qid) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.qid == qid && entry.remote.is_some())
+    }
+
     pub async fn load(&self, qid: Qid, client: &McpClient) -> Result<(), ErrorCode> {
         let entry = self
             .entries
