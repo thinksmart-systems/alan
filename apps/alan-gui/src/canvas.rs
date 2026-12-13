@@ -1634,7 +1634,7 @@ fn build_handoff_receipt(i: &Instance) -> Option<HandoffReceiptData> {
         .snap
         .tape_frames
         .iter()
-        .any(|f| f.kind == crate::model::TapeKind::Input);
+        .any(|f| f.kind == crate::model::TapeKind::Input && f.rollback_turns.is_some());
     Some(HandoffReceiptData {
         source_key: i.key().to_string(),
         agent_path: i.agent_path(),

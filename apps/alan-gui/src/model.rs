@@ -905,6 +905,7 @@ pub enum TapeKind {
     Output,
     Tool,
     Checkpoint,
+    Rollback(usize),
     System,
 }
 
@@ -915,6 +916,7 @@ impl TapeKind {
             Self::Output => "Output",
             Self::Tool => "Tool",
             Self::Checkpoint => "Checkpoint",
+            Self::Rollback(_) => "Rollback",
             Self::System => "State",
         }
     }
@@ -1049,6 +1051,12 @@ pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
                 ("message", "assistant") => TapeKind::Output,
                 ("tool_call" | "tool_result" | "action", _) => TapeKind::Tool,
                 ("checkpoint", _) => TapeKind::Checkpoint,
+                ("rollback", _) => TapeKind::Rollback(
+                    v["turns"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(usize::MAX),
+                ),
                 _ => TapeKind::System,
             };
             let label = match (raw_kind.as_str(), role) {
@@ -1061,6 +1069,7 @@ pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
                     .map(|n| format!("Tool · {n}"))
                     .unwrap_or_else(|| "Tool call".into()),
                 ("checkpoint", _) => "Checkpoint".to_string(),
+                ("rollback", _) => "Rolled back in memory".to_string(),
                 _ => raw_kind.clone(),
             };
             let body = v
@@ -1099,8 +1108,12 @@ pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
     }
     // Compute turns required to roll back to each checkpoint (after) or input (inclusive).
     let mut input_turns_after = 0usize;
+    let mut removed = 0usize;
     for frame in frames.iter_mut().rev() {
         match frame.kind {
+            TapeKind::Rollback(count) => removed = removed.saturating_add(count),
+            TapeKind::Input if removed > 0 => removed -= 1,
+            TapeKind::Checkpoint if removed > 0 => {}
             TapeKind::Input => {
                 input_turns_after += 1;
                 frame.rollback_turns = Some(input_turns_after);
@@ -1428,6 +1441,26 @@ not json
         assert_eq!(carry.push(&bytes[..2]), "");
         assert_eq!(carry.push(&bytes[2..4]), "你");
         assert_eq!(carry.push(&bytes[4..]), "好");
+    }
+
+    #[test]
+    fn rollback_markers_exclude_removed_inputs_and_checkpoints_from_later_targets() {
+        let frames = parse_tape_frames(
+            br#"{"kind":"message","role":"user","content":"one"}
+{"kind":"checkpoint","id":"kept"}
+{"kind":"message","role":"user","content":"two"}
+{"kind":"checkpoint","id":"gone"}
+{"kind":"message","role":"user","content":"three"}
+{"kind":"rollback","turns":1}
+{"kind":"rollback","turns":1}
+{"kind":"message","role":"user","content":"four"}"#,
+            32,
+        );
+        let targets: Vec<_> = frames.iter().map(|f| f.rollback_turns).collect();
+        assert_eq!(
+            targets,
+            [Some(2), Some(1), None, None, None, None, None, Some(1)]
+        );
     }
 
     #[test]

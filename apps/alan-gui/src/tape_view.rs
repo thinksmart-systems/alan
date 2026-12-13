@@ -124,7 +124,9 @@ struct RollbackPreview {
 }
 
 fn has_undoable_turn(frames: &[TapeFrame]) -> bool {
-    frames.iter().any(|f| f.kind == TapeKind::Input)
+    frames
+        .iter()
+        .any(|f| f.kind == TapeKind::Input && f.rollback_turns.is_some())
 }
 
 fn checkpoint_rollback_turns(all_frames: &[TapeFrame], frame: &TapeFrame) -> Option<usize> {
@@ -413,7 +415,7 @@ fn frame_row(
         TapeKind::Output => ink::run(),
         TapeKind::Tool => ink::wait(),
         TapeKind::Checkpoint => ink::accent(),
-        TapeKind::System => ink::muted(),
+        TapeKind::System | TapeKind::Rollback(_) => ink::muted(),
     };
     let is_selected_cp = move || {
         selected_checkpoint

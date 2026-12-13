@@ -715,17 +715,8 @@ async fn apply_control(
             "Queue resume requested"
         }
         Control::Rollback { turns, tape } => {
-            let current = session
-                .shell
-                .cat(&format!("{target}/machine/tape"))
-                .await
-                .map_err(|e| anyhow::anyhow!("Cannot verify rollback target ({e:?})"))?;
-            anyhow::ensure!(
-                crate::model::content_hash(&current) == tape,
-                "Tape changed before rollback. Review the current checkpoint."
-            );
-            session.rollback(target, turns).await?;
-            "Rollback requested"
+            session.rollback(target, turns, tape).await?;
+            "Rolled back in memory only"
         }
     };
     Ok(message.into())
@@ -810,6 +801,10 @@ mod tests {
             (Fid(112), Fid(113), "units", FileKind::Dir),
             (Fid(113), Fid(114), "root-agent", FileKind::Dir),
             (Fid(114), Fid(115), "pid", FileKind::File),
+            (Fid(103), Fid(116), "checkpoints", FileKind::Dir),
+            (Fid(116), Fid(117), "current", FileKind::File),
+            (Fid(103), Fid(118), "ui", FileKind::Dir),
+            (Fid(118), Fid(119), "events", FileKind::File),
         ];
         for (parent, child, name, kind) in entries {
             fs.create(parent, child, name, kind).await.unwrap();
@@ -951,6 +946,14 @@ mod tests {
                 .await
                 .is_err()
         );
+        session
+            .shell
+            .write(
+                "/agent/7/machine/checkpoints/current",
+                format!("sha256:{}", "1".repeat(64)).as_bytes(),
+            )
+            .await
+            .unwrap();
         session.shell.write(tape, b"new turn").await.unwrap();
         assert!(
             apply_control(&session, active, "first", active, rollback())
@@ -962,6 +965,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session.shell.cat(ctl).await.unwrap(), b"interrupt");
+    }
+
+    #[tokio::test]
+    async fn rollback_requires_a_matching_engine_receipt_for_the_reviewed_checkpoint() {
+        for accepted in [true, false] {
+            let session = test_session().await;
+            let active = "/agent/7";
+            let root = format!("sha256:{}", "a".repeat(64));
+            session
+                .shell
+                .write("/agent/7/machine/checkpoints/current", root.as_bytes())
+                .await
+                .unwrap();
+            let send = apply_control(
+                &session,
+                active,
+                "first",
+                active,
+                Control::Rollback {
+                    turns: 1,
+                    tape: crate::model::content_hash(&Vec::<u8>::new()),
+                },
+            );
+            let owner = async {
+                let ctl = "/agent/7/machine/ctl";
+                let bytes = loop {
+                    let bytes = session.shell.cat(ctl).await.unwrap();
+                    if !bytes.is_empty() {
+                        break bytes;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let request: serde_json::Value =
+                    serde_json::from_str(text.strip_prefix("ctl-v1 ").unwrap()).unwrap();
+                assert_eq!(request["command"], format!("rollback-if-current {root} 1"));
+                let result = |id: &str, command: &str, ok: bool| {
+                    serde_json::json!({
+                    "type":"control_result","id":id,"command":command,"ok":ok,"detail":"Tape changed"
+                }).to_string()
+                };
+                let id = request["id"].as_str().unwrap();
+                let cmd = request["command"].as_str().unwrap();
+                let events = [
+                    result(id, cmd, accepted),
+                    result(id, "unrelated", !accepted),
+                    result("another", cmd, !accepted),
+                ]
+                .join("\n");
+                session
+                    .shell
+                    .write("/agent/7/machine/ui/events", events.as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let (receipt, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                tokio::join!(send, owner)
+            })
+            .await
+            .unwrap();
+            assert_eq!(receipt.is_ok(), accepted, "{receipt:?}");
+            if !accepted {
+                assert!(receipt.unwrap_err().to_string().contains("Tape changed"));
+            }
+        }
     }
 
     #[test]
