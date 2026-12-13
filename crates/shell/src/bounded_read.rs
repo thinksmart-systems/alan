@@ -1,16 +1,43 @@
-//! Finite reads retain their descriptor owner across acquisition and cleanup.
+//! Finite reads and live tails retain their descriptor owner across acquisition and cleanup.
 use super::*;
 use std::time::Duration;
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
-struct ReadFid {
+pub(super) struct ReadFid {
     shell: Shell,
     fid: Option<Fid>,
 }
 
 impl ReadFid {
-    async fn close(&mut self) -> Result<(), ErrorCode> {
+    pub(super) fn new(shell: &Shell) -> Self {
+        Self {
+            shell: shell.clone(),
+            fid: Some(shell.alloc_fid()),
+        }
+    }
+
+    pub(super) fn target(&self) -> (&Shell, Fid) {
+        (&self.shell, self.fid.expect("read fid owned"))
+    }
+
+    pub(super) async fn open(&self, path: &str) -> Result<(), ErrorCode> {
+        let (shell, fid) = self.target();
+        match shell
+            .fs
+            .call(Request::Walk {
+                fid: Fid::ROOT,
+                newfid: fid,
+                names: split_path(path),
+            })
+            .await?
+        {
+            Response::Walk { .. } => shell.open(fid, OpenMode::Read).await.map(|_| ()),
+            _ => Err(ErrorCode::Io),
+        }
+    }
+
+    pub(super) async fn close(&mut self) -> Result<(), ErrorCode> {
         let result = tokio::time::timeout(
             CLEANUP_TIMEOUT,
             self.shell.clunk(self.fid.expect("read fid owned")),
@@ -27,9 +54,11 @@ impl Drop for ReadFid {
     fn drop(&mut self) {
         // An aborted caller still owes cleanup for a walk that already bound
         // its fid. The cleanup itself must not retain a stuck server forever.
-        if let Some(fid) = self.fid.take() {
+        if let Some(fid) = self.fid.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
             let shell = self.shell.clone();
-            tokio::spawn(async move {
+            handle.spawn(async move {
                 let _ = tokio::time::timeout(CLEANUP_TIMEOUT, shell.clunk(fid)).await;
             });
         }
@@ -49,25 +78,10 @@ impl Shell {
         max_bytes: u64,
         timeout: Duration,
     ) -> Result<Vec<u8>, ErrorCode> {
-        let fid = self.alloc_fid();
-        let mut owner = ReadFid {
-            shell: self.clone(),
-            fid: Some(fid),
-        };
+        let mut owner = ReadFid::new(self);
         let result = tokio::time::timeout(timeout, async {
-            match self
-                .fs
-                .call(Request::Walk {
-                    fid: Fid::ROOT,
-                    newfid: fid,
-                    names: split_path(path),
-                })
-                .await?
-            {
-                Response::Walk { .. } => {}
-                _ => return Err(ErrorCode::Io),
-            }
-            self.open(fid, OpenMode::Read).await?;
+            owner.open(path).await?;
+            let (_, fid) = owner.target();
             let available = self.length(fid).await?;
             let remaining = available.checked_sub(offset).ok_or(ErrorCode::NotFound)?;
             let length = length.unwrap_or(remaining);
