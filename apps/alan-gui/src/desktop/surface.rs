@@ -274,11 +274,9 @@ pub(crate) fn menu(store: Store) -> View {
                 .border_color(ink::line_strong())
                 .shadow(floating())
                 .child(item("New", "Blank view    ⌘N", |s| s.new_view()))
-                .child(item(
-                    "New Agent",
-                    "Request a delegated task from Root",
-                    |s| s.delegate(),
-                ))
+                .child(item("New Agent", "Read-only background task", |s| {
+                    s.delegate()
+                }))
                 .child(item(
                     "New instance",
                     "Independent Root in this project",

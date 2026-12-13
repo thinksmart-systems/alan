@@ -2191,6 +2191,17 @@ impl Store {
                 self.release_start_prompts(&key, None);
             }
             Update::Detached(_) => {}
+            Update::CreationFailed { request, message } => {
+                self.desktop.failed_creations.update(|list| {
+                    if !list.contains(&request) {
+                        list.push(request);
+                    }
+                });
+                self.toast.set(Some((
+                    format!("New Agent · {message} · Reopen New Agent to edit"),
+                    false,
+                )));
+            }
             Update::InputWritten { key, write } => {
                 let uncertain = write.uncertain;
                 let id = write.id.clone();

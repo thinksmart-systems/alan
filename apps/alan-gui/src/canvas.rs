@@ -1066,6 +1066,7 @@ fn process_receipts(store: Store) -> View {
                             fk.clone(),
                             cur.clone(),
                             p.agent_path.clone(),
+                            p.title.clone(),
                             p.status.clone(),
                         )
                     },
@@ -1104,7 +1105,9 @@ fn process_receipts(store: Store) -> View {
                                         move || p_status.clone(),
                                         16.0,
                                     ))
-                                    .child(body(title_text).font_weight(FontWeight::MEDIUM))
+                                    .child(
+                                        body(title_text).font_weight(FontWeight::MEDIUM).truncate(),
+                                    )
                                     .child(mono_small(format!("#{}", p.pid)))
                                     .child(tag(iso))
                                     .child(view().flex_1())

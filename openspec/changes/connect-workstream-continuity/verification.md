@@ -192,3 +192,22 @@ name. The interactive lease protects the record read. Preparation returns
 `workstream_exists` without invoking the spawn callback or changing the
 archive. Reproduce with `cargo test --locked --offline -p alan-agent-engine
 --lib one_off_tests`.
+
+### Creating and revisiting an Agent on the desktop
+
+A freshly launched macOS arm64 development shell used a private Home,
+a bound project, a managed Host without automatic mounts and a scripted
+model endpoint. Select New Agent in Quick Open, enter a name and first task,
+and choose Create Agent. The Root stayed focused and did not call the
+model. Only the child reached the endpoint. Quick Open exposed both the
+waiting decision and the child. Selecting the Agent opened a second tile
+with one pending request. A separate aP client answered the same request
+and the next child turn contained that answer. Returning to the original
+tile left the one-off stream archived with read-only access.
+
+Two runs exercised Quit at different points. Immediately after switching
+back, incomplete activity evidence produced a confirmation. After fresh
+observations the dock showed zero running and zero awaiting input. Quit
+exited without confirmation. Both managed Hosts stopped. This checks the
+native creation form and focus flow. The answer used aP directly and the
+fixture does not qualify a hosted model.

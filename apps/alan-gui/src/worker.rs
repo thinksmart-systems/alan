@@ -68,6 +68,10 @@ pub enum Intent {
         agent: String,
         body: String,
     },
+    NewAgent {
+        key: Key,
+        request: alan_agent_protocol::NewAgentRequest,
+    },
     Submit {
         agent: String,
         key: Key,
@@ -141,6 +145,10 @@ pub enum Update {
         key: Key,
         write: crate::submissions::InputWrite,
     },
+    CreationFailed {
+        request: alan_agent_protocol::NewAgentRequest,
+        message: String,
+    },
     SubmitFailed {
         agent: String,
         key: Key,
@@ -211,6 +219,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                 let key = match &other {
                     Intent::Namespace { key, .. }
                     | Intent::FirstInput { key, .. }
+                    | Intent::NewAgent { key, .. }
                     | Intent::Submit { key, .. }
                     | Intent::Respond { key, .. }
                     | Intent::FocusAgent { key, .. }
@@ -244,6 +253,7 @@ fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
             mounts: vec![],
             message,
         },
+        Intent::NewAgent { request, .. } => Update::CreationFailed { request, message },
         Intent::Submit {
             key,
             agent,
@@ -618,6 +628,20 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
         other => other,
     };
     match command {
+        Intent::NewAgent { key, request } => {
+            let result = if key == session.boot_id {
+                session.new_agent(&request).await
+            } else {
+                Err(anyhow::anyhow!("Host changed"))
+            };
+            match result {
+                Ok(write) => Update::InputWritten { key, write },
+                Err(err) => Update::CreationFailed {
+                    request,
+                    message: format!("{err:#}"),
+                },
+            }
+        }
         Intent::Submit {
             agent: target,
             key,
@@ -906,6 +930,9 @@ mod tests {
             (Fid(116), Fid(117), "current", FileKind::File),
             (Fid(103), Fid(118), "ui", FileKind::Dir),
             (Fid(118), Fid(119), "events", FileKind::File),
+            (Fid(111), Fid(130), "work", FileKind::Dir),
+            (Fid(130), Fid(131), "catalog", FileKind::File),
+            (Fid(130), Fid(132), "new", FileKind::File),
         ];
         for (parent, child, name, kind) in entries {
             fs.create(parent, child, name, kind).await.unwrap();
@@ -919,6 +946,50 @@ mod tests {
             boot_id: "first".into(),
             runtime_dir: PathBuf::new(),
         }
+    }
+    #[tokio::test]
+    async fn creation_rechecks_the_bound_root_and_cannot_become_prompt_input() {
+        let mut session = test_session().await;
+        session.boot_id = crate::client::fresh_uuid_v4();
+        let boot = &session.boot_id;
+        let sh = &session.shell;
+        sh.write("/mnt/service-manager/units/root-agent/pid", b"7")
+            .await
+            .unwrap();
+        let catalog = serde_json::json!({"version":1,"boot_id":boot,"root_pid":7,"project_key":"p","active":[]});
+        sh.write("/mnt/work/catalog", catalog.to_string().as_bytes())
+            .await
+            .unwrap();
+        let target = session.project_root("/agent/7", &mut []).await.unwrap();
+        let request = target.request("researcher", "!pwd").unwrap();
+        let submit = |req| Intent::NewAgent {
+            key: boot.clone(),
+            request: req,
+        };
+        for case in 0..3 {
+            let mut wrong = request.clone();
+            match case {
+                0 => wrong.project_key = "other".into(),
+                1 => wrong.boot_id = crate::client::fresh_uuid_v4().parse().unwrap(),
+                _ => wrong.root_pid = 6,
+            }
+            assert!(
+                matches!(execute(&session,"/agent/9",submit(wrong.clone())).await,Update::CreationFailed{request,..} if request==wrong)
+            );
+        }
+        assert!(sh.cat("/mnt/work/new").await.unwrap().is_empty());
+        assert!(
+            matches!(execute(&session,"/agent/9",submit(request.clone())).await,Update::InputWritten{write,..} if write.id==request.id.to_string() && write.agent=="/agent/7" && !write.admitted)
+        );
+        let bytes = sh.cat("/mnt/work/new").await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<alan_agent_protocol::NewAgentRequest>(&bytes).unwrap(),
+            request
+        );
+        assert!(sh.cat("/agent/7/io/input").await.unwrap().is_empty());
+        let (updates, mut rx) = mpsc::unbounded_channel();
+        reject_write(submit(request.clone()), &updates);
+        assert!(matches!(rx.try_recv(), Ok(Update::CreationFailed{request:r,..}) if request==r));
     }
     #[tokio::test]
     async fn missing_child_tape_does_not_disconnect_a_live_sibling() {

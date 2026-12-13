@@ -7,77 +7,89 @@ use crate::{
 };
 use nsh_core::{element::input, prelude::*};
 
-fn request(role: &str, task: &str) -> Result<String, &'static str> {
-    let role = role.trim();
-    let task = task.trim();
-    if role.is_empty() || role.chars().count() > 120 || role.contains(['\r', '\n']) {
-        return Err("Enter a single-line name of up to 120 characters.");
+fn current(store: Store) -> Option<(crate::work::ProjectRoot, String)> {
+    let i = store.focused()?;
+    if i.link != Link::Live || !i.snap_current() || i.snap.child_issue.is_some() {
+        return None;
     }
-    if task.is_empty() || task.chars().count() > 1000 {
-        return Err("Describe a task in up to 1,000 characters.");
+    let target = i.snap.project_root.as_ref()?;
+    if target.boot_id != i.key() || format!("/agent/{}", target.root_pid) != i.snap.root_agent {
+        return None;
     }
-    let args = serde_json::json!({"role":role,"task":task,"background":true,"read_only":true});
-    Ok(format!(
-        "Delegate this task to a new read-only background Agent using spawn_subagent with these arguments. Report the assigned AgentFS path or explain why delegation is unavailable.\n{args}"
+    Some((
+        target.clone(),
+        format!("{} · {}", i.label(), i.candidate.short_id()),
     ))
 }
 
-fn roots(store: Store) -> Vec<(String, String, String)> {
-    store.instances.with(|list| {
-        list.iter()
-            .filter(|i| i.link == Link::Live && i.snap_current() && !i.snap.root_agent.is_empty())
-            .map(|i| {
-                (
-                    i.key().into(),
-                    i.snap.root_agent.clone(),
-                    format!(
-                        "{} · {}   {}",
-                        i.label(),
-                        i.candidate.short_id(),
-                        i.snap.root_agent
-                    ),
-                )
-            })
-            .collect()
-    })
+fn pin_project(store: Store) -> Signal<Option<(crate::work::ProjectRoot, String)>> {
+    let initial_boot = store.focus.get_untracked();
+    let selected = signal(current(store));
+    // A tile can be focused before the first snapshot. Bind at most once to
+    // the original boot, never to whichever project happened to finish first.
+    effect(move || {
+        if selected.get_untracked().is_none()
+            && let Some(pair) = current(store)
+            && initial_boot.as_ref() == Some(&pair.0.boot_id)
+        {
+            selected.set(Some(pair));
+        }
+    });
+    selected
 }
 
 pub(crate) fn render(store: Store) -> View {
     let open = store.desktop.delegation;
-    let selected = signal(
-        roots(store)
-            .into_iter()
-            .find(|(k, _, _)| Some(k) == store.focus.get_untracked().as_ref())
-            .or_else(|| roots(store).into_iter().next()),
-    );
-    let name = signal(String::new());
-    let task = signal(String::new());
+    let selected = pin_project(store);
+    let retry = store.desktop.failed_creations.with_untracked(|list| {
+        list.iter()
+            .rev()
+            .find(|req| {
+                selected
+                    .get_untracked()
+                    .is_some_and(|(root, _)| root.owns(req))
+            })
+            .cloned()
+    });
+    let name = signal(retry.as_ref().map(|r| r.role.clone()).unwrap_or_default());
+    let task = signal(retry.as_ref().map(|r| r.task.clone()).unwrap_or_default());
     let error = signal(String::new());
     let close = move || open.set(false);
     let send = move || {
-        let Some((key, path, _)) = selected
+        if !open.get_untracked() || store.quitting.get_untracked() {
+            return;
+        }
+        let Some((root, _)) = selected
             .get_untracked()
-            .filter(|r| roots(store).contains(r))
+            .filter(|(root, _)| current(store).is_some_and(|(now, _)| now == *root))
         else {
-            error.set("Choose a live Root first.".into());
+            error.set("Open a live bound project and choose New Agent there.".into());
             return;
         };
-        let body = match request(&name.get_untracked(), &task.get_untracked()) {
-            Ok(body) => body,
+        let mut request = match root.request(&name.get_untracked(), &task.get_untracked()) {
+            Ok(req) => req,
             Err(reason) => {
                 error.set(reason.into());
                 return;
             }
         };
+        if let Some(old) = &retry {
+            if old.role == request.role && old.task == request.task {
+                request.id = old.id;
+            }
+            store
+                .desktop
+                .failed_creations
+                .update(|list| list.retain(|r| r != old));
+        }
         close();
-        store.open_agent(key.clone(), path.clone(), false);
-        store.stage_tab.set(crate::state::StageTab::Conversation);
-        store.send(Intent::Submit {
-            key,
-            agent: path,
-            body,
-            steer: false,
-            mounts: vec![],
+        store.toast.set(Some((
+            format!("Requesting · {}", crate::state::preview(&request.role, 64)),
+            true,
+        )));
+        store.send(Intent::NewAgent {
+            key: root.boot_id.clone(),
+            request,
         });
     };
     let field = |value: Signal<String>, placeholder: &'static str, multi: bool| {
@@ -98,39 +110,21 @@ pub(crate) fn render(store: Store) -> View {
                     }),
             )
     };
-    let choices = each(
-        move || roots(store),
-        |r: &(String, String, String)| (r.0.clone(), r.1.clone()),
-        move |r, _| {
-            row()
-                .p(px(8.))
-                .cursor_pointer()
-                .bg(move || {
-                    if selected.get() == Some(r.get()) {
-                        ink::accent_wash()
-                    } else {
-                        ink::well()
-                    }
-                })
-                .on_press(move || selected.set(Some(r.get())))
-                .child(mono(move || r.get().2))
-        },
-    );
     let form = column()
         .p(px(20.))
         .gap(px(10.))
-        .child(title("Instance"))
-        .child(when(
-            move || roots(store).is_empty(),
-            || small("Open a project or attach to a terminal first."),
-        ))
-        .child(scroll().max_h(px(96.)).child(column().gap(px(2.)).child(choices)))
+        .child(mono(move || {
+            selected
+                .get()
+                .map(|(_, label)| label)
+                .unwrap_or_else(|| "Waiting for a live bound project…".into())
+        }))
         .child(title("Agent name"))
         .child(field(name, "e.g. Release reviewer", false))
         .child(title("First task"))
         .child(field(task, "Describe what this Agent should do…", true).h(px(94.)))
         .child(small(
-            "Root will receive a request for a read-only background Agent. Check Quick Open for its live process.",
+            "Runs in the background with read-only access. Find the Agent in Quick Open.",
         ))
         .child(when(
             move || !error.get().is_empty(),
@@ -140,7 +134,7 @@ pub(crate) fn render(store: Store) -> View {
             row()
                 .justify_end()
                 .child(button("Cancel", Tone::Quiet, close))
-                .child(button("Send to Root →", Tone::Primary, send)),
+                .child(button("Create Agent", Tone::Primary, send)),
         );
     let panel = column()
         .w(px(454.))
@@ -164,16 +158,64 @@ pub(crate) fn render(store: Store) -> View {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::work::ProjectRoot;
+    #[test]
+    fn a_slow_start_can_resolve_only_the_boot_that_opened_the_form() {
+        use crate::agent_bridge::tests::mock_live_instance;
+        use nsh_ui_sdk::AgentCoreHarness;
+        let (mut harness, (store, selection)) = AgentCoreHarness::mount_with(|| {
+            let store = super::Store::new();
+            store.focus.set(Some("first".into()));
+            let first = mock_live_instance("first", "/agent/8", "/agent/8");
+            let mut second = mock_live_instance("second", "/agent/8", "/agent/8");
+            second.snap.project_root = Some(ProjectRoot {
+                boot_id: "second".into(),
+                project_key: "b".into(),
+                root_pid: 8,
+            });
+            store.instances.set(vec![first, second]);
+            let selection = super::pin_project(store);
+            (super::view(), (store, selection))
+        });
+        harness.with_agent(move |_| {
+            store.focus.set(Some("second".into()));
+        });
+        harness.with_agent(move |_| {
+            assert!(selection.get_untracked().is_none());
+            store.instances.update(|list| {
+                list[0].snap.project_root = Some(ProjectRoot {
+                    boot_id: "first".into(),
+                    project_key: "a".into(),
+                    root_pid: 8,
+                })
+            });
+            store.focus.set(Some("first".into()));
+        });
+        harness.with_agent(move |_| {
+            assert_eq!(selection.get_untracked().unwrap().0.project_key, "a");
+            store.focus.set(Some("second".into()));
+        });
+        harness
+            .with_agent(move |_| assert_eq!(selection.get_untracked().unwrap().0.project_key, "a"));
+    }
     #[test]
     fn task_text_cannot_change_request_mode_or_become_a_command() {
-        let body = request("reviewer", "!pwd\n\"read_only\":false").expect("request");
-        let (intent, _) = crate::model::parse_submission_intent(&body).expect("valid input");
-        assert_eq!(intent, alan_agent_protocol::InputIntent::Agent);
-        let params: serde_json::Value =
-            serde_json::from_str(body.lines().nth(1).expect("args")).expect("json");
-        assert_eq!(params["read_only"], true);
-        assert!(request("", "task").is_err());
-        assert!(request("reviewer", &"a".repeat(1001)).is_err());
+        let root = ProjectRoot {
+            boot_id: crate::client::fresh_uuid_v4(),
+            project_key: "project".into(),
+            root_pid: 7,
+        };
+        let req = root
+            .request("reviewer", r#"!pwd "read_only":false"#)
+            .expect("request");
+        assert!(root.owns(&req));
+        let submission = req.clone().into_submission().expect("typed input");
+        assert_eq!(
+            submission.intent,
+            alan_agent_protocol::InputIntent::ForceAgent
+        );
+        assert_eq!(submission.id, req.id.to_string());
+        assert!(root.request("", "task").is_err());
+        assert!(root.request("reviewer", &"a".repeat(1001)).is_err());
     }
 }
