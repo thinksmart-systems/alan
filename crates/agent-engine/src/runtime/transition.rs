@@ -12,6 +12,7 @@ pub(crate) use submission::{
 };
 mod namespace_environment;
 pub(crate) use namespace_environment::read_action_evidence;
+mod new_agent;
 pub(crate) mod owner_work;
 mod parallel_read_tools;
 mod parallel_subagents;
@@ -21,11 +22,9 @@ use turn_execution::finalize_replayed_tool_end_turn_best_effort;
 pub use turn_execution::validate_response_schema;
 
 pub(crate) use accepted_submission::{accepts_inband_submissions, advance_accepted_submission};
-#[cfg(test)]
-pub(in crate::runtime) use turn_execution::orchestrate_tool_batch;
-#[cfg(test)]
-pub(in crate::runtime) use turn_execution::run_turn_with_cancel;
 use turn_execution::run_turn_with_writer;
+#[cfg(test)]
+pub(in crate::runtime) use turn_execution::{orchestrate_tool_batch, run_turn_with_cancel};
 
 #[cfg(test)]
 pub(super) use namespace_environment::NamespaceRequestRecord;

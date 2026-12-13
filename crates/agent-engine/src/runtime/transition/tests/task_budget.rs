@@ -245,3 +245,102 @@ async fn budget_limits_virtual_tool_batch_and_preserves_only_unexecuted_calls() 
         1
     );
 }
+
+#[tokio::test]
+async fn new_agent_budget_extension_replays_exact_creation_without_generation() {
+    use alan_agent_protocol::{ContentPart, NewAgentRequest};
+    let mut state = runtime_state_with_provider(SlowRetryableProvider {
+        calls: Default::default(),
+    });
+    let projects = TempDir::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    let binding = crate::bind_project_dir(projects.path(), dir.path(), None).unwrap();
+    let boot_id = uuid::Uuid::new_v4();
+    state.environment = state.environment.with_primary_boot(boot_id);
+    state.runtime_config.project_startup_context =
+        Some(crate::ProjectStartupContext::load_read_only(projects.path(), &binding).unwrap());
+    state.runtime_config.ad_hoc_subagent_spawn_enabled = true;
+    state.core_config.task_budget.tool_calls = NonZeroU64::new(1).unwrap();
+    let id = uuid::Uuid::new_v4();
+    let submission = NewAgentRequest {
+        version: 1,
+        id,
+        boot_id,
+        project_key: binding.project_key,
+        root_pid: 1,
+        role: "review".into(),
+        task: "inspect".into(),
+    }
+    .into_submission()
+    .unwrap();
+    state.machine.accept_submission(&submission.id);
+    crate::runtime::task_budget::begin(&mut state)
+        .await
+        .unwrap();
+    state
+        .machine
+        .task_budget
+        .as_ref()
+        .unwrap()
+        .reserve(crate::agent_machine::task_budget::Admission::Tool)
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    assert!(
+        new_agent::handle(
+            &mut state,
+            &submission,
+            &mut |event| {
+                events.push(event);
+                async {}
+            },
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        state
+            .machine
+            .tool_payload_by_call_id(&submission.id)
+            .is_none()
+    );
+    let request_id = events
+        .into_iter()
+        .find_map(|e| match e {
+            Event::Yield { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .unwrap();
+    let action = handle_runtime_op(
+        &mut state,
+        Op::Resume {
+            request_id,
+            content: vec![ContentPart::structured(json!({"choice":"approve"}))],
+        },
+        &mut |_| async {},
+    )
+    .await
+    .unwrap();
+    let RuntimeOpAction::ReplayApprovedToolBatch {
+        tool_calls,
+        resume_with_generation: false,
+        approved_tool_escalation_call_id: None,
+        approved_unknown_effect_call_id: None,
+        ..
+    } = action
+    else {
+        panic!("expected a governed creation replay")
+    };
+    let [call] = tool_calls.as_slice() else {
+        panic!("expected one call")
+    };
+    assert_eq!(call.id, submission.id);
+    assert_eq!(call.name, "spawn_subagent");
+    assert_eq!(
+        call.arguments["stream_name"],
+        format!("agent-{}", id.simple())
+    );
+    assert_eq!(call.arguments["create_only"], true);
+    assert_eq!(call.arguments["read_only"], true);
+}

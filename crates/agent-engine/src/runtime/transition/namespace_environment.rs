@@ -192,6 +192,7 @@ pub struct NamespaceToolActionOutput {
 /// Namespace-backed environment for an Agent Process.
 #[derive(Clone)]
 pub struct NamespaceRuntimeEnvironment {
+    pub(super) primary_boot: Option<uuid::Uuid>,
     pub(crate) task_budget_binding: crate::TaskBudgetBinding,
     pub(crate) operation_cleanup: NamespaceOperationCleanup,
     pub(crate) shadow_evaluation: Option<Arc<super::super::shadow_evaluation::ShadowEvaluation>>,
@@ -411,6 +412,7 @@ impl NamespaceRuntimeEnvironment {
         llm_connection: impl Into<String>,
     ) -> Self {
         Self {
+            primary_boot: None,
             task_budget_binding: Default::default(),
             operation_cleanup: Default::default(),
             shadow_evaluation: None,
@@ -450,6 +452,12 @@ impl NamespaceRuntimeEnvironment {
         port: Arc<dyn super::super::write_isolation::WorkspaceIsolationPort>,
     ) -> Self {
         self.workspace_isolation = Some(port);
+        self
+    }
+
+    /// Only the current primary project Root accepts explicit child creation.
+    pub fn with_primary_boot(mut self, boot: uuid::Uuid) -> Self {
+        self.primary_boot = Some(boot);
         self
     }
 
