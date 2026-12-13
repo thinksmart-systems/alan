@@ -51,6 +51,9 @@ pub enum ProjectAction {
         /// Target directory path to inspect (defaults to current working directory)
         #[arg(long, value_name = "PATH")]
         path: Option<PathBuf>,
+        /// Refuse to read or acknowledge a different project after a binding change
+        #[arg(long, value_name = "PROJECT_KEY")]
+        expect_project: Option<String>,
         /// Mark a single unread digest as digested by `run_id`
         #[arg(long, value_name = "RUN_ID", conflicts_with = "ack_all")]
         ack: Option<String>,
@@ -255,6 +258,7 @@ pub fn run_with_projects_root(
         }
         ProjectAction::Inbox {
             path,
+            expect_project,
             ack,
             ack_all,
             all,
@@ -262,6 +266,12 @@ pub fn run_with_projects_root(
         } => {
             let target = resolve_target_dir(cwd, path.as_deref())?;
             let binding = require_bound_project(projects_root, &target)?;
+            ensure!(
+                expect_project
+                    .as_ref()
+                    .is_none_or(|key| key == &binding.project_key),
+                "Inbox project changed. Refresh the project before retrying."
+            );
             if let Some(run_id) = ack {
                 let entry =
                     mark_inbox_digest_digested(projects_root, &binding.project_key, run_id.trim())?;
@@ -276,9 +286,11 @@ pub fn run_with_projects_root(
                 format_inbox_ack_output(&report, json)
             } else if ack_all {
                 let entries = mark_all_inbox_digests_digested(projects_root, &binding.project_key)?;
+                let unread_count =
+                    list_unread_inbox_digests(projects_root, &binding.project_key)?.len();
                 let report = ProjectInboxReport {
                     project_key: binding.project_key,
-                    unread_count: 0,
+                    unread_count,
                     acknowledged_count: Some(entries.len()),
                     entries,
                 };
