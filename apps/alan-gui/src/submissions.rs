@@ -8,6 +8,62 @@ use crate::{
 use alan_ap::ErrorCode;
 use nsh_core::prelude::*;
 
+use alan_agent_protocol::{UiEvent, UiInputStatus};
+
+pub fn completion(events: &[u8], id: &str) -> Option<UiInputStatus> {
+    events.rsplit(|b| *b == b'\n').find_map(|line| {
+        if let UiEvent::InputCompleted {
+            submission_ids,
+            status,
+            ..
+        } = serde_json::from_slice(line).ok()?
+            && submission_ids.iter().any(|s| s == id)
+        {
+            return Some(status);
+        }
+        None
+    })
+}
+
+/// Open at the current edge before writing. Retain the same descriptor
+/// even if a one-off child exits between worker refreshes.
+pub async fn observe(
+    session: &crate::client::Session,
+    agent: &str,
+) -> Result<alan_shell::Tail, ErrorCode> {
+    let path = format!("{agent}/machine/ui/events");
+    let offset = session.shell.stat(&path).await?.length;
+    session.shell.tail_from(&path, offset).await
+}
+
+pub async fn wait_for_input(mut events: alan_shell::Tail, id: &str) -> Option<UiInputStatus> {
+    let mut buffer = Vec::new();
+    let mut oversized = false;
+    let result = 'stream: loop {
+        let Ok(bytes) = events.read(4096).await else {
+            break None;
+        };
+        if bytes.is_empty() {
+            break None;
+        }
+        for chunk in bytes.split_inclusive(|c| *c == b'\n') {
+            oversized |= buffer.len() + chunk.len() > 64 * 1024;
+            if !oversized {
+                buffer.extend_from_slice(chunk);
+            }
+            if chunk.ends_with(b"\n") {
+                if !oversized && let Some(status) = completion(&buffer, id) {
+                    break 'stream Some(status);
+                }
+                oversized = false;
+                buffer.clear();
+            }
+        }
+    };
+    let _ = events.close().await;
+    result
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputWrite {
     pub agent: String,
@@ -185,6 +241,33 @@ mod tests {
         reconcile(&mut writes, &snap);
         assert!(writes.is_empty());
         assert_eq!(rows(&snap, &[], true), ["Active · job"]);
+    }
+
+    #[tokio::test]
+    async fn a_held_child_stream_correlates_split_records_after_unlink() {
+        use alan_ap::{Fid, FileKind, FileServer, InProcessTransport, reference::MemFs};
+        use std::sync::Arc;
+        let fs = Arc::new(MemFs::writable());
+        fs.create(Fid::ROOT, Fid(99201), "events", FileKind::File)
+            .await
+            .unwrap();
+        fs.clunk(Fid(99201)).await.unwrap();
+        let shell = alan_shell::Shell::new(InProcessTransport::new(fs.clone()));
+        let other =
+            r#"{"type":"input_completed","submission_ids":["different"],"status":"completed"}"#;
+        let mine = r#"{"type":"input_completed","submission_ids":["mine"],"status":"cancelled"}"#;
+        let data = format!("{}\n{other}\n{mine}\n", "x".repeat(4096 * 17 - 100));
+        shell.write("/events", data.as_bytes()).await.unwrap();
+        let tail = shell.tail("/events").await.unwrap();
+        fs.walk(Fid::ROOT, Fid(99202), &["events".into()])
+            .await
+            .unwrap();
+        fs.remove(Fid(99202)).await.unwrap();
+        assert!(shell.cat("/events").await.is_err());
+        assert_eq!(
+            wait_for_input(tail, "mine").await,
+            Some(UiInputStatus::Cancelled)
+        );
     }
 
     #[test]

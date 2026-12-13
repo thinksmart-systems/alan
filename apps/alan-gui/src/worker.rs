@@ -141,6 +141,12 @@ pub enum Update {
         seq: u64,
         page: crate::desktop::PageContent,
     },
+    ChildInputEnded {
+        key: Key,
+        agent: String,
+        id: String,
+        status: alan_agent_protocol::UiInputStatus,
+    },
     InputWritten {
         key: Key,
         write: crate::submissions::InputWrite,
@@ -315,6 +321,9 @@ async fn supervise(
             return;
         }
     };
+    // A view change must not orphan receipts for already sent child
+    // inputs. Detaching the owning boot cancels its parked readers.
+    let mut observers = tokio::task::JoinSet::new();
     let mut target_agent: Option<String> = None;
     loop {
         let root_agent = match session.root_agent().await {
@@ -337,6 +346,7 @@ async fn supervise(
             &active,
             &mut epoch,
             &mut target_agent,
+            &mut observers,
             commands,
             updates,
         )
@@ -365,12 +375,14 @@ impl Drop for AbortOnDrop {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn follow(
     key: &str,
     session: &Session,
     agent: &str,
     epoch: &mut u64,
     next_agent: &mut Option<String>,
+    observers: &mut tokio::task::JoinSet<()>,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> Follow {
@@ -421,7 +433,7 @@ async fn follow(
     }));
     let _tail_guard = AbortOnDrop(tails);
     refresh_loop(
-        key, session, agent, epoch, next_agent, &dirty, commands, updates,
+        key, session, agent, epoch, next_agent, observers, &dirty, commands, updates,
     )
     .await
 }
@@ -462,6 +474,7 @@ async fn refresh_loop(
     agent: &str,
     epoch: &mut u64,
     next_agent: &mut Option<String>,
+    observers: &mut tokio::task::JoinSet<()>,
     dirty: &Notify,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
     updates: &mpsc::UnboundedSender<Update>,
@@ -553,8 +566,34 @@ async fn refresh_loop(
                         reject_write(other,updates);
                     }
                     other => {
+                        while observers.try_join_next().is_some() {}
+                        let observer = if next_agent.is_some()
+                            && matches!(&other, Intent::Submit {key: k, agent: a, ..} if k == key && a == agent) {
+                            match crate::submissions::observe(session,agent).await {
+                                Ok(tail)=>Some(tail),
+                                Err(_)=>{
+                                    // Do not send first and try to rediscover an exited child later.
+                                    reject_write(other,updates);
+                                    continue;
+                                }
+                            }
+                        } else { None };
                         let update = execute(session, agent, other).await;
+                        let watch = match (&update, observer) {
+                            (Update::InputWritten{write, ..}, Some(tail)) => Some((tail, write.id.clone())),
+                            _ => None,
+                        };
                         let _ = updates.send(update);
+                        if let Some((tail, id)) = watch {
+                            let tx = updates.clone();
+                            let key = key.to_owned();
+                            let agent = agent.to_owned();
+                            observers.spawn(async move {
+                                if let Some(status) = crate::submissions::wait_for_input(tail, &id).await {
+                                    let _ = tx.send(Update::ChildInputEnded {key, agent, id, status});
+                                }
+                            });
+                        }
                     }
                 }
             }
@@ -908,6 +947,10 @@ mod tests {
     }
 
     async fn test_session() -> Session {
+        fixture_session(true).await
+    }
+
+    async fn fixture_session(events: bool) -> Session {
         use alan_ap::{Fid, FileKind, FileServer, InProcessTransport, reference::MemFs};
         let fs = std::sync::Arc::new(MemFs::writable());
         let entries = [
@@ -934,7 +977,11 @@ mod tests {
             (Fid(130), Fid(131), "catalog", FileKind::File),
             (Fid(130), Fid(132), "new", FileKind::File),
         ];
-        for (parent, child, name, kind) in entries {
+        let entries = entries
+            .into_iter()
+            .filter(|(_, _, name, _)| events || *name != "events")
+            .collect::<Vec<_>>();
+        for &(parent, child, name, kind) in &entries {
             fs.create(parent, child, name, kind).await.unwrap();
         }
         // Release fixture fids before Shell allocates from the process-wide sequence.
@@ -992,6 +1039,61 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Update::CreationFailed{request:r,..}) if request==r));
     }
     #[tokio::test]
+    async fn missing_child_receipt_stream_preserves_input_before_write() {
+        let session = fixture_session(false).await;
+        session
+            .shell
+            .write("/mnt/service-manager/units/root-agent/pid", b"8")
+            .await
+            .unwrap();
+        let (tx, mut commands) = mpsc::unbounded_channel();
+        let (updates, mut rx) = mpsc::unbounded_channel();
+        tx.send(Intent::Submit {
+            key: "first".into(),
+            agent: "/agent/7".into(),
+            body: "local draft".into(),
+            mounts: vec![],
+            steer: false,
+        })
+        .unwrap();
+        tx.send(Intent::FocusAgent {
+            key: "first".into(),
+            agent: "/agent/8".into(),
+            epoch: 1,
+        })
+        .unwrap();
+        let mut target = Some("/agent/7".to_string());
+        let result = refresh_loop(
+            "first",
+            &session,
+            "/agent/7",
+            &mut 0,
+            &mut target,
+            &mut tokio::task::JoinSet::new(),
+            &Notify::new(),
+            &mut commands,
+            &updates,
+        )
+        .await;
+        assert!(matches!(result, Follow::AgentChanged));
+        let mut withheld = false;
+        while let Ok(update) = rx.try_recv() {
+            if let Update::SubmitFailed { body, .. } = update {
+                withheld = body == "local draft";
+            }
+        }
+        assert!(withheld);
+        assert!(
+            session
+                .shell
+                .cat("/agent/7/io/input")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn missing_child_tape_does_not_disconnect_a_live_sibling() {
         use crate::client::ChildIssue;
         let session = test_session().await;
@@ -1038,6 +1140,7 @@ mod tests {
             child,
             &mut epoch,
             &mut target,
+            &mut tokio::task::JoinSet::new(),
             &Notify::new(),
             &mut commands,
             &updates,

@@ -261,3 +261,26 @@ one-off case. The completed child appeared only in `recent` and the Root
 action result reported the same run. One repetition also showed a queued
 FollowUp being cancelled at the initial turn boundary. The completed
 dispatch is therefore insufficient evidence of individual input success.
+
+### Direct input during a child decision
+
+On macOS arm64, create a one-off researcher on a fresh isolated Host using
+the scripted local model above. Leave its structured request pending. Send
+`check docs only` via the standalone GUI example `live_smoke` with that
+runtime directory, boot and child path. Observe the child FollowUp queue
+and empty Root queue. Answer the exact child request in another client.
+Check the subsequent model input and the original submission ID.
+
+Reopening the events file after settlement lost the receipt with NotFound
+when the child exited. Holding the descriptor before submission returned
+the matching completed event in two fresh boots. Both senders and Hosts
+exited zero. This exercises the example client and AgentFS. It does not
+qualify the desktop composer, external providers or file delivery.
+
+The desktop worker opens a child event observer before writing. It
+withholds the write and returns the draft if that subscription fails.
+The observer belongs to the Boot even after focus changes. Reproduce
+with the standalone GUI tests for a missing child stream, a late child
+completion in another Boot and a split completion record. The smoke
+client and worker share the same decoder. An interrupted observation
+cannot establish a terminal outcome.

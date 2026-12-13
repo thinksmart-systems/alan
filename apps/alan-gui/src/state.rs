@@ -2202,6 +2202,33 @@ impl Store {
                     false,
                 )));
             }
+            Update::ChildInputEnded {
+                key,
+                agent,
+                id,
+                status,
+            } => {
+                self.edit(&key, |i| {
+                    i.writes.retain(|w| w.id != id || w.agent != agent)
+                });
+                if self
+                    .focused()
+                    .is_some_and(|i| i.key() == key && i.agent_path() == agent)
+                {
+                    use alan_agent_protocol::UiInputStatus;
+                    let label = match status {
+                        UiInputStatus::Completed => "completed",
+                        UiInputStatus::Cancelled => "cancelled",
+                        UiInputStatus::Failed => "failed",
+                    };
+                    if status != UiInputStatus::Completed || self.toast.get_untracked().is_none() {
+                        self.toast.set(Some((
+                            format!("{agent} · input {label} · {id}"),
+                            status == UiInputStatus::Completed,
+                        )));
+                    }
+                }
+            }
             Update::InputWritten { key, write } => {
                 let uncertain = write.uncertain;
                 let id = write.id.clone();
@@ -2577,6 +2604,48 @@ mod tests {
             store.step(-1);
         });
         harness.with_agent(move |_| assert_eq!(store.draft.get(), "child draft"));
+    }
+
+    #[test]
+    fn late_child_completion_cannot_settle_or_notify_another_boot() {
+        use crate::submissions::InputWrite;
+        use alan_agent_protocol::UiInputStatus;
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let make = |boot| {
+                let mut i = instance(boot, Link::Live, 0);
+                for (agent, id) in [
+                    ("/agent/7", "mine"),
+                    ("/agent/7", "other"),
+                    ("/agent/9", "mine"),
+                ] {
+                    i.writes
+                        .push(InputWrite::from_result(agent, id.into(), Ok(())).unwrap());
+                }
+                i
+            };
+            store.instances.set(vec![make("old"), make("new")]);
+            store.focus.set(Some("new".into()));
+            let settle = |key: &str| {
+                store.apply(Update::ChildInputEnded {
+                    key: key.into(),
+                    agent: "/agent/7".into(),
+                    id: "mine".into(),
+                    status: UiInputStatus::Cancelled,
+                })
+            };
+            settle("old");
+            assert!(store.toast.get().is_none());
+            assert_eq!(store.focused().unwrap().writes.len(), 3);
+            let remaining = store.instances.get()[0].writes.clone();
+            assert_eq!(remaining.len(), 2);
+            assert_eq!(remaining[0].id, "other");
+            assert_eq!(remaining[1].agent, "/agent/9");
+            settle("new");
+            let (message, ok) = store.toast.get().unwrap();
+            assert!(!ok && message.contains("cancelled") && message.contains("mine"));
+        });
     }
 
     #[test]
