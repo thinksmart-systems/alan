@@ -1,7 +1,5 @@
 //! Pure-aP client helpers for `/mnt/route` (`send`, `rules/*`, `ports/*`, `log`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use alan_ap::{ErrorCode, Fid, FileKind, InProcessTransport, OpenMode, Request, Response, Stat};
 use anyhow::{Context, Result, bail};
 
@@ -10,10 +8,8 @@ use super::{
     default_workstream_route_rules,
 };
 
-static HANDOFF_FID: AtomicU64 = AtomicU64::new(1 << 58);
-
 fn next_fid() -> Fid {
-    Fid(HANDOFF_FID.fetch_add(1, Ordering::Relaxed))
+    Fid::fresh()
 }
 
 fn split_path(path: &str) -> Vec<String> {

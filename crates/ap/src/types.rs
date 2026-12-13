@@ -18,6 +18,20 @@ impl Fid {
     /// aP-only client can `walk` from it without a separate attach operation. It
     /// is never allocated by `walk`/`create` nor released by `clunk`.
     pub const ROOT: Fid = Fid(0);
+
+    /// Reserve a distinct handle for an in-process walk or create. All
+    /// clients that may share a server (including forwarding mounts) must
+    /// draw from one sequence. Separate starting values eventually overlap.
+    /// This does not change the peer's connection-local wire identifiers.
+    pub fn fresh() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // Stay clear of small literal handles in standalone protocol clients.
+        static NEXT: AtomicU64 = AtomicU64::new(1 << 48);
+        Self(
+            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .expect("exhausted in-process aP fids"),
+        )
+    }
 }
 
 /// A byte offset into a file or stream. Streams are resumable from a

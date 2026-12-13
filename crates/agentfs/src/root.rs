@@ -10,15 +10,7 @@
 mod namespace;
 mod process_event_bridge;
 
-use std::{
-    any::Any,
-    collections::HashMap,
-    collections::HashSet,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{any::Any, collections::HashMap, collections::HashSet, sync::Arc};
 
 use alan_ap::{
     ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, ProcessEventSource,
@@ -40,9 +32,6 @@ use namespace::{
 use process_event_bridge::{
     agent_event_sink, input_event_sink, io_event_sink, output_event_sink, process_event_sink,
 };
-
-static NEXT_BACKING_FID: AtomicU64 = AtomicU64::new(1_000_000);
-static NEXT_PROC_FID: AtomicU64 = AtomicU64::new(2_000_000);
 
 #[derive(Clone)]
 struct AgentRegistration {
@@ -338,7 +327,7 @@ impl AgentRootFs {
     }
 
     async fn proc_has_pid(&self, pid: &str) -> Result<bool, ErrorCode> {
-        let fid = Fid(NEXT_PROC_FID.fetch_add(1, Ordering::Relaxed));
+        let fid = Fid::fresh();
         match self.proc.walk(Fid::ROOT, fid, &[pid.to_string()]).await {
             Ok(_) => {
                 let _ = self.proc.clunk(fid).await;
@@ -423,7 +412,7 @@ impl AgentRootFs {
                 return self.bind_proc_walk(newfid, &pid, names).await;
             }
         }
-        let backing_fid = Fid(NEXT_BACKING_FID.fetch_add(1, Ordering::Relaxed));
+        let backing_fid = Fid::fresh();
         backing.walk(base_fid, backing_fid, names).await?;
         full_names.extend_from_slice(names);
         Ok(Node::AgentFile {
@@ -463,7 +452,7 @@ impl AgentRootFs {
         pid: &str,
         names: &[String],
     ) -> Result<Node, ErrorCode> {
-        let proc_fid = Fid(NEXT_PROC_FID.fetch_add(1, Ordering::Relaxed));
+        let proc_fid = Fid::fresh();
         let mut proc_names = Vec::with_capacity(names.len() + 1);
         proc_names.push(pid.to_string());
         proc_names.extend_from_slice(names);
@@ -486,7 +475,7 @@ impl AgentRootFs {
         base_names: Vec<String>,
         names: &[String],
     ) -> Result<Node, ErrorCode> {
-        let proc_fid = Fid(NEXT_PROC_FID.fetch_add(1, Ordering::Relaxed));
+        let proc_fid = Fid::fresh();
         match proc.walk(base_fid, proc_fid, names).await {
             Ok(_) => {
                 let mut child_names = base_names;
@@ -511,13 +500,7 @@ impl AgentRootFs {
 
     async fn proc_parent_of(&self, pid: &str) -> Result<Option<String>, ErrorCode> {
         let names = [pid.to_string(), "parent".to_string()];
-        match read_file_text(
-            self.proc.clone(),
-            &names,
-            NEXT_PROC_FID.fetch_add(1, Ordering::Relaxed),
-        )
-        .await
-        {
+        match read_file_text(self.proc.clone(), &names).await {
             Ok(parent) if parent.is_empty() => Ok(None),
             Ok(parent) => Ok(Some(parent)),
             Err(ErrorCode::NotFound) => Ok(None),
@@ -575,7 +558,7 @@ impl AgentRootFs {
         if dir_fid == Fid::ROOT && !is_history && is_agent_overlay_reserved_name(name) {
             return Err(ErrorCode::BadRequest);
         }
-        let backing_fid = Fid(NEXT_BACKING_FID.fetch_add(1, Ordering::Relaxed));
+        let backing_fid = Fid::fresh();
         let qid = match backing.create(dir_fid, backing_fid, name, kind).await {
             Ok(qid) => qid,
             Err(e) => {
@@ -609,7 +592,7 @@ impl AgentRootFs {
         name: &str,
         kind: FileKind,
     ) -> Result<Qid, ErrorCode> {
-        let proc_fid = Fid(NEXT_PROC_FID.fetch_add(1, Ordering::Relaxed));
+        let proc_fid = Fid::fresh();
         let qid = match dir.proc.create(dir.dir_fid, proc_fid, name, kind).await {
             Ok(qid) => qid,
             Err(e) => return Err(e),
@@ -663,7 +646,7 @@ impl FileServer for AgentRootFs {
                 } else if names[0] == "history"
                     && let Some(history) = self.state.lock().await.history_server.clone()
                 {
-                    let backing_fid = Fid(NEXT_BACKING_FID.fetch_add(1, Ordering::Relaxed));
+                    let backing_fid = Fid::fresh();
                     history.walk(Fid::ROOT, backing_fid, &names[1..]).await?;
                     Node::AgentFile {
                         pid: "history".to_string(),

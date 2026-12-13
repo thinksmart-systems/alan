@@ -16,7 +16,7 @@
 //!   holds exactly as it does for a directly-mounted server.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use alan_ap::{
@@ -37,13 +37,6 @@ mod dispatch_tests;
 mod lock_discipline_tests;
 mod walk_owner;
 use walk_owner::PendingWalk;
-
-/// A process-global allocator for fids bound in backing trees. It must be unique
-/// across *every* `MountFs` — two wrappers over namespaces that share a backing
-/// server (child namespaces cloning the same `/proc` transport) would otherwise
-/// both start at 1 and send colliding `newfid`s into that shared server, so one
-/// wrapper's walk would be rejected while the other holds a live fid.
-static NEXT_BACKING: AtomicU64 = AtomicU64::new(1);
 
 /// A node reached inside a backing tree: the resolved mount (tree + access), the
 /// fid bound in that tree that every forwarded op addresses, and whether the node
@@ -346,7 +339,7 @@ impl MountFs {
             }
         };
         for cand in self.resolve_candidates(path) {
-            let backing_fid = Fid(NEXT_BACKING.fetch_add(1, Ordering::Relaxed));
+            let backing_fid = Fid::fresh();
             // A contributor that simply lacks this path (NotFound) is skipped; any
             // other error (Io/RateLimited/NoAccess) is an operational failure and
             // must surface, not be masked as a partial/empty listing.
@@ -453,7 +446,7 @@ impl FileServer for MountFs {
                 );
                 return Ok(qid);
             };
-            let backing_fid = Fid(NEXT_BACKING.fetch_add(1, Ordering::Relaxed));
+            let backing_fid = Fid::fresh();
             // Resolve and reserve atomically: a queued clunk cannot pass between them.
             state.fids.insert(
                 newfid,
@@ -479,7 +472,7 @@ impl FileServer for MountFs {
             let backing_fid = if index == 0 {
                 previous_fid.expect("initial walk reservation")
             } else {
-                let backing_fid = Fid(NEXT_BACKING.fetch_add(1, Ordering::Relaxed));
+                let backing_fid = Fid::fresh();
                 let mut state = self.state.lock().await;
                 let Some(entry) = state.fids.get_mut(&newfid).filter(|entry| {
                     entry.reserved
@@ -771,7 +764,7 @@ impl FileServer for MountFs {
             (resolved, backing_fid, path)
         };
 
-        let backing_newfid = Fid(NEXT_BACKING.fetch_add(1, Ordering::Relaxed));
+        let backing_newfid = Fid::fresh();
         let create = resolved
             .call(Request::Create {
                 fid: backing_fid,

@@ -7,17 +7,12 @@
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::exploration_gitignore::GitignoreMatcher;
 use alan_agent_engine::tools::alan_ap::{
     ErrorCode, Fid, FileKind, InProcessTransport, OpenMode, Qid, Request, Response, Stat,
 };
 use anyhow::{Context, Result, anyhow, bail};
-
-/// Disjoint fid allocation range for builtin tools (separate from `alan-shell` 1..,
-/// engine `NamespaceClient` 10_000.., and service-manager 90_000..).
-static NEXT_TOOL_FID: AtomicU64 = AtomicU64::new(50_000_000);
 
 const IO_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_GITIGNORE_BYTES: usize = 64 * 1024;
@@ -733,7 +728,7 @@ impl NamespaceFs {
 }
 
 fn alloc_fid() -> Fid {
-    Fid(NEXT_TOOL_FID.fetch_add(1, Ordering::Relaxed))
+    Fid::fresh()
 }
 
 fn split_path(path: &str) -> Vec<String> {

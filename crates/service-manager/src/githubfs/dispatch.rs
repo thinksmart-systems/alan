@@ -13,7 +13,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use alan_ap::{ErrorCode, Fid, FileKind, InProcessTransport, Offset, OpenMode, Request};
 use alan_routefs::{RouteFs, RuleSpec};
@@ -38,8 +37,6 @@ const MAX_SEEN_EVENT_IDS: usize = 10_000;
 const MAX_PENDING_QUEUE: usize = 128;
 const MAX_CONCURRENT_CAP: usize = 64;
 const MAX_RETRIES_CAP: u32 = 20;
-
-static DISPATCH_FID: AtomicU64 = AtomicU64::new(1 << 60);
 
 /// Control-plane trigger allowlist and loop-guard configuration.
 ///
@@ -380,8 +377,8 @@ impl GithubEventDispatcher {
             .filter(|part| !part.is_empty())
             .map(ToString::to_string)
             .collect();
-        let dir_fid = Fid(DISPATCH_FID.fetch_add(1, Ordering::Relaxed));
-        let rule_fid = Fid(DISPATCH_FID.fetch_add(1, Ordering::Relaxed));
+        let dir_fid = Fid::fresh();
+        let rule_fid = Fid::fresh();
         self.transport
             .call(Request::Walk {
                 fid: Fid::ROOT,

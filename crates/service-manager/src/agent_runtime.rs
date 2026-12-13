@@ -3,10 +3,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -57,7 +54,6 @@ use resume_content::resume_content;
 pub(crate) use template::{RootAgentProcess, RootAgentTemplate};
 
 const AGENT_EXECUTABLE: &str = "/bin/alan-agent";
-static NEXT_AGENT_FID: AtomicU64 = AtomicU64::new(90_000);
 
 pub(crate) struct AgentRuntimeService {
     procfs: alan_kernel::ProcFs,
@@ -940,7 +936,7 @@ fn child_template(
 }
 
 fn next_agent_fid() -> Fid {
-    Fid(NEXT_AGENT_FID.fetch_add(1, Ordering::Relaxed))
+    Fid::fresh()
 }
 
 #[cfg(test)]

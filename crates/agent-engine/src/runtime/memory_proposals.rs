@@ -296,10 +296,8 @@ fn fingerprint_proposal(kind: MemoryProposalKind, normalized_summary: &str) -> S
     hex::encode(hasher.finalize())
 }
 
-static NEXT_AP_FID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(500_000);
-
 fn next_fid() -> Fid {
-    Fid(NEXT_AP_FID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    Fid::fresh()
 }
 
 fn split_ap_path(path: &str) -> Vec<String> {
