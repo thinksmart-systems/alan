@@ -115,11 +115,21 @@ impl Session {
             .shell
             .write("/mnt/work/new", &serde_json::to_vec(req)?)
             .await;
-        let mut write =
-            crate::submissions::InputWrite::from_result(&root, req.id.to_string(), result)?;
-        write.preview = format!("New Agent · {}", crate::state::preview(&req.role, 64));
-        Ok(write)
+        creation_write(&root, req, result)
     }
+}
+
+pub(crate) fn creation_write(
+    root: &str,
+    req: &NewAgentRequest,
+    result: Result<(), alan_ap::ErrorCode>,
+) -> anyhow::Result<crate::submissions::InputWrite> {
+    let mut write = crate::submissions::InputWrite::from_result(root, req.id.to_string(), result)?;
+    if write.uncertain {
+        write.creation = Some(Box::new(req.clone()));
+    }
+    write.preview = format!("New Agent · {}", crate::state::preview(&req.role, 64));
+    Ok(write)
 }
 
 #[cfg(test)]

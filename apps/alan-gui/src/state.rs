@@ -2205,7 +2205,11 @@ impl Store {
             Update::InputWritten { key, write } => {
                 let uncertain = write.uncertain;
                 let id = write.id.clone();
-                self.edit(&key, |i| i.writes.push(write));
+                self.edit(&key, |i| {
+                    i.writes
+                        .retain(|w| w.agent != write.agent || w.id != write.id);
+                    i.writes.push(write);
+                });
                 if uncertain {
                     self.toast.set(Some((
                         format!("Write unconfirmed · {id} · Check before retrying"),

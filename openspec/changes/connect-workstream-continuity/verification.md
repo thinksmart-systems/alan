@@ -211,3 +211,10 @@ observations the dock showed zero running and zero awaiting input. Quit
 exited without confirmation. Both managed Hosts stopped. This checks the
 native creation form and focus flow. The answer used aP directly and the
 fixture does not qualify a hosted model.
+
+The GUI regression `lost_creation_ack_reopens_the_original_request_until_admission`
+injects an I/O failure after the New Agent write. Reopening restores the
+matching task and UUID. A different Root or edited task cannot inherit it.
+Submitting rechecks outstanding writes even if the form opened before the
+project was ready. Queue admission retires the retry while retaining the
+normal pending input hint.

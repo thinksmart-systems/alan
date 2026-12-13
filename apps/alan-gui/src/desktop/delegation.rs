@@ -38,19 +38,36 @@ fn pin_project(store: Store) -> Signal<Option<(crate::work::ProjectRoot, String)
     selected
 }
 
+fn uncertain(
+    root: &crate::work::ProjectRoot,
+    writes: &[crate::submissions::InputWrite],
+    task: Option<&alan_agent_protocol::NewAgentRequest>,
+) -> Option<alan_agent_protocol::NewAgentRequest> {
+    writes
+        .iter()
+        .rev()
+        .filter_map(|w| w.creation.as_deref())
+        .find(|req| root.owns(req) && task.is_none_or(|t| t.role == req.role && t.task == req.task))
+        .cloned()
+}
+
 pub(crate) fn render(store: Store) -> View {
     let open = store.desktop.delegation;
     let selected = pin_project(store);
-    let retry = store.desktop.failed_creations.with_untracked(|list| {
-        list.iter()
-            .rev()
-            .find(|req| {
-                selected
-                    .get_untracked()
-                    .is_some_and(|(root, _)| root.owns(req))
-            })
-            .cloned()
-    });
+    let retry = store
+        .desktop
+        .failed_creations
+        .with_untracked(|list| {
+            list.iter()
+                .rev()
+                .find(|req| {
+                    selected
+                        .get_untracked()
+                        .is_some_and(|(root, _)| root.owns(req))
+                })
+                .cloned()
+        })
+        .or_else(|| uncertain(&selected.get_untracked()?.0, &store.focused()?.writes, None));
     let name = signal(retry.as_ref().map(|r| r.role.clone()).unwrap_or_default());
     let task = signal(retry.as_ref().map(|r| r.task.clone()).unwrap_or_default());
     let error = signal(String::new());
@@ -81,6 +98,14 @@ pub(crate) fn render(store: Store) -> View {
                 .desktop
                 .failed_creations
                 .update(|list| list.retain(|r| r != old));
+        }
+        // A live project or a missing acknowledgement can arrive after
+        // the form opens. Match the actual task again before writing.
+        if let Some(previous) = store
+            .focused()
+            .and_then(|i| uncertain(&root, &i.writes, Some(&request)))
+        {
+            request.id = previous.id;
         }
         close();
         store.toast.set(Some((
@@ -200,6 +225,51 @@ mod tests {
         harness
             .with_agent(move |_| assert_eq!(selection.get_untracked().unwrap().0.project_key, "a"));
     }
+    #[test]
+    fn lost_creation_ack_reopens_the_original_request_until_admission() {
+        let root = ProjectRoot {
+            boot_id: crate::client::fresh_uuid_v4(),
+            project_key: "project".into(),
+            root_pid: 7,
+        };
+        let req = root.request("reviewer", "inspect the patch").unwrap();
+        let mut writes = vec![
+            crate::work::creation_write("/agent/7", &req, Err(alan_ap::ErrorCode::Io)).unwrap(),
+        ];
+        assert_eq!(super::uncertain(&root, &writes, None).as_ref(), Some(&req));
+        assert!(
+            super::uncertain(
+                &ProjectRoot {
+                    root_pid: 8,
+                    ..root.clone()
+                },
+                &writes,
+                None
+            )
+            .is_none()
+        );
+        let edited = root.request("reviewer", "different task").unwrap();
+        assert!(super::uncertain(&root, &writes, Some(&edited)).is_none());
+        let retry = root.request(&req.role, &req.task).unwrap();
+        writes.push(
+            crate::work::creation_write("/agent/7", &edited, Err(alan_ap::ErrorCode::Io)).unwrap(),
+        );
+        assert_eq!(
+            super::uncertain(&root, &writes, Some(&retry)).unwrap().id,
+            req.id
+        );
+        writes.pop();
+        let mut snap = crate::client::Snapshot {
+            agent: "/agent/7".into(),
+            ..Default::default()
+        };
+        snap.queue.known = true;
+        snap.queue.revision = 1;
+        snap.queue.pending_submission_ids.push(req.id.to_string());
+        crate::submissions::reconcile(&mut writes, &snap);
+        assert!(super::uncertain(&root, &writes, None).is_none());
+    }
+
     #[test]
     fn task_text_cannot_change_request_mode_or_become_a_command() {
         let root = ProjectRoot {
