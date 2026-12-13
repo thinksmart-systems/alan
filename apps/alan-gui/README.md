@@ -34,7 +34,7 @@ Confirmations answer `{"choice":"<option>"}`; single-question forms answer `{"<i
   - `ALAN_GUI_CONTROL_SOCKET=<path>` — override Channel A `control.sock` path (companion `app.json` is written beside it).
   - `ALAN_GUI_VIEWPORT_SOCKET=<path>` — override Channel B `viewport.sock` path.
 
-See [Integrate `nsh-ui-sdk v0.9.0` Design](../../openspec/changes/integrate-alan-gui-nsh-ui-sdk/design.md) for the complete architecture, capability matrix, and security invariants.
+See [Desktop automation contract](../../openspec/specs/alan-gui-nsh-ui-sdk/spec.md) for the complete architecture, capability matrix, and security invariants.
 
 ## Build, Verify & CLI Flags
 

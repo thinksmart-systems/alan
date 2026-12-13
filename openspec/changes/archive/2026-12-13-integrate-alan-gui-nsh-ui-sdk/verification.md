@@ -41,3 +41,5 @@ focus switch to the same PID on a different boot and preserve the draft.
 This exercises the Machine producer over aP and the internal viewport
 dispatcher. It does not grant a socket to a sandbox or qualify an arbitrary
 Agent-authored request format.
+
+Implementation and review are recorded in [#1286](https://github.com/thinksmart-systems/alan/pull/1286), [#1292](https://github.com/thinksmart-systems/alan/pull/1292), [#1294](https://github.com/thinksmart-systems/alan/pull/1294), [#1295](https://github.com/thinksmart-systems/alan/pull/1295).

@@ -67,7 +67,7 @@ recovery cases. Keep the existing personal daily-use qualification gates.
 | Phase | OpenSpec owner | Observable exit condition |
 |---|---|---|
 | 0 | Architecture alignment | Decision conflicts resolved and obligations assigned |
-| 1 | [`add-file-tree-native-alan-gui`](../../openspec/changes/add-file-tree-native-alan-gui/proposal.md), [`refine-alan-gui-workbench-ux`](../../openspec/changes/refine-alan-gui-workbench-ux/proposal.md), [`polish-alan-gui-pro-workbench`](../../openspec/changes/polish-alan-gui-pro-workbench/proposal.md), [`integrate-alan-gui-nsh-ui-sdk`](../../openspec/changes/integrate-alan-gui-nsh-ui-sdk/proposal.md) | Correct targets, truthful evidence and safe exit across boots |
+| 1 | [`add-file-tree-native-alan-gui`](../../openspec/specs/file-tree-native-alan-gui/spec.md), [`refine-alan-gui-workbench-ux`](../../openspec/changes/refine-alan-gui-workbench-ux/proposal.md), [`polish-alan-gui-pro-workbench`](../../openspec/specs/alan-gui-pro-workbench/spec.md), [`integrate-alan-gui-nsh-ui-sdk`](../../openspec/specs/alan-gui-nsh-ui-sdk/spec.md) | Correct targets, truthful evidence and safe exit across boots |
 | 2 | [`connect-workstream-continuity`](../../openspec/changes/connect-workstream-continuity/proposal.md) | Follow one job from New through delivery, wait, recovery or fork |
 | 3 | [`add-personal-environment`](../../openspec/changes/add-personal-environment/proposal.md) | Return to work across domains without copying grants |
 | 4 | [`add-namespace-plumbing`](../../openspec/changes/add-namespace-plumbing/proposal.md) | Open the same scoped resource from multiple clients |
