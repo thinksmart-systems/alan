@@ -4,7 +4,6 @@ use alan_agent_engine::runtime::mcp::{McpClient, McpResource, McpResourceBody};
 use alan_ap::{ErrorCode, FileKind, Qid};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::OnceCell;
@@ -47,7 +46,7 @@ impl Tree {
         for (name, tool) in &catalog.tools {
             let path = format!("tools/{name}");
             let schema = serde_json::to_vec(&tool.input_schema)?;
-            let revision = hex::encode(Sha256::digest(&schema));
+            let revision = tool.schema_revision()?;
             tree.add(&path, FileKind::Dir, vec![], None)?;
             tree.file(&format!("{path}/schema.json"), schema)?;
             tree.file(&format!("{path}/metadata.json"),serde_json::to_vec(&json!({"name":tool.name,"description":tool.description,"schema_revision":revision}))?)?;

@@ -3,6 +3,7 @@
 mod client;
 mod http;
 mod protocol;
+mod schema;
 mod stdio;
 #[cfg(test)]
 mod tests;
