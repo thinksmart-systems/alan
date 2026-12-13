@@ -25,6 +25,14 @@ pub(crate) const HEARTBEAT: Duration = Duration::from_secs(4);
 
 pub type Key = String;
 
+/// Controls are resolved against the observed boot and concrete Agent at dispatch.
+#[derive(Debug)]
+pub enum Control {
+    Interrupt,
+    ContinueQueue,
+    Rollback { turns: usize, tape: u64 },
+}
+
 #[derive(Debug)]
 pub enum Intent {
     Attach {
@@ -45,9 +53,10 @@ pub enum Intent {
         key: Key,
         path: String,
     },
-    Rollback {
+    Control {
         key: Key,
-        turns: usize,
+        agent: String,
+        operation: Control,
     },
     Namespace {
         key: Key,
@@ -67,8 +76,6 @@ pub enum Intent {
         request_id: String,
         bytes: Vec<u8>,
     },
-    Interrupt(Key),
-    ContinueQueue(Key),
 }
 
 #[derive(Debug)]
@@ -139,6 +146,11 @@ pub struct Bridge {
 }
 
 impl Bridge {
+    #[cfg(test)]
+    pub(crate) fn recording() -> (Self, mpsc::UnboundedReceiver<Intent>) {
+        let (intents, rx) = mpsc::unbounded_channel();
+        (Self { intents }, rx)
+    }
     /// Start the worker thread; updates arrive on the returned receiver.
     pub fn start() -> (Self, mpsc::UnboundedReceiver<Update>) {
         let (intent_tx, intent_rx) = mpsc::unbounded_channel();
@@ -191,9 +203,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                     | Intent::FocusAgent { key, .. }
                     | Intent::Browse { key, .. }
                     | Intent::Preview { key, .. }
-                    | Intent::Rollback { key, .. }
-                    | Intent::Interrupt(key)
-                    | Intent::ContinueQueue(key) => key.clone(),
+                    | Intent::Control { key, .. } => key.clone(),
                     _ => continue,
                 };
                 if let Some((tx, _)) = sessions.get(&key) {
@@ -466,8 +476,7 @@ async fn refresh_loop(
                     }
                     other => {
                         let queue_paused = last.as_ref().is_some_and(|s| s.queue.paused);
-                        let root_agent = last.as_ref().map(|s| s.root_agent.as_str());
-                        let update = execute(session, agent, root_agent, queue_paused, other).await;
+                        let update = execute(session, agent, queue_paused, other).await;
                         let _ = updates.send(update);
                     }
                 }
@@ -515,13 +524,7 @@ pub(crate) fn prepare_submission_payload(
     Ok((intent, mode, effective_body))
 }
 
-async fn execute(
-    session: &Session,
-    agent: &str,
-    root_agent: Option<&str>,
-    queue_paused: bool,
-    command: Intent,
-) -> Update {
+async fn execute(session: &Session, agent: &str, queue_paused: bool, command: Intent) -> Update {
     match command {
         Intent::Submit {
             agent: target,
@@ -530,7 +533,7 @@ async fn execute(
             steer,
             mounts,
         } => {
-            if target != agent {
+            if key != session.boot_id || target != agent {
                 return Update::SubmitFailed {
                     key,
                     agent: target,
@@ -548,12 +551,12 @@ async fn execute(
                     message: msg.into(),
                 };
             }
-            let resolved_root = if !mounts.is_empty() && root_agent.is_none() {
+            let resolved_root = if !mounts.is_empty() {
                 session.root_agent().await.ok()
             } else {
                 None
             };
-            let effective_root = root_agent.or(resolved_root.as_deref());
+            let effective_root = resolved_root.as_deref();
             if let Some(message) = validate_mount_target(agent, effective_root, &mounts) {
                 return Update::SubmitFailed {
                     agent: target,
@@ -631,7 +634,7 @@ async fn execute(
             request_id,
             bytes,
         } => {
-            if target_agent != agent {
+            if key != session.boot_id || target_agent != agent {
                 return Update::Receipt {
                     key,
                     message: format!(
@@ -653,48 +656,65 @@ async fn execute(
                 },
             }
         }
-        Intent::Rollback { key, turns } => match session.rollback(agent, turns).await {
-            Ok(()) => Update::Receipt {
+        Intent::Control {
+            key,
+            agent: target,
+            operation,
+        } => {
+            let result = apply_control(session, agent, &key, &target, operation).await;
+            Update::Receipt {
                 key,
-                message: "Rollback requested".into(),
-                ok: true,
-            },
-            Err(err) => Update::Receipt {
-                key,
-                message: format!("{err:#}"),
-                ok: false,
-            },
-        },
-        Intent::Interrupt(key) => match session.interrupt(agent).await {
-            Ok(()) => Update::Receipt {
-                key,
-                message: "Stop requested".into(),
-                ok: true,
-            },
-            Err(err) => Update::Receipt {
-                key,
-                message: format!("{err:#}"),
-                ok: false,
-            },
-        },
-        Intent::ContinueQueue(key) => match session.continue_queue(agent).await {
-            Ok(()) => Update::Receipt {
-                key,
-                message: "Queue resumed".into(),
-                ok: true,
-            },
-            Err(err) => Update::Receipt {
-                key,
-                message: format!("{err:#}"),
-                ok: false,
-            },
-        },
+                ok: result.is_ok(),
+                message: result.unwrap_or_else(|err| format!("{err:#}")),
+            }
+        }
         other => Update::Receipt {
             key: String::new(),
             message: format!("Ignored {other:?}"),
             ok: true,
         },
     }
+}
+
+async fn apply_control(
+    session: &Session,
+    active: &str,
+    boot: &str,
+    target: &str,
+    operation: Control,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        boot == session.boot_id
+            && target == active
+            && target
+                .strip_prefix("/agent/")
+                .is_some_and(|pid| pid.parse::<u64>().is_ok()),
+        "Agent changed before control dispatch"
+    );
+    let message = match operation {
+        Control::Interrupt => {
+            session.interrupt(target).await?;
+            "Stop requested"
+        }
+        Control::ContinueQueue => {
+            session.continue_queue(target).await?;
+            "Queue resume requested"
+        }
+        Control::Rollback { turns, tape } => {
+            let current = session
+                .shell
+                .cat(&format!("{target}/machine/tape"))
+                .await
+                .map_err(|e| anyhow::anyhow!("Cannot verify rollback target ({e:?})"))?;
+            anyhow::ensure!(
+                crate::model::content_hash(&current) == tape,
+                "Tape changed before rollback. Review the current checkpoint."
+            );
+            session.rollback(target, turns).await?;
+            "Rollback requested"
+        }
+    };
+    Ok(message.into())
 }
 
 /// Any bytes on an owner event stream mark the projection dirty.
@@ -756,6 +776,57 @@ async fn output_tail(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn controls_never_follow_focus_or_reuse_a_changed_tape() {
+        use alan_ap::{Fid, FileKind, FileServer, InProcessTransport, reference::MemFs};
+        let fs = std::sync::Arc::new(MemFs::writable());
+        for (parent, child, name, kind) in [
+            (Fid::ROOT, Fid(101), "agent", FileKind::Dir),
+            (Fid(101), Fid(102), "7", FileKind::Dir),
+            (Fid(102), Fid(103), "machine", FileKind::Dir),
+            (Fid(103), Fid(104), "ctl", FileKind::File),
+            (Fid(103), Fid(105), "tape", FileKind::File),
+        ] {
+            fs.create(parent, child, name, kind).await.unwrap();
+        }
+        let session = Session {
+            shell: alan_shell::Shell::new(InProcessTransport::new(fs)),
+            boot_id: "first".into(),
+            runtime_dir: PathBuf::new(),
+        };
+        let ctl = "/agent/7/machine/ctl";
+        let active = "/agent/7";
+        let tape = "/agent/7/machine/tape";
+        let original = session.shell.cat(tape).await.unwrap();
+        let rollback = || Control::Rollback {
+            turns: 1,
+            tape: crate::model::content_hash(&original),
+        };
+        for operation in [Control::Interrupt, Control::ContinueQueue, rollback()] {
+            assert!(
+                apply_control(&session, active, "first", "/agent/8", operation)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            apply_control(&session, active, "second", active, Control::Interrupt)
+                .await
+                .is_err()
+        );
+        session.shell.write(tape, b"new turn").await.unwrap();
+        assert!(
+            apply_control(&session, active, "first", active, rollback())
+                .await
+                .is_err()
+        );
+        assert!(session.shell.cat(ctl).await.unwrap().is_empty());
+        apply_control(&session, active, "first", active, Control::Interrupt)
+            .await
+            .unwrap();
+        assert_eq!(session.shell.cat(ctl).await.unwrap(), b"interrupt");
+    }
 
     #[test]
     fn validate_mount_target_restricts_mounts_to_root_agent() {

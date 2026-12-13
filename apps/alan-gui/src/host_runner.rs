@@ -111,6 +111,7 @@ struct InstanceReady {
     event_type: String,
     boot_id: String,
     pid: u32,
+    root_pid: u64,
     runtime_dir: PathBuf,
     socket: PathBuf,
     trust_posture: String,
@@ -217,7 +218,7 @@ pub fn build_host_serve_args_with_grants(
     args
 }
 
-pub fn parse_ready_line(line: &str) -> Result<(Candidate, String)> {
+pub fn parse_ready_line(line: &str) -> Result<(Candidate, String, String)> {
     let ready: InstanceReady =
         serde_json::from_str(line.trim()).context("parse instance_ready JSON")?;
     if ready.event_type != "instance_ready" {
@@ -234,7 +235,11 @@ pub fn parse_ready_line(line: &str) -> Result<(Candidate, String)> {
             socket: ready.socket,
         },
     };
-    Ok((candidate, ready.trust_posture))
+    Ok((
+        candidate,
+        ready.trust_posture,
+        format!("/agent/{}", ready.root_pid),
+    ))
 }
 
 pub fn project_label(project_dir: &Path) -> String {
@@ -250,6 +255,7 @@ pub struct ManagedHost {
     pub project_dir: PathBuf,
     pub project_name: String,
     pub candidate: Candidate,
+    pub root_agent: String,
     pub posture: String,
     stdin: Option<ChildStdin>,
     child: Child,
@@ -352,7 +358,7 @@ impl ManagedHost {
             }
         };
 
-        let (candidate, posture) = match parse_ready_line(&line) {
+        let (candidate, posture, root_agent) = match parse_ready_line(&line) {
             Ok(parsed) => parsed,
             Err(err) => {
                 let _ = child.kill();
@@ -365,6 +371,7 @@ impl ManagedHost {
             project_dir: project_dir.to_path_buf(),
             project_name: project_label(project_dir),
             candidate,
+            root_agent,
             posture,
             stdin,
             child,
@@ -612,7 +619,8 @@ mod tests {
     #[test]
     fn parses_instance_ready_json_into_candidate() {
         let line = r#"{"type":"instance_ready","boot_id":"b00d0000-0000-4000-8000-000000000001","pid":777,"runtime_dir":"/tmp/alan-1","socket":"/tmp/alan-1/Alan OS/namespace.ap.sock","root_pid":8,"trust_posture":"governed","reified_mount":null}"#;
-        let (candidate, posture) = parse_ready_line(line).unwrap();
+        let (candidate, posture, root) = parse_ready_line(line).unwrap();
+        assert_eq!(root, "/agent/8");
         assert_eq!(candidate.status.pid, 777);
         assert_eq!(candidate.short_id(), "b00d0000");
         assert_eq!(posture, "governed");
