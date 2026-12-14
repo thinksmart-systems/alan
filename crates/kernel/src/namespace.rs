@@ -268,13 +268,14 @@ impl Namespace {
     /// mount already held by this namespace. Descendant overmounts are carried
     /// with the same path substitution so a bounded tree such as `/bin` keeps
     /// its installed executables, while requested read-only access narrows the
-    /// whole projected tree.
+    /// whole projected tree. Repeating a source at the same target replaces
+    /// its previous projection in declaration order. Union members stay distinct.
     #[tracing::instrument(level = "debug", skip(self, declarations))]
     pub fn project_mounts<'a>(
         &self,
         declarations: impl IntoIterator<Item = (&'a str, &'a str, Access)>,
     ) -> Result<Namespace, Unreachable> {
-        let mut projected = Vec::new();
+        let mut projected: Vec<(usize, Mount)> = Vec::new();
         for (target, source, requested_access) in declarations {
             let source_prefix = split_path(source);
             let target_prefix = split_path(target);
@@ -288,10 +289,11 @@ impl Namespace {
                 return Err(Unreachable);
             }
 
-            for mount in self
+            for (index, mount) in self
                 .mounts
                 .iter()
-                .filter(|mount| is_prefix(&source_prefix, &mount.prefix))
+                .enumerate()
+                .filter(|(_, mount)| is_prefix(&source_prefix, &mount.prefix))
             {
                 let mut prefix = target_prefix.clone();
                 prefix.extend_from_slice(&mount.prefix[source_prefix.len()..]);
@@ -303,16 +305,21 @@ impl Namespace {
                     satisfies_access(mount.access, projected_access),
                     "project_mounts must never escalate mount access"
                 );
-                projected.push(Mount {
-                    prefix,
-                    canonical_prefix: mount.canonical_prefix.clone(),
-                    tree: mount.tree.clone(),
-                    access: projected_access,
-                });
+                // An ancestor such as /mnt may already have carried this service.
+                projected.retain(|(source, prior)| *source != index || prior.prefix != prefix);
+                projected.push((
+                    index,
+                    Mount {
+                        prefix,
+                        canonical_prefix: mount.canonical_prefix.clone(),
+                        tree: mount.tree.clone(),
+                        access: projected_access,
+                    },
+                ));
             }
         }
         Ok(Namespace {
-            mounts: projected,
+            mounts: projected.into_iter().map(|(_, mount)| mount).collect(),
             leases: Arc::clone(&self.leases),
         })
     }
@@ -551,6 +558,82 @@ fn is_prefix(prefix: &[String], components: &[String]) -> bool {
 mod mutant_tests {
     use super::*;
     use alan_ap::reference::MemFs;
+
+    #[tokio::test]
+    async fn restricted_child_cannot_walk_unselected_services_or_widen_access() {
+        use alan_ap::{ErrorCode, Fid, FileServer, OpenMode};
+        let mut parent = Namespace::new();
+        let endpoints = [
+            "/mnt/github",
+            "/mnt/gdrive",
+            "/mnt/mcp/payments",
+            "/mnt/mcp/calendar",
+        ];
+        for path in endpoints {
+            parent.mount(
+                path,
+                InProcessTransport::new(Arc::new(MemFs::with_read_only_file("status", b"ready"))),
+                Access::ReadWrite,
+            );
+        }
+        for selected in [None, Some("/mnt/github"), Some("/mnt/mcp/payments")] {
+            let paths = selected
+                .into_iter()
+                .map(|p| (p.to_owned(), Access::ReadOnly))
+                .collect::<Vec<_>>();
+            let child = parent.restrict_to_mounts(&paths).unwrap();
+            assert_eq!(child.describe(), paths);
+            let fs = crate::MountFs::new(child);
+            for path in endpoints {
+                for target in [path.to_string(), format!("{path}/status")] {
+                    let names = target[1..].split('/').map(String::from).collect::<Vec<_>>();
+                    let fid = Fid::fresh();
+                    let walk = fs.walk(Fid::ROOT, fid, &names).await;
+                    if selected != Some(path) {
+                        assert_eq!(walk, Err(ErrorCode::NotFound), "{target}");
+                    } else {
+                        walk.unwrap();
+                        assert_eq!(
+                            fs.open(fid, OpenMode::Write).await,
+                            Err(ErrorCode::NoAccess)
+                        );
+                        fs.clunk(fid).await.unwrap();
+                    }
+                }
+            }
+        }
+        assert_eq!(parent.describe().len(), endpoints.len());
+    }
+
+    #[test]
+    fn reprojecting_a_subtree_keeps_each_source_once_and_preserves_unions() {
+        let mut parent = Namespace::new();
+        let tree = || InProcessTransport::new(Arc::new(MemFs::new()));
+        parent.mount("/mnt", tree(), Access::ReadWrite);
+        parent.mount("/mnt/mail", tree(), Access::ReadWrite);
+        parent.mount("/mnt/mail", tree(), Access::ReadWrite);
+        parent.mount("/mnt/mail/index", tree(), Access::ReadOnly);
+        for (outer, inner) in [
+            (Access::ReadOnly, Access::ReadWrite),
+            (Access::ReadWrite, Access::ReadOnly),
+        ] {
+            let child = parent
+                .project_mounts([
+                    ("/mnt", "/mnt", outer),
+                    ("/alias", "/mnt/mail", inner),
+                    ("/mnt/mail", "/mnt/mail", inner),
+                ])
+                .unwrap();
+            for path in ["/mnt/mail", "/alias"] {
+                let roots = child.union_at(path);
+                assert_eq!(roots.len(), 2);
+                assert!(roots.iter().all(|m| m.access == inner));
+                let nested = child.union_at(&format!("{path}/index"));
+                assert_eq!(nested.len(), 1);
+                assert_eq!(nested[0].access, Access::ReadOnly);
+            }
+        }
+    }
 
     fn dummy_mount(path: &str, access: Access) -> Mount {
         let prefix = split_path(path);

@@ -178,6 +178,8 @@ access = "read"
         )
         .unwrap();
         let projected = project_boot_unit_with_caller_mnt(&base, &unit).unwrap();
+        assert_eq!(projected.union_at("/mnt/my-app").len(), 1);
+        assert_eq!(projected.union_at("/mnt/ro-app").len(), 1);
         assert_eq!(projected.resolve("/mnt").unwrap().access, Access::ReadOnly);
         assert_eq!(
             projected.resolve("/mnt/my-app").unwrap().access,

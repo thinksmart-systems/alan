@@ -15,7 +15,7 @@
 
 ## 3. Per-Workstream Mount Allowlists
 - [ ] 3.1 Extend workstream spawn configuration and Root delegation API with explicit `allowed_mounts` filtering.
-- [ ] 3.2 Enforce kernel namespace isolation so unmounted `/mnt/<service>` paths return `NotFound` to child processes.
+- [x] 3.2 Verify kernel isolation. Keep one projection per source and target across boot declarations. Restricted child walks return `NotFound` for omitted services and reject write-open on a read-only selection. The launch API and real workstream coverage remain in 3.1 and 3.3.
 - [ ] 3.3 Add regression tests proving a child workstream cannot access `/mnt/github`, `/mnt/gdrive`, or `/mnt/mcp/*` unless explicitly mounted.
 
 ## 4. Vertex AI Catalog & Optional `/mnt/media`
