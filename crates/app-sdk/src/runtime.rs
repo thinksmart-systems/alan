@@ -218,7 +218,7 @@ pub struct InstanceReadyInfo {
 /// Lifecycle-bound handle owning a foreground `alan host serve` child process
 /// and an attached [`AlanAppClient`] over `aP`.
 pub struct AlanRuntime {
-    child: Child,
+    child: Option<Child>,
     stdin: Option<ChildStdin>,
     ready: InstanceReadyInfo,
     client: AlanAppClient,
@@ -266,8 +266,7 @@ impl AlanRuntime {
         cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true);
+            .stderr(Stdio::inherit());
 
         let mut child = cmd
             .spawn()
@@ -296,7 +295,7 @@ impl AlanRuntime {
 
         let client = AlanAppClient::connect_socket(&ready.socket, "/agent/root").await?;
         Ok(Self {
-            child,
+            child: Some(child),
             stdin: Some(stdin),
             ready,
             client,
@@ -332,12 +331,13 @@ impl AlanRuntime {
     /// for clean checkpoint & exit, and shutting down any owned exported servers.
     pub async fn shutdown(mut self) -> Result<()> {
         drop(self.stdin.take());
-        if tokio::time::timeout(DEFAULT_SHUTDOWN_TIMEOUT, self.child.wait())
-            .await
-            .is_err()
+        if let Some(mut child) = self.child.take()
+            && tokio::time::timeout(DEFAULT_SHUTDOWN_TIMEOUT, child.wait())
+                .await
+                .is_err()
         {
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
         for export in self.owned_exports.drain(..) {
             let _ = export.shutdown().await;
@@ -351,9 +351,35 @@ impl AlanRuntime {
 
 impl Drop for AlanRuntime {
     fn drop(&mut self) {
+        // Close stdin first so `alan host serve` enters graceful checkpoint & shutdown.
         drop(self.stdin.take());
-        self.owned_exports.clear();
-        if let Some(dir) = self.owned_export_dir.take() {
+        let child = self.child.take();
+        let owned_exports = std::mem::take(&mut self.owned_exports);
+        let owned_export_dir = self.owned_export_dir.take();
+
+        if let Some(mut child) = child {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if tokio::time::timeout(DEFAULT_SHUTDOWN_TIMEOUT, child.wait())
+                        .await
+                        .is_err()
+                    {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                    for export in owned_exports {
+                        let _ = export.shutdown().await;
+                    }
+                    if let Some(dir) = owned_export_dir {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                });
+                return;
+            }
+            let _ = child.start_kill();
+        }
+        drop(owned_exports);
+        if let Some(dir) = owned_export_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
     }

@@ -208,6 +208,11 @@ pub struct ApTail {
 }
 
 impl ApTail {
+    /// Current byte offset read from the stream.
+    pub fn offset(&self) -> Offset {
+        self.offset
+    }
+
     /// Read the next chunk of up to `max_bytes` from the stream, advancing the
     /// internal offset automatically.
     pub async fn read(&mut self, max_bytes: u32) -> Result<Vec<u8>> {

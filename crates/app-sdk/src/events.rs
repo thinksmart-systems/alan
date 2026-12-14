@@ -243,19 +243,15 @@ impl AppEventStream {
             self.handle_request_event(&line).await;
         }
         while let Some(line) = next_line(&mut self.ui_buf) {
-            self.handle_ui_event(&line);
+            self.handle_ui_event(&line).await;
         }
         Ok(())
     }
 
     async fn handle_action_event(&mut self, raw_line: &str) {
-        let Some(call_id) = raw_line.split_whitespace().next() else {
+        let Some(call_id) = parse_agentfs_event_id(raw_line) else {
             return;
         };
-        let call_id = call_id.trim();
-        if call_id.is_empty() {
-            return;
-        }
         let base = format!("{}/actions/{call_id}", self.agent_path);
         let name = self
             .read_trimmed(&format!("{base}/name"))
@@ -306,13 +302,9 @@ impl AppEventStream {
     }
 
     async fn handle_request_event(&mut self, raw_line: &str) {
-        let Some(request_id) = raw_line.split_whitespace().next() else {
+        let Some(request_id) = parse_agentfs_event_id(raw_line) else {
             return;
         };
-        let request_id = request_id.trim();
-        if request_id.is_empty() {
-            return;
-        }
         let base = format!("{}/requests/{request_id}", self.agent_path);
         let status = self
             .read_trimmed(&format!("{base}/status"))
@@ -370,7 +362,21 @@ impl AppEventStream {
         });
     }
 
-    fn handle_ui_event(&mut self, raw_line: &str) {
+    async fn drain_output_to_stat_boundary(&mut self) {
+        let output_path = format!("{}/io/output", self.agent_path);
+        let Ok(stat) = self.client.stat(&output_path).await else {
+            return;
+        };
+        while self.output.offset() < stat.length {
+            let remaining = (stat.length - self.output.offset()).min(64 * 1024) as u32;
+            match self.output.read(remaining).await {
+                Ok(bytes) if !bytes.is_empty() => self.push_output_chunk(&bytes),
+                _ => break,
+            }
+        }
+    }
+
+    async fn handle_ui_event(&mut self, raw_line: &str) {
         let Ok(event) = serde_json::from_str::<WireUiEvent>(raw_line) else {
             return;
         };
@@ -421,6 +427,9 @@ impl AppEventStream {
                 status,
                 error,
             } => {
+                // Drain any preceding output bytes up to the current stream size boundary
+                // before emitting the final text marker and TurnFinished.
+                self.drain_output_to_stat_boundary().await;
                 if self.thinking_open {
                     self.thinking_open = false;
                     self.active_thinking.clear();
@@ -485,6 +494,21 @@ impl AppEventStream {
     }
 }
 
+fn parse_agentfs_event_id(raw_line: &str) -> Option<&str> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let id = if let Some(rest) = trimmed.strip_prefix("created:") {
+        rest.trim()
+    } else if let Some((id, _field)) = trimmed.split_once(':') {
+        id.trim()
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    if id.is_empty() { None } else { Some(id) }
+}
+
 fn next_line(buf: &mut Vec<u8>) -> Option<String> {
     let pos = buf.iter().position(|&b| b == b'\n')?;
     let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
@@ -504,4 +528,102 @@ fn is_terminal_request_status(status: &str) -> bool {
         status,
         "approved" | "denied" | "rejected" | "cancelled" | "expired" | "resolved" | "completed"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alan_ap::reference::MemFs;
+    use std::sync::Arc;
+
+    #[test]
+    fn parse_agentfs_event_id_decodes_colon_delimited_records() {
+        assert_eq!(parse_agentfs_event_id("created:a1"), Some("a1"));
+        assert_eq!(parse_agentfs_event_id("a1:status"), Some("a1"));
+        assert_eq!(parse_agentfs_event_id("created:r42"), Some("r42"));
+        assert_eq!(parse_agentfs_event_id("r42:prompt"), Some("r42"));
+        assert_eq!(parse_agentfs_event_id("   "), None);
+    }
+
+    #[tokio::test]
+    async fn event_stream_drains_preceding_output_before_turn_finished() {
+        let fs = Arc::new(MemFs::writable());
+        let client = ApClient::new(fs);
+
+        // Pre-populate AgentFS stream files before opening AppEventStream so both
+        // io/output and machine/ui/events are readable immediately.
+        let root_fid = alan_ap::Fid(100);
+        for dir in [
+            vec!["agent"],
+            vec!["agent", "root"],
+            vec!["agent", "root", "io"],
+            vec!["agent", "root", "actions"],
+            vec!["agent", "root", "requests"],
+            vec!["agent", "root", "machine"],
+            vec!["agent", "root", "machine", "ui"],
+        ] {
+            let (name, parent) = dir.split_last().unwrap();
+            let parent_parts: Vec<String> = parent.iter().map(|s| s.to_string()).collect();
+            client
+                .server()
+                .walk(alan_ap::Fid::ROOT, root_fid, &parent_parts)
+                .await
+                .unwrap();
+            let new_fid = alan_ap::Fid(101);
+            client
+                .server()
+                .create(root_fid, new_fid, name, alan_ap::FileKind::Dir)
+                .await
+                .unwrap();
+            client.server().clunk(new_fid).await.unwrap();
+            client.server().clunk(root_fid).await.unwrap();
+        }
+
+        client
+            .create_and_write("/agent/root/io/output", b"hello world")
+            .await
+            .unwrap();
+        client
+            .create_and_write("/agent/root/actions/events", b"")
+            .await
+            .unwrap();
+        client
+            .create_and_write("/agent/root/requests/events", b"")
+            .await
+            .unwrap();
+        client
+            .create_and_write(
+                "/agent/root/machine/ui/events",
+                b"{\"type\":\"input_completed\",\"submission_ids\":[\"sub-1\"],\"status\":\"completed\"}\n",
+            )
+            .await
+            .unwrap();
+
+        let mut stream = AppEventStream::open(client, "/agent/root").await.unwrap();
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            received.push(stream.next_event().await.unwrap());
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                AppEvent::TextDelta {
+                    submission_id: None,
+                    chunk: "hello world".to_string(),
+                    is_final: false,
+                },
+                AppEvent::TextDelta {
+                    submission_id: Some("sub-1".to_string()),
+                    chunk: String::new(),
+                    is_final: true,
+                },
+                AppEvent::TurnFinished {
+                    submission_id: "sub-1".to_string(),
+                    status: "completed".to_string(),
+                    error: None,
+                },
+            ]
+        );
+    }
 }

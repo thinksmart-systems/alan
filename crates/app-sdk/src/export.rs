@@ -1,10 +1,16 @@
 //! Export an app-owned [`alan_ap::FileServer`] over a local Unix domain socket.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use alan_ap::{FileServer, export_file_server};
+use alan_ap::{
+    ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat, export_file_server,
+};
 use anyhow::{Context, Result, ensure};
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
@@ -78,6 +84,7 @@ pub async fn serve_fileserver_unix(
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let task_path = socket_path.clone();
+    let next_server_fid = Arc::new(AtomicU64::new(1));
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
@@ -98,12 +105,16 @@ pub async fn serve_fileserver_unix(
                             continue;
                         }
                     }
-                    let server = server.clone();
+                    let scoped = Arc::new(ConnectionScopedFileServer::new(
+                        server.clone(),
+                        next_server_fid.clone(),
+                    ));
                     connections.spawn(async move {
                         let (read, write) = stream.into_split();
-                        if let Err(error) = export_file_server(server, BufReader::new(read), write).await {
+                        if let Err(error) = export_file_server(scoped.clone(), BufReader::new(read), write).await {
                             tracing::debug!(%error, "app FileServer aP connection ended");
                         }
+                        scoped.clunk_all().await;
                     });
                 }
                 _ = connections.join_next(), if !connections.is_empty() => {}
@@ -205,6 +216,234 @@ fn remove_socket_best_effort(path: &Path) {
     }
 }
 
+/// Per-connection FID translator isolating concurrent clients sharing one [`FileServer`]
+/// and clunking any leaked FIDs when a client disconnects.
+struct ConnectionScopedFileServer {
+    inner: Arc<dyn FileServer>,
+    next_server_fid: Arc<AtomicU64>,
+    fids: Mutex<HashMap<Fid, Fid>>,
+}
+
+impl ConnectionScopedFileServer {
+    fn new(inner: Arc<dyn FileServer>, next_server_fid: Arc<AtomicU64>) -> Self {
+        Self {
+            inner,
+            next_server_fid,
+            fids: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn alloc_server_fid(&self) -> Fid {
+        let raw = self.next_server_fid.fetch_add(1, Ordering::Relaxed);
+        if raw == 0 {
+            Fid(self.next_server_fid.fetch_add(1, Ordering::Relaxed))
+        } else {
+            Fid(raw)
+        }
+    }
+
+    fn resolve_existing(&self, client_fid: Fid) -> Result<Fid, ErrorCode> {
+        if client_fid == Fid::ROOT {
+            return Ok(Fid::ROOT);
+        }
+        self.fids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client_fid)
+            .copied()
+            .ok_or(ErrorCode::BadRequest)
+    }
+
+    fn reserve_new(&self, new_client_fid: Fid) -> Result<Fid, ErrorCode> {
+        if new_client_fid == Fid::ROOT {
+            return Err(ErrorCode::BadRequest);
+        }
+        let mut table = self.fids.lock().unwrap_or_else(|e| e.into_inner());
+        if table.contains_key(&new_client_fid) {
+            return Err(ErrorCode::BadRequest);
+        }
+        let server_fid = self.alloc_server_fid();
+        table.insert(new_client_fid, server_fid);
+        Ok(server_fid)
+    }
+
+    fn rollback_new(&self, new_client_fid: Fid) {
+        self.fids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&new_client_fid);
+    }
+
+    fn take_existing(&self, client_fid: Fid) -> Result<Fid, ErrorCode> {
+        if client_fid == Fid::ROOT {
+            return Err(ErrorCode::BadRequest);
+        }
+        self.fids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&client_fid)
+            .ok_or(ErrorCode::BadRequest)
+    }
+
+    async fn clunk_all(&self) {
+        let remaining: Vec<Fid> = {
+            let mut table = self.fids.lock().unwrap_or_else(|e| e.into_inner());
+            table.drain().map(|(_, server_fid)| server_fid).collect()
+        };
+        for server_fid in remaining {
+            let _ = self.inner.clunk(server_fid).await;
+        }
+    }
+}
+
+impl FileServer for ConnectionScopedFileServer {
+    fn walk<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        fid: Fid,
+        newfid: Fid,
+        names: &'life1 [String],
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Qid, ErrorCode>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let names = names.to_vec();
+        Box::pin(async move {
+            let server_fid = self.resolve_existing(fid)?;
+            let new_server_fid = self.reserve_new(newfid)?;
+            match self.inner.walk(server_fid, new_server_fid, &names).await {
+                Ok(qid) => Ok(qid),
+                Err(err) => {
+                    self.rollback_new(newfid);
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn open<'life0, 'async_trait>(
+        &'life0 self,
+        fid: Fid,
+        mode: OpenMode,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Qid, ErrorCode>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let server_fid = self.resolve_existing(fid)?;
+            self.inner.open(server_fid, mode).await
+        })
+    }
+
+    fn read<'life0, 'async_trait>(
+        &'life0 self,
+        fid: Fid,
+        offset: Offset,
+        count: u32,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<u8>, ErrorCode>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let server_fid = self.resolve_existing(fid)?;
+            self.inner.read(server_fid, offset, count).await
+        })
+    }
+
+    fn write<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        fid: Fid,
+        offset: Offset,
+        data: &'life1 [u8],
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<u32, ErrorCode>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let data = data.to_vec();
+        Box::pin(async move {
+            let server_fid = self.resolve_existing(fid)?;
+            self.inner.write(server_fid, offset, &data).await
+        })
+    }
+
+    fn stat<'life0, 'async_trait>(
+        &'life0 self,
+        fid: Fid,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Stat, ErrorCode>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let server_fid = self.resolve_existing(fid)?;
+            self.inner.stat(server_fid).await
+        })
+    }
+
+    fn create<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        fid: Fid,
+        newfid: Fid,
+        name: &'life1 str,
+        kind: FileKind,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Qid, ErrorCode>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let name = name.to_string();
+        Box::pin(async move {
+            let server_fid = self.resolve_existing(fid)?;
+            let new_server_fid = self.reserve_new(newfid)?;
+            match self
+                .inner
+                .create(server_fid, new_server_fid, &name, kind)
+                .await
+            {
+                Ok(qid) => Ok(qid),
+                Err(err) => {
+                    self.rollback_new(newfid);
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn remove<'life0, 'async_trait>(
+        &'life0 self,
+        fid: Fid,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), ErrorCode>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let server_fid = self.take_existing(fid)?;
+            self.inner.remove(server_fid).await
+        })
+    }
+
+    fn clunk<'life0, 'async_trait>(
+        &'life0 self,
+        fid: Fid,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), ErrorCode>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let server_fid = self.take_existing(fid)?;
+            self.inner.clunk(server_fid).await
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +480,39 @@ mod tests {
         drop(client);
         handle.shutdown().await.unwrap();
         assert!(!sock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn serve_fileserver_unix_isolates_fids_across_concurrent_and_reconnecting_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("multi.ap.sock");
+        let fs = Arc::new(MemFs::writable());
+        let handle = serve_fileserver_unix(&sock_path, fs).await.unwrap();
+
+        let connect = || async {
+            let stream = UnixStream::connect(&sock_path).await.unwrap();
+            let (read, write) = stream.into_split();
+            let imported = Arc::new(ImportedFileServer::new(BufReader::new(read), write));
+            ApClient::new(imported)
+        };
+
+        let c1 = connect().await;
+        c1.create_and_write("/shared.txt", b"v1").await.unwrap();
+
+        // Hold an open fid (Fid(1) on c1's server-local numbering) while c2 connects
+        // and also allocates Fid(1) on its own connection.
+        let tail1 = c1.tail("/shared.txt").await.unwrap();
+        let c2 = connect().await;
+        assert_eq!(c2.read_file("/shared.txt").await.unwrap(), b"v1");
+
+        // Drop c1 without explicitly clunking tail1; a reconnecting client must still work cleanly.
+        drop(tail1);
+        drop(c1);
+        drop(c2);
+
+        let c3 = connect().await;
+        assert_eq!(c3.read_file("/shared.txt").await.unwrap(), b"v1");
+        drop(c3);
+        handle.shutdown().await.unwrap();
     }
 }
