@@ -10,5 +10,5 @@
 
 ## 2. Delivery
 
-- [ ] 2.1 Validate OpenSpec and quality, pass CI and resolve review on the final implementation commit.
-- [ ] 2.2 After merge, sync verified deltas to canonical specs, check for remaining obligations and archive only when complete.
+- [x] 2.1 Validate OpenSpec and quality, pass CI and resolve review on the final implementation commit.
+- [x] 2.2 After merge, sync verified deltas to canonical specs, check for remaining obligations and archive only when complete.

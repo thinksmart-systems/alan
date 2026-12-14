@@ -68,7 +68,7 @@ Preserve the personal daily-use qualification gates.
 |---|---|---|
 | 0 | Architecture alignment | Decision conflicts resolved and obligations assigned |
 | 1 | [`add-file-tree-native-alan-gui`](../../openspec/specs/file-tree-native-alan-gui/spec.md), [`refine-alan-gui-workbench-ux`](../../openspec/specs/alan-gui-workbench-ux/spec.md), [`polish-alan-gui-pro-workbench`](../../openspec/specs/alan-gui-pro-workbench/spec.md), [`integrate-alan-gui-nsh-ui-sdk`](../../openspec/specs/alan-gui-nsh-ui-sdk/spec.md) | Correct targets, truthful evidence and safe exit across boots |
-| 2 | [`connect-workstream-continuity`](../../openspec/changes/connect-workstream-continuity/proposal.md) | Focus, resume and fork the intended work. Demonstrate one delivery through wait, restart and a revision change without repeating the effect. Sync the verified contracts and archive. |
+| 2 | [`connect-workstream-continuity`](../../openspec/changes/archive/2026-12-14-connect-workstream-continuity/verification.md) | Archived. Focus, Resume and Fork use project evidence. A local delivery survived tile closure and manual reconciliation after restart without replay or stale approval. |
 | GUI consolidation | Desktop and workbench contracts | One Dock, one Quick Open and one on-demand Namespace. Remove duplicate navigation and browsing state, preserve unique actions and enforce the Rust size limit in the standalone GUI. |
 | 6 | [`add-mcp2fs-and-metrics-fileserver`](../../openspec/changes/add-mcp2fs-and-metrics-fileserver/proposal.md) | Discover only visible tools and correlate effects and usage |
 | 7 | [`add-container-execution-arena`](../../openspec/changes/add-container-execution-arena/proposal.md) | Demonstrate actual isolation or refuse launch |

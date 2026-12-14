@@ -24,4 +24,4 @@ generalized transactions, automatic compensation and model polling.
 
 ## Impact
 
-Phase 2 of [ADR-0068](../../../docs/adr/0068-personal-computing-and-composable-intelligence.md). Extends the Ledger and runtime services used by CLI, TUI and desktop. Depends on the target and receipt contracts in the GUI changes.
+Phase 2 of [ADR-0068](../../../../docs/adr/0068-personal-computing-and-composable-intelligence.md). Extends the Ledger and runtime services used by CLI, TUI and desktop. Depends on the target and receipt contracts in the GUI changes.

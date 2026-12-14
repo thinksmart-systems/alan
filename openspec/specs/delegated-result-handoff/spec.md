@@ -4,7 +4,9 @@
 Define how delegated child results are handed back to the parent runtime,
 including completed output fidelity, structured result shape, truncation
 metadata, child-run references, and failure or termination metadata.
+
 ## Requirements
+
 ### Requirement: Completed Child Output Fidelity
 The system SHALL preserve completed delegated child output as full inline text or an inspectable output reference instead of silently replacing it with an unlabeled short preview. Output references SHALL be namespace paths readable in the parent's namespace, never raw host filesystem paths.
 
@@ -46,3 +48,23 @@ The system SHALL include child-run metadata and latest progress information when
 #### Scenario: Child is explicitly terminated
 - **WHEN** a delegated child is terminated by operator or parent request
 - **THEN** the delegated result distinguishes `terminated` from `timed_out` and includes termination actor, reason, and mode when available
+
+### Requirement: Delivery requires owner evidence
+
+Deliver SHALL record target, acceptance criteria, authorized scope, revision or content identity, budget and effect identity. A turn ending SHALL NOT establish success. Persist waits and resume on correlated events after checking cancellation and authority.
+
+#### Scenario: Local evidence has limited scope
+- **WHEN** files, a local commit or a non-code artifact satisfy only part of the requested goal
+- **THEN** report that evidence separately and require explicit authority and matching remote checks and review for any remaining publication
+
+#### Scenario: The provider times out
+- **WHEN** the effect may already have occurred
+- **THEN** mark the outcome unknown and reconcile before retry. Retry only proven safe failures with bounded attempts and stop on cancellation or budget exhaustion
+
+#### Scenario: A restart leaves an effect unresolved
+- **WHEN** the owner cannot confirm whether an external operation occurred
+- **THEN** keep the outcome unknown, withhold replay and allow manual reconciliation without claiming success
+
+#### Scenario: A review arrives for an older revision
+- **WHEN** the target changed while waiting
+- **THEN** retain prior evidence and require verification of the current revision before delivery
