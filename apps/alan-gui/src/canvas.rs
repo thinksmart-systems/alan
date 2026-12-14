@@ -1741,14 +1741,12 @@ fn slash_popover_items(store: Store, draft: &str) -> Vec<(String, String, String
         .collect();
     store.packages.with(|pkgs| {
         for pkg in pkgs.iter().filter(|p| p.export_kind == "skill") {
-            let cmd = format!("/{}", pkg.id);
-            if cmd.to_ascii_lowercase().starts_with(&lower) {
-                out.push((
-                    cmd,
-                    format!("Skill ({})", pkg.state),
-                    "Skill".into(),
-                    "skill".into(),
-                ));
+            for skill_id in &pkg.skills {
+                let cmd = format!("/{skill_id}");
+                if cmd.to_ascii_lowercase().starts_with(&lower) {
+                    let desc = format!("{} ({})", pkg.id, pkg.state);
+                    out.push((cmd, desc, "Skill".into(), format!("${skill_id}")));
+                }
             }
         }
     });
@@ -2121,12 +2119,11 @@ fn composer(store: Store) -> View {
                 popover_item_row()
                     .on_press(move || {
                         if !run_local_slash_command(store, &exec_cmd) {
-                            let next = if is_skill {
+                            store.draft.set(if is_skill {
                                 format!("${} ", exec_cmd.trim_start_matches('/'))
                             } else {
                                 format!("{exec_cmd} ")
-                            };
-                            store.draft.set(next);
+                            });
                         }
                         input_ref.focus();
                     })
