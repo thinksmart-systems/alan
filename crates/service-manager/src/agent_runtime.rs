@@ -39,6 +39,7 @@ mod project_work;
 mod resume_content;
 #[path = "agent_runtime/root_recovery.rs"]
 mod root_recovery;
+mod services;
 
 use helpers::{
     commit_clone, project_boot_unit_namespace, read_clone_pid, resolve_child_connection,
@@ -297,6 +298,11 @@ impl AgentRuntimeService {
             .get(&parent_pid.0)
             .cloned()
             .context("parent Agent Process has no runtime template")?;
+        services::validate(&invocation.namespace, &request.spawn, |path, mount| {
+            self.service_activation
+                .get()
+                .is_some_and(|deps| deps.fileserver_manager.owns_mount(path, mount))
+        })?;
         let template = child_template(&parent, invocation, &request)?;
         Ok(AgentLaunch {
             template,
@@ -756,7 +762,6 @@ fn child_template(
     request: &AgentExecutableRequest,
 ) -> Result<RootAgentTemplate> {
     let spec = &request.spawn;
-    spec.validate_agent_process_launch()?;
     ensure!(
         !spec.runtime_overrides.read_only
             || spec

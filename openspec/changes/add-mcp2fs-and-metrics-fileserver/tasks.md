@@ -14,9 +14,9 @@
 - [ ] 2.3 Add unit and integration tests for live telemetry updates and streaming `events`.
 
 ## 3. Per-Workstream Mount Allowlists
-- [ ] 3.1 Extend workstream spawn configuration and Root delegation API with explicit `allowed_mounts` filtering.
+- [x] 3.1 Extend workstream spawn configuration and Root delegation API with explicit `allowed_mounts` filtering.
 - [x] 3.2 Verify kernel isolation. Keep one projection per source and target across boot declarations. Restricted child walks return `NotFound` for omitted services and reject write-open on a read-only selection. The launch API and real workstream coverage remain in 3.1 and 3.3.
-- [ ] 3.3 Add regression tests proving a child workstream cannot access `/mnt/github`, `/mnt/gdrive`, or `/mnt/mcp/*` unless explicitly mounted.
+- [x] 3.3 Add regression tests proving a child workstream cannot access `/mnt/github`, `/mnt/gdrive`, or `/mnt/mcp/*` unless explicitly mounted.
 
 ## 4. Vertex AI Catalog & Optional `/mnt/media`
 - [ ] 4.1 Update `VERTEX_BASELINE_MODEL_SLUGS` in `crates/llm/src/gemini_catalog.rs` and verify discovery against supported provider fixtures.

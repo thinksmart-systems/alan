@@ -142,6 +142,55 @@ fn child_namespace_defaults_to_root_without_ambient_host_mounts() {
 }
 
 #[test]
+fn child_service_selection_uses_exact_parent_mounts_and_child_policy() {
+    use ProcessNamespaceAccess::{ReadOnly, ReadWrite};
+    let mut parent = parent_mounts();
+    parent.extend([
+        mount("/mnt/github", ReadWrite),
+        mount("/mnt/gdrive", ReadOnly),
+        mount("/mnt/mcp/payments", ReadWrite),
+    ]);
+    let plan = |spec: &SpawnSpec, mounts: &[ProcessNamespaceMount]| {
+        build_child_namespace_plan(spec, mounts, None, &descriptors(), &[], "default")
+    };
+    let mut request = spec();
+    let empty = plan(&request, &parent).unwrap();
+    assert!(
+        empty
+            .process_mounts
+            .contains(&mount("/mnt/route", ReadOnly))
+    );
+    for path in ["/mnt/github", "/mnt/gdrive", "/mnt/mcp/payments"] {
+        assert!(!empty.process_mounts.iter().any(|m| m.path == path));
+    }
+    request.runtime_overrides.allowed_mounts = vec!["/mnt/github".into(), "/mnt/gdrive".into()];
+    for read_only in [false, true] {
+        request.runtime_overrides.read_only = read_only;
+        let result = plan(&request, &parent).unwrap();
+        assert!(result.process_mounts.contains(&mount(
+            "/mnt/github",
+            if read_only { ReadOnly } else { ReadWrite }
+        )));
+        assert!(
+            result
+                .process_mounts
+                .contains(&mount("/mnt/gdrive", ReadOnly))
+        );
+        assert!(
+            !result
+                .effective_mounts
+                .iter()
+                .any(|m| m.path == "/mnt/mcp/payments")
+        );
+    }
+    parent.push(mount("/mnt/github/private", ReadOnly));
+    assert!(plan(&request, &parent).is_err());
+    request.runtime_overrides.allowed_mounts = vec!["/mnt/mcp/calendar".into()];
+    parent.push(mount("/mnt/mcp", ReadWrite));
+    assert!(plan(&request, &parent).is_err());
+}
+
+#[test]
 fn child_namespace_projects_only_explicit_host_mount_with_narrower_access() {
     let mut spec = spec();
     spec.launch.cwd = Some(PathBuf::from("/mnt/review"));

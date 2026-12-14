@@ -217,6 +217,11 @@ impl InProcessTransport {
         Self { server }
     }
 
+    /// Compare endpoint identity without exposing the underlying server.
+    pub fn same_server(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.server, &other.server)
+    }
+
     /// Carry one operation to the server. This is the single dispatch point that
     /// maps each `Request` variant onto the matching typed method; a future wire
     /// transport offers the same `call` shape over serialized bytes.

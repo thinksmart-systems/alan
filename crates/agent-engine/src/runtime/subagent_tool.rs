@@ -144,6 +144,7 @@ pub(in crate::runtime) struct SubagentSpawnRequest {
     pub(in crate::runtime) model: Option<String>,
     pub(in crate::runtime) read_only: bool,
     pub(in crate::runtime) cwd: Option<PathBuf>,
+    pub(in crate::runtime) allowed_mounts: Vec<String>,
     pub(in crate::runtime) host_mounts: Vec<SpawnHostMount>,
     pub(in crate::runtime) timeout_secs: Option<u64>,
     pub(in crate::runtime) stream_name: Option<String>,
@@ -196,6 +197,13 @@ pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
                     "type": "string",
                     "description": "Optional normalized alan9 namespace cwd for the subagent. Defaults to parent cwd if mounted or '/' otherwise.",
                     "maxLength": MAX_DELEGATED_PATH_CHARS
+                },
+                "allowed_mounts": {
+                    "type": "array",
+                    "description": "Exact optional service mounts already held by the parent, such as /mnt/github. Omit for none. Project directories require host_mounts.",
+                    "maxItems": 16,
+                    "uniqueItems": true,
+                    "items": {"type": "string", "maxLength": 137}
                 },
                 "host_mounts": {
                     "type": "array",
@@ -309,6 +317,14 @@ pub(in crate::runtime) fn parse_subagent_spawn_request(
     };
     let cwd = parse_optional_path_argument(arguments, "cwd")?;
     let host_mounts = parse_host_mounts(arguments)?;
+    let allowed_mounts = match arguments.get("allowed_mounts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(paths)) if paths.len() <= 16 => paths
+            .iter()
+            .map(|v| Some(v.as_str()?.to_owned()))
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
     let timeout_secs = parse_optional_timeout_secs_argument(arguments, "timeout_secs")?;
     let stream_name = match arguments.get("stream_name") {
         None | Some(Value::Null) => None,
@@ -373,6 +389,7 @@ pub(in crate::runtime) fn parse_subagent_spawn_request(
         model,
         read_only,
         cwd,
+        allowed_mounts,
         host_mounts,
         timeout_secs,
         stream_name,
@@ -452,6 +469,7 @@ pub(in crate::runtime) fn resolve_subagent_spawn_spec(
         host_mounts: request.host_mounts.clone(),
         runtime_overrides: SpawnRuntimeOverrides {
             model: request.model.clone(),
+            allowed_mounts: request.allowed_mounts.clone(),
             read_only: request.read_only,
             ..SpawnRuntimeOverrides::default()
         },
@@ -636,6 +654,7 @@ mod tests {
             "model": "gpt-5.4",
             "read_only": true,
             "cwd": "/mnt/project",
+            "allowed_mounts": ["/mnt/github"],
             "host_mounts": [{"grant": "g1", "target": "/mnt/project", "access": "read_only"}],
             "timeout_secs": 45
         }))
@@ -644,6 +663,19 @@ mod tests {
         assert!(req.read_only);
         assert_eq!(req.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(req.timeout_secs, Some(45));
+        let launch = resolve_subagent_spawn_spec(Path::new("/"), &req).unwrap();
+        assert_eq!(launch.runtime_overrides.allowed_mounts, ["/mnt/github"]);
+        assert!(
+            parse_subagent_spawn_request(
+                &json!({"role": "r", "task": "x", "allowed_mounts": ["/mnt/github", 1]})
+            )
+            .is_none()
+        );
+        let invalid = parse_subagent_spawn_request(
+            &json!({"role": "r", "task": "x", "allowed_mounts": ["/mnt/mcp"]}),
+        )
+        .unwrap();
+        assert!(resolve_subagent_spawn_spec(Path::new("/"), &invalid).is_err());
 
         assert!(parse_subagent_spawn_request(&json!({"role": "", "task": "x"})).is_none());
         assert!(parse_subagent_spawn_request(&json!({"role": "bad\nrole", "task": "x"})).is_none());
@@ -661,6 +693,7 @@ mod tests {
             model: None,
             read_only: true,
             cwd: Some(PathBuf::from("/mnt/project")),
+            allowed_mounts: Vec::new(),
             host_mounts: vec![SpawnHostMount {
                 grant: "grant-1".to_string(),
                 target: PathBuf::from("/mnt/project"),
@@ -687,6 +720,7 @@ mod tests {
             model: None,
             read_only: false,
             cwd: None,
+            allowed_mounts: Vec::new(),
             host_mounts: Vec::new(),
             timeout_secs: None,
             stream_name: None,
