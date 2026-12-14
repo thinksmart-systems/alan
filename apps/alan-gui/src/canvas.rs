@@ -1795,7 +1795,7 @@ fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
         "/posture" => store.draft.set("/posture ".into()),
         "/model" => store.open_settings_tab(SettingsTab::Routing),
         "/memory" => store.open_settings_tab(SettingsTab::Memory),
-        "/resume" => store.browse_active("/mnt/history"),
+        "/resume" => store.browse_active(crate::desktop::HISTORY),
         "/settings" => store.open_settings(),
         "/new" => store.new_view(),
         "/tape" => store.stage_tab.set(StageTab::Tape),

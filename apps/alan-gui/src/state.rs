@@ -907,76 +907,72 @@ impl Store {
         };
         self.settings_open.set(false);
         self.toast.set(Some((format!("Starting {label}…"), true)));
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let dir = project_dir.clone();
-                let booted = blocking(move || -> anyhow::Result<(ManagedHost, Vec<MountChip>)> {
-                    if mode != LaunchMode::Ephemeral {
-                        let _ = crate::cli_bridge::bind_project_sync(&dir, None);
-                    }
-                    let mut resolved_chips = Vec::with_capacity(mounts.len());
-                    let mut grant_ids = Vec::with_capacity(mounts.len());
-                    for mut chip in mounts {
-                        if let (Some(id), Some(_)) = (&chip.grant_id, &chip.namespace_path) {
-                            grant_ids.push(id.clone());
-                            resolved_chips.push(chip);
-                        } else {
-                            let id = canonical_grant_id_for_path(&chip.path);
-                            let saved = save_host_grant_sync(&id, &chip.path, chip.read_write)?;
-                            grant_ids.push(saved.id.clone());
-                            chip.grant_id = Some(saved.id);
-                            chip.namespace_path = Some(saved.namespace_path);
-                            resolved_chips.push(chip);
-                        }
-                    }
-                    let host = ManagedHost::spawn_with_grants(&dir, mode, posture, &grant_ids)?;
-                    Ok((host, resolved_chips))
-                })
-                .await;
-                store.waking_projects.update(|set| {
-                    clear_waking(set, &project_dir);
-                });
-                match booted {
-                    Ok(Ok((host, resolved_chips))) => {
-                        if !resolved_chips.is_empty() {
-                            store.pending_start_prompts.with(|map| {
-                                update_queued_mount_grants(map, &project_dir, &resolved_chips);
-                            });
-                            store.refresh_host_grants();
-                        }
-                        let inputs = store
-                            .pending_start_prompts
-                            .with(|map| take_start_prompts(map, &project_dir));
-                        if !inputs.is_empty() {
-                            store.awaiting_root.with(|pending| {
-                                pending.insert(
-                                    host.candidate.status.boot_id.clone(),
-                                    BoundPrompts {
-                                        project: draft_key,
-                                        root: host.root_agent.clone(),
-                                        inputs,
-                                    },
-                                );
-                            });
-                        }
-                        store.attach_managed_with_options(
-                            host,
-                            mode == LaunchMode::Ephemeral,
-                            scratchpad,
-                        );
-                        if mode != LaunchMode::Ephemeral {
-                            store.refresh_projects();
-                        }
-                    }
-                    Ok(Err(err)) => {
-                        store.handle_open_failure(&project_dir, draft_key, format!("{err:#}"))
-                    }
-                    Err(err) => {
-                        store.handle_open_failure(&project_dir, draft_key, format!("{err}"))
+        spawn_detached(async move {
+            let dir = project_dir.clone();
+            let booted = blocking(move || -> anyhow::Result<(ManagedHost, Vec<MountChip>)> {
+                if mode != LaunchMode::Ephemeral {
+                    let _ = crate::cli_bridge::bind_project_sync(&dir, None);
+                }
+                let mut resolved_chips = Vec::with_capacity(mounts.len());
+                let mut grant_ids = Vec::with_capacity(mounts.len());
+                for mut chip in mounts {
+                    if let (Some(id), Some(_)) = (&chip.grant_id, &chip.namespace_path) {
+                        grant_ids.push(id.clone());
+                        resolved_chips.push(chip);
+                    } else {
+                        let id = canonical_grant_id_for_path(&chip.path);
+                        let saved = save_host_grant_sync(&id, &chip.path, chip.read_write)?;
+                        grant_ids.push(saved.id.clone());
+                        chip.grant_id = Some(saved.id);
+                        chip.namespace_path = Some(saved.namespace_path);
+                        resolved_chips.push(chip);
                     }
                 }
-                store.finish_shutdown();
-            }));
+                let host = ManagedHost::spawn_with_grants(&dir, mode, posture, &grant_ids)?;
+                Ok((host, resolved_chips))
+            })
+            .await;
+            store.waking_projects.update(|set| {
+                clear_waking(set, &project_dir);
+            });
+            match booted {
+                Ok(Ok((host, resolved_chips))) => {
+                    if !resolved_chips.is_empty() {
+                        store.pending_start_prompts.with(|map| {
+                            update_queued_mount_grants(map, &project_dir, &resolved_chips);
+                        });
+                        store.refresh_host_grants();
+                    }
+                    let inputs = store
+                        .pending_start_prompts
+                        .with(|map| take_start_prompts(map, &project_dir));
+                    if !inputs.is_empty() {
+                        store.awaiting_root.with(|pending| {
+                            pending.insert(
+                                host.candidate.status.boot_id.clone(),
+                                BoundPrompts {
+                                    project: draft_key,
+                                    root: host.root_agent.clone(),
+                                    inputs,
+                                },
+                            );
+                        });
+                    }
+                    store.attach_managed_with_options(
+                        host,
+                        mode == LaunchMode::Ephemeral,
+                        scratchpad,
+                    );
+                    if mode != LaunchMode::Ephemeral {
+                        store.refresh_projects();
+                    }
+                }
+                Ok(Err(err)) => {
+                    store.handle_open_failure(&project_dir, draft_key, format!("{err:#}"))
+                }
+                Err(err) => store.handle_open_failure(&project_dir, draft_key, format!("{err}")),
+            }
+            store.finish_shutdown();
         });
     }
 
@@ -1854,13 +1850,11 @@ impl Store {
     }
 
     pub fn open_settings(&self) {
-        let tab = self.settings_tab.get_untracked();
-        self.open_settings_tab(tab);
+        self.open_settings_tab(self.settings_tab.get_untracked());
     }
 
     pub fn open_settings_tab(&self, tab: SettingsTab) {
         self.settings_tab.set(tab);
-        self.settings_open.set(true);
         self.open_tile(crate::desktop::Target::Settings, false);
         match tab {
             SettingsTab::Mcp | SettingsTab::Skills => self.refresh_packages(),
@@ -1899,44 +1893,42 @@ impl Store {
         let k = key.to_string();
         self.toast
             .set(Some(("Mounting namespace in Finder…".into(), true)));
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let target = mount_dir.clone();
-                let mounted = blocking(move || ReifiedMount::spawn(&runtime_dir, &target)).await;
-                store.mounting.update(|m| {
-                    m.remove(&k);
-                });
-                match mounted {
-                    Ok(Ok(mount))
-                        if store.quitting.get_untracked()
-                            || !store
-                                .instances
-                                .with_untracked(|list| list.iter().any(|i| i.key() == k)) =>
-                    {
-                        store.drain_resources(vec![mount], vec![]);
-                    }
-                    Ok(Ok(mount)) => {
-                        let shown = mount.mount_dir.clone();
-                        store.reified_mounts.with(|map| {
-                            map.insert(k.clone(), mount);
-                        });
-                        store.mounted_paths.update(|m| {
-                            m.insert(k, shown.clone());
-                        });
-                        drop(reveal_path(shown.clone()));
-                        store
-                            .toast
-                            .set(Some((format!("Mounted at {}", shown.display()), true)));
-                    }
-                    Ok(Err(err)) => store
-                        .toast
-                        .set(Some((format!("Mount failed: {err:#}"), false))),
-                    Err(err) => store
-                        .toast
-                        .set(Some((format!("Mount failed: {err}"), false))),
+        spawn_detached(async move {
+            let target = mount_dir.clone();
+            let mounted = blocking(move || ReifiedMount::spawn(&runtime_dir, &target)).await;
+            store.mounting.update(|m| {
+                m.remove(&k);
+            });
+            match mounted
+                .map_err(|e| format!("{e}"))
+                .and_then(|r| r.map_err(|e| format!("{e:#}")))
+            {
+                Ok(mount)
+                    if store.quitting.get_untracked()
+                        || !store
+                            .instances
+                            .with_untracked(|list| list.iter().any(|i| i.key() == k)) =>
+                {
+                    store.drain_resources(vec![mount], vec![]);
                 }
-                store.finish_shutdown();
-            }));
+                Ok(mount) => {
+                    let shown = mount.mount_dir.clone();
+                    store
+                        .reified_mounts
+                        .with(|m| drop(m.insert(k.clone(), mount)));
+                    store
+                        .mounted_paths
+                        .update(|m| drop(m.insert(k, shown.clone())));
+                    drop(reveal_path(shown.clone()));
+                    store
+                        .toast
+                        .set(Some((format!("Mounted at {}", shown.display()), true)));
+                }
+                Err(msg) => store
+                    .toast
+                    .set(Some((format!("Mount failed: {msg}"), false))),
+            }
+            store.finish_shutdown();
         });
     }
 

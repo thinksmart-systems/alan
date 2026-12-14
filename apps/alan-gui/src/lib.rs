@@ -1287,11 +1287,13 @@ fn yield_bar(store: Store) -> View {
     view().child(when(
         move || {
             let focused = store.focused().map(|i| (i.key().to_string(), i.agent_path()));
+            let focused_inline_visible =
+                !store.stage_obscured() && store.stage_tab.get() == state::StageTab::Conversation;
             let has_background_yield = store.attention().iter().any(|a| {
-                focused
-                    .as_ref()
-                    .is_none_or(|(k, agent)| a.key != *k || a.agent != *agent)
-                    || store.stage_obscured()
+                !focused_inline_visible
+                    || focused
+                        .as_ref()
+                        .is_none_or(|(k, agent)| a.key != *k || a.agent != *agent)
             });
             !store.settings_open.get() && has_background_yield
         },
