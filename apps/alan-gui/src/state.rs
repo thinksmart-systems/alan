@@ -26,6 +26,25 @@ pub enum ConfirmedSubmitTarget {
     Project { project_key: String },
 }
 
+macro_rules! impl_agent_choice {
+    ($ty:ty { $( $var:ident => $wire:literal, $label:literal $( | $alias:literal )* ; )+ }) => {
+        impl AgentChoice for $ty {
+            fn to_wire(&self) -> &'static str {
+                match self { $( Self::$var => $wire, )+ }
+            }
+            fn from_wire(raw: &str) -> Option<Self> {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    $( $wire $( | $alias )* => Some(Self::$var), )+
+                    _ => None,
+                }
+            }
+            fn agent_items() -> Vec<AgentItem> {
+                vec![ $( AgentItem::new($wire, $label), )+ ]
+            }
+        }
+    };
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StageTab {
     #[default]
@@ -33,33 +52,11 @@ pub enum StageTab {
     Tape,
     Changes,
 }
-
-impl AgentChoice for StageTab {
-    fn to_wire(&self) -> &'static str {
-        match self {
-            Self::Conversation => "conversation",
-            Self::Tape => "tape",
-            Self::Changes => "changes",
-        }
-    }
-
-    fn from_wire(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "conversation" | "chat" => Some(Self::Conversation),
-            "tape" => Some(Self::Tape),
-            "changes" | "diff" => Some(Self::Changes),
-            _ => None,
-        }
-    }
-
-    fn agent_items() -> Vec<AgentItem> {
-        vec![
-            AgentItem::new("conversation", "Chat"),
-            AgentItem::new("tape", "Tape"),
-            AgentItem::new("changes", "Changes"),
-        ]
-    }
-}
+impl_agent_choice!(StageTab {
+    Conversation => "conversation", "Chat" | "chat";
+    Tape => "tape", "Tape";
+    Changes => "changes", "Changes" | "diff";
+});
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TapeFilter {
@@ -68,33 +65,11 @@ pub enum TapeFilter {
     Tools,
     Checkpoints,
 }
-
-impl AgentChoice for TapeFilter {
-    fn to_wire(&self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Tools => "tools",
-            Self::Checkpoints => "checkpoints",
-        }
-    }
-
-    fn from_wire(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "all" => Some(Self::All),
-            "tools" | "tool" => Some(Self::Tools),
-            "checkpoints" | "checkpoint" => Some(Self::Checkpoints),
-            _ => None,
-        }
-    }
-
-    fn agent_items() -> Vec<AgentItem> {
-        vec![
-            AgentItem::new("all", "All"),
-            AgentItem::new("tools", "Tools"),
-            AgentItem::new("checkpoints", "Checkpoints"),
-        ]
-    }
-}
+impl_agent_choice!(TapeFilter {
+    All => "all", "All";
+    Tools => "tools", "Tools" | "tool";
+    Checkpoints => "checkpoints", "Checkpoints" | "checkpoint";
+});
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawerTab {
@@ -102,30 +77,10 @@ pub enum DrawerTab {
     Mnt,
     Usage,
 }
-
-impl AgentChoice for DrawerTab {
-    fn to_wire(&self) -> &'static str {
-        match self {
-            Self::Mnt => "context",
-            Self::Usage => "usage",
-        }
-    }
-
-    fn from_wire(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "context" | "mnt" | "mounts" => Some(Self::Mnt),
-            "usage" | "budget" => Some(Self::Usage),
-            _ => None,
-        }
-    }
-
-    fn agent_items() -> Vec<AgentItem> {
-        vec![
-            AgentItem::new("context", "Context"),
-            AgentItem::new("usage", "Usage"),
-        ]
-    }
-}
+impl_agent_choice!(DrawerTab {
+    Mnt => "context", "Context" | "mnt" | "mounts";
+    Usage => "usage", "Usage" | "budget";
+});
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -136,39 +91,13 @@ pub enum SettingsTab {
     Skills,
     Memory,
 }
-
-impl AgentChoice for SettingsTab {
-    fn to_wire(&self) -> &'static str {
-        match self {
-            Self::Mcp => "mcp",
-            Self::Routing => "routing",
-            Self::Skills => "skills",
-            Self::Memory => "memory",
-            Self::General => "general",
-        }
-    }
-
-    fn from_wire(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "mcp" => Some(Self::Mcp),
-            "routing" => Some(Self::Routing),
-            "skills" => Some(Self::Skills),
-            "memory" => Some(Self::Memory),
-            "general" => Some(Self::General),
-            _ => None,
-        }
-    }
-
-    fn agent_items() -> Vec<AgentItem> {
-        vec![
-            AgentItem::new("general", "General"),
-            AgentItem::new("routing", "Connections & Routing"),
-            AgentItem::new("mcp", "MCP Servers"),
-            AgentItem::new("skills", "Skills & Packages"),
-            AgentItem::new("memory", "Memory"),
-        ]
-    }
-}
+impl_agent_choice!(SettingsTab {
+    General => "general", "General";
+    Routing => "routing", "Connections & Routing";
+    Mcp => "mcp", "MCP Servers";
+    Skills => "skills", "Skills & Packages";
+    Memory => "memory", "Memory";
+});
 
 /// Appearance preference. `System` follows macOS live.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -452,6 +381,57 @@ pub(crate) enum ProjectAction {
     NewInstance,
 }
 
+/// Payload for the unified secondary confirmation modal (`ids::CONFIRM_ACTION`).
+#[derive(Clone)]
+pub struct ConfirmAction {
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub on_confirm: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+impl PartialEq for ConfirmAction {
+    fn eq(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.message == other.message
+            && self.confirm_label == other.confirm_label
+            && std::sync::Arc::ptr_eq(&self.on_confirm, &other.on_confirm)
+    }
+}
+
+impl Instance {
+    fn attaching(
+        candidate: Candidate,
+        managed: bool,
+        ephemeral: bool,
+        project_name: Option<String>,
+        project_dir: Option<PathBuf>,
+        posture: String,
+    ) -> Self {
+        Self {
+            candidate,
+            agent: None,
+            focus_epoch: 0,
+            link: Link::Attaching,
+            snap: Snapshot::default(),
+            live: String::new(),
+            output_watermark: 0,
+            writes: Vec::new(),
+            managed,
+            ephemeral,
+            project_name,
+            project_dir,
+            posture,
+        }
+    }
+}
+
+fn spawn_detached(fut: impl std::future::Future<Output = ()> + 'static) {
+    Owner::detached().run(move || {
+        drop(spawn(fut));
+    });
+}
+
 #[derive(Clone, Copy)]
 pub struct Store {
     pub(crate) desktop: crate::desktop::Desktop,
@@ -486,6 +466,8 @@ pub struct Store {
     pub open_prompt: Signal<Option<(PathBuf, LaunchMode, Posture)>>,
     /// Quit confirmation modal when managed projects are actively running.
     pub confirm_quit: Signal<bool>,
+    /// Unified secondary confirmation modal for destructive actions.
+    pub confirm_action: Signal<Option<ConfirmAction>>,
     pub(crate) stop_target: Signal<Option<Key>>,
     pub(crate) quitting: Signal<bool>,
     pub(crate) stopping: Signal<usize>,
@@ -580,6 +562,7 @@ impl Store {
             window_width: signal(1280.0),
             open_prompt: signal(None),
             confirm_quit: signal(false),
+            confirm_action: signal(None),
             stop_target: signal(None),
             quitting: signal(false),
             stopping: signal(0),
@@ -627,12 +610,10 @@ impl Store {
     pub fn start(self) {
         let (bridge, mut updates) = Bridge::start();
         self.bridge.replace(Some(bridge));
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                while let Some(update) = updates.recv().await {
-                    self.apply(update);
-                }
-            }));
+        spawn_detached(async move {
+            while let Some(update) = updates.recv().await {
+                self.apply(update);
+            }
         });
         self.scan_with_feedback(false);
         self.refresh_projects();
@@ -645,6 +626,7 @@ impl Store {
         let prefs = crate::prefs::GuiPrefs {
             last_project_key: selected,
             theme: Some(self.theme.get_untracked().to_wire().to_string()),
+            default_mode: Some(self.default_mode.get_untracked().to_wire().to_string()),
             default_posture: Some(self.default_posture.get_untracked().to_wire().to_string()),
         };
         crate::prefs::save(&prefs);
@@ -714,21 +696,14 @@ impl Store {
                     attach_epoch = Some(existing.begin_reattach());
                 }
             } else {
-                list.push(Instance {
-                    candidate: candidate.clone(),
-                    agent: None,
-                    focus_epoch: 0,
-                    link: Link::Attaching,
-                    snap: Snapshot::default(),
-                    live: String::new(),
-                    output_watermark: 0,
-                    writes: Vec::new(),
-                    managed: false,
-                    ephemeral: false,
-                    project_name: None,
-                    project_dir: None,
-                    posture: String::new(),
-                });
+                list.push(Instance::attaching(
+                    candidate.clone(),
+                    false,
+                    false,
+                    None,
+                    None,
+                    String::new(),
+                ));
                 attach_epoch = Some(0);
             }
         });
@@ -746,21 +721,19 @@ impl Store {
 
     pub(crate) fn pick_project_for(&self, action: ProjectAction) {
         let store = *self;
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let mut dialog = OpenDialog::folders();
-                let (title, label) = match action {
-                    ProjectAction::Select => ("Open project in Alan", "Select"),
-                    ProjectAction::NewInstance => ("Start an independent Alan instance", "Start"),
-                };
-                dialog.title = Some(title.into());
-                dialog.button_label = Some(label.into());
-                if let Ok(Some(mut paths)) = pick_paths(dialog).await
-                    && let Some(dir) = paths.pop()
-                {
-                    store.bind_project_for(dir, action);
-                }
-            }));
+        spawn_detached(async move {
+            let mut dialog = OpenDialog::folders();
+            let (title, label) = match action {
+                ProjectAction::Select => ("Open project in Alan", "Select"),
+                ProjectAction::NewInstance => ("Start an independent Alan instance", "Start"),
+            };
+            dialog.title = Some(title.into());
+            dialog.button_label = Some(label.into());
+            if let Ok(Some(mut paths)) = pick_paths(dialog).await
+                && let Some(dir) = paths.pop()
+            {
+                store.bind_project_for(dir, action);
+            }
         });
     }
 
@@ -811,12 +784,21 @@ impl Store {
     }
 
     /// Remove a bound project from the System Store without deleting workspace files.
-    pub fn unbind_project(&self) {
+    pub fn request_unbind(&self) {
         let Some(p) = self.focused_project() else {
             return;
         };
         let display_name = p.display_name();
-        let project_key = p.project_key;
+        let store = *self;
+        self.request_confirm(
+            format!("Unbind {display_name}?"),
+            "This removes the project binding from Alan. Files on disk are untouched.",
+            "Unbind project",
+            move || store.unbind_project(p.project_key.clone(), display_name.clone()),
+        );
+    }
+
+    fn unbind_project(&self, project_key: String, display_name: String) {
         let store = *self;
         Owner::detached().run(move || {
             drop(spawn(async move {
@@ -1108,21 +1090,14 @@ impl Store {
                     already_live = Some(existing.agent_path());
                 }
             } else {
-                list.push(Instance {
-                    candidate: candidate.clone(),
-                    agent: None,
-                    focus_epoch: 0,
-                    link: Link::Attaching,
-                    snap: Snapshot::default(),
-                    live: String::new(),
-                    output_watermark: 0,
-                    writes: Vec::new(),
-                    managed: true,
+                list.push(Instance::attaching(
+                    candidate.clone(),
+                    true,
                     ephemeral,
-                    project_name: Some(name.clone()),
-                    project_dir: dir,
+                    Some(name.clone()),
+                    dir,
                     posture,
-                });
+                ));
                 attach_epoch = Some(0);
             }
         });
@@ -1726,6 +1701,36 @@ impl Store {
         self.focused_control(|_| Control::ContinueQueue);
     }
 
+    pub fn discard_queue(&self) {
+        self.focused_control(|_| Control::DiscardQueue);
+    }
+
+    pub fn request_confirm(
+        &self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        confirm_label: impl Into<String>,
+        on_confirm: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.confirm_action.set(Some(ConfirmAction {
+            title: title.into(),
+            message: message.into(),
+            confirm_label: confirm_label.into(),
+            on_confirm: std::sync::Arc::new(on_confirm),
+        }));
+    }
+
+    pub fn cancel_confirm(&self) {
+        self.confirm_action.set(None);
+    }
+
+    pub fn accept_confirm(&self) {
+        if let Some(action) = self.confirm_action.get_untracked() {
+            self.confirm_action.set(None);
+            (action.on_confirm)();
+        }
+    }
+
     pub fn focus_agent(&self, key: &str, agent: String) {
         let expected_project = self
             .matched_project_for_instance(key)
@@ -1840,15 +1845,7 @@ impl Store {
         let inst = self.live_instance_for_agent(key, agent)?;
         let turns = turns_to_rollback_to_frame(&inst.snap.tape_frames, frame_index)
             .ok_or_else(|| format!("no later turns to roll back from frame {frame_index}"))?;
-        self.send(Intent::Control {
-            key: key.to_string(),
-            agent: agent.to_string(),
-            operation: Control::Rollback {
-                turns,
-                tape: inst.snap.tape_hash,
-            },
-        });
-        Ok(())
+        self.rollback_instance_turns(key, agent, turns)
     }
 
     pub fn open_settings(&self) {

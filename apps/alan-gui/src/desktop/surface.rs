@@ -378,7 +378,24 @@ fn tag(store: Store, id: Id) -> View {
                 ),
         )
         .child(
-            action("Del", move || store.dismiss(id, true)).tooltip(hint(if blank {
+            action("Del", move || {
+                let has_blank_draft = blank
+                    && store
+                        .desktop
+                        .blank_text
+                        .with_untracked(|m| m.get(&id).is_some_and(|s| !s.trim().is_empty()));
+                if has_blank_draft {
+                    store.request_confirm(
+                        "Discard unsent draft?",
+                        "This view has an unsent draft that has not been submitted to any Alan host.",
+                        "Discard & Close",
+                        move || store.dismiss(id, true),
+                    );
+                } else {
+                    store.dismiss(id, true);
+                }
+            })
+            .tooltip(hint(if blank {
                 "Discard blank view and draft"
             } else {
                 "Close view · Agent keeps running"

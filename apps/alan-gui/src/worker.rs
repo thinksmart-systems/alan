@@ -28,6 +28,7 @@ pub type Key = String;
 pub enum Control {
     Interrupt,
     ContinueQueue,
+    DiscardQueue,
     Rollback { turns: usize, tape: u64 },
 }
 
@@ -808,6 +809,10 @@ async fn apply_control(
         Control::ContinueQueue => {
             session.continue_queue(target).await?;
             "Queue resume requested"
+        }
+        Control::DiscardQueue => {
+            session.discard_queue(target).await?;
+            "Queued input discarded"
         }
         Control::Rollback { turns, tape } => {
             session.rollback(target, turns, tape).await?;

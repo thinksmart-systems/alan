@@ -129,6 +129,7 @@ pub(crate) fn register_settings_controls(store: Store) {
                     store.default_mode,
                     move |next| {
                         store.default_mode.set(next);
+                        store.persist_prefs();
                         Ok(())
                     },
                 )
@@ -557,10 +558,38 @@ pub(super) fn package_binding_controls(store: Store, pkg: &PackageEntry) -> View
         ));
     }
     let remove_id = pkg.id.clone();
-    r.child(button_sized(
-        "Uninstall",
+    let remove_name = pkg.id.clone();
+    let uninstall_btn = button_sized_view(
+        move || {
+            if store.cli_busy.get() {
+                "Uninstall…"
+            } else {
+                "Uninstall"
+            }
+        },
         Tone::Danger,
-        BtnSize::Xs,
-        move || store.uninstall_package(&remove_id),
-    ))
+        BtnSize::Sm,
+    )
+    .opacity(move || {
+        if store.cli_busy.get() {
+            0.7_f32
+        } else if store.quitting.get() {
+            0.45_f32
+        } else {
+            1.0_f32
+        }
+    })
+    .on_press(move || {
+        if store.quitting.get_untracked() || store.cli_busy.get_untracked() {
+            return;
+        }
+        let id_confirm = remove_id.clone();
+        store.request_confirm(
+            format!("Uninstall {remove_name}?"),
+            format!("This removes `{remove_name}` from Quartermaster and unbinds it from Alan."),
+            "Uninstall",
+            move || store.uninstall_package(&id_confirm),
+        );
+    });
+    r.child(view().pl(px(12.0)).child(uninstall_btn))
 }

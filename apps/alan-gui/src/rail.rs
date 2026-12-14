@@ -308,17 +308,14 @@ pub(crate) fn render(store: Store) -> View {
     };
     let close_form = move || store.workstream_form_open.set(false);
 
-    let persist_bar = segmented_bar()
-        .child(segment(
-            "Persistent",
-            move || store.workstream_persistence.get() == "persistent",
-            move || store.workstream_persistence.set("persistent"),
-        ))
-        .child(segment(
-            "One-off",
-            move || store.workstream_persistence.get() == "one-off",
-            move || store.workstream_persistence.set("one-off"),
+    let mut persist_bar = segmented_bar();
+    for (label, wire) in [("Persistent", "persistent"), ("One-off", "one-off")] {
+        persist_bar = persist_bar.child(segment(
+            label,
+            move || store.workstream_persistence.get() == wire,
+            move || store.workstream_persistence.set(wire),
         ));
+    }
 
     let iso_option = |label: &'static str, wire: &'static str| -> View {
         let active = move || store.workstream_write_mode.get() == wire;

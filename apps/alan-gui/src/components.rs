@@ -301,7 +301,7 @@ pub fn button_sized_view(
         Tone::Quiet => (ink::muted(), ink::clear(), ink::clear()),
     };
     let (height, pad_x, font) = match size {
-        BtnSize::Xs => (24.0, 8.0, ts::SMALL),
+        BtnSize::Xs => (28.0, 10.0, ts::SMALL),
         BtnSize::Sm => (28.0, 12.0, ts::BODY),
         BtnSize::Md => (32.0, 14.0, ts::BODY),
     };

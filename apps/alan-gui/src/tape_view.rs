@@ -177,20 +177,40 @@ pub fn render(store: Store) -> View {
     let rollback_parts = use_part::<ButtonParts>(ids::STAGE_ROLLBACK);
     let expanded = store.viewport_tape_frame;
     let selected_checkpoint = signal::<Option<RollbackPreview>>(None);
-    let confirm_undo_last = signal(false);
-    // Indexes and turn counts are only meaningful within one observed Tape.
-    let previous = signal(None);
-    effect(move || {
-        let scope = store
+    struct CancelRollbackOnDispose(Store, std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CancelRollbackOnDispose {
+        fn drop(&mut self) {
+            if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let _ = self.0.confirm_action.try_set(None);
+            }
+        }
+    }
+    let rollback_confirm_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _rollback_guard = stored(CancelRollbackOnDispose(
+        store,
+        rollback_confirm_open.clone(),
+    ));
+    let current_scope = move || {
+        store
             .focused()
             .filter(|i| i.snap_current() && i.link == crate::state::Link::Live)
-            .map(|i| (i.key().to_owned(), i.agent_path(), i.snap.tape_hash));
-        if previous.get_untracked() != scope {
-            previous.set(scope);
-            confirm_undo_last.set(false);
-            selected_checkpoint.set(None);
-        }
-    });
+            .map(|i| (i.key().to_owned(), i.agent_path(), i.snap.tape_hash))
+    };
+    // Indexes and turn counts are only meaningful within one observed Tape.
+    let previous = signal(None);
+    {
+        let open_scope = rollback_confirm_open.clone();
+        effect(move || {
+            let scope = current_scope();
+            if previous.get_untracked() != scope {
+                previous.set(scope);
+                selected_checkpoint.set(None);
+                if open_scope.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    store.cancel_confirm();
+                }
+            }
+        });
+    }
 
     let all_frames = move || {
         store
@@ -269,93 +289,131 @@ pub fn render(store: Store) -> View {
         .child(section("Execution Tape"))
         .child(filter_bar)
         .child(view().flex_1())
-        .child(when(
-            move || can_undo() && !confirm_undo_last.get(),
+        .child(when(can_undo, {
+            let open_undo = rollback_confirm_open.clone();
             move || {
+                let rb = rollback_parts.clone();
+                let open_undo = open_undo.clone();
                 button_sized("Rewind last turn", Tone::Plain, BtnSize::Sm, move || {
                     selected_checkpoint.set(None);
-                    confirm_undo_last.set(true);
-                })
-            },
-        ))
-        .child(when(
-            move || can_undo() && confirm_undo_last.get(),
-            move || {
-                let confirm_btn = if let Some(rb) = &rollback_parts {
+                    let Some(expected) = untracked(current_scope) else {
+                        store.toast.set(Some((
+                            "Waiting for a live Tape snapshot before rollback.".into(),
+                            false,
+                        )));
+                        return;
+                    };
+                    open_undo.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let open_cb = open_undo.clone();
                     let rb = rb.clone();
-                    button_sized(
-                        "Rewind -1 turn (context only)",
-                        Tone::Danger,
-                        BtnSize::Sm,
+                    store.request_confirm(
+                        "Rewind last turn?",
+                        "Rewinds in-memory conversation context by 1 turn; workspace files are not reverted.",
+                        "Rewind -1 turn",
                         move || {
-                            confirm_undo_last.set(false);
-                            let _ = rb.press();
+                            open_cb.store(false, std::sync::atomic::Ordering::SeqCst);
+                            let (boot, agent, tape_hash) = &expected;
+                            if let Err(reason) =
+                                store.confirm_tape(boot, agent, &format!("{tape_hash:016x}"))
+                            {
+                                store.toast.set(Some((reason, false)));
+                                return;
+                            }
+                            if let Some(parts) = &rb {
+                                let _ = parts.press();
+                            } else if let Err(reason) =
+                                store.rollback_instance_turns(boot, agent, 1)
+                            {
+                                store.toast.set(Some((reason, false)));
+                            }
                         },
-                    )
-                } else {
-                    button_sized(
-                        "Rewind -1 turn (context only)",
-                        Tone::Danger,
-                        BtnSize::Sm,
-                        move || {
-                            confirm_undo_last.set(false);
-                            store.rollback_to_turns(1);
-                        },
-                    )
-                };
-                row().gap(px(6.0)).child(confirm_btn).child(button_sized(
-                    "Cancel",
-                    Tone::Quiet,
-                    BtnSize::Sm,
-                    move || confirm_undo_last.set(false),
-                ))
-            },
-        ));
+                    );
+                })
+            }
+        }));
 
-    let preview_banner = when(
-        move || selected_checkpoint.get().is_some(),
+    let preview_banner = when(move || selected_checkpoint.get().is_some(), {
+        let open_cp = rollback_confirm_open.clone();
         move || {
+            let open_cp = open_cp.clone();
             let preview = selected_checkpoint.get();
             let frame_index = preview.map(|p| p.frame_index).unwrap_or(0);
             let turns = preview.map(|p| p.turns).unwrap_or(0);
             card()
-                .p(px(12.0))
-                .border_color(ink::accent_border())
-                .bg(ink::accent_wash())
-                .child(
-                    row()
-                        .gap(px(10.0))
-                        .child(
-                            column()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap(px(2.0))
-                                .child(
-                                    body(format!(
-                                        "Target: Checkpoint #{frame_index:03} · rolls back {turns} {}",
-                                        turn_word(turns)
-                                    ))
-                                    .font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(small(
-                                    "Rewinds in-memory conversation context by removing later turns; workspace files are not reverted.",
-                                )),
-                        )
-                        .child(button_sized(
-                            format!("Rollback to Checkpoint #{frame_index}"),
-                            Tone::Danger,
-                            BtnSize::Sm,
-                            move || {
+                    .p(px(12.0))
+                    .border_color(ink::accent_border())
+                    .bg(ink::accent_wash())
+                    .child(
+                        row()
+                            .gap(px(12.0))
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        body(format!(
+                                            "Target: Checkpoint #{frame_index:03} · rolls back {turns} {}",
+                                            turn_word(turns)
+                                        ))
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(small(
+                                        "Rewinds in-memory conversation context by removing later turns; workspace files are not reverted.",
+                                    )),
+                            )
+                            .child(button_sized("Cancel", Tone::Quiet, BtnSize::Sm, move || {
                                 selected_checkpoint.set(None);
-                                store.rollback_to_frame(frame_index);
-                            },
-                        ))
-                        .child(button_sized("Cancel", Tone::Quiet, BtnSize::Sm, move || {
-                            selected_checkpoint.set(None);
-                        })),
-                )
-        },
-    );
+                            }))
+                            .child(button_sized(
+                                format!("Rollback to #{frame_index}"),
+                                Tone::Danger,
+                                BtnSize::Sm,
+                                move || {
+                                    selected_checkpoint.set(None);
+                                    let Some(expected) = untracked(current_scope) else {
+                                        store.toast.set(Some((
+                                            "Waiting for a live Tape snapshot before rollback."
+                                                .into(),
+                                            false,
+                                        )));
+                                        return;
+                                    };
+                                    open_cp.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let open_cb = open_cp.clone();
+                                    store.request_confirm(
+                                        format!("Rollback to Checkpoint #{frame_index:03}?"),
+                                        format!(
+                                            "Rewinds in-memory conversation context by {turns} {}; workspace files are not reverted.",
+                                            turn_word(turns)
+                                        ),
+                                        format!("Rollback #{frame_index}"),
+                                        move || {
+                                            open_cb.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            let (boot, agent, tape_hash) = &expected;
+                                            if let Err(reason) = store
+                                                .confirm_tape(
+                                                    boot,
+                                                    agent,
+                                                    &format!("{tape_hash:016x}"),
+                                                )
+                                                .and_then(|_| {
+                                                    store.rollback_instance_frame(
+                                                        boot,
+                                                        agent,
+                                                        frame_index,
+                                                    )
+                                                })
+                                            {
+                                                store.toast.set(Some((reason, false)));
+                                            }
+                                        },
+                                    );
+                                },
+                            )),
+                    )
+        }
+    });
 
     let scope_key = move || store.focused().map(|i| tape_scope(&i)).unwrap_or_default();
 
@@ -415,7 +473,6 @@ pub fn render(store: Store) -> View {
                         cp_turns,
                         expanded,
                         selected_checkpoint,
-                        confirm_undo_last,
                     ))
             },
         )));
@@ -435,7 +492,6 @@ fn frame_row(
     cp_turns: Option<usize>,
     expanded: Signal<Option<usize>>,
     selected_checkpoint: Signal<Option<RollbackPreview>>,
-    confirm_undo_last: Signal<bool>,
 ) -> View {
     let idx = frame.index;
     let is_checkpoint = frame.kind == TapeKind::Checkpoint;
@@ -480,7 +536,6 @@ fn frame_row(
                 *cur = if *cur == Some(idx) { None } else { Some(idx) };
             });
             if is_checkpoint && let Some(turns) = cp_turns {
-                confirm_undo_last.set(false);
                 selected_checkpoint.update(|cur| {
                     *cur = if cur.is_some_and(|p| p.frame_index == idx) {
                         None
@@ -536,7 +591,6 @@ fn frame_row(
                     Tone::Plain,
                     BtnSize::Xs,
                     move || {
-                        confirm_undo_last.set(false);
                         expanded.set(Some(idx));
                         selected_checkpoint.set(Some(RollbackPreview {
                             frame_index: idx,

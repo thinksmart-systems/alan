@@ -656,10 +656,36 @@ fn run(store: Store, command: &Command) {
     store.palette_query.set(String::new());
 }
 
+fn move_highlight_index(current: usize, len: usize, key: &str) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let clamped = current.min(len - 1);
+    match key {
+        "ArrowDown" => Some((clamped + 1) % len),
+        "ArrowUp" => Some(if clamped == 0 { len - 1 } else { clamped - 1 }),
+        "Home" => Some(0),
+        "End" => Some(len - 1),
+        _ => None,
+    }
+}
+
 pub fn render(store: Store) -> View {
     let dialog = use_part::<DialogParts>(ids::PALETTE_OPEN);
     let combo = use_part::<ComboboxParts>(ids::PALETTE_QUERY);
     let visible = move || filter(items(store), &store.palette_query.get());
+    let selected_idx = signal(0usize);
+    effect(move || {
+        let _ = store.palette_query.get();
+        selected_idx.set(0);
+    });
+    let run_highlighted = move || {
+        let list = visible();
+        let idx = selected_idx.get_untracked();
+        if let Some(item) = list.get(idx).or_else(|| list.first()) {
+            run(store, &item.command);
+        }
+    };
 
     let esc_btn = if let Some(d) = &dialog {
         d.bind_close(kbd("Esc").cursor_pointer(), "Close Command Palette")
@@ -692,10 +718,14 @@ pub fn render(store: Store) -> View {
                     let item_val = item.get();
                     let command = item_val.command;
                     let key = format!("{:?}", command);
+                    let is_selected = move || {
+                        let len = visible().len();
+                        len > 0 && index.get() == selected_idx.get().min(len - 1)
+                    };
                     let row_view = if let Some(cb) = &combo {
-                        cb.bind_option(list_row_view(move || index.get() == 0), key, item_val.label)
+                        cb.bind_option(list_row_view(is_selected), key, item_val.label)
                     } else {
-                        list_row(move || index.get() == 0, move || run(store, &command))
+                        list_row(is_selected, move || run(store, &command))
                     };
                     row_view
                         .flex_row()
@@ -730,22 +760,30 @@ pub fn render(store: Store) -> View {
                         .auto_focus(true)
                         .caret_color(ink::accent())
                         .value(move || store.palette_query.get())
-                        .on_submit(move |_: &str| {
-                            if let Some(first) = visible().into_iter().next() {
-                                run(store, &first.command);
-                            }
-                        });
-                    if let Some(cb) = &combo {
+                        .on_submit(move |_: &str| run_highlighted());
+                    let combo_key = combo.clone();
+                    let bound = if let Some(cb) = &combo {
                         cb.bind_input(inp)
                     } else {
                         inp.on_change(move |v: &str| store.palette_query.set(v.to_string()))
-                            .on_key_press(move |key: &str| {
-                                if key == "Escape" {
-                                    store.palette_open.set(false);
-                                    store.palette_query.set(String::new());
-                                }
-                            })
-                    }
+                    };
+                    bound.on_key_press(move |key: &str| {
+                        if let Some(next) =
+                            move_highlight_index(selected_idx.get_untracked(), visible().len(), key)
+                        {
+                            selected_idx.set(next);
+                        } else if key == "Enter" {
+                            run_highlighted();
+                            return;
+                        } else if key == "Escape" {
+                            store.palette_open.set(false);
+                            store.palette_query.set(String::new());
+                            return;
+                        }
+                        if let Some(cb) = &combo_key {
+                            let _ = cb.handle_input_key(key);
+                        }
+                    })
                 }))
                 .child(esc_btn),
         )
@@ -877,6 +915,16 @@ pub fn filter_mount_candidates(
 
 pub fn mount_candidates(store: Store, query: &str) -> Vec<MountCandidate> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let local = collect_local_dir_completions(query, home.as_deref());
+    mount_candidates_with_local(store, query, &local)
+}
+
+fn mount_candidates_with_local(
+    store: Store,
+    query: &str,
+    local_dirs: &[MountCandidate],
+) -> Vec<MountCandidate> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut all = Vec::new();
     let mut seen = HashSet::new();
     let mut push_unique = |cand: MountCandidate| {
@@ -916,8 +964,8 @@ pub fn mount_candidates(store: Store, query: &str) -> Vec<MountCandidate> {
             });
         }
     });
-    for local in collect_local_dir_completions(query, home.as_deref()) {
-        push_unique(local);
+    for local in local_dirs {
+        push_unique(local.clone());
     }
 
     filter_mount_candidates(all, query, home.as_deref())
@@ -926,10 +974,46 @@ pub fn mount_candidates(store: Store, query: &str) -> Vec<MountCandidate> {
 pub fn render_mount_picker(store: Store) -> View {
     let dialog = use_part::<DialogParts>(ids::MOUNT_PICKER_OPEN);
     let combo = use_part::<ComboboxParts>(ids::MOUNT_PICKER_QUERY);
-    let visible = move || mount_candidates(store, &store.mount_picker_query.get());
+    let local_dirs: Signal<Vec<MountCandidate>> = signal(Vec::new());
+    let scan_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let selected_idx = signal(0usize);
+    {
+        let scan_gen = scan_gen.clone();
+        effect(move || {
+            let query = store.mount_picker_query.get();
+            selected_idx.set(0);
+            let next_gen = scan_gen.get().wrapping_add(1);
+            scan_gen.set(next_gen);
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let found = collect_local_dir_completions(&query, home.as_deref());
+                let _ = tx.send(found);
+            });
+            let scan_gen_done = scan_gen.clone();
+            spawn(async move {
+                if let Ok(found) = rx.await
+                    && scan_gen_done.get() == next_gen
+                {
+                    let _ = local_dirs.try_set(found);
+                }
+            });
+        });
+    }
+    let visible = move || {
+        let query = store.mount_picker_query.get();
+        local_dirs.with(|dirs| mount_candidates_with_local(store, &query, dirs))
+    };
     let attach_candidate = move |cand: MountCandidate| {
         store.add_mount_chip(cand.path, false);
         store.close_mount_picker();
+    };
+    let attach_highlighted = move || {
+        let list = visible();
+        let idx = selected_idx.get_untracked();
+        if let Some(cand) = list.get(idx).or_else(|| list.first()).cloned() {
+            attach_candidate(cand);
+        }
     };
 
     let esc_btn = if let Some(d) = &dialog {
@@ -962,20 +1046,17 @@ pub fn render_mount_picker(store: Store) -> View {
                     let cand = item.get();
                     let click_cand = cand.clone();
                     let key = cand.path.display().to_string();
+                    let is_selected = move || {
+                        let len = visible().len();
+                        len > 0 && index.get() == selected_idx.get().min(len - 1)
+                    };
                     let row_view = if let Some(cb) = &combo {
-                        cb.bind_option(
-                            list_row_view(move || index.get() == 0),
-                            key,
-                            cand.label.clone(),
-                        )
+                        cb.bind_option(list_row_view(is_selected), key, cand.label.clone())
                     } else {
-                        list_row(
-                            move || index.get() == 0,
-                            move || {
-                                store.add_mount_chip(click_cand.path.clone(), false);
-                                store.close_mount_picker();
-                            },
-                        )
+                        list_row(is_selected, move || {
+                            store.add_mount_chip(click_cand.path.clone(), false);
+                            store.close_mount_picker();
+                        })
                     };
                     row_view
                         .flex_row()
@@ -1026,23 +1107,33 @@ pub fn render_mount_picker(store: Store) -> View {
                                 .auto_focus(true)
                                 .caret_color(ink::accent())
                                 .value(move || store.mount_picker_query.get())
-                                .on_submit(move |_: &str| {
-                                    if let Some(first) = visible().into_iter().next() {
-                                        attach_candidate(first);
-                                    }
-                                });
-                            if let Some(cb) = &combo {
+                                .on_submit(move |_: &str| attach_highlighted());
+                            let combo_key = combo.clone();
+                            let bound = if let Some(cb) = &combo {
                                 cb.bind_input(inp)
                             } else {
                                 inp.on_change(move |v: &str| {
                                     store.mount_picker_query.set(v.to_string())
                                 })
-                                .on_key_press(move |key: &str| {
-                                    if key == "Escape" {
-                                        store.close_mount_picker();
-                                    }
-                                })
-                            }
+                            };
+                            bound.on_key_press(move |key: &str| {
+                                if let Some(next) = move_highlight_index(
+                                    selected_idx.get_untracked(),
+                                    visible().len(),
+                                    key,
+                                ) {
+                                    selected_idx.set(next);
+                                } else if key == "Enter" {
+                                    attach_highlighted();
+                                    return;
+                                } else if key == "Escape" {
+                                    store.close_mount_picker();
+                                    return;
+                                }
+                                if let Some(cb) = &combo_key {
+                                    let _ = cb.handle_input_key(key);
+                                }
+                            })
                         }),
                 )
                 .child(esc_btn),
@@ -1058,6 +1149,17 @@ pub fn render_mount_picker(store: Store) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_highlight_index_navigates_arrows_home_and_end() {
+        assert_eq!(move_highlight_index(0, 0, "ArrowDown"), None);
+        assert_eq!(move_highlight_index(0, 3, "ArrowDown"), Some(1));
+        assert_eq!(move_highlight_index(2, 3, "ArrowDown"), Some(0));
+        assert_eq!(move_highlight_index(0, 3, "ArrowUp"), Some(2));
+        assert_eq!(move_highlight_index(2, 3, "Home"), Some(0));
+        assert_eq!(move_highlight_index(0, 3, "End"), Some(2));
+        assert_eq!(move_highlight_index(1, 3, "Escape"), None);
+    }
 
     #[test]
     fn background_process_reveal_reuses_the_tile_and_refuses_a_stale_choice() {
@@ -1144,15 +1246,9 @@ mod tests {
             let mut chat = make("ephemeral");
             chat.ephemeral = true;
             chat.project_dir = None;
-            assert!(
-                !items(store)
-                    .iter()
-                    .any(|i| i.command == Command::NewWorkstream)
-            );
+            assert!(filter(items(store), "new workstream").is_empty());
             store.projects.set(vec![project.clone()]);
-            store
-                .selected_project
-                .set(Some(project.project_key.clone()));
+            store.selected_project.set(Some("project".into()));
             store.quick("new workstream");
             let choices = filter(items(store), &store.palette_query.get_untracked());
             assert_eq!(choices.len(), 1);

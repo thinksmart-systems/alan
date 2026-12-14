@@ -67,13 +67,42 @@ pub(super) fn render(store: Store, item: Choice) -> View {
             request,
         });
     };
+    let send_mod = send.clone();
+    on_key_with(
+        "mod+enter",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if open.get_untracked() {
+                send_mod();
+            }
+        },
+    );
+    let send_name = send.clone();
+    let send_task = send.clone();
     let form = column()
         .p(px(20.))
         .gap(px(10.))
         .child(title(title_text))
         .child(mono_small(identity).truncate())
-        .child(when(move||fork,move||field(error,true,name,"New work name",false)))
-        .child(field(error,!fork,task,"What should this Agent do next?",true).h(px(94.)))
+        .child(when(
+            move || fork,
+            move || field(error, true, name, "New work name", false, send_name.clone()),
+        ))
+        .child(
+            field(
+                error,
+                !fork,
+                task,
+                "What should this Agent do next?",
+                true,
+                send_task,
+            )
+            .h(px(94.)),
+        )
         .child(small(if fork {"Starts independent read-only work with the last result as context. Approvals stay with the original."} else {"Starts a read-only Agent from the selected checkpoint."}))
         .child(when(
             move || !error.get().is_empty(),

@@ -326,7 +326,7 @@ fn project_mounts_section(store: Store) -> View {
                         "Remove Project",
                         Tone::Danger,
                         BtnSize::Xs,
-                        move || store.unbind_project(),
+                        move || store.request_unbind(),
                     ))
                     .child(when(
                         move || active_isolation_policy(store).is_some(),

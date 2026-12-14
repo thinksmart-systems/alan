@@ -86,6 +86,7 @@ pub mod ids {
     pub const PALETTE_OPEN: &str = "alan.palette.open";
     pub const PALETTE_QUERY: &str = "alan.palette.query";
     pub const OPEN_PROMPT_DIALOG: &str = "alan.open_prompt.open";
+    pub const CONFIRM_ACTION: &str = "alan.app.confirm_action";
     pub const CONFIRM_QUIT: &str = "alan.app.confirm_quit";
 
     // Channel B Viewport Presentation Aliases
@@ -142,6 +143,7 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
     crate::register_open_prompt_control(store);
     crate::palette::register_mount_picker_controls(store);
     crate::register_confirm_quit_control(store);
+    crate::register_confirm_action_control(store);
     registry
 }
 
