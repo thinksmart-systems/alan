@@ -102,7 +102,7 @@ fn topic(store: Store, t: &Target) -> String {
         Target::Namespace(_) => "Namespace".into(),
         Target::Project(_) => "Project".into(),
         Target::Blank(_) => "New".into(),
-        Target::Home => "Activity".into(),
+        Target::Home => "Desktop".into(),
     }
 }
 pub(super) fn description(store: Store, t: &Target) -> String {
@@ -740,17 +740,7 @@ pub(crate) fn render(store: Store) -> View {
                         .gap(px(GAP))
                         .child(each(list, |id: &Id| *id, move |v, _| tile(store, v.get()))),
                 )
-        }))
-        .child(when(
-            move || d.board.with(|b| b.active.is_none() && !b.overview),
-            move || {
-                column()
-                    .flex_1()
-                    .m(px(10.))
-                    .bg(ink::card())
-                    .child(canvas::render(store))
-            },
-        ));
+        }));
     let drag = signal(None::<(f32, f32)>);
     let axis = row()
         .relative()
@@ -844,11 +834,8 @@ pub(crate) fn render(store: Store) -> View {
                 .gap(px(2.))
                 .cursor_pointer()
                 .p(px(6.))
-                .tooltip(hint("Show or restore desktop"))
-                .on_press(move || {
-                    d.board.update(|b| b.overview = !b.overview);
-                    d.reveal.update(|n| *n += 1);
-                })
+                .tooltip(hint("Show or restore desktop   ⌘0"))
+                .on_press(move || store.toggle_desktop())
                 .child(
                     view()
                         .w(px(17.))
