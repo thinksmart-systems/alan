@@ -865,8 +865,7 @@ impl Store {
         });
     }
 
-    /// Return to the Landing view while keeping active background/terminal sessions intact.
-    pub fn go_home(&self) {
+    pub(crate) fn clear_focus(&self) {
         self.leave_blank();
         self.settings_open.set(false);
         self.selected_project.set(None);

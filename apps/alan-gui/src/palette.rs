@@ -218,7 +218,7 @@ pub enum Command {
     Independent,
     AnotherView,
 
-    Home,
+    ToggleDesktop,
     OpenProject,
     OpenScratchpad,
     OpenMountPicker,
@@ -261,9 +261,9 @@ pub fn items(store: Store) -> Vec<Item> {
     }
     let mut out = vec![
         Item {
-            label: "Go to Activity".into(),
+            label: "Show or restore desktop".into(),
             hint: "⌘0".into(),
-            command: Command::Home,
+            command: Command::ToggleDesktop,
         },
         Item {
             label: "Open Project…".into(),
@@ -424,11 +424,16 @@ pub fn items(store: Store) -> Vec<Item> {
     store.instances.with(|list| {
         for i in list {
             let word = crate::components::status_word(&i.state_text());
-            let hint = if i.is_tty() {
+            let mut hint = if i.is_tty() {
                 format!("terminal · {word}")
             } else {
                 word.to_string()
             };
+            if i.snap_current()
+                && let Some(usage) = crate::canvas::usage_readout(i)
+            {
+                hint.push_str(&format!(" · {usage}"));
+            }
             out.push(Item {
                 label: format!("Go to session {} · {}", i.label(), i.candidate.short_id()),
                 hint,
@@ -564,7 +569,7 @@ fn run(store: Store, command: &Command) {
                 store.open_agent(i.key().into(), i.agent_path(), true);
             }
         }
-        Command::Home => store.go_home(),
+        Command::ToggleDesktop => store.toggle_desktop(),
         Command::OpenProject => {
             store.settings_open.set(false);
             store.pick_project();
@@ -1085,6 +1090,12 @@ mod tests {
                     .unwrap()
                     .command
             };
+            let active = store.focus_view();
+            run(store, &Command::ToggleDesktop);
+            assert_eq!(store.focus_view()["kind"], "overview");
+            assert_eq!(store.focused().unwrap().key(), "first");
+            store.toggle_desktop();
+            assert_eq!(store.focus_view(), active);
             let stale = find("second");
             let live = find("first");
             assert_eq!(crate::desktop::window_commands(store).len(), 1);

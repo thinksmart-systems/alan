@@ -1108,14 +1108,6 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
         .text_fn(move || vec![untracked(|| current_status_word(store))]),
     );
 
-    let _ = use_button_parts(
-        ButtonPartsConfig::new(ids::STAGE_HOME, "Activity", move || {
-            store.go_home();
-            Ok(())
-        })
-        .section("Stage"),
-    );
-
     let _ = use_tabs_parts(
         TabsPartsConfig::from_choice(ids::STAGE_TAB, "Stage Tab", store.stage_tab, move |next| {
             store.stage_tab.set(next);
@@ -1213,7 +1205,7 @@ fn shortcuts(store: Store) {
     on_key("mod+shift+e", move |_| store.toggle_sidebar());
     on_key("mod+shift+m", move |_| store.toggle_mount_picker());
     on_key("mod+o", move |_| store.pick_project());
-    on_key("mod+0", move |_| store.go_home());
+    on_key("mod+0", move |_| store.toggle_desktop());
     on_key("mod+,", move |_| {
         if store.settings_open.get_untracked() {
             store.settings_open.set(false);

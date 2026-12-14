@@ -40,10 +40,6 @@ pub mod ids {
     // Center Stage & Shell
     /// Read-only status word of the focused session.
     pub const TOPBAR_STATUS: &str = "alan.topbar.status";
-    /// Cross-project Activity home (clears project and session focus).
-    pub const STAGE_HOME: &str = "alan.stage.home";
-    /// Cross-project Activity home workspace table (`TableParts`).
-    pub const HOME_ACTIVITY_TABLE: &str = "alan.home.activity_table";
     pub const STAGE_TAB: &str = "alan.stage.tab";
     pub const STAGE_DIFF_FILE: &str = "alan.stage.diff_file";
     pub const STAGE_TAPE_FILTER: &str = "alan.stage.tape_filter";

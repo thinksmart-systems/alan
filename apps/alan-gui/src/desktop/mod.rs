@@ -392,7 +392,7 @@ impl Store {
                 self.focus.set(None);
                 self.project_inbox.set(crate::store_cli::Inbox::Unavailable);
             }
-            _ => self.go_home(),
+            _ => self.clear_focus(),
         }
         d.reveal.update(|n| *n += 1);
     }
@@ -460,6 +460,10 @@ impl Store {
 
     pub(crate) fn open_agent(&self, key: String, path: String, another: bool) {
         self.open_tile(Target::Agent(key, path), another);
+    }
+    pub(crate) fn toggle_desktop(&self) {
+        self.desktop.board.update(|b| b.overview = !b.overview);
+        self.desktop.reveal.update(|n| *n += 1);
     }
     pub(crate) fn quick(&self, query: &str) {
         self.desktop.menu.set(false);
