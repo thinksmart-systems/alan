@@ -389,6 +389,9 @@ impl AppEventStream {
             entry.name = name;
         }
         if !entry.started {
+            if entry.name.is_empty() && !is_terminal_action_status(&status) {
+                return;
+            }
             entry.started = true;
             self.queued.push_back(AppEvent::ToolStarted {
                 call_id: call_id.to_string(),

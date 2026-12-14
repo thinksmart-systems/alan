@@ -89,17 +89,24 @@ impl ApClient {
                 .open(fid, OpenMode::Write)
                 .await
                 .map_err(|code| anyhow::anyhow!("open `{path}` for write: {code}"))?;
-            let mut offset: Offset = 0;
-            while (offset as usize) < data.len() {
-                let written = self
-                    .server
-                    .write(fid, offset, &data[offset as usize..])
+            if data.is_empty() {
+                self.server
+                    .write(fid, 0, &[])
                     .await
-                    .map_err(|code| anyhow::anyhow!("write `{path}` at {offset}: {code}"))?;
-                if written == 0 {
-                    bail!("short zero-byte write on `{path}`");
+                    .map_err(|code| anyhow::anyhow!("write empty `{path}`: {code}"))?;
+            } else {
+                let mut offset: Offset = 0;
+                while (offset as usize) < data.len() {
+                    let written = self
+                        .server
+                        .write(fid, offset, &data[offset as usize..])
+                        .await
+                        .map_err(|code| anyhow::anyhow!("write `{path}` at {offset}: {code}"))?;
+                    if written == 0 {
+                        bail!("short zero-byte write on `{path}`");
+                    }
+                    offset += u64::from(written);
                 }
-                offset += u64::from(written);
             }
             Ok(())
         }
