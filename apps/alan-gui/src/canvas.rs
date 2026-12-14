@@ -10,9 +10,9 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::ActionOutcome;
 use nsh_ui_sdk::{
-    ButtonParts, ButtonPartsConfig, InputParts, InputPartsConfig, PopoverPartsConfig, TableParts,
-    TablePartsConfig, TableRowMeta, use_button_parts, use_input_parts, use_part, use_popover_parts,
-    use_table_parts,
+    ButtonParts, ButtonPartsConfig, InputParts, InputPartsConfig, PopoverPartsConfig,
+    SortDirection, TableParts, TablePartsConfig, TableRowMeta, use_button_parts, use_input_parts,
+    use_part, use_popover_parts, use_table_parts,
 };
 use serde_json::Value;
 
@@ -477,6 +477,42 @@ fn activity_row_id(target: &ActivityTarget) -> String {
     }
 }
 
+fn sort_activity_rows(
+    mut rows: Vec<ActivityRow>,
+    sort: Option<(&str, SortDirection)>,
+) -> Vec<ActivityRow> {
+    let Some((col, dir)) = sort else {
+        return rows;
+    };
+    rows.sort_by(|a, b| {
+        let ord = match col {
+            "project" => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase()),
+            "status" => a.status.cmp(b.status),
+            "activity" => a
+                .activity
+                .to_ascii_lowercase()
+                .cmp(&b.activity.to_ascii_lowercase()),
+            "needs_you" => a.needs_you.cmp(&b.needs_you),
+            "tokens" => a.tokens.unwrap_or(0).cmp(&b.tokens.unwrap_or(0)),
+            "cost" => a.cost.unwrap_or(0.0).total_cmp(&b.cost.unwrap_or(0.0)),
+            _ => std::cmp::Ordering::Equal,
+        };
+        let ord = ord.then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        });
+        match dir {
+            SortDirection::Asc => ord,
+            SortDirection::Desc => ord.reverse(),
+        }
+    });
+    rows
+}
+
 fn activity_header(table_parts: &TableParts) -> View {
     row()
         .px(px(16.0))
@@ -696,13 +732,25 @@ fn activity_home(store: Store) -> View {
     let is_empty =
         move || store.projects.with(Vec::is_empty) && store.instances.with(Vec::is_empty);
     let table = move || {
+        let sort_state: Signal<Option<(String, SortDirection)>> = signal(None);
+        let sorted_rows = move || {
+            let sort = sort_state.get();
+            sort_activity_rows(
+                activity_rows(store),
+                sort.as_ref().map(|(col, dir)| (col.as_str(), *dir)),
+            )
+        };
         let table_parts = use_table_parts(
             TablePartsConfig::new(ids::HOME_ACTIVITY_TABLE, "Activity Workspaces", Vec::new())
                 .rows_fn(move || {
-                    untracked(|| activity_rows(store))
+                    untracked(sorted_rows)
                         .into_iter()
                         .map(|r| TableRowMeta::new(activity_row_id(&r.target), r.name))
                         .collect()
+                })
+                .on_sort(move |col, dir| {
+                    let next = col.zip(dir).map(|(c, d)| (c.to_string(), d));
+                    let _ = sort_state.try_set(next);
                 })
                 .section("Home"),
         );
@@ -750,7 +798,7 @@ fn activity_home(store: Store) -> View {
                         .child(activity_header(&table_parts))
                         .child(divider_h())
                         .child(table_parts.bind_row_group(column().gap(px(0.0)).child(each(
-                            move || activity_rows(store),
+                            sorted_rows,
                             |r: &ActivityRow| activity_row_id(&r.target),
                             move |item, idx| {
                                 column()
@@ -3460,15 +3508,26 @@ mod tests {
         let tmp = std::env::temp_dir();
         let (mut harness, _store) = AgentCoreHarness::mount_with(move || {
             let store = Store::new();
-            store.projects.set(vec![ProjectRecordDto {
-                project_key: "p1".into(),
-                canonical_root_path: tmp.clone(),
-                grant_ref: None,
-                counts: ProjectCountsDto::default(),
-                active_non_archived: 0,
-                unread_inbox_count: 0,
-                streams: Vec::new(),
-            }]);
+            store.projects.set(vec![
+                ProjectRecordDto {
+                    project_key: "p_beta".into(),
+                    canonical_root_path: tmp.join("beta-proj"),
+                    grant_ref: None,
+                    counts: ProjectCountsDto::default(),
+                    active_non_archived: 0,
+                    unread_inbox_count: 0,
+                    streams: Vec::new(),
+                },
+                ProjectRecordDto {
+                    project_key: "p_alpha".into(),
+                    canonical_root_path: tmp.join("alpha-proj"),
+                    grant_ref: None,
+                    counts: ProjectCountsDto::default(),
+                    active_non_archived: 0,
+                    unread_inbox_count: 0,
+                    streams: Vec::new(),
+                },
+            ]);
             let v = activity_home(store);
             (v, store)
         });
@@ -3481,16 +3540,70 @@ mod tests {
             let res = registry.act_batch(
                 &[
                     AgentStep::new(ids::HOME_ACTIVITY_TABLE, "sort")
-                        .with_arg(json!("status"))
+                        .with_arg(json!("project"))
                         .with_arg(json!("asc")),
                     AgentStep::new(ids::HOME_ACTIVITY_TABLE, "selectRow")
-                        .with_arg(json!("project:p1")),
+                        .with_arg(json!("project:p_alpha")),
                 ],
                 ActOptions::default(),
             );
             assert!(res.ok, "table sort/selectRow failed: {:?}", res.results);
-            assert_eq!(table.sort_by().as_deref(), Some("status"));
-            assert_eq!(table.selected_rows(), vec!["project:p1".to_string()]);
+            assert_eq!(table.sort_by().as_deref(), Some("project"));
+            assert_eq!(table.selected_rows(), vec!["project:p_alpha".to_string()]);
+
+            // Verify table items reflect the sorted order (alpha before beta).
+            let snap = registry.snapshot(&nsh_ui_sdk::nsh_ui_agent::AgentSnapshotOptions {
+                include_off_page: Some(true),
+                limit: Some(0),
+                ..Default::default()
+            });
+            let table_comp = snap
+                .iter()
+                .find(|c| {
+                    registry.control_id_by_ref(&c.r#ref).as_deref()
+                        == Some(ids::HOME_ACTIVITY_TABLE)
+                })
+                .expect("table component present");
+            let asc_order: Vec<&str> = table_comp
+                .items
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|i| i.value.as_str())
+                .collect();
+            assert_eq!(asc_order, vec!["project:p_alpha", "project:p_beta"]);
+
+            let desc_res = registry.act_batch(
+                &[AgentStep::new(ids::HOME_ACTIVITY_TABLE, "sort")
+                    .with_arg(json!("project"))
+                    .with_arg(json!("desc"))],
+                ActOptions::default(),
+            );
+            assert!(
+                desc_res.ok,
+                "table desc sort failed: {:?}",
+                desc_res.results
+            );
+            let snap_desc = registry.snapshot(&nsh_ui_sdk::nsh_ui_agent::AgentSnapshotOptions {
+                include_off_page: Some(true),
+                limit: Some(0),
+                ..Default::default()
+            });
+            let table_comp_desc = snap_desc
+                .iter()
+                .find(|c| {
+                    registry.control_id_by_ref(&c.r#ref).as_deref()
+                        == Some(ids::HOME_ACTIVITY_TABLE)
+                })
+                .expect("table component present after desc sort");
+            let desc_order: Vec<&str> = table_comp_desc
+                .items
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|i| i.value.as_str())
+                .collect();
+            assert_eq!(desc_order, vec!["project:p_beta", "project:p_alpha"]);
         });
     }
 
