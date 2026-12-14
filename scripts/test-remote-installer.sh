@@ -332,7 +332,7 @@ HOME="$DRY_HOME" SHELL="/bin/zsh" "$INSTALLER" \
 [[ ! -e "$DRY_HOME/.zshrc" ]] || fail "--dry-run created .zshrc"
 grep -Fq "[dry-run]" "$TEST_ROOT/dry.out" || fail "--dry-run did not print dry-run summary"
 
-# 10. Pure-POSIX awk JSON fallback (no python3, no jq on PATH) + minified latest.json
+# 10. Pure-POSIX awk JSON parser (no python3, no jq on PATH) + minified latest.json
 POSIX_TOOLS="$TEST_ROOT/posix-tools"
 mkdir -p "$POSIX_TOOLS"
 for cmd in sh awk sed tr grep mkdir rmdir rm mv cp chmod mktemp tar uname curl wget shasum sha256sum openssl sleep cat; do
@@ -346,9 +346,18 @@ PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
     --install-dir "$AWK_BIN" \
     --no-modify-path >/dev/null
 [[ "$("$AWK_BIN/alan" --version)" == "alan 0.2.0" ]] \
-    || fail "POSIX awk fallback failed on minified latest.json"
+    || fail "POSIX awk parser failed on minified latest.json"
 [[ "$(cat "$AWK_BIN/.alan-cli-manifest")" == "alan|$(sha256 "$AWK_BIN/alan")" ]] \
-    || fail "POSIX awk fallback wrote invalid manifest"
+    || fail "POSIX awk parser wrote invalid manifest"
+
+# A preinstalled interpreter must not change parsing or trigger a toolchain prompt.
+for name in python python3 jq node; do
+    printf '%s\n' '#!/bin/sh' ': > "$TRAP_FILE"; exit 90' > "$POSIX_TOOLS/$name"
+    chmod +x "$POSIX_TOOLS/$name"
+done
+TRAP_FILE="$TEST_ROOT/used-runtime" PATH="$POSIX_TOOLS:$PATH" HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest.json" --install-dir "$AWK_BIN" --dry-run >/dev/null
+[[ ! -e "$TEST_ROOT/used-runtime" ]] || fail "installer invoked a third-party runtime"
 
 # 11. --version with ALAN_RELEASE_BASE_URL (both latest.json and direct .tar.gz + .sha256 fallback)
 VER_BIN="$TEST_ROOT/ver-bin"
@@ -530,7 +539,7 @@ ALAN_CHANNEL=beta ALAN_MANIFEST_URL="$BASE_URL/beta.json" HOME="$FRESH_HOME" "$I
 [[ "$("$BETA_BIN/alan" --version)" == "alan $BETA_VERSION" ]] \
     || fail "ALAN_MANIFEST_URL did not install beta"
 
-# Pure-POSIX awk JSON fallback on minified beta manifest
+# Pure-POSIX awk JSON parser on minified beta manifest
 AWK_BETA_BIN="$TEST_ROOT/awk-beta-bin"
 PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
     --channel beta \
@@ -538,9 +547,9 @@ PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
     --install-dir "$AWK_BETA_BIN" \
     --no-modify-path >/dev/null
 [[ "$("$AWK_BETA_BIN/alan" --version)" == "alan $BETA_VERSION" ]] \
-    || fail "POSIX awk fallback failed on minified beta.json"
+    || fail "POSIX awk parser failed on minified beta.json"
 
-# 16. Alan.app companion bundle installation, --no-app, bad sha256, traversal, and POSIX awk fallback
+# 16. Alan.app companion bundle installation, --no-app, bad sha256, traversal, and POSIX awk parser
 build_stub_app_zip() {
     local version="$1"
     local out_zip="$2"
@@ -799,12 +808,13 @@ if HOME="$FRESH_HOME" "$INSTALLER" \
 fi
 [[ -x "$APP_TEST_DIR/Alan.app/Contents/MacOS/Alan" ]] || fail "bad __MACOSX zip clobbered Alan.app"
 
-# Pure-POSIX awk JSON fallback installs Alan.app and creates symlink from minified manifest
+# Pure-POSIX awk JSON parser installs Alan.app and creates symlink from minified manifest
 for cmd in unzip ditto codesign find readlink ln; do
     if resolved="$(command -v "$cmd" 2>/dev/null)"; then
         ln -sf "$resolved" "$POSIX_TOOLS/$cmd"
     fi
 done
+export TRAP_FILE="$TEST_ROOT/used-runtime"
 AWK_APP_DIR="$TEST_ROOT/awk-app-dir"
 AWK_APP_BIN="$TEST_ROOT/awk-app-bin"
 PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
@@ -813,8 +823,9 @@ PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
     --app-dir "$AWK_APP_DIR" \
     --no-modify-path >/dev/null
 [[ -x "$AWK_APP_DIR/Alan.app/Contents/MacOS/Alan" ]] \
-    || fail "POSIX awk fallback failed to install Alan.app"
+    || fail "POSIX awk parser failed to install Alan.app"
 [[ -L "$AWK_APP_BIN/alan" ]] \
-    || fail "POSIX awk fallback failed to create Alan CLI symlink"
+    || fail "POSIX awk parser failed to create Alan CLI symlink"
 
+[[ ! -e "$TRAP_FILE" ]] || fail "app installer invoked a third-party runtime"
 printf 'Remote installer checks passed (19 scenarios).\n'

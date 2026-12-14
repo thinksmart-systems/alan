@@ -410,91 +410,12 @@ normalize_version() {
     esac
 }
 
-# Extract fields from latest.json/beta.json using python3, jq, or pure POSIX awk fallback.
+# Use one system parser on every host, including fresh macOS installations.
 # Prints 14 lines: schema_version, product, version, tag, target_url, target_sha256, signed, notarized, channel, app_url, app_sha256, app_asset, app_signed, app_notarized.
 parse_manifest_fields() {
     _pm_file="$1"
     _pm_target="$2"
 
-    if command -v python3 >/dev/null 2>&1; then
-        python3 - "$_pm_file" "$_pm_target" <<'PY'
-import json
-import sys
-
-manifest_path, target = sys.argv[1], sys.argv[2]
-with open(manifest_path, "r", encoding="utf-8") as f:
-    data = json.load(f)
-
-if not isinstance(data, dict):
-    sys.stderr.write("error: release manifest must be a JSON object\n")
-    sys.exit(1)
-
-schema = data.get("schema_version", "")
-product = data.get("product", "")
-version = data.get("version", "")
-tag = data.get("tag", "")
-channel = data.get("channel") or "stable"
-targets = data.get("targets") or {}
-entry = targets.get(target) if isinstance(targets, dict) else None
-if not isinstance(entry, dict):
-    entry = {}
-
-url = entry.get("url", "")
-sha256 = entry.get("sha256", "")
-signed = "true" if entry.get("signed") is True else "false"
-notarized = "true" if entry.get("notarized") is True else "false"
-
-app = None
-apps = data.get("apps")
-if isinstance(apps, dict) and isinstance(apps.get(target), dict):
-    app = apps.get(target)
-elif isinstance(entry.get("app"), dict):
-    app = entry.get("app")
-if not isinstance(app, dict):
-    app = {}
-app_url = app.get("url", "")
-app_sha256 = app.get("sha256", "")
-app_asset = app.get("asset", "")
-app_signed = "true" if app.get("signed") is True else "false"
-app_notarized = "true" if app.get("notarized") is True else "false"
-
-fields = [
-    str(schema), str(product), str(version), str(tag),
-    str(url), str(sha256), signed, notarized, str(channel),
-    str(app_url), str(app_sha256), str(app_asset), app_signed, app_notarized,
-]
-for val in fields:
-    if "\n" in val or "\r" in val:
-        sys.stderr.write("error: invalid control character in release manifest\n")
-        sys.exit(1)
-    print(val)
-PY
-        return $?
-    fi
-
-    if command -v jq >/dev/null 2>&1; then
-        jq -r --arg t "$_pm_target" '
-          def clean: if . == null then "" else tostring | gsub("[\r\n]"; "") end;
-          ((.apps[$t] // .targets[$t].app) // {}) as $a |
-          (.schema_version | clean),
-          (.product | clean),
-          (.version | clean),
-          (.tag | clean),
-          (.targets[$t].url | clean),
-          (.targets[$t].sha256 | clean),
-          ((.targets[$t].signed == true) | tostring),
-          ((.targets[$t].notarized == true) | tostring),
-          ((.channel // "stable") | clean),
-          ($a.url | clean),
-          ($a.sha256 | clean),
-          ($a.asset | clean),
-          (($a.signed == true) | tostring),
-          (($a.notarized == true) | tostring)
-        ' "$_pm_file"
-        return $?
-    fi
-
-    # Pure POSIX awk recursive-descent JSON extractor (supports pretty and minified JSON).
     awk -v target="$_pm_target" '
     function skip_ws() {
         while (pos <= len) {
@@ -526,7 +447,7 @@ PY
                 else if (esc == "n") out = out "\n"
                 else if (esc == "r") out = out "\r"
                 else if (esc == "t") out = out "\t"
-                else out = out esc
+                else { err = "unsupported string escape"; return "" }
                 pos++
             } else {
                 out = out ch
@@ -536,7 +457,7 @@ PY
         err = "unterminated string"
         return ""
     }
-    function parse_bare(    start, ch) {
+    function parse_bare(    start, ch, value) {
         start = pos
         while (pos <= len) {
             ch = substr(buf, pos, 1)
@@ -545,7 +466,9 @@ PY
             }
             pos++
         }
-        return substr(buf, start, pos - start)
+        value = substr(buf, start, pos - start)
+        if (value !~ /^(null|true|false|-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?)$/) err = "invalid literal"
+        return value
     }
     function parse_value(path,    ch, key, subp, idx) {
         if (err != "") return
@@ -572,7 +495,10 @@ PY
                     return
                 }
                 pos++
+                if (key ~ /[.\[\][:cntrl:]]/ || key == "") { err = "invalid field name"; return }
                 subp = (path == "" ? key : path "." key)
+                if (subp in seen) { err = "duplicate key"; return }
+                seen[subp] = 1
                 parse_value(subp)
                 if (err != "") return
                 skip_ws()
@@ -613,8 +539,10 @@ PY
             }
         } else if (ch == "\"") {
             kv[path] = parse_string()
+            if (kv[path] ~ /[[:cntrl:]]/) err = "invalid control character"
         } else {
             kv[path] = parse_bare()
+            literal[path] = 1
         }
     }
     BEGIN { buf = "" }
@@ -624,6 +552,8 @@ PY
         pos = 1
         err = ""
         parse_value("")
+        skip_ws()
+        if (pos <= len && !err) err = "trailing data"
         if (err != "") {
             print "error: malformed JSON manifest (" err ")" > "/dev/stderr"
             exit 1
@@ -634,15 +564,15 @@ PY
         print kv["tag"]
         print kv["targets." target ".url"]
         print kv["targets." target ".sha256"]
-        print (kv["targets." target ".signed"] == "true" ? "true" : "false")
-        print (kv["targets." target ".notarized"] == "true" ? "true" : "false")
+        print (literal["targets." target ".signed"] && kv["targets." target ".signed"] == "true" ? "true" : "false")
+        print (literal["targets." target ".notarized"] && kv["targets." target ".notarized"] == "true" ? "true" : "false")
         print (kv["channel"] != "" ? kv["channel"] : "stable")
         app_pfx = (kv["apps." target ".url"] != "" ? "apps." target : "targets." target ".app")
         print kv[app_pfx ".url"]
         print kv[app_pfx ".sha256"]
         print kv[app_pfx ".asset"]
-        print (kv[app_pfx ".signed"] == "true" ? "true" : "false")
-        print (kv[app_pfx ".notarized"] == "true" ? "true" : "false")
+        print (literal[app_pfx ".signed"] && kv[app_pfx ".signed"] == "true" ? "true" : "false")
+        print (literal[app_pfx ".notarized"] && kv[app_pfx ".notarized"] == "true" ? "true" : "false")
     }
     ' "$_pm_file"
 }
