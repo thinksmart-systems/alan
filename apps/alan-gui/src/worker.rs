@@ -72,6 +72,10 @@ pub enum Intent {
         key: Key,
         request: Box<alan_agent_protocol::PromoteAgentRequest>,
     },
+    Resume {
+        key: Key,
+        request: alan_agent_protocol::ResumeWorkRequest,
+    },
     NewAgent {
         key: Key,
         request: alan_agent_protocol::NewAgentRequest,
@@ -145,7 +149,7 @@ pub enum Update {
         seq: u64,
         page: crate::desktop::PageContent,
     },
-    ChildInputEnded {
+    InputEnded {
         key: Key,
         agent: String,
         id: String,
@@ -229,6 +233,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                 let key = match &other {
                     Intent::Namespace { key, .. }
                     | Intent::FirstInput { key, .. }
+                    | Intent::Resume { key, .. }
                     | Intent::Keep { key, .. }
                     | Intent::NewAgent { key, .. }
                     | Intent::Submit { key, .. }
@@ -278,13 +283,14 @@ fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
             mounts,
             message,
         },
-        Intent::Keep { key, .. } | Intent::Control { key, .. } | Intent::Respond { key, .. } => {
-            Update::Receipt {
-                key,
-                message,
-                ok: false,
-            }
-        }
+        Intent::Resume { key, .. }
+        | Intent::Keep { key, .. }
+        | Intent::Control { key, .. }
+        | Intent::Respond { key, .. } => Update::Receipt {
+            key,
+            message,
+            ok: false,
+        },
         _ => return,
     };
     let _ = updates.send(update);
@@ -574,30 +580,23 @@ async fn refresh_loop(
                     }
                     other => {
                         while observers.try_join_next().is_some() {}
-                        let observer = if next_agent.is_some()
-                            && matches!(&other, Intent::Submit {key: k, agent: a, ..} if k == key && a == agent) {
-                            match crate::submissions::observe(session,agent).await {
-                                Ok(tail)=>Some(tail),
-                                Err(_)=>{
-                                    // Do not send first and try to rediscover an exited child later.
-                                    reject_write(other,updates);
-                                    continue;
-                                }
-                            }
-                        } else { None };
+                        let Ok(observer) = crate::submissions::observe_receipt(session,agent,next_agent.is_some(),&other).await else {
+                            reject_write(other,updates);
+                            continue;
+                        };
                         let update = execute(session, agent, other).await;
                         let watch = match (&update, observer) {
-                            (Update::InputWritten{write, ..}, Some(tail)) => Some((tail, write.id.clone())),
+                            (Update::InputWritten{write, ..}, Some((target,tail,partial))) if write.agent==target =>
+                                Some((target,tail,partial,write.id.clone())),
                             _ => None,
                         };
                         let _ = updates.send(update);
-                        if let Some((tail, id)) = watch {
+                        if let Some((agent,tail,partial,id)) = watch {
                             let tx = updates.clone();
                             let key = key.to_owned();
-                            let agent = agent.to_owned();
                             observers.spawn(async move {
-                                if let Some(status) = crate::submissions::wait_for_input(tail, &id).await {
-                                    let _ = tx.send(Update::ChildInputEnded {key, agent, id, status});
+                                if let Some(status) = crate::submissions::wait_for_receipt(tail, &id,partial).await {
+                                    let _ = tx.send(Update::InputEnded {key, agent, id, status});
                                 }
                             });
                         }
@@ -673,22 +672,17 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
         }
         other => other,
     };
+    let work_result = |key, result: anyhow::Result<crate::submissions::InputWrite>| match result {
+        Ok(write) => Update::InputWritten { key, write },
+        Err(error) => Update::Receipt {
+            key,
+            ok: false,
+            message: format!("Work · {error:#}"),
+        },
+    };
     match command {
-        Intent::Keep { key, request } => {
-            let result = if key == session.boot_id {
-                session.keep(agent, &request).await
-            } else {
-                Err(anyhow::anyhow!("Host changed"))
-            };
-            match result {
-                Ok(write) => Update::InputWritten { key, write },
-                Err(error) => Update::Receipt {
-                    key,
-                    ok: false,
-                    message: format!("Keep · {error:#}"),
-                },
-            }
-        }
+        Intent::Resume { key, request } => work_result(key, session.resume_work(&request).await),
+        Intent::Keep { key, request } => work_result(key, session.keep(agent, &request).await),
         Intent::NewAgent { key, request } => {
             let result = if key == session.boot_id {
                 session.new_agent(&request).await
@@ -1035,6 +1029,27 @@ mod tests {
             key: boot.clone(),
             request: req,
         };
+        let event = serde_json::json!({"type":"input_completed","submission_ids":[request.id.to_string()],"status":"completed"});
+        sh.write(
+            "/agent/7/machine/ui/events",
+            format!("{event}\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (owner, tail, partial) = crate::submissions::observe_receipt(
+            &session,
+            "/agent/9",
+            true,
+            &submit(request.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(owner, "/agent/7");
+        assert_eq!(
+            crate::submissions::wait_for_receipt(tail, &request.id.to_string(), partial).await,
+            Some(alan_agent_protocol::UiInputStatus::Completed)
+        );
         for case in 0..3 {
             let mut wrong = request.clone();
             match case {

@@ -30,6 +30,7 @@ pub(crate) struct Desktop {
     owner: Signal<Target>,
     reveal: Signal<u64>,
     pub delegation: Signal<bool>,
+    pub resuming: Signal<Option<crate::work::Choice>>,
     pub failed_creations: Signal<Vec<alan_agent_protocol::NewAgentRequest>>,
     pages: Signal<HashMap<String, namespace::Page>>,
 }
@@ -45,6 +46,7 @@ impl Desktop {
             owner: signal(Target::Home),
             reveal: signal(0),
             delegation: signal(false),
+            resuming: signal(None),
             failed_creations: signal(vec![]),
             pages: signal(HashMap::new()),
         }
@@ -470,6 +472,7 @@ impl Store {
     }
     pub(crate) fn delegate(&self) {
         self.desktop.menu.set(false);
+        self.desktop.resuming.set(None);
         self.desktop.delegation.set(true);
     }
 }
