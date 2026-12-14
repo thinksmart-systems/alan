@@ -67,16 +67,9 @@ pub(crate) fn register_palette_controls(store: Store) {
                     Vec::new(),
                     || None,
                     move |raw| {
-                        let query = untracked(|| store.palette_query.try_get()).unwrap_or_default();
-                        let visible = untracked(|| filter(items(store), &query));
-                        let picked = visible
+                        let picked = untracked(|| items(store))
                             .into_iter()
-                            .find(|item| format!("{:?}", item.command) == raw)
-                            .or_else(|| {
-                                untracked(|| items(store))
-                                    .into_iter()
-                                    .find(|item| format!("{:?}", item.command) == raw)
-                            });
+                            .find(|item| format!("{:?}", item.command) == raw);
                         let Some(item) = picked else {
                             return Err(format!("unknown command `{raw}`"));
                         };
