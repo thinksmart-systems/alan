@@ -335,7 +335,7 @@ grep -Fq "[dry-run]" "$TEST_ROOT/dry.out" || fail "--dry-run did not print dry-r
 # 10. Pure-POSIX awk JSON parser (no python3, no jq on PATH) + minified latest.json
 POSIX_TOOLS="$TEST_ROOT/posix-tools"
 mkdir -p "$POSIX_TOOLS"
-for cmd in sh awk sed tr grep mkdir rmdir rm mv cp chmod mktemp tar uname curl wget shasum sha256sum openssl sleep cat; do
+for cmd in sh awk sed tr grep mkdir rmdir rm mv cp chmod mktemp tar gzip uname curl wget shasum sha256sum openssl sleep cat; do
     if resolved="$(command -v "$cmd" 2>/dev/null)"; then
         ln -sf "$resolved" "$POSIX_TOOLS/$cmd"
     fi
@@ -392,7 +392,7 @@ HOME="$RC_HOME" SHELL="/bin/zsh" "$INSTALLER" \
 # 13. Unsupported OS rejection & Rosetta 2 detection
 MOCK_BIN="$TEST_ROOT/mock-bin"
 mkdir -p "$MOCK_BIN"
-for cmd in sh awk sed tr grep mkdir rmdir rm mv cp chmod mktemp tar curl wget shasum sha256sum openssl sleep cat python3 jq dirname basename; do
+for cmd in sh awk sed tr grep mkdir rmdir rm mv cp chmod mktemp tar gzip curl wget shasum sha256sum openssl sleep cat python3 jq dirname basename; do
     if resolved="$(command -v "$cmd" 2>/dev/null)"; then
         ln -sf "$resolved" "$MOCK_BIN/$cmd"
     fi
@@ -449,7 +449,7 @@ grep -Fq "ALAN_INSTALL_CHANNEL" "$TEST_ROOT/ret-beta.err" \
 # 15. Beta channel default manifest URL mapping, precedence, and POSIX awk beta parsing
 BETA_MOCK_BIN="$TEST_ROOT/beta-mock-bin"
 mkdir -p "$BETA_MOCK_BIN"
-for cmd in sh awk sed tr grep mkdir rmdir rm mv cp chmod mktemp tar uname wget shasum sha256sum openssl sleep cat python3 jq dirname basename; do
+for cmd in sh awk sed tr grep mkdir rmdir rm mv cp chmod mktemp tar gzip uname wget shasum sha256sum openssl sleep cat python3 jq dirname basename; do
     if resolved="$(command -v "$cmd" 2>/dev/null)"; then
         ln -sf "$resolved" "$BETA_MOCK_BIN/$cmd"
     fi
