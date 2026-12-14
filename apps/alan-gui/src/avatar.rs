@@ -1,18 +1,8 @@
-//! Quiet geometric agent marks.
-//!
-//! `Root` is a ring; workers are a rounded square tinted by a deterministic hue
-//! derived from the agent path. A state dot sits at the corner. No faces,
-//! personas or mood animation: the mark only helps tell agents apart.
+//! A worker mark uses a stable hue derived from its Agent path and a status dot.
 
 use nsh_core::prelude::*;
 
 use crate::components::{self, ink, status_led};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AvatarRole {
-    Root,
-    Worker,
-}
 
 fn hash_seed(seed: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -31,32 +21,23 @@ fn hue_for(seed: &str) -> f32 {
 /// Small geometric mark identifying an agent, with a status dot.
 pub fn agent_avatar(
     seed: impl Into<String>,
-    role: AvatarRole,
     state: impl Fn() -> String + 'static,
     size_px: f32,
 ) -> View {
     let seed = seed.into();
     let hue = hue_for(&seed) / 360.0;
     let dot = (size_px * 0.36).max(5.0);
-    let body = match role {
-        AvatarRole::Root => view()
+    let body = {
+        let (s, l, a) = if components::is_dark() {
+            (0.55, 0.62, 0.9)
+        } else {
+            (0.55, 0.52, 0.85)
+        };
+        view()
             .w(px(size_px))
             .h(px(size_px))
-            .rounded(px(size_px / 2.0))
-            .border_2()
-            .border_color(ink::muted()),
-        AvatarRole::Worker => {
-            let (s, l, a) = if components::is_dark() {
-                (0.55, 0.62, 0.9)
-            } else {
-                (0.55, 0.52, 0.85)
-            };
-            view()
-                .w(px(size_px))
-                .h(px(size_px))
-                .rounded(px(size_px * 0.28))
-                .bg(hsla(hue, s, l, a))
-        }
+            .rounded(px(size_px * 0.28))
+            .bg(hsla(hue, s, l, a))
     };
     view()
         .relative()

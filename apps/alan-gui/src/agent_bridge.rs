@@ -26,9 +26,7 @@ pub mod ids {
     pub const SESSION_FOCUS: &str = "alan.session.focus";
 
     // Sidebar (`bay_open` = active project agent list expanded)
-    pub const RACK_PROJECT: &str = "alan.rack.project";
     pub const RACK_BAY_OPEN: &str = "alan.rack.bay_open";
-    pub const RACK_AGENT_FOCUS: &str = "alan.rack.agent_focus";
     pub const RACK_WORKSTREAM_FORM_OPEN: &str = "alan.rack.workstream_form_open";
     pub const RACK_WORKSTREAM_NAME: &str = "alan.rack.workstream_name";
     pub const RACK_WORKSTREAM_SCOPE: &str = "alan.rack.workstream_scope";
