@@ -1,8 +1,59 @@
-//! An explicit New Agent is one governed tool call. Never ask a model to
-//! interpret the creation request, retry a dispatch or infer a child PID.
+//! One explicit creation or continuation is one governed tool call.
+//! Never ask a model to reinterpret the selection or retry the dispatch.
 use super::*;
-use alan_agent_protocol::{ContentPart, InputIntent, InputMode, NewAgentRequest};
+use alan_agent_protocol::{
+    ContentPart, InputIntent, InputMode, NewAgentRequest, ResumeWorkRequest,
+};
 use anyhow::{Context, ensure};
+
+enum Selection {
+    New { role: String },
+    Resume { checkpoint: String },
+}
+
+struct Dispatch {
+    id: uuid::Uuid,
+    boot: uuid::Uuid,
+    pid: u64,
+    project: String,
+    stream: String,
+    task: String,
+    selection: Selection,
+}
+
+impl Dispatch {
+    fn decode(data: &serde_json::Value) -> Result<Option<Self>> {
+        if let Some(value) = data.get("new_agent_v1") {
+            let r: NewAgentRequest = serde_json::from_value(value.clone())?;
+            r.validate().map_err(anyhow::Error::msg)?;
+            return Ok(Some(Self {
+                id: r.id,
+                boot: r.boot_id,
+                pid: r.root_pid,
+                project: r.project_key,
+                stream: format!("agent-{}", r.id.simple()),
+                task: r.task,
+                selection: Selection::New { role: r.role },
+            }));
+        }
+        if let Some(value) = data.get("resume_work_v1") {
+            let r: ResumeWorkRequest = serde_json::from_value(value.clone())?;
+            r.validate().map_err(anyhow::Error::msg)?;
+            return Ok(Some(Self {
+                id: r.id,
+                boot: r.boot_id,
+                pid: r.root_pid,
+                project: r.project_key,
+                stream: r.stream_name,
+                task: r.task,
+                selection: Selection::Resume {
+                    checkpoint: r.checkpoint_sha256,
+                },
+            }));
+        }
+        Ok(None)
+    }
+}
 
 pub(super) async fn handle<E, F>(
     state: &mut RuntimeLoopState,
@@ -20,27 +71,34 @@ where
     let [ContentPart::Structured { data }] = parts.as_slice() else {
         return Ok(false);
     };
-    let Some(value) = data.get("new_agent_v1") else {
+    let Some(Dispatch {
+        id,
+        boot,
+        pid,
+        project,
+        stream,
+        task,
+        selection,
+    }) = Dispatch::decode(data)?
+    else {
         return Ok(false);
     };
-    let req: NewAgentRequest = serde_json::from_value(value.clone())?;
-    req.validate().map_err(anyhow::Error::msg)?;
     ensure!(
         submission.intent == InputIntent::ForceAgent
             && *mode == InputMode::FollowUp
             && data.as_object().is_some_and(|o| o.len() == 1)
-            && req.id.to_string() == submission.id,
-        "New Agent requires an explicit creation request"
+            && id.to_string() == submission.id,
+        "Delegation requires an explicit request"
     );
     ensure!(
-        state.environment.primary_boot == Some(req.boot_id)
-            && state.agent_path() == format!("/agent/{}", req.root_pid)
+        state.environment.primary_boot == Some(boot)
+            && state.agent_path() == format!("/agent/{}", pid)
             && state.runtime_config.ad_hoc_subagent_spawn_enabled,
-        "New Agent target is no longer the requested Root"
+        "Delegation target is no longer the requested Root"
     );
     ensure!(
         !state.machine.has_pending_interaction() && !cancel.is_cancelled(),
-        "New Agent cannot replace a wait or cancelled input"
+        "Delegation cannot replace a wait or cancelled input"
     );
     let startup = state
         .runtime_config
@@ -48,10 +106,9 @@ where
         .as_ref()
         .context("unbound Root")?;
     let store = startup.store.clone();
-    ensure!(store.project_key == req.project_key, "project changed");
-    let stream = format!("agent-{}", req.id.simple());
+    ensure!(store.project_key == project, "project changed");
     let name = stream.clone();
-    let binding = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (role, revision, binding) = tokio::task::spawn_blocking(move || -> Result<_> {
         let binding = crate::load_project_binding(&store.projects_root, &store.project_key)?
             .context("project unbound")?;
         ensure!(
@@ -59,23 +116,40 @@ where
                 && binding.version == crate::runtime::PROJECT_BINDING_VERSION,
             "project changed"
         );
-        ensure!(
-            crate::load_workstream_record(&store.projects_root, &store.project_key, &name)?
-                .is_none(),
-            "creation identity already has a Workstream"
-        );
-        Ok(binding)
+        let row = crate::load_workstream_record(&store.projects_root, &store.project_key, &name)?;
+        match selection {
+            Selection::New { role } => {
+                ensure!(row.is_none(), "creation identity already has a Workstream");
+                Ok((role, None, binding))
+            }
+            Selection::Resume { checkpoint } => {
+                let row = row.context("missing Workstream")?;
+                let role = row.display_name.unwrap_or(name).chars().take(120).collect();
+                Ok((role, Some(checkpoint), binding))
+            }
+        }
     })
     .await??;
     ensure!(
         binding.canonical_root_path == startup.canonical_root_path,
         "project root changed"
     );
+    let mut args = serde_json::json!({"role":role,"task":task,"background":true,
+        "read_only":true,"write_mode":"read_only","stream_name":stream});
+    let action = if let Some(revision) = revision {
+        args["expected_checkpoint_sha256"] = revision.into();
+        args["persistence"] = "persistent".into();
+        "Resume"
+    } else {
+        args["create_only"] = true.into();
+        args["persistence"] = "one_off".into();
+        args["scope"] = role.clone().into();
+        "New Agent"
+    };
     let mut call = NormalizedToolCall {
         id: submission.id.clone(),
         name: "spawn_subagent".into(),
-        arguments: serde_json::json!({"role":req.role,"task":req.task,"background":true,
-            "read_only":true,"write_mode":"read_only","create_only":true,"stream_name":stream,"persistence":"one_off","scope":req.role}),
+        arguments: args,
     };
     if let Some(mount) = state.tool_execution().read_only_project_mount(&binding)? {
         call.arguments["cwd"] = serde_json::json!(mount.target);
@@ -83,7 +157,7 @@ where
     }
     let files = state.agent_files();
     let writer = files.begin_tape_generation().await?;
-    let body = format!("New Agent · {}\n{}", req.role, req.task);
+    let body = format!("{action} · {role}\n{task}");
     let recorded = writer
         .append_input_record(&body, &submission.id, submission.intent)
         .await;
@@ -146,7 +220,7 @@ where
         }
         // Cancellation already recorded a terminal tool result.
         state.machine.set_turn_activity(TurnActivityState::Idle);
-        anyhow::bail!("New Agent interrupted");
+        anyhow::bail!("Delegation interrupted");
     }
     state.machine.set_turn_activity(TurnActivityState::Idle);
     let payload = state.machine.tool_payload_by_call_id(&call.id);
@@ -158,14 +232,14 @@ where
         );
     }
     result?;
-    let receipt = payload.context("New Agent dispatch unconfirmed")?;
+    let receipt = payload.context("Delegation dispatch unconfirmed")?;
     ensure!(
         receipt["child_run_id"].is_string()
             && receipt["child_pid"]
                 .as_str()
                 .and_then(|pid| pid.parse::<u64>().ok())
                 .is_some_and(|pid| pid > 0),
-        "New Agent dispatch refused or unconfirmed"
+        "Delegation dispatch refused or unconfirmed"
     );
     crate::runtime::ui_surfaces::turn_completed(&files, false).await?;
     emit(Event::TurnCompleted { summary: None }).await;

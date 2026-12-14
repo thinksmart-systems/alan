@@ -765,13 +765,32 @@ async fn running_workstream_rejects_concurrent_resume() {
     )
     .unwrap();
     let request = parse_subagent_spawn_request(&call.arguments).unwrap();
-    let err =
-        super::prepare_workstream_launch(&runtime_from_harness(&mut harness), &request, false)
-            .await
-            .err()
-            .unwrap();
+    let err = super::prepare_workstream_launch(
+        &runtime_from_harness(&mut harness),
+        &request,
+        super::LaunchGuard::Normal,
+    )
+    .await
+    .err()
+    .unwrap();
     assert_eq!(err.error_kind, "workstream_locked");
     drop(guard);
+    let mut selected = request.clone();
+    selected.stream_name = Some("missing".into());
+    let refused = super::prepare_workstream_launch(
+        &runtime_from_harness(&mut harness),
+        &selected,
+        super::LaunchGuard::Resume(&"a".repeat(64)),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refused.error_kind, "checkpoint_changed");
+    assert!(
+        load_workstream_record(&projects_root, &binding.project_key, "missing")
+            .unwrap()
+            .is_none()
+    );
     handle_spawn_subagent_with_spawn(
         runtime_from_harness(&mut harness),
         true,
@@ -797,10 +816,14 @@ async fn running_workstream_rejects_concurrent_resume() {
     .unwrap();
     let mut fresh = request;
     fresh.persistence = Some(WorkstreamPersistence::OneOff);
-    let err = super::prepare_workstream_launch(&runtime_from_harness(&mut harness), &fresh, false)
-        .await
-        .err()
-        .unwrap();
+    let err = super::prepare_workstream_launch(
+        &runtime_from_harness(&mut harness),
+        &fresh,
+        super::LaunchGuard::Normal,
+    )
+    .await
+    .err()
+    .unwrap();
     assert_eq!(err.error_kind, "workstream_archived");
 }
 

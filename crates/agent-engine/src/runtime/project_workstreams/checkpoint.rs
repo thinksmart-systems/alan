@@ -30,6 +30,13 @@ impl WorkstreamRecord {
         );
     }
 
+    pub(in crate::runtime) fn checkpoint_sha256(&self) -> Option<&str> {
+        match self.checkpoint_evidence.as_ref()? {
+            CheckpointEvidence::Sha256(hash) => Some(hash),
+            CheckpointEvidence::Unavailable => None,
+        }
+    }
+
     /// Check a selected checkpoint under the current stream lease before
     /// allocating an isolated workspace or transitioning the record.
     pub async fn verify_checkpoint(&self, project: &str, directory: Option<&Path>) -> Result<()> {

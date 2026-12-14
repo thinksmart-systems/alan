@@ -87,3 +87,28 @@ No grant, tool execution, child or model call is required. Match the Root
 input completion by submission ID and refresh the Ledger. An accepted write
 alone cannot confirm promotion. Losing the recent dispatch leaves the old
 history readable without offering this action.
+
+### Explicit checkpoint selection
+
+A local client can submit a versioned request to `/mnt/work/resume`
+with its UUID, boot ID, project key, Root PID, stable stream name, the
+observed checkpoint SHA-256 and a follow-up task. The body cannot select
+a Host path, model, mount, writer or authority. The digest covers project,
+stream key, recorder filename and content. The login namespace checks the
+binding and target again. The Root uses the governed background dispatch
+path, with the original scope and a fresh read-only child.
+
+Re-read the stream under its interactive lease. Require an idle persistent
+read-only record, the selected digest and current bytes, a matching
+recorder reference, current binding, available budget and no isolated
+workspace to recover. Reject a missing, superseded or unverified selection
+before transitioning the record. A held lease blocks the operation. A
+failed precondition cannot fall through to implicit creation. Correlate
+the Root input result by UUID and the child's eventual result by dispatch
+identity. Admission alone conveys neither success nor delivery.
+
+On explicit resume resolve the current project grant with the same exact
+root and read-only restriction as New Agent. Check again under the lease.
+A recorded cwd, saved mount or older Boot must never supply authority.
+A Tool budget wait retains the selected digest and call, so approving
+more budget cannot turn the selection into a model prompt.

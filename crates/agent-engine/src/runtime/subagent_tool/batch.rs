@@ -34,7 +34,7 @@ use super::commit::{
     subagent_arguments_json,
 };
 use super::workstream::{
-    PreparedWriteIsolation, TrackedWorkstream, apply_isolated_workspace_to_spawn_spec,
+    LaunchGuard, PreparedWriteIsolation, TrackedWorkstream, apply_isolated_workspace_to_spawn_spec,
     finalize_tracked_workstream, prepare_workstream_launch,
 };
 use super::{
@@ -200,10 +200,15 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                     delegated_result: None,
                 })
             } else {
-                // This flag only narrows the launch contract. It cannot grant access.
-                let create_only =
-                    tool_call.arguments.get("create_only") == Some(&Value::Bool(true));
-                match prepare_workstream_launch(runtime, &request, create_only).await {
+                let guard =
+                    if let Some(hash) = tool_call.arguments.get("expected_checkpoint_sha256") {
+                        LaunchGuard::Resume(hash.as_str().unwrap_or_default())
+                    } else if tool_call.arguments.get("create_only") == Some(&Value::Bool(true)) {
+                        LaunchGuard::Create
+                    } else {
+                        LaunchGuard::Normal
+                    };
+                match prepare_workstream_launch(runtime, &request, guard).await {
                     Ok(prepared_ws) => {
                         if let Some(model) = prepared_ws.effective_model {
                             spec.runtime_overrides.model = Some(model);
@@ -233,12 +238,15 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                             Ok(lease) => {
                                 let child_runtime =
                                     runtime.child_launch_runtime_with_lease(&spec, lease);
-                                let resume =
+                                let resume = if matches!(guard, LaunchGuard::Normal) {
                                     crate::agent_machine::pending_resume::resume_target_for(
                                         &runtime.machine.pending_delegated_resumes,
                                         &tool_call.id,
                                     )
-                                    .or(prepared_ws.checkpoint_resume);
+                                } else {
+                                    None
+                                }
+                                .or(prepared_ws.checkpoint_resume);
                                 tracked_workstream = prepared_ws.tracked;
                                 prepared_write_isolation =
                                     Some(Box::new(prepared_ws.write_isolation));
