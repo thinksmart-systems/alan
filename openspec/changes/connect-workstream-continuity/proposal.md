@@ -6,6 +6,14 @@ Users need to find the same job after its window closes, its Process exits or it
 
 Bind New, child creation, focus, resume, fork and recovery to typed owner operations. Carry evidence through delivery and waits.
 
+## Closure boundary
+
+Deliver one project-scoped path from New through Keep, focus, Resume and Fork.
+Reuse the existing Root, routefs, lease, Ledger and owner evidence. Test Cron
+contention without redesigning the scheduler. A missed acknowledgement or
+unknown external result requires an owner read or manual resolution. Exclude
+generalized transactions, automatic compensation and model polling.
+
 ## Capabilities
 
 ### Modified Capabilities

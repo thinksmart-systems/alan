@@ -1,3 +1,5 @@
+> **Parked.** See [scope and conditions](proposal.md) before taking up this work.
+
 ## 1. Implementation and verification
 
 - [ ] 1.1 Bind finite decisions and generation through existing scoped Connections with per-call and cumulative budgets.

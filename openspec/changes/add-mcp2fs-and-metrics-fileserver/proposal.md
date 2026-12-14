@@ -1,5 +1,7 @@
 # Proposal: `mcp2fs`, `/mnt/metrics`, Per-Workstream Mount Allowlists, and Vertex AI Extension
 
+> Start after Phase 2 archival and GUI consolidation. Use existing scoped clients. Before introducing a FileServer, identify two current production callers. Defer single-consumer projections and optional media infrastructure. Phases 3–5 are deferred.
+
 ## Why
 
 Alan already ships Quartermaster `kind = "fileserver"` packages (`github-fileserver` at `/mnt/github`, `gdrive-fileserver` at `/mnt/gdrive`) with Host-owned OAuth, `network_domains` allowlists, and `aP` stdio transport. However:

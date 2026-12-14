@@ -1,3 +1,5 @@
+> **Deferred.** See [scope and conditions](proposal.md) before taking up this work.
+
 ## 1. Implementation and verification
 
 - [ ] 1.1 Implement independently labeled views with offset reads, pagination, tail following and disconnect states.

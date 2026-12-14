@@ -3,6 +3,12 @@
 - What problem does this PR solve?
 - What changed?
 
+## Architecture impact
+
+- Daily workflow, observed failure and simplest safe response
+- Two current production call sites per new abstraction, FileServer, protocol envelope or intermediate state container, or inline the operation
+- GUI or state machine changes must list retired paths, merged state and per-file line deltas (each touched source file starting at 1,500+ lines must shrink)
+
 ## Related Issues
 
 - Closes #

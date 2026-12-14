@@ -1,5 +1,7 @@
 # Proposal: Plan 9 `rio`-Style Alan Desktop OS UI, `nsh` `.nshpkg` Live Apps Runtime, and `/mnt/ui/<app>` Bridge
 
+> Follow Phase 7. Exercise the two real starter apps through direct scoped operations. Keep Fusion and guest verification separate. No generic handler registry is required. Phases 3–5 are deferred.
+
 ## Why
 
 Chat-first sidebars and Markdown tables break down when Pro Users orchestrate concurrent workstreams, inspect OpenSpec progress, watch live metrics/budgets, and collaborate with agents on structured domain views. With `nsh 0.9+` (TSX -> QuickJS bytecode `.nshpkg`, built-in TypeScript 7 `nsh check`, headless `nsh test`, native AppKit/GTK/GPUI rendering, capability sandboxing, and host embedding) and `nsh-ui-sdk` (10 headless primitives + `nsh-agent/0.3` semantic bridge), `Alan.app` can deliver a genuine **Plan 9 `rio`-style native Agent OS desktop** where human and agent windows live side by side over the same `aP` file tree.

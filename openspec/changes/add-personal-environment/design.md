@@ -1,3 +1,5 @@
+> **Deferred.** See [scope and conditions](proposal.md) before taking up this work.
+
 ## Decisions
 
 Keep an atomic, versioned last-environment preference with stable references and layout only. Restore the shell without attaching to arbitrary terminal sessions. Personal work starts lazily with a bounded Host. Project-bound work stays with its own Root. Quick Chat remains ephemeral. Expose the provenance and audience of personal preferences, installed tools and explicitly shared knowledge. Project recall, proposals and private summaries stay project-local.
