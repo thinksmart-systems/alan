@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::ap_client::{ApClient, ApTail};
 
@@ -144,14 +146,29 @@ struct WireThinkingSnapshot {
     text: String,
 }
 
+#[derive(Debug)]
+enum StreamMsg {
+    Output(Vec<u8>),
+    Actions(Vec<u8>),
+    Requests(Vec<u8>),
+    UiEvents(Vec<u8>),
+    OutputClosed,
+    UiClosed,
+    Err(String),
+}
+
 /// Live decoder over an Agent Process's `aP` event streams.
+///
+/// Uses one dedicated background reader task per stream so `aP` reads are never
+/// cancelled and re-issued mid-flight across iterations.
 pub struct AppEventStream {
     client: ApClient,
     agent_path: String,
-    output: ApTail,
-    actions: ApTail,
-    requests: ApTail,
-    ui_events: ApTail,
+    rx: mpsc::Receiver<StreamMsg>,
+    readers: Vec<JoinHandle<()>>,
+    output_bytes_received: u64,
+    output_closed: bool,
+    ui_closed: bool,
     output_utf8_carry: Vec<u8>,
     action_buf: Vec<u8>,
     request_buf: Vec<u8>,
@@ -163,6 +180,44 @@ pub struct AppEventStream {
     actions_state: HashMap<String, ActionTrack>,
     emitted_requests: HashMap<String, PendingRequestSnapshot>,
     resolved_requests: HashSet<String>,
+}
+
+impl Drop for AppEventStream {
+    fn drop(&mut self) {
+        for handle in self.readers.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+fn spawn_stream_reader(
+    mut tail: ApTail,
+    tx: mpsc::Sender<StreamMsg>,
+    on_chunk: fn(Vec<u8>) -> StreamMsg,
+    on_eof: Option<StreamMsg>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match tail.read(4096).await {
+                Ok(bytes) if bytes.is_empty() => {
+                    if let Some(eof_msg) = on_eof {
+                        let _ = tx.send(eof_msg).await;
+                    }
+                    break;
+                }
+                Ok(bytes) => {
+                    if tx.send(on_chunk(bytes)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(StreamMsg::Err(err.to_string())).await;
+                    break;
+                }
+            }
+        }
+        tail.close().await;
+    })
 }
 
 impl AppEventStream {
@@ -177,13 +232,33 @@ impl AppEventStream {
         let ui_events = client
             .tail(&format!("{agent_path}/machine/ui/events"))
             .await?;
+
+        let (tx, rx) = mpsc::channel(64);
+        let readers = vec![
+            spawn_stream_reader(
+                output,
+                tx.clone(),
+                StreamMsg::Output,
+                Some(StreamMsg::OutputClosed),
+            ),
+            spawn_stream_reader(actions, tx.clone(), StreamMsg::Actions, None),
+            spawn_stream_reader(requests, tx.clone(), StreamMsg::Requests, None),
+            spawn_stream_reader(
+                ui_events,
+                tx,
+                StreamMsg::UiEvents,
+                Some(StreamMsg::UiClosed),
+            ),
+        ];
+
         Ok(Self {
             client,
             agent_path,
-            output,
-            actions,
-            requests,
-            ui_events,
+            rx,
+            readers,
+            output_bytes_received: 0,
+            output_closed: false,
+            ui_closed: false,
             output_utf8_carry: Vec::new(),
             action_buf: Vec::new(),
             request_buf: Vec::new(),
@@ -208,30 +283,34 @@ impl AppEventStream {
             if let Some(event) = self.queued.pop_front() {
                 return Ok(event);
             }
-            tokio::select! {
-                chunk = self.output.read(4096) => {
-                    let bytes = chunk?;
-                    if !bytes.is_empty() {
-                        self.push_output_chunk(&bytes);
-                    } else {
-                        let ui = self.ui_events.read(1).await?;
-                        if ui.is_empty() {
-                            bail!("app event stream closed");
-                        }
-                        self.ui_buf.extend_from_slice(&ui);
-                    }
+            match self.rx.recv().await {
+                Some(msg) => self.ingest_stream_msg(msg)?,
+                None => bail!("app event stream closed"),
+            }
+            if self.output_closed && self.ui_closed && self.ui_buf.is_empty() {
+                self.process_buffered().await?;
+                if let Some(event) = self.queued.pop_front() {
+                    return Ok(event);
                 }
-                chunk = self.actions.read(4096) => {
-                    self.action_buf.extend(chunk?);
-                }
-                chunk = self.requests.read(4096) => {
-                    self.request_buf.extend(chunk?);
-                }
-                chunk = self.ui_events.read(4096) => {
-                    self.ui_buf.extend(chunk?);
-                }
+                bail!("app event stream closed");
             }
         }
+    }
+
+    fn ingest_stream_msg(&mut self, msg: StreamMsg) -> Result<()> {
+        match msg {
+            StreamMsg::Output(bytes) => {
+                self.output_bytes_received += bytes.len() as u64;
+                self.push_output_chunk(&bytes);
+            }
+            StreamMsg::Actions(bytes) => self.action_buf.extend_from_slice(&bytes),
+            StreamMsg::Requests(bytes) => self.request_buf.extend_from_slice(&bytes),
+            StreamMsg::UiEvents(bytes) => self.ui_buf.extend_from_slice(&bytes),
+            StreamMsg::OutputClosed => self.output_closed = true,
+            StreamMsg::UiClosed => self.ui_closed = true,
+            StreamMsg::Err(message) => bail!("app event stream error: {message}"),
+        }
+        Ok(())
     }
 
     fn push_output_chunk(&mut self, bytes: &[u8]) {
@@ -425,11 +504,14 @@ impl AppEventStream {
         let Ok(stat) = self.client.stat(&output_path).await else {
             return;
         };
-        while self.output.offset() < stat.length {
-            let remaining = (stat.length - self.output.offset()).min(64 * 1024) as u32;
-            match self.output.read(remaining).await {
-                Ok(bytes) if !bytes.is_empty() => self.push_output_chunk(&bytes),
-                _ => break,
+        while self.output_bytes_received < stat.length && !self.output_closed {
+            match self.rx.recv().await {
+                Some(msg) => {
+                    if self.ingest_stream_msg(msg).is_err() {
+                        break;
+                    }
+                }
+                None => break,
             }
         }
     }
