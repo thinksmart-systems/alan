@@ -359,3 +359,30 @@ harness with three attached boots and reused PIDs resolved the selected
 recording only in its project. A second matching owner or a stale
 observation disabled that match. The harness covers selection logic.
 The CLI exercise covers the aP projections independently.
+
+### Continuing kept work after a Host restart
+
+On macOS arm64, a desktop aP client created a background researcher in an
+isolated bound project. A local scripted provider requested input, then
+returned a distinctive review note. Answer the request, keep the completed
+one-off as Design review, shut down the Host and start a fresh Host without
+Root recovery in the same project. Its Ledger retained the work and its
+live and recent dispatch lists were empty.
+
+An incorrect revision submitted to `/mnt/work/resume` produced a failed
+Root input with unchanged work and no generation. Two submissions of the
+same valid request ID produced one new child dispatch. The provider saw
+the original review note and the follow-up in the same request. The
+persistent stream returned to idle with the same name, scope, title and
+read-only mode and a new checkpoint. Submitting the former revision under
+another request ID then failed without another model call. Both Hosts
+exited zero. This exercises cooperating local writers and a scripted
+provider, with no external publication or writable workspace.
+
+On 2026-12-14 repeat with the bound directory mounted at both launches.
+Replace the contents of `marker.txt` after shutdown. The resumed child
+used `read_file` with a relative path and returned the second marker
+from `/mnt/project-request-1/marker.txt` alongside the prior transcript.
+Duplicate submission still yielded one new dispatch. The service test
+also alters checkpoint bytes before promotion, verifies refusal and an
+unchanged Ledger, then restores the exact bytes before the valid request.
