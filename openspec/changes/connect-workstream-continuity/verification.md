@@ -415,9 +415,55 @@ It checked the catalog and provider messages independently of the UI.
   named “Alternative” with a link to the original.
 - Both applications exited cleanly and the managed Hosts stopped.
 
-The standalone GUI passed 154 library tests, the live_smoke example
+After the SDK 0.13 update both runs passed again. The standalone GUI
+passed 156 library tests, the live_smoke example
 test, Clippy and nsh check. The harness rejected a changed checkpoint
 and disambiguated identical names across boots. The existing Tape and
 Composer tests also covered the explicit command marker, draft isolation,
 stale focus and matching rollback receipts. These runs do not establish
 remote delivery, recovery after a missed owner event or visual fidelity.
+
+### Closure checks on macOS arm64, 2026-12-14
+
+The following exercise used the existing Machine journal, project file owner
+and explicit human reconciliation. No additional delivery queue is needed.
+
+1. Bind a temporary project. Submit a Root task to write one review request
+   to `review.txt` for revision A, accept only approval for that revision,
+   and wait. Limit the task to one write, no retry and no publication.
+   Use a loopback model to request `write_file` and `request_user_input`.
+   The journal contained the task and target before the effect. Check the
+   same effect ID in the initial unknown record and the applied receipt.
+   The Machine flushes the first record before the file operation.
+2. Attach Alan Dev to that Host. Choose Del, check the tile is gone and
+   exit the attached client. The Host remained paused on the original
+   submission (379b71c6) with two provider requests before and after close.
+3. Stop the Host, replace the file with revision B and restart with
+   `host serve --resume`. The boot changed. The journal retained the earlier
+   request and effect (ef-5e329e93). The new invocation was idle and had
+   made no further provider call. An old interaction ID is not authority.
+4. Explicitly submit the owner's late answer for A only. Read the file.
+   An attempted conditional edit of the exact original text failed with
+   exit code 1. A second read returned B, still awaiting review. The turn
+   completed, but the file owner did not confirm A on B. There was just
+   one original write identity. Both Hosts exited zero.
+
+The loopback model chose the calls. The real file owner enforced the
+precondition. This exercises a local delivery and manual restart path.
+It neither publishes remotely nor starts a background review watcher.
+
+The engine library filters `workstream_handoff completed_or_legacy_recovery
+durable_pending_input_recovery tool_effect_lifecycle` passed 16 tests.
+The mounted RouteFS fixture exercised Root resolution for two sibling
+streams, the return receipt, audit log, two-hop limit, dead letters and
+target-owned grants. It checks the coordinator API, without claiming
+automatic routing of arbitrary child text. An interrupted journal with
+an unknown outcome retained the warning and spawned no repeated action.
+A later acknowledged result superseded the unknown record.
+
+For command recovery, pair the GUI Tape/draft checks above with two
+fresh CLI Hosts. Submit `!pwd`, restart with the selected history, confirm
+an empty input queue and event stream, then explicitly submit `!pwd -P`.
+The submissions had distinct IDs (2decf63b and 78c7015c). Neither invoked
+the model. The scoped rollback and file checks are also recorded in
+[workbench verification](../archive/2026-12-13-refine-alan-gui-workbench-ux/verification.md).
