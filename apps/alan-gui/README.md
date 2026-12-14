@@ -13,7 +13,7 @@ The Rust NSH 0.9 desktop displays multiple Alan instances on one horizontally sc
 | **Namespace** | Browse the file tree and preview bounded file contents. Session history filters the current project's catalog by goal, date, status or ID. Select a result and confirm to continue in a new instance. |
 | **Needs You bar** (`⌘J`) | Appears only while a decision is blocking: cycle, `Approve` / `Deny`, `Inspect`, `Jump ↗`. |
 | **Stage** | `Chat` (narrative, collapsed read summaries, subagent rows, Handoff Receipts after user-initiated work), `Tape` (`⌘T`, checkpoints and rollback), `Changes` (`⌘D`). |
-| **Composer** | `↩` send, `⇧↩` newline; while running `↩` queues, `⌘↩` steers, `Esc` stops. Footer: `Mount` (`⌘⇧M`, RO by default, `Tab` toggles RW), trust posture (editable before a session starts), live `ctx % · tokens · cost`. |
+| **Composer** | `↩` send, `⇧↩` newline; while running `↩` queues, `⌘↩` steers, `Esc` stops. Footer: `Mount` (`⌘⇧M`, RO by default, click the mount badge to toggle RW), trust posture (editable before a session starts), live `ctx % · tokens · cost`. |
 | **Inspector** (`⌘I`) | `Context` (host mounts, explicit Finder mount, memory, inbox), `Usage` (tokens, cost, context window, budget limits, model connections). Browse files in Namespace. |
 
 Confirmations answer `{"choice":"<option>"}`; single-question forms answer `{"<id>": <value>}`; free-text yields answer plain text.

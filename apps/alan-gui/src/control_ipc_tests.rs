@@ -297,6 +297,21 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
             limit: Some(0),
             ..Default::default()
         });
+        for retired in [
+            "alan.rack.project",
+            "alan.rack.bay_open",
+            "alan.rack.agent_focus",
+            "alan.stage.home",
+            "alan.home.activity_table",
+            "alan.inspector.fs_path",
+            "alan.viewport.bay_open",
+        ] {
+            assert!(
+                !full_snap
+                    .iter()
+                    .any(|c| c.state.get("id") == Some(&json!(retired)))
+            );
+        }
         let yield_approve_ref = full_snap
             .iter()
             .find(|c| {

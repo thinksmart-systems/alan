@@ -1298,10 +1298,17 @@ fn yield_bar(store: Store) -> View {
             let prev_btn = bound_btn(&yield_prev_parts, "‹", Tone::Quiet, |s| s.prev_yield());
             let next_btn = bound_btn(&yield_next_parts, "›", Tone::Quiet, |s| s.next_yield());
             let inspect_label = move || {
-                if store.yield_inspect_open.get() { "Hide" } else { "Inspect" }
+                if store.yield_inspect_open.get() {
+                    "Hide"
+                } else {
+                    "Inspect"
+                }
             };
             let inspect_btn = if let Some(d) = &yield_inspect_parts {
-                d.bind_trigger(button_sized_view(inspect_label, Tone::Plain, BtnSize::Xs), "Inspect Yield")
+                d.bind_trigger(
+                    button_sized_view(inspect_label, Tone::Plain, BtnSize::Xs),
+                    "Inspect Yield",
+                )
             } else {
                 button_sized(inspect_label, Tone::Plain, BtnSize::Xs, move || {
                     store.yield_inspect_open.update(|v| *v = !*v);
@@ -1379,23 +1386,40 @@ fn yield_bar(store: Store) -> View {
                         let yield_approve_parts = yield_approve_parts.clone();
                         let yield_deny_parts = yield_deny_parts.clone();
                         move || {
-                            let decision_btn = |parts: &Option<ButtonParts>,
-                                                label: &'static str,
-                                                tone: Tone,
-                                                want_reject: bool,
-                                                fallback: &'static str| {
-                                if let Some(p) = parts {
-                                    p.bind_trigger(button_sized_view(label, tone, BtnSize::Xs))
-                                } else {
-                                    button_sized(label, tone, BtnSize::Xs, move || {
-                                        respond_current_yield_choice(store, want_reject, fallback);
-                                    })
-                                }
-                            };
+                            let decision_btn =
+                                |parts: &Option<ButtonParts>,
+                                 label: &'static str,
+                                 tone: Tone,
+                                 want_reject: bool,
+                                 fallback: &'static str| {
+                                    if let Some(p) = parts {
+                                        p.bind_trigger(button_sized_view(label, tone, BtnSize::Xs))
+                                    } else {
+                                        button_sized(label, tone, BtnSize::Xs, move || {
+                                            respond_current_yield_choice(
+                                                store,
+                                                want_reject,
+                                                fallback,
+                                            );
+                                        })
+                                    }
+                                };
                             row()
                                 .gap(px(4.0))
-                                .child(decision_btn(&yield_approve_parts, "Approve", Tone::Primary, false, "approve"))
-                                .child(decision_btn(&yield_deny_parts, "Deny", Tone::Danger, true, "reject"))
+                                .child(decision_btn(
+                                    &yield_approve_parts,
+                                    "Approve",
+                                    Tone::Primary,
+                                    false,
+                                    "approve",
+                                ))
+                                .child(decision_btn(
+                                    &yield_deny_parts,
+                                    "Deny",
+                                    Tone::Danger,
+                                    true,
+                                    "reject",
+                                ))
                         }
                     },
                 ))
