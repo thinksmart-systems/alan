@@ -34,7 +34,7 @@ mod tape_view;
 pub mod work;
 pub mod worker;
 
-use agent_bridge::{base_state, ids, record_parts_handle};
+use agent_bridge::{base_state, ids};
 use components::*;
 use host_runner::{LaunchMode, Posture};
 use model::{Activity, RequestKind, is_reject, option_label};
@@ -863,7 +863,7 @@ fn current_status_word(store: Store) -> String {
 }
 
 pub(crate) fn register_yield_and_topbar_controls(store: Store) {
-    let yield_inspect = use_disclosure_parts(
+    let _ = use_disclosure_parts(
         DisclosurePartsConfig::new(
             ids::YIELD_INSPECT_OPEN,
             "Yield Inspect",
@@ -882,7 +882,6 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
                 .section("Yield"),
         ]),
     );
-    record_parts_handle(yield_inspect.handle());
     if let Some(layers) = use_layer_stack() {
         layers.register_layer(
             "alan.yield.inspect_open",
@@ -895,7 +894,7 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
     use_revealed_scope_unit(
         move || store.yield_inspect_open.get(),
         move || {
-            let detail = use_status_parts(
+            let _ = use_status_parts(
                 StatusPartsConfig::new(
                     ids::YIELD_INSPECT_DETAIL,
                     "Yield Inspect Detail",
@@ -924,11 +923,10 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
                 .section("Yield")
                 .reveal_by(ids::YIELD_INSPECT_OPEN, true),
             );
-            record_parts_handle(detail.handle());
         },
     );
 
-    let yield_current = use_status_parts(
+    let _ = use_status_parts(
         StatusPartsConfig::new(ids::YIELD_CURRENT, "Active Yield Summary", move || {
             untracked(|| {
                 let mut map = base_state(ids::YIELD_CURRENT);
@@ -976,27 +974,24 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
             })
         }),
     );
-    record_parts_handle(yield_current.handle());
 
-    let yield_next = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::new(ids::YIELD_NEXT, "Next Yield", move || {
             store.next_yield();
             Ok(())
         })
         .section("Yield"),
     );
-    record_parts_handle(yield_next.handle());
 
-    let yield_prev = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::new(ids::YIELD_PREV, "Previous Yield", move || {
             store.prev_yield();
             Ok(())
         })
         .section("Yield"),
     );
-    record_parts_handle(yield_prev.handle());
 
-    let yield_jump = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::with_args(ids::YIELD_JUMP, "Jump to Yield", move |_, _| {
             let Some((_, _, att)) = untracked(|| store.current_yield()) else {
                 return ActionOutcome::Error("no active yield request".into());
@@ -1012,9 +1007,8 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
             Ok(())
         }),
     );
-    record_parts_handle(yield_jump.handle());
 
-    let yield_answer_draft = use_input_parts(
+    let _ = use_input_parts(
         InputPartsConfig::new(
             ids::YIELD_ANSWER_DRAFT,
             "Yield Answer Draft",
@@ -1030,9 +1024,8 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
             Ok(())
         }),
     );
-    record_parts_handle(yield_answer_draft.handle());
 
-    let yield_approve = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::with_args(ids::YIELD_APPROVE, "Approve Yield", move |_, args| {
             let pending = untracked(|| store.attention());
             let (att, choice_override) = match resolve_confirmed_yield_target(&pending, args) {
@@ -1062,9 +1055,8 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
             Ok(())
         }),
     );
-    record_parts_handle(yield_approve.handle());
 
-    let yield_deny = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::with_args(ids::YIELD_DENY, "Deny Yield", move |_, args| {
             let pending = untracked(|| store.attention());
             let (att, choice_override) = match resolve_confirmed_yield_target(&pending, args) {
@@ -1094,9 +1086,8 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
             Ok(())
         }),
     );
-    record_parts_handle(yield_deny.handle());
 
-    let yield_answer = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::with_args(ids::YIELD_ANSWER, "Submit Yield Answer", move |_, args| {
             let pending = untracked(|| store.attention());
             let (att, answer_override) = match resolve_confirmed_yield_target(&pending, args) {
@@ -1123,9 +1114,8 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
             Ok(())
         }),
     );
-    record_parts_handle(yield_answer.handle());
 
-    let topbar_status = use_status_parts(
+    let _ = use_status_parts(
         StatusPartsConfig::new(ids::TOPBAR_STATUS, "Session Status", move || {
             untracked(|| {
                 let mut map = base_state(ids::TOPBAR_STATUS);
@@ -1136,18 +1126,16 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
         .section("Stage")
         .text_fn(move || vec![untracked(|| current_status_word(store))]),
     );
-    record_parts_handle(topbar_status.handle());
 
-    let home = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::new(ids::STAGE_HOME, "Activity", move || {
             store.go_home();
             Ok(())
         })
         .section("Stage"),
     );
-    record_parts_handle(home.handle());
 
-    let stage_tab = use_tabs_parts(
+    let _ = use_tabs_parts(
         TabsPartsConfig::from_choice(ids::STAGE_TAB, "Stage Tab", store.stage_tab, move |next| {
             store.stage_tab.set(next);
             Ok(())
@@ -1155,7 +1143,6 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
         .section("Stage")
         .off_page_for("tape", tape_view::tape_filter_off_page()),
     );
-    record_parts_handle(stage_tab.handle());
 }
 
 pub(crate) fn resolve_confirmed_yield_target<'a, 'b>(
@@ -1201,16 +1188,11 @@ pub(crate) fn resolve_confirmed_yield_target<'a, 'b>(
 }
 
 pub(crate) fn register_open_prompt_control(store: Store) {
-    effect(move || {
-        store
-            .open_prompt_open
-            .set(store.open_prompt.with(|opt| opt.is_some()));
-    });
-    let dialog = use_dialog_parts(
+    let _ = use_dialog_parts(
         DialogPartsConfig::new(
             ids::OPEN_PROMPT_DIALOG,
             "Open Project Sheet",
-            store.open_prompt_open,
+            move || store.open_prompt.try_get().is_some_and(|opt| opt.is_some()),
             move |open| {
                 if !open {
                     store.close_open_prompt();
@@ -1219,11 +1201,10 @@ pub(crate) fn register_open_prompt_control(store: Store) {
         )
         .section("Sidebar"),
     );
-    record_parts_handle(dialog.handle());
 }
 
 pub(crate) fn register_confirm_quit_control(store: Store) {
-    let dialog = use_dialog_parts(
+    let _ = use_dialog_parts(
         DialogPartsConfig::new(
             ids::CONFIRM_QUIT,
             "Quit Confirmation",
@@ -1236,7 +1217,6 @@ pub(crate) fn register_confirm_quit_control(store: Store) {
         )
         .section("App"),
     );
-    record_parts_handle(dialog.handle());
 }
 
 fn shortcuts(store: Store) {

@@ -11,18 +11,16 @@ use nsh_ui_sdk::AgentChoice;
 
 use crate::state::{DrawerTab, StageTab, Store};
 
-use super::{base_state, emit_change_if_diff, ids, record_control_handle};
+use super::{base_state, emit_change_if_diff, ids};
 
 fn register_bridge_control(
     registry: &AgentRegistry,
     section: &str,
     descriptor: ComponentDescriptor,
 ) -> AgentControlHandle {
-    let handle = with_agent_scope(AgentScope::section(section), || {
+    with_agent_scope(AgentScope::section(section), || {
         register_control_in(registry, descriptor)
-    });
-    record_control_handle(&handle);
-    handle
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

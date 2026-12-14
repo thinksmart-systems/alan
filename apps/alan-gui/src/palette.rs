@@ -13,7 +13,7 @@ use nsh_ui_sdk::{
     use_combobox_parts, use_dialog_parts, use_part, use_revealed_scope_unit,
 };
 
-use crate::agent_bridge::{ids, record_parts_handle};
+use crate::agent_bridge::ids;
 use crate::components::*;
 use crate::state::{DrawerTab, StageTab, Store, ThemeMode};
 use crate::tactile;
@@ -32,7 +32,7 @@ pub(crate) fn register_palette_controls(store: Store) {
             store.choosing_boot.set(None);
         }
     });
-    let palette_open = use_dialog_parts(
+    let _ = use_dialog_parts(
         DialogPartsConfig::new(
             ids::PALETTE_OPEN,
             "Command Palette",
@@ -56,12 +56,11 @@ pub(crate) fn register_palette_controls(store: Store) {
                 .actions(["setQuery", "setValue", "select", "clear"]),
         ]),
     );
-    record_parts_handle(palette_open.handle());
 
     use_revealed_scope_unit(
         move || store.palette_open.get(),
         move || {
-            let combo = use_combobox_parts(
+            let _ = use_combobox_parts(
                 ComboboxPartsConfig::new(
                     ids::PALETTE_QUERY,
                     "Command Palette Query",
@@ -120,14 +119,13 @@ pub(crate) fn register_palette_controls(store: Store) {
                 .section("Palette")
                 .reveal_by(ids::PALETTE_OPEN, true),
             );
-            record_parts_handle(combo.handle());
         },
     );
 }
 
 /// Registers Host Mount Picker (`MOUNT_PICKER_OPEN` + revealed `MOUNT_PICKER_QUERY` combobox).
 pub(crate) fn register_mount_picker_controls(store: Store) {
-    let picker_open = use_dialog_parts(
+    let _ = use_dialog_parts(
         DialogPartsConfig::new(
             ids::MOUNT_PICKER_OPEN,
             "Host Mount Picker",
@@ -149,12 +147,11 @@ pub(crate) fn register_mount_picker_controls(store: Store) {
                 .actions(["setQuery", "setValue", "select", "clear"]),
         ]),
     );
-    record_parts_handle(picker_open.handle());
 
     use_revealed_scope_unit(
         move || store.mount_picker_open.get(),
         move || {
-            let combo = use_combobox_parts(
+            let _ = use_combobox_parts(
                 ComboboxPartsConfig::new(
                     ids::MOUNT_PICKER_QUERY,
                     "Host Mount Picker Query",
@@ -205,7 +202,6 @@ pub(crate) fn register_mount_picker_controls(store: Store) {
                 .section("Mounts")
                 .reveal_by(ids::MOUNT_PICKER_OPEN, true),
             );
-            record_parts_handle(combo.handle());
         },
     );
 }
@@ -697,28 +693,30 @@ pub fn render(store: Store) -> View {
             row()
                 .px(px(12.0))
                 .py(px(8.0))
-                .child(
-                    view().flex_1().py(px(4.0)).child(
-                        input()
-                            .text_size(px(crate::components::ts::TITLE))
-                            .placeholder("Open windows, Agents, paths and commands")
-                            .auto_focus(true)
-                            .caret_color(ink::accent())
-                            .value(move || store.palette_query.get())
-                            .on_change(move |v: &str| store.palette_query.set(v.to_string()))
+                .child(view().flex_1().py(px(4.0)).child({
+                    let inp = input()
+                        .text_size(px(crate::components::ts::TITLE))
+                        .placeholder("Open windows, Agents, paths and commands")
+                        .auto_focus(true)
+                        .caret_color(ink::accent())
+                        .value(move || store.palette_query.get())
+                        .on_submit(move |_: &str| {
+                            if let Some(first) = visible().into_iter().next() {
+                                run(store, &first.command);
+                            }
+                        });
+                    if let Some(cb) = &combo {
+                        cb.bind_input(inp)
+                    } else {
+                        inp.on_change(move |v: &str| store.palette_query.set(v.to_string()))
                             .on_key_press(move |key: &str| {
                                 if key == "Escape" {
                                     store.palette_open.set(false);
                                     store.palette_query.set(String::new());
                                 }
                             })
-                            .on_submit(move |_: &str| {
-                                if let Some(first) = visible().into_iter().next() {
-                                    run(store, &first.command);
-                                }
-                            }),
-                    ),
-                )
+                    }
+                }))
                 .child(esc_btn),
         )
         .child(divider_h())
@@ -990,15 +988,23 @@ pub fn render_mount_picker(store: Store) -> View {
                         .border_1()
                         .border_color(ink::line())
                         .bg(ink::well())
-                        .child(
-                            input()
+                        .child({
+                            let inp = input()
                                 .placeholder(
                                     "Filter recent grants or type ~/path… (Enter attaches RO)",
                                 )
                                 .auto_focus(true)
                                 .caret_color(ink::accent())
                                 .value(move || store.mount_picker_query.get())
-                                .on_change(move |v: &str| {
+                                .on_submit(move |_: &str| {
+                                    if let Some(first) = visible().into_iter().next() {
+                                        attach_candidate(first);
+                                    }
+                                });
+                            if let Some(cb) = &combo {
+                                cb.bind_input(inp)
+                            } else {
+                                inp.on_change(move |v: &str| {
                                     store.mount_picker_query.set(v.to_string())
                                 })
                                 .on_key_press(move |key: &str| {
@@ -1006,12 +1012,8 @@ pub fn render_mount_picker(store: Store) -> View {
                                         store.close_mount_picker();
                                     }
                                 })
-                                .on_submit(move |_: &str| {
-                                    if let Some(first) = visible().into_iter().next() {
-                                        attach_candidate(first);
-                                    }
-                                }),
-                        ),
+                            }
+                        }),
                 )
                 .child(esc_btn),
         )

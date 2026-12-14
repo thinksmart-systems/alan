@@ -10,12 +10,13 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::ActionOutcome;
 use nsh_ui_sdk::{
-    ButtonParts, ButtonPartsConfig, InputParts, InputPartsConfig, use_button_parts,
-    use_input_parts, use_part,
+    ButtonParts, ButtonPartsConfig, InputParts, InputPartsConfig, PopoverPartsConfig,
+    SortDirection, TableParts, TablePartsConfig, TableRowMeta, use_button_parts, use_input_parts,
+    use_part, use_popover_parts, use_table_parts,
 };
 use serde_json::Value;
 
-use crate::agent_bridge::{ids, record_parts_handle};
+use crate::agent_bridge::ids;
 use crate::avatar::{self, AvatarRole};
 use crate::cli_bridge::ProjectRecordDto;
 use crate::cli_bridge::WorkstreamDto;
@@ -44,7 +45,7 @@ fn submit_composer_or_slash(store: Store) {
 
 /// Registers Composer, Mount Chip, and Stage Editor semantic controls.
 pub(crate) fn register_canvas_controls(store: Store) {
-    let draft = use_input_parts(
+    let _ = use_input_parts(
         InputPartsConfig::new(
             ids::COMPOSER_DRAFT,
             "Composer Draft",
@@ -60,7 +61,6 @@ pub(crate) fn register_canvas_controls(store: Store) {
             Ok(())
         }),
     );
-    record_parts_handle(draft.handle());
 
     fn non_empty_str_field<'a>(
         obj: &'a serde_json::Map<String, Value>,
@@ -164,7 +164,7 @@ pub(crate) fn register_canvas_controls(store: Store) {
             "Steer active Alan agent with prompt?",
         ),
     ] {
-        let btn = use_button_parts(
+        let _ = use_button_parts(
             ButtonPartsConfig::with_args(id, label, move |_ctx, args| {
                 let (target, prompt_text, mount_specs) = match parse_confirmed_submit_args(args) {
                     Ok(parsed) => parsed,
@@ -187,10 +187,9 @@ pub(crate) fn register_canvas_controls(store: Store) {
                 Ok(())
             }),
         );
-        record_parts_handle(btn.handle());
     }
 
-    let interrupt = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::with_args(ids::COMPOSER_INTERRUPT, "Interrupt Agent", move |_, _| {
             if untracked(|| store.focus.try_get()).flatten().is_none() {
                 return ActionOutcome::Error("no active agent session".into());
@@ -204,9 +203,8 @@ pub(crate) fn register_canvas_controls(store: Store) {
             Ok(())
         }),
     );
-    record_parts_handle(interrupt.handle());
 
-    let continue_q = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::with_args(
             ids::COMPOSER_CONTINUE_QUEUE,
             "Continue Queued Input",
@@ -224,9 +222,8 @@ pub(crate) fn register_canvas_controls(store: Store) {
             Ok(())
         }),
     );
-    record_parts_handle(continue_q.handle());
 
-    let chip_toggle = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::with_args(
             ids::MOUNT_CHIP_TOGGLE,
             "Toggle Mount Access",
@@ -248,9 +245,8 @@ pub(crate) fn register_canvas_controls(store: Store) {
         .confirm("Change host mount access mode (RO/RW)?")
         .on_ui_press(|| Ok(())),
     );
-    record_parts_handle(chip_toggle.handle());
 
-    let chip_remove = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::with_args(
             ids::MOUNT_CHIP_REMOVE,
             "Remove Mount Chip",
@@ -272,16 +268,14 @@ pub(crate) fn register_canvas_controls(store: Store) {
         .confirm("Remove host mount chip from composer?")
         .on_ui_press(|| Ok(())),
     );
-    record_parts_handle(chip_remove.handle());
 
-    let open_editor = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::new(ids::STAGE_OPEN_EDITOR, "Open in Editor", move || {
             store.open_in_editor();
             Ok(())
         })
         .section("Stage"),
     );
-    record_parts_handle(open_editor.handle());
 }
 
 pub fn render(store: Store) -> View {
@@ -476,89 +470,198 @@ const COL_NEEDS: f32 = 76.0;
 const COL_TOKENS: f32 = 72.0;
 const COL_COST: f32 = 64.0;
 
-fn activity_header() -> View {
+fn activity_row_id(target: &ActivityTarget) -> String {
+    match target {
+        ActivityTarget::Project(pk) => format!("project:{pk}"),
+        ActivityTarget::Instance(k) => format!("instance:{k}"),
+    }
+}
+
+fn sort_activity_rows(
+    mut rows: Vec<ActivityRow>,
+    sort: Option<(&str, SortDirection)>,
+) -> Vec<ActivityRow> {
+    let Some((col, dir)) = sort else {
+        return rows;
+    };
+    rows.sort_by(|a, b| {
+        let ord = match col {
+            "project" => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase()),
+            "status" => a.status.cmp(b.status),
+            "activity" => a
+                .activity
+                .to_ascii_lowercase()
+                .cmp(&b.activity.to_ascii_lowercase()),
+            "needs_you" => a.needs_you.cmp(&b.needs_you),
+            "tokens" => a.tokens.unwrap_or(0).cmp(&b.tokens.unwrap_or(0)),
+            "cost" => a.cost.unwrap_or(0.0).total_cmp(&b.cost.unwrap_or(0.0)),
+            _ => std::cmp::Ordering::Equal,
+        };
+        let ord = ord.then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        });
+        match dir {
+            SortDirection::Asc => ord,
+            SortDirection::Desc => ord.reverse(),
+        }
+    });
+    rows
+}
+
+fn activity_header(table_parts: &TableParts) -> View {
     row()
         .px(px(16.0))
         .h(px(32.0))
         .gap(px(12.0))
-        .child(caption("Project").flex_1().min_w(px(160.0)))
-        .child(caption("Status").w(px(COL_STATUS)))
-        .child(caption("Activity").flex_1())
-        .child(caption("Needs you").w(px(COL_NEEDS)))
-        .child(caption("Tokens").w(px(COL_TOKENS)))
-        .child(caption("Cost").w(px(COL_COST)))
+        .child(
+            table_parts.bind_column_header(
+                view()
+                    .flex_1()
+                    .min_w(px(160.0))
+                    .cursor_pointer()
+                    .child(caption("Project")),
+                "project",
+                "Project",
+            ),
+        )
+        .child(
+            table_parts.bind_column_header(
+                view()
+                    .w(px(COL_STATUS))
+                    .cursor_pointer()
+                    .child(caption("Status")),
+                "status",
+                "Status",
+            ),
+        )
+        .child(table_parts.bind_column_header(
+            view().flex_1().cursor_pointer().child(caption("Activity")),
+            "activity",
+            "Activity",
+        ))
+        .child(
+            table_parts.bind_column_header(
+                view()
+                    .w(px(COL_NEEDS))
+                    .cursor_pointer()
+                    .child(caption("Needs you")),
+                "needs_you",
+                "Needs you",
+            ),
+        )
+        .child(
+            table_parts.bind_column_header(
+                view()
+                    .w(px(COL_TOKENS))
+                    .cursor_pointer()
+                    .child(caption("Tokens")),
+                "tokens",
+                "Tokens",
+            ),
+        )
+        .child(
+            table_parts.bind_column_header(
+                view()
+                    .w(px(COL_COST))
+                    .cursor_pointer()
+                    .child(caption("Cost")),
+                "cost",
+                "Cost",
+            ),
+        )
 }
 
-fn activity_row_view(store: Store, item: ReadSignal<ActivityRow>) -> View {
-    let target = item.get().target.clone();
-    row()
+fn activity_row_view(
+    store: Store,
+    table_parts: &TableParts,
+    item: ReadSignal<ActivityRow>,
+) -> View {
+    let initial = item.get_untracked();
+    let target = initial.target.clone();
+    let row_id = activity_row_id(&target);
+    let row_label = initial.name.clone();
+    let row_id_press = row_id.clone();
+    let table_press = table_parts.clone();
+
+    let row_el = row()
         .px(px(16.0))
         .min_h(px(48.0))
         .py(px(8.0))
         .gap(px(12.0))
         .cursor_pointer()
         .hover(|s| s.bg(ink::hover()))
-        .on_press(move || match &target {
-            ActivityTarget::Project(pk) => store.select_project(pk),
-            ActivityTarget::Instance(k) => store.select_instance(k),
-        })
         .child(
-            column()
-                .gap(px(2.0))
-                .flex_1()
-                .min_w(px(160.0))
-                .child(
-                    row()
-                        .gap(px(8.0))
-                        .child(status_dot(8.0, move || status_led(item.get().status)))
-                        .child(
-                            body(move || item.get().name)
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate(),
-                        ),
-                )
-                .child(path(move || item.get().detail).truncate().pl(px(16.0))),
+            table_parts.bind_cell(
+                column()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w(px(160.0))
+                    .child(
+                        row()
+                            .gap(px(8.0))
+                            .child(status_dot(8.0, move || status_led(item.get().status)))
+                            .child(
+                                body(move || item.get().name)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(path(move || item.get().detail).truncate().pl(px(16.0))),
+            ),
         )
-        .child(
-            small(move || item.get().status.to_string())
-                .text_color(move || {
-                    let st = item.get().status;
-                    if st == "idle" {
-                        ink::muted()
-                    } else {
-                        status_led(st)
-                    }
-                })
-                .w(px(COL_STATUS)),
-        )
-        .child(
-            small(move || item.get().activity)
-                .truncate()
-                .flex_1()
-                .min_w(px(0.0)),
-        )
-        .child(view().w(px(COL_NEEDS)).child(when(
-            move || item.get().needs_you > 0,
-            move || badge(move || item.get().needs_you.to_string()),
+        .child(table_parts.bind_cell(view().w(px(COL_STATUS)).child(
+            small(move || item.get().status.to_string()).text_color(move || {
+                let st = item.get().status;
+                if st == "idle" {
+                    ink::muted()
+                } else {
+                    status_led(st)
+                }
+            }),
         )))
         .child(
-            mono_small(move || {
+            table_parts.bind_cell(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(small(move || item.get().activity).truncate()),
+            ),
+        )
+        .child(table_parts.bind_cell(view().w(px(COL_NEEDS)).child(when(
+            move || item.get().needs_you > 0,
+            move || badge(move || item.get().needs_you.to_string()),
+        ))))
+        .child(
+            table_parts.bind_cell(view().w(px(COL_TOKENS)).child(mono_small(move || {
                 item.get()
                     .tokens
                     .map(compact_tokens)
                     .unwrap_or_else(|| "—".into())
-            })
-            .w(px(COL_TOKENS)),
+            }))),
         )
         .child(
-            mono_small(move || {
+            table_parts.bind_cell(view().w(px(COL_COST)).child(mono_small(move || {
                 item.get()
                     .cost
                     .map(compact_cost)
                     .unwrap_or_else(|| "—".into())
-            })
-            .w(px(COL_COST)),
-        )
+            }))),
+        );
+
+    table_parts
+        .bind_row(row_el, row_id, row_label)
+        .on_press(move || {
+            let _ = table_press.select_row(&row_id_press);
+            match &target {
+                ActivityTarget::Project(pk) => store.select_project(pk),
+                ActivityTarget::Instance(k) => store.select_instance(k),
+            }
+        })
 }
 
 fn activity_summary(rows: &[ActivityRow]) -> String {
@@ -629,6 +732,29 @@ fn activity_home(store: Store) -> View {
     let is_empty =
         move || store.projects.with(Vec::is_empty) && store.instances.with(Vec::is_empty);
     let table = move || {
+        let sort_state: Signal<Option<(String, SortDirection)>> = signal(None);
+        let sorted_rows = move || {
+            let sort = sort_state.get();
+            sort_activity_rows(
+                activity_rows(store),
+                sort.as_ref().map(|(col, dir)| (col.as_str(), *dir)),
+            )
+        };
+        let table_parts = use_table_parts(
+            TablePartsConfig::new(ids::HOME_ACTIVITY_TABLE, "Activity Workspaces", Vec::new())
+                .rows_fn(move || {
+                    untracked(sorted_rows)
+                        .into_iter()
+                        .map(|r| TableRowMeta::new(activity_row_id(&r.target), r.name))
+                        .collect()
+                })
+                .on_sort(move |col, dir| {
+                    let next = col.zip(dir).map(|(c, d)| (c.to_string(), d));
+                    let _ = sort_state.try_set(next);
+                })
+                .section("Home"),
+        );
+        let row_table_parts = table_parts.clone();
         column()
             .gap(px(16.0))
             .py(px(32.0))
@@ -666,20 +792,22 @@ fn activity_home(store: Store) -> View {
                     )),
             )
             .child(
-                card()
-                    .overflow_hidden()
-                    .child(activity_header())
-                    .child(divider_h())
-                    .child(each(
-                        move || activity_rows(store),
-                        |r: &ActivityRow| format!("{:?}", r.target),
-                        move |item, idx| {
-                            column()
-                                .gap(px(0.0))
-                                .child(when(move || idx.get() > 0, divider_h))
-                                .child(activity_row_view(store, item))
-                        },
-                    )),
+                table_parts.bind_root(
+                    card()
+                        .overflow_hidden()
+                        .child(activity_header(&table_parts))
+                        .child(divider_h())
+                        .child(table_parts.bind_row_group(column().gap(px(0.0)).child(each(
+                            sorted_rows,
+                            |r: &ActivityRow| activity_row_id(&r.target),
+                            move |item, idx| {
+                                column()
+                                    .gap(px(0.0))
+                                    .child(when(move || idx.get() > 0, divider_h))
+                                    .child(activity_row_view(store, &row_table_parts, item))
+                            },
+                        )))),
+                ),
             )
             .child(when(
                 move || !store.candidates.with(Vec::is_empty),
@@ -2397,6 +2525,15 @@ fn composer(store: Store) -> View {
     let active_chip_path = signal::<Option<PathBuf>>(None);
     let last_target_key = signal::<Option<String>>(None);
     let posture_open = signal(false);
+    let posture_popover_parts = use_popover_parts(
+        PopoverPartsConfig::from_signal(
+            ids::COMPOSER_POSTURE_POPOVER,
+            "Trust Posture",
+            posture_open,
+        )
+        .section("Composer")
+        .disabled_fn(move || untracked(|| store.focused()).is_some()),
+    );
 
     effect(move || {
         let cur_key = store
@@ -2572,6 +2709,7 @@ fn composer(store: Store) -> View {
         },
     );
 
+    let posture_popover_content = posture_popover_parts.clone();
     let posture_popover = when(
         move || posture_open.get() && store.focused().is_none(),
         move || {
@@ -2591,6 +2729,7 @@ fn composer(store: Store) -> View {
                 (Posture::Smart, "Lets a reviewer approve routine effects"),
                 (Posture::Trusted, "Runs without approval prompts"),
             ] {
+                let close_popover = posture_popover_content.clone();
                 menu = menu.child(
                     popover_row(format!("{} — {summary}", posture.label()))
                         .bg(move || {
@@ -2603,11 +2742,11 @@ fn composer(store: Store) -> View {
                         .on_press(move || {
                             store.default_posture.set(posture);
                             store.persist_prefs();
-                            posture_open.set(false);
+                            let _ = close_popover.close();
                         }),
                 );
             }
-            menu
+            posture_popover_content.bind_content(menu)
         },
     );
 
@@ -2641,17 +2780,17 @@ fn composer(store: Store) -> View {
         }
     };
 
+    let posture_trigger_parts = posture_popover_parts.clone();
     let posture_control = move || {
         if let Some(i) = store.focused() {
             let label = active_posture_label(&i.posture, i.is_tty());
             tag(label)
         } else {
-            button_sized(
+            posture_trigger_parts.bind_trigger(button_sized_view(
                 move || format!("{} ▾", store.default_posture.get().label()),
                 Tone::Quiet,
                 BtnSize::Xs,
-                move || posture_open.update(|o| *o = !*o),
-            )
+            ))
         }
     };
 
@@ -3357,5 +3496,142 @@ mod tests {
         assert_eq!(multi[0].status, "unknown");
         assert_eq!(multi[1].target, ActivityTarget::Instance("boot-1".into()));
         assert_eq!(multi[1].status, "disconnected");
+    }
+
+    #[test]
+    fn activity_home_registers_table_parts_with_sort_and_selection() {
+        use crate::cli_bridge::ProjectCountsDto;
+        use nsh_ui_sdk::AgentCoreHarness;
+        use nsh_ui_sdk::nsh_ui_agent::{ActOptions, AgentStep};
+        use serde_json::json;
+
+        let tmp = std::env::temp_dir();
+        let (mut harness, _store) = AgentCoreHarness::mount_with(move || {
+            let store = Store::new();
+            store.projects.set(vec![
+                ProjectRecordDto {
+                    project_key: "p_beta".into(),
+                    canonical_root_path: tmp.join("beta-proj"),
+                    grant_ref: None,
+                    counts: ProjectCountsDto::default(),
+                    active_non_archived: 0,
+                    unread_inbox_count: 0,
+                    streams: Vec::new(),
+                },
+                ProjectRecordDto {
+                    project_key: "p_alpha".into(),
+                    canonical_root_path: tmp.join("alpha-proj"),
+                    grant_ref: None,
+                    counts: ProjectCountsDto::default(),
+                    active_non_archived: 0,
+                    unread_inbox_count: 0,
+                    streams: Vec::new(),
+                },
+            ]);
+            let v = activity_home(store);
+            (v, store)
+        });
+
+        harness.with_agent(|registry| {
+            let table = use_part::<TableParts>(ids::HOME_ACTIVITY_TABLE)
+                .expect("activity home should register TableParts");
+            assert_eq!(table.sort_by(), None);
+
+            let res = registry.act_batch(
+                &[
+                    AgentStep::new(ids::HOME_ACTIVITY_TABLE, "sort")
+                        .with_arg(json!("project"))
+                        .with_arg(json!("asc")),
+                    AgentStep::new(ids::HOME_ACTIVITY_TABLE, "selectRow")
+                        .with_arg(json!("project:p_alpha")),
+                ],
+                ActOptions::default(),
+            );
+            assert!(res.ok, "table sort/selectRow failed: {:?}", res.results);
+            assert_eq!(table.sort_by().as_deref(), Some("project"));
+            assert_eq!(table.selected_rows(), vec!["project:p_alpha".to_string()]);
+
+            // Verify table items reflect the sorted order (alpha before beta).
+            let snap = registry.snapshot(&nsh_ui_sdk::nsh_ui_agent::AgentSnapshotOptions {
+                include_off_page: Some(true),
+                limit: Some(0),
+                ..Default::default()
+            });
+            let table_comp = snap
+                .iter()
+                .find(|c| {
+                    registry.control_id_by_ref(&c.r#ref).as_deref()
+                        == Some(ids::HOME_ACTIVITY_TABLE)
+                })
+                .expect("table component present");
+            let asc_order: Vec<&str> = table_comp
+                .items
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|i| i.value.as_str())
+                .collect();
+            assert_eq!(asc_order, vec!["project:p_alpha", "project:p_beta"]);
+
+            let desc_res = registry.act_batch(
+                &[AgentStep::new(ids::HOME_ACTIVITY_TABLE, "sort")
+                    .with_arg(json!("project"))
+                    .with_arg(json!("desc"))],
+                ActOptions::default(),
+            );
+            assert!(
+                desc_res.ok,
+                "table desc sort failed: {:?}",
+                desc_res.results
+            );
+            let snap_desc = registry.snapshot(&nsh_ui_sdk::nsh_ui_agent::AgentSnapshotOptions {
+                include_off_page: Some(true),
+                limit: Some(0),
+                ..Default::default()
+            });
+            let table_comp_desc = snap_desc
+                .iter()
+                .find(|c| {
+                    registry.control_id_by_ref(&c.r#ref).as_deref()
+                        == Some(ids::HOME_ACTIVITY_TABLE)
+                })
+                .expect("table component present after desc sort");
+            let desc_order: Vec<&str> = table_comp_desc
+                .items
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|i| i.value.as_str())
+                .collect();
+            assert_eq!(desc_order, vec!["project:p_beta", "project:p_alpha"]);
+        });
+    }
+
+    #[test]
+    fn composer_posture_popover_uses_popover_parts_toggle_and_close() {
+        use nsh_ui_sdk::nsh_ui_agent::{ActOptions, AgentStep};
+        use nsh_ui_sdk::{AgentCoreHarness, PopoverParts};
+
+        let (mut harness, _store) = AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            let v = dock(store);
+            (v, store)
+        });
+
+        harness.with_agent(|registry| {
+            let popover = use_part::<PopoverParts>(ids::COMPOSER_POSTURE_POPOVER)
+                .expect("composer dock should register posture PopoverParts");
+            assert!(!popover.is_open());
+
+            let res = registry.act_batch(
+                &[AgentStep::new(ids::COMPOSER_POSTURE_POPOVER, "open")],
+                ActOptions::default(),
+            );
+            assert!(res.ok, "popover open failed: {:?}", res.results);
+            assert!(popover.is_open());
+
+            popover.close().expect("popover close");
+            assert!(!popover.is_open());
+        });
     }
 }

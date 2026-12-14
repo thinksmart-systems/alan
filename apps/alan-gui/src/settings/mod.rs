@@ -17,7 +17,7 @@ use nsh_ui_sdk::{
 };
 use serde_json::{Value, json};
 
-use crate::agent_bridge::{base_state, ids, record_parts_handle};
+use crate::agent_bridge::{base_state, ids};
 use crate::cli_bridge::{BindingState, PackageEntry};
 use crate::components::*;
 use crate::state::{SettingsTab, Store};
@@ -28,7 +28,7 @@ use crate::tactile;
 /// (`SETTINGS_TAB`, `SETTINGS_LAUNCH_MODE`, `SETTINGS_POSTURE`,
 /// `SETTINGS_MCP_JSON`, `SETTINGS_MCP_ALLOW_NET`, `SETTINGS_MCP`, `SETTINGS_MEMORY_QUERY`).
 pub(crate) fn register_settings_controls(store: Store) {
-    let theme = use_select_parts(
+    let _ = use_select_parts(
         SelectPartsConfig::from_choice(
             ids::SETTINGS_THEME,
             "Appearance",
@@ -40,9 +40,8 @@ pub(crate) fn register_settings_controls(store: Store) {
         )
         .section("Settings"),
     );
-    record_parts_handle(theme.handle());
 
-    let settings_open = use_dialog_parts(
+    let _ = use_dialog_parts(
         DialogPartsConfig::new(
             ids::SETTINGS_OPEN,
             "Settings",
@@ -105,12 +104,11 @@ pub(crate) fn register_settings_controls(store: Store) {
                 .actions(["setQuery", "setValue", "clear"]),
         ]),
     );
-    record_parts_handle(settings_open.handle());
 
     use_revealed_scope_unit(
         move || store.settings_open.get(),
         move || {
-            let tab = use_tabs_parts(
+            let _ = use_tabs_parts(
                 TabsPartsConfig::from_choice(
                     ids::SETTINGS_TAB,
                     "Settings Tab",
@@ -123,9 +121,8 @@ pub(crate) fn register_settings_controls(store: Store) {
                 .section("Settings")
                 .reveal_by(ids::SETTINGS_OPEN, true),
             );
-            record_parts_handle(tab.handle());
 
-            let launch_mode = use_select_parts(
+            let _ = use_select_parts(
                 SelectPartsConfig::from_choice(
                     ids::SETTINGS_LAUNCH_MODE,
                     "Default Launch Mode",
@@ -138,9 +135,8 @@ pub(crate) fn register_settings_controls(store: Store) {
                 .section("Settings")
                 .reveal_by(ids::SETTINGS_OPEN, true),
             );
-            record_parts_handle(launch_mode.handle());
 
-            let posture = use_select_parts(
+            let _ = use_select_parts(
                 SelectPartsConfig::from_choice(
                     ids::SETTINGS_POSTURE,
                     "Default Trust Posture",
@@ -155,9 +151,8 @@ pub(crate) fn register_settings_controls(store: Store) {
                 .reveal_by(ids::SETTINGS_OPEN, true)
                 .confirm("Change default Alan host trust posture?"),
             );
-            record_parts_handle(posture.handle());
 
-            let mcp_json = use_input_parts(
+            let _ = use_input_parts(
                 InputPartsConfig::new(
                     ids::SETTINGS_MCP_JSON,
                     "Quick Add mcp.json",
@@ -175,9 +170,8 @@ pub(crate) fn register_settings_controls(store: Store) {
                     Ok(())
                 }),
             );
-            record_parts_handle(mcp_json.handle());
 
-            let allow_net = use_switch_parts(
+            let _ = use_switch_parts(
                 SwitchPartsConfig::new(
                     ids::SETTINGS_MCP_ALLOW_NET,
                     "Allow Stdio Network",
@@ -190,9 +184,8 @@ pub(crate) fn register_settings_controls(store: Store) {
                 .section("Settings")
                 .reveal_by(ids::SETTINGS_OPEN, true),
             );
-            record_parts_handle(allow_net.handle());
 
-            let mcp_handle = with_agent_scope(
+            let _ = with_agent_scope(
                 AgentScope::section("Settings").reveal_by(ids::SETTINGS_OPEN, true),
                 || {
                     register_control(
@@ -250,9 +243,8 @@ pub(crate) fn register_settings_controls(store: Store) {
                     )
                 },
             );
-            record_parts_handle(mcp_handle.as_ref());
 
-            let memory_query = use_input_parts(
+            let _ = use_input_parts(
                 InputPartsConfig::search(
                     ids::SETTINGS_MEMORY_QUERY,
                     "Memory Search Query",
@@ -269,7 +261,6 @@ pub(crate) fn register_settings_controls(store: Store) {
                     Ok(())
                 }),
             );
-            record_parts_handle(memory_query.handle());
         },
     );
 }
