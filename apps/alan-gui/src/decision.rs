@@ -23,18 +23,18 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
             row().gap(px(6.0)).child(status_dot(8.0, ink::wait)).child(
                 small("Needs you")
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ink::wait()),
+                    .text_color(ink::wait),
             ),
         )
         .child(title(request.title.clone()));
     if let Some(detail) = &request.detail {
-        head = head.child(body(detail.clone()).text_color(ink::muted()));
+        head = head.child(body(detail.clone()).text_color(ink::muted));
     }
     if let Some(q) = &request.question
         && !q.prompt.is_empty()
         && Some(&q.prompt) != request.detail.as_ref()
     {
-        head = head.child(body(q.prompt.clone()).text_color(ink::muted()));
+        head = head.child(body(q.prompt.clone()).text_color(ink::muted));
     }
 
     let reason = request.reason.clone();
@@ -57,14 +57,14 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
             let well = column()
                 .p(px(12.0))
                 .rounded(px(R_SM))
-                .bg(ink::well())
+                .bg(ink::well)
                 .child(tactile::stagger_content(inner, 60.0, 120.0));
             tactile::reveal(well, 0.0, -6.0, None, tactile::EXPAND_MS, true)
         },
     );
 
     let decision_card = card()
-        .border_color(ink::wait())
+        .border_color(ink::wait)
         .p(px(16.0))
         .gap(px(12.0))
         .child(row().items_start().child(head.flex_1()).child(button(
@@ -178,8 +178,8 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
                     .justify_center()
                     .rounded(px(R_SM))
                     .border_1()
-                    .border_color(ink::line_strong())
-                    .bg(ink::card())
+                    .border_color(ink::line_strong)
+                    .bg(ink::card)
                     .child(answer_input),
             )
             .child(button("Answer", Tone::Primary, move || {

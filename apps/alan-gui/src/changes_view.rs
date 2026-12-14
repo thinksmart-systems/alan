@@ -213,7 +213,7 @@ fn empty_changes_card(store: Store) -> View {
         .child(
             row()
                 .gap(px(8.0))
-                .child(view().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(ink::run()))
+                .child(view().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(ink::run))
                 .child(body("No branch diff to display").font_weight(FontWeight::SEMIBOLD)),
         )
         .child(small(
@@ -309,7 +309,7 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
             meta = meta.child(body(summary));
         }
         if let Some(diff_summary) = branch.diff_summary.clone() {
-            meta = meta.child(mono(diff_summary).text_color(ink::muted()));
+            meta = meta.child(mono(diff_summary).text_color(ink::muted));
         }
         if let Some(checks) = branch.checks_summary.clone() {
             let (label, fg, bg, border) = if is_passing_branch_check(&checks) {
@@ -384,8 +384,8 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
                 .p(px(10.0))
                 .rounded(px(crate::components::R_MD))
                 .border_1()
-                .border_color(ink::line())
-                .bg(ink::well())
+                .border_color(ink::line)
+                .bg(ink::well)
                 .child(diff_col),
         );
     }

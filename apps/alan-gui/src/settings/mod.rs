@@ -279,7 +279,7 @@ pub fn render_rail(store: Store) -> View {
             .rounded(px(R_SM))
             .cursor_pointer()
             .hover(|s| s.bg(ink::hover()))
-            .child(text("‹").text_size(px(ts::TITLE)).text_color(ink::muted()))
+            .child(text("‹").text_size(px(ts::TITLE)).text_color(ink::muted))
             .child(body("Back").flex_1())
             .child(kbd("Esc"));
         if let Some(d) = &dialog {
@@ -345,7 +345,7 @@ pub fn render_rail(store: Store) -> View {
         .flex_shrink_0()
         .gap(px(0.0))
         .p(px(8.0))
-        .bg(ink::sidebar())
+        .bg(ink::sidebar)
         .child(back_row)
         .child(nav_groups)
         .child(view().flex_1())
@@ -502,18 +502,18 @@ pub(super) fn setting_row(
 /// Neutral or accent tag (`default`, `configured`, …).
 pub(super) fn pill_tag(label: impl IntoReactive<SharedString>, accent: bool) -> View {
     if accent {
-        tag_toned(label, ink::accent(), ink::accent_wash())
+        tag_toned(label, ink::accent, ink::accent_wash)
     } else {
-        tag_toned(label, ink::muted(), ink::select())
+        tag_toned(label, ink::muted, ink::select)
     }
 }
 
 /// Positive or neutral status tag (`active`, `unset`, `Ready`).
 pub(super) fn status_pill(label: impl IntoReactive<SharedString>, ok: bool) -> View {
     if ok {
-        tag_toned(label, ink::run(), ink::run_wash())
+        tag_toned(label, ink::run, ink::run_wash)
     } else {
-        tag_toned(label, ink::muted(), ink::select())
+        tag_toned(label, ink::muted, ink::select)
     }
 }
 

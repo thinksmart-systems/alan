@@ -75,8 +75,8 @@ pub fn render(store: Store) -> View {
                 .p(px(12.0))
                 .rounded(px(crate::components::R_MD))
                 .border_1()
-                .border_color(ink::line_strong())
-                .bg(ink::well())
+                .border_color(ink::line_strong)
+                .bg(ink::well)
                 .child({
                     let inp = input()
                         .multiline(true)

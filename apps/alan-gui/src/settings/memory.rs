@@ -33,8 +33,8 @@ pub fn render(store: Store) -> View {
                 .justify_center()
                 .rounded(px(crate::components::R_MD))
                 .border_1()
-                .border_color(ink::line_strong())
-                .bg(ink::well())
+                .border_color(ink::line_strong)
+                .bg(ink::well)
                 .child({
                     let inp = input()
                         .placeholder("Search memory…")
@@ -155,8 +155,8 @@ pub fn render(store: Store) -> View {
                         .p(px(14.0))
                         .rounded(px(crate::components::R_MD))
                         .border_1()
-                        .border_color(ink::line())
-                        .bg(ink::well())
+                        .border_color(ink::line)
+                        .bg(ink::well)
                         .child(mono(move || {
                             store
                                 .memory_show

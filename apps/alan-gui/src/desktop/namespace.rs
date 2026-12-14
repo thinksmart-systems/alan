@@ -328,9 +328,7 @@ pub(super) fn render(store: Store, key: String) -> View {
                 }));
             let main = match p.content {
                 PageContent::Loading => column().p(px(18.)).child(small("Reading…")),
-                PageContent::Error(e) => {
-                    column().p(px(18.)).child(body(e).text_color(ink::danger()))
-                }
+                PageContent::Error(e) => column().p(px(18.)).child(body(e).text_color(ink::danger)),
                 PageContent::File(f) => column().flex_1().child(
                     scroll().flex_1().child(
                         column()
@@ -531,7 +529,7 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
                 let mut v = column()
                     .p(px(16.))
                     .gap(px(9.))
-                    .bg(ink::window())
+                    .bg(ink::window)
                     .child(title("Resume preview"))
                     .child(body(preview(&e.goal_snippet, 200)));
                 if e.has_unknown_effects || e.has_pending_checkpoint || e.corrupt_lines > 0 {
@@ -540,7 +538,7 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
                             "Pending checkpoint: {} · Unknown effects: {} · Corrupt lines: {}",
                             e.has_pending_checkpoint, e.has_unknown_effects, e.corrupt_lines
                         ))
-                        .text_color(ink::wait()),
+                        .text_color(ink::wait),
                     );
                 }
                 if let Some(target) = target {

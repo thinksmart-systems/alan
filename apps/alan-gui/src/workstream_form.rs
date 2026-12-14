@@ -267,7 +267,7 @@ fn form_input(
         .auto_focus(auto_focus)
         .w_full()
         .text_size(px(ts::SMALL))
-        .text_color(ink::text())
+        .text_color(ink::text)
         .placeholder(placeholder)
         .placeholder_color(ink::faint())
         .caret_color(ink::accent())
@@ -289,8 +289,8 @@ fn form_input(
         .px(px(8.0))
         .rounded(px(R_SM))
         .border_1()
-        .border_color(ink::line_strong())
-        .bg(ink::card())
+        .border_color(ink::line_strong)
+        .bg(ink::card)
         .flex()
         .items_center()
         .child(inp)
@@ -344,7 +344,7 @@ pub(crate) fn render(store: Store) -> View {
         .p(px(16.))
         .gap(px(8.0))
         .rounded(px(crate::components::R_MD))
-        .bg(ink::card())
+        .bg(ink::card)
         .child(title(move || {
             store
                 .focused_project()

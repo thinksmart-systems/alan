@@ -780,7 +780,7 @@ pub fn render(store: Store) -> View {
     let mut panel = card()
         .w(px(560.0))
         .rounded(px(R_MD))
-        .border_color(ink::line_strong())
+        .border_color(ink::line_strong)
         .shadow(crate::components::floating())
         .child(
             row()
@@ -1098,7 +1098,7 @@ pub fn render_mount_picker(store: Store) -> View {
     let mut panel = card()
         .w(px(540.0))
         .rounded(px(R_MD))
-        .border_color(ink::line_strong())
+        .border_color(ink::line_strong)
         .shadow(crate::components::floating())
         .child(
             row()
@@ -1110,7 +1110,7 @@ pub fn render_mount_picker(store: Store) -> View {
                         .font_family(MONO)
                         .text_size(px(ts::CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ink::accent()),
+                        .text_color(ink::accent),
                 )
                 .child(
                     view()
@@ -1119,8 +1119,8 @@ pub fn render_mount_picker(store: Store) -> View {
                         .py(px(5.0))
                         .rounded(px(R_MD))
                         .border_1()
-                        .border_color(ink::line())
-                        .bg(ink::well())
+                        .border_color(ink::line)
+                        .bg(ink::well)
                         .child({
                             let inp = input()
                                 .placeholder(

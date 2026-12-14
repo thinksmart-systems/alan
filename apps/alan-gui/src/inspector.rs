@@ -171,7 +171,7 @@ pub fn render(store: Store) -> View {
         .flex_col()
         .w(px(320.0))
         .flex_shrink_0()
-        .bg(ink::panel())
+        .bg(ink::panel)
         .child(header)
         .child(divider_h())
         .child(when(
@@ -445,8 +445,8 @@ fn project_mounts_section(store: Store) -> View {
                                         .py(px(4.0))
                                         .rounded(px(crate::components::R_MD))
                                         .border_1()
-                                        .border_color(ink::line())
-                                        .bg(ink::card())
+                                        .border_color(ink::line)
+                                        .bg(ink::card)
                                         .gap(px(6.0))
                                         .child(path(ns))
                                         .child(view().flex_1())
@@ -565,8 +565,8 @@ fn memory_section(store: Store) -> View {
                     .p(px(8.0))
                     .rounded(px(crate::components::R_MD))
                     .border_1()
-                    .border_color(ink::line())
-                    .bg(ink::well())
+                    .border_color(ink::line)
+                    .bg(ink::well)
                     .child(
                         row()
                             .gap(px(6.0))
@@ -700,7 +700,7 @@ fn inbox_section(store: Store) -> View {
                                     .child(tag(inbox_outcome(&e.status)))
                                     .child(view().flex_1())
                                     .child(if is_unread {
-                                        caption("unread").text_color(ink::accent())
+                                        caption("unread").text_color(ink::accent)
                                     } else {
                                         caption("read")
                                     }),
