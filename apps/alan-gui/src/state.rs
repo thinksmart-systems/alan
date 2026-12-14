@@ -811,7 +811,12 @@ impl Store {
     }
 
     /// Remove a bound project from the System Store without deleting workspace files.
-    pub fn unbind_project(&self, project_key: String, display_name: String) {
+    pub fn unbind_project(&self) {
+        let Some(p) = self.focused_project() else {
+            return;
+        };
+        let display_name = p.display_name();
+        let project_key = p.project_key;
         let store = *self;
         Owner::detached().run(move || {
             drop(spawn(async move {

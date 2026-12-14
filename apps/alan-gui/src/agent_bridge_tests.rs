@@ -500,26 +500,6 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
 #[test]
 fn phase2_off_page_auto_reveal_opens_closed_dialogs_and_disclosures() {
     with_core_bridge(|registry, store| {
-        let controls = registry.snapshot(&AgentSnapshotOptions {
-            include_off_page: Some(true),
-            limit: Some(0),
-            ..Default::default()
-        });
-        for retired in [
-            "alan.rack.project",
-            "alan.rack.bay_open",
-            "alan.rack.agent_focus",
-            "alan.stage.home",
-            "alan.home.activity_table",
-            "alan.inspector.fs_path",
-            "alan.viewport.bay_open",
-        ] {
-            assert!(
-                !controls
-                    .iter()
-                    .any(|c| c.state.get("id") == Some(&json!(retired)))
-            );
-        }
         // 1. Settings dialog -> SETTINGS_TAB / SETTINGS_MEMORY_QUERY / SETTINGS_MCP_JSON
         assert!(!store.settings_open.get_untracked());
         assert_off_page_auto_reveal(

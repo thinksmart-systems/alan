@@ -562,12 +562,7 @@ fn project_launchpad(store: Store) -> View {
                     "Remove Project",
                     Tone::Danger,
                     BtnSize::Sm,
-                    move || {
-                        if let Some(p) = store.focused_project() {
-                            let name = p.display_name();
-                            store.unbind_project(p.project_key, name);
-                        }
-                    },
+                    move || store.unbind_project(),
                 ))
                 .child(button_sized(
                     "Open Another Folder…",
