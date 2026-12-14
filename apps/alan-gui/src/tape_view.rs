@@ -177,19 +177,17 @@ pub fn render(store: Store) -> View {
     let rollback_parts = use_part::<ButtonParts>(ids::STAGE_ROLLBACK);
     let expanded = store.viewport_tape_frame;
     let selected_checkpoint = signal::<Option<RollbackPreview>>(None);
-    struct CancelRollbackOnDispose(Store, std::sync::Arc<std::sync::atomic::AtomicBool>);
+    struct CancelRollbackOnDispose(Store, std::sync::Arc<std::sync::atomic::AtomicU64>);
     impl Drop for CancelRollbackOnDispose {
         fn drop(&mut self) {
-            if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                let _ = self.0.confirm_action.try_set(None);
+            let id = self.1.swap(0, std::sync::atomic::Ordering::SeqCst);
+            if id != 0 {
+                self.0.cancel_confirm_if(id);
             }
         }
     }
-    let rollback_confirm_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _rollback_guard = stored(CancelRollbackOnDispose(
-        store,
-        rollback_confirm_open.clone(),
-    ));
+    let rollback_confirm_id = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let _rollback_guard = stored(CancelRollbackOnDispose(store, rollback_confirm_id.clone()));
     let current_scope = move || {
         store
             .focused()
@@ -199,14 +197,15 @@ pub fn render(store: Store) -> View {
     // Indexes and turn counts are only meaningful within one observed Tape.
     let previous = signal(None);
     {
-        let open_scope = rollback_confirm_open.clone();
+        let id_scope = rollback_confirm_id.clone();
         effect(move || {
             let scope = current_scope();
             if previous.get_untracked() != scope {
                 previous.set(scope);
                 selected_checkpoint.set(None);
-                if open_scope.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    store.cancel_confirm();
+                let id = id_scope.swap(0, std::sync::atomic::Ordering::SeqCst);
+                if id != 0 {
+                    store.cancel_confirm_if(id);
                 }
             }
         });
@@ -290,10 +289,10 @@ pub fn render(store: Store) -> View {
         .child(filter_bar)
         .child(view().flex_1())
         .child(when(can_undo, {
-            let open_undo = rollback_confirm_open.clone();
+            let id_undo = rollback_confirm_id.clone();
             move || {
                 let rb = rollback_parts.clone();
-                let open_undo = open_undo.clone();
+                let id_undo = id_undo.clone();
                 button_sized("Rewind last turn", Tone::Plain, BtnSize::Sm, move || {
                     selected_checkpoint.set(None);
                     let Some(expected) = untracked(current_scope) else {
@@ -303,15 +302,14 @@ pub fn render(store: Store) -> View {
                         )));
                         return;
                     };
-                    open_undo.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let open_cb = open_undo.clone();
+                    let id_cb = id_undo.clone();
                     let rb = rb.clone();
-                    store.request_confirm(
+                    let cid = store.request_confirm(
                         "Rewind last turn?",
                         "Rewinds in-memory conversation context by 1 turn; workspace files are not reverted.",
                         "Rewind -1 turn",
                         move || {
-                            open_cb.store(false, std::sync::atomic::Ordering::SeqCst);
+                            id_cb.store(0, std::sync::atomic::Ordering::SeqCst);
                             let (boot, agent, tape_hash) = &expected;
                             if let Err(reason) =
                                 store.confirm_tape(boot, agent, &format!("{tape_hash:016x}"))
@@ -328,14 +326,15 @@ pub fn render(store: Store) -> View {
                             }
                         },
                     );
+                    id_undo.store(cid, std::sync::atomic::Ordering::SeqCst);
                 })
             }
         }));
 
     let preview_banner = when(move || selected_checkpoint.get().is_some(), {
-        let open_cp = rollback_confirm_open.clone();
+        let id_cp = rollback_confirm_id.clone();
         move || {
-            let open_cp = open_cp.clone();
+            let id_cp = id_cp.clone();
             let preview = selected_checkpoint.get();
             let frame_index = preview.map(|p| p.frame_index).unwrap_or(0);
             let turns = preview.map(|p| p.turns).unwrap_or(0);
@@ -379,9 +378,8 @@ pub fn render(store: Store) -> View {
                                         )));
                                         return;
                                     };
-                                    open_cp.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    let open_cb = open_cp.clone();
-                                    store.request_confirm(
+                                    let id_cb = id_cp.clone();
+                                    let cid = store.request_confirm(
                                         format!("Rollback to Checkpoint #{frame_index:03}?"),
                                         format!(
                                             "Rewinds in-memory conversation context by {turns} {}; workspace files are not reverted.",
@@ -389,7 +387,7 @@ pub fn render(store: Store) -> View {
                                         ),
                                         format!("Rollback #{frame_index}"),
                                         move || {
-                                            open_cb.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            id_cb.store(0, std::sync::atomic::Ordering::SeqCst);
                                             let (boot, agent, tape_hash) = &expected;
                                             if let Err(reason) = store
                                                 .confirm_tape(
@@ -409,6 +407,7 @@ pub fn render(store: Store) -> View {
                                             }
                                         },
                                     );
+                                    id_cp.store(cid, std::sync::atomic::Ordering::SeqCst);
                                 },
                             )),
                     )

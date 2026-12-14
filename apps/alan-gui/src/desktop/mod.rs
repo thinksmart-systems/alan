@@ -189,6 +189,22 @@ pub(crate) fn install(store: Store) {
         });
         d.reveal.update(|n| *n += 1);
     });
+    effect(move || {
+        if !store.settings_open.get() {
+            // Only dismiss the Settings tile when it is still the active tile (explicit close /
+            // Esc / Back). Focusing another tile updates `b.active` first so Settings stays open
+            // alongside agent tiles.
+            let active_settings = d.board.with_untracked(|b| {
+                b.active
+                    .and_then(|id| b.tile(id))
+                    .filter(|t| t.target == Target::Settings && !t.hidden)
+                    .map(|t| t.id)
+            });
+            if let Some(id) = active_settings {
+                store.dismiss(id, true);
+            }
+        }
+    });
 }
 
 impl Store {
@@ -215,6 +231,7 @@ impl Store {
                 Target::Project(project) => {
                     json!({"kind":"project","tile_id":id,"project_key":project})
                 }
+                Target::Settings => json!({"kind":"settings","tile_id":id}),
                 Target::Namespace(boot) => self.desktop.pages.with(|pages| {
                     json!({"kind":"namespace","tile_id":id,"boot_id":boot,
                     "path":pages.get(boot).map(|p|p.path.as_str())})
@@ -250,7 +267,7 @@ impl Store {
             b.overview
                 || matches!(
                     b.active.and_then(|id| b.tile(id)).map(|t| &t.target),
-                    Some(Target::Namespace(_) | Target::Blank(_))
+                    Some(Target::Namespace(_) | Target::Blank(_) | Target::Settings)
                 )
         })
     }
@@ -366,11 +383,15 @@ impl Store {
     fn activate_selected(&self) {
         let d = self.desktop;
         d.menu.set(false);
-        self.settings_open.set(false);
         let target = d
             .board
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()));
+        let is_settings = target == Some(Target::Settings);
+        if self.settings_open.get_untracked() != is_settings {
+            self.settings_open.set(is_settings);
+        }
         match target {
+            Some(Target::Settings) => {}
             Some(Target::Agent(key, path)) => {
                 if path == "/agent/root" {
                     self.select_instance(&key);
@@ -537,6 +558,60 @@ mod tests {
             let saved = &d.parked.get()[&pid][0];
             assert_eq!(saved.text, "!pwd");
             assert_eq!(saved.mounts[0].path, std::path::PathBuf::from("/project"));
+        });
+    }
+
+    #[test]
+    fn settings_tile_persists_when_another_tile_is_focused_and_closes_explicitly() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            install(store);
+            (view(), store)
+        });
+        let (agent_id, settings_id) = harness.with_agent(move |_| {
+            store.open_tile(Target::Agent("boot-1".into(), "/agent/1".into()), false);
+            store.open_settings_tab(crate::state::SettingsTab::General);
+            let ids = store.desktop.board.with_untracked(|b| {
+                let a = b
+                    .tiles
+                    .iter()
+                    .find(|t| matches!(t.target, Target::Agent(..)))
+                    .map(|t| t.id)
+                    .expect("agent tile");
+                let s = b
+                    .tiles
+                    .iter()
+                    .find(|t| t.target == Target::Settings)
+                    .map(|t| t.id)
+                    .expect("settings tile");
+                (a, s)
+            });
+            assert!(store.settings_open.get_untracked());
+            // Focusing the agent tile must keep the Settings tile open on the board.
+            store.activate(ids.0);
+            ids
+        });
+        harness.with_agent(move |_| {
+            assert!(!store.settings_open.get_untracked());
+            assert!(
+                store
+                    .desktop
+                    .board
+                    .with_untracked(|b| b.tile(settings_id).is_some()),
+                "Settings tile must remain on the board when {agent_id:?} is focused"
+            );
+            // Re-focusing Settings and explicitly closing via `settings_open = false` removes it.
+            store.activate(settings_id);
+            assert!(store.settings_open.get_untracked());
+            store.settings_open.set(false);
+        });
+        harness.with_agent(move |_| {
+            assert!(
+                store
+                    .desktop
+                    .board
+                    .with_untracked(|b| b.tile(settings_id).is_none())
+            );
         });
     }
 }

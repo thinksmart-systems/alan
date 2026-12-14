@@ -29,6 +29,7 @@ pub struct PackageEntry {
     pub ownership: String,
     pub state: String,
     pub export_kind: String,
+    pub skills: Vec<String>,
     pub summary: String,
     pub root_binding: String,
 }
@@ -139,6 +140,7 @@ pub fn parse_q_list(raw: &str) -> Vec<PackageEntry> {
             let state = parts[3].to_string();
             let mut export_kind = "unknown".to_string();
             let mut root_binding = "catalog-only".to_string();
+            let mut skills = Vec::new();
             let mut extras = Vec::new();
             for token in &parts[4..] {
                 if let Some(v) = token.strip_prefix("export=") {
@@ -146,8 +148,19 @@ pub fn parse_q_list(raw: &str) -> Vec<PackageEntry> {
                 } else if let Some(v) = token.strip_prefix("root=") {
                     root_binding = v.to_string();
                 } else if !token.starts_with("refs=") {
+                    if let Some(v) = token.strip_prefix("skills=") {
+                        skills.extend(
+                            v.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string),
+                        );
+                    }
                     extras.push(*token);
                 }
+            }
+            if skills.is_empty() && export_kind == "skill" {
+                skills.push(id.clone());
             }
             Some(PackageEntry {
                 id,
@@ -155,6 +168,7 @@ pub fn parse_q_list(raw: &str) -> Vec<PackageEntry> {
                 ownership,
                 state,
                 export_kind,
+                skills,
                 summary: extras.join(" "),
                 root_binding,
             })
@@ -906,6 +920,7 @@ mod tests {
         let pkgs = parse_q_list(raw);
         assert_eq!(pkgs.len(), 4);
         assert_eq!(pkgs[0].binding_state(), BindingState::Preinstalled);
+        assert_eq!(pkgs[0].skills, vec!["git"]);
         assert_eq!(pkgs[1].export_kind, "mcp");
         assert_eq!(pkgs[1].root_binding, "active(ro,net)");
         assert_eq!(pkgs[1].binding_state(), BindingState::Active);

@@ -15,6 +15,7 @@ pub(crate) enum Target {
     Agent(String, String),
     Namespace(String),
     Project(String),
+    Settings,
     Home,
 }
 
@@ -121,8 +122,12 @@ impl Board {
     }
     pub fn width(&self, t: &Tile) -> f32 {
         let max = (self.viewport - 2. * GAP).max(1.);
-        if t.zoom || (self.visible().nth(1).is_none() && t.width.is_none()) {
+        let count = self.visible().count();
+        if t.zoom || (count <= 1 && t.width.is_none()) {
             return max;
+        }
+        if count == 2 && t.width.is_none() && self.columns == 2 {
+            return ((max - GAP) / 2.).max(374.).min(max);
         }
         let ratio = match self.columns {
             1 => 1.,
@@ -233,5 +238,22 @@ mod tests {
         assert_eq!(b.reveal(a, 0.), b.start(a) - GAP);
         b.retile(3);
         assert_eq!(b.extent(), b.viewport);
+    }
+
+    #[test]
+    fn adaptive_layout_fills_one_or_two_tiles_and_scrolls_on_three() {
+        let mut b = Board::default();
+        let a = b.open(agent("a"), false);
+        assert_eq!(b.width(b.tile(a).expect("a")), b.viewport - 2. * GAP);
+        assert_eq!(b.extent(), b.viewport);
+
+        let c = b.open(agent("c"), false);
+        let two_w = (b.viewport - 3. * GAP) / 2.;
+        assert!((b.width(b.tile(a).expect("a")) - two_w).abs() < 0.01);
+        assert!((b.width(b.tile(c).expect("c")) - two_w).abs() < 0.01);
+        assert!((b.extent() - b.viewport).abs() < 0.01);
+
+        let _d = b.open(agent("d"), false);
+        assert!(b.extent() > b.viewport);
     }
 }
