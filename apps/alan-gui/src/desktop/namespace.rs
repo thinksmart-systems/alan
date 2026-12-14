@@ -26,6 +26,7 @@ struct Entry {
     live: Option<bool>,
     rollout_id: String,
     goal_snippet: String,
+    project_label: Option<String>,
     updated_at: String,
     last_status: String,
     turn_count: usize,
@@ -35,6 +36,13 @@ struct Entry {
     corrupt_lines: usize,
 }
 impl Entry {
+    fn label(&self) -> Option<&str> {
+        self.project_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    }
+
     fn summary(&self) -> String {
         let date = self
             .updated_at
@@ -53,15 +61,23 @@ impl Entry {
             None => "Owner unknown · ",
             Some(false) => "",
         };
+        let project = self
+            .label()
+            .map(|s| format!("{} · ", preview(s, 36)))
+            .unwrap_or_default();
         format!(
-            "{owner}{date}    {} {unit}    {}",
+            "{owner}{project}{date}    {} {unit}    {}",
             self.turn_count, self.last_status
         )
     }
     fn matches(&self, q: &str) -> bool {
         let haystack = format!(
-            "{} {} {} {}",
-            self.goal_snippet, self.updated_at, self.rollout_id, self.last_status
+            "{} {} {} {} {}",
+            self.label().unwrap_or_default(),
+            self.goal_snippet,
+            self.updated_at,
+            self.rollout_id,
+            self.last_status
         )
         .to_lowercase();
         q.to_lowercase()
@@ -437,7 +453,7 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
                 .child(title(heading))
                 .child(
                     input()
-                        .placeholder("Search by goal, date, status or ID")
+                        .placeholder("Search by project, goal, date, status or ID")
                         .text_size(px(ts::BODY))
                         .value(move || query.get())
                         .on_change(move |q: &str| {
@@ -623,6 +639,7 @@ mod tests {
             active_project_fingerprint: Some("bound-a".into()),
             entries: vec![Entry {
                 goal_snippet: "Fix Tape".into(),
+                project_label: Some("My Alan".into()),
                 updated_at: "2026-12-08".into(),
                 rollout_id: "old".into(),
                 project_fingerprint: Some("bound-a".into()),
@@ -630,7 +647,15 @@ mod tests {
             }],
             ..Default::default()
         };
+        assert!(c.entries[0].matches("alan tape 12-08 OLD"));
+        assert!(!c.entries[0].matches("other tape"));
+        assert!(c.entries[0].summary().contains("My Alan"));
+        c.entries[0].project_label = Some("Alan\nOther".into());
+        assert!(!c.entries[0].summary().contains("Alan"));
+        assert!(!c.entries[0].matches("Other"));
+        c.entries[0].project_label = None;
         assert!(c.entries[0].matches("tape 12-08 OLD"));
+        assert!(!c.entries[0].matches("alan"));
         assert!(!c.resumable("old"));
         c.entries[0].live = Some(true);
         assert!(c.entries[0].summary().contains("Live elsewhere"));

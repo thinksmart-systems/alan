@@ -2202,21 +2202,20 @@ impl Store {
                     false,
                 )));
             }
-            Update::ChildInputEnded {
+            Update::InputEnded {
                 key,
                 agent,
                 id,
                 status,
             } => {
-                if !self
-                    .instances
-                    .with_untracked(|l| l.iter().any(|i| i.key() == key))
-                {
+                let mut attached = false;
+                self.edit(&key, |i| {
+                    attached = true;
+                    i.writes.retain(|w| w.id != id || w.agent != agent);
+                });
+                if !attached {
                     return;
                 }
-                self.edit(&key, |i| {
-                    i.writes.retain(|w| w.id != id || w.agent != agent)
-                });
                 let ok = status == alan_agent_protocol::UiInputStatus::Completed;
                 let receipt = crate::submissions::ChildReceipt {
                     boot: key,
@@ -2640,7 +2639,7 @@ mod tests {
             store.instances.set(vec![make("old"), make("new")]);
             store.focus.set(Some("new".into()));
             let settle = |key: &str| {
-                store.apply(Update::ChildInputEnded {
+                store.apply(Update::InputEnded {
                     key: key.into(),
                     agent: "/agent/7".into(),
                     id: "mine".into(),
@@ -2661,7 +2660,7 @@ mod tests {
                 i.select_agent("/agent/9".into());
             });
             store.focus.set(Some("old".into()));
-            store.apply(Update::ChildInputEnded {
+            store.apply(Update::InputEnded {
                 key: "old".into(),
                 agent: "/agent/7".into(),
                 id: "late".into(),

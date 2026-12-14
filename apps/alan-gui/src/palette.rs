@@ -210,6 +210,7 @@ pub(crate) fn register_mount_picker_controls(store: Store) {
 pub enum Command {
     Window(u64),
     Agent(String, String),
+    Work(Box<crate::work::Choice>),
     Decision(String, String, String),
     Namespace(String),
     NewView,
@@ -318,6 +319,28 @@ pub fn items(store: Store) -> Vec<Item> {
     }
     store.instances.with(|list| {
         for i in list.iter().filter(|i| i.link == crate::state::Link::Live) {
+            if !store.palette_query.get().trim().is_empty()
+                && i.snap_current()
+                && crate::activity::fresh(i.snap.observed)
+            {
+                for work in &i.snap.work {
+                    use crate::work::Destination;
+                    let action = match &work.destination {
+                        Destination::Focus { path, .. } => {
+                            presented.insert((i.key().to_owned(), path.clone()));
+                            format!("Focus Agent · {path} · {}", i.agent_status(path))
+                        }
+                        Destination::Resume(_) => "Resume…".into(),
+                        Destination::Fork(_) => "Fork…".into(),
+                        Destination::Inspect(status) => status.clone(),
+                    };
+                    desktop.push(Item {
+                        label: format!("Work · {} · {}", work.title, i.label()),
+                        hint: format!("{action} · {}", i.candidate.short_id()),
+                        command: Command::Work(Box::new(work.clone())),
+                    });
+                }
+            }
             for p in i.snap.processes.iter().filter(|p| p.status != "exited") {
                 let command = Command::Agent(i.key().into(), p.agent_path.clone());
                 if !presented.contains(&(i.key().to_owned(), p.agent_path.clone())) {
@@ -513,7 +536,11 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
     items
         .into_iter()
         .filter(|item| {
-            let hay = format!("{} {}", item.label, item.hint).to_lowercase();
+            let key = match &item.command {
+                Command::Work(work) => work.name.as_str(),
+                _ => "",
+            };
+            let hay = format!("{} {} {}", item.label, item.hint, key).to_lowercase();
             words.iter().all(|w| hay.contains(w))
         })
         .collect()
@@ -532,6 +559,7 @@ fn run(store: Store, command: &Command) {
             }
         }
         Command::Agent(key, path) => store.reveal_process(key, path),
+        Command::Work(choice) => crate::desktop::delegation::select_work(store, choice),
         Command::Namespace(path) => store.browse_active(path),
         Command::Independent => store.independent(None),
         Command::NewView => store.new_view(),

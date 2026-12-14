@@ -178,7 +178,7 @@ impl Session {
             .unwrap_or(0);
         let notice = parse_notice(&sh.cat(&ui("notice")).await.unwrap_or_default());
         let (mut processes, census_complete) = self.processes(&root_agent).await;
-        let (project_root, mut completed) = if root_known {
+        let (project_root, mut completed, work) = if root_known {
             self.project_work(&root_agent, &mut processes).await
         } else {
             Default::default()
@@ -210,6 +210,7 @@ impl Session {
             peers: Vec::new(),
             project_root,
             completed,
+            work,
             child_issue: None,
             census_complete: root_known && census_complete,
             observed: None,
@@ -885,6 +886,7 @@ pub enum ChildIssue {
 pub struct Snapshot {
     pub project_root: Option<crate::work::ProjectRoot>,
     pub completed: Vec<crate::work::Completion>,
+    pub work: Vec<crate::work::Choice>,
     pub child_issue: Option<ChildIssue>,
     pub peers: Vec<Peer>,
     pub census_complete: bool,

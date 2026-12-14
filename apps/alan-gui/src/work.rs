@@ -4,7 +4,9 @@ use crate::{client::Session, model::ProcessNode};
 use serde::Deserialize;
 
 mod keep;
+mod search;
 pub use keep::Completion;
+pub use search::{Choice, Destination};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
 pub struct ProjectRoot {
@@ -30,6 +32,7 @@ struct Catalog {
 
 #[derive(Deserialize)]
 struct Child {
+    stream_name: Option<String>,
     root_pid: u64,
     child_pid: u64,
     child_run_id: String,

@@ -38,6 +38,9 @@ fn pin_project(store: Store) -> Signal<Option<(crate::work::ProjectRoot, String)
     selected
 }
 
+mod resume;
+pub(crate) use resume::select_work;
+
 fn uncertain(
     root: &crate::work::ProjectRoot,
     writes: &[crate::submissions::InputWrite],
@@ -52,6 +55,9 @@ fn uncertain(
 }
 
 pub(crate) fn render(store: Store) -> View {
+    if let Some(selected) = store.desktop.resuming.get_untracked() {
+        return resume::render(store, selected);
+    }
     let open = store.desktop.delegation;
     let selected = pin_project(store);
     let retry = store
@@ -117,26 +123,6 @@ pub(crate) fn render(store: Store) -> View {
             request,
         });
     };
-    let field = |value: Signal<String>, placeholder: &'static str, multi: bool| {
-        view()
-            .p(px(10.))
-            .border_1()
-            .border_color(ink::line_strong())
-            .child(
-                {
-                    let field = input().multiline(multi);
-                    if multi { field.h_full() } else { field }
-                }
-                .auto_focus(!multi)
-                .placeholder(placeholder)
-                .text_size(px(ts::BODY))
-                .value(move || value.get())
-                .on_change(move |s: &str| {
-                    value.set(s.into());
-                    error.set(String::new());
-                }),
-            )
-    };
     let form = column()
         .p(px(20.))
         .gap(px(10.))
@@ -147,9 +133,18 @@ pub(crate) fn render(store: Store) -> View {
                 .unwrap_or_else(|| "Waiting for a live bound project…".into())
         }))
         .child(title("Agent name"))
-        .child(field(name, "e.g. Release reviewer", false))
+        .child(field(error, true, name, "e.g. Release reviewer", false))
         .child(title("First task"))
-        .child(field(task, "Describe what this Agent should do…", true).h(px(94.)))
+        .child(
+            field(
+                error,
+                false,
+                task,
+                "Describe what this Agent should do…",
+                true,
+            )
+            .h(px(94.)),
+        )
         .child(small(
             "Runs in the background with read-only access. Find the Agent in Quick Open.",
         ))
@@ -163,6 +158,37 @@ pub(crate) fn render(store: Store) -> View {
                 .child(button("Cancel", Tone::Quiet, close))
                 .child(button("Create Agent", Tone::Primary, send)),
         );
+    panel("New Agent", form, close)
+}
+
+fn field(
+    error: Signal<String>,
+    focus: bool,
+    value: Signal<String>,
+    placeholder: &'static str,
+    multi: bool,
+) -> View {
+    view()
+        .p(px(10.))
+        .border_1()
+        .border_color(ink::line_strong())
+        .child(
+            {
+                let field = input().multiline(multi);
+                if multi { field.h_full() } else { field }
+            }
+            .auto_focus(focus)
+            .placeholder(placeholder)
+            .text_size(px(ts::BODY))
+            .value(move || value.get())
+            .on_change(move |s: &str| {
+                value.set(s.into());
+                error.set(String::new());
+            }),
+        )
+}
+
+fn panel(label: &'static str, form: View, close: impl Fn() + Copy + 'static) -> View {
     let panel = column()
         .w(px(454.))
         .gap(px(0.))
@@ -175,7 +201,7 @@ pub(crate) fn render(store: Store) -> View {
                 .h(px(35.))
                 .px(px(12.))
                 .bg(super::surface::tag_color(true))
-                .child(mono("New Agent").font_weight(FontWeight::BOLD))
+                .child(mono(label).font_weight(FontWeight::BOLD))
                 .child(view().flex_1())
                 .child(button("Esc", Tone::Quiet, close)),
         )

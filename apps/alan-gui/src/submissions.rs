@@ -67,9 +67,57 @@ pub async fn observe(
     session.shell.tail_from(&path, offset).await
 }
 
-pub async fn wait_for_input(mut events: alan_shell::Tail, id: &str) -> Option<UiInputStatus> {
+/// Pin the event stream before submitting. Work commands target Root even
+/// when the current view has switched to another Agent.
+pub(crate) async fn observe_receipt(
+    session: &crate::client::Session,
+    focused: &str,
+    child: bool,
+    intent: &crate::worker::Intent,
+) -> anyhow::Result<Option<(String, alan_shell::Tail, bool)>> {
+    use crate::worker::Intent;
+    let (key, boot, pid) = match intent {
+        Intent::Submit { key, agent, .. } if child => {
+            anyhow::ensure!(key == &session.boot_id && agent == focused, "Agent changed");
+            return Ok(Some((agent.clone(), observe(session, agent).await?, false)));
+        }
+        Intent::NewAgent { key, request } => (key, request.boot_id, request.root_pid),
+        Intent::Keep { key, request } => (key, request.boot_id, request.root_pid),
+        Intent::Resume { key, request } => (key, request.boot_id, request.root_pid),
+        _ => return Ok(None),
+    };
+    let root = session.root_agent().await?;
+    anyhow::ensure!(
+        key == &session.boot_id && *key == boot.to_string() && root == format!("/agent/{pid}"),
+        "Root changed"
+    );
+    // A retried creation may have completed before this observer opened.
+    let path = format!("{root}/machine/ui/events");
+    let offset = session
+        .shell
+        .stat(&path)
+        .await?
+        .length
+        .saturating_sub(64 * 1024 + 1);
+    Ok(Some((
+        root,
+        session.shell.tail_from(&path, offset).await?,
+        offset != 0,
+    )))
+}
+
+pub async fn wait_for_input(events: alan_shell::Tail, id: &str) -> Option<UiInputStatus> {
+    wait_for_receipt(events, id, false).await
+}
+
+pub(crate) async fn wait_for_receipt(
+    mut events: alan_shell::Tail,
+    id: &str,
+    partial: bool,
+) -> Option<UiInputStatus> {
     let mut buffer = Vec::new();
-    let mut oversized = false;
+    // Never parse a matching-looking suffix from a truncated record.
+    let mut oversized = partial;
     let result = 'stream: loop {
         let Ok(bytes) = events.read(4096).await else {
             break None;
