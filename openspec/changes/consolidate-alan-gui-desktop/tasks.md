@@ -1,7 +1,7 @@
 ## 1. Consolidate
 
 - [x] 1.1 Align the affected contracts and UI automation migration.
-- [ ] 1.2 Remove Inspector Files, duplicate browsing work and state. Retain explicit Finder access.
+- [x] 1.2 Remove Inspector Files, duplicate browsing work and state. Retain explicit Finder access.
 - [ ] 1.3 Remove Activity home and its controls. Keep activity accounting and exit checks.
 - [ ] 1.4 Remove the project sidebar and duplicate selection state. Keep unique commands and keyboard navigation in Quick Open.
 - [ ] 1.5 Split oversized modules by responsibility and enforce the standalone GUI source-size ratchet with regression tests.

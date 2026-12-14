@@ -56,7 +56,6 @@ pub mod ids {
     pub const INSPECTOR_OPEN: &str = "alan.inspector.open";
     pub const INSPECTOR_TAB: &str = "alan.inspector.tab";
     pub const INSPECTOR_PINNED: &str = "alan.inspector.pinned";
-    pub const INSPECTOR_FS_PATH: &str = "alan.inspector.fs_path";
     pub const INSPECTOR_FINDER_MOUNT: &str = "alan.inspector.finder_mount";
 
     // Composer & Mounts

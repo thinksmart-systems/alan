@@ -68,7 +68,7 @@ fn main() -> std::process::ExitCode {
                 Some(dir) => alan_gui::attach_on_launch(dir.into()),
                 None => {
                     eprintln!(
-                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|changes>] [--drawer <context|usage|files|closed>] [--settings <tab>] [--theme <system|light|dark>] [--probe [runtime-dir]]"
+                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|changes>] [--drawer <context|usage|closed>] [--settings <tab>] [--theme <system|light|dark>] [--probe [runtime-dir]]"
                     );
                     return std::process::ExitCode::FAILURE;
                 }
@@ -77,7 +77,7 @@ fn main() -> std::process::ExitCode {
                 Some(dir) => alan_gui::open_on_launch(dir.into()),
                 None => {
                     eprintln!(
-                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|changes>] [--drawer <context|usage|files|closed>] [--settings <tab>] [--theme <system|light|dark>] [--probe [runtime-dir]]"
+                        "usage: alan-gui [--open <project-dir>] [--attach <runtime-dir>] [--stage <conversation|tape|changes>] [--drawer <context|usage|closed>] [--settings <tab>] [--theme <system|light|dark>] [--probe [runtime-dir]]"
                     );
                     return std::process::ExitCode::FAILURE;
                 }

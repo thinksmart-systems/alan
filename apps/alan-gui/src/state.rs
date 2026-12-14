@@ -17,10 +17,7 @@ use crate::client::Snapshot;
 use crate::discovery::{Candidate, attach_command, discover, search_roots};
 use crate::host_runner::{LaunchMode, ManagedHost, Posture, ReifiedMount};
 pub use crate::model::MountChip;
-use crate::model::{
-    Activity, FsEntry, FsPreview, PendingRequest, parse_submission_intent,
-    turns_to_rollback_to_frame,
-};
+use crate::model::{Activity, PendingRequest, parse_submission_intent, turns_to_rollback_to_frame};
 use crate::worker::{Bridge, Control, Intent, Key, Update};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,7 +101,6 @@ pub enum DrawerTab {
     #[default]
     Mnt,
     Usage,
-    Fs,
 }
 
 impl AgentChoice for DrawerTab {
@@ -112,7 +108,6 @@ impl AgentChoice for DrawerTab {
         match self {
             Self::Mnt => "context",
             Self::Usage => "usage",
-            Self::Fs => "files",
         }
     }
 
@@ -120,7 +115,6 @@ impl AgentChoice for DrawerTab {
         match raw.trim().to_ascii_lowercase().as_str() {
             "context" | "mnt" | "mounts" => Some(Self::Mnt),
             "usage" | "budget" => Some(Self::Usage),
-            "files" | "fs" => Some(Self::Fs),
             _ => None,
         }
     }
@@ -129,7 +123,6 @@ impl AgentChoice for DrawerTab {
         vec![
             AgentItem::new("context", "Context"),
             AgentItem::new("usage", "Usage"),
-            AgentItem::new("files", "Files"),
         ]
     }
 }
@@ -511,7 +504,7 @@ pub struct Store {
     pub viewport_diff_file: Signal<Option<String>>,
     /// Highlighted tape frame index selected for the Tape viewport.
     pub viewport_tape_frame: Signal<Option<usize>>,
-    /// Right workbench panel tab: Mounts & Inbox (`Mnt`) | Files (`Fs`).
+    /// Right workbench panel tab: Mounts & Inbox (`Mnt`) | Usage.
     pub drawer_tab: Signal<DrawerTab>,
     /// Persistent bound projects from `alan project list`.
     pub projects: Signal<Vec<ProjectRecordDto>>,
@@ -533,10 +526,6 @@ pub struct Store {
     pub workstream_write_mode: Signal<&'static str>,
     /// Sidebar projects/instances whose workstreams & /proc tree is expanded.
     pub expanded_projects: Signal<HashSet<Key>>,
-    /// Namespace Files explorer state for the focused instance.
-    pub fs_path: Signal<String>,
-    pub fs_entries: Signal<Vec<FsEntry>>,
-    pub fs_preview: Signal<Option<FsPreview>>,
     /// Live `alan ns reify` Finder mount paths keyed by instance boot_id.
     pub mounted_paths: Signal<HashMap<Key, PathBuf>>,
     /// Dedicated Settings & Extensions Hub (`⌘,`).
@@ -620,9 +609,6 @@ impl Store {
             workstream_persistence: signal("persistent"),
             workstream_write_mode: signal("read-only"),
             expanded_projects: signal(HashSet::new()),
-            fs_path: signal("/".to_string()),
-            fs_entries: signal(Vec::new()),
-            fs_preview: signal(None),
             mounted_paths: signal(HashMap::new()),
             settings_open: signal(false),
             settings_tab: signal(SettingsTab::General),
@@ -1376,12 +1362,6 @@ impl Store {
                 }
             }
             DrawerTab::Usage => {}
-            DrawerTab::Fs => {
-                if self.focused().is_some() && self.fs_entries.with_untracked(Vec::is_empty) {
-                    let p = self.fs_path.get_untracked();
-                    self.browse_fs(p);
-                }
-            }
         }
     }
 
@@ -1840,22 +1820,6 @@ impl Store {
         });
     }
 
-    pub fn browse_fs(&self, path: String) {
-        let Some(key) = self.focus.get_untracked() else {
-            return;
-        };
-        self.fs_path.set(path.clone());
-        self.fs_preview.set(None);
-        self.send(Intent::Browse { key, path });
-    }
-
-    pub fn preview_fs(&self, path: String) {
-        let Some(key) = self.focus.get_untracked() else {
-            return;
-        };
-        self.send(Intent::Preview { key, path });
-    }
-
     pub fn rollback(&self, turns: usize) {
         self.rollback_to_turns(turns);
     }
@@ -2137,14 +2101,6 @@ impl Store {
                 if accepted {
                     self.release_start_prompts(&key, Some(&agent));
                 }
-                if accepted
-                    && self.drawer_tab.get_untracked() == DrawerTab::Fs
-                    && self.drawer_open.get_untracked()
-                    && self.focus.get_untracked().as_deref() == Some(key.as_str())
-                {
-                    let path = self.fs_path.get_untracked();
-                    self.send(Intent::Browse { key, path });
-                }
             }
             Update::Peers {
                 key,
@@ -2175,17 +2131,6 @@ impl Store {
                 end_offset,
                 text,
             } => self.edit(&key, |i| i.apply_output(&agent, &text, end_offset, epoch)),
-            Update::FsDir { key, path, entries } => {
-                if self.focus.get_untracked().as_deref() == Some(key.as_str()) {
-                    self.fs_path.set(path);
-                    self.fs_entries.set(entries);
-                }
-            }
-            Update::FsFile { key, preview } => {
-                if self.focus.get_untracked().as_deref() == Some(key.as_str()) {
-                    self.fs_preview.set(Some(preview));
-                }
-            }
             Update::Lost { key, reason } => {
                 self.edit(&key, |i| i.link = Link::Lost(reason));
                 self.release_start_prompts(&key, None);
