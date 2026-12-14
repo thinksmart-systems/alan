@@ -1737,14 +1737,7 @@ fn slash_popover_items(store: Store, draft: &str) -> Vec<(String, String, String
     let mut out: Vec<(String, String, String, String)> = SLASH_COMMANDS
         .iter()
         .filter(|(cmd, _, _, _)| cmd.starts_with(&lower))
-        .map(|(cmd, desc, group, hint)| {
-            (
-                (*cmd).into(),
-                (*desc).into(),
-                (*group).into(),
-                (*hint).into(),
-            )
-        })
+        .map(|&(c, d, g, h)| (c.into(), d.into(), g.into(), h.into()))
         .collect();
     store.packages.with(|pkgs| {
         for pkg in pkgs.iter().filter(|p| p.export_kind == "skill") {
@@ -2085,8 +2078,15 @@ fn composer(store: Store) -> View {
 
     let slash_dismissed_for: Signal<Option<String>> = signal(None);
     let mention_dismissed_for: Signal<Option<String>> = signal(None);
+    let packages_requested = std::cell::Cell::new(false);
     effect(move || {
         let cur = store.draft.get();
+        if cur.trim_start().starts_with('/')
+            && store.packages.with_untracked(Vec::is_empty)
+            && !packages_requested.replace(true)
+        {
+            store.refresh_packages();
+        }
         for dismissed in [slash_dismissed_for, mention_dismissed_for] {
             if dismissed.with_untracked(|d| d.as_deref().is_some_and(|prev| prev != cur)) {
                 dismissed.set(None);
