@@ -282,18 +282,38 @@ impl AlanRuntime {
 
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
-        let read_res = tokio::time::timeout(config.startup_timeout, reader.read_line(&mut line))
-            .await
-            .context("timed out waiting for `alan host serve` readiness JSON")?;
-        let n = read_res.context("read `alan host serve` readiness line")?;
-        if n == 0 {
-            let status = child.wait().await.ok();
-            bail!("`alan host serve` exited before emitting instance_ready (status: {status:?})");
+        let startup_res: Result<(InstanceReadyInfo, AlanAppClient)> = async {
+            let read_res =
+                tokio::time::timeout(config.startup_timeout, reader.read_line(&mut line))
+                    .await
+                    .context("timed out waiting for `alan host serve` readiness JSON")?;
+            let n = read_res.context("read `alan host serve` readiness line")?;
+            if n == 0 {
+                bail!("`alan host serve` exited before emitting instance_ready");
+            }
+            let ready: InstanceReadyInfo = serde_json::from_str(line.trim_end_matches('\n'))
+                .with_context(|| format!("parse instance_ready JSON: `{}`", line.trim()))?;
+            let client = AlanAppClient::connect_socket(&ready.socket, "/agent/root").await?;
+            Ok((ready, client))
         }
-        let ready: InstanceReadyInfo = serde_json::from_str(line.trim_end_matches('\n'))
-            .with_context(|| format!("parse instance_ready JSON: `{}`", line.trim()))?;
+        .await;
 
-        let client = AlanAppClient::connect_socket(&ready.socket, "/agent/root").await?;
+        let (ready, client) = match startup_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(stdin);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                for export in owned_exports {
+                    let _ = export.shutdown().await;
+                }
+                if let Some(dir) = owned_export_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err(err);
+            }
+        };
+
         Ok(Self {
             child: Some(child),
             stdin: Some(stdin),
