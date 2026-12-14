@@ -5,7 +5,11 @@ use crate::{
     state::{Link, Store},
     worker::Intent,
 };
-use nsh_core::{element::input, prelude::*};
+use nsh_core::{
+    element::input,
+    keymap::{OverFocused, When},
+    prelude::*,
+};
 
 fn current(store: Store) -> Option<(crate::work::ProjectRoot, String)> {
     let i = store.focused()?;
@@ -123,6 +127,22 @@ pub(crate) fn render(store: Store) -> View {
             request,
         });
     };
+    let send_mod = send.clone();
+    on_key_with(
+        "mod+enter",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if open.get_untracked() {
+                send_mod();
+            }
+        },
+    );
+    let send_name = send.clone();
+    let send_task = send.clone();
     let form = column()
         .p(px(20.))
         .gap(px(10.))
@@ -133,7 +153,14 @@ pub(crate) fn render(store: Store) -> View {
                 .unwrap_or_else(|| "Waiting for a live bound project…".into())
         }))
         .child(title("Agent name"))
-        .child(field(error, true, name, "e.g. Release reviewer", false))
+        .child(field(
+            error,
+            true,
+            name,
+            "e.g. Release reviewer",
+            false,
+            send_name,
+        ))
         .child(title("First task"))
         .child(
             field(
@@ -142,6 +169,7 @@ pub(crate) fn render(store: Store) -> View {
                 task,
                 "Describe what this Agent should do…",
                 true,
+                send_task,
             )
             .h(px(94.)),
         )
@@ -167,6 +195,7 @@ fn field(
     value: Signal<String>,
     placeholder: &'static str,
     multi: bool,
+    on_submit: impl Fn() + 'static,
 ) -> View {
     view()
         .p(px(10.))
@@ -175,7 +204,11 @@ fn field(
         .child(
             {
                 let field = input().multiline(multi);
-                if multi { field.h_full() } else { field }
+                if multi {
+                    field.h_full().submit_behavior(SubmitBehavior::Submit)
+                } else {
+                    field
+                }
             }
             .auto_focus(focus)
             .placeholder(placeholder)
@@ -184,7 +217,8 @@ fn field(
             .on_change(move |s: &str| {
                 value.set(s.into());
                 error.set(String::new());
-            }),
+            })
+            .on_submit(move |_: &str| on_submit()),
         )
 }
 

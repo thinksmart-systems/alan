@@ -779,6 +779,11 @@ impl Session {
             .await
     }
 
+    pub async fn discard_queue(&self, agent: &str) -> Result<()> {
+        self.write(&format!("{agent}/machine/ctl"), b"queue-v1 discard")
+            .await
+    }
+
     pub async fn rollback(&self, agent: &str, turns: usize, tape_hash: u64) -> Result<()> {
         ensure!(
             (1..=u32::MAX as usize).contains(&turns),

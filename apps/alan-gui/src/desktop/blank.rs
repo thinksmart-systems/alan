@@ -5,7 +5,11 @@ use crate::{
     components::*,
     state::{ConfirmedSubmitTarget, Link},
 };
-use nsh_core::{element::input, prelude::*};
+use nsh_core::{
+    element::input,
+    keymap::{OverFocused, When},
+    prelude::*,
+};
 use serde_json::{Value, json};
 
 pub(super) fn identity(id: Id, env: &Environment) -> Value {
@@ -124,6 +128,31 @@ pub(super) fn render(store: Store, id: Id, env: Environment) -> View {
     let active = move || d.board.with(|b| b.active == Some(id) && !b.overview);
     let mut panel = column().p(px(20.)).gap(px(12.));
     if env != Environment::Home {
+        let submit = move || {
+            if let Err(message) = store.ask_from_view(id) {
+                store.toast.set(Some((message, false)));
+            }
+        };
+        on_key_with(
+            "mod+enter",
+            KeyOptions {
+                when: When::Always,
+                over_focused: OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| {
+                let blocked = store.confirm_quit.get_untracked()
+                    || store.confirm_action.with_untracked(Option::is_some)
+                    || store.desktop.delegation.get_untracked()
+                    || store.mount_picker_open.get_untracked()
+                    || store.open_prompt.with_untracked(Option::is_some)
+                    || store.palette_open.get_untracked()
+                    || store.settings_open.get_untracked();
+                if active() && !blocked {
+                    submit();
+                }
+            },
+        );
         let heading = move || format!("Ask Alan · {}", label(store, &env));
         panel = panel
             .child(body(heading).font_weight(FontWeight::SEMIBOLD))
@@ -138,8 +167,9 @@ pub(super) fn render(store: Store, id: Id, env: Environment) -> View {
                             .child(
                                 input()
                                     .multiline(true)
+                                    .submit_behavior(SubmitBehavior::Submit)
                                     .auto_focus(true)
-                                    .placeholder("What would you like to do?")
+                                    .placeholder("What would you like to do? (Enter to send, ⇧Enter for newline)")
                                     .text_size(px(ts::BODY))
                                     .h(px(100.))
                                     .value(move || {
@@ -150,17 +180,14 @@ pub(super) fn render(store: Store, id: Id, env: Environment) -> View {
                                         d.blank_text.update(|m| {
                                             m.insert(id, s.to_owned());
                                         })
-                                    }),
+                                    })
+                                    .on_submit(move |_: &str| submit()),
                             ),
                     )
                     .child(row().justify_end().child(button(
                         "Send →",
                         Tone::Primary,
-                        move || {
-                            if let Err(message) = store.ask_from_view(id) {
-                                store.toast.set(Some((message, false)));
-                            }
-                        },
+                        submit,
                     )))
             }))
             .child(when(

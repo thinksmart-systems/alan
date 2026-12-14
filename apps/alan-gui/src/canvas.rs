@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::ActionOutcome;
 use nsh_ui_sdk::{
     ButtonParts, ButtonPartsConfig, InputParts, InputPartsConfig, PopoverPartsConfig,
-    use_button_parts, use_input_parts, use_part, use_popover_parts,
+    use_button_parts, use_input_parts, use_layer_stack, use_part, use_popover_parts,
 };
 use serde_json::Value;
 
@@ -186,39 +186,33 @@ pub(crate) fn register_canvas_controls(store: Store) {
         );
     }
 
-    let _ = use_button_parts(
-        ButtonPartsConfig::with_args(ids::COMPOSER_INTERRUPT, "Interrupt Agent", move |_, _| {
-            if untracked(|| store.focus.try_get()).flatten().is_none() {
-                return ActionOutcome::Error("no active agent session".into());
-            }
-            store.interrupt();
-            ActionOutcome::Ok
-        })
-        .section("Composer")
-        .on_ui_press(move || {
-            store.interrupt();
-            Ok(())
-        }),
-    );
-
-    let _ = use_button_parts(
-        ButtonPartsConfig::with_args(
-            ids::COMPOSER_CONTINUE_QUEUE,
-            "Continue Queued Input",
-            move |_, _| {
+    for (id, label, continue_queue) in [
+        (ids::COMPOSER_INTERRUPT, "Interrupt Agent", false),
+        (ids::COMPOSER_CONTINUE_QUEUE, "Continue Queued Input", true),
+    ] {
+        let _ = use_button_parts(
+            ButtonPartsConfig::with_args(id, label, move |_, _| {
                 if untracked(|| store.focus.try_get()).flatten().is_none() {
                     return ActionOutcome::Error("no active agent session".into());
                 }
-                store.continue_queue();
+                if continue_queue {
+                    store.continue_queue();
+                } else {
+                    store.interrupt();
+                }
                 ActionOutcome::Ok
-            },
-        )
-        .section("Composer")
-        .on_ui_press(move || {
-            store.continue_queue();
-            Ok(())
-        }),
-    );
+            })
+            .section("Composer")
+            .on_ui_press(move || {
+                if continue_queue {
+                    store.continue_queue();
+                } else {
+                    store.interrupt();
+                }
+                Ok(())
+            }),
+        );
+    }
 
     let _ = use_button_parts(
         ButtonPartsConfig::with_args(
@@ -333,6 +327,7 @@ fn is_empty_live_session(i: &Instance) -> bool {
         && user_messages(i) == 0
         && !i.snap.messages.iter().any(|m| m.role == Role::Assistant)
         && i.live.is_empty()
+        && i.writes.is_empty()
         && i.snap.requests.is_empty()
 }
 
@@ -441,26 +436,6 @@ fn normalize_isolation_badge(raw: &str) -> String {
         Some(IsolationBacking::Shared) => "Shared".into(),
         Some(IsolationBacking::ReadOnly) => "RO".into(),
         None => raw.trim().to_string(),
-    }
-}
-
-#[cfg(test)]
-fn workstream_mode_badge(ws: &WorkstreamDto, branches: &[BranchInfo]) -> (&'static str, bool) {
-    match ws.write_mode.as_str() {
-        "worktree" => {
-            let branch_fallback = branches.iter().any(|b| {
-                (b.name == ws.name
-                    || (ws.worktree_ref.is_some() && b.workspace_ref == ws.worktree_ref))
-                    && b.backing_kind == Some(IsolationBacking::GitWorktree)
-            });
-            let ref_fallback = ws.worktree_ref.as_deref().is_some_and(|r| {
-                let lower = r.to_ascii_lowercase();
-                lower.contains("git-worktree") || lower.contains("git_worktree")
-            });
-            ("CoW", branch_fallback || ref_fallback)
-        }
-        "shared_queue" => ("Shared", false),
-        _ => ("RO", false),
     }
 }
 
@@ -740,23 +715,20 @@ fn lost_banner(store: Store) -> View {
 }
 
 fn notice_banner(store: Store) -> View {
+    let notice = move || store.focused().and_then(|i| i.snap.notice);
+    let is_error = move || notice().is_some_and(|n| n.is_error);
+    let accent = move || {
+        if is_error() {
+            ink::danger()
+        } else {
+            ink::wait()
+        }
+    };
     view().child(when(
-        move || store.focused().and_then(|i| i.snap.notice).is_some(),
+        move || notice().is_some(),
         move || {
-            let is_error = move || {
-                store
-                    .focused()
-                    .and_then(|i| i.snap.notice)
-                    .is_some_and(|n| n.is_error)
-            };
             card()
-                .border_color(move || {
-                    if is_error() {
-                        ink::danger()
-                    } else {
-                        ink::wait()
-                    }
-                })
+                .border_color(accent)
                 .bg(move || {
                     if is_error() {
                         ink::danger_wash()
@@ -770,31 +742,15 @@ fn notice_banner(store: Store) -> View {
                     row()
                         .gap(px(8.0))
                         .child(
-                            text(move || {
-                                store
-                                    .focused()
-                                    .and_then(|i| i.snap.notice)
-                                    .map(|n| n.kind)
-                                    .unwrap_or_default()
-                            })
-                            .text_size(px(ts::CAPTION))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || {
-                                if is_error() {
-                                    ink::danger()
-                                } else {
-                                    ink::wait()
-                                }
-                            }),
+                            text(move || notice().map(|n| n.kind).unwrap_or_default())
+                                .text_size(px(ts::CAPTION))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(accent),
                         )
                         .child(view().flex_1()),
                 )
                 .child(body(move || {
-                    store
-                        .focused()
-                        .and_then(|i| i.snap.notice)
-                        .map(|n| n.message)
-                        .unwrap_or_default()
+                    notice().map(|n| n.message).unwrap_or_default()
                 }))
         },
     ))
@@ -838,16 +794,52 @@ fn transcript(store: Store) -> View {
             })
             .unwrap_or_default()
     };
+    let pending_messages = move || {
+        store
+            .focused()
+            .map(|i| {
+                i.writes
+                    .iter()
+                    .filter(|w| {
+                        w.agent == i.snap.agent
+                            && w.creation.is_none()
+                            && !w.preview.trim().is_empty()
+                            && !i.snap.tape_inputs.contains(&w.id)
+                    })
+                    .map(|w| (w.id.clone(), w.preview.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
     column()
         .gap(px(18.0))
         .child(when(
-            move || messages().is_empty() && store.focused().is_some_and(|i| i.live.is_empty()),
+            move || {
+                messages().is_empty()
+                    && pending_messages().is_empty()
+                    && store.focused().is_some_and(|i| i.live.is_empty())
+            },
             || small("No messages yet."),
         ))
         .child(each(
             messages,
             |(scope, idx, m): &(String, usize, Message)| (scope.clone(), *idx, content_hash(m)),
             |m, _| message_row(m.get().2),
+        ))
+        .child(each(
+            pending_messages,
+            |(id, _): &(String, String)| id.clone(),
+            |item, _| {
+                let (_, preview_text) = item.get();
+                column()
+                    .gap(px(4.0))
+                    .opacity(0.72)
+                    .child(message_row(Message {
+                        role: Role::User,
+                        text: preview_text,
+                    }))
+                    .child(view().pl(px(36.0)).child(caption("sending…")))
+            },
         ))
         .child(when(
             move || store.focused().is_some_and(|i| !i.live.is_empty()),
@@ -928,25 +920,25 @@ pub(crate) fn message_row(message: Message) -> View {
 }
 
 fn is_read_only_action(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "read"
-            | "read_file"
-            | "cat"
-            | "ls"
-            | "list"
-            | "list_dir"
-            | "glob"
-            | "grep"
-            | "find"
-            | "search"
-            | "stat"
-            | "inspect"
-            | "view"
-            | "git_status"
-            | "git_diff"
-            | "git_log"
-    )
+    const RO: &[&str] = &[
+        "read",
+        "read_file",
+        "cat",
+        "ls",
+        "list",
+        "list_dir",
+        "glob",
+        "grep",
+        "find",
+        "search",
+        "stat",
+        "inspect",
+        "view",
+        "git_status",
+        "git_diff",
+        "git_log",
+    ];
+    RO.contains(&name.trim().to_ascii_lowercase().as_str())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1191,32 +1183,19 @@ fn collect_proof_chips(branches: &[BranchInfo], actions: &[ActionReceipt]) -> Ve
 }
 
 fn telemetry_cells(t: &TurnTelemetry) -> Vec<(&'static str, String)> {
-    let mut cells = Vec::new();
-    if let Some(ms) = t.elapsed_ms {
-        cells.push(("elapsed", compact_ms(ms)));
-    }
-    if let Some(in_tok) = t.input_tokens {
-        cells.push(("turn in", compact_tokens(in_tok)));
-    }
-    if let Some(out_tok) = t.output_tokens {
-        cells.push(("turn out", compact_tokens(out_tok)));
-    }
-    if let Some(cache_tok) = t.cache_tokens {
-        cells.push(("turn cache", compact_tokens(cache_tok)));
-    }
-    if let Some(cost) = t.cost_usd {
-        cells.push(("turn cost", compact_cost(cost)));
-    }
-    if let Some(turns) = t.turns {
-        cells.push(("turns", turns.to_string()));
-    }
-    if let Some(tools) = t.tool_count {
-        cells.push(("tools", tools.to_string()));
-    }
-    if let Some(iso) = t.isolation {
-        cells.push(("backing", iso.label().to_string()));
-    }
-    cells
+    [
+        ("elapsed", t.elapsed_ms.map(compact_ms)),
+        ("turn in", t.input_tokens.map(compact_tokens)),
+        ("turn out", t.output_tokens.map(compact_tokens)),
+        ("turn cache", t.cache_tokens.map(compact_tokens)),
+        ("turn cost", t.cost_usd.map(compact_cost)),
+        ("turns", t.turns.map(|v| v.to_string())),
+        ("tools", t.tool_count.map(|v| v.to_string())),
+        ("backing", t.isolation.map(|iso| iso.label().to_string())),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.map(|val| (k, val)))
+    .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1313,7 +1292,6 @@ fn handoff_receipt(store: Store) -> View {
                 ..
             } = item.get();
             let commands_open = signal(false);
-            let confirm_rollback = signal(false);
 
             let status_led_color = match activity {
                 Activity::Paused => ink::wait(),
@@ -1446,50 +1424,31 @@ fn handoff_receipt(store: Store) -> View {
                 },
             ));
             if can_rollback {
-                actions_row = actions_row
-                    .child(when(
-                        move || !confirm_rollback.get(),
-                        move || {
-                            button_sized("Rewind context", Tone::Quiet, BtnSize::Xs, move || {
-                                confirm_rollback.set(true);
-                            })
-                        },
-                    ))
-                    .child(when(
-                        move || confirm_rollback.get(),
-                        move || {
-                            let boot = source_key.clone();
-                            let agent = agent_path.clone();
-                            row()
-                                .gap(px(4.0))
-                                .child(button_sized(
-                                    "Rewind last turn (context only)",
-                                    Tone::Danger,
-                                    BtnSize::Xs,
-                                    move || {
-                                        confirm_rollback.set(false);
-                                        let target = store.confirm_tape(
-                                            &boot,
-                                            &agent,
-                                            &format!("{tape_hash:016x}"),
-                                        );
-                                        if let Err(reason) = target.and_then(|_| {
-                                            store.rollback_instance_turns(&boot, &agent, 1)
-                                        }) {
-                                            store.toast.set(Some((reason, false)));
-                                        }
-                                    },
-                                ))
-                                .child(button_sized(
-                                    "Cancel",
-                                    Tone::Quiet,
-                                    BtnSize::Xs,
-                                    move || {
-                                        confirm_rollback.set(false);
-                                    },
-                                ))
-                        },
-                    ));
+                let boot = source_key.clone();
+                let agent = agent_path.clone();
+                actions_row = actions_row.child(button_sized(
+                    "Rewind context",
+                    Tone::Quiet,
+                    BtnSize::Xs,
+                    move || {
+                        let boot = boot.clone();
+                        let agent = agent.clone();
+                        store.request_confirm(
+                            "Rewind last turn?",
+                            "Rewinds in-memory conversation context by 1 turn; workspace files are not reverted.",
+                            "Rewind -1 turn",
+                            move || {
+                                let target =
+                                    store.confirm_tape(&boot, &agent, &format!("{tape_hash:016x}"));
+                                if let Err(reason) = target
+                                    .and_then(|_| store.rollback_instance_turns(&boot, &agent, 1))
+                                {
+                                    store.toast.set(Some((reason, false)));
+                                }
+                            },
+                        );
+                    },
+                ));
             }
             let open_editor_btn = if let Some(ed) = use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR)
             {
@@ -1729,42 +1688,20 @@ fn handle_dropped_files(store: Store, uris: &[String]) {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SlashCommandHint {
-    command: &'static str,
-    description: &'static str,
-    hint: &'static str,
-}
-
-const SLASH_COMMANDS: &[SlashCommandHint] = &[
-    SlashCommandHint {
-        command: "/mount",
-        description: "Mount a host folder (read-only by default)",
-        hint: "⌘⇧M",
-    },
-    SlashCommandHint {
-        command: "/tape",
-        description: "Show the tape and checkpoints",
-        hint: "⌘T",
-    },
-    SlashCommandHint {
-        command: "/diff",
-        description: "Show changes",
-        hint: "⌘D",
-    },
-    SlashCommandHint {
-        command: "/attach",
-        description: "Copy the terminal attach command",
-        hint: "⌘⇧C",
-    },
-    SlashCommandHint {
-        command: "/stop",
-        description: "Stop the active run",
-        hint: "Esc",
-    },
+const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "/mount",
+        "Mount a host folder (read-only by default)",
+        "⌘⇧M",
+    ),
+    ("/tape", "Show the tape and checkpoints", "⌘T"),
+    ("/diff", "Show changes", "⌘D"),
+    ("/attach", "Copy the terminal attach command", "⌘⇧C"),
+    ("/discard", "Discard queued follow-up prompts", "✕"),
+    ("/stop", "Stop the active run", "Esc"),
 ];
 
-fn matching_slash_commands(draft: &str) -> Vec<&'static SlashCommandHint> {
+fn matching_slash_commands(draft: &str) -> Vec<(&'static str, &'static str, &'static str)> {
     let trimmed = draft.trim_start();
     if !trimmed.starts_with('/') || trimmed.contains(char::is_whitespace) {
         return Vec::new();
@@ -1772,39 +1709,24 @@ fn matching_slash_commands(draft: &str) -> Vec<&'static SlashCommandHint> {
     let lower = trimmed.to_ascii_lowercase();
     SLASH_COMMANDS
         .iter()
-        .filter(|c| c.command.starts_with(&lower))
+        .copied()
+        .filter(|(cmd, _, _)| cmd.starts_with(&lower))
         .collect()
 }
 
 fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
-    match raw_cmd.trim().to_ascii_lowercase().as_str() {
-        "/mount" => {
-            store.draft.set(String::new());
-            store.open_mount_picker();
-            true
-        }
-        "/tape" => {
-            store.draft.set(String::new());
-            store.stage_tab.set(StageTab::Tape);
-            true
-        }
-        "/diff" => {
-            store.draft.set(String::new());
-            store.stage_tab.set(StageTab::Changes);
-            true
-        }
-        "/attach" => {
-            store.draft.set(String::new());
-            store.copy_attach();
-            true
-        }
-        "/stop" => {
-            store.draft.set(String::new());
-            store.interrupt();
-            true
-        }
-        _ => false,
+    let cmd = raw_cmd.trim().to_ascii_lowercase();
+    match cmd.as_str() {
+        "/mount" => store.open_mount_picker(),
+        "/tape" => store.stage_tab.set(StageTab::Tape),
+        "/diff" => store.stage_tab.set(StageTab::Changes),
+        "/attach" => store.copy_attach(),
+        "/discard" => store.discard_queue(),
+        "/stop" => store.interrupt(),
+        _ => return false,
     }
+    store.draft.set(String::new());
+    true
 }
 
 fn last_whitespace_end(draft: &str) -> usize {
@@ -1883,6 +1805,7 @@ fn project_mention_candidates(
 
 fn modal_or_substage_active(store: Store) -> bool {
     store.confirm_quit.get_untracked()
+        || store.confirm_action.with_untracked(Option::is_some)
         || store.desktop.delegation.get_untracked()
         || store.mount_picker_open.get_untracked()
         || store.open_prompt.get_untracked().is_some()
@@ -1971,7 +1894,7 @@ fn mount_chip_view(
         )
 }
 
-fn popover_row(label: impl IntoReactive<SharedString>) -> View {
+fn popover_item_row() -> View {
     row()
         .px(px(8.0))
         .h(px(28.0))
@@ -1979,7 +1902,18 @@ fn popover_row(label: impl IntoReactive<SharedString>) -> View {
         .gap(px(8.0))
         .cursor_pointer()
         .hover(|s| s.bg(ink::hover()))
-        .child(small(label).text_color(ink::text()))
+}
+
+fn popover_row(label: impl IntoReactive<SharedString>) -> View {
+    popover_item_row().child(small(label).text_color(ink::text()))
+}
+
+fn popover_card(child: impl IntoElement) -> View {
+    card()
+        .p(px(4.0))
+        .gap(px(2.0))
+        .shadow(floating())
+        .child(child)
 }
 
 fn composer(store: Store) -> View {
@@ -2047,36 +1981,8 @@ fn composer(store: Store) -> View {
         },
     );
 
-    on_key_with(
-        "tab",
-        KeyOptions {
-            when: When::Always,
-            pass_through: true,
-            ..Default::default()
-        },
-        move |_| {
-            if modal_or_substage_active(store) {
-                return;
-            }
-            let target = active_chip_path
-                .get_untracked()
-                .filter(|p| {
-                    store
-                        .mount_chips
-                        .with_untracked(|chips| chips.iter().any(|c| c.path == *p))
-                })
-                .or_else(|| {
-                    store
-                        .mount_chips
-                        .with_untracked(|chips| chips.last().map(|c| c.path.clone()))
-                });
-            if let Some(path) = target {
-                store.toggle_mount_chip_rw(&path);
-            }
-        },
-    );
-
     // Escape cascade is unified globally through `AgentLayerStack` (`crate::handle_escape`).
+    // Global `Tab` is deliberately NOT hijacked for mount RO/RW toggling; users click the explicit badge.
 
     let chips_row = when(
         move || !store.mount_chips.with(Vec::is_empty),
@@ -2090,92 +1996,158 @@ fn composer(store: Store) -> View {
                     move |item, _| mount_chip_view(store, item.get(), active_chip_path),
                 ))
                 .child(view().flex_1())
-                .child(caption("Click or Tab to switch RO/RW"))
+                .child(caption("Click badge to switch RO/RW"))
         },
     );
 
-    let slash_hints = move || matching_slash_commands(&store.draft.get());
-    let slash_popover = when(
-        move || !slash_hints().is_empty(),
-        move || {
-            card()
-                .p(px(4.0))
-                .gap(px(2.0))
-                .shadow(floating())
-                .child(each(
-                    slash_hints,
-                    |h: &&SlashCommandHint| h.command,
-                    move |item, _| {
-                        let h = item.get();
-                        let cmd = h.command;
-                        row()
-                            .px(px(8.0))
-                            .h(px(28.0))
-                            .rounded(px(R_SM))
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ink::hover()))
-                            .on_press(move || {
-                                run_local_slash_command(store, cmd);
-                            })
-                            .child(mono(h.command))
-                            .child(small(h.description))
-                            .child(view().flex_1())
-                            .child(kbd(h.hint))
-                    },
-                ))
-        },
-    );
+    let slash_dismissed_for: Signal<Option<String>> = signal(None);
+    let mention_dismissed_for: Signal<Option<String>> = signal(None);
+    effect(move || {
+        let cur = store.draft.get();
+        if slash_dismissed_for.with_untracked(|d| d.as_deref().is_some_and(|prev| prev != cur)) {
+            slash_dismissed_for.set(None);
+        }
+        if mention_dismissed_for.with_untracked(|d| d.as_deref().is_some_and(|prev| prev != cur)) {
+            mention_dismissed_for.set(None);
+        }
+    });
 
+    let slash_hints = move || {
+        let draft = store.draft.get();
+        if slash_dismissed_for.with(|d| d.as_deref() == Some(draft.as_str())) {
+            return Vec::new();
+        }
+        matching_slash_commands(&draft)
+    };
+    let slash_open = move || !slash_hints().is_empty();
+    let slash_popover = when(slash_open, move || {
+        popover_card(each(
+            slash_hints,
+            |(cmd, _, _): &(&'static str, &'static str, &'static str)| *cmd,
+            move |item, _| {
+                let (cmd, desc, hint) = item.get();
+                popover_item_row()
+                    .on_press(move || {
+                        run_local_slash_command(store, cmd);
+                    })
+                    .child(mono(cmd))
+                    .child(small(desc))
+                    .child(view().flex_1())
+                    .child(kbd(hint))
+            },
+        ))
+    });
+
+    let at_mentions_cache: Signal<Vec<(String, &'static str)>> = signal(Vec::new());
+    let mention_scan_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let last_mention_key = std::rc::Rc::new(std::cell::RefCell::new(
+        None::<(String, Option<PathBuf>, Vec<String>, Vec<(PathBuf, bool)>)>,
+    ));
+    {
+        let mention_scan_gen = mention_scan_gen.clone();
+        let last_mention_key = last_mention_key.clone();
+        effect(move || {
+            let draft = store.draft.get();
+            let dismissed = mention_dismissed_for.with(|d| d.as_deref() == Some(draft.as_str()));
+            let Some(query) = (!dismissed)
+                .then(|| active_at_mention(&draft).map(str::to_string))
+                .flatten()
+            else {
+                *last_mention_key.borrow_mut() = None;
+                let _ = at_mentions_cache.try_set(Vec::new());
+                return;
+            };
+            let root = store
+                .focused()
+                .and_then(|i| i.project_dir)
+                .or_else(|| store.focused_project().map(|p| p.canonical_root_path));
+            let streams = store
+                .focused_project()
+                .map(|p| p.streams)
+                .unwrap_or_default();
+            let chips = store.mount_chips.get();
+            let scan_key = (
+                query.clone(),
+                root.clone(),
+                streams.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+                chips
+                    .iter()
+                    .map(|c| (c.path.clone(), c.read_write))
+                    .collect::<Vec<_>>(),
+            );
+            if last_mention_key.borrow().as_ref() == Some(&scan_key) {
+                return;
+            }
+            *last_mention_key.borrow_mut() = Some(scan_key);
+            let next_gen = mention_scan_gen.get().wrapping_add(1);
+            mention_scan_gen.set(next_gen);
+            let _ = at_mentions_cache.try_set(Vec::new());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let found = project_mention_candidates(root.as_deref(), &streams, &chips, &query);
+                let _ = tx.send(found);
+            });
+            let scan_gen_done = mention_scan_gen.clone();
+            spawn(async move {
+                if let Ok(found) = rx.await
+                    && scan_gen_done.get() == next_gen
+                {
+                    let _ = at_mentions_cache.try_set(found);
+                }
+            });
+        });
+    }
     let at_mentions = move || {
         let draft = store.draft.get();
-        let Some(query) = active_at_mention(&draft) else {
+        if mention_dismissed_for.with(|d| d.as_deref() == Some(draft.as_str()))
+            || active_at_mention(&draft).is_none()
+        {
             return Vec::new();
-        };
-        let root = store
-            .focused()
-            .and_then(|i| i.project_dir)
-            .or_else(|| store.focused_project().map(|p| p.canonical_root_path));
-        let streams = store
-            .focused_project()
-            .map(|p| p.streams)
-            .unwrap_or_default();
-        let chips = store.mount_chips.get();
-        project_mention_candidates(root.as_deref(), &streams, &chips, query)
+        }
+        at_mentions_cache.get()
     };
-    let mention_popover = when(
-        move || !at_mentions().is_empty(),
-        move || {
-            card()
-                .p(px(4.0))
-                .gap(px(2.0))
-                .shadow(floating())
-                .child(each(
-                    at_mentions,
-                    |(rel, kind): &(String, &'static str)| (rel.clone(), *kind),
-                    move |item, _| {
-                        let (rel, kind) = item.get();
-                        let insert_rel = rel.clone();
-                        row()
-                            .px(px(8.0))
-                            .h(px(28.0))
-                            .rounded(px(R_SM))
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ink::hover()))
-                            .on_press(move || {
-                                store.draft.update(|d| {
-                                    *d = replace_active_at_mention(d, &insert_rel);
-                                });
-                                input_ref.focus();
-                            })
-                            .child(mono(format!("@{rel}")))
-                            .child(view().flex_1())
-                            .child(caption(kind))
-                    },
-                ))
-        },
-    );
+    let mention_open = move || !at_mentions().is_empty();
+    let mention_popover = when(mention_open, move || {
+        popover_card(each(
+            at_mentions,
+            |(rel, kind): &(String, &'static str)| (rel.clone(), *kind),
+            move |item, _| {
+                let (rel, kind) = item.get();
+                let insert_rel = rel.clone();
+                popover_item_row()
+                    .on_press(move || {
+                        store.draft.update(|d| {
+                            *d = replace_active_at_mention(d, &insert_rel);
+                        });
+                        input_ref.focus();
+                    })
+                    .child(mono(format!("@{rel}")))
+                    .child(view().flex_1())
+                    .child(caption(kind))
+            },
+        ))
+    });
+
+    if let Some(stack) = use_layer_stack() {
+        stack.register_layer_with_getter(
+            "composer.slash_popover",
+            move || untracked(slash_open),
+            true,
+            move |_| {
+                let cur = store.draft.get_untracked();
+                let _ = slash_dismissed_for.try_set(Some(cur));
+            },
+        );
+        stack.register_layer_with_getter(
+            "composer.mention_popover",
+            move || untracked(mention_open),
+            true,
+            move |_| {
+                let cur = store.draft.get_untracked();
+                let _ = mention_dismissed_for.try_set(Some(cur));
+            },
+        );
+    }
 
     let posture_popover_content = posture_popover_parts.clone();
     let posture_popover = when(
@@ -2267,36 +2239,41 @@ fn composer(store: Store) -> View {
         let steer_parts = steer_parts.clone();
         let interrupt_parts = interrupt_parts.clone();
         move || {
+            let bound = |parts: &Option<ButtonParts>,
+                         label: &'static str,
+                         tone: Tone,
+                         fallback: fn(Store)| {
+                if let Some(p) = parts {
+                    p.bind_trigger(button_sized_view(label, tone, BtnSize::Xs))
+                } else {
+                    button_sized(label, tone, BtnSize::Xs, move || fallback(store))
+                }
+            };
             if running() {
-                let queue_btn = if let Some(p) = &submit_parts {
-                    p.bind_trigger(button_sized_view("Queue", Tone::Plain, BtnSize::Xs))
-                } else {
-                    button_sized("Queue", Tone::Plain, BtnSize::Xs, submit_action)
-                };
-                let steer_btn = if let Some(p) = &steer_parts {
-                    p.bind_trigger(button_sized_view("Steer", Tone::Plain, BtnSize::Xs))
-                } else {
-                    button_sized("Steer", Tone::Plain, BtnSize::Xs, move || {
-                        store.submit(true);
-                    })
-                };
-                let stop_btn = if let Some(p) = &interrupt_parts {
-                    p.bind_trigger(button_sized_view("Stop", Tone::Danger, BtnSize::Xs))
-                } else {
-                    button_sized("Stop", Tone::Danger, BtnSize::Xs, move || store.interrupt())
-                };
                 row()
                     .gap(px(6.0))
-                    .child(queue_btn)
-                    .child(steer_btn)
-                    .child(stop_btn)
+                    .child(bound(
+                        &submit_parts,
+                        "Queue",
+                        Tone::Plain,
+                        submit_composer_or_slash,
+                    ))
+                    .child(bound(&steer_parts, "Steer", Tone::Plain, |s| {
+                        s.submit(true)
+                    }))
+                    .child(view().pl(px(12.0)).child(bound(
+                        &interrupt_parts,
+                        "Stop",
+                        Tone::Danger,
+                        |s| s.interrupt(),
+                    )))
             } else {
-                let send_btn = if let Some(p) = &submit_parts {
-                    p.bind_trigger(button_sized_view("Send", Tone::Primary, BtnSize::Xs))
-                } else {
-                    button_sized("Send", Tone::Primary, BtnSize::Xs, submit_action)
-                };
-                row().child(send_btn)
+                row().child(bound(
+                    &submit_parts,
+                    "Send",
+                    Tone::Primary,
+                    submit_composer_or_slash,
+                ))
             }
         }
     };
@@ -2446,43 +2423,9 @@ mod tests {
     }
 
     #[test]
-    fn workstream_mode_badge_maps_cow_and_detects_git_worktree_fallback() {
-        let cow_ws = WorkstreamDto {
-            name: "feat".into(),
-            scope: "implement".into(),
-            persistence: "persistent".into(),
-            state: "idle".into(),
-            write_mode: "worktree".into(),
-            worktree_ref: Some("cow:feat".into()),
-            cron_binding: None,
-            updated_at: String::new(),
-        };
-        assert_eq!(workstream_mode_badge(&cow_ws, &[]), ("CoW", false));
-
-        let fallback_branch = BranchInfo {
-            root: Some("fixture".into()),
-            delivery: Default::default(),
-            name: "feat".into(),
-            status: "selected".into(),
-            base: None,
-            backing_kind: Some(IsolationBacking::GitWorktree),
-            workspace_ref: None,
-            summary: None,
-            diff_summary: None,
-            checks_summary: None,
-            changed_files: Vec::new(),
-            diff_lines: Vec::new(),
-        };
-        assert_eq!(
-            workstream_mode_badge(&cow_ws, &[fallback_branch]),
-            ("CoW", true)
-        );
-    }
-
-    #[test]
     fn slash_and_at_mention_helpers_match_expected_tokens() {
         assert_eq!(matching_slash_commands("/m").len(), 1);
-        assert_eq!(matching_slash_commands("/m")[0].command, "/mount");
+        assert_eq!(matching_slash_commands("/m")[0].0, "/mount");
         assert!(matching_slash_commands("/mount foo").is_empty());
 
         assert_eq!(active_at_mention("check @src/main"), Some("src/main"));
@@ -2918,6 +2861,41 @@ mod tests {
 
             popover.close().expect("popover close");
             assert!(!popover.is_open());
+        });
+    }
+
+    #[test]
+    fn composer_slash_popover_escape_dismisses_without_interrupting_and_optimistic_message_renders()
+    {
+        use nsh_ui_sdk::{AgentCoreHarness, LayerDismissReason};
+
+        let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            let v = dock(store);
+            (v, store)
+        });
+
+        harness.with_agent(move |_| {
+            store.draft.set("/dis".into());
+            let stack = use_layer_stack().expect("layer stack mounted");
+            let dismissed = stack.dismiss_top(LayerDismissReason::EscapeKey);
+            assert_eq!(
+                dismissed.as_ref().map(|d| d.id.as_str()),
+                Some("composer.slash_popover")
+            );
+            // Dismissing again returns None once slash popover is suppressed for this draft.
+            assert!(stack.dismiss_top(LayerDismissReason::EscapeKey).is_none());
+
+            // ConfirmAction modal integrates with AgentLayerStack Escape and accept/cancel.
+            let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let called_cb = called.clone();
+            store.request_confirm("Delete?", "Permanent.", "Delete", move || {
+                called_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert!(store.confirm_action.with_untracked(|o| o.is_some()));
+            store.accept_confirm();
+            assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(store.confirm_action.with_untracked(|o| o.is_none()));
         });
     }
 }
