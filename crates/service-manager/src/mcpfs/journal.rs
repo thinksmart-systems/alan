@@ -10,7 +10,8 @@ use uuid::Uuid;
 
 #[derive(Default)]
 struct State {
-    events: Stream,
+    events: Arc<Stream>,
+    epoch: u64,
     results: VecDeque<Vec<u8>>,
     seq: u64,
 }
@@ -19,8 +20,25 @@ struct State {
 pub(super) struct Journal(Arc<Mutex<State>>);
 
 impl Journal {
-    pub fn events(&self) -> Stream {
+    // Allocate stream paths downwards, apart from the bounded catalog's
+    // ascending entry numbers. Keep the catalog version in Qid.version.
+    pub fn segment(&self) -> (u64, Arc<Stream>) {
+        let state = self.0.lock().expect("MCP journal poisoned");
+        (u64::MAX - state.epoch, state.events.clone())
+    }
+
+    pub fn events(&self) -> Arc<Stream> {
         self.0.lock().expect("MCP journal poisoned").events.clone()
+    }
+
+    pub fn results_len(&self) -> usize {
+        self.0
+            .lock()
+            .expect("MCP journal poisoned")
+            .results
+            .iter()
+            .map(Vec::len)
+            .sum()
     }
 
     pub fn results(&self) -> Vec<u8> {
@@ -56,7 +74,8 @@ impl Journal {
         }
         if state.events.len_sync() >= 1024 * 1024 {
             state.events.append_sync(b"{\"reopen\":true}\n");
-            state.events = Stream::new();
+            state.events = Arc::default();
+            state.epoch += 1;
         }
         state.events.append_sync(format!("{row}\n").as_bytes());
     }
