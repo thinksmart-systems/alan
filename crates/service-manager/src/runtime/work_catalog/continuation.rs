@@ -132,15 +132,22 @@ pub(super) async fn check(
     assert_eq!(run(RESUME, stale).await, UiInputStatus::Failed);
     assert_eq!(read().await["streams"], current["streams"]);
     assert_eq!(run(RESUME, resume.clone()).await, UiInputStatus::Completed);
-    assert_eq!(run(RESUME, resume).await, UiInputStatus::Completed);
+    assert_eq!(run(RESUME, resume.clone()).await, UiInputStatus::Completed);
+    // Durable rows and in-memory dispatch receipts are separate
+    // observations. Either can settle between the two reads.
+    let settled = |v: &serde_json::Value, count: usize| {
+        v["recent"].as_array().unwrap().len() >= count
+            && v["active"] == json!([])
+            && v["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["state"] == "idle")
+    };
     let after = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let v = read().await;
-            // A dispatch can settle between reading the Ledger and the receipts.
-            if v["recent"].as_array().unwrap().len() >= 2
-                && v["active"] == json!([])
-                && v["streams"][0]["state"] == "idle"
-            {
+            if settled(&v, 2) {
                 break v;
             }
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -167,4 +174,59 @@ pub(super) async fn check(
     }
     assert!(updated["checkpoint_evidence"]["sha256"].is_string());
     assert_ne!(updated["checkpoint_evidence"], row["checkpoint_evidence"]);
+
+    const FORK: &str = "/mnt/work/fork";
+    let mut fork = resume;
+    fork["checkpoint_sha256"] = updated["checkpoint_evidence"]["sha256"].clone();
+    fork["id"] = json!(Uuid::new_v4());
+    fork["task"] = json!("explore alternatives");
+    assert!(
+        shell
+            .write(FORK, fork.to_string().as_bytes())
+            .await
+            .is_err()
+    );
+    fork["fork_title"] = json!("Alternative");
+    assert!(
+        shell
+            .write(RESUME, fork.to_string().as_bytes())
+            .await
+            .is_err()
+    );
+    assert!(
+        agent
+            .write(FORK, fork.to_string().as_bytes())
+            .await
+            .is_err()
+    );
+    let mut stale = fork.clone();
+    stale["id"] = json!(Uuid::new_v4());
+    stale["checkpoint_sha256"] = row["checkpoint_evidence"]["sha256"].clone();
+    assert_eq!(run(FORK, stale).await, UiInputStatus::Failed);
+    assert_eq!(read().await["streams"], after["streams"]);
+    assert_eq!(run(FORK, fork.clone()).await, UiInputStatus::Completed);
+    assert_eq!(run(FORK, fork.clone()).await, UiInputStatus::Completed);
+    let records = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        loop {
+            let v = read().await;
+            if settled(&v, 3) {
+                break v["streams"].as_array().unwrap().clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records.contains(updated));
+    let other = records.iter().find(|r| r["name"] != *name).unwrap();
+    assert_eq!(other["display_name"], "Alternative");
+    assert_eq!(other["forked_from"]["stream_name"], *name);
+    assert_eq!(
+        other["forked_from"]["checkpoint_sha256"],
+        fork["checkpoint_sha256"]
+    );
+    assert_eq!(other["state"], "idle");
+    assert_eq!(other["write_mode"], "read_only");
+    assert_ne!(other["rollout_ref"], updated["rollout_ref"]);
 }

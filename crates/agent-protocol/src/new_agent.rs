@@ -126,6 +126,9 @@ pub struct ResumeWorkRequest {
     pub root_pid: u64,
     pub stream_name: String,
     pub checkpoint_sha256: String,
+    /// Only the explicit fork operation supplies a new display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_title: Option<String>,
     pub task: String,
 }
 
@@ -146,6 +149,12 @@ impl ResumeWorkRequest {
             || self.task.trim().is_empty()
             || self.task.chars().count() > 1000
             || self.task.contains('\0')
+            || self.fork_title.as_ref().is_some_and(|title| {
+                title.is_empty()
+                    || title.trim() != title
+                    || title.chars().count() > 120
+                    || title.chars().any(char::is_control)
+            })
             || self.checkpoint_sha256.len() != 64
             || !self
                 .checkpoint_sha256
@@ -186,6 +195,7 @@ mod tests {
             stream_name: "review".into(),
             checkpoint_sha256: "f".repeat(64),
             task: "Continue".into(),
+            fork_title: None,
         };
         let input = req.clone().into_submission().unwrap();
         assert_eq!(input.id, req.id.to_string());
@@ -201,6 +211,10 @@ mod tests {
             r[key] = serde_json::json!("x");
             assert!(serde_json::from_value::<ResumeWorkRequest>(r).is_err());
         }
+        req.fork_title = Some("  ".into());
+        assert!(req.validate().is_err());
+        req.fork_title = Some("Alternative".into());
+        assert!(req.validate().is_ok());
         req.stream_name = "../ref".into();
         assert!(req.validate().is_err());
         req.stream_name = "review".into();

@@ -177,6 +177,7 @@ pub(super) enum LaunchGuard<'a> {
     Normal,
     Create,
     Resume(&'a str),
+    Fork(Option<&'a super::super::project_workstreams::ForkSource>),
 }
 
 /// Validate and transition/prepare a named workstream before spawning its child Agent Process.
@@ -187,7 +188,13 @@ pub(super) async fn prepare_workstream_launch(
 ) -> std::result::Result<PreparedWorkstreamLaunch, Box<PrelaunchFailure>> {
     revalidate_live_host_mounts(runtime, &request.host_mounts).await?;
 
-    let create_only = matches!(guard, LaunchGuard::Create);
+    if matches!(guard, LaunchGuard::Fork(None)) {
+        return Err(prelaunch_err(
+            "invalid_request",
+            "Fork needs an explicit selection.",
+        ));
+    }
+    let create_only = matches!(guard, LaunchGuard::Create | LaunchGuard::Fork(_));
     let explicit = !matches!(guard, LaunchGuard::Normal);
     let Some(stream_name) = request.stream_name.as_deref() else {
         if explicit || request.persistence == Some(WorkstreamPersistence::Persistent) {
@@ -484,6 +491,10 @@ pub(super) async fn prepare_workstream_launch(
         .isolated_workspace
         .as_ref()
         .map(|ctx| ctx.allocation.workspace_ref.clone());
+    if let LaunchGuard::Fork(Some(link)) = guard {
+        record.display_name = Some(request.role.clone());
+        record.forked_from = Some(Box::new(link.clone()));
+    }
     record.model_override.clone_from(&request.model);
 
     let persisted =

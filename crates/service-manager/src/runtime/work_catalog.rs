@@ -132,10 +132,17 @@ impl FlatFileService for WorkCatalog {
             ("new", true),
             ("promote", true),
             ("resume", true),
+            ("fork", true),
         ]
     }
 
     async fn read(&self, name: &str) -> Result<Vec<u8>, ErrorCode> {
+        if name == "fork" {
+            return Ok(
+                b"Start independent read-only work from the selected result. Supply fork_title.\n"
+                    .to_vec(),
+            );
+        }
         if name == "resume" {
             return Ok(b"Resume an idle read-only Workstream at the selected checkpoint. Check the Root input result and dispatch receipt.\n".to_vec());
         }
@@ -200,9 +207,12 @@ impl FlatFileService for WorkCatalog {
                     r.into_submission(),
                 )
             }
-            "resume" => {
+            "resume" | "fork" => {
                 let r: alan_agent_engine::ResumeWorkRequest =
                     serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
+                if r.fork_title.is_some() != (name == "fork") {
+                    return Err(ErrorCode::BadRequest);
+                }
                 (
                     target(r.boot_id, &r.project_key, r.root_pid)?,
                     r.into_submission(),
