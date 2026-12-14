@@ -384,25 +384,6 @@ fn workbench_root(store: Store) -> View {
                 },
             ))
     };
-    let settings = move || {
-        view()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .child(settings::render_rail(store))
-            .child(divider_v())
-            .child(
-                view()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .child(settings::render_page(store)),
-            )
-    };
 
     view()
         .flex()
@@ -425,8 +406,7 @@ fn workbench_root(store: Store) -> View {
                 .flex_row()
                 .flex_1()
                 .min_h(px(0.0))
-                .child(when(move || !store.settings_open.get(), workspace))
-                .child(when(move || store.settings_open.get(), settings))
+                .child(workspace())
                 .child(when(
                     move || store.desktop.menu.get(),
                     move || desktop::menu(store),
@@ -1305,7 +1285,16 @@ fn yield_bar(store: Store) -> View {
     let yield_answer_draft_parts = use_part::<InputParts>(ids::YIELD_ANSWER_DRAFT);
 
     view().child(when(
-        move || !store.settings_open.get() && !store.attention().is_empty(),
+        move || {
+            let focused = store.focused().map(|i| (i.key().to_string(), i.agent_path()));
+            let has_background_yield = store.attention().iter().any(|a| {
+                focused
+                    .as_ref()
+                    .is_none_or(|(k, agent)| a.key != *k || a.agent != *agent)
+                    || store.stage_obscured()
+            });
+            !store.settings_open.get() && has_background_yield
+        },
         move || {
             let bound_btn = |parts: &Option<ButtonParts>,
                              label: &'static str,

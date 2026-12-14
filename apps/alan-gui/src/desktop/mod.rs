@@ -189,6 +189,19 @@ pub(crate) fn install(store: Store) {
         });
         d.reveal.update(|n| *n += 1);
     });
+    effect(move || {
+        if !store.settings_open.get() {
+            let settings_id = d.board.with_untracked(|b| {
+                b.tiles
+                    .iter()
+                    .find(|t| t.target == Target::Settings && !t.hidden)
+                    .map(|t| t.id)
+            });
+            if let Some(id) = settings_id {
+                store.dismiss(id, true);
+            }
+        }
+    });
 }
 
 impl Store {
@@ -215,6 +228,7 @@ impl Store {
                 Target::Project(project) => {
                     json!({"kind":"project","tile_id":id,"project_key":project})
                 }
+                Target::Settings => json!({"kind":"settings","tile_id":id}),
                 Target::Namespace(boot) => self.desktop.pages.with(|pages| {
                     json!({"kind":"namespace","tile_id":id,"boot_id":boot,
                     "path":pages.get(boot).map(|p|p.path.as_str())})
@@ -250,7 +264,7 @@ impl Store {
             b.overview
                 || matches!(
                     b.active.and_then(|id| b.tile(id)).map(|t| &t.target),
-                    Some(Target::Namespace(_) | Target::Blank(_))
+                    Some(Target::Namespace(_) | Target::Blank(_) | Target::Settings)
                 )
         })
     }
@@ -366,11 +380,15 @@ impl Store {
     fn activate_selected(&self) {
         let d = self.desktop;
         d.menu.set(false);
-        self.settings_open.set(false);
         let target = d
             .board
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()));
+        let is_settings = target == Some(Target::Settings);
+        if self.settings_open.get_untracked() != is_settings {
+            self.settings_open.set(is_settings);
+        }
         match target {
+            Some(Target::Settings) => {}
             Some(Target::Agent(key, path)) => {
                 if path == "/agent/root" {
                     self.select_instance(&key);

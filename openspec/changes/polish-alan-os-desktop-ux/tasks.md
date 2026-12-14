@@ -15,12 +15,12 @@
 
 ## PR 2: P1 OS Spatial Shell & Input-First Slash Commands
 
-- [ ] 2.1 Remove the ghost sidebar (`rail.rs` drawer hidden behind Logo) and dead `/ <project>` breadcrumb from the System Bar; make `[a9] Alan` open Overview and streamline `+ New`.
-- [ ] 2.2 Merge Tile Header into a single `38px` Acme Tag Bar (`Close` instead of `Del`, `28×28px` zoom/drag hit area, long-running heartbeat, remove `Input`/`Output` naked links) and restrict the top Yield Bar to non-focused/background projects.
-- [ ] 2.3 Implement adaptive Tile + Scroll layout (`niri`/`PaperWM` 1–2 fill, 3+ horizontal scroll with preferred widths), zero-tile auto starter tile, clear active vs inactive tile/composer focus contrast, and inner vs desktop scroll gesture separation.
-- [ ] 2.4 Render pure visual micro-wireframe thumbnails in the bottom Dock (`axis`) with deterministic project hue, status dot, and off-viewport unread completion dot.
-- [ ] 2.5 Convert `Settings` into a first-class desktop tile rather than a full-screen takeover.
-- [ ] 2.6 Expand Composer Slash Commands to the unified 4-group system (Core / Workspace / Memory & Extensions / dynamic Skills) using `AutocompleteParts` with in-place two-stage pickers (`/model`, `/posture`, `/project`, `/resume`, `/memory`).
+- [x] 2.1 Remove the ghost sidebar (`rail.rs` drawer hidden behind Logo) and dead `/ <project>` breadcrumb from the System Bar; make `[a9] Alan` open Overview and streamline `+ New`.
+- [x] 2.2 Merge Tile Header into a single `38px` Acme Tag Bar (`Close` instead of `Del`, `28×28px` zoom/drag hit area, long-running heartbeat, remove `Input`/`Output` naked links) and restrict the top Yield Bar to non-focused/background projects.
+- [x] 2.3 Implement adaptive Tile + Scroll layout (`niri`/`PaperWM` 1–2 fill, 3+ horizontal scroll with preferred widths), zero-tile auto starter tile, clear active vs inactive tile/composer focus contrast, and inner vs desktop scroll gesture separation.
+- [x] 2.4 Render pure visual micro-wireframe thumbnails in the bottom Dock (`axis`) with deterministic project hue, status dot, and off-viewport unread completion dot.
+- [x] 2.5 Convert `Settings` into a first-class desktop tile rather than a full-screen takeover.
+- [x] 2.6 Expand Composer Slash Commands to the unified 4-group system (Core / Workspace / Memory & Extensions / dynamic Skills) using `AutocompleteParts` with in-place two-stage pickers (`/model`, `/posture`, `/project`, `/resume`, `/memory`).
 
 ## PR 3: P2 Swiss Plan 9 Visual Unity & Progressive Disclosure
 

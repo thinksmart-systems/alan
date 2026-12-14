@@ -18,6 +18,17 @@ fn hue_for(seed: &str) -> f32 {
     (hash_seed(seed) % 360) as f32
 }
 
+/// Deterministic accent color for a project or worker seed.
+pub(crate) fn seed_color(seed: &str) -> Hsla {
+    let hue = hue_for(seed) / 360.0;
+    let (s, l, a) = if components::is_dark() {
+        (0.55, 0.62, 0.9)
+    } else {
+        (0.55, 0.52, 0.85)
+    };
+    hsla(hue, s, l, a)
+}
+
 /// Small geometric mark identifying an agent, with a status dot.
 pub fn agent_avatar(
     seed: impl Into<String>,
@@ -25,20 +36,12 @@ pub fn agent_avatar(
     size_px: f32,
 ) -> View {
     let seed = seed.into();
-    let hue = hue_for(&seed) / 360.0;
     let dot = (size_px * 0.36).max(5.0);
-    let body = {
-        let (s, l, a) = if components::is_dark() {
-            (0.55, 0.62, 0.9)
-        } else {
-            (0.55, 0.52, 0.85)
-        };
-        view()
-            .w(px(size_px))
-            .h(px(size_px))
-            .rounded(px(size_px * 0.28))
-            .bg(hsla(hue, s, l, a))
-    };
+    let body = view()
+        .w(px(size_px))
+        .h(px(size_px))
+        .rounded(px(size_px * 0.28))
+        .bg(seed_color(&seed));
     view()
         .relative()
         .w(px(size_px))

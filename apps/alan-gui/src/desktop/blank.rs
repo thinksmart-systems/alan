@@ -47,7 +47,7 @@ impl Store {
             Target::Agent(k, _) | Target::Namespace(k) => Environment::Boot(k),
             Target::Project(k) => Environment::Project(k),
             Target::Blank(e) => e,
-            Target::Home => Environment::Home,
+            Target::Home | Target::Settings => Environment::Home,
         };
         self.open_tile(Target::Blank(env), true);
     }

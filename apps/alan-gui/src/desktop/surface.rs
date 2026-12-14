@@ -102,6 +102,7 @@ fn topic(store: Store, t: &Target) -> String {
         Target::Namespace(_) => "Namespace".into(),
         Target::Project(_) => "Project".into(),
         Target::Blank(_) => "New".into(),
+        Target::Settings => "Settings".into(),
         Target::Home => "Desktop".into(),
     }
 }
@@ -145,8 +146,11 @@ pub(crate) fn bar(store: Store) -> View {
         .child(
             row()
                 .cursor_pointer()
-                .tooltip(hint("Quick Open   ⌘K"))
-                .on_press(move || store.quick(""))
+                .tooltip(hint("Overview   ⌘0"))
+                .on_press(move || {
+                    d.board.update(|b| b.overview = !b.overview);
+                    d.reveal.update(|n| *n += 1);
+                })
                 .child(
                     view().bg(ink::accent()).px(px(5.)).py(px(3.)).child(
                         mono("a9")
@@ -156,18 +160,14 @@ pub(crate) fn bar(store: Store) -> View {
                 )
                 .child(title("Alan")),
         )
-        .child(action("+ New ▾", move || d.menu.update(|m| *m = !*m)))
         .child(
-            view().max_w(px(220.)).child(
-                mono(move || {
-                    if store.settings_open.get() {
-                        "Settings".into()
-                    } else {
-                        format!("/ {}", project(store, &super::current(store)))
-                    }
-                })
-                .truncate(),
-            ),
+            row()
+                .gap(px(0.))
+                .child(action("+ New", move || store.new_view()).tooltip(hint("New view   ⌘N")))
+                .child(
+                    action("▾", move || d.menu.update(|m| *m = !*m))
+                        .tooltip(hint("More ways to open")),
+                ),
         )
         .child(view().flex_1().h_full().window_drag(true))
         .child(when(
@@ -273,10 +273,21 @@ pub(crate) fn menu(store: Store) -> View {
                 .border_1()
                 .border_color(ink::line_strong())
                 .shadow(floating())
-                .child(item("New", "Blank view    ⌘N", |s| s.new_view()))
+                .child(item("Open project…", "Choose a folder    ⌘O", |s| {
+                    s.pick_project()
+                }))
                 .child(item("New Agent", "Read-only background task", |s| {
                     s.delegate()
                 }))
+                .child(item("Quick Chat", "Temporary scratchpad", |s| {
+                    s.open_scratchpad()
+                }))
+                .child(item(
+                    "Settings",
+                    "Providers, MCP, skills, memory    ⌘,",
+                    |s| s.open_settings(),
+                ))
+                .child(divider_h())
                 .child(item(
                     "New instance",
                     "Independent Root in this project",
@@ -287,13 +298,6 @@ pub(crate) fn menu(store: Store) -> View {
                     "Browse and resume in a new instance",
                     |s| s.browse_active(namespace::HISTORY),
                 ))
-                .child(divider_h())
-                .child(item("Open project…", "Choose a folder    ⌘O", |s| {
-                    s.pick_project()
-                }))
-                .child(item("Quick Chat", "Temporary scratchpad", |s| {
-                    s.open_scratchpad()
-                }))
                 .child(item("Namespace", "Browse the attached aP file tree", |s| {
                     s.browse_active("/")
                 })),
@@ -302,28 +306,37 @@ pub(crate) fn menu(store: Store) -> View {
 
 fn tag(store: Store, id: Id) -> View {
     let d = store.desktop;
-    let blank = matches!(target(store, id), Target::Blank(_));
-    let ns = matches!(target(store, id), Target::Namespace(_));
+    let initial = target(store, id);
+    let blank = matches!(initial, Target::Blank(_));
+    let ns = matches!(initial, Target::Namespace(_));
+    let is_settings = matches!(initial, Target::Settings);
+    let is_agent_like = !blank && !ns && !is_settings;
+    let is_running = move || {
+        active(store, id)
+            && store
+                .focused()
+                .is_some_and(|i| i.snap_current() && i.snap.activity == Activity::Running)
+    };
+    let is_paused = move || {
+        active(store, id)
+            && store.focused().is_some_and(|i| {
+                i.snap_current() && i.snap.queue.paused && i.snap.activity != Activity::Running
+            })
+    };
     let mut bar = row()
-        .h(px(32.))
+        .h(px(38.))
         .flex_shrink_0()
-        .gap(px(5.))
-        .px(px(9.))
+        .gap(px(6.))
+        .px(px(6.))
         .bg(move || tag_color(active(store, id)))
         .overflow_hidden()
         .child(
             view()
-                .w(px(14.))
-                .h(px(14.))
-                .border_1()
-                .border_color(ink::muted())
-                .bg(move || {
-                    if active(store, id) {
-                        hex(0x82cecc)
-                    } else {
-                        ink::clear()
-                    }
-                })
+                .w(px(28.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
                 .cursor_pointer()
                 .tooltip(hint("Click to zoom · Drag to reorder"))
                 .on_press(move || {
@@ -335,7 +348,21 @@ fn tag(store: Store, id: Id) -> View {
                         d.board.update(|b| b.move_by(id, ev.translation.x.0));
                         store.activate(id);
                     }
-                }),
+                })
+                .child(
+                    view()
+                        .w(px(12.))
+                        .h(px(12.))
+                        .border_1()
+                        .border_color(ink::muted())
+                        .bg(move || {
+                            if active(store, id) {
+                                hex(0x82cecc)
+                            } else {
+                                ink::clear()
+                            }
+                        }),
+                ),
         )
         .child(
             view()
@@ -350,35 +377,89 @@ fn tag(store: Store, id: Id) -> View {
         )
         .child(
             view()
+                .flex_1()
+                .min_w(px(0.))
                 .cursor_pointer()
                 .on_press(move || store.activate(id))
-                .child(mono(if blank {
-                    "/ New"
-                } else if ns {
-                    "/ Namespace"
-                } else {
-                    "/ Alan Agent"
-                })),
-        )
-        .child(
-            view()
-                .min_w(px(0.))
-                .max_w(px(194.))
-                .cursor_pointer()
-                .on_press(move || {
-                    let t = target(store, id);
-                    if let Some(k) = t.boot() {
-                        store.browse(k.into(), path(store, &t));
-                    }
-                })
                 .child(
-                    mono(move || path(store, &target(store, id)))
-                        .font_weight(FontWeight::BOLD)
-                        .truncate(),
+                    mono(move || {
+                        let t = target(store, id);
+                        let p = path(store, &t);
+                        if ns && !p.is_empty() {
+                            format!("/ Namespace · {p}")
+                        } else {
+                            format!("/ {}", topic(store, &t))
+                        }
+                    })
+                    .truncate(),
                 ),
-        )
+        );
+    if ns {
+        for (label, p) in [("Root", "/"), ("History", namespace::HISTORY)] {
+            bar = bar.child(action(label, move || {
+                if let Some(k) = target(store, id).boot() {
+                    store.browse(k.into(), p.into())
+                }
+            }));
+        }
+    } else if is_agent_like {
+        bar = bar
+            .child(when(is_running, move || {
+                row()
+                    .gap(px(6.))
+                    .child(status_dot(7.0, ink::run))
+                    .child(caption("running").text_color(ink::run()))
+                    .child(action("Stop", move || store.interrupt()))
+            }))
+            .child(when(is_paused, move || {
+                action("Continue", move || store.continue_queue())
+            }));
+        for (label, tab) in [
+            ("Chat", StageTab::Conversation),
+            ("Tape", StageTab::Tape),
+            ("Changes", StageTab::Changes),
+        ] {
+            let selected = move || {
+                if active(store, id) {
+                    store.stage_tab.get() == tab
+                } else {
+                    tab == StageTab::Conversation
+                }
+            };
+            bar = bar.child(
+                column()
+                    .h_full()
+                    .px(px(4.))
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_press(move || store.activate_tab(id, tab))
+                    .child(small(label).text_color(move || {
+                        if selected() {
+                            ink::accent()
+                        } else {
+                            ink::muted()
+                        }
+                    }))
+                    .child(
+                        view()
+                            .absolute()
+                            .bottom(px(0.))
+                            .h(px(2.))
+                            .w_full()
+                            .bg(move || {
+                                if selected() {
+                                    ink::accent()
+                                } else {
+                                    ink::clear()
+                                }
+                            }),
+                    ),
+            );
+        }
+    }
+    bar.child(action("Hide", move || store.dismiss(id, false)))
         .child(
-            action("Del", move || {
+            action("Close", move || {
                 let has_blank_draft = blank
                     && store
                         .desktop
@@ -386,11 +467,11 @@ fn tag(store: Store, id: Id) -> View {
                         .with_untracked(|m| m.get(&id).is_some_and(|s| !s.trim().is_empty()));
                 if has_blank_draft {
                     store.request_confirm(
-                        "Discard unsent draft?",
-                        "This view has an unsent draft that has not been submitted to any Alan host.",
-                        "Discard & Close",
-                        move || store.dismiss(id, true),
-                    );
+                    "Discard unsent draft?",
+                    "This view has an unsent draft that has not been submitted to any Alan host.",
+                    "Discard & Close",
+                    move || store.dismiss(id, true),
+                );
                 } else {
                     store.dismiss(id, true);
                 }
@@ -401,114 +482,6 @@ fn tag(store: Store, id: Id) -> View {
                 "Close view · Agent keeps running"
             })),
         )
-        .child(action("Hide", move || store.dismiss(id, false)));
-    if ns {
-        for (label, path) in [("Root", "/"), ("History", namespace::HISTORY)] {
-            bar = bar.child(action(label, move || {
-                if let Some(k) = target(store, id).boot() {
-                    store.browse(k.into(), path.into())
-                }
-            }));
-        }
-    } else if !blank {
-        bar = bar
-            .child(mono("|"))
-            .child(action("Input", move || {
-                store.activate_tab(id, StageTab::Conversation);
-                if let Some(p) = nsh_ui_sdk::use_part::<nsh_ui_sdk::InputParts>(
-                    crate::agent_bridge::ids::COMPOSER_DRAFT,
-                ) {
-                    p.input_ref().focus();
-                }
-            }))
-            .child(action("Output", move || {
-                let t = target(store, id);
-                if let Some(k) = t.boot() {
-                    store.browse(k.into(), format!("{}/io/output", path(store, &t)));
-                }
-            }));
-    }
-    bar.child(
-        view()
-            .flex_1()
-            .h_full()
-            .on_press(move || store.activate(id)),
-    )
-}
-fn header(store: Store, id: Id) -> View {
-    let mut v = row().px(px(15.)).h(px(48.)).gap(px(10.)).child(
-        view()
-            .flex_1()
-            .min_w(px(0.))
-            .cursor_pointer()
-            .on_press(move || store.activate(id))
-            .child(title(move || topic(store, &target(store, id))).truncate()),
-    );
-    v = v
-        .child(when(
-            move || {
-                active(store, id)
-                    && store
-                        .focused()
-                        .is_some_and(|i| i.snap_current() && i.snap.activity == Activity::Running)
-            },
-            move || action("Stop", move || store.interrupt()),
-        ))
-        .child(when(
-            move || {
-                active(store, id)
-                    && store.focused().is_some_and(|i| {
-                        i.snap_current()
-                            && i.snap.queue.paused
-                            && i.snap.activity != Activity::Running
-                    })
-            },
-            move || action("Continue", move || store.continue_queue()),
-        ));
-    for (label, tab) in [
-        ("Chat", StageTab::Conversation),
-        ("Tape", StageTab::Tape),
-        ("Changes", StageTab::Changes),
-    ] {
-        let selected = move || {
-            if active(store, id) {
-                store.stage_tab.get() == tab
-            } else {
-                tab == StageTab::Conversation
-            }
-        };
-        v = v.child(
-            column()
-                .h_full()
-                .justify_center()
-                .cursor_pointer()
-                .on_press(move || {
-                    store.activate_tab(id, tab);
-                })
-                .child(small(label).text_color(move || {
-                    if selected() {
-                        ink::accent()
-                    } else {
-                        ink::muted()
-                    }
-                }))
-                .child(
-                    view()
-                        .absolute()
-                        .bottom(px(0.))
-                        .h(px(2.))
-                        .w_full()
-                        .bg(move || {
-                            if selected() {
-                                ink::accent()
-                            } else {
-                                ink::clear()
-                            }
-                        }),
-                ),
-        );
-    }
-    v
 }
 fn passive(store: Store, id: Id) -> View {
     let messages = move || {
@@ -577,15 +550,16 @@ fn passive(store: Store, id: Id) -> View {
             view()
                 .m(px(18.))
                 .p(px(14.))
-                .h(px(90.))
+                .h(px(72.))
+                .bg(ink::well())
                 .border_1()
-                .border_color(ink::line_strong())
+                .border_color(ink::line())
                 .child(small(move || {
                     store.desktop.drafts.with(|m| {
                         m.get(&target(store, id))
                             .map(|d| preview(&d.text, 80))
                             .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "Continue with Alan…".into())
+                            .unwrap_or_else(|| "Click to focus…".into())
                     })
                 })),
         )
@@ -603,6 +577,26 @@ fn tile(store: Store, id: Id) -> View {
         content = content.child(super::blank::render(store, id, env));
     } else if let Target::Namespace(key) = target(store, id) {
         content = content.child(namespace::render(store, key));
+    } else if target(store, id) == Target::Settings {
+        content = content.child(
+            view()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .child(crate::settings::render_rail(store))
+                .child(divider_v())
+                .child(
+                    view()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .child(crate::settings::render_page(store)),
+                ),
+        );
     } else {
         let switching = move || {
             active(store, id)
@@ -623,8 +617,6 @@ fn tile(store: Store, id: Id) -> View {
             _ => Vec::new(),
         };
         content = content
-            .child(header(store, id))
-            .child(divider_h())
             .child(when(
                 move || active(store, id) && !results().is_empty(),
                 move || {
@@ -673,7 +665,7 @@ fn tile(store: Store, id: Id) -> View {
             if active(store, id) {
                 ink::accent()
             } else {
-                ink::muted()
+                ink::line()
             }
         })
         .bg(ink::card())
@@ -685,7 +677,14 @@ fn tile(store: Store, id: Id) -> View {
                 .flex_row()
                 .flex_1()
                 .min_h(px(0.))
-                .child(view().w(px(5.)).bg(hex(0xbcb98b)))
+                .child(view().w(px(4.)).bg(move || {
+                    let hue = crate::avatar::seed_color(&project(store, &target(store, id)));
+                    if active(store, id) {
+                        hue
+                    } else {
+                        hue.opacity(0.45)
+                    }
+                }))
                 .child(content),
         )
         .child(
@@ -757,7 +756,44 @@ pub(crate) fn render(store: Store) -> View {
                         .gap(px(GAP))
                         .child(each(list, |id: &Id| *id, move |v, _| tile(store, v.get()))),
                 )
-        }));
+        }))
+        .child(when(
+            move || d.board.with(|b| !b.overview && b.active.is_none()),
+            move || {
+                view()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.))
+                    .child(
+                        card()
+                            .w(px(440.))
+                            .p(px(24.))
+                            .gap(px(14.))
+                            .child(title("Alan OS Desktop"))
+                            .child(small(
+                                "Open a project, start a new view, or press ⌘K to jump anywhere.",
+                            ))
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(button("New view", Tone::Primary, move || {
+                                        store.new_view();
+                                    }))
+                                    .child(button("Open project…", Tone::Plain, move || {
+                                        store.pick_project();
+                                    }))
+                                    .child(button("Quick Chat", Tone::Quiet, move || {
+                                        store.open_scratchpad();
+                                    }))
+                                    .child(button("Settings", Tone::Quiet, move || {
+                                        store.open_settings();
+                                    })),
+                            ),
+                    )
+            },
+        ));
     let drag = signal(None::<(f32, f32)>);
     let axis = row()
         .relative()
@@ -906,10 +942,11 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
                 .gap(px(5.))
                 .h(px(17.))
                 .child(view().w(px(4.)).h(px(10.)).bg(move || {
-                    if matches!(target(store, id), Target::Namespace(_)) {
+                    let t = target(store, id);
+                    if matches!(t, Target::Namespace(_)) {
                         ink::run()
                     } else {
-                        ink::accent()
+                        crate::avatar::seed_color(&project(store, &t))
                     }
                 }))
                 .child(
@@ -936,6 +973,11 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
                         match i.agent_status(&p) {
                             "needs you" => return ink::wait(),
                             "running" => return ink::run(),
+                            _ if !active(store, id)
+                                && i.snap.messages.iter().any(|m| m.role == Role::Assistant) =>
+                            {
+                                return ink::accent();
+                            }
                             _ => {}
                         }
                     }

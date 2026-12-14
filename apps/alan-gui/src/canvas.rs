@@ -10,8 +10,9 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::ActionOutcome;
 use nsh_ui_sdk::{
-    ButtonParts, ButtonPartsConfig, InputParts, InputPartsConfig, PopoverPartsConfig,
-    use_button_parts, use_input_parts, use_layer_stack, use_part, use_popover_parts,
+    AutocompletePartsConfig, ButtonParts, ButtonPartsConfig, InputParts, InputPartsConfig,
+    PopoverPartsConfig, TriggerConfig, use_autocomplete_parts, use_button_parts, use_input_parts,
+    use_layer_stack, use_part, use_popover_parts,
 };
 use serde_json::Value;
 
@@ -26,7 +27,8 @@ use crate::model::{
     is_passing_branch_check, is_reject, option_label, plan_glyph,
 };
 use crate::state::{
-    Attention, ConfirmedSubmitTarget, DrawerTab, Instance, Link, StageTab, Store, preview,
+    Attention, ConfirmedSubmitTarget, DrawerTab, Instance, Link, SettingsTab, StageTab, Store,
+    preview,
 };
 use crate::{tactile, tape_view};
 
@@ -72,35 +74,31 @@ pub(crate) fn register_canvas_controls(store: Store) {
     type ConfirmedSubmitRequest = (ConfirmedSubmitTarget, String, Vec<(PathBuf, bool)>);
 
     fn parse_confirmed_submit_args(args: &[Value]) -> Result<ConfirmedSubmitRequest, String> {
-        let Some(Value::Object(obj)) = args.first() else {
-            return Err(
-            "confirmed submit requires `{ prompt, instance_key, agent, mounts? }` or `{ prompt, project_key, mounts? }`"
-                .into(),
-        );
-        };
-        let Some(prompt) = obj
+        let obj = args.first().and_then(Value::as_object).ok_or(
+            "confirmed submit requires `{ prompt, instance_key, agent, mounts? }` or `{ prompt, project_key, mounts? }`",
+        )?;
+        let prompt = obj
             .get("prompt")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-        else {
-            return Err("confirmed submit requires non-empty `prompt`".into());
-        };
-        let instance_key = non_empty_str_field(obj, "instance_key");
-        let agent = non_empty_str_field(obj, "agent");
-        let project_key = non_empty_str_field(obj, "project_key");
-        let target = match (instance_key, agent, project_key) {
+            .ok_or("confirmed submit requires non-empty `prompt`")?;
+        let target = match (
+            non_empty_str_field(obj, "instance_key"),
+            non_empty_str_field(obj, "agent"),
+            non_empty_str_field(obj, "project_key"),
+        ) {
             (Some(k), Some(a), None) => ConfirmedSubmitTarget::Instance {
-                instance_key: k.to_string(),
-                agent: a.to_string(),
+                instance_key: k.into(),
+                agent: a.into(),
             },
             (None, None, Some(p)) => ConfirmedSubmitTarget::Project {
-                project_key: p.to_string(),
+                project_key: p.into(),
             },
             _ => {
                 return Err(
-                "confirmed submit requires either `{ instance_key, agent }` or `{ project_key }`"
-                    .into(),
-            );
+                    "confirmed submit requires either `{ instance_key, agent }` or `{ project_key }`"
+                        .into(),
+                );
             }
         };
         let mut mounts = Vec::new();
@@ -108,12 +106,11 @@ pub(crate) fn register_canvas_controls(store: Store) {
             None | Some(Value::Null) => {}
             Some(Value::Array(items)) => {
                 for item in items {
-                    let Some(mount_obj) = item.as_object() else {
-                        return Err("confirmed submit `mounts` entries must be objects".into());
-                    };
-                    let Some(path) = non_empty_str_field(mount_obj, "path") else {
-                        return Err("confirmed submit mount entry requires non-empty `path`".into());
-                    };
+                    let mount_obj = item
+                        .as_object()
+                        .ok_or("confirmed submit `mounts` entries must be objects")?;
+                    let path = non_empty_str_field(mount_obj, "path")
+                        .ok_or("confirmed submit mount entry requires non-empty `path`")?;
                     let rw = match mount_obj.get("rw") {
                         None => false,
                         Some(Value::Bool(b)) => *b,
@@ -124,7 +121,7 @@ pub(crate) fn register_canvas_controls(store: Store) {
             }
             Some(_) => return Err("confirmed submit `mounts` must be an array".into()),
         }
-        Ok((target, prompt.to_string(), mounts))
+        Ok((target, prompt.into(), mounts))
     }
 
     fn parse_explicit_path_arg(args: &[Value], field: &str) -> Result<PathBuf, String> {
@@ -214,51 +211,50 @@ pub(crate) fn register_canvas_controls(store: Store) {
         );
     }
 
-    let _ = use_button_parts(
-        ButtonPartsConfig::with_args(
+    for (id, label, is_toggle, confirm_msg) in [
+        (
             ids::MOUNT_CHIP_TOGGLE,
             "Toggle Mount Access",
-            move |_, args| {
-                let (path, rw) = match parse_mount_chip_toggle_args(args) {
-                    Ok(parsed) => parsed,
-                    Err(msg) => return ActionOutcome::Error(msg),
-                };
-                if !untracked(|| store.set_mount_chip_rw(&path, rw)) {
-                    return ActionOutcome::Error(format!(
-                        "mount chip `{}` is not attached",
-                        path.display()
-                    ));
-                }
-                ActionOutcome::Ok
-            },
-        )
-        .section("Mounts")
-        .confirm("Change host mount access mode (RO/RW)?")
-        .on_ui_press(|| Ok(())),
-    );
-
-    let _ = use_button_parts(
-        ButtonPartsConfig::with_args(
+            true,
+            "Change host mount access mode (RO/RW)?",
+        ),
+        (
             ids::MOUNT_CHIP_REMOVE,
             "Remove Mount Chip",
-            move |_, args| {
-                let path = match parse_explicit_path_arg(args, "path") {
-                    Ok(p) => p,
-                    Err(msg) => return ActionOutcome::Error(msg),
+            false,
+            "Remove host mount chip from composer?",
+        ),
+    ] {
+        let _ = use_button_parts(
+            ButtonPartsConfig::with_args(id, label, move |_, args| {
+                let (path, ok) = if is_toggle {
+                    let (path, rw) = match parse_mount_chip_toggle_args(args) {
+                        Ok(parsed) => parsed,
+                        Err(msg) => return ActionOutcome::Error(msg),
+                    };
+                    let changed = untracked(|| store.set_mount_chip_rw(&path, rw));
+                    (path, changed)
+                } else {
+                    let path = match parse_explicit_path_arg(args, "path") {
+                        Ok(p) => p,
+                        Err(msg) => return ActionOutcome::Error(msg),
+                    };
+                    let removed = untracked(|| store.remove_mount_chip_exact(&path));
+                    (path, removed)
                 };
-                if !untracked(|| store.remove_mount_chip_exact(&path)) {
+                if !ok {
                     return ActionOutcome::Error(format!(
                         "mount chip `{}` is not attached",
                         path.display()
                     ));
                 }
                 ActionOutcome::Ok
-            },
-        )
-        .section("Mounts")
-        .confirm("Remove host mount chip from composer?")
-        .on_ui_press(|| Ok(())),
-    );
+            })
+            .section("Mounts")
+            .confirm(confirm_msg)
+            .on_ui_press(|| Ok(())),
+        );
+    }
 
     let _ = use_button_parts(
         ButtonPartsConfig::new(ids::STAGE_OPEN_EDITOR, "Open in Editor", move || {
@@ -950,16 +946,8 @@ fn group_actions(actions: Vec<ActionReceipt>) -> Vec<ActionGroup> {
     let mut groups: Vec<ActionGroup> = Vec::new();
     for action in actions {
         let ro = !action.running() && is_read_only_action(&action.name);
-        if ro
-            && let Some(last) = groups.last_mut()
-            && last.read_only
-        {
-            last.items.push(action);
-            continue;
-        }
-        if !ro
-            && let Some(last) = groups.last_mut()
-            && !last.read_only
+        if let Some(last) = groups.last_mut()
+            && last.read_only == ro
         {
             last.items.push(action);
             continue;
@@ -1286,13 +1274,9 @@ fn handoff_receipt(store: Store) -> View {
             } = item.get();
             let commands_open = signal(false);
 
-            let status_led_color = match activity {
-                Activity::Paused => ink::wait(),
-                _ => ink::run(),
-            };
-            let status_label = match activity {
-                Activity::Paused => "Paused",
-                _ => "Turn idle",
+            let (status_led_color, status_label) = match activity {
+                Activity::Paused => (ink::wait(), "Paused"),
+                _ => (ink::run(), "Turn idle"),
             };
 
             let mut receipt = card().p(px(16.0)).gap(px(12.0)).child(
@@ -1681,36 +1665,139 @@ fn handle_dropped_files(store: Store, uris: &[String]) {
     }
 }
 
-const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
-    (
-        "/mount",
-        "Mount a host folder (read-only by default)",
-        "⌘⇧M",
-    ),
-    ("/tape", "Show the tape and checkpoints", "⌘T"),
-    ("/diff", "Show changes", "⌘D"),
-    ("/attach", "Copy the terminal attach command", "⌘⇧C"),
-    ("/discard", "Discard queued follow-up prompts", "✕"),
-    ("/stop", "Stop the active run", "Esc"),
+const POSTURE_CHOICES: &[(Posture, &str)] = &[
+    (Posture::Governed, "Asks before effects outside the sandbox"),
+    (Posture::Smart, "Lets a reviewer approve routine effects"),
+    (Posture::Trusted, "Runs without approval prompts"),
 ];
 
-fn matching_slash_commands(draft: &str) -> Vec<(&'static str, &'static str, &'static str)> {
+/// Unified 4-group Slash Commands: Core / Workspace / Memory & Extensions (+ dynamic Skills).
+const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
+    ("/model", "Switch model or provider routing", "Core", "⌘,"),
+    ("/posture", "Set trust posture", "Core", "▾"),
+    ("/stop", "Stop the active run", "Core", "Esc"),
+    ("/discard", "Discard queued follow-up prompts", "Core", "✕"),
+    ("/mount", "Mount a host folder (RO)", "Workspace", "⌘⇧M"),
+    ("/project", "Switch bound project", "Workspace", "⌘O"),
+    ("/new", "Open a new blank view", "Workspace", "⌘N"),
+    ("/tape", "Show the tape and checkpoints", "Workspace", "⌘T"),
+    ("/diff", "Show changes", "Workspace", "⌘D"),
+    (
+        "/attach",
+        "Copy terminal attach command",
+        "Workspace",
+        "⌘⇧C",
+    ),
+    ("/memory", "Inspect persistent memory", "Extensions", "⌘,"),
+    ("/resume", "Browse session history", "Extensions", "hist"),
+    ("/settings", "Open Settings tile", "Extensions", "⌘,"),
+];
+
+fn slash_popover_items(store: Store, draft: &str) -> Vec<(String, String, String, String)> {
     let trimmed = draft.trim_start();
-    if !trimmed.starts_with('/') || trimmed.contains(char::is_whitespace) {
+    if !trimmed.starts_with('/') {
         return Vec::new();
     }
     let lower = trimmed.to_ascii_lowercase();
-    SLASH_COMMANDS
+    if let Some(rest) = lower.strip_prefix("/posture ") {
+        let q = rest.trim();
+        return POSTURE_CHOICES
+            .iter()
+            .filter(|(p, _)| q.is_empty() || p.label().to_ascii_lowercase().contains(q))
+            .map(|(p, d)| {
+                (
+                    format!("/posture {}", p.label().to_ascii_lowercase()),
+                    (*d).into(),
+                    "Posture".into(),
+                    p.label().into(),
+                )
+            })
+            .collect();
+    }
+    if let Some(rest) = lower.strip_prefix("/project ") {
+        let q = rest.trim();
+        return store.projects.with(|list| {
+            list.iter()
+                .filter(|p| q.is_empty() || p.display_name().to_ascii_lowercase().contains(q))
+                .take(8)
+                .map(|p| {
+                    (
+                        format!("/project {}", p.project_key),
+                        p.canonical_root_path.display().to_string(),
+                        "Project".into(),
+                        p.display_name(),
+                    )
+                })
+                .collect()
+        });
+    }
+    if trimmed.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, String, String, String)> = SLASH_COMMANDS
         .iter()
-        .copied()
-        .filter(|(cmd, _, _)| cmd.starts_with(&lower))
-        .collect()
+        .filter(|(cmd, _, _, _)| cmd.starts_with(&lower))
+        .map(|(cmd, desc, group, hint)| {
+            (
+                (*cmd).into(),
+                (*desc).into(),
+                (*group).into(),
+                (*hint).into(),
+            )
+        })
+        .collect();
+    store.packages.with(|pkgs| {
+        for pkg in pkgs.iter().filter(|p| p.export_kind == "skill") {
+            let cmd = format!("/{}", pkg.id);
+            if cmd.to_ascii_lowercase().starts_with(&lower) {
+                out.push((
+                    cmd,
+                    format!("Skill ({})", pkg.state),
+                    "Skill".into(),
+                    "skill".into(),
+                ));
+            }
+        }
+    });
+    out.truncate(12);
+    out
 }
 
 fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
-    let cmd = raw_cmd.trim().to_ascii_lowercase();
-    match cmd.as_str() {
+    let trimmed = raw_cmd.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(arg) = lower.strip_prefix("/posture ") {
+        if let Some(&(p, _)) = POSTURE_CHOICES
+            .iter()
+            .find(|(p, _)| p.label().eq_ignore_ascii_case(arg.trim()))
+        {
+            store.default_posture.set(p);
+            store.persist_prefs();
+            store.draft.set(String::new());
+            store
+                .toast
+                .set(Some((format!("Default posture: {}", p.label()), true)));
+            return true;
+        }
+        return false;
+    }
+    if let Some(arg) = trimmed.strip_prefix("/project ") {
+        let key = arg.trim();
+        if !key.is_empty() {
+            store.select_project(key);
+            store.draft.set(String::new());
+            return true;
+        }
+    }
+    match lower.as_str() {
         "/mount" => store.open_mount_picker(),
+        "/project" => store.draft.set("/project ".into()),
+        "/posture" => store.draft.set("/posture ".into()),
+        "/model" => store.open_settings_tab(SettingsTab::Routing),
+        "/memory" => store.open_settings_tab(SettingsTab::Memory),
+        "/resume" => store.browse_active("/mnt/history"),
+        "/settings" => store.open_settings(),
+        "/new" => store.new_view(),
         "/tape" => store.stage_tab.set(StageTab::Tape),
         "/diff" => store.stage_tab.set(StageTab::Changes),
         "/attach" => store.copy_attach(),
@@ -1718,7 +1805,9 @@ fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
         "/stop" => store.interrupt(),
         _ => return false,
     }
-    store.draft.set(String::new());
+    if !matches!(lower.as_str(), "/project" | "/posture") {
+        store.draft.set(String::new());
+    }
     true
 }
 
@@ -1998,35 +2087,47 @@ fn composer(store: Store) -> View {
     let mention_dismissed_for: Signal<Option<String>> = signal(None);
     effect(move || {
         let cur = store.draft.get();
-        if slash_dismissed_for.with_untracked(|d| d.as_deref().is_some_and(|prev| prev != cur)) {
-            slash_dismissed_for.set(None);
-        }
-        if mention_dismissed_for.with_untracked(|d| d.as_deref().is_some_and(|prev| prev != cur)) {
-            mention_dismissed_for.set(None);
+        for dismissed in [slash_dismissed_for, mention_dismissed_for] {
+            if dismissed.with_untracked(|d| d.as_deref().is_some_and(|prev| prev != cur)) {
+                dismissed.set(None);
+            }
         }
     });
 
+    let _autocomplete_parts = use_autocomplete_parts(
+        AutocompletePartsConfig::with_triggers(
+            "composer.autocomplete",
+            "Composer Slash & Mention Autocomplete",
+            vec![TriggerConfig::new('/'), TriggerConfig::new('@')],
+        )
+        .section("Composer"),
+    );
     let slash_hints = move || {
         let draft = store.draft.get();
         if slash_dismissed_for.with(|d| d.as_deref() == Some(draft.as_str())) {
             return Vec::new();
         }
-        matching_slash_commands(&draft)
+        slash_popover_items(store, &draft)
     };
     let slash_open = move || !slash_hints().is_empty();
     let slash_popover = when(slash_open, move || {
         popover_card(each(
             slash_hints,
-            |(cmd, _, _): &(&'static str, &'static str, &'static str)| *cmd,
+            |(cmd, _, group, _): &(String, String, String, String)| (cmd.clone(), group.clone()),
             move |item, _| {
-                let (cmd, desc, hint) = item.get();
+                let (cmd, desc, group, hint) = item.get();
+                let exec_cmd = cmd.clone();
                 popover_item_row()
                     .on_press(move || {
-                        run_local_slash_command(store, cmd);
+                        if !run_local_slash_command(store, &exec_cmd) {
+                            store.draft.set(format!("{exec_cmd} "));
+                        }
+                        input_ref.focus();
                     })
                     .child(mono(cmd))
-                    .child(small(desc))
+                    .child(small(desc).truncate())
                     .child(view().flex_1())
+                    .child(caption(group))
                     .child(kbd(hint))
             },
         ))
@@ -2123,23 +2224,27 @@ fn composer(store: Store) -> View {
     });
 
     if let Some(stack) = use_layer_stack() {
-        stack.register_layer_with_getter(
+        let reg = |id: &'static str,
+                   open: Box<dyn Fn() -> bool + Send + Sync>,
+                   dismissed: Signal<Option<String>>| {
+            stack.register_layer_with_getter(
+                id,
+                move || untracked(&*open),
+                true,
+                move |_| {
+                    let _ = dismissed.try_set(Some(store.draft.get_untracked()));
+                },
+            );
+        };
+        reg(
             "composer.slash_popover",
-            move || untracked(slash_open),
-            true,
-            move |_| {
-                let cur = store.draft.get_untracked();
-                let _ = slash_dismissed_for.try_set(Some(cur));
-            },
+            Box::new(slash_open),
+            slash_dismissed_for,
         );
-        stack.register_layer_with_getter(
+        reg(
             "composer.mention_popover",
-            move || untracked(mention_open),
-            true,
-            move |_| {
-                let cur = store.draft.get_untracked();
-                let _ = mention_dismissed_for.try_set(Some(cur));
-            },
+            Box::new(mention_open),
+            mention_dismissed_for,
         );
     }
 
@@ -2158,11 +2263,7 @@ fn composer(store: Store) -> View {
                         .py(px(6.0))
                         .child(caption("Trust posture for the next session")),
                 );
-            for (posture, summary) in [
-                (Posture::Governed, "Asks before effects outside the sandbox"),
-                (Posture::Smart, "Lets a reviewer approve routine effects"),
-                (Posture::Trusted, "Runs without approval prompts"),
-            ] {
+            for &(posture, summary) in POSTURE_CHOICES {
                 let close_popover = posture_popover_content.clone();
                 menu = menu.child(
                     popover_row(format!("{} — {summary}", posture.label()))
@@ -2228,11 +2329,11 @@ fn composer(store: Store) -> View {
         }
     };
 
-    let action_buttons = {
+    let run_controls = {
         let submit_parts = submit_parts.clone();
         let steer_parts = steer_parts.clone();
         let interrupt_parts = interrupt_parts.clone();
-        move || {
+        move |is_running: bool| {
             let bound = |parts: &Option<ButtonParts>,
                          label: &'static str,
                          tone: Tone,
@@ -2243,9 +2344,12 @@ fn composer(store: Store) -> View {
                     button_sized(label, tone, BtnSize::Xs, move || fallback(store))
                 }
             };
-            if running() {
+            if is_running {
                 row()
-                    .gap(px(6.0))
+                    .gap(px(10.0))
+                    .child(shortcut_hint("queue", "↩"))
+                    .child(shortcut_hint("steer", "⌘↩"))
+                    .child(shortcut_hint("stop", "Esc"))
                     .child(bound(
                         &submit_parts,
                         "Queue",
@@ -2262,28 +2366,17 @@ fn composer(store: Store) -> View {
                         |s| s.interrupt(),
                     )))
             } else {
-                row().child(bound(
-                    &submit_parts,
-                    "Send",
-                    Tone::Primary,
-                    submit_composer_or_slash,
-                ))
+                row()
+                    .gap(px(10.0))
+                    .child(shortcut_hint("send", "↩"))
+                    .child(shortcut_hint("newline", "⇧↩"))
+                    .child(bound(
+                        &submit_parts,
+                        "Send",
+                        Tone::Primary,
+                        submit_composer_or_slash,
+                    ))
             }
-        }
-    };
-
-    let hints = move || {
-        if running() {
-            row()
-                .gap(px(10.0))
-                .child(shortcut_hint("queue", "↩"))
-                .child(shortcut_hint("steer", "⌘↩"))
-                .child(shortcut_hint("stop", "Esc"))
-        } else {
-            row()
-                .gap(px(10.0))
-                .child(shortcut_hint("send", "↩"))
-                .child(shortcut_hint("newline", "⇧↩"))
         }
     };
 
@@ -2363,12 +2456,7 @@ fn composer(store: Store) -> View {
                         .child(view().child(each(
                             move || vec![running()],
                             |r: &bool| *r,
-                            move |_, _| hints(),
-                        )))
-                        .child(view().child(each(
-                            move || vec![running()],
-                            |r: &bool| *r,
-                            move |_, _| action_buttons(),
+                            move |r, _| run_controls(r.get()),
                         ))),
                 ),
         )
@@ -2418,9 +2506,15 @@ mod tests {
 
     #[test]
     fn slash_and_at_mention_helpers_match_expected_tokens() {
-        assert_eq!(matching_slash_commands("/m").len(), 1);
-        assert_eq!(matching_slash_commands("/m")[0].0, "/mount");
-        assert!(matching_slash_commands("/mount foo").is_empty());
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            assert_eq!(slash_popover_items(store, "/mo").len(), 2);
+            assert_eq!(slash_popover_items(store, "/mou")[0].0, "/mount");
+            assert!(slash_popover_items(store, "/mount foo").is_empty());
+            assert_eq!(slash_popover_items(store, "/posture ").len(), 3);
+            assert_eq!(slash_popover_items(store, "/posture tr").len(), 1);
+        });
 
         assert_eq!(active_at_mention("check @src/main"), Some("src/main"));
         assert_eq!(active_at_mention("plain text"), None);
@@ -2440,10 +2534,22 @@ mod tests {
         );
     }
 
+    fn bash_action(id: &str, status: &str, raw: &str) -> ActionReceipt {
+        ActionReceipt::from_files(id, "bash", status, raw)
+    }
+
+    fn mk_msg(role: Role, text: &str) -> Message {
+        Message {
+            role,
+            text: text.into(),
+        }
+    }
+
     #[test]
     fn only_observed_local_commands_survive_until_the_next_possible_edit() {
-        let local = |raw| ActionReceipt::from_files("a0", "bash", "completed", raw);
-        let passing = local(
+        let passing = bash_action(
+            "a0",
+            "completed",
             r#"{"title":"Bash cargo test","exit_code":0,"presentation":{"form":"command","cmdline":"cargo test","exit_code":0}}"#,
         );
         assert_eq!(
@@ -2458,7 +2564,10 @@ mod tests {
             r#"{"command":"cargo test","exit_code":101}"#,
             r#"{"command":"cargo test","success":false}"#,
         ] {
-            assert!(collect_proof_chips(&[], &[local(raw)]).is_empty(), "{raw}");
+            assert!(
+                collect_proof_chips(&[], &[bash_action("a0", "completed", raw)]).is_empty(),
+                "{raw}"
+            );
         }
         let edit = ActionReceipt::from_files("a1", "write_file", "completed", "{}");
         assert!(collect_proof_chips(&[], &[passing, edit]).is_empty());
@@ -2476,101 +2585,74 @@ mod tests {
 "#;
         let a2 = br#"{"version":1,"kind":"message","role":"assistant","content":"updated"}
 "#;
-
-        // 1) Earlier turn passed `cargo test`, later turn failed `cargo test` -> no green chip.
-        let mut tape = Vec::new();
-        tape.extend_from_slice(u1);
-        tape.extend_from_slice(a1);
-        tape.extend_from_slice(u2);
-        tape.extend_from_slice(a2);
+        let bash = |id, status| bash_action(id, status, r#"{"command":"cargo test"}"#);
+        let tape: Vec<u8> = [u1.as_slice(), a1, u2, a2].concat();
         let events = format!(
             "tape:{}\naction:a0\ntape:{}\ntape:{}\naction:a1\ntape:{}\n",
             u1.len(),
             a1.len(),
             u2.len(),
-            a2.len(),
+            a2.len()
         );
-        let mut actions = vec![
-            ActionReceipt::from_files("a0", "bash", "completed", r#"{"command":"cargo test"}"#),
-            ActionReceipt::from_files("a1", "bash", "failed", r#"{"command":"cargo test"}"#),
-        ];
-        tag_current_turn_actions(&mut actions, &tape, events.as_bytes());
-        assert!(collect_proof_chips(&[], &actions).is_empty());
-
-        // 2) Earlier turn passed `cargo test`, later turn edited code without re-running -> no stale chip.
-        let mut edited_actions = vec![
-            ActionReceipt::from_files("a0", "bash", "completed", r#"{"command":"cargo test"}"#),
-            ActionReceipt::from_files(
-                "a1",
-                "edit_file",
-                "completed",
-                r#"{"title":"Edit src/lib.rs"}"#,
-            ),
-        ];
-        tag_current_turn_actions(&mut edited_actions, &tape, events.as_bytes());
-        assert!(collect_proof_chips(&[], &edited_actions).is_empty());
-
-        // 3) Current turn had a failed `cargo test` then a later passing `cargo test` -> shows `cargo test`.
-        let mut single_turn_tape = Vec::new();
-        single_turn_tape.extend_from_slice(u1);
-        single_turn_tape.extend_from_slice(a1);
-        let single_turn_events = format!(
-            "tape:{}\naction:a0\naction:a1\naction:a2\ntape:{}\n",
-            u1.len(),
-            a1.len(),
+        let single_tape: Vec<u8> = [u1.as_slice(), a1].concat();
+        let run = |mut actions: Vec<ActionReceipt>, t: &[u8], ev: &str| {
+            tag_current_turn_actions(&mut actions, t, ev.as_bytes());
+            collect_proof_chips(&[], &actions)
+        };
+        assert!(
+            run(
+                vec![bash("a0", "completed"), bash("a1", "failed")],
+                &tape,
+                &events
+            )
+            .is_empty()
         );
-        let mut retry_pass = vec![
-            ActionReceipt::from_files("a0", "bash", "failed", r#"{"command":"cargo test"}"#),
-            ActionReceipt::from_files("a1", "edit_file", "completed", "{}"),
-            ActionReceipt::from_files("a2", "bash", "completed", r#"{"command":"cargo test"}"#),
-        ];
-        tag_current_turn_actions(
-            &mut retry_pass,
-            &single_turn_tape,
-            single_turn_events.as_bytes(),
+        let edit = ActionReceipt::from_files(
+            "a1",
+            "edit_file",
+            "completed",
+            r#"{"title":"Edit src/lib.rs"}"#,
         );
+        assert!(run(vec![bash("a0", "completed"), edit], &tape, &events).is_empty());
         assert_eq!(
-            collect_proof_chips(&[], &retry_pass),
+            run(
+                vec![
+                    bash("a0", "failed"),
+                    ActionReceipt::from_files("a1", "edit_file", "completed", "{}"),
+                    bash("a2", "completed")
+                ],
+                &single_tape,
+                &format!(
+                    "tape:{}\naction:a0\naction:a1\naction:a2\ntape:{}\n",
+                    u1.len(),
+                    a1.len()
+                ),
+            ),
             vec!["cargo test".to_string()]
         );
-
-        // 4) Current turn passed `cargo test` then later failed/running/cancelled -> invalidated.
+        let ev2 = format!(
+            "tape:{}\naction:a0\naction:a1\ntape:{}\n",
+            u1.len(),
+            a1.len()
+        );
         for later_status in ["failed", "error", "running", "cancelled"] {
-            let mut invalidated = vec![
-                ActionReceipt::from_files("a0", "bash", "completed", r#"{"command":"cargo test"}"#),
-                ActionReceipt::from_files(
-                    "a1",
-                    "bash",
-                    later_status,
-                    r#"{"command":"cargo test"}"#,
-                ),
-            ];
-            let ev = format!(
-                "tape:{}\naction:a0\naction:a1\ntape:{}\n",
-                u1.len(),
-                a1.len()
-            );
-            tag_current_turn_actions(&mut invalidated, &single_turn_tape, ev.as_bytes());
             assert!(
-                collect_proof_chips(&[], &invalidated).is_empty(),
+                run(
+                    vec![bash("a0", "completed"), bash("a1", later_status)],
+                    &single_tape,
+                    &ev2
+                )
+                .is_empty(),
                 "status {later_status} must invalidate earlier pass"
             );
         }
-
-        // 5) Branch checks_summary must only produce proof chips on explicit passing summaries.
-        let mk_branch = |checks: &str| BranchInfo {
-            root: Some("fixture".into()),
-            delivery: Default::default(),
-            name: "cand".into(),
-            status: "selected".into(),
-            base: Some("base".into()),
-            backing_kind: None,
-            workspace_ref: None,
-            summary: None,
-            diff_summary: None,
-            checks_summary: Some(checks.into()),
-            changed_files: Vec::new(),
-            diff_lines: Vec::new(),
+        let mk_branch = |checks: &str| {
+            let row = serde_json::json!({
+                "id": "cand", "version": 1, "base": "base", "status": "selected",
+                "workspace_ref": "work-cand", "root": format!("sha256:{}", "a".repeat(64)),
+                "checks_summary": checks, "delivery": "prepared",
+            });
+            crate::model::parse_branch_record("cand", &serde_json::to_vec(&row).unwrap())
         };
         assert!(collect_proof_chips(&[mk_branch("cargo test: 2 failed")], &[]).is_empty());
         assert!(
@@ -2585,7 +2667,7 @@ mod tests {
             ),
             vec![
                 "cargo test ok".to_string(),
-                "cargo clippy: 0 failed, 3 passed".to_string(),
+                "cargo clippy: 0 failed, 3 passed".to_string()
             ]
         );
     }
@@ -2600,9 +2682,8 @@ mod tests {
         };
         let a = record("a", "selected", "cargo check failed", "conflict");
         let b = record("b", "active", "cargo test ok", "applied");
-        let mut actions = vec![ActionReceipt::from_files(
+        let mut actions = vec![bash_action(
             "a1",
-            "bash",
             "completed",
             r#"{"command":"cargo test"}"#,
         )];
@@ -2629,119 +2710,63 @@ mod tests {
 
     #[test]
     fn handoff_receipt_key_invalidates_across_sources_and_updates() {
-        use crate::discovery::{Candidate, HostStatus};
-        use crate::state::Instance;
-
         let mk_instance = |boot: &str, agent: &str, verdict: &str| {
-            let mut snap = crate::client::Snapshot {
-                agent: agent.into(),
-                activity: Activity::Idle,
-                ..Default::default()
-            };
-            snap.messages.push(Message {
-                role: Role::User,
-                text: "go".into(),
-            });
-            snap.messages.push(Message {
-                role: Role::Assistant,
-                text: verdict.into(),
-            });
-            Instance {
-                candidate: Candidate {
-                    runtime_dir: PathBuf::from(format!("/tmp/{boot}")),
-                    status: HostStatus {
-                        version: 2,
-                        local_attachment_protocol_version: 4,
-                        boot_id: boot.into(),
-                        pid: 1,
-                        readiness: "ready".into(),
-                        socket: PathBuf::from(format!("/tmp/{boot}/Alan OS/namespace.ap.sock")),
-                    },
-                },
-                agent: Some(agent.into()),
-                focus_epoch: 0,
-                link: Link::Live,
-                snap,
-                live: String::new(),
-                output_watermark: 0,
-                writes: Vec::new(),
-                managed: false,
-                ephemeral: false,
-                project_name: None,
-                project_dir: None,
-                posture: String::new(),
-            }
+            let mut inst = crate::agent_bridge::tests::mock_live_instance(boot, agent, agent);
+            inst.snap.activity = Activity::Idle;
+            inst.snap
+                .messages
+                .extend([mk_msg(Role::User, "go"), mk_msg(Role::Assistant, verdict)]);
+            inst
         };
 
-        let a = mk_instance("boot-a", "/agent/1", "Done A");
-        let b = mk_instance("boot-b", "/agent/1", "Done A");
+        let (a, b) = (
+            mk_instance("boot-a", "/agent/1", "Done A"),
+            mk_instance("boot-b", "/agent/1", "Done A"),
+        );
         let ra = build_handoff_receipt(&a).expect("receipt A");
         let rb = build_handoff_receipt(&b).expect("receipt B");
         assert_ne!(handoff_receipt_key(&ra), handoff_receipt_key(&rb));
 
-        // A new turn can produce an identical verdict, proof set and telemetry.
-        // Its receipt must not inherit the previous Rewind confirmation.
         let mut changed = mk_instance("boot-a", "/agent/1", "Done A");
         changed.snap.tape_hash = 42;
-        let newer = build_handoff_receipt(&changed).unwrap();
-        assert_ne!(handoff_receipt_key(&ra), handoff_receipt_key(&newer));
+        assert_ne!(
+            handoff_receipt_key(&ra),
+            handoff_receipt_key(&build_handoff_receipt(&changed).unwrap())
+        );
         changed.snap.child_issue = Some(crate::client::ChildIssue::Exited);
         assert!(build_handoff_receipt(&changed).is_none());
 
-        let mut same_boot_other_agent = mk_instance("boot-a", "/agent/2", "Done A");
-        let r_other_agent =
-            build_handoff_receipt(&same_boot_other_agent).expect("receipt other agent");
-        assert_ne!(
-            handoff_receipt_key(&ra),
-            handoff_receipt_key(&r_other_agent)
-        );
+        let mut other = mk_instance("boot-a", "/agent/2", "Done A");
+        let r_other = build_handoff_receipt(&other).expect("receipt other agent");
+        assert_ne!(handoff_receipt_key(&ra), handoff_receipt_key(&r_other));
 
-        same_boot_other_agent
-            .snap
-            .actions
-            .push(ActionReceipt::from_files(
-                "a0",
-                "bash",
-                "completed",
-                r#"{"command":"cargo test"}"#,
-            ));
-        let r_with_proof =
-            build_handoff_receipt(&same_boot_other_agent).expect("receipt with proof");
-        assert_ne!(
-            handoff_receipt_key(&r_other_agent),
-            handoff_receipt_key(&r_with_proof)
-        );
+        other.snap.actions.push(bash_action(
+            "a0",
+            "completed",
+            r#"{"command":"cargo test"}"#,
+        ));
+        let r_proof = build_handoff_receipt(&other).expect("receipt with proof");
+        assert_ne!(handoff_receipt_key(&r_other), handoff_receipt_key(&r_proof));
     }
 
     #[test]
     fn action_group_key_invalidates_across_sources_and_action_contents() {
-        let g1 = ActionGroup {
+        let mk_group = |raw| ActionGroup {
             id: "a0".into(),
             read_only: true,
             items: vec![ActionReceipt::from_files(
                 "a0",
                 "read_file",
                 "completed",
-                r#"{"title":"Read src/a.rs"}"#,
+                raw,
             )],
         };
-        let g2 = ActionGroup {
-            id: "a0".into(),
-            read_only: true,
-            items: vec![ActionReceipt::from_files(
-                "a0",
-                "read_file",
-                "completed",
-                r#"{"title":"Read src/b.rs"}"#,
-            )],
-        };
-        // Different Agent Process / instance scopes with identical group IDs/sizes/running counts
-        // must produce distinct keys.
+        let g1 = mk_group(r#"{"title":"Read src/a.rs"}"#);
+        let g2 = mk_group(r#"{"title":"Read src/b.rs"}"#);
         assert_ne!(
             action_group_key(&("boot-a|/agent/1".into(), g1.clone())),
             action_group_key(&("boot-b|/agent/1".into(), g1.clone())),
         );
-        // Same scope with different rendered action content must also invalidate.
         assert_ne!(
             action_group_key(&("boot-a|/agent/1".into(), g1)),
             action_group_key(&("boot-a|/agent/1".into(), g2)),
@@ -2759,74 +2784,42 @@ mod tests {
 
     #[test]
     fn fresh_idle_session_with_static_metadata_does_not_emit_handoff_receipt() {
-        use crate::discovery::{Candidate, HostStatus};
-        use crate::state::Instance;
-
-        let mut inst = Instance {
-            candidate: Candidate {
-                runtime_dir: PathBuf::from("/tmp/quick"),
-                status: HostStatus {
-                    version: 2,
-                    local_attachment_protocol_version: 4,
-                    boot_id: "boot-quick".into(),
-                    pid: 1,
-                    readiness: "ready".into(),
-                    socket: PathBuf::from("/tmp/quick/Alan OS/namespace.ap.sock"),
-                },
-            },
-            agent: Some("/agent/root".into()),
-            focus_epoch: 0,
-            link: Link::Live,
-            snap: crate::client::Snapshot {
-                agent: "/agent/root".into(),
-                activity: Activity::Idle,
-                telemetry: TurnTelemetry {
-                    elapsed_ms: Some(1000),
-                    cost_usd: Some(0.0),
-                    isolation: Some(IsolationBacking::Shared),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            live: String::new(),
-            output_watermark: 0,
-            writes: Vec::new(),
-            managed: true,
-            ephemeral: true,
-            project_name: Some("Quick Chat".into()),
-            project_dir: None,
-            posture: "governed".into(),
+        let mut inst = crate::agent_bridge::tests::mock_live_instance(
+            "boot-quick",
+            "/agent/root",
+            "/agent/root",
+        );
+        inst.snap.activity = Activity::Idle;
+        inst.managed = true;
+        inst.ephemeral = true;
+        inst.project_name = Some("Quick Chat".into());
+        inst.posture = "governed".into();
+        inst.snap.telemetry = TurnTelemetry {
+            elapsed_ms: Some(1000),
+            cost_usd: Some(0.0),
+            isolation: Some(IsolationBacking::Shared),
+            ..Default::default()
         };
-
         assert!(is_empty_live_session(&inst));
         assert_eq!(build_handoff_receipt(&inst), None);
 
-        // Boot-time work (a turn, a read action) without a user message is not a handoff.
         inst.snap.telemetry.turns = Some(1);
-        inst.snap.actions.push(ActionReceipt {
-            id: "a0".into(),
-            name: "read_file".into(),
-            status: "ok".into(),
-            title: "read AGENTS.md".into(),
-            command: None,
-            in_current_turn: true,
-        });
+        inst.snap.actions.push(ActionReceipt::from_files(
+            "a0",
+            "read_file",
+            "ok",
+            r#"{"title":"read AGENTS.md"}"#,
+        ));
         assert!(is_empty_live_session(&inst));
         assert_eq!(build_handoff_receipt(&inst), None);
 
-        inst.snap.messages.push(Message {
-            role: Role::User,
-            text: "Say hello".into(),
-        });
+        inst.snap.messages.push(mk_msg(Role::User, "Say hello"));
         assert!(!is_empty_live_session(&inst));
         assert!(build_handoff_receipt(&inst).is_some());
 
         inst.snap.telemetry.turns = None;
         inst.snap.actions.clear();
-        inst.snap.messages.push(Message {
-            role: Role::Assistant,
-            text: "Hello!".into(),
-        });
+        inst.snap.messages.push(mk_msg(Role::Assistant, "Hello!"));
         assert!(build_handoff_receipt(&inst).is_some());
     }
 
