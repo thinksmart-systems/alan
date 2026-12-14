@@ -524,8 +524,6 @@ pub struct Store {
     pub workstream_persistence: Signal<&'static str>,
     /// Inline `+ New Workstream` write mode ("read-only" | "shared-queue" | "worktree").
     pub workstream_write_mode: Signal<&'static str>,
-    /// Sidebar projects/instances whose workstreams & /proc tree is expanded.
-    pub expanded_projects: Signal<HashSet<Key>>,
     /// Live `alan ns reify` Finder mount paths keyed by instance boot_id.
     pub mounted_paths: Signal<HashMap<Key, PathBuf>>,
     /// Dedicated Settings & Extensions Hub (`⌘,`).
@@ -608,7 +606,6 @@ impl Store {
             workstream_scope: signal(String::new()),
             workstream_persistence: signal("persistent"),
             workstream_write_mode: signal("read-only"),
-            expanded_projects: signal(HashSet::new()),
             mounted_paths: signal(HashMap::new()),
             settings_open: signal(false),
             settings_tab: signal(SettingsTab::General),
@@ -1443,10 +1440,6 @@ impl Store {
         self.rack_bay_open.set(next_open);
     }
 
-    pub fn focus_agent_from_bay(&self, key: &str, agent: String) {
-        self.focus_agent(key, agent);
-    }
-
     fn saved_grant_for_path(&self, path: &Path, rw: bool) -> (Option<String>, Option<String>) {
         self.saved_grants.with_untracked(|grants| {
             grants
@@ -1809,14 +1802,6 @@ impl Store {
                 epoch,
             });
         }
-    }
-
-    pub fn toggle_project_tree(&self, key: &str) {
-        self.expanded_projects.update(|set| {
-            if !set.remove(key) {
-                set.insert(key.to_string());
-            }
-        });
     }
 
     pub fn rollback(&self, turns: usize) {

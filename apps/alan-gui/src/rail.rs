@@ -1,7 +1,3 @@
-//! Left sidebar: one source list for projects, external terminal sessions and
-//! Quick Chat. The active project expands inline into `Root`, Workstreams, live
-//! child Processes and a `New workstream` entry (`rack_bay_open`).
-
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, AgentItem, OffPageDescriptor};
@@ -14,11 +10,9 @@ use nsh_ui_sdk::{
 use serde_json::Value;
 
 use crate::agent_bridge::ids;
-use crate::avatar::{self, AvatarRole};
-use crate::cli_bridge::{ProjectRecordDto, WorkstreamDto};
+use crate::cli_bridge::ProjectRecordDto;
 use crate::components::*;
 use crate::discovery::Candidate;
-use crate::model::{BranchInfo, IsolationBacking};
 use crate::state::{Instance, Store};
 
 pub const SIDEBAR_W: f32 = 248.0;
@@ -56,282 +50,6 @@ fn status_color(word: &str) -> Hsla {
     }
 }
 
-fn compact_isolation_tag(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "worktree" | "git_worktree" | "git-worktree" | "cow" | "native_cow" | "clonefile"
-        | "ficlone" | "isolated_cow" | "isolated" => "CoW".into(),
-        "shared_queue" | "shared" | "rw" | "read_write" => "Shared".into(),
-        "read_only" | "read-only" | "ro" | "" => "RO".into(),
-        _ => raw.trim().to_string(),
-    }
-}
-
-fn workstream_isolation_badge(ws: &WorkstreamDto, branches: &[BranchInfo]) -> (String, bool) {
-    let tag = compact_isolation_tag(&ws.write_mode);
-    if tag == "CoW" {
-        let branch_fallback = branches.iter().any(|b| {
-            (b.name == ws.name || (ws.worktree_ref.is_some() && b.workspace_ref == ws.worktree_ref))
-                && b.backing_kind == Some(IsolationBacking::GitWorktree)
-        });
-        let ref_fallback = ws.worktree_ref.as_deref().is_some_and(|r| {
-            let lower = r.to_ascii_lowercase();
-            lower.contains("git-worktree") || lower.contains("git_worktree")
-        });
-        return (tag, branch_fallback || ref_fallback);
-    }
-    (tag, false)
-}
-
-fn process_isolation_badge(raw: &str) -> (String, bool) {
-    let tag = compact_isolation_tag(raw);
-    let lower = raw.trim().to_ascii_lowercase();
-    let fallback = IsolationBacking::parse(raw) == Some(IsolationBacking::GitWorktree)
-        || lower.contains("git-worktree")
-        || lower.contains("git_worktree");
-    (tag, fallback)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum AgentRowKind {
-    Root {
-        live_key: Option<String>,
-        agent_path: String,
-        project_key: Option<String>,
-    },
-    Workstream {
-        project_key: String,
-    },
-    Process {
-        live_key: String,
-        agent_path: String,
-    },
-}
-
-/// One row in the active project's inline agent list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct AgentRow {
-    key: String,
-    title: String,
-    pid: Option<u64>,
-    avatar_seed: String,
-    avatar_role: AvatarRole,
-    status: &'static str,
-    is_focused: bool,
-    isolation_tag: Option<String>,
-    git_worktree_fallback: bool,
-    has_cron: bool,
-    kind: AgentRowKind,
-}
-
-fn agent_choice_id(live_key: &str, agent_path: &str) -> String {
-    format!("{live_key}::{agent_path}")
-}
-
-fn resolve_agent_choice(rows: &[AgentRow], raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    rows.iter().find_map(|c| match &c.kind {
-        AgentRowKind::Root {
-            live_key: Some(live_key),
-            agent_path,
-            ..
-        }
-        | AgentRowKind::Process {
-            live_key,
-            agent_path,
-        } => {
-            if agent_choice_id(live_key, agent_path) == trimmed || agent_path == trimmed {
-                Some((live_key.clone(), agent_path.clone()))
-            } else {
-                None
-            }
-        }
-        AgentRowKind::Root { live_key: None, .. } | AgentRowKind::Workstream { .. } => None,
-    })
-}
-
-fn process_rows(
-    inst: &Instance,
-    live_key: &str,
-    root_agent: &str,
-    focused_key: Option<&str>,
-    focused_agent: Option<&str>,
-) -> Vec<AgentRow> {
-    inst.snap
-        .processes
-        .iter()
-        .filter(|pr| pr.agent_path != root_agent)
-        .map(|pr| {
-            let (iso_tag, git_fallback) = process_isolation_badge(&pr.isolation);
-            let title = if pr.title.trim().is_empty() {
-                "Process".to_string()
-            } else {
-                pr.title.trim().to_string()
-            };
-            AgentRow {
-                key: format!("proc:{live_key}:{}", pr.agent_path),
-                title,
-                pid: Some(pr.pid),
-                avatar_seed: pr.agent_path.clone(),
-                avatar_role: AvatarRole::Worker,
-                status: inst.agent_status(&pr.agent_path),
-                is_focused: focused_key == Some(live_key)
-                    && focused_agent.is_some_and(|fa| fa == pr.agent_path),
-                isolation_tag: Some(iso_tag),
-                git_worktree_fallback: git_fallback,
-                has_cron: false,
-                kind: AgentRowKind::Process {
-                    live_key: live_key.to_string(),
-                    agent_path: pr.agent_path.clone(),
-                },
-            }
-        })
-        .collect()
-}
-
-fn root_agent_of(inst: &Instance) -> String {
-    if inst.snap.root_agent.is_empty() {
-        "/agent/root".to_string()
-    } else {
-        inst.snap.root_agent.clone()
-    }
-}
-
-fn build_agent_rows_for_project(
-    p: &ProjectRecordDto,
-    inst_opt: Option<&Instance>,
-    focused_key: Option<&str>,
-    focused_agent: Option<&str>,
-    is_starting: bool,
-) -> Vec<AgentRow> {
-    let mut out = Vec::new();
-    let live_key = inst_opt.map(|i| i.key().to_string());
-    let root_agent = inst_opt
-        .map(root_agent_of)
-        .unwrap_or_else(|| "/agent/root".to_string());
-    let root_status = if is_starting {
-        "starting"
-    } else if let Some(inst) = inst_opt {
-        inst.agent_status(&root_agent)
-    } else if p.counts.paused_error > 0 {
-        "error"
-    } else {
-        "idle"
-    };
-    let root_focused = match (&live_key, focused_key, focused_agent) {
-        (Some(k), Some(fk), Some(fa)) => k == fk && fa == root_agent,
-        (None, _, _) => true,
-        _ => false,
-    };
-    out.push(AgentRow {
-        key: format!("root:{}", p.project_key),
-        title: "Root".to_string(),
-        pid: None,
-        avatar_seed: format!("root:{}", p.project_key),
-        avatar_role: AvatarRole::Root,
-        status: root_status,
-        is_focused: root_focused,
-        isolation_tag: None,
-        git_worktree_fallback: false,
-        has_cron: false,
-        kind: AgentRowKind::Root {
-            live_key: live_key.clone(),
-            agent_path: root_agent.clone(),
-            project_key: Some(p.project_key.clone()),
-        },
-    });
-
-    let branches = inst_opt.map(|i| i.snap.branches.as_slice()).unwrap_or(&[]);
-    for ws in p.streams.iter().filter(|s| s.state != "archived") {
-        let (iso_tag, git_fallback) = workstream_isolation_badge(ws, branches);
-        out.push(AgentRow {
-            key: format!("ws:{}:{}", p.project_key, ws.name),
-            title: ws.name.clone(),
-            pid: None,
-            avatar_seed: ws.name.clone(),
-            avatar_role: AvatarRole::Worker,
-            status: status_word(&ws.state),
-            is_focused: false,
-            isolation_tag: Some(iso_tag),
-            git_worktree_fallback: git_fallback,
-            has_cron: ws.cron_binding.is_some(),
-            kind: AgentRowKind::Workstream {
-                project_key: p.project_key.clone(),
-            },
-        });
-    }
-
-    if let (Some(inst), Some(k)) = (inst_opt, live_key) {
-        out.extend(process_rows(
-            inst,
-            &k,
-            &root_agent,
-            focused_key,
-            focused_agent,
-        ));
-    }
-    out
-}
-
-/// Agent rows of the active project, or of a focused unbound session.
-fn agent_rows(store: Store) -> Vec<AgentRow> {
-    let focused_inst = store.focused();
-    let focused_key = focused_inst.as_ref().map(|i| i.key().to_string());
-    let focused_agent = focused_inst.as_ref().map(Instance::agent_path);
-
-    if let Some(p) = store.focused_project() {
-        let inst_opt = store.instance_for_project(&p);
-        let is_primary_or_unstarted = match (&focused_inst, &inst_opt) {
-            (None, _) => true,
-            (Some(focused), Some(primary)) => focused.key() == primary.key(),
-            (Some(_), None) => false,
-        };
-        if is_primary_or_unstarted {
-            let starting = store.is_starting_project(&p.canonical_root_path);
-            return build_agent_rows_for_project(
-                &p,
-                inst_opt.as_ref(),
-                focused_key.as_deref(),
-                focused_agent.as_deref(),
-                starting,
-            );
-        }
-    }
-
-    let Some(inst) = focused_inst else {
-        return Vec::new();
-    };
-    let k = inst.key().to_string();
-    let root_agent = root_agent_of(&inst);
-    let mut out = vec![AgentRow {
-        key: format!("root:{k}"),
-        title: "Root".to_string(),
-        pid: None,
-        avatar_seed: format!("root:{k}"),
-        avatar_role: AvatarRole::Root,
-        status: inst.agent_status(&root_agent),
-        is_focused: inst.agent_path() == root_agent,
-        isolation_tag: None,
-        git_worktree_fallback: false,
-        has_cron: false,
-        kind: AgentRowKind::Root {
-            live_key: Some(k.clone()),
-            agent_path: root_agent.clone(),
-            project_key: None,
-        },
-    }];
-    out.extend(process_rows(
-        &inst,
-        &k,
-        &root_agent,
-        focused_key.as_deref(),
-        focused_agent.as_deref(),
-    ));
-    out
-}
-
 fn project_is_active(store: Store, pk: &str) -> bool {
     store.is_project_row_active(pk)
 }
@@ -356,31 +74,6 @@ fn unbound_tty_instances(store: Store) -> Vec<Instance> {
 
 fn unbound_instance_selected(store: Store, k: &str) -> bool {
     store.focus.get().as_deref() == Some(k)
-}
-
-fn activate_agent_row(store: Store, item: &AgentRow) {
-    match &item.kind {
-        AgentRowKind::Root {
-            live_key: Some(k),
-            agent_path,
-            ..
-        }
-        | AgentRowKind::Process {
-            live_key: k,
-            agent_path,
-        } => store.focus_agent_from_bay(k, agent_path.clone()),
-        AgentRowKind::Root {
-            live_key: None,
-            project_key: Some(pk),
-            ..
-        }
-        | AgentRowKind::Workstream { project_key: pk } => store.select_project(pk),
-        AgentRowKind::Root {
-            live_key: None,
-            project_key: None,
-            ..
-        } => {}
-    }
 }
 
 fn workstream_form_off_page() -> Vec<OffPageDescriptor> {
@@ -461,35 +154,6 @@ fn submit_workstream_from_store(store: Store) -> Result<(), String> {
 /// Registers sidebar semantic parts and the `use_revealed_scope_unit` scopes for the active
 /// project's agent list and the inline `New workstream` form.
 pub(crate) fn register_rack_controls(store: Store) {
-    let _ = use_select_parts(
-        SelectPartsConfig::new(
-            ids::RACK_PROJECT,
-            "Active Project",
-            Vec::new(),
-            move || untracked(|| store.selected_project.try_get()).flatten(),
-            move |raw| {
-                let exists = untracked(|| {
-                    store
-                        .projects
-                        .with(|ps| ps.iter().any(|p| p.project_key == raw))
-                });
-                if !exists {
-                    return Err(format!("unknown project `{raw}`"));
-                }
-                store.select_project(raw);
-                Ok(())
-            },
-        )
-        .items_fn(move || {
-            untracked(|| store.projects.try_get())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| AgentItem::new(p.project_key.clone(), p.display_name()))
-                .collect()
-        })
-        .section("Sidebar"),
-    );
-
     let _ = use_button_parts(
         ButtonPartsConfig::new(ids::RACK_SCRATCHPAD, "New Quick Chat", move || {
             store.open_scratchpad();
@@ -507,11 +171,6 @@ pub(crate) fn register_rack_controls(store: Store) {
     );
 
     let mut bay_off_page = vec![
-        OffPageDescriptor::new("select")
-            .id(ids::RACK_AGENT_FOCUS)
-            .label("Focused Agent")
-            .section("Sidebar")
-            .actions(["setValue"]),
         OffPageDescriptor::new("disclosure")
             .id(ids::RACK_WORKSTREAM_FORM_OPEN)
             .label("New Workstream Form")
@@ -543,50 +202,6 @@ pub(crate) fn register_rack_controls(store: Store) {
     use_revealed_scope_unit(
         move || store.rack_bay_open.get(),
         move || {
-            let _ = use_select_parts(
-                SelectPartsConfig::new(
-                    ids::RACK_AGENT_FOCUS,
-                    "Focused Agent",
-                    Vec::new(),
-                    move || {
-                        untracked(|| store.focused())
-                            .map(|i| agent_choice_id(i.key(), &i.agent_path()))
-                    },
-                    move |raw| {
-                        let cartridges = untracked(|| agent_rows(store));
-                        let Some((key, agent_path)) = resolve_agent_choice(&cartridges, raw) else {
-                            return Err(format!("unknown agent `{raw}` in the active project"));
-                        };
-                        store.focus_agent_from_bay(&key, agent_path);
-                        Ok(())
-                    },
-                )
-                .items_fn(move || {
-                    untracked(|| agent_rows(store))
-                        .into_iter()
-                        .filter_map(|c| match c.kind {
-                            AgentRowKind::Root {
-                                live_key: Some(live_key),
-                                agent_path,
-                                ..
-                            }
-                            | AgentRowKind::Process {
-                                live_key,
-                                agent_path,
-                                ..
-                            } => Some(AgentItem::new(
-                                agent_choice_id(&live_key, &agent_path),
-                                c.title,
-                            )),
-                            AgentRowKind::Root { live_key: None, .. }
-                            | AgentRowKind::Workstream { .. } => None,
-                        })
-                        .collect()
-                })
-                .section("Sidebar")
-                .reveal_by(ids::RACK_BAY_OPEN, true),
-            );
-
             let _ = use_disclosure_parts(
                 DisclosurePartsConfig::new(
                     ids::RACK_WORKSTREAM_FORM_OPEN,
@@ -956,64 +571,6 @@ fn project_row(
     ))
 }
 
-fn agent_row_view(store: Store, item: ReadSignal<AgentRow>) -> View {
-    let initial = item.get();
-    let seed = initial.avatar_seed.clone();
-    let role = initial.avatar_role;
-    sidebar_row(move || item.get().is_focused)
-        .h(px(26.0))
-        .pl(px(AGENT_INDENT))
-        .on_press(move || activate_agent_row(store, &item.get()))
-        .child(avatar::agent_avatar(
-            seed,
-            role,
-            move || item.get().status.to_string(),
-            12.0,
-        ))
-        .child(
-            text(move || item.get().title)
-                .text_size(px(ts::SMALL))
-                .text_color(move || {
-                    if item.get().is_focused {
-                        ink::text()
-                    } else {
-                        ink::muted()
-                    }
-                })
-                .truncate()
-                .flex_1()
-                .min_w(px(0.0)),
-        )
-        .child(when(
-            move || item.get().pid.is_some(),
-            move || mono_small(move || format!("#{}", item.get().pid.unwrap_or_default())),
-        ))
-        .child(when(move || item.get().has_cron, || tag("cron")))
-        .child(when(
-            move || {
-                item.get()
-                    .isolation_tag
-                    .as_deref()
-                    .is_some_and(|t| t != "RO")
-            },
-            move || {
-                let label = item.get().isolation_tag.unwrap_or_default();
-                if item.get().git_worktree_fallback {
-                    tag_toned(format!("{label} · git"), ink::wait(), ink::warn_wash())
-                } else {
-                    tag(label)
-                }
-            },
-        ))
-        .child(when(
-            move || item.get().status != "idle",
-            move || {
-                caption(move || item.get().status.to_string())
-                    .text_color(move || status_led(item.get().status))
-            },
-        ))
-}
-
 fn agent_list(store: Store) -> View {
     let form_parts = use_part::<DisclosureParts>(ids::RACK_WORKSTREAM_FORM_OPEN);
     let new_ws_row = {
@@ -1037,27 +594,19 @@ fn agent_list(store: Store) -> View {
             v.on_press(move || store.workstream_form_open.update(|o| *o = !*o))
         }
     };
-    column()
-        .gap(px(0.0))
-        .pb(px(4.0))
-        .child(each(
-            move || agent_rows(store),
-            |c: &AgentRow| c.key.clone(),
-            move |item, _| agent_row_view(store, item),
-        ))
-        .child(when(
-            move || {
-                store
-                    .focused_project()
-                    .is_some_and(|p| project_is_active(store, &p.project_key))
-            },
-            move || {
-                column().gap(px(0.0)).child(new_ws_row.clone()).child(when(
-                    move || store.workstream_form_open.get(),
-                    move || workstream_creation_form(store),
-                ))
-            },
-        ))
+    column().gap(px(0.0)).pb(px(4.0)).child(when(
+        move || {
+            store
+                .focused_project()
+                .is_some_and(|p| project_is_active(store, &p.project_key))
+        },
+        move || {
+            column().gap(px(0.0)).child(new_ws_row.clone()).child(when(
+                move || store.workstream_form_open.get(),
+                move || workstream_creation_form(store),
+            ))
+        },
+    ))
 }
 
 fn form_input(
@@ -1355,233 +904,4 @@ pub fn render_sidebar(store: Store) -> View {
                 .child(quick_chat_row(store))
                 .child(settings_row(store)),
         )
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-    use crate::cli_bridge::{CronStreamPolicyDto, ProjectCountsDto};
-    use crate::client::Snapshot;
-    use crate::discovery::HostStatus;
-    use crate::model::{Activity, PendingRequest, ProcessNode};
-    use crate::state::Link;
-
-    fn test_instance(
-        managed: bool,
-        ephemeral: bool,
-        activity: Activity,
-        requests: usize,
-    ) -> Instance {
-        let mut snap = Snapshot {
-            root_agent: "/agent/1".into(),
-            agent: "/agent/1".into(),
-            observed: Some(std::time::Instant::now()),
-            activity,
-            ..Snapshot::default()
-        };
-        for n in 0..requests {
-            snap.requests.push(PendingRequest::from_files(
-                &format!("r{n}"),
-                "confirmation",
-                "Allow?",
-                "{}",
-            ));
-        }
-        Instance {
-            candidate: Candidate {
-                runtime_dir: "/tmp/alan-test".into(),
-                status: HostStatus {
-                    version: 2,
-                    local_attachment_protocol_version: 4,
-                    boot_id: "boot-1".into(),
-                    pid: 1,
-                    readiness: "ready".into(),
-                    socket: "/tmp/alan-test/Alan OS/namespace.ap.sock".into(),
-                },
-            },
-            agent: Some("/agent/1".into()),
-            focus_epoch: 0,
-            link: Link::Live,
-            snap,
-            live: String::new(),
-            output_watermark: 0,
-            writes: Vec::new(),
-            managed,
-            ephemeral,
-            project_name: Some("alan".into()),
-            project_dir: None,
-            posture: String::new(),
-        }
-    }
-
-    fn test_project(streams: Vec<WorkstreamDto>) -> ProjectRecordDto {
-        ProjectRecordDto {
-            project_key: "proj_alan".into(),
-            canonical_root_path: PathBuf::from("/tmp/alan"),
-            grant_ref: Some("alan".into()),
-            counts: ProjectCountsDto::default(),
-            active_non_archived: streams.len(),
-            unread_inbox_count: 2,
-            streams,
-        }
-    }
-
-    #[test]
-    fn instance_status_uses_the_shared_vocabulary() {
-        let idle = test_instance(true, false, Activity::Idle, 0);
-        assert_eq!(instance_status(&idle), "idle");
-        let running = test_instance(false, false, Activity::Running, 0);
-        assert_eq!(instance_status(&running), "running");
-        let yielded = test_instance(false, false, Activity::Paused, 1);
-        assert_eq!(instance_status(&yielded), "needs you");
-    }
-
-    #[test]
-    fn isolation_tags_avoid_worktree_jargon_and_flag_git_fallback() {
-        assert_eq!(compact_isolation_tag("worktree"), "CoW");
-        assert_eq!(compact_isolation_tag("native_cow"), "CoW");
-        assert_eq!(compact_isolation_tag("shared_queue"), "Shared");
-        assert_eq!(compact_isolation_tag("read_only"), "RO");
-
-        let ws = |name: &str, r: &str| WorkstreamDto {
-            name: name.into(),
-            scope: "s".into(),
-            persistence: "persistent".into(),
-            state: "idle".into(),
-            write_mode: "worktree".into(),
-            worktree_ref: Some(r.into()),
-            cron_binding: None,
-            updated_at: String::new(),
-        };
-        assert_eq!(
-            workstream_isolation_badge(&ws("a", "apfs-clone://ws"), &[]),
-            ("CoW".to_string(), false)
-        );
-        assert_eq!(
-            workstream_isolation_badge(&ws("b", "git-worktree://ws-1"), &[]),
-            ("CoW".to_string(), true)
-        );
-        assert_eq!(
-            process_isolation_badge("git_worktree"),
-            ("CoW".to_string(), true)
-        );
-        assert_eq!(
-            process_isolation_badge("shared_queue"),
-            ("Shared".to_string(), false)
-        );
-    }
-
-    #[test]
-    fn agent_rows_keep_root_first_and_skip_archived_streams() {
-        let long_ws_name =
-            "multi-tenant-authentication-and-permission-boundary-refactor-workstream".to_string();
-        let archived_ws = WorkstreamDto {
-            name: "old-archived".into(),
-            scope: "Done".into(),
-            persistence: "persistent".into(),
-            state: "archived".into(),
-            write_mode: "read_only".into(),
-            worktree_ref: None,
-            cron_binding: None,
-            updated_at: String::new(),
-        };
-        let active_ws = WorkstreamDto {
-            name: long_ws_name.clone(),
-            scope: "Refactor".into(),
-            persistence: "persistent".into(),
-            state: "sleeping".into(),
-            write_mode: "worktree".into(),
-            worktree_ref: Some("git-worktree://ws-long".into()),
-            cron_binding: Some(CronStreamPolicyDto {
-                workflow_id: "nightly".into(),
-                max_consecutive_failures: 3,
-                consecutive_failures: 0,
-                compaction_threshold_tokens: None,
-            }),
-            updated_at: String::new(),
-        };
-        let project = test_project(vec![archived_ws, active_ws]);
-
-        let mut inst = test_instance(true, false, Activity::Running, 0);
-        inst.snap.peers_observed = Some(std::time::Instant::now());
-        inst.snap.peers.push(crate::client::Peer {
-            path: "/agent/42".into(),
-            activity: Activity::Running,
-            ..Default::default()
-        });
-        inst.snap.processes.push(ProcessNode {
-            pid: 42,
-            agent_path: "/agent/42".into(),
-            parent_pid: Some(1),
-            status: "working".into(),
-            isolation: "native_cow".into(),
-            title: String::new(),
-        });
-
-        let rows = build_agent_rows_for_project(
-            &project,
-            Some(&inst),
-            Some("boot-1"),
-            Some("/agent/1"),
-            false,
-        );
-
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].title, "Root");
-        assert_eq!(rows[0].avatar_role, AvatarRole::Root);
-        assert!(rows[0].is_focused);
-        assert_eq!(rows[0].status, "running");
-
-        assert_eq!(rows[1].title, long_ws_name);
-        assert_eq!(rows[1].status, "idle");
-        assert!(rows[1].has_cron);
-        assert_eq!(rows[1].isolation_tag.as_deref(), Some("CoW"));
-        assert!(rows[1].git_worktree_fallback);
-
-        assert_eq!(rows[2].title, "Process");
-        assert_eq!(rows[2].pid, Some(42));
-        assert_eq!(rows[2].status, "running");
-        assert_eq!(rows[2].isolation_tag.as_deref(), Some("CoW"));
-        assert!(!rows[2].git_worktree_fallback);
-    }
-
-    #[test]
-    fn resolve_agent_choice_scopes_strictly_to_the_active_project() {
-        let mut proj_b = test_project(Vec::new());
-        proj_b.project_key = "proj-b".into();
-        let mut inst_b = test_instance(true, false, Activity::Idle, 0);
-        inst_b.candidate.status.boot_id = "boot-b".into();
-        inst_b.snap.root_agent = "/agent/root".into();
-        inst_b.snap.processes.push(ProcessNode {
-            pid: 9,
-            agent_path: "/agent/9".into(),
-            parent_pid: Some(1),
-            status: "working".into(),
-            isolation: "native_cow".into(),
-            title: "worker".into(),
-        });
-
-        let rows_b = build_agent_rows_for_project(
-            &proj_b,
-            Some(&inst_b),
-            Some("boot-a"),
-            Some("/agent/root"),
-            false,
-        );
-        assert_eq!(
-            resolve_agent_choice(&rows_b, "boot-b::/agent/root"),
-            Some(("boot-b".into(), "/agent/root".into()))
-        );
-        assert_eq!(
-            resolve_agent_choice(&rows_b, "/agent/root"),
-            Some(("boot-b".into(), "/agent/root".into()))
-        );
-        assert_eq!(
-            resolve_agent_choice(&rows_b, "boot-b::/agent/9"),
-            Some(("boot-b".into(), "/agent/9".into()))
-        );
-        assert_eq!(resolve_agent_choice(&rows_b, "boot-a::/agent/root"), None);
-    }
 }

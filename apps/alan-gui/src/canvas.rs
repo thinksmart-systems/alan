@@ -16,7 +16,7 @@ use nsh_ui_sdk::{
 use serde_json::Value;
 
 use crate::agent_bridge::ids;
-use crate::avatar::{self, AvatarRole};
+use crate::avatar;
 use crate::cli_bridge::WorkstreamDto;
 use crate::components::*;
 use crate::host_runner::Posture;
@@ -698,7 +698,6 @@ fn process_receipts(store: Store) -> View {
                                     .on_press(move || store.reveal_process(&fk, &target))
                                     .child(avatar::agent_avatar(
                                         seed,
-                                        AvatarRole::Worker,
                                         move || p_status.clone(),
                                         16.0,
                                     ))

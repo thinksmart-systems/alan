@@ -1,17 +1,15 @@
 use super::*;
-use crate::cli_bridge::{ProjectCountsDto, ProjectRecordDto, WorkstreamDto};
+use crate::cli_bridge::{ProjectCountsDto, ProjectRecordDto};
 use crate::host_runner::Posture;
 use crate::state::{DrawerTab, SettingsTab, StageTab, ThemeMode};
-use nsh_core::element::ParentElement;
-use nsh_core::prelude::{ElementRef, element_ref, signal, view};
+use nsh_core::prelude::{signal, view};
 use nsh_ui_sdk::nsh_ui_agent::{
     AgentSnapshotOptions, AgentStep, ObserveOptions, ObservedChange, REDACTED,
 };
 use nsh_ui_sdk::{
     AgentCoreHarness, AgentTestHarness, DialogParts, DisclosureParts, InputParts, InputPartsConfig,
-    RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingOrientation,
-    RovingStep, SelectParts, TabsParts, assert_off_page_auto_reveal, assert_parts_parity,
-    use_input_parts, use_part,
+    SelectParts, TabsParts, assert_off_page_auto_reveal, assert_parts_parity, use_input_parts,
+    use_part,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -632,88 +630,6 @@ fn phase2_agent_layer_stack_dismisses_in_exact_lifo_escape_order() {
         crate::handle_escape(store);
         assert!(store.rack_bay_open.get_untracked());
         assert_eq!(store.stage_tab.get_untracked(), StageTab::Conversation);
-    });
-}
-
-#[test]
-fn phase2_roving_focus_mounts_rack_and_bay_and_preserves_click_cadence() {
-    let sample_project = |key: &str, name: &str| ProjectRecordDto {
-        project_key: key.to_string(),
-        canonical_root_path: PathBuf::from(format!("/tmp/{name}")),
-        grant_ref: None,
-        counts: ProjectCountsDto::default(),
-        active_non_archived: 1,
-        unread_inbox_count: 0,
-        streams: vec![WorkstreamDto {
-            name: "main".to_string(),
-            scope: "root".to_string(),
-            persistence: "persistent".to_string(),
-            state: "active".to_string(),
-            write_mode: "worktree".to_string(),
-            worktree_ref: None,
-            cron_binding: None,
-            updated_at: "2026-12-06T00:00:00Z".to_string(),
-        }],
-    };
-
-    let (mut harness, store) = AgentCoreHarness::mount_with(move || {
-        let store = Store::new();
-        install_agent_bridge(store);
-        store.projects.set(vec![
-            sample_project("proj-a", "Alpha"),
-            sample_project("proj-b", "Beta"),
-        ]);
-        store.select_project("proj-a");
-        store.open_rack_bay();
-        let tree = view().child(crate::rail::render_sidebar(store));
-        (tree, store)
-    });
-    harness.commit();
-
-    // Verify mouse click cadence semantics remain intact and test RovingFocus navigation:
-    // clicking an unselected project selects it and expands its agent list;
-    // clicking the selected project toggles the agent list.
-    harness.with_agent(move |_| {
-        store.close_rack_bay();
-        store.select_project_from_rack("proj-b");
-        assert_eq!(
-            store.selected_project.get_untracked().as_deref(),
-            Some("proj-b")
-        );
-        assert!(store.rack_bay_open.get_untracked());
-        store.select_project_from_rack("proj-b");
-        assert!(!store.rack_bay_open.get_untracked());
-
-        let rf_top = RovingFocus::new(
-            RovingFocusOptions::new()
-                .orientation(RovingOrientation::Horizontal)
-                .looping(true)
-                .activation(RovingActivation::Manual),
-        );
-        let n1: ElementRef = element_ref();
-        let n2: ElementRef = element_ref();
-        let _m1 = rf_top.register("proj-a", n1, RovingItemOptions::new().current(true));
-        let _m2 = rf_top.register("proj-b", n2, RovingItemOptions::new());
-        assert_eq!(rf_top.active_stop().as_deref(), Some("proj-a"));
-        assert!(rf_top.handle_key("ArrowRight"));
-        assert_eq!(rf_top.focused_key().as_deref(), Some("proj-b"));
-        assert!(!rf_top.handle_key("ArrowDown"));
-
-        let rf_bay = RovingFocus::new(
-            RovingFocusOptions::new()
-                .orientation(RovingOrientation::Both)
-                .looping(true)
-                .activation(RovingActivation::Manual),
-        );
-        let c1: ElementRef = element_ref();
-        let c2: ElementRef = element_ref();
-        let _b1 = rf_bay.register("cart:root", c1, RovingItemOptions::new().current(true));
-        let _b2 = rf_bay.register("cart:ws", c2, RovingItemOptions::new());
-        assert!(rf_bay.handle_key("ArrowDown"));
-        assert_eq!(rf_bay.focused_key().as_deref(), Some("cart:ws"));
-        assert!(rf_bay.handle_key("ArrowLeft"));
-        assert_eq!(rf_bay.focused_key().as_deref(), Some("cart:root"));
-        let _ = RovingStep::First;
     });
 }
 
