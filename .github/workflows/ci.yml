@@ -157,31 +157,32 @@ jobs:
         run: echo "No Rust/script changes; skipping macOS Rust quality."
 
   alan-gui-macos:
-    env: *check-env
     name: Alan GUI Check (macos-latest)
     needs: [changes]
     if: needs.changes.outputs.gui == 'true'
     runs-on: macos-latest
+    # Match the other native NSH checks without changing the release toolchain.
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.0
+        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
         with:
           components: clippy
 
-      - name: Setup NSH
-        uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
-        with:
-          version: "0.9.0"
-          cache: "true"
-
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          env-vars: MACOSX_DEPLOYMENT_TARGET
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: "apps/alan-gui -> apps/alan-gui/target"
+          workspaces: apps/alan-gui
 
       - name: Clippy and test apps/alan-gui
         run: |
