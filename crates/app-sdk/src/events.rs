@@ -161,6 +161,8 @@ enum StreamMsg {
     Requests(Vec<u8>),
     UiEvents(Vec<u8>),
     OutputClosed,
+    ActionsClosed,
+    RequestsClosed,
     UiClosed,
     Err(String),
 }
@@ -175,7 +177,11 @@ pub struct AppEventStream {
     rx: mpsc::Receiver<StreamMsg>,
     readers: Vec<JoinHandle<()>>,
     output_bytes_received: u64,
+    actions_bytes_received: u64,
+    requests_bytes_received: u64,
     output_closed: bool,
+    actions_closed: bool,
+    requests_closed: bool,
     ui_closed: bool,
     output_utf8_carry: Vec<u8>,
     action_buf: Vec<u8>,
@@ -249,8 +255,18 @@ impl AppEventStream {
                 StreamMsg::Output,
                 Some(StreamMsg::OutputClosed),
             ),
-            spawn_stream_reader(actions, tx.clone(), StreamMsg::Actions, None),
-            spawn_stream_reader(requests, tx.clone(), StreamMsg::Requests, None),
+            spawn_stream_reader(
+                actions,
+                tx.clone(),
+                StreamMsg::Actions,
+                Some(StreamMsg::ActionsClosed),
+            ),
+            spawn_stream_reader(
+                requests,
+                tx.clone(),
+                StreamMsg::Requests,
+                Some(StreamMsg::RequestsClosed),
+            ),
             spawn_stream_reader(
                 ui_events,
                 tx,
@@ -265,7 +281,11 @@ impl AppEventStream {
             rx,
             readers,
             output_bytes_received: 0,
+            actions_bytes_received: 0,
+            requests_bytes_received: 0,
             output_closed: false,
+            actions_closed: false,
+            requests_closed: false,
             ui_closed: false,
             output_utf8_carry: Vec::new(),
             action_buf: Vec::new(),
@@ -325,10 +345,18 @@ impl AppEventStream {
                 self.resolve_active_submission_id().await;
                 self.push_output_chunk(&bytes);
             }
-            StreamMsg::Actions(bytes) => self.action_buf.extend_from_slice(&bytes),
-            StreamMsg::Requests(bytes) => self.request_buf.extend_from_slice(&bytes),
+            StreamMsg::Actions(bytes) => {
+                self.actions_bytes_received += bytes.len() as u64;
+                self.action_buf.extend_from_slice(&bytes);
+            }
+            StreamMsg::Requests(bytes) => {
+                self.requests_bytes_received += bytes.len() as u64;
+                self.request_buf.extend_from_slice(&bytes);
+            }
             StreamMsg::UiEvents(bytes) => self.ui_buf.extend_from_slice(&bytes),
             StreamMsg::OutputClosed => self.output_closed = true,
+            StreamMsg::ActionsClosed => self.actions_closed = true,
+            StreamMsg::RequestsClosed => self.requests_closed = true,
             StreamMsg::UiClosed => self.ui_closed = true,
             StreamMsg::Err(message) => bail!("app event stream error: {message}"),
         }
@@ -373,6 +401,12 @@ impl AppEventStream {
             return;
         };
         let base = format!("{}/actions/{call_id}", self.agent_path);
+        // Read `status` before `result`/`output` so any observed terminal status
+        // reads the final result published prior to that status transition.
+        let status = self
+            .read_trimmed(&format!("{base}/status"))
+            .await
+            .unwrap_or_default();
         let name = self
             .read_trimmed(&format!("{base}/name"))
             .await
@@ -392,10 +426,6 @@ impl AppEventStream {
                     Some(name.clone())
                 }
             })
-            .unwrap_or_default();
-        let status = self
-            .read_trimmed(&format!("{base}/status"))
-            .await
             .unwrap_or_default();
         let preview = match result_doc
             .as_ref()
@@ -527,12 +557,30 @@ impl AppEventStream {
         });
     }
 
-    async fn drain_output_to_stat_boundary(&mut self) {
-        let output_path = format!("{}/io/output", self.agent_path);
-        let Ok(stat) = self.client.stat(&output_path).await else {
-            return;
-        };
-        while self.output_bytes_received < stat.length && !self.output_closed {
+    async fn drain_streams_before_turn_finished(&mut self) {
+        let output_target = self
+            .client
+            .stat(&format!("{}/io/output", self.agent_path))
+            .await
+            .map(|s| s.length)
+            .unwrap_or(0);
+        let actions_target = self
+            .client
+            .stat(&format!("{}/actions/events", self.agent_path))
+            .await
+            .map(|s| s.length)
+            .unwrap_or(0);
+        let requests_target = self
+            .client
+            .stat(&format!("{}/requests/events", self.agent_path))
+            .await
+            .map(|s| s.length)
+            .unwrap_or(0);
+
+        while (!self.output_closed && self.output_bytes_received < output_target)
+            || (!self.actions_closed && self.actions_bytes_received < actions_target)
+            || (!self.requests_closed && self.requests_bytes_received < requests_target)
+        {
             match self.rx.recv().await {
                 Some(msg) => {
                     if self.ingest_stream_msg(msg).await.is_err() {
@@ -541,6 +589,12 @@ impl AppEventStream {
                 }
                 None => break,
             }
+        }
+        while let Some(line) = next_line(&mut self.action_buf) {
+            self.handle_action_event(&line).await;
+        }
+        while let Some(line) = next_line(&mut self.request_buf) {
+            self.handle_request_event(&line).await;
         }
     }
 
@@ -588,9 +642,9 @@ impl AppEventStream {
                 status,
                 error,
             } => {
-                // Drain any preceding output bytes up to the current stream size boundary
-                // before emitting the final text marker and TurnFinished.
-                self.drain_output_to_stat_boundary().await;
+                // Drain any preceding output, action, and request updates up to their
+                // current stream boundaries before emitting final text and TurnFinished.
+                self.drain_streams_before_turn_finished().await;
                 if self.thinking_open {
                     self.thinking_open = false;
                     self.active_thinking.clear();
