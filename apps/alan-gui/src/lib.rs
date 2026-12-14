@@ -362,17 +362,6 @@ fn workbench_root(store: Store) -> View {
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .child(when(
-                move || store.sidebar_open.get(),
-                move || {
-                    view()
-                        .flex()
-                        .flex_row()
-                        .h_full()
-                        .child(rail::render_sidebar(store))
-                        .child(divider_v())
-                },
-            ))
             .child(
                 view()
                     .flex()
@@ -446,6 +435,11 @@ fn workbench_root(store: Store) -> View {
                     store,
                     move || store.desktop.delegation.get(),
                     desktop::delegation::render,
+                ))
+                .child(overlay(
+                    store,
+                    move || store.workstream_form_open.get(),
+                    rail::render,
                 ))
                 .child(overlay(
                     store,
@@ -825,6 +819,10 @@ pub(crate) fn handle_escape(store: Store) {
     if let Some(layers) = use_layer_stack()
         && layers.dismiss_top(LayerDismissReason::EscapeKey).is_some()
     {
+        return;
+    }
+    if store.workstream_form_open.get_untracked() {
+        store.workstream_form_open.set(false);
         return;
     }
     if store.desktop.delegation.get_untracked() {
@@ -1226,8 +1224,8 @@ fn shortcuts(store: Store) {
         store.mount_picker_open.set(false);
         store.palette_open.update(|open| *open = !*open);
     });
-    on_key("mod+e", move |_| store.toggle_rack_bay());
-    on_key("mod+shift+e", move |_| store.toggle_sidebar());
+    on_key("mod+e", move |_| store.quick("Agent"));
+    on_key("mod+shift+e", move |_| store.quick("Go to"));
     on_key("mod+shift+m", move |_| store.toggle_mount_picker());
     on_key("mod+o", move |_| store.pick_project());
     on_key("mod+0", move |_| store.toggle_desktop());

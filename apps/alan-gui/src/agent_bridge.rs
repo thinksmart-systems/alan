@@ -25,15 +25,12 @@ pub mod ids {
     /// Read-only `ADR-0066` session focus status (`project_key`, `runtime_dir`, `agent_path`, `boot_id`, `link_state`).
     pub const SESSION_FOCUS: &str = "alan.session.focus";
 
-    // Sidebar (`bay_open` = active project agent list expanded)
-    pub const RACK_BAY_OPEN: &str = "alan.rack.bay_open";
+    // Named workstream form
     pub const RACK_WORKSTREAM_FORM_OPEN: &str = "alan.rack.workstream_form_open";
     pub const RACK_WORKSTREAM_NAME: &str = "alan.rack.workstream_name";
     pub const RACK_WORKSTREAM_SCOPE: &str = "alan.rack.workstream_scope";
     pub const RACK_WORKSTREAM_ISOLATION: &str = "alan.rack.workstream_isolation";
     pub const RACK_WORKSTREAM_CREATE: &str = "alan.rack.workstream_create";
-    pub const RACK_SCRATCHPAD: &str = "alan.rack.scratchpad";
-    pub const RACK_OPEN_PROJECT: &str = "alan.rack.open_project";
 
     // Center Stage & Shell
     /// Read-only status word of the focused session.
@@ -94,7 +91,6 @@ pub mod ids {
 
     // Channel B Viewport Presentation Aliases
     pub const VIEWPORT_STAGE_TAB: &str = "alan.viewport.stage_tab";
-    pub const VIEWPORT_BAY_OPEN: &str = "alan.viewport.bay_open";
     pub const VIEWPORT_INSPECTOR_OPEN: &str = "alan.viewport.inspector_open";
     pub const VIEWPORT_INSPECTOR_TAB: &str = "alan.viewport.inspector_tab";
     pub const VIEWPORT_DIFF_FILE: &str = "alan.viewport.diff_file";
@@ -137,7 +133,7 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
     // Register module-owned `use_*_parts` controls and `AgentLayerStack` overlays in deterministic
     // lowest-to-highest LIFO priority order:
     // yield_inspect -> settings -> palette -> open_prompt -> mount_picker -> confirm_quit.
-    crate::rail::register_rack_controls(store);
+    crate::rail::register_controls(store);
     crate::canvas::register_canvas_controls(store);
     crate::tape_view::register_tape_controls(store);
     crate::inspector::register_inspector_controls(store);

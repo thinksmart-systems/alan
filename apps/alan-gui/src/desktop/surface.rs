@@ -145,8 +145,8 @@ pub(crate) fn bar(store: Store) -> View {
         .child(
             row()
                 .cursor_pointer()
-                .tooltip(hint("Projects and instances   ⌘⇧E"))
-                .on_press(move || store.toggle_sidebar())
+                .tooltip(hint("Quick Open   ⌘K"))
+                .on_press(move || store.quick(""))
                 .child(
                     view().bg(ink::accent()).px(px(5.)).py(px(3.)).child(
                         mono("a9")

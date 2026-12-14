@@ -532,24 +532,6 @@ pub fn badge(value: impl IntoReactive<SharedString>) -> View {
         )
 }
 
-/// Neutral count badge for unread or informational counts.
-pub fn count_badge(value: impl IntoReactive<SharedString>) -> View {
-    view()
-        .px(px(5.0))
-        .h(px(16.0))
-        .flex()
-        .items_center()
-        .rounded(px(8.0))
-        .bg(ink::select())
-        .child(
-            text(value)
-                .tabular_nums()
-                .text_size(px(ts::CAPTION))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ink::muted()),
-        )
-}
-
 /// Small neutral tag for short machine labels (isolation, `terminal`, `RO`).
 pub fn tag(value: impl IntoReactive<SharedString>) -> View {
     tag_toned(value, ink::muted(), ink::select())

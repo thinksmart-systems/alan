@@ -449,23 +449,6 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
         );
         assert!(!store.mount_picker_open.get_untracked());
 
-        store.close_rack_bay();
-        assert_parts_parity(
-            registry,
-            ids::RACK_BAY_OPEN,
-            "open",
-            || {
-                use_part::<DisclosureParts>(ids::RACK_BAY_OPEN)
-                    .expect("RACK_BAY_OPEN mounted")
-                    .open()
-                    .unwrap();
-            },
-            json!(true),
-            AgentStep::new(ids::RACK_BAY_OPEN, "setOpen").with_arg(json!(false)),
-            json!(false),
-        );
-        assert!(!store.rack_bay_open.get_untracked());
-
         store.close_drawer();
         assert_parts_parity(
             registry,
@@ -555,8 +538,6 @@ fn phase2_off_page_auto_reveal_opens_closed_dialogs_and_disclosures() {
         store.close_drawer();
 
         assert!(<DrawerTab as nsh_ui_sdk::AgentChoice>::from_wire("files").is_none());
-        store.close_rack_bay();
-        assert!(!store.rack_bay_open.get_untracked());
         assert!(!store.workstream_form_open.get_untracked());
         assert_off_page_auto_reveal(
             registry,
@@ -564,11 +545,9 @@ fn phase2_off_page_auto_reveal_opens_closed_dialogs_and_disclosures() {
             "setValue",
             &[json!("api-v2")],
         );
-        assert!(store.rack_bay_open.get_untracked());
         assert!(store.workstream_form_open.get_untracked());
         assert_eq!(store.workstream_name.get_untracked(), "api-v2");
         store.workstream_form_open.set(false);
-        store.close_rack_bay();
 
         // 6. StageTab::Tape -> STAGE_TAPE_FILTER
         assert_eq!(store.stage_tab.get_untracked(), StageTab::Conversation);
@@ -599,7 +578,6 @@ fn phase2_agent_layer_stack_dismisses_in_exact_lifo_escape_order() {
         store.palette_open.set(true);
         store.settings_open.set(true);
         store.yield_inspect_open.set(true);
-        store.open_rack_bay();
         store.stage_tab.set(StageTab::Changes);
 
         crate::handle_escape(store);
@@ -626,9 +604,7 @@ fn phase2_agent_layer_stack_dismisses_in_exact_lifo_escape_order() {
         assert!(!store.yield_inspect_open.get_untracked());
         assert_eq!(store.stage_tab.get_untracked(), StageTab::Changes);
 
-        // The sidebar agent list is not a dismissible layer; Escape returns the stage to Chat.
         crate::handle_escape(store);
-        assert!(store.rack_bay_open.get_untracked());
         assert_eq!(store.stage_tab.get_untracked(), StageTab::Conversation);
     });
 }

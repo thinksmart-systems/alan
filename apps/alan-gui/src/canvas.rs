@@ -270,9 +270,7 @@ pub(crate) fn register_canvas_controls(store: Store) {
 }
 
 pub fn render(store: Store) -> View {
-    let has_focus = move || store.focused().is_some();
-    let has_project = move || store.focused_project().is_some();
-    let has_target = move || has_focus() || has_project();
+    let has_target = move || store.focused().is_some() || store.focused_project().is_some();
     let show_dock = move || has_target() && store.stage_tab.get() == StageTab::Conversation;
 
     view()
@@ -539,12 +537,7 @@ fn project_launchpad(store: Store) -> View {
                     "Remove Project",
                     Tone::Danger,
                     BtnSize::Sm,
-                    move || {
-                        if let Some(p) = store.focused_project() {
-                            let name = p.display_name();
-                            store.unbind_project(p.project_key, name);
-                        }
-                    },
+                    move || store.request_unbind(),
                 ))
                 .child(button_sized(
                     "Open Another Folder…",
@@ -1807,6 +1800,7 @@ fn modal_or_substage_active(store: Store) -> bool {
     store.confirm_quit.get_untracked()
         || store.confirm_action.with_untracked(Option::is_some)
         || store.desktop.delegation.get_untracked()
+        || store.workstream_form_open.get_untracked()
         || store.mount_picker_open.get_untracked()
         || store.open_prompt.get_untracked().is_some()
         || store.palette_open.get_untracked()

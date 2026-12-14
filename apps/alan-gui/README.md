@@ -6,12 +6,11 @@ The Rust NSH 0.9 desktop displays multiple Alan instances on one horizontally sc
 
 | Zone | Behavior |
 | --- | --- |
-| **System bar** | Click Alan for projects. New opens creation and history. Running and pending counts open filtered Quick Open results. Session results include observed tokens and cost. Tile cycles through one, two and three columns. |
+| **System bar** | Click Alan for Quick Open. New opens creation and history. Running and pending counts open filtered Quick Open results. Session results include observed tokens and cost. Tile cycles through one, two and three columns. |
 | **Window tag** | Drag the square to reorder, click to zoom, drag the right edge to resize. Click the path to inspect it. Hide keeps a thumbnail and Del closes only the view. Both leave the Agent running. |
 | **Dock** | Open searches windows, attached Agents, projects, paths and commands. Drag the blue viewport or scroll horizontally. Hover over an unlabelled thumbnail for its title, project, path and boot ID. The monitor glyph hides or restores the desktop. |
-| **New** | New Agent asks the current bound project for a read-only background child via `/mnt/work/new`. Open it from the live receipt or Quick Open. New instance starts an independent governed Root. Open project chooses a folder. Quick Chat uses a temporary scratchpad. |
+| **New** | New Agent asks the current bound project for a read-only background child via `/mnt/work/new`. Open it from the live receipt or Quick Open. New instance starts an independent governed Root. Open project chooses a folder. Quick Chat uses a temporary scratchpad. With a project selected, use Quick Open → New workstream for a named scope, persistence and isolation. Unbind via ⌘I → Context → Remove Project without deleting files. |
 | **Namespace** | Browse the file tree and preview bounded file contents. Session history filters the current project's catalog by goal, date, status or ID. Select a result and confirm to continue in a new instance. |
-| **Sidebar** (`⌘⇧E`) | Projects with status dot, needs-you and unread counts. The active project expands (`⌘E`) into `Root`, Workstreams (isolation, `cron`), live subagents (`#pid`) and `New workstream`. `Terminal sessions` appears only when external instances exist. Footer: `Quick Chat`, `Settings ⌘,`. |
 | **Needs You bar** (`⌘J`) | Appears only while a decision is blocking: cycle, `Approve` / `Deny`, `Inspect`, `Jump ↗`. |
 | **Stage** | `Chat` (narrative, collapsed read summaries, subagent rows, Handoff Receipts after user-initiated work), `Tape` (`⌘T`, checkpoints and rollback), `Changes` (`⌘D`). |
 | **Composer** | `↩` send, `⇧↩` newline; while running `↩` queues, `⌘↩` steers, `Esc` stops. Footer: `Mount` (`⌘⇧M`, RO by default, `Tab` toggles RW), trust posture (editable before a session starts), live `ctx % · tokens · cost`. |
@@ -21,7 +20,7 @@ Confirmations answer `{"choice":"<option>"}`; single-question forms answer `{"<i
 
 ## `nsh-ui-sdk` Automation & Dual-Tier IPC (`nsh-agent/0.3`)
 
-`Alan.app` embeds a single `nsh-ui-sdk` `AgentRegistry` (`use_agent_root()`, Headless Parts, `AgentLayerStack`, `RovingFocus`) and binds two isolated `0o600` Unix domain sockets inside a `0o700` per-user runtime directory (`~/Library/Application Support/alan/` on macOS):
+`Alan.app` embeds a single `nsh-ui-sdk` `AgentRegistry` (`use_agent_root()`, Headless Parts, `AgentLayerStack`) and binds two isolated `0o600` Unix domain sockets inside a `0o700` per-user runtime directory (`~/Library/Application Support/alan/` on macOS):
 
 - **Channel A (`control.sock` + `app.json`)** — Host-trusted `nsh-agent/0.3` automation surface (`ping`, `snapshot`, `query`, `act`, `observe`/`unobserve`), same-UID peer verification, `alan.session.focus` (`ADR-0066` `runtime_dir` / `agent_path` / `boot_id` / `link_state` discovery), two-phase HMAC `confirmToken` (`fail_closed_confirm_policy()`) on kernel/privilege mutations (`alan.yield.*`, `alan.stage.rollback`, `alan.composer.submit`, `alan.mount.*`, `alan.settings.posture`, `alan.settings.mcp`), and `REDACTED` secret masking.
   - Read `alan.session.focus.view` for the active tile, view kind and scoped path. Two tiles may share one Process. A Namespace tile retains the separately selected Agent.
@@ -71,8 +70,8 @@ Recovery requires a running managed project and an attributed rollout. Legacy en
 - `⌘K` — command palette (`Esc` closes)
 - `⌘0` — show or restore the desktop without closing any tiles
 - `⌘1–9` — switch project (or terminal session)
-- `⌘E` — expand or collapse the active project's agents
-- `⌘⇧E` — show or hide the sidebar
+- `⌘E` — search Agents in Quick Open
+- `⌘⇧E` — find projects and sessions in Quick Open
 - `⌘O` — open a project folder
 - `⌘⇧M` — mount a host folder (`RO` by default)
 - `⌘I` or `⌘\` — toggle the Inspector

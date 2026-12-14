@@ -322,6 +322,12 @@ fn project_mounts_section(store: Store) -> View {
                             .map(|g| format!("grant: {g}"))
                             .unwrap_or_else(|| "grant: workspace default".into())
                     }))
+                    .child(button_sized(
+                        "Remove Project",
+                        Tone::Danger,
+                        BtnSize::Xs,
+                        move || store.request_unbind(),
+                    ))
                     .child(when(
                         move || active_isolation_policy(store).is_some(),
                         move || {

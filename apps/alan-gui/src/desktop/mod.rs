@@ -367,7 +367,6 @@ impl Store {
         let d = self.desktop;
         d.menu.set(false);
         self.settings_open.set(false);
-        self.sidebar_open.set(false);
         let target = d
             .board
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()));

@@ -168,25 +168,6 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
 
     register_bool(
         registry,
-        ids::VIEWPORT_BAY_OPEN,
-        "Viewport Project Agents Expanded",
-        "Viewport",
-        "disclosure",
-        "open",
-        "setOpen",
-        true,
-        move || untracked(|| store.rack_bay_open.try_get()).unwrap_or(false),
-        move |open| {
-            if open {
-                store.open_rack_bay()
-            } else {
-                store.close_rack_bay()
-            }
-        },
-    );
-
-    register_bool(
-        registry,
         ids::VIEWPORT_INSPECTOR_OPEN,
         "Viewport Inspector Open",
         "Viewport",
