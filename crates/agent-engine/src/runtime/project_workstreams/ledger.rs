@@ -89,6 +89,9 @@ pub struct WorkstreamRecord {
     #[serde(default = "default_record_version")]
     pub version: u16,
     pub name: String,
+    /// Optional user-facing title. Never use as a lease or routing key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub scope: String,
     pub persistence: WorkstreamPersistence,
     pub state: WorkstreamState,
@@ -122,6 +125,7 @@ impl WorkstreamRecord {
         Self {
             version: WORKSTREAM_RECORD_VERSION,
             name: name.into(),
+            display_name: None,
             scope: scope.into(),
             persistence,
             state: WorkstreamState::Running,

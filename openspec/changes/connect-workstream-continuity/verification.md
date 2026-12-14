@@ -323,3 +323,20 @@ project, name, filename, missing storage and legacy evidence cases, plus
 symlink replacement on Unix. This exercise used a live Root in one boot.
 It does not qualify restoration of approvals, external effects or Cron
 compaction.
+
+### Keep a completed child
+
+Run the service manager library tests filtered by `work_catalog`. A project
+Root receives a read-only request via aP. The test answers the child,
+waits for its archived one-off receipt, rejects a request from the Agent
+namespace and exercises stale selectors before naming the work. Replacing
+the checkpoint bytes leaves the archived record untouched. Restoring them
+allows a fresh promotion request to succeed.
+
+A fresh macOS arm64 CLI Host and a separate desktop client using the same
+local scripted child also exercised `/mnt/work/promote`. A mismatched run ID
+produced a failed Root input and left the catalog unchanged. With the
+original run ID the Root confirmed the request. Repeating the same request
+kept one idle persistent record with the requested title, original stable
+key, scope, checkpoint, rollout reference and read-only mode. There was no
+active Process or additional dispatch and the Host exited zero.

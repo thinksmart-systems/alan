@@ -15,7 +15,6 @@ use alan_agent_engine::{
 };
 use alan_ap::{ErrorCode, InProcessTransport};
 use alan_kernel::Access;
-use sha2::{Digest, Sha256};
 
 use crate::{
     LocalEntryService,
@@ -109,7 +108,7 @@ impl WorkCatalog {
                     dispatch,
                     state: entry.state,
                     finished_at_ms: entry.finished_at_ms,
-                    rollout_ref: opaque_reference(&self.store, entry.rollout_ref.as_deref()),
+                    rollout_ref: self.store.opaque_reference(entry.rollout_ref.as_deref()),
                 });
             } else {
                 let running = self
@@ -123,22 +122,21 @@ impl WorkCatalog {
     }
 }
 
-fn opaque_reference(store: &ProjectWorkstreamStoreRef, value: Option<&str>) -> Option<String> {
-    let value = value.filter(|s| !s.trim().is_empty())?;
-    let mut digest = Sha256::new();
-    digest.update(store.project_key.as_bytes());
-    digest.update([0]);
-    digest.update(value.as_bytes());
-    Some(format!("sha256:{}", hex::encode(digest.finalize())))
-}
-
 #[async_trait::async_trait]
 impl FlatFileService for WorkCatalog {
     fn files(&self) -> &'static [(&'static str, bool)] {
-        &[("catalog", false), ("unread", false), ("new", true)]
+        &[
+            ("catalog", false),
+            ("unread", false),
+            ("new", true),
+            ("promote", true),
+        ]
     }
 
     async fn read(&self, name: &str) -> Result<Vec<u8>, ErrorCode> {
+        if name == "promote" {
+            return Ok(b"Name a completed read-only one-off child. Check the Root input result and re-read the Ledger.\n".to_vec());
+        }
         if name == "new" {
             return Ok(b"New Agent v1: submit a read-only child request to this project Root. Check submission ID and dispatch receipt.\n".to_vec());
         }
@@ -178,18 +176,33 @@ impl FlatFileService for WorkCatalog {
     }
 
     async fn commit(&self, name: &str, bytes: &[u8]) -> Result<(), ErrorCode> {
-        if name != "new" {
+        let (boot, key, root, input) = match name {
+            "new" => {
+                let r: alan_agent_engine::NewAgentRequest =
+                    serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
+                (
+                    r.boot_id,
+                    r.project_key.clone(),
+                    r.root_pid,
+                    r.into_submission(),
+                )
+            }
+            "promote" => {
+                let r: alan_agent_engine::PromoteAgentRequest =
+                    serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
+                (
+                    r.boot_id,
+                    r.project_key.clone(),
+                    r.root_pid,
+                    r.into_submission(),
+                )
+            }
+            _ => return Err(ErrorCode::NoAccess),
+        };
+        if boot != self.boot_id || key != self.store.project_key {
             return Err(ErrorCode::NoAccess);
         }
-        let request: alan_agent_engine::NewAgentRequest =
-            serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
-        if request.boot_id != self.boot_id || request.project_key != self.store.project_key {
-            return Err(ErrorCode::NoAccess);
-        }
-        let root = request.root_pid;
-        let input = request
-            .into_submission()
-            .map_err(|_| ErrorCode::BadRequest)?;
+        let input = input.map_err(|_| ErrorCode::BadRequest)?;
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || verify_binding(&store))
             .await
@@ -261,7 +274,7 @@ fn snapshot(
             &mut stream.rollout_ref,
             &mut stream.worktree_ref,
         ] {
-            *reference = opaque_reference(store, reference.as_deref());
+            *reference = store.opaque_reference(reference.as_deref());
         }
     }
     Ok((ledger, leases))
@@ -282,67 +295,33 @@ mod tests {
 
     const PATH: &str = "/mnt/work/catalog";
 
-    #[derive(Default)]
-    struct Dispatch {
-        sent: bool,
-        asked: bool,
-    }
-
-    #[async_trait::async_trait]
-    impl alan_llm::LlmProvider for Dispatch {
-        async fn generate(
-            &mut self,
-            req: alan_llm::GenerationRequest,
-        ) -> anyhow::Result<alan_llm::GenerationResponse> {
-            let child = req.messages.iter().any(|m| {
-                m.role == alan_llm::MessageRole::User && m.content.contains("review docs")
-            });
-            let mut response = MockLlmProvider::new().generate(req).await?;
-            if !self.sent {
-                self.sent = true;
-                response.content.clear();
-                response.tool_calls.push(alan_llm::ToolCall {
-                    id: Some("delegate".into()),
-                    name: "spawn_subagent".into(),
-                    arguments: serde_json::json!({"role":"researcher","task":"review docs","read_only":true,"background":true,"stream_name":"docs","persistence":"persistent"}),
-                });
-            } else if child && !self.asked {
-                self.asked = true;
-                response.content.clear();
-                response.tool_calls.push(alan_llm::ToolCall {
-                    id: Some("question".into()),
-                    name: "request_user_input".into(),
-                    arguments: serde_json::json!({"title":"Review","prompt":"Choose scope","questions":[{"id":"scope","label":"Scope","prompt":"Which docs?"}]}),
-                });
-            }
-            Ok(response)
-        }
-        async fn generate_stream(
-            &mut self,
-            req: alan_llm::GenerationRequest,
-        ) -> anyhow::Result<tokio::sync::mpsc::Receiver<alan_llm::StreamChunk>> {
-            let response = self.generate(req.clone()).await?;
-            MockLlmProvider::new()
-                .with_response(response)
-                .generate_stream(req)
-                .await
-        }
-        fn provider_name(&self) -> &'static str {
-            "mock"
-        }
-    }
+    mod dispatch;
+    use dispatch::Dispatch;
 
     #[tokio::test]
     async fn new_agent_targets_one_project_root_and_retries_keep_the_same_child() {
-        check_new_agent(true).await;
+        check_one_off(Case::New).await;
     }
 
     #[tokio::test]
     async fn one_tool_attempt_can_start_and_archive_an_independent_child() {
-        check_new_agent(false).await;
+        check_one_off(Case::LastAttempt).await;
     }
 
-    async fn check_new_agent(wait_for_answer: bool) {
+    #[tokio::test]
+    async fn promotion_requires_the_exact_completed_child_and_does_not_dispatch() {
+        check_one_off(Case::Promote).await;
+    }
+
+    enum Case {
+        New,
+        LastAttempt,
+        Promote,
+    }
+
+    async fn check_one_off(case: Case) {
+        let promote = matches!(case, Case::Promote);
+        let wait_for_answer = !matches!(case, Case::LastAttempt);
         let projects = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let binding = bind_project_dir(projects.path(), dir.path(), None).unwrap();
@@ -354,6 +333,10 @@ mod tests {
         if !wait_for_answer {
             process.agent_config.core_config.task_budget.tool_calls =
                 std::num::NonZeroU64::new(1).unwrap();
+        }
+        let storage = tempfile::tempdir().unwrap();
+        if promote {
+            process.store_bindings = Some(test_stores(storage.path()));
         }
         let launch = ProcessLaunchContext::root().with_descriptor(
             alan_agent_engine::AGENT_DEFINITION_DESCRIPTOR,
@@ -480,9 +463,113 @@ mod tests {
             "{events}"
         );
         assert_eq!(last["streams"].as_array().unwrap().len(), 1);
-        // No recorder was configured here. A PID is never a rollout.
-        assert!(last["streams"][0]["last_checkpoint_ref"].is_null());
-        assert!(last["streams"][0]["rollout_ref"].is_null());
+        if promote {
+            use alan_agent_protocol::{UiEvent, UiInputStatus};
+            use serde_json::json;
+            const KEEP: &str = "/mnt/work/promote";
+            let child = &last["recent"][0];
+            let keep = json!({
+                "version":1,"id":Uuid::new_v4(),"boot_id":manager.boot_id(),"root_pid":manager.root_pid().0,
+                "project_key":binding.project_key,"stream_name":name,
+                "child_run_id":child["child_run_id"],"child_pid":child["child_pid"],
+                "action_id":child["action_id"],"rollout_ref":child["rollout_ref"],"display_name":"Docs review"
+            });
+            assert!(
+                agent
+                    .write(KEEP, keep.to_string().as_bytes())
+                    .await
+                    .is_err()
+            );
+            for (key, bad) in [
+                ("boot_id", json!(Uuid::new_v4())),
+                ("display_name", json!("  ")),
+                ("write_mode", json!("shared_queue")),
+            ] {
+                let mut stale = keep.clone();
+                stale[key] = bad;
+                assert!(
+                    shell
+                        .write(KEEP, stale.to_string().as_bytes())
+                        .await
+                        .is_err()
+                );
+            }
+            let run = async |r: serde_json::Value| {
+                shell.write(KEEP, r.to_string().as_bytes()).await.unwrap();
+                let id = r["id"].as_str().unwrap().to_string();
+                tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                    loop {
+                        let events = shell.cat("/agent/root/machine/ui/events").await.unwrap();
+                        for line in events.split(|b| *b == b'\n') {
+                            if let Ok(UiEvent::InputCompleted {
+                                submission_ids,
+                                status,
+                                ..
+                            }) = serde_json::from_slice(line)
+                                && submission_ids.contains(&id)
+                            {
+                                return status;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap()
+            };
+            for (key, bad) in [
+                ("child_run_id", json!(Uuid::new_v4())),
+                ("action_id", json!("a77")),
+                ("rollout_ref", json!(format!("sha256:{}", "a".repeat(64)))),
+            ] {
+                let mut stale = keep.clone();
+                stale[key] = bad;
+                stale["id"] = json!(Uuid::new_v4());
+                assert_eq!(run(stale).await, UiInputStatus::Failed);
+                assert_eq!(read().await["streams"], last["streams"]);
+            }
+            let file = alan_agent_engine::load_workstream_record(
+                projects.path(),
+                &binding.project_key,
+                &name,
+            )
+            .unwrap()
+            .unwrap()
+            .last_checkpoint_ref
+            .unwrap();
+            assert!(std::path::Path::new(&file).starts_with(storage.path()));
+            let original = std::fs::read(&file).unwrap();
+            std::fs::write(&file, b"changed").unwrap();
+            let mut changed = keep.clone();
+            changed["id"] = json!(Uuid::new_v4());
+            assert_eq!(run(changed).await, UiInputStatus::Failed);
+            assert_eq!(read().await["streams"], last["streams"]);
+            std::fs::write(&file, original).unwrap();
+            assert_eq!(run(keep.clone()).await, UiInputStatus::Completed);
+            assert_eq!(run(keep).await, UiInputStatus::Completed);
+            let current = read().await;
+            assert_eq!(current["recent"], last["recent"]);
+            assert_eq!(current["active"], json!([]));
+            assert_eq!(current["streams"].as_array().unwrap().len(), 1);
+            let row = &current["streams"][0];
+            assert_eq!(row["display_name"], "Docs review");
+            assert_eq!(row["persistence"], "persistent");
+            assert_eq!(row["state"], "idle");
+            for k in [
+                "name",
+                "scope",
+                "write_mode",
+                "last_checkpoint_ref",
+                "rollout_ref",
+                "checkpoint_evidence",
+            ] {
+                assert_eq!(row[k], last["streams"][0][k], "{k}");
+            }
+        } else {
+            // No recorder was configured here. A PID is never a rollout.
+            assert!(last["streams"][0]["last_checkpoint_ref"].is_null());
+            assert!(last["streams"][0]["rollout_ref"].is_null());
+        }
         manager.shutdown().await.unwrap();
     }
 
@@ -496,6 +583,18 @@ mod tests {
         check_dispatch(false).await;
     }
 
+    fn test_stores(path: &std::path::Path) -> alan_agent_engine::AgentRuntimeStoreBindings {
+        let stores = alan_agent_engine::AgentRuntimeStoreBindings {
+            rollouts: path.join("rollouts"),
+            metadata: path.join("metadata"),
+            checkpoints: path.join("checkpoints"),
+            cache: path.join("cache"),
+            tmp: path.join("tmp"),
+        };
+        std::fs::create_dir_all(&stores.tmp).unwrap();
+        stores
+    }
+
     async fn check_dispatch(with_definition: bool) {
         let projects = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -507,15 +606,7 @@ mod tests {
         let mut launch = ProcessLaunchContext::root();
         let storage = tempfile::tempdir().unwrap();
         if with_definition {
-            let path = storage.path();
-            let stores = alan_agent_engine::AgentRuntimeStoreBindings {
-                rollouts: path.join("rollouts"),
-                metadata: path.join("metadata"),
-                checkpoints: path.join("checkpoints"),
-                cache: path.join("cache"),
-                tmp: path.join("tmp"),
-            };
-            std::fs::create_dir_all(&stores.tmp).unwrap();
+            let stores = test_stores(storage.path());
             process.store_bindings = Some(stores);
             launch = launch.with_descriptor(
                 alan_agent_engine::AGENT_DEFINITION_DESCRIPTOR,

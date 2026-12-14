@@ -30,6 +30,19 @@ pub struct ProjectWorkstreamStoreRef {
     pub grant_ref: Option<String>,
 }
 
+impl ProjectWorkstreamStoreRef {
+    /// Equality reference for a private path in this project. Gives no file access.
+    pub fn opaque_reference(&self, value: Option<&str>) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let value = value.filter(|s| !s.trim().is_empty())?;
+        let mut digest = Sha256::new();
+        digest.update(self.project_key.as_bytes());
+        digest.update([0]);
+        digest.update(value.as_bytes());
+        Some(format!("sha256:{}", hex::encode(digest.finalize())))
+    }
+}
+
 /// Read-only Project Ledger and unread workflow Inbox snapshot loaded for Root Agent startup.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectStartupContext {
