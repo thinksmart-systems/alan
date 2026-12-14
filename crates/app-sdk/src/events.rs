@@ -49,6 +49,7 @@ pub enum AppEvent {
         prompt: String,
         options: Vec<String>,
         default_option: Option<String>,
+        questions: Option<Vec<serde_json::Value>>,
         capability: Option<String>,
         reason: Option<String>,
     },
@@ -92,6 +93,7 @@ struct PendingRequestSnapshot {
     prompt: String,
     options: Vec<String>,
     default_option: Option<String>,
+    questions: Option<Vec<serde_json::Value>>,
     capability: Option<String>,
     reason: Option<String>,
 }
@@ -482,6 +484,7 @@ impl AppEventStream {
         let parsed = parse_request_options_envelope(raw_options.as_deref());
         let title = title.or(parsed.title);
         let options = parsed.options;
+        let questions = parsed.questions;
         let default_option = self
             .read_trimmed(&format!("{base}/default_option"))
             .await
@@ -501,6 +504,7 @@ impl AppEventStream {
             prompt: prompt.clone(),
             options: options.clone(),
             default_option: default_option.clone(),
+            questions: questions.clone(),
             capability: capability.clone(),
             reason: reason.clone(),
         };
@@ -517,6 +521,7 @@ impl AppEventStream {
             prompt,
             options,
             default_option,
+            questions,
             capability,
             reason,
         });
@@ -547,25 +552,17 @@ impl AppEventStream {
             WireUiEvent::Thinking { snapshot } => {
                 self.resolve_active_submission_id().await;
                 let is_idle = snapshot.state == "idle" || snapshot.state == "complete";
-                if let Some(delta) = snapshot.text.strip_prefix(&self.active_thinking) {
-                    if !delta.is_empty() {
-                        let chunk = delta.to_string();
-                        self.thinking_open = true;
-                        self.active_thinking = snapshot.text;
-                        self.queued.push_back(AppEvent::ThinkingDelta {
-                            submission_id: self.current_submission_id.clone(),
-                            chunk,
-                            is_final: false,
-                        });
-                    }
-                } else if !snapshot.text.is_empty() {
+                let delta = thinking_delta(&self.active_thinking, &snapshot.text);
+                if !delta.is_empty() {
                     self.thinking_open = true;
-                    self.active_thinking = snapshot.text.clone();
                     self.queued.push_back(AppEvent::ThinkingDelta {
                         submission_id: self.current_submission_id.clone(),
-                        chunk: snapshot.text,
+                        chunk: delta,
                         is_final: false,
                     });
+                }
+                if !snapshot.text.is_empty() {
+                    self.active_thinking = snapshot.text;
                 }
                 if is_idle && self.thinking_open {
                     self.thinking_open = false;
@@ -691,6 +688,7 @@ fn is_terminal_action_status(status: &str) -> bool {
 struct ParsedRequestOptions {
     options: Vec<String>,
     default_option: Option<String>,
+    questions: Option<Vec<serde_json::Value>>,
     title: Option<String>,
     capability: Option<String>,
     reason: Option<String>,
@@ -711,6 +709,11 @@ fn parse_request_options_envelope(raw: Option<&str>) -> ParsedRequestOptions {
                         .collect()
                 })
                 .unwrap_or_default();
+            let questions = obj
+                .get("questions")
+                .and_then(|v| v.as_array())
+                .filter(|arr| !arr.is_empty())
+                .cloned();
             let get_str = |key: &str| {
                 obj.get(key)
                     .and_then(|v| v.as_str())
@@ -721,6 +724,7 @@ fn parse_request_options_envelope(raw: Option<&str>) -> ParsedRequestOptions {
             return ParsedRequestOptions {
                 options,
                 default_option: get_str("default_option"),
+                questions,
                 title: get_str("title"),
                 capability: get_str("capability"),
                 reason: get_str("reason"),
@@ -747,6 +751,29 @@ fn parse_request_options_envelope(raw: Option<&str>) -> ParsedRequestOptions {
     }
 }
 
+fn thinking_delta(previous: &str, current: &str) -> String {
+    if let Some(suffix) = current.strip_prefix(previous) {
+        return suffix.to_string();
+    }
+    if previous.is_empty() {
+        return current.to_string();
+    }
+    if let Some(pos) = current.rfind(previous) {
+        return current[pos + previous.len()..].to_string();
+    }
+    // Streaming snapshots keep a trailing 2 KiB window; align overlap when the head shifts.
+    for (idx, _) in current.char_indices().rev() {
+        let prefix = &current[..idx];
+        if !prefix.is_empty() && previous.ends_with(prefix) {
+            return current[idx..].to_string();
+        }
+    }
+    if previous.ends_with(current) {
+        return String::new();
+    }
+    current.to_string()
+}
+
 fn is_terminal_request_status(status: &str) -> bool {
     matches!(
         status,
@@ -763,236 +790,5 @@ fn is_terminal_request_status(status: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use alan_ap::reference::MemFs;
-    use std::sync::Arc;
-
-    #[test]
-    fn parse_agentfs_event_id_decodes_colon_delimited_records() {
-        assert_eq!(parse_agentfs_event_id("created:a1"), Some("a1"));
-        assert_eq!(parse_agentfs_event_id("a1:status"), Some("a1"));
-        assert_eq!(parse_agentfs_event_id("created:r42"), Some("r42"));
-        assert_eq!(parse_agentfs_event_id("r42:prompt"), Some("r42"));
-        assert_eq!(parse_agentfs_event_id("   "), None);
-    }
-
-    #[tokio::test]
-    async fn event_stream_drains_preceding_output_before_turn_finished() {
-        let fs = Arc::new(MemFs::writable());
-        let client = ApClient::new(fs);
-
-        // Pre-populate AgentFS stream files before opening AppEventStream so both
-        // io/output and machine/ui/events are readable immediately.
-        let root_fid = alan_ap::Fid(100);
-        for dir in [
-            vec!["agent"],
-            vec!["agent", "root"],
-            vec!["agent", "root", "io"],
-            vec!["agent", "root", "actions"],
-            vec!["agent", "root", "requests"],
-            vec!["agent", "root", "machine"],
-            vec!["agent", "root", "machine", "ui"],
-        ] {
-            let (name, parent) = dir.split_last().unwrap();
-            let parent_parts: Vec<String> = parent.iter().map(|s| s.to_string()).collect();
-            client
-                .server()
-                .walk(alan_ap::Fid::ROOT, root_fid, &parent_parts)
-                .await
-                .unwrap();
-            let new_fid = alan_ap::Fid(101);
-            client
-                .server()
-                .create(root_fid, new_fid, name, alan_ap::FileKind::Dir)
-                .await
-                .unwrap();
-            client.server().clunk(new_fid).await.unwrap();
-            client.server().clunk(root_fid).await.unwrap();
-        }
-
-        client
-            .create_and_write("/agent/root/io/output", b"hello world")
-            .await
-            .unwrap();
-        client
-            .create_and_write("/agent/root/actions/events", b"")
-            .await
-            .unwrap();
-        client
-            .create_and_write("/agent/root/requests/events", b"")
-            .await
-            .unwrap();
-        client
-            .create_and_write(
-                "/agent/root/machine/ui/events",
-                b"{\"type\":\"input_completed\",\"submission_ids\":[\"sub-1\"],\"status\":\"completed\"}\n",
-            )
-            .await
-            .unwrap();
-
-        let mut stream = AppEventStream::open(client, "/agent/root").await.unwrap();
-        let mut received = Vec::new();
-        for _ in 0..3 {
-            received.push(stream.next_event().await.unwrap());
-        }
-
-        assert_eq!(
-            received,
-            vec![
-                AppEvent::TextDelta {
-                    submission_id: None,
-                    chunk: "hello world".to_string(),
-                    is_final: false,
-                },
-                AppEvent::TextDelta {
-                    submission_id: Some("sub-1".to_string()),
-                    chunk: String::new(),
-                    is_final: true,
-                },
-                AppEvent::TurnFinished {
-                    submission_id: "sub-1".to_string(),
-                    status: "completed".to_string(),
-                    error: None,
-                },
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn event_stream_decodes_action_result_json_and_updates_pending_requests() {
-        let fs = Arc::new(MemFs::writable());
-        let client = ApClient::new(fs);
-        let root_fid = alan_ap::Fid(200);
-        for dir in [
-            vec!["agent"],
-            vec!["agent", "root"],
-            vec!["agent", "root", "io"],
-            vec!["agent", "root", "actions"],
-            vec!["agent", "root", "actions", "a1"],
-            vec!["agent", "root", "requests"],
-            vec!["agent", "root", "requests", "r1"],
-            vec!["agent", "root", "machine"],
-            vec!["agent", "root", "machine", "ui"],
-        ] {
-            let (name, parent) = dir.split_last().unwrap();
-            let parent_parts: Vec<String> = parent.iter().map(|s| s.to_string()).collect();
-            client
-                .server()
-                .walk(alan_ap::Fid::ROOT, root_fid, &parent_parts)
-                .await
-                .unwrap();
-            let new_fid = alan_ap::Fid(201);
-            client
-                .server()
-                .create(root_fid, new_fid, name, alan_ap::FileKind::Dir)
-                .await
-                .unwrap();
-            client.server().clunk(new_fid).await.unwrap();
-            client.server().clunk(root_fid).await.unwrap();
-        }
-
-        client
-            .create_and_write("/agent/root/io/output", b"")
-            .await
-            .unwrap();
-        client
-            .create_and_write("/agent/root/actions/events", b"")
-            .await
-            .unwrap();
-        client
-            .create_and_write("/agent/root/requests/events", b"")
-            .await
-            .unwrap();
-        client
-            .create_and_write("/agent/root/machine/ui/events", b"")
-            .await
-            .unwrap();
-
-        let mut stream = AppEventStream::open(client.clone(), "/agent/root")
-            .await
-            .unwrap();
-
-        // Action with AgentFS JSON `result` document (`title` + `result_preview`).
-        client
-            .create_and_write("/agent/root/actions/a1/name", b"bash")
-            .await
-            .unwrap();
-        client
-            .create_and_write("/agent/root/actions/a1/status", b"running")
-            .await
-            .unwrap();
-        client
-            .create_and_write(
-                "/agent/root/actions/a1/result",
-                br#"{"title":"Run tests","result_preview":"running 3 tests..."}"#,
-            )
-            .await
-            .unwrap();
-        stream.handle_action_event("created:a1").await;
-        assert_eq!(
-            stream.queued.pop_front(),
-            Some(AppEvent::ToolStarted {
-                call_id: "a1".to_string(),
-                name: "bash".to_string(),
-                title: "Run tests".to_string(),
-            })
-        );
-        assert_eq!(
-            stream.queued.pop_front(),
-            Some(AppEvent::ToolProgress {
-                call_id: "a1".to_string(),
-                preview: "running 3 tests...".to_string(),
-            })
-        );
-
-        // Request creation before metadata exists must not lock out subsequent updates.
-        stream.handle_request_event("created:r1").await;
-        assert!(stream.queued.is_empty());
-
-        client
-            .create_and_write("/agent/root/requests/r1/kind", b"confirmation")
-            .await
-            .unwrap();
-        client
-            .create_and_write("/agent/root/requests/r1/prompt", b"Approve merge?")
-            .await
-            .unwrap();
-        client
-            .create_and_write(
-                "/agent/root/requests/r1/options",
-                br#"{"options":["approve","deny"],"default_option":"approve","capability":"git.merge","reason":"merge PR"}"#,
-            )
-            .await
-            .unwrap();
-        stream.handle_request_event("r1:options").await;
-        assert_eq!(
-            stream.queued.pop_front(),
-            Some(AppEvent::PendingRequest {
-                request_id: "r1".to_string(),
-                kind: "confirmation".to_string(),
-                title: None,
-                prompt: "Approve merge?".to_string(),
-                options: vec!["approve".to_string(), "deny".to_string()],
-                default_option: Some("approve".to_string()),
-                capability: Some("git.merge".to_string()),
-                reason: Some("merge PR".to_string()),
-            })
-        );
-
-        // AgentFS marks responded requests as `answered` (and closed as `closed`).
-        client
-            .create_and_write("/agent/root/requests/r1/status", b"answered")
-            .await
-            .unwrap();
-        stream.handle_request_event("r1:status").await;
-        assert_eq!(
-            stream.queued.pop_front(),
-            Some(AppEvent::YieldResolved {
-                request_id: "r1".to_string(),
-                status: "answered".to_string(),
-            })
-        );
-        assert!(is_terminal_request_status("closed"));
-    }
-}
+#[path = "events_tests.rs"]
+mod tests;
