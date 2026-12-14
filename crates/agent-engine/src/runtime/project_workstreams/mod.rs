@@ -7,6 +7,7 @@
 //! - `inbox/<run_id>.json` — bounded, secret-scrubbed scheduled workflow digests (`InboxDigestEntry`)
 
 pub mod binding;
+mod checkpoint;
 pub mod inbox;
 pub mod lease;
 pub mod ledger;

@@ -149,3 +149,59 @@ async fn new_agent_can_use_the_last_reserved_tool_attempt() {
     assert_eq!(budget.snapshot().await.tool_calls, 1);
     assert!(budget.reserve(Admission::Tool).await.is_err());
 }
+
+#[test]
+fn project_mount_follows_live_exact_grant_without_changing_parent_cwd() {
+    let roots = Arc::new(Mutex::new(vec![
+        PathBuf::from("/mnt/other"),
+        PathBuf::from("/mnt/project"),
+    ]));
+    let runner = ToolProcessRunner::from_registry(&ToolRegistry::new());
+    runner.register_process_authority(
+        1,
+        Arc::new(FakeAuthority {
+            active_roots: roots.clone(),
+        }),
+    );
+    let cwd = PathBuf::from("/mnt/other/subdir");
+    runner.register_process_binding(
+        1,
+        ToolExecutionBinding::awaiting_host_projection(cwd.clone(), std::env::temp_dir()),
+    );
+    let project = Path::new("/mnt/project");
+    let mount = runner
+        .read_only_project_mount(1, project, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mount.target, project);
+    assert_eq!(mount.grant, "project");
+    assert_eq!(
+        mount.access,
+        alan_agent_protocol::SpawnMountAccess::ReadOnly
+    );
+    assert_eq!(runner.process_binding(1).unwrap().namespace_cwd, cwd);
+    assert!(
+        runner
+            .read_only_project_mount(1, &project.join("nested"), None)
+            .is_err()
+    );
+    assert!(
+        runner
+            .read_only_project_mount(1, project, Some("other"))
+            .is_err()
+    );
+    roots.lock().unwrap().retain(|p| p != project);
+    assert!(runner.read_only_project_mount(1, project, None).is_err());
+    roots.lock().unwrap().clear();
+    assert!(
+        runner
+            .read_only_project_mount(1, project, Some("project"))
+            .is_err()
+    );
+    assert!(
+        runner
+            .read_only_project_mount(1, project, None)
+            .unwrap()
+            .is_none()
+    );
+}

@@ -94,6 +94,9 @@ pub struct WorkstreamRecord {
     pub state: WorkstreamState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checkpoint_ref: Option<String>,
+    /// Current interactive attempt's evidence. Older records have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoint_evidence: Option<super::checkpoint::CheckpointEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_ref: Option<String>,
     #[serde(default)]
@@ -123,6 +126,7 @@ impl WorkstreamRecord {
             persistence,
             state: WorkstreamState::Running,
             last_checkpoint_ref: None,
+            checkpoint_evidence: None,
             rollout_ref: None,
             write_mode: WorkstreamWriteMode::ReadOnly,
             worktree_ref: None,

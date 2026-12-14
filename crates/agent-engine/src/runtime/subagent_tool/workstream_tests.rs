@@ -67,62 +67,6 @@ impl ToolExecutionAuthority for FakeAuthority {
     }
 }
 
-#[test]
-fn project_mount_follows_live_exact_grant_without_changing_parent_cwd() {
-    let roots = Arc::new(Mutex::new(vec![
-        PathBuf::from("/mnt/other"),
-        PathBuf::from("/mnt/project"),
-    ]));
-    let runner = ToolProcessRunner::from_registry(&ToolRegistry::new());
-    runner.register_process_authority(
-        1,
-        Arc::new(FakeAuthority {
-            active_roots: roots.clone(),
-        }),
-    );
-    let cwd = PathBuf::from("/mnt/other/subdir");
-    runner.register_process_binding(
-        1,
-        ToolExecutionBinding::awaiting_host_projection(cwd.clone(), std::env::temp_dir()),
-    );
-    let project = Path::new("/mnt/project");
-    let mount = runner
-        .read_only_project_mount(1, project, None)
-        .unwrap()
-        .unwrap();
-    assert_eq!(mount.target, project);
-    assert_eq!(mount.grant, "project");
-    assert_eq!(
-        mount.access,
-        alan_agent_protocol::SpawnMountAccess::ReadOnly
-    );
-    assert_eq!(runner.process_binding(1).unwrap().namespace_cwd, cwd);
-    assert!(
-        runner
-            .read_only_project_mount(1, &project.join("nested"), None)
-            .is_err()
-    );
-    assert!(
-        runner
-            .read_only_project_mount(1, project, Some("other"))
-            .is_err()
-    );
-    roots.lock().unwrap().retain(|p| p != project);
-    assert!(runner.read_only_project_mount(1, project, None).is_err());
-    roots.lock().unwrap().clear();
-    assert!(
-        runner
-            .read_only_project_mount(1, project, Some("project"))
-            .is_err()
-    );
-    assert!(
-        runner
-            .read_only_project_mount(1, project, None)
-            .unwrap()
-            .is_none()
-    );
-}
-
 #[derive(Debug)]
 struct FakeAdapter(PathBuf);
 
@@ -219,6 +163,11 @@ fn build_harness(
         tool_execution,
         child_run_registry,
         "/proc/1".to_string(),
+    )
+    .with_rollouts_dir(
+        store
+            .as_ref()
+            .and_then(|s| s.projects_root.parent().map(Path::to_owned)),
     )
     .with_workstream_store(store);
 
@@ -451,6 +400,33 @@ async fn persistent_workstream_saves_checkpoint_and_resumes_with_revalidation() 
             "host_mounts": [{"grant": "grant-repo", "target": "/mnt/project", "access": "read_write"}]
         }),
     };
+    let mut stale = call_2.clone();
+    stale.id = "stale".into();
+    std::fs::write(&ckpt_1, "changed\n").unwrap();
+    handle_spawn_subagent_with_spawn(
+        runtime_from_harness(&mut harness),
+        true,
+        &stale,
+        &stale.arguments,
+        &cancel,
+        &cancel,
+        &mut emit,
+        spawn_fn.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last_tool_payload(&harness.machine, &stale.id)["error_kind"],
+        "checkpoint_unavailable"
+    );
+    assert_eq!(observed_resumes.lock().unwrap().len(), 1);
+    assert_eq!(
+        load_workstream_record(&projects_root, &binding.project_key, "auth")
+            .unwrap()
+            .unwrap(),
+        record_1
+    );
+    std::fs::write(&ckpt_1, "{}\n").unwrap();
     handle_spawn_subagent_with_spawn(
         runtime_from_harness(&mut harness),
         true,

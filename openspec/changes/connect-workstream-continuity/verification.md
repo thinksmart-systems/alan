@@ -305,3 +305,21 @@ references. Before the fix the later file won. After the fix only the
 child's own recorder matched. The action completed and the Host exited
 zero. This tests a colliding file alongside a live recorder. It does not
 exercise restoration from the checkpoint.
+
+### Persistent child continuation
+
+On macOS arm64, use a temporary home, bound project and localhost fixture
+provider with no automatic Host mount. Ask Root to dispatch persistent
+read-only work. The first child returned a distinctive note and went idle.
+Append one line to its private test recorder and ask Root for the same
+stream. The tool result carried `checkpoint_unavailable`, the catalog row
+was unchanged and the provider received no child request. Restore the exact
+bytes and repeat explicitly. A different Process and child run saw the
+original note and new task together. The catalog retained both terminal
+dispatches and selected a new checkpoint. The Host exited zero.
+
+The engine library filter `workstream` covers the dispatch refusal,
+project, name, filename, missing storage and legacy evidence cases, plus
+symlink replacement on Unix. This exercise used a live Root in one boot.
+It does not qualify restoration of approvals, external effects or Cron
+compaction.
