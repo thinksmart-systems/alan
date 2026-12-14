@@ -350,3 +350,12 @@ the new title and `Kept`. An independent catalog read observed that title
 on one idle persistent record with one terminal dispatch and no active
 child. Quit stopped the managed Host and exited zero. The test did not
 exercise promotion from old history or a different boot.
+
+Repeat the two-Host check and compare each live `/mnt/work/catalog`
+Root with its own `/agent/history/catalog`. Both Roots reported PID 8
+and distinct boot and recorder IDs. Each Root recorder matched its own
+current history ID. The resumed Root used a third recorder. A desktop
+harness with three attached boots and reused PIDs resolved the selected
+recording only in its project. A second matching owner or a stale
+observation disabled that match. The harness covers selection logic.
+The CLI exercise covers the aP projections independently.

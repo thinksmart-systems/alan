@@ -61,6 +61,24 @@ impl TemporaryStore {
 }
 
 #[cfg(test)]
+use {alan_agent_engine::AgentRuntimeStoreBindings, std::fs};
+
+#[cfg(test)]
+pub(crate) fn test_stores(dir: &Path) -> AgentRuntimeStoreBindings {
+    let stores = AgentRuntimeStoreBindings {
+        rollouts: dir.join("rollouts"),
+        metadata: dir.join("metadata"),
+        checkpoints: dir.join("checkpoints"),
+        cache: dir.join("cache"),
+        tmp: dir.join("tmp"),
+    };
+    fs::create_dir_all(&stores.rollouts).unwrap();
+    fs::create_dir_all(&stores.metadata).unwrap();
+    fs::create_dir_all(&stores.tmp).unwrap();
+    stores
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

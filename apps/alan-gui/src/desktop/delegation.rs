@@ -199,6 +199,7 @@ mod tests {
                 boot_id: "second".into(),
                 project_key: "b".into(),
                 root_pid: 8,
+                root_rollout_id: None,
             });
             store.instances.set(vec![first, second]);
             let selection = super::pin_project(store);
@@ -214,6 +215,7 @@ mod tests {
                     boot_id: "first".into(),
                     project_key: "a".into(),
                     root_pid: 8,
+                    root_rollout_id: None,
                 })
             });
             store.focus.set(Some("first".into()));
@@ -231,6 +233,7 @@ mod tests {
             boot_id: crate::client::fresh_uuid_v4(),
             project_key: "project".into(),
             root_pid: 7,
+            root_rollout_id: None,
         };
         let req = root.request("reviewer", "inspect the patch").unwrap();
         let mut writes = vec![
@@ -276,6 +279,7 @@ mod tests {
             boot_id: crate::client::fresh_uuid_v4(),
             project_key: "project".into(),
             root_pid: 7,
+            root_rollout_id: None,
         };
         let req = root
             .request("reviewer", r#"!pwd "read_only":false"#)
