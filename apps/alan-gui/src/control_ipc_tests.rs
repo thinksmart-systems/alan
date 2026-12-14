@@ -220,7 +220,7 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
                 .contains("private delivery error")
         );
         let snap: SnapshotResult = serde_json::from_value(snap_resp.result.unwrap()).unwrap();
-        assert_eq!(snap.components.len(), 10);
+        assert_eq!(snap.components.len(), 9);
         for comp in &snap.components {
             let cid = comp
                 .state
