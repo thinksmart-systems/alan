@@ -20,9 +20,10 @@ use tokio::task::{JoinHandle, JoinSet};
 /// Running local Unix-socket `aP` server exporting an app-owned [`FileServer`].
 ///
 /// Dropping or calling [`Self::shutdown`] stops accepting connections, aborts
-/// active transport tasks, and removes the socket file.
+/// active transport tasks, and removes the socket file bound by this handle.
 pub struct ExportServerHandle {
     socket_path: PathBuf,
+    socket_identity: (u64, u64),
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -41,7 +42,7 @@ impl ExportServerHandle {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
-        remove_socket_best_effort(&self.socket_path);
+        remove_socket_best_effort(&self.socket_path, self.socket_identity);
         Ok(())
     }
 }
@@ -54,7 +55,7 @@ impl Drop for ExportServerHandle {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        remove_socket_best_effort(&self.socket_path);
+        remove_socket_best_effort(&self.socket_path, self.socket_identity);
     }
 }
 
@@ -81,6 +82,9 @@ pub async fn serve_fileserver_unix(
         .with_context(|| format!("bind app FileServer socket {}", socket_path.display()))?;
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("chmod 0600 on {}", socket_path.display()))?;
+    let bound_meta = std::fs::symlink_metadata(&socket_path)
+        .with_context(|| format!("inspect bound socket {}", socket_path.display()))?;
+    let socket_identity = (bound_meta.dev(), bound_meta.ino());
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let task_path = socket_path.clone();
@@ -126,6 +130,7 @@ pub async fn serve_fileserver_unix(
 
     Ok(ExportServerHandle {
         socket_path,
+        socket_identity,
         shutdown_tx: Some(shutdown_tx),
         task: Some(task),
     })
@@ -202,15 +207,32 @@ fn remove_stale_owned_socket(path: &Path) -> Result<()> {
         "refusing to remove foreign-owned socket {}",
         path.display()
     );
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => anyhow::bail!(
+            "refusing to replace live Unix socket endpoint {}",
+            path.display()
+        ),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("probe existing Unix socket liveness at {}", path.display())
+            });
+        }
+    }
     std::fs::remove_file(path)
         .with_context(|| format!("remove stale socket {}", path.display()))?;
     Ok(())
 }
 
-fn remove_socket_best_effort(path: &Path) {
+fn remove_socket_best_effort(path: &Path, expected_identity: (u64, u64)) {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_socket()
         && meta.uid() == current_uid()
+        && (meta.dev(), meta.ino()) == expected_identity
     {
         let _ = std::fs::remove_file(path);
     }

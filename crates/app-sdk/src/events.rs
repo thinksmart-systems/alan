@@ -146,6 +146,12 @@ struct WireThinkingSnapshot {
     text: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct WireQueueSnapshot {
+    #[serde(default)]
+    active_submission_ids: Vec<String>,
+}
+
 #[derive(Debug)]
 enum StreamMsg {
     Output(Vec<u8>),
@@ -284,7 +290,7 @@ impl AppEventStream {
                 return Ok(event);
             }
             match self.rx.recv().await {
-                Some(msg) => self.ingest_stream_msg(msg)?,
+                Some(msg) => self.ingest_stream_msg(msg).await?,
                 None => bail!("app event stream closed"),
             }
             if self.output_closed && self.ui_closed && self.ui_buf.is_empty() {
@@ -297,10 +303,24 @@ impl AppEventStream {
         }
     }
 
-    fn ingest_stream_msg(&mut self, msg: StreamMsg) -> Result<()> {
+    async fn resolve_active_submission_id(&mut self) {
+        if self.current_submission_id.is_some() {
+            return;
+        }
+        let queue_path = format!("{}/machine/ui/queue", self.agent_path);
+        if let Some(raw) = self.read_trimmed(&queue_path).await
+            && let Ok(queue) = serde_json::from_str::<WireQueueSnapshot>(&raw)
+            && let Some(active) = queue.active_submission_ids.into_iter().next()
+        {
+            self.current_submission_id = Some(active);
+        }
+    }
+
+    async fn ingest_stream_msg(&mut self, msg: StreamMsg) -> Result<()> {
         match msg {
             StreamMsg::Output(bytes) => {
                 self.output_bytes_received += bytes.len() as u64;
+                self.resolve_active_submission_id().await;
                 self.push_output_chunk(&bytes);
             }
             StreamMsg::Actions(bytes) => self.action_buf.extend_from_slice(&bytes),
@@ -510,7 +530,7 @@ impl AppEventStream {
         while self.output_bytes_received < stat.length && !self.output_closed {
             match self.rx.recv().await {
                 Some(msg) => {
-                    if self.ingest_stream_msg(msg).is_err() {
+                    if self.ingest_stream_msg(msg).await.is_err() {
                         break;
                     }
                 }
@@ -525,6 +545,7 @@ impl AppEventStream {
         };
         match event {
             WireUiEvent::Thinking { snapshot } => {
+                self.resolve_active_submission_id().await;
                 let is_idle = snapshot.state == "idle" || snapshot.state == "complete";
                 if let Some(delta) = snapshot.text.strip_prefix(&self.active_thinking) {
                     if !delta.is_empty() {
