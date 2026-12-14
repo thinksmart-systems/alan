@@ -27,6 +27,12 @@ This change extends Alan's existing `kind = "fileserver"` and `aP` namespace con
 - Workstream spawn parameters accept `allowed_mounts: Vec<String>` intersected with the caller’s delegable authority and child policy. Preserve mandatory runtime bindings and omit optional services unless explicitly delegated.
 - `alan-kernel` constructs the child's namespace with only the explicitly granted `/mnt/<service>` mounts; accessing an unmounted service returns `NotFound` at the kernel namespace boundary.
 
+Boot units can project `/mnt` read-only and then project an individual service
+with its authorized access. The last declaration for the same source mount
+and target replaces its earlier copy. Preserve separate union contributors,
+aliases and narrower descendant access. An implicit duplicate must never
+supply a second route to an omitted or narrowed service.
+
 ### 4. Vertex AI Catalog & Optional `/mnt/media`
 
 - Keep `crates/llm/src/gemini_catalog.rs` dynamically discovering official `gemini-*` models while refreshing `VERTEX_BASELINE_MODEL_SLUGS` for offline/Express fallback.
