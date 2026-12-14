@@ -272,11 +272,7 @@ pub fn App() -> impl IntoElement {
                         .expect("valid theme"),
                 );
             });
-            view()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .child(workbench_root(store))
+            workbench_root(store)
         })
 }
 
