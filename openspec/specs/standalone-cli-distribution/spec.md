@@ -138,3 +138,30 @@ Sparkle, appcast, or Apple GUI checks.
 - **THEN** it uploads the standalone foreground CLI executable
 - **AND** the build does not depend on an Xcode app archive
 
+
+### Requirement: ThinkSmart Systems native distribution v1
+
+Installing a prebuilt Alan release, checking its version, switching supported
+release feeds, updating and recovering from a failed installation SHALL use
+platform tools and the native updater. These operations MUST NOT require or
+probe Python, Node.js, jq, Cargo or a package manager. Build and test hosts
+may use development tools.
+
+#### Scenario: A channel publishes its release metadata
+- **WHEN** Alan publishes stable `latest.json` or rolling `beta.json`
+- **THEN** the JSON includes integer `schema_version` 1, `product` set to
+  `alan`, the `channel`, the unprefixed `version` and `targets` keyed by
+  Rust target triple
+- **AND** each target includes an HTTPS `url` and a lowercase 64-digit
+  `sha256`, with boolean `signed` and `notarized` for macOS
+- **AND** an optional `size` counts bytes and extensions preserve the
+  meaning of required fields
+
+#### Scenario: A prebuilt install or upgrade is qualified
+- **WHEN** a release is exercised in a disposable home with interpreter traps
+- **THEN** public links resolve to the intended release and target
+- **AND** the installer verifies the digest and applicable platform
+  signatures before activation, preserving CLI ownership and user data
+- **AND** the installed version and selected channel are checked before
+  and after upgrading without invoking a trapped program
+- **AND** a corrupt payload is refused and the previous installation remains usable
