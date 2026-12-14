@@ -133,7 +133,7 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
     // Register module-owned `use_*_parts` controls and `AgentLayerStack` overlays in deterministic
     // lowest-to-highest LIFO priority order:
     // yield_inspect -> settings -> palette -> open_prompt -> mount_picker -> confirm_quit.
-    crate::rail::register_controls(store);
+    crate::workstream_form::register_controls(store);
     crate::canvas::register_canvas_controls(store);
     crate::tape_view::register_tape_controls(store);
     crate::inspector::register_inspector_controls(store);
