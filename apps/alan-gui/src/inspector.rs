@@ -14,7 +14,7 @@ use nsh_ui_sdk::{
 };
 use serde_json::Value;
 
-use crate::agent_bridge::{ids, record_parts_handle};
+use crate::agent_bridge::ids;
 use crate::components::*;
 use crate::model::{IsolationBacking, compact_cost, compact_secs, compact_tokens};
 use crate::state::{DrawerTab, SettingsTab, Store};
@@ -25,7 +25,7 @@ use nsh_ui_sdk::AgentChoice;
 /// (`use_disclosure_parts`) plus `use_revealed_scope_unit`-scoped `INSPECTOR_TAB`,
 /// `INSPECTOR_FS_PATH`, and `INSPECTOR_FINDER_MOUNT`.
 pub(crate) fn register_inspector_controls(store: Store) {
-    let pinned = use_switch_parts(
+    let _ = use_switch_parts(
         SwitchPartsConfig::new(
             ids::INSPECTOR_PINNED,
             "Pin Inspector",
@@ -40,9 +40,8 @@ pub(crate) fn register_inspector_controls(store: Store) {
         )
         .section("Inspector"),
     );
-    record_parts_handle(pinned.handle());
 
-    let inspector_open = use_disclosure_parts(
+    let _ = use_disclosure_parts(
         DisclosurePartsConfig::new(
             ids::INSPECTOR_OPEN,
             "Right Inspector",
@@ -80,12 +79,11 @@ pub(crate) fn register_inspector_controls(store: Store) {
                 .actions(["press"]),
         ]),
     );
-    record_parts_handle(inspector_open.handle());
 
     use_revealed_scope_unit(
         move || store.drawer_open.get(),
         move || {
-            let tab = use_tabs_parts(
+            let _ = use_tabs_parts(
                 TabsPartsConfig::from_choice(
                     ids::INSPECTOR_TAB,
                     "Inspector Tab",
@@ -98,9 +96,8 @@ pub(crate) fn register_inspector_controls(store: Store) {
                 .section("Inspector")
                 .reveal_by(ids::INSPECTOR_OPEN, true),
             );
-            record_parts_handle(tab.handle());
 
-            let fs_path = use_input_parts(
+            let _ = use_input_parts(
                 InputPartsConfig::new(
                     ids::INSPECTOR_FS_PATH,
                     "Namespace Filesystem Path",
@@ -118,9 +115,8 @@ pub(crate) fn register_inspector_controls(store: Store) {
                     Ok(())
                 }),
             );
-            record_parts_handle(fs_path.handle());
 
-            let finder_mount = use_button_parts(
+            let _ = use_button_parts(
                 ButtonPartsConfig::with_args(
                     ids::INSPECTOR_FINDER_MOUNT,
                     "Mount Namespace in Finder",
@@ -163,7 +159,6 @@ pub(crate) fn register_inspector_controls(store: Store) {
                     Ok(())
                 }),
             );
-            record_parts_handle(finder_mount.handle());
         },
     );
 }

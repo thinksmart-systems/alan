@@ -9,7 +9,7 @@ use nsh_ui_sdk::{
 };
 use serde_json::Value;
 
-use crate::agent_bridge::{ids, record_parts_handle};
+use crate::agent_bridge::ids;
 use crate::canvas::reading;
 use crate::components::*;
 use crate::model::{TapeFrame, TapeKind, content_hash, turns_to_rollback_to_frame};
@@ -18,7 +18,7 @@ use crate::tactile;
 
 /// Registers Turing Tape semantic controls (`STAGE_ROLLBACK` + revealed `STAGE_TAPE_FILTER`).
 pub(crate) fn register_tape_controls(store: Store) {
-    let rollback = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::with_args(ids::STAGE_ROLLBACK, "Rollback Stage", move |_ctx, args| {
             let Some(Value::Object(obj)) = args.first() else {
                 return ActionOutcome::Error(
@@ -79,12 +79,11 @@ pub(crate) fn register_tape_controls(store: Store) {
             Ok(())
         }),
     );
-    record_parts_handle(rollback.handle());
 
     use_revealed_scope_unit(
         move || store.stage_tab.get() == StageTab::Tape,
         move || {
-            let filter = use_tabs_parts(
+            let _ = use_tabs_parts(
                 TabsPartsConfig::from_choice(
                     ids::STAGE_TAPE_FILTER,
                     "Tape Filter",
@@ -97,7 +96,6 @@ pub(crate) fn register_tape_controls(store: Store) {
                 .section("Stage")
                 .reveal_by(ids::STAGE_TAB, "tape"),
             );
-            record_parts_handle(filter.handle());
         },
     );
 }

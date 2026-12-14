@@ -3,19 +3,17 @@
 //! child Processes and a `New workstream` entry (`rack_bay_open`).
 
 use nsh_core::element::input;
-use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, AgentItem, OffPageDescriptor};
 use nsh_ui_sdk::{
     AgentScope, ButtonParts, ButtonPartsConfig, DisclosureParts, DisclosurePartsConfig, InputParts,
     InputPartsConfig, RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions,
-    RovingMember, RovingOrientation, SelectParts, SelectPartsConfig, use_button_parts,
-    use_disclosure_parts, use_input_parts, use_part, use_revealed_scope_unit, use_select_parts,
-    with_agent_scope,
+    RovingOrientation, SelectParts, SelectPartsConfig, use_button_parts, use_disclosure_parts,
+    use_input_parts, use_part, use_revealed_scope_unit, use_select_parts, with_agent_scope,
 };
 use serde_json::Value;
 
-use crate::agent_bridge::{ids, record_parts_handle};
+use crate::agent_bridge::ids;
 use crate::avatar::{self, AvatarRole};
 use crate::cli_bridge::{ProjectRecordDto, WorkstreamDto};
 use crate::components::*;
@@ -463,7 +461,7 @@ fn submit_workstream_from_store(store: Store) -> Result<(), String> {
 /// Registers sidebar semantic parts and the `use_revealed_scope_unit` scopes for the active
 /// project's agent list and the inline `New workstream` form.
 pub(crate) fn register_rack_controls(store: Store) {
-    let rack_project = use_select_parts(
+    let _ = use_select_parts(
         SelectPartsConfig::new(
             ids::RACK_PROJECT,
             "Active Project",
@@ -491,25 +489,22 @@ pub(crate) fn register_rack_controls(store: Store) {
         })
         .section("Sidebar"),
     );
-    record_parts_handle(rack_project.handle());
 
-    let scratchpad = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::new(ids::RACK_SCRATCHPAD, "New Quick Chat", move || {
             store.open_scratchpad();
             Ok(())
         })
         .section("Sidebar"),
     );
-    record_parts_handle(scratchpad.handle());
 
-    let open_project = use_button_parts(
+    let _ = use_button_parts(
         ButtonPartsConfig::new(ids::RACK_OPEN_PROJECT, "Open Project Folder", move || {
             store.pick_project();
             Ok(())
         })
         .section("Sidebar"),
     );
-    record_parts_handle(open_project.handle());
 
     let mut bay_off_page = vec![
         OffPageDescriptor::new("select")
@@ -526,7 +521,7 @@ pub(crate) fn register_rack_controls(store: Store) {
     ];
     bay_off_page.extend(workstream_form_off_page());
 
-    let bay_open = use_disclosure_parts(
+    let _ = use_disclosure_parts(
         DisclosurePartsConfig::new(
             ids::RACK_BAY_OPEN,
             "Project Agents",
@@ -544,12 +539,11 @@ pub(crate) fn register_rack_controls(store: Store) {
         .reveals(true)
         .off_page(bay_off_page),
     );
-    record_parts_handle(bay_open.handle());
 
     use_revealed_scope_unit(
         move || store.rack_bay_open.get(),
         move || {
-            let agent_focus = use_select_parts(
+            let _ = use_select_parts(
                 SelectPartsConfig::new(
                     ids::RACK_AGENT_FOCUS,
                     "Focused Agent",
@@ -592,9 +586,8 @@ pub(crate) fn register_rack_controls(store: Store) {
                 .section("Sidebar")
                 .reveal_by(ids::RACK_BAY_OPEN, true),
             );
-            record_parts_handle(agent_focus.handle());
 
-            let ws_form_open = use_disclosure_parts(
+            let _ = use_disclosure_parts(
                 DisclosurePartsConfig::new(
                     ids::RACK_WORKSTREAM_FORM_OPEN,
                     "New Workstream Form",
@@ -609,7 +602,6 @@ pub(crate) fn register_rack_controls(store: Store) {
                 .reveals(true)
                 .off_page(workstream_form_off_page()),
             );
-            record_parts_handle(ws_form_open.handle());
 
             use_revealed_scope_unit(
                 move || store.workstream_form_open.get(),
@@ -617,7 +609,7 @@ pub(crate) fn register_rack_controls(store: Store) {
                     with_agent_scope(
                         AgentScope::new().reveal_by(ids::RACK_BAY_OPEN, true),
                         move || {
-                            let ws_name = use_input_parts(
+                            let _ = use_input_parts(
                                 InputPartsConfig::new(
                                     ids::RACK_WORKSTREAM_NAME,
                                     "Workstream Name",
@@ -637,9 +629,8 @@ pub(crate) fn register_rack_controls(store: Store) {
                                     Ok(())
                                 }),
                             );
-                            record_parts_handle(ws_name.handle());
 
-                            let ws_scope = use_input_parts(
+                            let _ = use_input_parts(
                                 InputPartsConfig::new(
                                     ids::RACK_WORKSTREAM_SCOPE,
                                     "Workstream Scope",
@@ -659,9 +650,8 @@ pub(crate) fn register_rack_controls(store: Store) {
                                     Ok(())
                                 }),
                             );
-                            record_parts_handle(ws_scope.handle());
 
-                            let ws_iso = use_select_parts(
+                            let _ = use_select_parts(
                                 SelectPartsConfig::new(
                                     ids::RACK_WORKSTREAM_ISOLATION,
                                     "Workstream Isolation",
@@ -699,9 +689,8 @@ pub(crate) fn register_rack_controls(store: Store) {
                                 .section("Sidebar")
                                 .reveal_by(ids::RACK_WORKSTREAM_FORM_OPEN, true),
                             );
-                            record_parts_handle(ws_iso.handle());
 
-                            let ws_create = use_button_parts(
+                            let _ = use_button_parts(
                                 ButtonPartsConfig::with_args(
                                     ids::RACK_WORKSTREAM_CREATE,
                                     "Create Workstream",
@@ -780,35 +769,12 @@ pub(crate) fn register_rack_controls(store: Store) {
                                 .confirm("Create a new Alan workstream?")
                                 .on_ui_press(move || submit_workstream_from_store(store)),
                             );
-                            record_parts_handle(ws_create.handle());
                         },
                     );
                 },
             );
         },
     );
-}
-
-fn bind_roving_member(view: View, member: &RovingMember) -> View {
-    let m_focus = member.clone();
-    effect(move || {
-        if !m_focus.is_focused() || try_os().is_none() {
-            return;
-        }
-        for key in ["enter", "space"] {
-            let m_act = m_focus.clone();
-            on_key_with(
-                key,
-                KeyOptions {
-                    when: When::NotEditing,
-                    for_focus: true,
-                    ..Default::default()
-                },
-                move |_| m_act.activate(),
-            );
-        }
-    });
-    member.bind(view)
 }
 
 /// Base sidebar row: 28px, rounded, selection and hover backgrounds.
@@ -981,7 +947,7 @@ fn project_row(
             .current(move || project_is_active(store, &cur_pk))
             .on_activate(move || store.select_project_from_rack(&act_pk)),
     );
-    let row_view = bind_roving_member(row_view, &member);
+    let row_view = member.bind(row_view);
 
     let agents_pk = pk.clone();
     column().gap(px(0.0)).child(row_view).child(when(
@@ -1252,15 +1218,10 @@ fn terminal_rows(store: Store, roving: RovingFocus) -> View {
                     .current(move || unbound_instance_selected(store, &cur_key))
                     .on_activate(move || store.select_instance(&act_key)),
             );
-            column()
-                .gap(px(0.0))
-                .child(bind_roving_member(v, &member))
-                .child(when(
-                    move || {
-                        unbound_instance_selected(store, &agents_key) && store.rack_bay_open.get()
-                    },
-                    move || agent_list(store),
-                ))
+            column().gap(px(0.0)).child(member.bind(v)).child(when(
+                move || unbound_instance_selected(store, &agents_key) && store.rack_bay_open.get(),
+                move || agent_list(store),
+            ))
         },
     );
     let discovered = each(

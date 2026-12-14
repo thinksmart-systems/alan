@@ -94,29 +94,29 @@ pub fn render(store: Store) -> View {
                 .gap(px(10.0))
                 .items_center()
                 .child(caption("Stdio network"))
-                .child(
-                    segmented_bar()
-                        .child(segment("Confined", move || !allow_net.get(), {
-                            let ap = allow_net_parts.clone();
-                            move || {
-                                if let Some(p) = &ap {
-                                    let _ = p.set_checked(false);
-                                } else {
-                                    allow_net.set(false);
-                                }
-                            }
-                        }))
-                        .child(segment("Allow network", move || allow_net.get(), {
-                            let ap = allow_net_parts.clone();
-                            move || {
-                                if let Some(p) = &ap {
-                                    let _ = p.set_checked(true);
-                                } else {
-                                    allow_net.set(true);
-                                }
-                            }
-                        })),
-                )
+                .child({
+                    let off_btn = if let Some(p) = &allow_net_parts {
+                        p.bind_off_trigger(
+                            segment_view("Confined", move || !allow_net.get()),
+                            "Confined",
+                        )
+                    } else {
+                        segment("Confined", move || !allow_net.get(), move || {
+                            allow_net.set(false)
+                        })
+                    };
+                    let on_btn = if let Some(p) = &allow_net_parts {
+                        p.bind_on_trigger(
+                            segment_view("Allow network", move || allow_net.get()),
+                            "Allow network",
+                        )
+                    } else {
+                        segment("Allow network", move || allow_net.get(), move || {
+                            allow_net.set(true)
+                        })
+                    };
+                    segmented_bar().child(off_btn).child(on_btn)
+                })
                 .child(caption("npx / uvx require Allow network"))
                 .child(view().flex_1()),
         )

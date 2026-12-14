@@ -6,17 +6,15 @@
 //! Phase 1 baseline controls (including `confirm`-gated kernel/Host-Command-Plane operations),
 //! and exposes fail-closed Channel A dispatch via [`dispatch_external_ipc_request`].
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{OnceLock, RwLock};
+use std::collections::BTreeMap;
 
-use nsh_core::prelude::{cleanup, untracked};
+use nsh_core::prelude::untracked;
 use nsh_ui_sdk::nsh_ui_agent::{
-    ActionContext, AgentRegistry, AgentSnapshotOptions, DEFAULT_CONFIRM_TOKEN_TTL, IpcRequest,
-    IpcResponse,
+    ActionContext, AgentRegistry, DEFAULT_CONFIRM_TOKEN_TTL, IpcRequest, IpcResponse,
 };
 use nsh_ui_sdk::{
-    AgentControlHandle, StatusPartsConfig, dispatch_ipc_request, fail_closed_confirm_policy,
-    use_agent_root, use_status_parts,
+    StatusPartsConfig, dispatch_ipc_request, fail_closed_confirm_policy, use_agent_root,
+    use_status_parts,
 };
 use serde_json::Value;
 
@@ -44,6 +42,8 @@ pub mod ids {
     pub const TOPBAR_STATUS: &str = "alan.topbar.status";
     /// Cross-project Activity home (clears project and session focus).
     pub const STAGE_HOME: &str = "alan.stage.home";
+    /// Cross-project Activity home workspace table (`TableParts`).
+    pub const HOME_ACTIVITY_TABLE: &str = "alan.home.activity_table";
     pub const STAGE_TAB: &str = "alan.stage.tab";
     pub const STAGE_DIFF_FILE: &str = "alan.stage.diff_file";
     pub const STAGE_TAPE_FILTER: &str = "alan.stage.tape_filter";
@@ -65,6 +65,7 @@ pub mod ids {
     pub const COMPOSER_STEER: &str = "alan.composer.steer";
     pub const COMPOSER_INTERRUPT: &str = "alan.composer.interrupt";
     pub const COMPOSER_CONTINUE_QUEUE: &str = "alan.composer.continue_queue";
+    pub const COMPOSER_POSTURE_POPOVER: &str = "alan.composer.posture_popover";
     pub const MOUNT_PICKER_OPEN: &str = "alan.mount.picker_open";
     pub const MOUNT_PICKER_QUERY: &str = "alan.mount.picker_query";
     pub const MOUNT_CHIP_TOGGLE: &str = "alan.mount.chip_toggle";
@@ -109,64 +110,11 @@ pub mod ids {
     pub const VIEWPORT_NOTICE: &str = "alan.viewport.notice";
 }
 
-type ControlIdMap = HashMap<(u64, String), String>;
-
-fn control_id_index() -> &'static RwLock<ControlIdMap> {
-    static INDEX: OnceLock<RwLock<ControlIdMap>> = OnceLock::new();
-    INDEX.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-/// Records `(registry.instance_id(), ref_id) -> control_id` for O(1) policy lookup and cleans it
-/// up when the registering owner disposes.
-pub(crate) fn record_control_handle(handle: &AgentControlHandle) {
-    let instance_id = handle.registry().instance_id();
-    let ref_id = handle.ref_id().to_string();
-    let id = handle.id().to_string();
-    if let Ok(mut guard) = control_id_index().write() {
-        guard.insert((instance_id, ref_id.clone()), id.clone());
-    }
-    cleanup(move || {
-        if let Ok(mut guard) = control_id_index().write()
-            && guard
-                .get(&(instance_id, ref_id.clone()))
-                .map(String::as_str)
-                == Some(id.as_str())
-        {
-            guard.remove(&(instance_id, ref_id));
-        }
-    });
-}
-
-/// Records an optional `AgentControlHandle` returned by a `use_*_parts` hook.
-pub(crate) fn record_parts_handle(handle: Option<&AgentControlHandle>) {
-    if let Some(h) = handle {
-        record_control_handle(h);
-    }
-}
-
-/// Resolves the canonical semantic control ID for a runtime `ref` in `registry`.
+/// Resolves the canonical semantic control ID for a runtime `ref` in `registry`
+/// via `AgentRegistry::control_id_by_ref` (O(1) reverse index).
+#[cfg(test)]
 pub(crate) fn resolve_control_id(registry: &AgentRegistry, ref_id: &str) -> Option<String> {
-    let instance_id = registry.instance_id();
-    if let Ok(guard) = control_id_index().read()
-        && let Some(id) = guard.get(&(instance_id, ref_id.to_string()))
-    {
-        return Some(id.clone());
-    }
-    registry
-        .snapshot(&AgentSnapshotOptions {
-            include_off_page: Some(true),
-            limit: Some(0),
-            ..Default::default()
-        })
-        .into_iter()
-        .find(|c| c.r#ref == ref_id)
-        .map(|c| {
-            c.state
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or(&c.r#ref)
-                .to_owned()
-        })
+    registry.control_id_by_ref(ref_id)
 }
 
 pub(crate) fn base_state(id: &str) -> BTreeMap<String, Value> {
@@ -340,10 +288,7 @@ fn register_session_focus(store: Store) {
             vec![format!("state={link_state} project={proj} agent={agent}")]
         })
     });
-    let parts = use_status_parts(config);
-    if let Some(handle) = parts.handle() {
-        record_control_handle(handle);
-    }
+    let _ = use_status_parts(config);
 }
 
 #[path = "agent_bridge_controls.rs"]

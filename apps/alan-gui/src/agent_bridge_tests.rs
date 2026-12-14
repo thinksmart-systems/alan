@@ -4,7 +4,9 @@ use crate::host_runner::Posture;
 use crate::state::{DrawerTab, SettingsTab, StageTab, ThemeMode};
 use nsh_core::element::ParentElement;
 use nsh_core::prelude::{ElementRef, element_ref, signal, view};
-use nsh_ui_sdk::nsh_ui_agent::{AgentStep, ObserveOptions, ObservedChange, REDACTED};
+use nsh_ui_sdk::nsh_ui_agent::{
+    AgentSnapshotOptions, AgentStep, ObserveOptions, ObservedChange, REDACTED,
+};
 use nsh_ui_sdk::{
     AgentCoreHarness, AgentTestHarness, DialogParts, DisclosureParts, InputParts, InputPartsConfig,
     RovingActivation, RovingFocus, RovingFocusOptions, RovingItemOptions, RovingOrientation,

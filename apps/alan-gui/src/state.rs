@@ -496,8 +496,6 @@ pub struct Store {
     pub window_width: Signal<f32>,
     /// Launch options sheet for a picked folder: (dir, mode, posture).
     pub open_prompt: Signal<Option<(PathBuf, LaunchMode, Posture)>>,
-    /// Mirror boolean for `open_prompt.is_some()` used by `AgentLayerStack` / `use_dialog_parts`.
-    pub open_prompt_open: Signal<bool>,
     /// Quit confirmation modal when managed projects are actively running.
     pub confirm_quit: Signal<bool>,
     pub(crate) stop_target: Signal<Option<Key>>,
@@ -601,7 +599,6 @@ impl Store {
             sidebar_open: signal(false),
             window_width: signal(1280.0),
             open_prompt: signal(None),
-            open_prompt_open: signal(false),
             confirm_quit: signal(false),
             stop_target: signal(None),
             quitting: signal(false),
@@ -1412,7 +1409,6 @@ impl Store {
     }
 
     pub fn set_open_prompt(&self, prompt: Option<(PathBuf, LaunchMode, Posture)>) {
-        self.open_prompt_open.set(prompt.is_some());
         self.open_prompt.set(prompt);
     }
 

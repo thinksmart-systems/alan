@@ -2,7 +2,8 @@ use super::*;
 use std::sync::atomic::AtomicU64;
 
 use nsh_core::prelude::view;
-use nsh_ui_sdk::nsh_ui_agent::ipc::IpcClient;
+use nsh_ui_sdk::nsh_ui_agent::ipc::{IpcClient, SnapshotResult};
+use nsh_ui_sdk::nsh_ui_agent::{AgentQueryResult, AgentSnapshotOptions};
 use nsh_ui_sdk::{AgentCoreHarness, assert_ipc_socket_contract};
 
 use crate::agent_bridge::install_agent_bridge;

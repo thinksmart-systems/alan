@@ -32,20 +32,15 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use anyhow::Context as _;
 use nsh_core::prelude::{Owner, spawn};
 use nsh_ui_sdk::nsh_ui_agent::ipc::{
-    ActParams, ActResult, IpcEvent, IpcId, IpcRequest, IpcResponse, PingResult, SnapshotResult,
-    register_socket_cleanup,
+    IpcEvent, IpcId, IpcRequest, IpcResponse, register_socket_cleanup,
 };
-use nsh_ui_sdk::nsh_ui_agent::{
-    ActOptions, AgentActionRequest, AgentComponent, AgentErrorCode, AgentQueryOptions,
-    AgentQueryResult, AgentRegistry, AgentSnapshotOptions, AgentStepResult, AllowDecision,
-    MAX_SNAPSHOT_COMPONENTS, ObserveGuard, ObserveOptions, UnobserveParams,
-};
-use nsh_ui_sdk::{AllowDecisionPolicy, dispatch_ipc_request, use_agent_registry};
+use nsh_ui_sdk::nsh_ui_agent::{AgentRegistry, ObserveGuard, ObserveOptions, UnobserveParams};
+use nsh_ui_sdk::{ChannelPolicy, dispatch_ipc_request_with_policy, use_agent_registry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::APP_ID;
-use crate::agent_bridge::{dispatch_external_ipc_request, ids, resolve_control_id};
+use crate::agent_bridge::{dispatch_external_ipc_request, ids};
 use crate::state::Store;
 
 /// Maximum incoming NDJSON request line size (1 MiB).
@@ -312,123 +307,21 @@ pub fn is_viewport_mutable_id(id: &str) -> bool {
     )
 }
 
-fn json_ok_or_err(id: IpcId, payload: impl Serialize) -> IpcResponse {
-    match serde_json::to_value(payload) {
-        Ok(val) => IpcResponse::ok(id, val),
-        Err(err) => IpcResponse::err(id, "internal-error", err.to_string()),
-    }
+/// Builds the SDK [`ChannelPolicy`] for Channel B (`viewport.sock` & `aP` viewport hints):
+/// read access is limited to [`is_viewport_allowlisted_id`], mutations are limited to
+/// [`is_viewport_mutable_id`], and `ping` responses are tagged with `"channel": "viewport"`.
+pub fn viewport_channel_policy() -> ChannelPolicy {
+    ChannelPolicy::custom(is_viewport_allowlisted_id, |id, _| {
+        is_viewport_mutable_id(id)
+    })
+    .with_channel_name("viewport")
 }
 
 /// Single non-bypassable choke point for ALL Channel B (`viewport.sock` & `aP` viewport hint)
-/// requests.
-///
-/// - `ping`: returns `PingResult::current_rust()` tagged with `"channel": "viewport"`.
-/// - `snapshot` / `query`: strictly filters `components` to [`is_viewport_allowlisted_id`]
-///   and clears any `query.items` when the target is not allowlisted.
-/// - `act`: resolves `"expect"` and mutation steps against [`is_viewport_mutable_id`] using an
-///   [`AllowDecisionPolicy`] that returns `AllowDecision::Deny` for every non-viewport control
-///   (including `alan.session.focus`, `alan.yield.*`, `alan.settings.posture`, `alan.mount.*`,
-///   `alan.stage.rollback`, and `alan.composer.submit`) before any handler can execute.
+/// requests, delegated to [`dispatch_ipc_request_with_policy`] with [`viewport_channel_policy`].
 pub fn dispatch_viewport_ipc_request(registry: &AgentRegistry, req: &IpcRequest) -> IpcResponse {
-    match req.method.as_str() {
-        "ping" => match serde_json::to_value(PingResult::current_rust()) {
-            Ok(mut val) => {
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("channel".to_string(), json!("viewport"));
-                }
-                IpcResponse::ok(req.id.clone(), val)
-            }
-            Err(err) => IpcResponse::err(req.id.clone(), "internal-error", err.to_string()),
-        },
-        "snapshot" => {
-            let params: AgentSnapshotOptions = match serde_json::from_value(req.params.clone()) {
-                Ok(p) => p,
-                Err(err) => {
-                    return IpcResponse::err(
-                        req.id.clone(),
-                        "invalid-request",
-                        format!("Invalid snapshot params: {err}"),
-                    );
-                }
-            };
-            let full = registry.snapshot_page(&AgentSnapshotOptions {
-                section: params.section.clone(),
-                include_off_page: params.include_off_page,
-                limit: Some(0),
-            });
-            let mut filtered: Vec<AgentComponent> = full
-                .components
-                .into_iter()
-                .filter(|c| component_is_viewport_allowlisted(registry, c))
-                .collect();
-            let limit = params.limit.unwrap_or(MAX_SNAPSHOT_COMPONENTS);
-            let more = (limit > 0 && filtered.len() > limit).then(|| {
-                let omitted = filtered.len() - limit;
-                filtered.truncate(limit);
-                omitted
-            });
-            json_ok_or_err(
-                req.id.clone(),
-                SnapshotResult {
-                    components: filtered,
-                    more,
-                },
-            )
-        }
-        "query" => {
-            let params: AgentQueryOptions = match serde_json::from_value(req.params.clone()) {
-                Ok(p) => p,
-                Err(err) => {
-                    return IpcResponse::err(
-                        req.id.clone(),
-                        "invalid-request",
-                        format!("Invalid query params: {err}"),
-                    );
-                }
-            };
-            let raw = registry.query(&params);
-            let components: Vec<AgentComponent> = raw
-                .components
-                .into_iter()
-                .filter(|c| component_is_viewport_allowlisted(registry, c))
-                .collect();
-            let items = if components.is_empty() {
-                raw.items.map(|_| Vec::new())
-            } else {
-                raw.items
-            };
-            json_ok_or_err(req.id.clone(), AgentQueryResult { components, items })
-        }
-        "act" => {
-            let params: ActParams = match serde_json::from_value(req.params.clone()) {
-                Ok(p) => p,
-                Err(err) => {
-                    return IpcResponse::err(
-                        req.id.clone(),
-                        "invalid-request",
-                        format!("Invalid act params: {err}"),
-                    );
-                }
-            };
-            let policy = viewport_allow_policy(registry);
-            let has_denied_expect = params.steps.iter().any(|step| {
-                step.action == "expect"
-                    && !target_is_viewport_allowlisted(registry, &step.r#ref, step.row.as_deref())
-            });
-            if !has_denied_expect {
-                return dispatch_ipc_request(registry, req, Some(&policy));
-            }
-            json_ok_or_err(
-                req.id.clone(),
-                execute_viewport_steps_with_expect_guard(registry, &params, &policy),
-            )
-        }
-        other => IpcResponse::err(
-            req.id.clone(),
-            "unknown-method",
-            format!("Unknown method: {other}"),
-        ),
-    }
+    let policy = viewport_channel_policy();
+    dispatch_ipc_request_with_policy(registry, req, None, &policy)
 }
 
 /// Applies an `aP`-native viewport presentation hint (`<agent>/machine/ui/*`) exclusively
@@ -453,148 +346,6 @@ pub fn apply_ap_viewport_hint(
         json!({ "steps": [{ "ref": control_id, "action": action, "args": [value] }] }),
     );
     dispatch_viewport_ipc_request(registry, &req)
-}
-
-fn viewport_allow_policy(registry: &AgentRegistry) -> AllowDecisionPolicy {
-    let reg = registry.clone();
-    Arc::new(move |auth_req: &AgentActionRequest| {
-        if resolve_control_id(&reg, &auth_req.r#ref)
-            .as_deref()
-            .is_some_and(is_viewport_mutable_id)
-        {
-            AllowDecision::Allow
-        } else {
-            AllowDecision::Deny
-        }
-    })
-}
-
-fn execute_viewport_steps_with_expect_guard(
-    registry: &AgentRegistry,
-    params: &ActParams,
-    policy: &AllowDecisionPolicy,
-) -> ActResult {
-    let decider_ref = policy.as_ref() as &dyn Fn(&AgentActionRequest) -> AllowDecision;
-    let mut results = Vec::with_capacity(params.steps.len());
-    let mut appeared = Vec::new();
-    let mut stopped_at = None;
-
-    for (idx, step) in params.steps.iter().enumerate() {
-        let step_res = if step.action == "expect"
-            && !target_is_viewport_allowlisted(registry, &step.r#ref, step.row.as_deref())
-        {
-            AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::Denied)
-        } else {
-            let batch = registry.act_batch(
-                std::slice::from_ref(step),
-                ActOptions {
-                    allow_decision: Some(decider_ref),
-                    continue_on_error: false,
-                    ..Default::default()
-                },
-            );
-            for r in batch.appeared {
-                if !appeared.contains(&r) {
-                    appeared.push(r);
-                }
-            }
-            batch.results.into_iter().next().unwrap_or_else(|| {
-                AgentStepResult::failure(&step.r#ref, &step.action, AgentErrorCode::Denied)
-            })
-        };
-        let failed = !step_res.ok;
-        results.push(step_res);
-        if failed && !params.continue_on_error {
-            stopped_at = Some(idx);
-            break;
-        }
-    }
-
-    ActResult {
-        ok: results.iter().all(|r| r.ok),
-        stopped_at,
-        appeared,
-        // Do not expose changes to controls outside the viewport allowlist.
-        changes: Vec::new(),
-        changes_truncated: None,
-        results,
-    }
-}
-
-fn component_is_viewport_allowlisted(registry: &AgentRegistry, comp: &AgentComponent) -> bool {
-    comp.state
-        .get("id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .or_else(|| resolve_control_id(registry, &comp.r#ref))
-        .as_deref()
-        .is_some_and(is_viewport_allowlisted_id)
-}
-
-fn target_is_viewport_allowlisted(
-    registry: &AgentRegistry,
-    target: &str,
-    row_filter: Option<&str>,
-) -> bool {
-    let components = registry.snapshot(&AgentSnapshotOptions {
-        include_off_page: Some(true),
-        limit: Some(0),
-        ..Default::default()
-    });
-    let row_needle = row_filter.map(str::trim).filter(|s| !s.is_empty());
-    let matches_row = |c: &AgentComponent| {
-        row_needle.is_none_or(|r| {
-            c.row
-                .as_deref()
-                .is_some_and(|cr| cr.eq_ignore_ascii_case(r))
-        })
-    };
-
-    if let Some(comp) = components.iter().find(|c| c.r#ref == target) {
-        return component_is_viewport_allowlisted(registry, comp);
-    }
-    if let Some((sec_part, lbl_part)) = target.rsplit_once(" > ") {
-        let (sec_needle, lbl_needle) = (
-            sec_part.trim().to_ascii_lowercase(),
-            lbl_part.trim().to_ascii_lowercase(),
-        );
-        let matches: Vec<&AgentComponent> = components
-            .iter()
-            .filter(|c| {
-                matches_row(c)
-                    && c.label
-                        .as_deref()
-                        .is_some_and(|l| l.trim().to_ascii_lowercase() == lbl_needle)
-                    && c.section
-                        .as_deref()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains(&sec_needle))
-            })
-            .collect();
-        if matches.len() == 1 {
-            return component_is_viewport_allowlisted(registry, matches[0]);
-        }
-    }
-    let trimmed = target.trim().to_ascii_lowercase();
-    let label_matches: Vec<&AgentComponent> = components
-        .iter()
-        .filter(|c| {
-            matches_row(c)
-                && c.label
-                    .as_deref()
-                    .is_some_and(|l| l.trim().to_ascii_lowercase() == trimmed)
-        })
-        .collect();
-    if label_matches.len() == 1 {
-        return component_is_viewport_allowlisted(registry, label_matches[0]);
-    }
-    components
-        .iter()
-        .find(|c| {
-            matches_row(c)
-                && (c.state.get("id").and_then(Value::as_str) == Some(target)
-                    || resolve_control_id(registry, &c.r#ref).as_deref() == Some(target))
-        })
-        .is_some_and(|comp| component_is_viewport_allowlisted(registry, comp))
 }
 
 pub(crate) fn dispatch_for_channel(
