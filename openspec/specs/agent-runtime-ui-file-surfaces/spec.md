@@ -4,7 +4,9 @@
 Define the runtime-owned `machine/ui/` file surfaces that project
 renderer-visible agent activity, plan state, thinking, and notices for local
 renderer hosts.
+
 ## Requirements
+
 ### Requirement: Agent runtime projects renderer-visible UI state under `machine/ui`
 Alan SHALL expose renderer-visible runtime UI state through the runtime-owned
 `machine/ui/` subtree in the Agent Process overlay. The component that owns
@@ -71,3 +73,15 @@ update record to the Agent event stream. The snapshot SHALL carry no authority.
 - **WHEN** a generation turn finishes with usage accounting
 - **THEN** the usage file reflects the turn and session totals
 - **AND** a renderer reading older surfaces continues to work unchanged
+
+### Requirement: History recovery preserves input provenance
+
+Clients SHALL search authorized `/agent/history/catalog` entries by project and work, distinguish partial or offline results, and resolve live ownership before restore.
+
+#### Scenario: Restore a past command
+- **WHEN** a command is selected from a previous rollout
+- **THEN** restore an editable command draft with source provenance. Only explicit resubmission uses a fresh submission identity
+
+#### Scenario: File changes postdate a checkpoint
+- **WHEN** the user rolls back conversation state
+- **THEN** leave files and external effects unchanged. Require a separate current diff preview and authorization for file restoration

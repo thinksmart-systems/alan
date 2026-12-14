@@ -466,4 +466,13 @@ fresh CLI Hosts. Submit `!pwd`, restart with the selected history, confirm
 an empty input queue and event stream, then explicitly submit `!pwd -P`.
 The submissions had distinct IDs (2decf63b and 78c7015c). Neither invoked
 the model. The scoped rollback and file checks are also recorded in
-[workbench verification](../archive/2026-12-13-refine-alan-gui-workbench-ux/verification.md).
+[workbench verification](../2026-12-13-refine-alan-gui-workbench-ux/verification.md).
+
+### Final implementation
+
+[Resume](https://github.com/thinksmart-systems/alan/pull/1330),
+[Fork](https://github.com/thinksmart-systems/alan/pull/1336) and
+[desktop continuation](https://github.com/thinksmart-systems/alan/pull/1337)
+merged at cf155897, b93ac6a5 and 9325e38e. The final implementation head
+c8b43732 passed the repository quality gate, strict OpenSpec checks and
+the macOS GUI job. Review reported no findings or unresolved threads.
