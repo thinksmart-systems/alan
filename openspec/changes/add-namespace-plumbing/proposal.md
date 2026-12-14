@@ -1,3 +1,5 @@
+> **Deferred.** Revisit plumbing rules and handler routing only after three real Phase 8 Live Apps run and share a concrete need. Consolidating the existing Namespace browser requires no router. See the [delivery map](../../../docs/adr/0068-personal-computing-and-composable-intelligence.md#delivery-map).
+
 ## Why
 
 A Client listing, a Process mount table and the Host grant inventory answer different questions. Confusing them produces both misleading file views and unsafe open actions.

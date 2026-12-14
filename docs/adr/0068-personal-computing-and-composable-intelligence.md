@@ -60,23 +60,42 @@ survives on the user's behalf. Independent terminal owners retain their Hosts.
 
 ## Delivery map
 
-Use these phase numbers in place of earlier local desktop numbering. Deliver
-each slice through its owners and clients with positive, denied, stale and
-recovery cases. Keep the existing personal daily-use qualification gates.
+Phase numbers are stable identifiers. The order below governs implementation.
+Each step requires evidence from its owners and clients before the next step.
+Preserve the personal daily-use qualification gates.
 
 | Phase | OpenSpec owner | Observable exit condition |
 |---|---|---|
 | 0 | Architecture alignment | Decision conflicts resolved and obligations assigned |
 | 1 | [`add-file-tree-native-alan-gui`](../../openspec/specs/file-tree-native-alan-gui/spec.md), [`refine-alan-gui-workbench-ux`](../../openspec/specs/alan-gui-workbench-ux/spec.md), [`polish-alan-gui-pro-workbench`](../../openspec/specs/alan-gui-pro-workbench/spec.md), [`integrate-alan-gui-nsh-ui-sdk`](../../openspec/specs/alan-gui-nsh-ui-sdk/spec.md) | Correct targets, truthful evidence and safe exit across boots |
-| 2 | [`connect-workstream-continuity`](../../openspec/changes/connect-workstream-continuity/proposal.md) | Follow one job from New through delivery, wait, recovery or fork |
-| 3 | [`add-personal-environment`](../../openspec/changes/add-personal-environment/proposal.md) | Return to work across domains without copying grants |
-| 4 | [`add-namespace-plumbing`](../../openspec/changes/add-namespace-plumbing/proposal.md) | Open the same scoped resource from multiple clients |
-| 5 | [`compose-intelligence-capabilities`](../../openspec/changes/compose-intelligence-capabilities/proposal.md) | Bounded advice with deterministic fallback and auditable cost |
+| 2 | [`connect-workstream-continuity`](../../openspec/changes/connect-workstream-continuity/proposal.md) | Focus, resume and fork the intended work. Demonstrate one delivery through wait, restart and a revision change without repeating the effect. Sync the verified contracts and archive. |
+| GUI consolidation | Desktop and workbench contracts | One Dock, one Quick Open and one on-demand Namespace. Remove duplicate navigation and browsing state, preserve unique actions and enforce the Rust size limit in the standalone GUI. |
 | 6 | [`add-mcp2fs-and-metrics-fileserver`](../../openspec/changes/add-mcp2fs-and-metrics-fileserver/proposal.md) | Discover only visible tools and correlate effects and usage |
 | 7 | [`add-container-execution-arena`](../../openspec/changes/add-container-execution-arena/proposal.md) | Demonstrate actual isolation or refuse launch |
 | 8 | [`add-nsh-live-apps-runtime`](../../openspec/changes/add-nsh-live-apps-runtime/proposal.md) | Verify, run, inspect and promote a scoped app |
 
-The continuous tiled desktop already precedes the guest runtime. Phase 8 owns
-its window contract. Earlier phases build on that baseline. Fusion and guest
-execution have separate acceptance gates. These phases neither activate parked
-work nor establish a new milestone order for unrelated qualification projects.
+Use the existing Ledger, cooperative leases and domain receipts in Phase 2.
+An unknown external result stops automatic replay. Reconcile against the owner
+or leave it for explicit human resolution. No distributed transaction or
+compensation framework is required.
+
+After Phase 2 archives, reconcile the workbench and accessibility specs with
+the desktop before removing the sidebar, Activity home and Inspector Files.
+Keep activity accounting, Context, Usage, explicit Finder mounts and keyboard
+access. The existing continuous desktop precedes Phase 8. Fusion and guest
+execution have separate acceptance gates.
+
+### Deferred work
+
+These proposals describe possible future scope. None is a prerequisite for
+Phases 6–8. Existing scoped file access and explicit commands remain usable.
+
+| Phase | OpenSpec owner | Decision |
+|---|---|---|
+| 3 | [`add-personal-environment`](../../openspec/changes/add-personal-environment/proposal.md) | Defer cross-boot descriptor exchange and federated namespaces. Allow only a lightweight startup preference on actual demand, with no implicit attachment or grant. |
+| 4 | [`add-namespace-plumbing`](../../openspec/changes/add-namespace-plumbing/proposal.md) | Defer plumbing rules and handler routing. Reconsider only after three real Live Apps run in Phase 8 and demonstrate a shared need. |
+| 5 | [`compose-intelligence-capabilities`](../../openspec/changes/compose-intelligence-capabilities/proposal.md) | Keep System 1 routing evaluation, corpus work and held-out thresholds parked. Existing explicit model use remains available. |
+
+Apply the [architecture review rules](../../AGENTS.md#architecture-review-for-every-pr)
+to each slice, including previously prototyped work. A third app must serve
+a user need in its own right. The two planned starters do not qualify plumbing.

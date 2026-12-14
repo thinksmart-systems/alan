@@ -1,5 +1,7 @@
 # Tasks: `add-container-execution-arena`
 
+> Apply the [entry conditions](proposal.md) before starting these tasks.
+
 ## 1. Unified `ArenaBackend` Abstraction (`crates/os-host`)
 - [ ] 1.1 Define `ArenaBackend`, `ArenaSpec`, `ArenaHandle`, and `IsolationTier` in `crates/os-host`, wrapping existing Seatbelt/Landlock as `HostNativeBackend` (Tier C).
 - [ ] 1.2 Surface active `IsolationTier`, workspace mode, and mounted `/mnt/*` services in process status so TUI and `Alan.app` Inspector display real isolation state.

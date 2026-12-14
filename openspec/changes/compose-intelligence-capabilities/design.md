@@ -1,3 +1,5 @@
+> **Parked.** See [scope and conditions](proposal.md) before taking up this work.
+
 ## Decisions
 
 Use deterministic rules first. A caller can offer a bounded question, finite candidate IDs, rubric and allowed evidence through the existing `/mnt/llm/system1/decide` interface when supported. Map the rubric to the supported decision schema and keep any calibration data with its model and task. Use an authorized generation Connection for deeper System 2 work such as planning a change or synthesizing a report. Prefer an explicitly bound system2 role, allowing default only under configured policy. No implicit escalation on evaluation failure.

@@ -1,5 +1,7 @@
 # Proposal: Policy-selected `ExecutionArena` (Apple Containers + Linux `libkrun`/`crun` + `aP over vsock`)
 
+> Follow Phase 6. Exercise real commands under the selected isolation or refuse launch. Extract a shared backend only when two production paths need it. Phases 3–5 are deferred.
+
 ## Why
 
 Alan's current OS sandboxes (macOS Seatbelt and Linux Landlock/bwrap) share the host kernel, making long-running autonomous builds, untrusted package installs, and third-party agent binaries harder to isolate cleanly. At the same time, naive container integration that moves the Agent Engine and API keys inside a container breaks `alan9` shared namespaces and puts policy enforcement, rollout evidence, and credentials inside the untrusted blast radius.

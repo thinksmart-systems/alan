@@ -1,3 +1,5 @@
+> **Deferred.** See [scope and conditions](proposal.md) before taking up this work.
+
 ## Decisions
 
 Open one Namespace view per selected target, allowing side-by-side inspection. Label Client attachment, Process inventory (`/proc/<pid>/namespace` where authorized) and Host grants separately. Resolve paths relative to the selected boot and principal. Project structured forms and raw file views through the same owner checks. A failed listing can coexist with a valid grant. Show the specific error and never fall back to a host filesystem read.

@@ -1,5 +1,7 @@
 # Tasks: `add-mcp2fs-and-metrics-fileserver`
 
+> Apply the [entry conditions](proposal.md) before starting these tasks.
+
 ## 1. `mcp2fs` Bridge (`/mnt/mcp/<server>/`)
 - [ ] 1.1 Implement `McpFileServer` (`ActorFileServer`) exposing `README`, `status`, `tools/<name>/schema.json`, `call`, and `events` over a governed MCP process.
 - [ ] 1.2 Route `call` writes through existing Alan policy and HITE Yield approval gates without bypassing grants.
