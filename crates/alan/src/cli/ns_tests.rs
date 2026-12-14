@@ -223,6 +223,13 @@ async fn ns_commands_work_over_live_host_and_enforce_client_write_bounds() {
     .await
     .unwrap();
 
+    // Hold a real Client descriptor across a generation on namespace.ap.sock.
+    let summary = "/mnt/metrics/summary.json";
+    let events = "/mnt/metrics/events";
+    assert!(shell.write(summary, b"{}").await.is_err());
+    let offset = shell.cat(events).await.unwrap().len() as u64;
+    let mut telemetry = shell.tail_from(events, offset).await.unwrap();
+
     // 3. submit --schema --wait --json and non-follow tail
     let mut submit_out = Vec::new();
     run_with_shell(
@@ -248,6 +255,25 @@ async fn ns_commands_work_over_live_host_and_enforce_client_write_bounds() {
         submit_text.contains("\"turn_finished\""),
         "submit_text={submit_text}"
     );
+
+    let stats: serde_json::Value =
+        serde_json::from_slice(&shell.cat(summary).await.unwrap()).unwrap();
+    assert_eq!(stats["total_tokens"], 15, "{stats}");
+    assert!(stats["cost_usd"].is_null());
+    assert_eq!(stats["partial"], true);
+    let bytes = tokio::time::timeout(std::time::Duration::from_secs(3), telemetry.read(65536))
+        .await
+        .unwrap()
+        .unwrap();
+    telemetry.close().await.unwrap();
+    let event = bytes
+        .split(|c| *c == b'\n')
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .find(|e| e["kind"] == "generation")
+        .unwrap();
+    assert_eq!(event["workstream"]["input_tokens"], 10);
+    assert_eq!(event["workstream"]["output_tokens"], 5);
+    assert!(event["seq"].as_u64().unwrap() <= stats["seq"].as_u64().unwrap());
 
     let mut tail_out = Vec::new();
     run_with_shell(

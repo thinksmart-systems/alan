@@ -9,9 +9,9 @@
 - [x] 1.4 Add integration tests verifying 0 startup prompt tool-schema inflation and end-to-end tool invocation via `aP`.
 
 ## 2. `/mnt/metrics` Telemetry FileServer
-- [ ] 2.1 Implement read-only `MetricsFileServer` projecting `summary.json`, `workstreams/<name>.json`, and `events` (NDJSON).
-- [ ] 2.2 Mount `/mnt/metrics` in `AlanOsHost` and verify `AgentActorView::Client` read-only access over `namespace.ap.sock`.
-- [ ] 2.3 Add unit and integration tests for live telemetry updates and streaming `events`.
+- [x] 2.1 Implement read-only `MetricsFileServer` projecting `summary.json`, `workstreams/<name>.json`, and `events` (NDJSON).
+- [x] 2.2 Mount `/mnt/metrics` in `AlanOsHost` and verify `AgentActorView::Client` read-only access over `namespace.ap.sock`.
+- [x] 2.3 Add unit and integration tests for live telemetry updates and streaming `events`.
 
 ## 3. Per-Workstream Mount Allowlists
 - [x] 3.1 Extend workstream spawn configuration and Root delegation API with explicit `allowed_mounts` filtering.
@@ -25,7 +25,7 @@
 ## 5. Discovery and parity
 - [x] 5.1 Exercise scoped catalog invalidation, colliding names, traversal, pagination, inert Skill reads and stale handles with a fixture server.
 - [x] 5.2 Verify file and command parity for denial, revocation, duplicate delivery, ambiguous timeout and scrubbed receipts.
-- [ ] 5.3 Verify partial telemetry and child visibility across direct, bridged and native service configurations.
+- [x] 5.3 Verify partial telemetry and child visibility across direct, bridged and native service configurations.
 
 ## 6. Delivery
 

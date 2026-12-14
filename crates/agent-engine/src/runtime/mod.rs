@@ -26,6 +26,7 @@ mod memory_promotion;
 pub mod memory_proposals;
 mod memory_recall;
 mod memory_surfaces;
+pub mod metrics;
 pub mod model_binding;
 mod mount_request_tool;
 mod project_startup;

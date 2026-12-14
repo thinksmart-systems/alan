@@ -217,6 +217,7 @@ pub struct NamespaceRuntimeEnvironment {
     submission_reasoning_efforts: Arc<
         std::sync::Mutex<std::collections::HashMap<String, alan_agent_protocol::ReasoningEffort>>,
     >,
+    metrics: Option<crate::runtime::metrics::Sink>,
     action_recorder: Option<crate::rollout::RolloutRecorder>,
     child_run_registry: super::super::child_runs::ChildRunRegistry,
     async_workstreams: super::super::async_workstreams::AsyncWorkstreamRegistry,
@@ -262,12 +263,19 @@ pub(crate) struct NamespaceAgentFiles {
     submission_reasoning_efforts: Arc<
         std::sync::Mutex<std::collections::HashMap<String, alan_agent_protocol::ReasoningEffort>>,
     >,
+    metrics: Option<crate::runtime::metrics::Sink>,
     action_recorder: Option<crate::rollout::RolloutRecorder>,
 }
 
 impl NamespaceAgentFiles {
     pub(super) fn agent_path(&self) -> &str {
         &self.agent_path
+    }
+
+    pub(crate) fn observe(&self, observation: crate::runtime::metrics::Observation) {
+        if let Some(sink) = &self.metrics {
+            sink(observation);
+        }
     }
 
     pub(in crate::runtime) fn root_transport(&self) -> &InProcessTransport {
@@ -439,6 +447,7 @@ impl NamespaceRuntimeEnvironment {
             submission_reasoning_efforts: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            metrics: None,
             action_recorder: None,
             child_run_registry: super::super::child_runs::ChildRunRegistry::default(),
             async_workstreams: super::super::async_workstreams::AsyncWorkstreamRegistry::new(),
@@ -592,6 +601,7 @@ impl NamespaceRuntimeEnvironment {
             control_offset: Arc::clone(&self.control_offset),
             submission_response_schemas: Arc::clone(&self.submission_response_schemas),
             submission_reasoning_efforts: Arc::clone(&self.submission_reasoning_efforts),
+            metrics: self.metrics.clone(),
             action_recorder: self.action_recorder.clone(),
         }
     }
@@ -771,6 +781,15 @@ impl NamespaceRuntimeEnvironment {
     /// The Host may wire a file bridge to this Process only.
     pub fn mcp_inbox(&self) -> crate::runtime::mcp::McpInbox {
         self.mcp_inbox.clone()
+    }
+
+    /// Attach a nonblocking Host observer to this Process before launch.
+    pub fn with_metrics(
+        mut self,
+        sink: impl Fn(crate::runtime::metrics::Observation) + Send + Sync + 'static,
+    ) -> Self {
+        self.metrics = Some(Arc::new(sink));
+        self
     }
 
     pub fn root_transport(&self) -> InProcessTransport {

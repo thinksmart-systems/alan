@@ -98,10 +98,11 @@ impl<'a> DelegatedSkillRuntime<'a> {
 
     pub(in crate::runtime) async fn authorize_async_workstream(
         &self,
+        name: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
         self.child_runtime_inputs
             .task_budget_binding
-            .authorize_async_workstream()
+            .authorize_async_workstream(name)
             .await
     }
 

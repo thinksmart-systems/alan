@@ -21,6 +21,11 @@ This change extends Alan's existing `kind = "fileserver"` and `aP` namespace con
   - `/mnt/metrics/summary.json`: aggregate tokens, cost, context utilization, active/idle workstream counts, and budget caps.
   - `/mnt/metrics/workstreams/<name>.json`: per-workstream usage, duration, status, and latest rollout metrics.
   - `/mnt/metrics/events`: live NDJSON telemetry stream suitable for `tail -f` and `Alan.app` / live `.nshpkg` dashboards.
+- Scoping & retention:
+  - The service lives in the Host for one Boot. Login Clients (`AgentActorView::Client` over `namespace.ap.sock`) see the Boot aggregate; each interactive Root sees its family; a delegated child gets a new private read-only instance before Agent startup (omitting `/mnt/metrics` excludes the service). Both documents and events are computed in that scope so no global sequence or hidden-row total crosses scopes.
+  - `workstreams/<name>.json` opens the latest retained Process of that name (`@<pid>.json` for unnamed Processes). A walk binds the Process identity and open pins document bytes across pagination; exit closes the Process's own view and leaves an exited row with fixed duration in enclosing scopes.
+  - `events` carries a scope-local increasing sequence and rotates at 256 KiB (`{"reopen":true}\n` + epoch bump; `Node::Events` Qid version stays stable across normal appends and advances only at rotation). Each view admits up to 128 handles and retains up to 256 Processes (evicting exited rows first, or announcing capacity loss and marking `partial: true`).
+  - Missing measurements or overflow stay `null` and mark `partial: true` rather than fabricating zeroes; `slo_status` stays `null` without a configured SLO source. No prompts, tool arguments, credentials, or Host paths enter this projection.
 
 ### 3. Per-Workstream Mount Allowlists
 

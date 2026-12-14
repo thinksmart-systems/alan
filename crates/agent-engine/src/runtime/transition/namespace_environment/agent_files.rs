@@ -762,7 +762,11 @@ impl NamespaceAgentFiles {
         snapshot: &UiActivitySnapshot,
     ) -> Result<()> {
         let client = NamespaceClient::new(self.root.clone());
-        write_json_document(&client, &ui_activity_path(&self.agent_path), snapshot).await
+        write_json_document(&client, &ui_activity_path(&self.agent_path), snapshot).await?;
+        self.observe(crate::runtime::metrics::Observation::Activity(
+            snapshot.state,
+        ));
+        Ok(())
     }
 
     pub(crate) async fn write_ui_plan_snapshot(&self, snapshot: &UiPlanSnapshot) -> Result<()> {
