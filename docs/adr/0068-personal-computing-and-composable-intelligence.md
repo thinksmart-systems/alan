@@ -69,7 +69,7 @@ Preserve the personal daily-use qualification gates.
 | 0 | Architecture alignment | Decision conflicts resolved and obligations assigned |
 | 1 | [`add-file-tree-native-alan-gui`](../../openspec/specs/file-tree-native-alan-gui/spec.md), [`refine-alan-gui-workbench-ux`](../../openspec/specs/alan-gui-workbench-ux/spec.md), [`polish-alan-gui-pro-workbench`](../../openspec/specs/alan-gui-pro-workbench/spec.md), [`integrate-alan-gui-nsh-ui-sdk`](../../openspec/specs/alan-gui-nsh-ui-sdk/spec.md) | Correct targets, truthful evidence and safe exit across boots |
 | 2 | [`connect-workstream-continuity`](../../openspec/changes/archive/2026-12-14-connect-workstream-continuity/verification.md) | Archived. Focus, Resume and Fork use project evidence. A local delivery survived tile closure and manual reconciliation after restart without replay or stale approval. |
-| GUI consolidation | [Desktop and workbench contracts](../../openspec/changes/consolidate-alan-gui-desktop/proposal.md) | One Dock, one Quick Open and one on-demand Namespace. Remove duplicate navigation and browsing state, preserve unique actions and enforce the Rust size limit in the standalone GUI. |
+| GUI consolidation | [Workbench contract](../../openspec/specs/alan-gui-pro-workbench/spec.md), [verification](../../openspec/changes/archive/2026-12-14-consolidate-alan-gui-desktop/verification.md) | Archived. The Dock, Quick Open and on-demand Namespace own desktop navigation and browsing. The Rust size ratchet covers the standalone GUI. |
 | 6 | [`add-mcp2fs-and-metrics-fileserver`](../../openspec/changes/add-mcp2fs-and-metrics-fileserver/proposal.md) | Discover only visible tools and correlate effects and usage |
 | 7 | [`add-container-execution-arena`](../../openspec/changes/add-container-execution-arena/proposal.md) | Demonstrate actual isolation or refuse launch |
 | 8 | [`add-nsh-live-apps-runtime`](../../openspec/changes/add-nsh-live-apps-runtime/proposal.md) | Verify, run, inspect and promote a scoped app |
@@ -79,10 +79,9 @@ An unknown external result stops automatic replay. Reconcile against the owner
 or leave it for explicit human resolution. No distributed transaction or
 compensation framework is required.
 
-After Phase 2 archives, reconcile the workbench and accessibility specs with
-the desktop before removing the sidebar, Activity home and Inspector Files.
 Keep activity accounting, Context, Usage, explicit Finder mounts and keyboard
-access. The existing continuous desktop precedes Phase 8. Fusion and guest
+access independent of the removed sidebar, Activity home and Inspector Files.
+The existing continuous desktop precedes Phase 8. Fusion and guest
 execution have separate acceptance gates.
 
 ### Deferred work

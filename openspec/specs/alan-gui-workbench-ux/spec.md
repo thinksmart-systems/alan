@@ -23,7 +23,7 @@ A project selection SHALL make the project Root accessible without a Wake step. 
 
 #### Scenario: Cron Inbox digests remain non-blocking in project navigation
 - **WHEN** an autonomous Cron run produces an informational digest without requiring human intervention
-- **THEN** the digest increments the quiet unread indicator on the navigator project row and surfaces in the Root Inbox summary and the Inspector `Context` tab without triggering the blocking `Needs You` bar
+- **THEN** the digest increments the quiet unread indicator in Quick Open for that project and surfaces in the Root Inbox summary and the Inspector `Context` tab without triggering the blocking `Needs You` bar
 
 ### Requirement: Stage presents Chat, Tape checkpoints, Changes diff, and Handoff Receipts
 Center Stage SHALL render clean `Chat` narrative with collapsed read-only `Action Summary` disclosures, Inline Live Process Receipt Cards, structured Handoff Receipt Cards, per-Checkpoint `Tape` rollback without a `Graph` view (Checkpoint Fork deferred pending runtime support), full-width `Changes` (`⌘D`), and exact external handoff.
@@ -81,4 +81,4 @@ The Composer SHALL distinguish Idle and Running keyboard semantics (`Enter`, `!`
 #### Scenario: Fuzzy mount picker and drag-and-drop create toggleable Mount Chips without confirmation
 - **WHEN** the user selects a directory via `⌘⇧M` or `/mount` fuzzy picker, or drags a folder onto the Composer
 - **THEN** a Mount Chip appears immediately above the input with `RO` selected by default and zero second confirmation modal
-- **AND** clicking the chip or pressing `Tab` toggles its access mode between `RO` and `RW` prior to Host Mount Service grant issuance
+- **AND** clicking the permission badge toggles `RO` and `RW` before the Host Mount Service issues a grant. Pressing `Tab` leaves the mode unchanged
