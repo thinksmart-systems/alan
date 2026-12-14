@@ -642,13 +642,19 @@ impl AgentRuntimeService {
                 .send(Submission::new(op))
                 .await
                 .context("submit initial child Agent Process turn")?;
-            let result = wait_for_child_terminal(
+            let mut result = wait_for_child_terminal(
                 &root,
                 pid,
                 &controller,
                 request.spawn.launch.timeout_secs.map(Duration::from_secs),
             )
             .await?;
+            result.rollout_id = startup
+                .rollout_id
+                .as_deref()
+                .map(uuid::Uuid::parse_str)
+                .transpose()
+                .context("invalid child recorder identity")?;
             let exit_code = match result.status {
                 AgentExecutableStatus::Completed => 0,
                 AgentExecutableStatus::Paused | AgentExecutableStatus::Failed => 1,

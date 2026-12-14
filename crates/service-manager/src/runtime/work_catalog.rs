@@ -480,6 +480,9 @@ mod tests {
             "{events}"
         );
         assert_eq!(last["streams"].as_array().unwrap().len(), 1);
+        // No recorder was configured here. A PID is never a rollout.
+        assert!(last["streams"][0]["last_checkpoint_ref"].is_null());
+        assert!(last["streams"][0]["rollout_ref"].is_null());
         manager.shutdown().await.unwrap();
     }
 
@@ -502,7 +505,18 @@ mod tests {
         process.set_project_startup_context(Some(context));
         process.agent_config.core_config.memory.enabled = false;
         let mut launch = ProcessLaunchContext::root();
+        let storage = tempfile::tempdir().unwrap();
         if with_definition {
+            let path = storage.path();
+            let stores = alan_agent_engine::AgentRuntimeStoreBindings {
+                rollouts: path.join("rollouts"),
+                metadata: path.join("metadata"),
+                checkpoints: path.join("checkpoints"),
+                cache: path.join("cache"),
+                tmp: path.join("tmp"),
+            };
+            std::fs::create_dir_all(&stores.tmp).unwrap();
+            process.store_bindings = Some(stores);
             launch = launch.with_descriptor(
                 alan_agent_engine::AGENT_DEFINITION_DESCRIPTOR,
                 alan_agent_engine::ProcessDescriptor::with_file_tree(

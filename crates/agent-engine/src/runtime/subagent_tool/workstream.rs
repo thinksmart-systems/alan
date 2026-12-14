@@ -666,7 +666,7 @@ pub(in crate::runtime) async fn finalize_tracked_workstream(
             .map(|inherited| PathBuf::from(&inherited.rollout_path))
         {
             Some(path) => Some(path),
-            None => find_recent_rollout_for_process(rollouts_dir, &result.process_path).await,
+            None => resolve_child_rollout(rollouts_dir, result).await,
         },
     };
     let checkpoint_ref = discovered_rollout
@@ -674,9 +674,10 @@ pub(in crate::runtime) async fn finalize_tracked_workstream(
         .map(|path| path.display().to_string());
     let rollout_ref = checkpoint_ref
         .clone()
-        .or_else(|| output_reference.map(|reference| reference.path.clone()))
-        .or_else(|| (!result.process_path.is_empty()).then(|| result.process_path.clone()));
+        .or_else(|| output_reference.map(|reference| reference.path.clone()));
 
+    let has_checkpoint = checkpoint_ref.is_some();
+    let has_rollout = rollout_ref.is_some();
     let outcome = match (tracked.persistence, &result.status) {
         (_, ChildRuntimeStatus::Completed) => complete_workstream(
             &tracked.store.projects_root,
@@ -722,7 +723,17 @@ pub(in crate::runtime) async fn finalize_tracked_workstream(
     };
 
     match outcome {
-        Ok(record) => Some(record),
+        Ok(mut record) => {
+            // The Ledger retains a previous checkpoint for explicit recovery.
+            // Callers use this return value as evidence for the current attempt.
+            if !has_checkpoint {
+                record.last_checkpoint_ref = None;
+            }
+            if !has_rollout {
+                record.rollout_ref = None;
+            }
+            Some(record)
+        }
         Err(error) => {
             warn!(
                 stream = %tracked.name,
@@ -735,43 +746,61 @@ pub(in crate::runtime) async fn finalize_tracked_workstream(
     }
 }
 
-async fn find_recent_rollout_for_process(
+/// Different boots reuse /proc/N. Resolve only the recorder named by this
+/// run's terminal result. Neither mtime nor PID establishes ownership.
+async fn resolve_child_rollout(
     rollouts_dir: Option<&Path>,
-    process_path: &str,
+    result: &ChildRuntimeResult,
 ) -> Option<PathBuf> {
-    let dir = rollouts_dir?;
-    if process_path.trim().is_empty() || !dir.is_dir() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let run = result.child_run.as_ref()?;
+    if result.child_run_id.as_ref()? != &run.id
+        || result.process_path.is_empty()
+        || result.process_path != run.child_process_path
+    {
         return None;
     }
-    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
-    let mut best: Option<(String, PathBuf)> = None;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let Ok(contents) = tokio::fs::read_to_string(&path).await else {
-            continue;
-        };
-        let Some(first_line) = contents.lines().next() else {
-            continue;
-        };
-        let Ok(RolloutItem::AgentMachineMeta(meta)) =
-            serde_json::from_str::<RolloutItem>(first_line)
-        else {
-            continue;
-        };
-        if meta.process_path == process_path
-            && best
-                .as_ref()
-                .is_none_or(|(best_started, _)| meta.started_at > *best_started)
+    let id = run.rollout_id?.to_string();
+    let suffix = format!("-{id}.jsonl");
+    let mut entries = tokio::fs::read_dir(rollouts_dir?).await.ok()?;
+    let mut matched = None;
+    while let Some(entry) = entries.next_entry().await.ok()? {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|s| s.starts_with("rollout-") && s.ends_with(&suffix))
         {
-            best = Some((meta.started_at, path));
+            if matched.is_some() || !entry.file_type().await.ok()?.is_file() {
+                return None;
+            }
+            matched = Some(entry.path());
         }
     }
-    best.map(|(_, path)| path)
+    let path = matched?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(&path).await.ok()?;
+    if !file.metadata().await.ok()?.is_file() {
+        return None;
+    }
+    let mut line = Vec::new();
+    BufReader::new(file)
+        .take(64 * 1024)
+        .read_until(b'\n', &mut line)
+        .await
+        .ok()?;
+    let RolloutItem::AgentMachineMeta(meta) = serde_json::from_slice(&line).ok()? else {
+        return None;
+    };
+    (meta.process_path == run.child_process_path && meta.rollout_id == id).then_some(path)
 }
 
 #[cfg(test)]
 #[path = "workstream_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "rollout_identity_tests.rs"]
+mod rollout_identity_tests;
