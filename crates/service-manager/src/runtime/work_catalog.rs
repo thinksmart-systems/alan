@@ -185,14 +185,18 @@ impl FlatFileService for WorkCatalog {
     }
 
     async fn commit(&self, name: &str, bytes: &[u8]) -> Result<(), ErrorCode> {
-        let (boot, key, root, input) = match name {
+        let target = |boot: Uuid, key: &str, root: u64| {
+            if boot != self.boot_id || key != self.store.project_key {
+                return Err(ErrorCode::NoAccess);
+            }
+            Ok(root)
+        };
+        let (root, input) = match name {
             "new" => {
                 let r: alan_agent_engine::NewAgentRequest =
                     serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
                 (
-                    r.boot_id,
-                    r.project_key.clone(),
-                    r.root_pid,
+                    target(r.boot_id, &r.project_key, r.root_pid)?,
                     r.into_submission(),
                 )
             }
@@ -200,9 +204,7 @@ impl FlatFileService for WorkCatalog {
                 let r: alan_agent_engine::ResumeWorkRequest =
                     serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
                 (
-                    r.boot_id,
-                    r.project_key.clone(),
-                    r.root_pid,
+                    target(r.boot_id, &r.project_key, r.root_pid)?,
                     r.into_submission(),
                 )
             }
@@ -210,17 +212,12 @@ impl FlatFileService for WorkCatalog {
                 let r: alan_agent_engine::PromoteAgentRequest =
                     serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
                 (
-                    r.boot_id,
-                    r.project_key.clone(),
-                    r.root_pid,
+                    target(r.boot_id, &r.project_key, r.root_pid)?,
                     r.into_submission(),
                 )
             }
             _ => return Err(ErrorCode::NoAccess),
         };
-        if boot != self.boot_id || key != self.store.project_key {
-            return Err(ErrorCode::NoAccess);
-        }
         let input = input.map_err(|_| ErrorCode::BadRequest)?;
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || verify_binding(&store))

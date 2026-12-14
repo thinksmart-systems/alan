@@ -136,7 +136,11 @@ pub(super) async fn check(
     let after = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let v = read().await;
-            if v["recent"].as_array().unwrap().len() >= 2 && v["active"] == json!([]) {
+            // A dispatch can settle between reading the Ledger and the receipts.
+            if v["recent"].as_array().unwrap().len() >= 2
+                && v["active"] == json!([])
+                && v["streams"][0]["state"] == "idle"
+            {
                 break v;
             }
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
