@@ -397,3 +397,27 @@ read the current project marker and received no prior tool request.
 The two idle records had distinct recorder references and the fork linked
 to the selected digest. A mismatched operation and stale digest were
 refused in the service test. This does not qualify a writable fork.
+
+### Desktop focus, Resume and Fork
+
+On 2026-12-14, two fresh launches of the macOS arm64 Alan Dev test
+executable used isolated homes, a bound project and a scripted loopback
+provider. Native window actions filled New Agent, selected the waiting
+child via Quick Open, returned to the original tile after an aP answer,
+and kept the completed review as “researcher docs”. The test used the
+NSH control surface for selection and native input for confirmation.
+It checked the catalog and provider messages independently of the UI.
+
+- Resume delivered the prior note and a new instruction to a different
+  child PID. One persistent stream retained its name and returned to idle.
+- Fork delivered the quoted note once without the earlier tool request.
+  The original remained available alongside an independent idle stream
+  named “Alternative” with a link to the original.
+- Both applications exited cleanly and the managed Hosts stopped.
+
+The standalone GUI passed 154 library tests, the live_smoke example
+test, Clippy and nsh check. The harness rejected a changed checkpoint
+and disambiguated identical names across boots. The existing Tape and
+Composer tests also covered the explicit command marker, draft isolation,
+stale focus and matching rollback receipts. These runs do not establish
+remote delivery, recovery after a missed owner event or visual fidelity.
