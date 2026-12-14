@@ -469,8 +469,13 @@ impl FileServer for ConnectionScopedFileServer {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let server_fid = self.take_existing(fid)?;
-            self.inner.remove(server_fid).await
+            if fid == Fid::ROOT {
+                return Err(ErrorCode::BadRequest);
+            }
+            let server_fid = self.resolve_existing(fid)?;
+            self.inner.remove(server_fid).await?;
+            let _ = self.take_existing(fid);
+            Ok(())
         })
     }
 
