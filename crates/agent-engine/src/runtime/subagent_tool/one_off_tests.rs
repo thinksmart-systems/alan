@@ -140,7 +140,7 @@ async fn new_agent_can_use_the_last_reserved_tool_attempt() {
     let launch = super::super::prepare_workstream_launch(
         &runtime_from_harness(&mut harness),
         &request,
-        true,
+        super::super::LaunchGuard::Create,
     )
     .await;
     if let Err(error) = launch {
