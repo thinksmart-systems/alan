@@ -480,11 +480,6 @@ pub struct Store {
     pub details_open: Signal<Option<String>>,
     /// Appearance preference (`System` follows macOS).
     pub theme: Signal<ThemeMode>,
-    /// Whether the active project's agent list (Root, Workstreams, Processes) is expanded
-    /// in the sidebar.
-    pub rack_bay_open: Signal<bool>,
-    /// Whether the left sidebar is visible.
-    pub sidebar_open: Signal<bool>,
     /// Live root window width in points.
     pub window_width: Signal<f32>,
     /// Launch options sheet for a picked folder: (dir, mode, posture).
@@ -582,8 +577,6 @@ impl Store {
             actions_open: signal(false),
             details_open: signal(None),
             theme: signal(ThemeMode::System),
-            rack_bay_open: signal(true),
-            sidebar_open: signal(false),
             window_width: signal(1280.0),
             open_prompt: signal(None),
             confirm_quit: signal(false),
@@ -817,7 +810,7 @@ impl Store {
         });
     }
 
-    /// Remove a bound project from the System Store and sidebar without deleting workspace files.
+    /// Remove a bound project from the System Store without deleting workspace files.
     pub fn unbind_project(&self, project_key: String, display_name: String) {
         let store = *self;
         Owner::detached().run(move || {
@@ -1390,54 +1383,6 @@ impl Store {
 
     pub fn close_open_prompt(&self) {
         self.set_open_prompt(None);
-    }
-
-    pub fn open_rack_bay(&self) {
-        self.rack_bay_open.set(true);
-    }
-
-    pub fn close_rack_bay(&self) {
-        self.rack_bay_open.set(false);
-    }
-
-    pub fn toggle_rack_bay(&self) {
-        self.rack_bay_open.update(|open| *open = !*open);
-    }
-
-    pub fn toggle_sidebar(&self) {
-        self.sidebar_open.update(|open| *open = !*open);
-    }
-
-    /// Whether `project_key`'s sidebar row is the active selection (unstarted with
-    /// `selected_project == project_key`, or focused on that project's primary instance).
-    pub fn is_project_row_active(&self, project_key: &str) -> bool {
-        if let Some(inst) = self.focused() {
-            let project = self
-                .projects
-                .with(|ps| ps.iter().find(|p| p.project_key == project_key).cloned());
-            return project.is_some_and(|p| {
-                self.instance_for_project(&p)
-                    .is_some_and(|primary| primary.key() == inst.key())
-            });
-        }
-        self.selected_project.get().as_deref() == Some(project_key)
-    }
-
-    /// Sidebar project click: selects another project (expanded), or toggles the agent list of
-    /// the already-selected one.
-    pub fn select_project_from_rack(&self, project_key: &str) {
-        let active_key = self
-            .is_project_row_active(project_key)
-            .then_some(project_key);
-        let (should_select, next_open) = sidebar_selection_transition(
-            active_key,
-            project_key,
-            self.rack_bay_open.get_untracked(),
-        );
-        if should_select {
-            self.select_project(project_key);
-        }
-        self.rack_bay_open.set(next_open);
     }
 
     fn saved_grant_for_path(&self, path: &Path, rw: bool) -> (Option<String>, Option<String>) {
@@ -2235,7 +2180,7 @@ pub fn collect_attention(list: &[Instance]) -> Vec<Attention> {
     out
 }
 
-/// Short, single-line preview for rail rows and palette entries.
+/// Short, single-line preview for desktop and Quick Open entries.
 pub fn preview(text: &str, max: usize) -> String {
     let line = text
         .lines()
@@ -2436,19 +2381,6 @@ fn record_recent_mount_in(recent: &mut Vec<String>, path: String) {
     recent.insert(0, path);
     if recent.len() > 24 {
         recent.truncate(24);
-    }
-}
-
-/// Returns `(should_select_project, next_agent_list_open)` for a sidebar project click.
-fn sidebar_selection_transition(
-    selected_project: Option<&str>,
-    target_project: &str,
-    open: bool,
-) -> (bool, bool) {
-    if selected_project == Some(target_project) {
-        (false, !open)
-    } else {
-        (true, true)
     }
 }
 
@@ -3013,26 +2945,6 @@ mod tests {
             "cccccccc-1",
             None,
         ));
-    }
-
-    #[test]
-    fn sidebar_selection_expands_new_projects_and_toggles_the_current_one() {
-        assert_eq!(
-            sidebar_selection_transition(Some("proj-a"), "proj-b", false),
-            (true, true)
-        );
-        assert_eq!(
-            sidebar_selection_transition(None, "proj-a", false),
-            (true, true)
-        );
-        assert_eq!(
-            sidebar_selection_transition(Some("proj-a"), "proj-a", true),
-            (false, false)
-        );
-        assert_eq!(
-            sidebar_selection_transition(Some("proj-a"), "proj-a", false),
-            (false, true)
-        );
     }
 
     #[test]

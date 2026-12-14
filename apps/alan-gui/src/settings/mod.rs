@@ -265,7 +265,7 @@ pub(crate) fn register_settings_controls(store: Store) {
     );
 }
 
-/// Settings navigation, same width as the workspace sidebar.
+/// Settings navigation, separate from desktop navigation.
 pub fn render_rail(store: Store) -> View {
     let dialog = use_part::<DialogParts>(ids::SETTINGS_OPEN);
     let tab_parts = use_part::<TabsParts>(ids::SETTINGS_TAB);
@@ -339,7 +339,7 @@ pub fn render_rail(store: Store) -> View {
     }
 
     column()
-        .w(px(crate::rail::SIDEBAR_W))
+        .w(px(248.0))
         .h_full()
         .flex_shrink_0()
         .gap(px(0.0))

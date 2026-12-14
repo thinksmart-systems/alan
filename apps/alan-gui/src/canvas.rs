@@ -276,9 +276,7 @@ pub(crate) fn register_canvas_controls(store: Store) {
 }
 
 pub fn render(store: Store) -> View {
-    let has_focus = move || store.focused().is_some();
-    let has_project = move || store.focused_project().is_some();
-    let has_target = move || has_focus() || has_project();
+    let has_target = move || store.focused().is_some() || store.focused_project().is_some();
     let show_dock = move || has_target() && store.stage_tab.get() == StageTab::Conversation;
 
     view()
@@ -1884,6 +1882,7 @@ fn project_mention_candidates(
 fn modal_or_substage_active(store: Store) -> bool {
     store.confirm_quit.get_untracked()
         || store.desktop.delegation.get_untracked()
+        || store.workstream_form_open.get_untracked()
         || store.mount_picker_open.get_untracked()
         || store.open_prompt.get_untracked().is_some()
         || store.palette_open.get_untracked()

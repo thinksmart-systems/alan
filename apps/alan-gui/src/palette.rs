@@ -230,8 +230,7 @@ pub enum Command {
     Stage(StageTab),
     OpenDrawer(DrawerTab),
     ToggleDrawer,
-    ToggleRackBay,
-    ToggleSidebar,
+    NewWorkstream,
     NextYield,
     ToggleMountFinder,
     SetTheme(ThemeMode),
@@ -405,15 +404,22 @@ pub fn items(store: Store) -> Vec<Item> {
     }
     store.projects.with(|list| {
         for p in list {
-            let state = if let Some(inst) = store.instance_for_project(p) {
+            let mut state = if let Some(inst) = store.instance_for_project(p) {
                 crate::components::status_word(&inst.state_text()).to_string()
             } else if store.has_project_boot(&p.canonical_root_path) {
                 "choose instance".into()
             } else if store.is_starting_project(&p.canonical_root_path) {
                 "starting".into()
+            } else if !p.path_exists() {
+                "unavailable".into()
+            } else if p.counts.paused_error > 0 {
+                "error".into()
             } else {
                 "idle".into()
             };
+            if p.unread_inbox_count > 0 {
+                state.push_str(&format!(" · {} unread", p.unread_inbox_count));
+            }
             out.push(Item {
                 label: format!("Go to {}", p.display_name()),
                 hint: state,
@@ -475,16 +481,13 @@ pub fn items(store: Store) -> Vec<Item> {
         hint: "⌘I".into(),
         command: Command::ToggleDrawer,
     });
-    out.push(Item {
-        label: "Toggle project agents".into(),
-        hint: "⌘E".into(),
-        command: Command::ToggleRackBay,
-    });
-    out.push(Item {
-        label: "Toggle sidebar".into(),
-        hint: "⌘⇧E".into(),
-        command: Command::ToggleSidebar,
-    });
+    if let Some(project) = store.focused_project() {
+        out.push(Item {
+            label: "New workstream".into(),
+            hint: project.display_name(),
+            command: Command::NewWorkstream,
+        });
+    }
     out.push(Item {
         label: "Inspector: Context".into(),
         hint: "mounts · memory · inbox".into(),
@@ -635,11 +638,10 @@ fn run(store: Store, command: &Command) {
             store.settings_open.set(false);
             store.toggle_drawer();
         }
-        Command::ToggleRackBay => {
+        Command::NewWorkstream => {
             store.settings_open.set(false);
-            store.toggle_rack_bay();
+            store.workstream_form_open.set(true);
         }
-        Command::ToggleSidebar => store.toggle_sidebar(),
         Command::NextYield => store.cycle_and_jump_yield(),
         Command::ToggleMountFinder => {
             if let Some(key) = store.focus.get_untracked() {
@@ -1142,7 +1144,24 @@ mod tests {
             let mut chat = make("ephemeral");
             chat.ephemeral = true;
             chat.project_dir = None;
+            assert!(
+                !items(store)
+                    .iter()
+                    .any(|i| i.command == Command::NewWorkstream)
+            );
             store.projects.set(vec![project.clone()]);
+            store
+                .selected_project
+                .set(Some(project.project_key.clone()));
+            store.quick("new workstream");
+            let choices = filter(items(store), &store.palette_query.get_untracked());
+            assert_eq!(choices.len(), 1);
+            run(store, &choices[0].command);
+            assert!(store.workstream_form_open.get_untracked());
+            assert!(!store.palette_open.get_untracked());
+            crate::handle_escape(store);
+            assert!(!store.workstream_form_open.get_untracked());
+            store.selected_project.set(None);
             store
                 .instances
                 .set(vec![make("boot-one"), make("boot-two"), chat]);
