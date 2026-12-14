@@ -31,13 +31,13 @@ pub fn render(store: Store) -> View {
                 .h(px(30.0))
                 .px(px(10.0))
                 .justify_center()
-                .rounded(px(8.0))
+                .rounded(px(crate::components::R_MD))
                 .border_1()
-                .border_color(ink::line_strong())
-                .bg(ink::well())
+                .border_color(ink::line_strong)
+                .bg(ink::well)
                 .child({
                     let inp = input()
-                        .placeholder("Search memory stores (BM25 + CJK)…")
+                        .placeholder("Search memory…")
                         .value(move || query.get())
                         .on_submit(move |v: &str| {
                             store.refresh_memory(domain.get_untracked(), v.to_string())
@@ -153,10 +153,10 @@ pub fn render(store: Store) -> View {
                 .child(
                     column()
                         .p(px(14.0))
-                        .rounded(px(9.0))
+                        .rounded(px(crate::components::R_MD))
                         .border_1()
-                        .border_color(ink::line())
-                        .bg(ink::well())
+                        .border_color(ink::line)
+                        .bg(ink::well)
                         .child(mono(move || {
                             store
                                 .memory_show
@@ -172,7 +172,7 @@ pub fn render(store: Store) -> View {
         column()
             .child(page_header(
                 "Memory Stores",
-                "Inspect memfs markdown files and search across domains with BM25 + CJK matching.",
+                "Inspect memory notes and search across domains.",
                 view(),
             ))
             .child(toolbar)

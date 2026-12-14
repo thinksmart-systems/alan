@@ -425,7 +425,7 @@ fn stage_conversation(store: Store) -> View {
 
 fn normalize_isolation_badge(raw: &str) -> String {
     match IsolationBacking::parse(raw) {
-        Some(IsolationBacking::Cow) => "CoW".into(),
+        Some(IsolationBacking::Cow) => "Isolated".into(),
         Some(IsolationBacking::GitWorktree) => "Git worktree".into(),
         Some(IsolationBacking::Shared) => "Shared".into(),
         Some(IsolationBacking::ReadOnly) => "RO".into(),
@@ -457,6 +457,7 @@ fn starter_row(
     summary: &'static str,
     prompt: &'static str,
 ) -> View {
+    let draft_ref = use_part::<InputParts>(ids::COMPOSER_DRAFT).map(|p| p.input_ref());
     row()
         .px(px(12.0))
         .py(px(10.0))
@@ -465,7 +466,9 @@ fn starter_row(
         .hover(|s| s.bg(ink::hover()))
         .on_press(move || {
             store.draft.set(prompt.to_string());
-            store.submit(false);
+            if let Some(r) = &draft_ref {
+                r.focus();
+            }
         })
         .child(
             column()
@@ -474,7 +477,7 @@ fn starter_row(
                 .child(body(title_text).font_weight(FontWeight::MEDIUM))
                 .child(small(summary)),
         )
-        .child(caption("Send"))
+        .child(caption("Use"))
 }
 
 fn project_launchpad(store: Store) -> View {
@@ -485,7 +488,7 @@ fn project_launchpad(store: Store) -> View {
                 .p(px(12.0))
                 .gap(px(8.0))
                 .rounded(px(R_MD))
-                .bg(ink::warn_wash())
+                .bg(ink::warn_wash)
                 .child(status_dot(8.0, ink::wait))
                 .child(body("Starting a session for this project…"))
                 .child(view().flex_1())
@@ -521,7 +524,7 @@ fn project_launchpad(store: Store) -> View {
     let missing_card = card()
         .p(px(16.0))
         .gap(px(12.0))
-        .border_color(ink::danger())
+        .border_color(ink::danger)
         .child(title("This folder no longer exists"))
         .child(small(
             "Remove it from your projects, or open another folder.",
@@ -644,6 +647,7 @@ fn process_receipts(store: Store) -> View {
                         } else {
                             p.title.clone()
                         };
+                        let pid_tip = format!("Process #{} · {}", p.pid, p.agent_path);
                         column()
                             .gap(px(0.0))
                             .child(when(move || idx.get() > 0, divider_h))
@@ -653,10 +657,13 @@ fn process_receipts(store: Store) -> View {
                                     .h(px(40.0))
                                     .gap(px(10.0))
                                     .cursor_pointer()
-                                    .bg(if active {
-                                        ink::accent_wash()
-                                    } else {
-                                        ink::clear()
+                                    .tooltip(crate::desktop::hint(pid_tip))
+                                    .bg(move || {
+                                        if active {
+                                            ink::accent_wash()
+                                        } else {
+                                            ink::clear()
+                                        }
                                     })
                                     .hover(|s| s.bg(ink::hover()))
                                     .on_press(move || store.reveal_process(&fk, &target))
@@ -668,7 +675,6 @@ fn process_receipts(store: Store) -> View {
                                     .child(
                                         body(title_text).font_weight(FontWeight::MEDIUM).truncate(),
                                     )
-                                    .child(mono_small(format!("#{}", p.pid)))
                                     .child(tag(iso))
                                     .child(view().flex_1())
                                     .child(status(move || p_status_badge.clone()))
@@ -728,15 +734,8 @@ fn notice_banner(store: Store) -> View {
                 .gap(px(4.0))
                 .p(px(12.0))
                 .child(
-                    row()
-                        .gap(px(8.0))
-                        .child(
-                            text(move || notice().map(|n| n.kind).unwrap_or_default())
-                                .text_size(px(ts::CAPTION))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(accent),
-                        )
-                        .child(view().flex_1()),
+                    section(move || notice().map(|n| n.kind).unwrap_or_default())
+                        .text_color(accent),
                 )
                 .child(body(move || {
                     notice().map(|n| n.message).unwrap_or_default()
@@ -1301,7 +1300,7 @@ fn handoff_receipt(store: Store) -> View {
                     } else {
                         format!("Local command · {p} · completed")
                     };
-                    proof_row = proof_row.child(tag_toned(label, ink::run(), ink::run_wash()));
+                    proof_row = proof_row.child(tag_toned(label, ink::run, ink::run_wash));
                 }
                 receipt = receipt.child(proof_row);
             }
@@ -1312,7 +1311,7 @@ fn handoff_receipt(store: Store) -> View {
                     let mut anchor_row = row()
                         .gap(px(8.0))
                         .child(caption(format!("Selected · {}", b.delivery.label())))
-                        .child(mono_small(b.name.clone()).text_color(ink::text()));
+                        .child(mono_small(b.name.clone()).text_color(ink::text));
                     if let Some(base) = &b.base {
                         anchor_row = anchor_row.child(caption(format!("from {base}")));
                     }
@@ -1321,12 +1320,12 @@ fn handoff_receipt(store: Store) -> View {
                     }
                     if let Some(diff_sum) = &b.diff_summary {
                         anchor_row =
-                            anchor_row.child(mono(diff_sum.clone()).text_color(ink::muted()));
+                            anchor_row.child(mono(diff_sum.clone()).text_color(ink::muted));
                     }
                     if let Some(bk) = b.backing_kind {
                         let (label, is_fb) = crate::changes_view::backing_display(Some(bk));
                         anchor_row = anchor_row.child(if is_fb {
-                            tag_toned(label, ink::wait(), ink::warn_wash())
+                            tag_toned(label, ink::wait, ink::warn_wash)
                         } else {
                             tag(label)
                         });
@@ -1343,7 +1342,7 @@ fn handoff_receipt(store: Store) -> View {
                     .px(px(12.0))
                     .py(px(8.0))
                     .rounded(px(R_SM))
-                    .bg(ink::well())
+                    .bg(ink::well)
                     .gap(px(16.0))
                     .flex_wrap();
                 for (k, v) in cells {
@@ -1351,7 +1350,7 @@ fn handoff_receipt(store: Store) -> View {
                         row()
                             .gap(px(4.0))
                             .child(caption(k))
-                            .child(mono_small(v).text_color(ink::text())),
+                            .child(mono_small(v).text_color(ink::text)),
                     );
                 }
                 strip = strip.child(view().flex_1());
@@ -1382,7 +1381,7 @@ fn handoff_receipt(store: Store) -> View {
                             .p(px(12.0))
                             .gap(px(4.0))
                             .rounded(px(R_SM))
-                            .bg(ink::well());
+                            .bg(ink::well);
                         for cmd in &cmd_list {
                             box_col = box_col.child(mono_small(format!("$ {cmd}")));
                         }
@@ -1790,8 +1789,8 @@ fn mount_chip_view(
         .pr(px(4.0))
         .rounded(px(R_SM))
         .border_1()
-        .border_color(ink::line())
-        .bg(ink::well())
+        .border_color(ink::line)
+        .bg(ink::well)
         .child(
             row()
                 .gap(px(6.0))
@@ -1800,7 +1799,7 @@ fn mount_chip_view(
                     active_chip_path.set(Some(toggle_path.clone()));
                     store.toggle_mount_chip_rw(&toggle_path);
                 })
-                .child(mono_small(chip.display_name()).text_color(ink::text()))
+                .child(mono_small(chip.display_name()).text_color(ink::text))
                 .child(tag_toned(chip.mode_label(), mode_fg, mode_bg)),
         )
         .child(
@@ -1810,7 +1809,7 @@ fn mount_chip_view(
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(4.0))
+                .rounded(px(R_SM))
                 .cursor_pointer()
                 .hover(|s| s.bg(ink::hover()))
                 .on_press(move || store.remove_mount_chip(&remove_path))
@@ -1829,7 +1828,7 @@ fn popover_item_row() -> View {
 }
 
 fn popover_row(label: impl IntoReactive<SharedString>) -> View {
-    popover_item_row().child(small(label).text_color(ink::text()))
+    popover_item_row().child(small(label).text_color(ink::text))
 }
 
 fn popover_card(child: impl IntoElement) -> View {
@@ -2261,10 +2260,10 @@ fn composer(store: Store) -> View {
                 .px(px(12.0))
                 .pt(px(10.0))
                 .pb(px(8.0))
-                .rounded(px(R_MD + 2.0))
+                .rounded(px(R_MD))
                 .border_1()
-                .border_color(ink::line_strong())
-                .bg(ink::card())
+                .border_color(ink::line_strong)
+                .bg(ink::card)
                 .shadow(lifted())
                 .on_file_drop(move |ev: &FileDropEvent| {
                     handle_dropped_files(store, &ev.uris);
@@ -2275,7 +2274,7 @@ fn composer(store: Store) -> View {
                         .gap(px(8.0))
                         .items_start()
                         .child(when(is_cmd, || {
-                            tag_toned("CMD", ink::accent(), ink::accent_wash())
+                            tag_toned("CMD", ink::accent, ink::accent_wash)
                         }))
                         .child(view().flex_1().min_w(px(0.0)).child(draft_input)),
                 )
@@ -2304,7 +2303,7 @@ fn composer(store: Store) -> View {
                                     .and_then(usage_readout)
                                     .unwrap_or_default()
                             })
-                            .text_color(ink::faint()),
+                            .text_color(ink::faint),
                         )
                         .child(view().child(each(
                             move || vec![running()],

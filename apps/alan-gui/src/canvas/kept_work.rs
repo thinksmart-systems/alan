@@ -89,7 +89,7 @@ pub(super) fn receipts(store: Store) -> View {
                                     view()
                                         .flex_1()
                                         .border_1()
-                                        .border_color(ink::line_strong())
+                                        .border_color(ink::line_strong)
                                         .p(px(8.))
                                         .child(
                                             input()

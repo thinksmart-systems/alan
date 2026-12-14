@@ -171,7 +171,7 @@ pub fn render(store: Store) -> View {
         .flex_col()
         .w(px(320.0))
         .flex_shrink_0()
-        .bg(ink::panel())
+        .bg(ink::panel)
         .child(header)
         .child(divider_h())
         .child(when(
@@ -443,10 +443,10 @@ fn project_mounts_section(store: Store) -> View {
                                     row()
                                         .px(px(8.0))
                                         .py(px(4.0))
-                                        .rounded(px(5.0))
+                                        .rounded(px(crate::components::R_MD))
                                         .border_1()
-                                        .border_color(ink::line())
-                                        .bg(ink::card())
+                                        .border_color(ink::line)
+                                        .bg(ink::card)
                                         .gap(px(6.0))
                                         .child(path(ns))
                                         .child(view().flex_1())
@@ -563,10 +563,10 @@ fn memory_section(store: Store) -> View {
                     .flex_col()
                     .gap(px(4.0))
                     .p(px(8.0))
-                    .rounded(px(5.0))
+                    .rounded(px(crate::components::R_MD))
                     .border_1()
-                    .border_color(ink::line())
-                    .bg(ink::well())
+                    .border_color(ink::line)
+                    .bg(ink::well)
                     .child(
                         row()
                             .gap(px(6.0))
@@ -700,7 +700,7 @@ fn inbox_section(store: Store) -> View {
                                     .child(tag(inbox_outcome(&e.status)))
                                     .child(view().flex_1())
                                     .child(if is_unread {
-                                        caption("unread").text_color(ink::accent())
+                                        caption("unread").text_color(ink::accent)
                                     } else {
                                         caption("read")
                                     }),
@@ -802,25 +802,37 @@ fn usage_lines(i: &crate::state::Instance) -> (Vec<UsageLine>, Vec<UsageLine>) {
     (tokens, limits)
 }
 
-fn usage_line_view(line: UsageLine) -> View {
-    let mut col = column().gap(px(4.0)).py(px(6.0)).child(
-        row()
-            .child(small(line.label))
-            .child(view().flex_1())
-            .child(mono_small(line.value).text_color(ink::text())),
-    );
-    if let Some(r) = line.ratio {
-        col = col.child(meter(move || r));
-    }
-    col
-}
-
-fn usage_group(heading: &'static str, lines: Vec<UsageLine>) -> View {
-    let mut col = column().gap(px(0.0)).child(section(heading).pb(px(4.0)));
-    for line in lines {
-        col = col.child(usage_line_view(line));
-    }
-    col
+fn usage_group_reactive(
+    heading: &'static str,
+    lines: impl Fn() -> Vec<UsageLine> + Copy + 'static,
+) -> View {
+    view().child(when(
+        move || !lines().is_empty(),
+        move || {
+            column()
+                .gap(px(0.0))
+                .child(section(heading).pb(px(4.0)))
+                .child(each(
+                    lines,
+                    |line: &UsageLine| line.label,
+                    |item, _| {
+                        let label = item.with_untracked(|l| l.label);
+                        column()
+                            .gap(px(4.0))
+                            .py(px(6.0))
+                            .child(
+                                row().child(small(label)).child(view().flex_1()).child(
+                                    mono_small(move || item.get().value).text_color(ink::text),
+                                ),
+                            )
+                            .child(when(
+                                move || item.get().ratio.is_some(),
+                                move || meter(move || item.get().ratio.unwrap_or(0.0)),
+                            ))
+                    },
+                ))
+        },
+    ))
 }
 
 fn usage_tab(store: Store) -> View {
@@ -828,54 +840,69 @@ fn usage_tab(store: Store) -> View {
         move || {
             store
                 .focused()
-                .map(|i| {
-                    let (tokens, limits) = usage_lines(&i);
-                    vec![(
-                        i.key().to_string(),
-                        tokens,
-                        limits,
-                        i.snap.llm_summary.clone(),
-                    )]
-                })
+                .map(|i| vec![i.key().to_string()])
                 .unwrap_or_default()
         },
-        |entry| format!("{entry:?}"),
-        move |item, _| {
-            let (_, tokens, limits, llm) = item.get();
-            let mut col = column().gap(px(20.0)).p(px(16.0));
-            if tokens.is_empty() && limits.is_empty() {
-                col = col.child(small("No usage reported yet."));
-            }
-            if !tokens.is_empty() {
-                col = col.child(usage_group("Tokens", tokens));
-            }
-            if !limits.is_empty() {
-                col = col.child(usage_group("Limits", limits));
-            }
-            let connections: Vec<(String, String)> = llm
-                .iter()
-                .filter_map(|s| s.split_once(": "))
-                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-                .collect();
-            if !connections.is_empty() {
-                let mut group = column().gap(px(8.0)).child(section("Model connections"));
-                for (k, v) in connections {
-                    let label = match k.as_str() {
-                        "accounts" => "Accounts",
-                        "pools" => "Pools",
-                        "connections" => "Connections",
-                        _ => "Other",
-                    };
-                    group = group.child(
+        Clone::clone,
+        move |_, _| {
+            let tokens = move || {
+                store
+                    .focused()
+                    .map(|i| usage_lines(&i).0)
+                    .unwrap_or_default()
+            };
+            let limits = move || {
+                store
+                    .focused()
+                    .map(|i| usage_lines(&i).1)
+                    .unwrap_or_default()
+            };
+            let connections = move || {
+                store
+                    .focused()
+                    .map(|i| {
+                        i.snap
+                            .llm_summary
+                            .iter()
+                            .filter_map(|s| s.split_once(": "))
+                            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
+            column()
+                .gap(px(20.0))
+                .p(px(16.0))
+                .child(when(
+                    move || tokens().is_empty() && limits().is_empty(),
+                    || small("No usage reported yet."),
+                ))
+                .child(usage_group_reactive("Tokens", tokens))
+                .child(usage_group_reactive("Limits", limits))
+                .child(when(
+                    move || !connections().is_empty(),
+                    move || {
                         column()
-                            .gap(px(2.0))
-                            .child(small(label))
-                            .child(mono_small(v).text_color(ink::text())),
-                    );
-                }
-                col = col.child(group);
-            }
-            col
+                            .gap(px(8.0))
+                            .child(section("Model connections"))
+                            .child(each(
+                                connections,
+                                |(k, _): &(String, String)| k.clone(),
+                                |item, _| {
+                                    let k = item.with_untracked(|(k, _)| k.clone());
+                                    let label = match k.as_str() {
+                                        "accounts" => "Accounts",
+                                        "pools" => "Pools",
+                                        "connections" => "Connections",
+                                        _ => "Other",
+                                    };
+                                    column().gap(px(2.0)).child(small(label)).child(
+                                        mono_small(move || item.get().1).text_color(ink::text),
+                                    )
+                                },
+                            ))
+                    },
+                ))
         },
     ));
     view()

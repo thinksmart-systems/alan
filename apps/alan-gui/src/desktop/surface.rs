@@ -25,12 +25,12 @@ pub(super) fn tag_color(active: bool) -> Hsla {
 fn desk() -> Hsla {
     hex(if is_dark() { 0x333e3b } else { 0xb4bab6 })
 }
-fn hint(label: impl IntoReactive<SharedString>) -> View {
+pub(crate) fn hint(label: impl IntoReactive<SharedString>) -> View {
     view()
-        .bg(ink::text())
+        .bg(ink::text)
         .px(px(10.))
         .py(px(6.))
-        .child(small(label).text_color(ink::card()))
+        .child(small(label).text_color(ink::card))
 }
 fn action(label: &'static str, f: impl Fn() + 'static) -> View {
     view()
@@ -39,7 +39,7 @@ fn action(label: &'static str, f: impl Fn() + 'static) -> View {
         .px(px(4.))
         .py(px(5.))
         .on_press(f)
-        .child(mono(label).text_color(ink::text()))
+        .child(mono(label).text_color(ink::text))
 }
 fn project(store: Store, target: &Target) -> String {
     if let Target::Blank(env) = target {
@@ -147,7 +147,7 @@ pub(crate) fn bar(store: Store) -> View {
         .pl(move || px(title_bar().left.0.max(76.) + 8.))
         .pr(px(12.))
         .gap(px(10.))
-        .bg(ink::window())
+        .bg(ink::window)
         .child(
             row()
                 .cursor_pointer()
@@ -157,7 +157,7 @@ pub(crate) fn bar(store: Store) -> View {
                     d.reveal.update(|n| *n += 1);
                 })
                 .child(
-                    view().bg(ink::accent()).px(px(5.)).py(px(3.)).child(
+                    view().bg(ink::accent).px(px(5.)).py(px(3.)).child(
                         mono("a9")
                             .text_color(hex(0xffffff))
                             .font_weight(FontWeight::BOLD),
@@ -207,7 +207,7 @@ pub(crate) fn bar(store: Store) -> View {
             view()
                 .cursor_pointer()
                 .on_press(move || store.quick("running"))
-                .child(small(move || format!("▪  {}", work())).text_color(ink::run())),
+                .child(small(move || format!("▪  {}", work())).text_color(ink::run)),
         )
         .child(
             view()
@@ -215,7 +215,7 @@ pub(crate) fn bar(store: Store) -> View {
                 .on_press(move || store.quick("needs you"))
                 .child(
                     small(move || format!("▪  {} needs you", store.attention().len()))
-                        .text_color(ink::wait()),
+                        .text_color(ink::wait),
                 ),
         )
         .child(
@@ -274,9 +274,9 @@ pub(crate) fn menu(store: Store) -> View {
                 .absolute()
                 .left(px(158.))
                 .w(px(306.))
-                .bg(ink::card())
+                .bg(ink::card)
                 .border_1()
-                .border_color(ink::line_strong())
+                .border_color(ink::line_strong)
                 .shadow(floating())
                 .child(item("Open project…", "Choose a folder    ⌘O", |s| {
                     s.pick_project()
@@ -303,9 +303,11 @@ pub(crate) fn menu(store: Store) -> View {
                     "Browse and resume in a new instance",
                     |s| s.browse_active(namespace::HISTORY),
                 ))
-                .child(item("Namespace", "Browse the attached aP file tree", |s| {
-                    s.browse_active("/")
-                })),
+                .child(item(
+                    "Namespace",
+                    "Browse the attached workspace files",
+                    |s| s.browse_active("/"),
+                )),
         )
 }
 
@@ -359,7 +361,7 @@ fn tag(store: Store, id: Id) -> View {
                         .w(px(12.))
                         .h(px(12.))
                         .border_1()
-                        .border_color(ink::muted())
+                        .border_color(ink::muted)
                         .bg(move || {
                             if active(store, id) {
                                 hex(0x82cecc)
@@ -413,7 +415,7 @@ fn tag(store: Store, id: Id) -> View {
                 row()
                     .gap(px(6.))
                     .child(status_dot(7.0, ink::run))
-                    .child(caption("running").text_color(ink::run()))
+                    .child(caption("running").text_color(ink::run))
                     .child(action("Stop", move || store.interrupt()))
             }))
             .child(when(is_paused, move || {
@@ -538,9 +540,9 @@ fn passive(store: Store, id: Id) -> View {
                 .m(px(18.))
                 .p(px(14.))
                 .h(px(72.))
-                .bg(ink::well())
+                .bg(ink::well)
                 .border_1()
-                .border_color(ink::line())
+                .border_color(ink::line)
                 .child(small(move || {
                     store.desktop.drafts.with(|m| {
                         m.get(&target(store, id))
@@ -655,7 +657,7 @@ fn tile(store: Store, id: Id) -> View {
                 ink::line()
             }
         })
-        .bg(ink::card())
+        .bg(ink::card)
         .child(tag(store, id))
         .child(divider_h())
         .child(
@@ -846,7 +848,7 @@ pub(crate) fn render(store: Store) -> View {
         .flex_shrink_0()
         .px(px(12.))
         .gap(px(14.))
-        .bg(ink::window())
+        .bg(ink::window)
         .child(
             row()
                 .cursor_pointer()
@@ -881,9 +883,9 @@ pub(crate) fn render(store: Store) -> View {
                         .w(px(17.))
                         .h(px(12.))
                         .border_1()
-                        .border_color(ink::text()),
+                        .border_color(ink::text),
                 )
-                .child(view().w(px(10.)).h(px(1.)).bg(ink::text())),
+                .child(view().w(px(10.)).h(px(1.)).bg(ink::text)),
         );
     column()
         .flex_1()
@@ -941,9 +943,9 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
                         .gap(px(2.))
                         .flex_1()
                         .max_w(px(64.))
-                        .child(view().h(px(2.)).bg(ink::line_strong()))
-                        .child(view().h(px(2.)).mr(px(10.)).bg(ink::line_strong()))
-                        .child(view().h(px(2.)).mr(px(22.)).bg(ink::line())),
+                        .child(view().h(px(2.)).bg(ink::line_strong))
+                        .child(view().h(px(2.)).mr(px(10.)).bg(ink::line_strong))
+                        .child(view().h(px(2.)).mr(px(22.)).bg(ink::line)),
                 ),
         )
         .child(

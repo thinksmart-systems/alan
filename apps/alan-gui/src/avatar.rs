@@ -57,7 +57,7 @@ pub fn agent_avatar(
                 .h(px(dot))
                 .rounded(px(dot / 2.0))
                 .border_2()
-                .border_color(ink::window())
+                .border_color(ink::window)
                 .bg(move || status_led(&state())),
         )
 }

@@ -340,8 +340,8 @@ pub fn render(store: Store) -> View {
             let turns = preview.map(|p| p.turns).unwrap_or(0);
             card()
                     .p(px(12.0))
-                    .border_color(ink::accent_border())
-                    .bg(ink::accent_wash())
+                    .border_color(ink::accent_border)
+                    .bg(ink::accent_wash)
                     .child(
                         row()
                             .gap(px(12.0))
@@ -512,7 +512,7 @@ fn frame_row(
         .gap(px(8.0))
         .px(px(8.0))
         .py(px(7.0))
-        .rounded(px(6.0))
+        .rounded(px(crate::components::R_MD))
         .border_1()
         .border_color(move || {
             if is_selected_frame() || is_selected_cp() {
@@ -551,14 +551,14 @@ fn frame_row(
             text(format!("#{:03}", frame.index))
                 .font_family(MONO)
                 .text_size(px(11.0))
-                .text_color(ink::muted()),
+                .text_color(ink::muted),
         )
         .child(
             view()
                 .px(px(6.0))
                 .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(ink::well())
+                .rounded(px(crate::components::R_MD))
+                .bg(ink::well)
                 .child(
                     text(frame.kind.tag())
                         .font_family(MONO)
@@ -583,7 +583,7 @@ fn frame_row(
                         .font_family(MONO)
                         .tabular_nums()
                         .text_size(px(ts::CAPTION))
-                        .text_color(ink::accent()),
+                        .text_color(ink::accent),
                 )
                 .child(button_sized(
                     "Rollback…",
@@ -602,7 +602,7 @@ fn frame_row(
                 text("current")
                     .font_family(MONO)
                     .text_size(px(ts::CAPTION))
-                    .text_color(ink::run()),
+                    .text_color(ink::run),
             );
         }
     }
@@ -625,10 +625,10 @@ fn frame_row(
                 .mb(px(10.0))
                 .p(px(10.0))
                 .gap(px(8.0))
-                .rounded(px(8.0))
+                .rounded(px(crate::components::R_MD))
                 .border_1()
-                .border_color(ink::line())
-                .bg(ink::well())
+                .border_color(ink::line)
+                .bg(ink::well)
                 .child(mono(payload.clone()));
 
             if frame.is_command {

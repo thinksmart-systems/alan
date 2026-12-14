@@ -36,7 +36,7 @@ fn workstream_form_off_page() -> Vec<OffPageDescriptor> {
             .items(vec![
                 AgentItem::new("read-only", "Read-Only"),
                 AgentItem::new("shared-queue", "Shared"),
-                AgentItem::new("worktree", "Isolated (CoW)"),
+                AgentItem::new("worktree", "Isolated"),
             ])
             .actions(["setValue"]),
         OffPageDescriptor::new("button")
@@ -146,7 +146,7 @@ pub(crate) fn register_controls(store: Store) {
                     vec![
                         AgentItem::new("read-only", "Read-Only"),
                         AgentItem::new("shared-queue", "Shared"),
-                        AgentItem::new("worktree", "Isolated (CoW)"),
+                        AgentItem::new("worktree", "Isolated"),
                     ],
                     move || {
                         Some(
@@ -267,7 +267,7 @@ fn form_input(
         .auto_focus(auto_focus)
         .w_full()
         .text_size(px(ts::SMALL))
-        .text_color(ink::text())
+        .text_color(ink::text)
         .placeholder(placeholder)
         .placeholder_color(ink::faint())
         .caret_color(ink::accent())
@@ -289,8 +289,8 @@ fn form_input(
         .px(px(8.0))
         .rounded(px(R_SM))
         .border_1()
-        .border_color(ink::line_strong())
-        .bg(ink::card())
+        .border_color(ink::line_strong)
+        .bg(ink::card)
         .flex()
         .items_center()
         .child(inp)
@@ -328,7 +328,7 @@ pub(crate) fn render(store: Store) -> View {
     let mut isolation_bar = segmented_bar()
         .child(iso_option("Read-only", "read-only"))
         .child(iso_option("Shared", "shared-queue"))
-        .child(iso_option("CoW", "worktree"));
+        .child(iso_option("Isolated", "worktree"));
     if let Some(iso) = &ws_iso_parts {
         isolation_bar = iso.bind_group(isolation_bar);
     }
@@ -343,8 +343,8 @@ pub(crate) fn render(store: Store) -> View {
         .w(px(400.))
         .p(px(16.))
         .gap(px(8.0))
-        .rounded(px(R_SM + 2.0))
-        .bg(ink::card())
+        .rounded(px(crate::components::R_MD))
+        .bg(ink::card)
         .child(title(move || {
             store
                 .focused_project()

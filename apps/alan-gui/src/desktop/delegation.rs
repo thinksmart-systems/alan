@@ -178,7 +178,7 @@ pub(crate) fn render(store: Store) -> View {
         ))
         .child(when(
             move || !error.get().is_empty(),
-            move || small(move || error.get()).text_color(ink::danger()),
+            move || small(move || error.get()).text_color(ink::danger),
         ))
         .child(
             row()
@@ -200,7 +200,7 @@ fn field(
     view()
         .p(px(10.))
         .border_1()
-        .border_color(ink::line_strong())
+        .border_color(ink::line_strong)
         .child(
             {
                 let field = input().multiline(multi);
@@ -227,9 +227,9 @@ fn panel(label: &'static str, form: View, close: impl Fn() + Copy + 'static) -> 
         .w(px(454.))
         .gap(px(0.))
         .border_1()
-        .border_color(ink::muted())
+        .border_color(ink::muted)
         .shadow(floating())
-        .bg(ink::card())
+        .bg(ink::card)
         .child(
             row()
                 .h(px(35.))

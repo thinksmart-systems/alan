@@ -163,7 +163,7 @@ pub(super) fn render(store: Store, id: Id, env: Environment) -> View {
                         view()
                             .p(px(10.))
                             .border_1()
-                            .border_color(ink::line_strong())
+                            .border_color(ink::line_strong)
                             .child(
                                 input()
                                     .multiline(true)

@@ -213,7 +213,7 @@ fn empty_changes_card(store: Store) -> View {
         .child(
             row()
                 .gap(px(8.0))
-                .child(view().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(ink::run()))
+                .child(view().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(ink::run))
                 .child(body("No branch diff to display").font_weight(FontWeight::SEMIBOLD)),
         )
         .child(small(
@@ -232,7 +232,7 @@ fn pill(label: String, fg: Hsla, bg: Hsla, border: Hsla) -> View {
     view()
         .px(px(6.0))
         .py(px(2.0))
-        .rounded(px(4.0))
+        .rounded(px(crate::components::R_MD))
         .border_1()
         .border_color(border)
         .bg(bg)
@@ -309,7 +309,7 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
             meta = meta.child(body(summary));
         }
         if let Some(diff_summary) = branch.diff_summary.clone() {
-            meta = meta.child(mono(diff_summary).text_color(ink::muted()));
+            meta = meta.child(mono(diff_summary).text_color(ink::muted));
         }
         if let Some(checks) = branch.checks_summary.clone() {
             let (label, fg, bg, border) = if is_passing_branch_check(&checks) {
@@ -382,10 +382,10 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
             view()
                 .w_full()
                 .p(px(10.0))
-                .rounded(px(6.0))
+                .rounded(px(crate::components::R_MD))
                 .border_1()
-                .border_color(ink::line())
-                .bg(ink::well())
+                .border_color(ink::line)
+                .bg(ink::well)
                 .child(diff_col),
         );
     }
@@ -407,7 +407,7 @@ fn changed_file_row(store: Store, file: ChangedFile) -> View {
         .gap(px(8.0))
         .px(px(6.0))
         .py(px(3.0))
-        .rounded(px(4.0))
+        .rounded(px(crate::components::R_MD))
         .border_1()
         .border_color(move || {
             if diff_file_matches(store.viewport_diff_file.get().as_deref(), &match_path) {

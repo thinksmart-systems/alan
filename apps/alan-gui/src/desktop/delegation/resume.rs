@@ -106,7 +106,7 @@ pub(super) fn render(store: Store, item: Choice) -> View {
         .child(small(if fork {"Starts independent read-only work with the last result as context. Approvals stay with the original."} else {"Starts a read-only Agent from the selected checkpoint."}))
         .child(when(
             move || !error.get().is_empty(),
-            move || small(move || error.get()).text_color(ink::danger()),
+            move || small(move || error.get()).text_color(ink::danger),
         ))
         .child(
             row()
