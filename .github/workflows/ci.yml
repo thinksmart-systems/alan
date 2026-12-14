@@ -69,12 +69,11 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     name: Repository checks
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.gui == 'true'
     needs: [changes]
     runs-on: ubuntu-latest
     steps:
-      - if: needs.changes.outputs.rust == 'true'
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -122,8 +121,13 @@ jobs:
           ALAN_QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
 
       - if: needs.changes.outputs.rust != 'true'
-        name: Skip Rust quality gate on non-Rust PR
-        run: echo "No Rust/script changes; skipping Repository Quality Gate."
+        name: Check source sizes for standalone GUI changes
+        env:
+          ALAN_QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ripgrep
+          ./scripts/check-rust-source-size.sh
 
   rust-quality-macos:
     env: *check-env
@@ -430,5 +434,7 @@ jobs:
           jq -e '
             .changes.result == "success" and
             ((.changes.outputs.rust == "true" and .quality.result == "success" and .build.result == "success") or
-             (.changes.outputs.rust == "false" and .quality.result == "skipped" and .build.result == "skipped"))
+             (.changes.outputs.rust == "false" and .build.result == "skipped" and
+              ((.changes.outputs.gui == "true" and .quality.result == "success") or
+               (.changes.outputs.gui == "false" and .quality.result == "skipped"))))
           ' <<< "$RESULTS"
