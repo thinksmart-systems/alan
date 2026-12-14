@@ -1,5 +1,6 @@
 //! Render the `alan about` ANSI card (Klein Blue Braille mascot + ADR-0061 namespace overview).
 
+#[cfg(feature = "tui")]
 use alan_tui::theme::{Theme, ThemeMode};
 
 const ASCII_RABBIT: &str = "\
@@ -9,6 +10,7 @@ const ASCII_RABBIT: &str = "\
  (__)__) ==o===o==";
 
 /// Braille mascot from `website/worker/index.js`, parameterized for color mode downgrade.
+#[cfg(feature = "tui")]
 const BRAILLE_MASCOT_TEMPLATE: &str = "                   {S}⡜{X}{W}⠉{X}{S}⢣{X}         {W}⢀{X}{S}⠤⢒⣉⢢{X}
                   {S}⢰⢷⣂⣄⢣{X}      {W}⢀{X}{S}⢔⢁⣾{X}{W}⣿⣿{X}{S}⡇⡇{X}
                   {S}⠈⡎{X}{W}⣿⣿⣷{X}{S}⢣{X}    {S}⣠⣻⢃⣾{X}{W}⣿⣿⣿{X}{S}⢠⠇{X}
@@ -34,27 +36,35 @@ const BRAILLE_MASCOT_TEMPLATE: &str = "                   {S}⡜{X}{W}⠉{X}{S}�
 
 /// Render the `alan about` card into a `String` based on environment color settings.
 pub fn format_about_card() -> String {
-    let dumb_env = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
-        || std::env::var("TERM")
-            .ok()
-            .is_some_and(|t| t.eq_ignore_ascii_case("dumb"))
-        || std::env::var("ALAN_THEME")
-            .ok()
-            .is_some_and(|t| t.eq_ignore_ascii_case("dumb"));
-    let theme = if dumb_env {
-        Theme::dumb()
-    } else {
-        let parsed = Theme::from_env();
-        if parsed.is_dumb {
+    #[cfg(not(feature = "tui"))]
+    {
+        render_plain_about()
+    }
+    #[cfg(feature = "tui")]
+    {
+        let dumb_env = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+            || std::env::var("TERM")
+                .ok()
+                .is_some_and(|t| t.eq_ignore_ascii_case("dumb"))
+            || std::env::var("ALAN_THEME")
+                .ok()
+                .is_some_and(|t| t.eq_ignore_ascii_case("dumb"));
+        let theme = if dumb_env {
             Theme::dumb()
         } else {
-            parsed
-        }
-    };
-    render_about_for_theme(theme)
+            let parsed = Theme::from_env();
+            if parsed.is_dumb {
+                Theme::dumb()
+            } else {
+                parsed
+            }
+        };
+        render_about_for_theme(theme)
+    }
 }
 
 /// Render `alan about` for an explicit [`Theme`], used by both runtime and tests.
+#[cfg(feature = "tui")]
 pub fn render_about_for_theme(theme: Theme) -> String {
     if theme.is_dumb {
         return render_plain_about();

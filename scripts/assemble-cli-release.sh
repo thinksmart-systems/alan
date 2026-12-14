@@ -14,6 +14,7 @@ Usage: scripts/assemble-cli-release.sh [options]
 Options:
   --target <triple>          Target triple (env: ALAN_TARGET)
   --version <version>        Release version string (env: ALAN_RELEASE_VERSION)
+  --variant <cli|host>       Release variant: `cli` (default) or trimmed `host` bundle (env: ALAN_RELEASE_VARIANT)
   --out-dir <dir>            Output directory (env: ALAN_RELEASE_OUT_DIR)
   --binary <path>            Prebuilt alan executable to package (env: ALAN_RELEASE_BINARY)
   --sign-identity <id>       macOS signing identity for *-apple-darwin (env: ALAN_SIGN_IDENTITY)
@@ -51,6 +52,7 @@ fi
 TARGET_DIR="$(alan_cli_target_dir "$PROJECT_ROOT")"
 TARGET="${ALAN_TARGET:-}"
 VERSION="${ALAN_RELEASE_VERSION:-}"
+VARIANT="${ALAN_RELEASE_VARIANT:-cli}"
 OUT_DIR="${ALAN_RELEASE_OUT_DIR:-$PROJECT_ROOT/target/distributions}"
 RELEASE_BINARY="${ALAN_RELEASE_BINARY:-}"
 SIGN_IDENTITY="${ALAN_SIGN_IDENTITY:-}"
@@ -77,6 +79,11 @@ while [[ $# -gt 0 ]]; do
         --version)
             [[ $# -ge 2 ]] || fail "--version requires a value"
             VERSION="$2"
+            shift 2
+            ;;
+        --variant)
+            [[ $# -ge 2 ]] || fail "--variant requires a value"
+            VARIANT="$2"
             shift 2
             ;;
         --out-dir)
@@ -151,12 +158,31 @@ done
 [[ -n "$VERSION" ]] || VERSION="$(git describe --tags --always --dirty)"
 [[ -n "$TARGET" ]] || fail "could not resolve Rust target"
 [[ -n "$VERSION" ]] || fail "could not resolve release version"
+case "$VARIANT" in
+    cli)
+        product_name="alan-cli"
+        archive_prefix="alan"
+        proof_prefix="signing-proof"
+        notary_prefix="notary"
+        cargo_extra_args=()
+        ;;
+    host)
+        product_name="alan-host"
+        archive_prefix="alan-host"
+        proof_prefix="signing-proof-host"
+        notary_prefix="notary-host"
+        cargo_extra_args=(--no-default-features)
+        ;;
+    *)
+        fail "invalid --variant '$VARIANT' (expected 'cli' or 'host')"
+        ;;
+esac
 mkdir -p "$OUT_DIR"
 
 if [[ -n "$RELEASE_BINARY" ]]; then
     CLI_SOURCE="$RELEASE_BINARY"
 else
-    CLI_SOURCE="$(alan_build_cli "$PROJECT_ROOT" "$TARGET_DIR" --release --target "$TARGET")"
+    CLI_SOURCE="$(alan_build_cli "$PROJECT_ROOT" "$TARGET_DIR" --release ${cargo_extra_args[@]+"${cargo_extra_args[@]}"} --target "$TARGET")"
 fi
 [[ -x "$CLI_SOURCE" ]] || fail "missing release binary: $CLI_SOURCE"
 
@@ -187,21 +213,21 @@ if [[ "$TARGET" == *-apple-darwin && -n "$SIGN_IDENTITY" ]]; then
         else
             sign_args+=(--notary-key "$NOTARY_KEY" --notary-key-id "$NOTARY_KEY_ID" --notary-issuer "$NOTARY_ISSUER")
         fi
-        sign_args+=(--notary-json-out "${NOTARY_JSON_OUT:-$OUT_DIR/notary-$TARGET.json}")
+        sign_args+=(--notary-json-out "${NOTARY_JSON_OUT:-$OUT_DIR/$notary_prefix-$TARGET.json}")
     else
         [[ "$REQUIRE_NOTARIZE" != "1" ]] || fail "notarization required for $TARGET, but no notary credentials were provided"
         sign_args+=(--skip-notarize)
     fi
 
-    sign_args+=(--proof-out "${PROOF_OUT:-$OUT_DIR/signing-proof-$TARGET.txt}")
+    sign_args+=(--proof-out "${PROOF_OUT:-$OUT_DIR/$proof_prefix-$TARGET.txt}")
     bash "$sign_script" "${sign_args[@]}"
 fi
 
 manifest="$stage/manifest.json"
-printf '{\n  "product": "alan-cli",\n  "version": "%s",\n  "target": "%s",\n  "binaries": ["alan"]\n}\n' \
-    "$VERSION" "$TARGET" >"$manifest"
+printf '{\n  "product": "%s",\n  "version": "%s",\n  "target": "%s",\n  "binaries": ["alan"]\n}\n' \
+    "$product_name" "$VERSION" "$TARGET" >"$manifest"
 
-archive_name="alan-$VERSION-$TARGET.tar.gz"
+archive_name="$archive_prefix-$VERSION-$TARGET.tar.gz"
 archive="$OUT_DIR/$archive_name"
 COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" .
 if command -v shasum >/dev/null 2>&1; then

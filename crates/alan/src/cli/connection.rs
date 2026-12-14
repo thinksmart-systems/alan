@@ -340,15 +340,30 @@ pub(super) fn suggested_profile_id(
 pub(super) fn prompt_secret_line(profile_id: &str) -> Result<String> {
     print!("Secret for {}: ", display_identifier(profile_id));
     io::stdout().flush()?;
-    let echo_guard = alan_tui::terminal::StdinEchoGuard::disable_if_tty()
-        .map_err(|err| anyhow::anyhow!("disable terminal echo for secret entry: {err}"))?;
-    let mut value = String::new();
-    let read_res = io::stdin().read_line(&mut value);
-    let was_tty = echo_guard.is_some();
-    drop(echo_guard);
-    if was_tty {
-        println!();
-    }
+    #[cfg(feature = "tui")]
+    let (read_res, value) = {
+        let echo_guard = alan_tui::terminal::StdinEchoGuard::disable_if_tty()
+            .map_err(|err| anyhow::anyhow!("disable terminal echo for secret entry: {err}"))?;
+        let mut value = String::new();
+        let read_res = io::stdin().read_line(&mut value);
+        let was_tty = echo_guard.is_some();
+        drop(echo_guard);
+        if was_tty {
+            println!();
+        }
+        (read_res, value)
+    };
+    #[cfg(not(feature = "tui"))]
+    let (read_res, value) = {
+        use std::io::IsTerminal;
+        anyhow::ensure!(
+            !io::stdin().is_terminal(),
+            "interactive secret prompt requires the full `alan` CLI (or pipe secret via stdin)"
+        );
+        let mut value = String::new();
+        let read_res = io::stdin().read_line(&mut value);
+        (read_res, value)
+    };
     read_res?;
     let value = value.trim().to_string();
     anyhow::ensure!(!value.is_empty(), "Secret must not be empty");

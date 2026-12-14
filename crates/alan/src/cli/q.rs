@@ -138,17 +138,25 @@ fn validate_credential_id(credential_id: &str) -> Result<String> {
 }
 
 fn read_secret_input(credential_id: &str) -> Result<String> {
-    use std::io::{IsTerminal, Read, Write};
+    use std::io::{IsTerminal, Read};
 
     let mut value = String::new();
     if std::io::stdin().is_terminal() {
-        print!("Secret for {credential_id}: ");
-        std::io::stdout().flush()?;
-        let _echo = alan_tui::terminal::StdinEchoGuard::disable_if_tty()
-            .map_err(|err| anyhow::anyhow!("disable terminal echo for secret entry: {err}"))?;
-        let read_res = std::io::stdin().read_line(&mut value);
-        println!();
-        read_res?;
+        #[cfg(not(feature = "tui"))]
+        anyhow::bail!(
+            "interactive secret prompt requires the full `alan` CLI (or pipe secret via stdin)"
+        );
+        #[cfg(feature = "tui")]
+        {
+            use std::io::Write;
+            print!("Secret for {credential_id}: ");
+            std::io::stdout().flush()?;
+            let _echo = alan_tui::terminal::StdinEchoGuard::disable_if_tty()
+                .map_err(|err| anyhow::anyhow!("disable terminal echo for secret entry: {err}"))?;
+            let read_res = std::io::stdin().read_line(&mut value);
+            println!();
+            read_res?;
+        }
     } else {
         std::io::stdin().read_to_string(&mut value)?;
     }

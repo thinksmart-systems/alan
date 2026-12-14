@@ -105,8 +105,22 @@ async fn validate_pair(system: &Path, host: &Path, ignored: &[&str]) -> Result<(
                     serde_json::from_str::<String>(line).context("invalid shell history record")?;
                 }
                 2 => {
+                    #[cfg(feature = "tui")]
                     serde_json::from_str::<alan_tui::composer::HistoryEntry>(line)
                         .context("invalid shell history record")?;
+                    #[cfg(not(feature = "tui"))]
+                    {
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct HistoryEntryV2 {
+                            #[serde(rename = "body")]
+                            _body: String,
+                            #[serde(rename = "intent")]
+                            _intent: alan_agent_protocol::InputIntent,
+                        }
+                        serde_json::from_str::<HistoryEntryV2>(line)
+                            .context("invalid shell history record")?;
+                    }
                 }
                 _ => {}
             }
