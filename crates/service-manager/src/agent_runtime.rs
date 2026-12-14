@@ -302,28 +302,25 @@ impl AgentRuntimeService {
         let mut remaining: std::collections::BTreeSet<&str> =
             policy.allowed_mounts.iter().map(String::as_str).collect();
         for (path, access) in invocation.namespace.describe() {
-            if path != "/mnt" && !path.starts_with("/mnt/") {
+            let ro = access == Access::ReadOnly;
+            let mem = path == "/mnt/mem" && request.spawn.has_handle(SpawnHandle::Memory);
+            if (path != "/mnt" && !path.starts_with("/mnt/"))
+                || matches!(
+                    path.as_str(),
+                    "/mnt/host-mount"
+                        | "/mnt/llm"
+                        | "/mnt/llm/default"
+                        | "/mnt/llm/system1"
+                        | "/mnt/llm/system2"
+                )
+                || (ro && (path == "/mnt/route" || mem))
+            {
                 continue;
             }
-            match path.as_str() {
-                "/mnt/route" if access == Access::ReadOnly => continue,
-                "/mnt/host-mount" | "/mnt/llm" | "/mnt/llm/default" | "/mnt/llm/system1"
-                | "/mnt/llm/system2" => continue,
-                "/mnt/mem"
-                    if request.spawn.has_handle(SpawnHandle::Memory)
-                        && access == Access::ReadOnly =>
-                {
-                    continue;
-                }
-                _ => {}
-            }
+            ensure!(remaining.remove(path.as_str()), "child mount not allowed");
             ensure!(
-                remaining.remove(path.as_str()),
-                "child received a service outside its allowlist"
-            );
-            ensure!(
-                !policy.read_only || access == Access::ReadOnly,
-                "read-only child received a writable service"
+                !policy.read_only || ro,
+                "read-only child got writable mount"
             );
             let mounts = invocation.namespace.union_at(&path);
             let owned = matches!(mounts.as_slice(), [one] if if path.starts_with("/mnt/mcp/") {
@@ -333,16 +330,16 @@ impl AgentRuntimeService {
             });
             ensure!(owned, "service binding unavailable for delegation");
         }
-        ensure!(remaining.is_empty(), "requested service mount missing from child namespace");
+        ensure!(remaining.is_empty(), "requested mount missing from child");
         let mut template = child_template(&parent, invocation, &request)?;
-        let namespace = crate::mcpfs::binding::delegated(
+        let ns = crate::mcpfs::binding::delegated(
             &mut template.launch_context,
             &invocation.namespace,
             &policy.allowed_mounts,
         )?;
         Ok(AgentLaunch {
             template,
-            namespace: LiveNamespace::new(namespace),
+            namespace: LiveNamespace::new(ns),
             request: Some(request),
             ready: None,
             stop: None,
