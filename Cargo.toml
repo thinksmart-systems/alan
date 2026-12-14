@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ap",
+    "crates/app-sdk",
     "crates/agentfs",
     "crates/auth",
     "crates/kernel",
@@ -125,6 +126,7 @@ include_dir = "0.7"
 regex = "1"
 
 # Internal crates
+alan-app-sdk = { path = "crates/app-sdk" }
 alan-auth = { path = "crates/auth" }
 alan-agent-protocol = { path = "crates/agent-protocol" }
 alan-llm = { path = "crates/llm", default-features = false }

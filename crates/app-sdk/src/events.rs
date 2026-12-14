@@ -1,0 +1,507 @@
+//! Streaming event decoder over AgentFS `aP` files (`io/output`,
+//! `actions/events`, `requests/events`, `machine/ui/events`).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use anyhow::{Result, bail};
+use serde::Deserialize;
+
+use crate::ap_client::{ApClient, ApTail};
+
+/// Structured runtime events streamed from an Agent Process over `aP`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppEvent {
+    /// Assistant output text chunk (`is_final: false`), followed by a terminal
+    /// `is_final: true` marker once a turn completes.
+    TextDelta {
+        submission_id: Option<String>,
+        chunk: String,
+        is_final: bool,
+    },
+    /// Incremental assistant reasoning chunk.
+    ThinkingDelta {
+        submission_id: Option<String>,
+        chunk: String,
+        is_final: bool,
+    },
+    /// A tool execution action started under `actions/<id>`.
+    ToolStarted {
+        call_id: String,
+        name: String,
+        title: String,
+    },
+    /// Live preview update for a running tool action.
+    ToolProgress { call_id: String, preview: String },
+    /// Terminal state for a tool action (`completed`, `failed`, `rejected`, etc.).
+    ToolFinished {
+        call_id: String,
+        name: String,
+        status: String,
+        preview: Option<String>,
+    },
+    /// A pending yield request under `requests/<request_id>`.
+    PendingRequest {
+        request_id: String,
+        kind: String,
+        title: Option<String>,
+        prompt: String,
+        options: Vec<String>,
+        default_option: Option<String>,
+        capability: Option<String>,
+        reason: Option<String>,
+    },
+    /// A tracked request under `requests/<request_id>` reached a terminal status.
+    YieldResolved { request_id: String, status: String },
+    /// Engine error notification.
+    Error { message: String, recoverable: bool },
+    /// End of one submission (`completed`, `failed`, `cancelled`).
+    TurnFinished {
+        submission_id: String,
+        status: String,
+        error: Option<String>,
+    },
+    /// Engine settled into quiescent `Idle` state with no queued or blocking work.
+    AgentSettled {
+        quiesced: bool,
+        active_children: usize,
+        pending_requests: usize,
+    },
+    /// Correlated result for a `ctl-v1` command written to `machine/ctl`.
+    ControlResult {
+        id: String,
+        command: String,
+        ok: bool,
+        detail: Option<String>,
+    },
+}
+
+#[derive(Debug, Default)]
+struct ActionTrack {
+    name: String,
+    started: bool,
+    finished: bool,
+    last_preview: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireUiEvent {
+    InputCompleted {
+        submission_ids: Vec<String>,
+        status: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    Thinking {
+        snapshot: WireThinkingSnapshot,
+    },
+    Error {
+        message: String,
+        recoverable: bool,
+    },
+    AgentSettled {
+        quiesced: bool,
+        #[serde(default)]
+        active_children: usize,
+        #[serde(default)]
+        pending_requests: usize,
+    },
+    ControlResult {
+        id: String,
+        command: String,
+        ok: bool,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireThinkingSnapshot {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    text: String,
+}
+
+/// Live decoder over an Agent Process's `aP` event streams.
+pub struct AppEventStream {
+    client: ApClient,
+    agent_path: String,
+    output: ApTail,
+    actions: ApTail,
+    requests: ApTail,
+    ui_events: ApTail,
+    output_utf8_carry: Vec<u8>,
+    action_buf: Vec<u8>,
+    request_buf: Vec<u8>,
+    ui_buf: Vec<u8>,
+    queued: VecDeque<AppEvent>,
+    current_submission_id: Option<String>,
+    active_thinking: String,
+    thinking_open: bool,
+    actions_state: HashMap<String, ActionTrack>,
+    emitted_requests: HashSet<String>,
+    resolved_requests: HashSet<String>,
+}
+
+impl AppEventStream {
+    /// Open a streaming event decoder targeting `agent_path` (e.g. `/agent/root`).
+    pub async fn open(client: ApClient, agent_path: impl Into<String>) -> Result<Self> {
+        let agent_path = agent_path.into();
+        let output = client.tail(&format!("{agent_path}/io/output")).await?;
+        let actions = client.tail(&format!("{agent_path}/actions/events")).await?;
+        let requests = client
+            .tail(&format!("{agent_path}/requests/events"))
+            .await?;
+        let ui_events = client
+            .tail(&format!("{agent_path}/machine/ui/events"))
+            .await?;
+        Ok(Self {
+            client,
+            agent_path,
+            output,
+            actions,
+            requests,
+            ui_events,
+            output_utf8_carry: Vec::new(),
+            action_buf: Vec::new(),
+            request_buf: Vec::new(),
+            ui_buf: Vec::new(),
+            queued: VecDeque::new(),
+            current_submission_id: None,
+            active_thinking: String::new(),
+            thinking_open: false,
+            actions_state: HashMap::new(),
+            emitted_requests: HashSet::new(),
+            resolved_requests: HashSet::new(),
+        })
+    }
+
+    /// Read the next [`AppEvent`] in causal order.
+    pub async fn next_event(&mut self) -> Result<AppEvent> {
+        loop {
+            if let Some(event) = self.queued.pop_front() {
+                return Ok(event);
+            }
+            self.process_buffered().await?;
+            if let Some(event) = self.queued.pop_front() {
+                return Ok(event);
+            }
+            tokio::select! {
+                chunk = self.output.read(4096) => {
+                    let bytes = chunk?;
+                    if !bytes.is_empty() {
+                        self.push_output_chunk(&bytes);
+                    } else {
+                        let ui = self.ui_events.read(1).await?;
+                        if ui.is_empty() {
+                            bail!("app event stream closed");
+                        }
+                        self.ui_buf.extend_from_slice(&ui);
+                    }
+                }
+                chunk = self.actions.read(4096) => {
+                    self.action_buf.extend(chunk?);
+                }
+                chunk = self.requests.read(4096) => {
+                    self.request_buf.extend(chunk?);
+                }
+                chunk = self.ui_events.read(4096) => {
+                    self.ui_buf.extend(chunk?);
+                }
+            }
+        }
+    }
+
+    fn push_output_chunk(&mut self, bytes: &[u8]) {
+        self.output_utf8_carry.extend_from_slice(bytes);
+        let valid_len = match std::str::from_utf8(&self.output_utf8_carry) {
+            Ok(_) => self.output_utf8_carry.len(),
+            Err(err) => err.valid_up_to(),
+        };
+        if valid_len > 0 {
+            let text = String::from_utf8(self.output_utf8_carry[..valid_len].to_vec())
+                .expect("validated UTF-8 prefix");
+            self.output_utf8_carry.drain(..valid_len);
+            if !text.is_empty() {
+                self.queued.push_back(AppEvent::TextDelta {
+                    submission_id: self.current_submission_id.clone(),
+                    chunk: text,
+                    is_final: false,
+                });
+            }
+        }
+    }
+
+    async fn process_buffered(&mut self) -> Result<()> {
+        while let Some(line) = next_line(&mut self.action_buf) {
+            self.handle_action_event(&line).await;
+        }
+        while let Some(line) = next_line(&mut self.request_buf) {
+            self.handle_request_event(&line).await;
+        }
+        while let Some(line) = next_line(&mut self.ui_buf) {
+            self.handle_ui_event(&line);
+        }
+        Ok(())
+    }
+
+    async fn handle_action_event(&mut self, raw_line: &str) {
+        let Some(call_id) = raw_line.split_whitespace().next() else {
+            return;
+        };
+        let call_id = call_id.trim();
+        if call_id.is_empty() {
+            return;
+        }
+        let base = format!("{}/actions/{call_id}", self.agent_path);
+        let name = self
+            .read_trimmed(&format!("{base}/name"))
+            .await
+            .unwrap_or_default();
+        let title = self
+            .read_trimmed(&format!("{base}/title"))
+            .await
+            .unwrap_or_else(|| name.clone());
+        let status = self
+            .read_trimmed(&format!("{base}/status"))
+            .await
+            .unwrap_or_default();
+        let preview = self.read_trimmed(&format!("{base}/preview")).await;
+
+        let entry = self.actions_state.entry(call_id.to_string()).or_default();
+        if !name.is_empty() {
+            entry.name = name;
+        }
+        if !entry.started {
+            entry.started = true;
+            self.queued.push_back(AppEvent::ToolStarted {
+                call_id: call_id.to_string(),
+                name: entry.name.clone(),
+                title,
+            });
+        }
+        if let Some(p) = preview.as_ref()
+            && entry.last_preview.as_deref() != Some(p.as_str())
+        {
+            entry.last_preview = Some(p.clone());
+            if !is_terminal_action_status(&status) {
+                self.queued.push_back(AppEvent::ToolProgress {
+                    call_id: call_id.to_string(),
+                    preview: p.clone(),
+                });
+            }
+        }
+        if is_terminal_action_status(&status) && !entry.finished {
+            entry.finished = true;
+            self.queued.push_back(AppEvent::ToolFinished {
+                call_id: call_id.to_string(),
+                name: entry.name.clone(),
+                status,
+                preview,
+            });
+        }
+    }
+
+    async fn handle_request_event(&mut self, raw_line: &str) {
+        let Some(request_id) = raw_line.split_whitespace().next() else {
+            return;
+        };
+        let request_id = request_id.trim();
+        if request_id.is_empty() {
+            return;
+        }
+        let base = format!("{}/requests/{request_id}", self.agent_path);
+        let status = self
+            .read_trimmed(&format!("{base}/status"))
+            .await
+            .unwrap_or_default();
+
+        if is_terminal_request_status(&status) {
+            if self.resolved_requests.insert(request_id.to_string()) {
+                self.queued.push_back(AppEvent::YieldResolved {
+                    request_id: request_id.to_string(),
+                    status,
+                });
+            }
+            return;
+        }
+
+        if !self.emitted_requests.insert(request_id.to_string()) {
+            return;
+        }
+        let kind = self
+            .read_trimmed(&format!("{base}/kind"))
+            .await
+            .unwrap_or_else(|| "unknown".to_string());
+        let title = self.read_trimmed(&format!("{base}/title")).await;
+        let prompt = self
+            .read_trimmed(&format!("{base}/prompt"))
+            .await
+            .unwrap_or_default();
+        let options = self
+            .read_trimmed(&format!("{base}/options"))
+            .await
+            .map(|raw| {
+                serde_json::from_str::<Vec<String>>(&raw).unwrap_or_else(|_| {
+                    raw.lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        let default_option = self.read_trimmed(&format!("{base}/default_option")).await;
+        let capability = self.read_trimmed(&format!("{base}/capability")).await;
+        let reason = self.read_trimmed(&format!("{base}/reason")).await;
+
+        self.queued.push_back(AppEvent::PendingRequest {
+            request_id: request_id.to_string(),
+            kind,
+            title,
+            prompt,
+            options,
+            default_option,
+            capability,
+            reason,
+        });
+    }
+
+    fn handle_ui_event(&mut self, raw_line: &str) {
+        let Ok(event) = serde_json::from_str::<WireUiEvent>(raw_line) else {
+            return;
+        };
+        match event {
+            WireUiEvent::Thinking { snapshot } => {
+                let is_idle = snapshot.state == "idle" || snapshot.state == "complete";
+                if let Some(delta) = snapshot.text.strip_prefix(&self.active_thinking) {
+                    if !delta.is_empty() {
+                        let chunk = delta.to_string();
+                        self.thinking_open = true;
+                        self.active_thinking = snapshot.text;
+                        self.queued.push_back(AppEvent::ThinkingDelta {
+                            submission_id: self.current_submission_id.clone(),
+                            chunk,
+                            is_final: false,
+                        });
+                    }
+                } else if !snapshot.text.is_empty() {
+                    self.thinking_open = true;
+                    self.active_thinking = snapshot.text.clone();
+                    self.queued.push_back(AppEvent::ThinkingDelta {
+                        submission_id: self.current_submission_id.clone(),
+                        chunk: snapshot.text,
+                        is_final: false,
+                    });
+                }
+                if is_idle && self.thinking_open {
+                    self.thinking_open = false;
+                    self.active_thinking.clear();
+                    self.queued.push_back(AppEvent::ThinkingDelta {
+                        submission_id: self.current_submission_id.clone(),
+                        chunk: String::new(),
+                        is_final: true,
+                    });
+                }
+            }
+            WireUiEvent::Error {
+                message,
+                recoverable,
+            } => {
+                self.queued.push_back(AppEvent::Error {
+                    message,
+                    recoverable,
+                });
+            }
+            WireUiEvent::InputCompleted {
+                submission_ids,
+                status,
+                error,
+            } => {
+                if self.thinking_open {
+                    self.thinking_open = false;
+                    self.active_thinking.clear();
+                    self.queued.push_back(AppEvent::ThinkingDelta {
+                        submission_id: self.current_submission_id.clone(),
+                        chunk: String::new(),
+                        is_final: true,
+                    });
+                }
+                for submission_id in submission_ids {
+                    self.current_submission_id = Some(submission_id.clone());
+                    self.queued.push_back(AppEvent::TextDelta {
+                        submission_id: Some(submission_id.clone()),
+                        chunk: String::new(),
+                        is_final: true,
+                    });
+                    self.queued.push_back(AppEvent::TurnFinished {
+                        submission_id,
+                        status: status.clone(),
+                        error: error.clone(),
+                    });
+                }
+                self.current_submission_id = None;
+            }
+            WireUiEvent::AgentSettled {
+                quiesced,
+                active_children,
+                pending_requests,
+            } => {
+                self.queued.push_back(AppEvent::AgentSettled {
+                    quiesced,
+                    active_children,
+                    pending_requests,
+                });
+            }
+            WireUiEvent::ControlResult {
+                id,
+                command,
+                ok,
+                detail,
+            } => {
+                self.queued.push_back(AppEvent::ControlResult {
+                    id,
+                    command,
+                    ok,
+                    detail,
+                });
+            }
+            WireUiEvent::Other => {}
+        }
+    }
+
+    async fn read_trimmed(&self, path: &str) -> Option<String> {
+        let bytes = self.client.read_file(path).await.ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+fn next_line(buf: &mut Vec<u8>) -> Option<String> {
+    let pos = buf.iter().position(|&b| b == b'\n')?;
+    let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+    let line = String::from_utf8_lossy(&line_bytes[..pos]).to_string();
+    Some(line)
+}
+
+fn is_terminal_action_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "rejected" | "cancelled" | "error"
+    )
+}
+
+fn is_terminal_request_status(status: &str) -> bool {
+    matches!(
+        status,
+        "approved" | "denied" | "rejected" | "cancelled" | "expired" | "resolved" | "completed"
+    )
+}

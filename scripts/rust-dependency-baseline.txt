@@ -4,6 +4,7 @@ alan-agent-engine|alan-agent-protocol alan-ap alan-llm
 alan-agent-protocol|
 alan-agentfs|alan-ap alan-knowledge
 alan-ap|
+alan-app-sdk|alan-ap
 alan-auth|
 alan-branchfs|alan-ap alan-knowledge
 alan-editfs|alan-ap

@@ -44,6 +44,7 @@ base64.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+alan-app-sdk.workspace = true
 alan-llmfs = { path = "../llmfs" }
 alan-llm = { workspace = true, features = ["mock"] }
 alan-agent-engine = { workspace = true, features = ["mock"] }

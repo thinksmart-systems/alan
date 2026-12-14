@@ -1,4 +1,10 @@
-//! Self-contained, embeddable Alan runtime instances with isolated storage and namespaces.
+//! Self-contained, in-process Alan runtime harness.
+//!
+//! **Deprecated for vertical app integration (ADR-0069):** vertical Alan Apps
+//! (`M3`, `Cadio`, `Slowpage`) must use `alan-app-sdk` (`serve_fileserver_unix`
+//! and `AlanRuntime` over `aP` Unix sockets) rather than linking `alan-os-host`
+//! in-process. `EmbeddedAlan` is retained strictly as an internal in-memory
+//! test harness for `alan` workspace suites.
 
 pub mod client;
 pub mod config;
