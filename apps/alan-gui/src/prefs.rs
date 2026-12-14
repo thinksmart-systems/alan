@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub struct GuiPrefs {
     pub last_project_key: Option<String>,
     pub theme: Option<String>,
+    pub default_mode: Option<String>,
     pub default_posture: Option<String>,
 }
 
@@ -88,6 +89,7 @@ mod tests {
         let expected = GuiPrefs {
             last_project_key: Some("proj-123".into()),
             theme: Some("dark".into()),
+            default_mode: Some("ephemeral".into()),
             default_posture: Some("smart".into()),
         };
         save_to_path(&path, &expected);

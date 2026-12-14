@@ -468,10 +468,6 @@ fn project_row(
     roving: RovingFocus,
 ) -> View {
     let pk = item.get().project_key.clone();
-    let select_pk = pk.clone();
-    let active_pk = pk.clone();
-    let chevron_pk = pk.clone();
-    let remove_pk = pk.clone();
     let remove_name = item.get().display_name();
     let status = move || project_status(store, &item.get());
     let needs_you = move || {
@@ -481,11 +477,10 @@ fn project_row(
             .unwrap_or(0)
     };
     let unread = move || item.get().unread_inbox_count;
-    let is_active = {
-        let pk = active_pk.clone();
+    let is_active_rc = std::rc::Rc::new({
+        let pk = pk.clone();
         move || project_is_active(store, &pk)
-    };
-    let is_active_rc = std::rc::Rc::new(is_active);
+    });
     let active_for_row = is_active_rc.clone();
     let active_for_chevron = is_active_rc.clone();
     let active_for_remove = is_active_rc.clone();
@@ -500,26 +495,26 @@ fn project_row(
     .text_size(px(ts::CAPTION))
     .text_color(ink::faint())
     .w(px(10.0));
-    let _ = chevron_pk;
 
+    let remove_pk = pk.clone();
     let remove = view().child(when(
         move || active_for_remove(),
         move || {
             let pk = remove_pk.clone();
             let name = remove_name.clone();
-            view()
-                .w(px(18.0))
-                .h(px(18.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(ink::hover()))
-                .on_press(move || store.unbind_project(pk.clone(), name.clone()))
-                .child(caption("✕"))
+            icon_button("✕").on_press(move || {
+                let pk_confirm = pk.clone();
+                let name_confirm = name.clone();
+                store.request_confirm(
+                    format!("Unbind {name}?"),
+                    "This removes the project binding from Alan. Files on disk are untouched.",
+                    "Unbind project",
+                    move || store.unbind_project(pk_confirm.clone(), name_confirm.clone()),
+                );
+            })
         },
     ));
+    let select_pk = pk.clone();
 
     let shortcut = move || {
         let n = index.get() + 1;
@@ -660,17 +655,14 @@ fn workstream_creation_form(store: Store) -> View {
     };
     let close_form = move || store.workstream_form_open.set(false);
 
-    let persist_bar = segmented_bar()
-        .child(segment(
-            "Persistent",
-            move || store.workstream_persistence.get() == "persistent",
-            move || store.workstream_persistence.set("persistent"),
-        ))
-        .child(segment(
-            "One-off",
-            move || store.workstream_persistence.get() == "one-off",
-            move || store.workstream_persistence.set("one-off"),
+    let mut persist_bar = segmented_bar();
+    for (label, wire) in [("Persistent", "persistent"), ("One-off", "one-off")] {
+        persist_bar = persist_bar.child(segment(
+            label,
+            move || store.workstream_persistence.get() == wire,
+            move || store.workstream_persistence.set(wire),
         ));
+    }
 
     let iso_option = |label: &'static str, wire: &'static str| -> View {
         let active = move || store.workstream_write_mode.get() == wire;

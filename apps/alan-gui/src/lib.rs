@@ -145,6 +145,13 @@ pub fn App() -> impl IntoElement {
         .or_else(|| saved_prefs.theme.as_deref().map(state::parse_theme_mode))
         .unwrap_or_default();
     store.theme.set(initial_theme);
+    if let Some(mode) = saved_prefs
+        .default_mode
+        .as_deref()
+        .and_then(LaunchMode::from_wire)
+    {
+        store.default_mode.set(mode);
+    }
     if let Some(posture) = saved_prefs
         .default_posture
         .as_deref()
@@ -462,6 +469,11 @@ fn workbench_root(store: Store) -> View {
                 ))
                 .child(overlay(
                     store,
+                    move || store.confirm_action.with(|opt| opt.is_some()),
+                    confirm_action_modal,
+                ))
+                .child(overlay(
+                    store,
                     move || store.quitting.get() || !store.stop_failures.with(Vec::is_empty),
                     shutdown_status,
                 )),
@@ -548,41 +560,28 @@ fn open_prompt_modal(store: Store) -> View {
             column().gap(px(6.0)).child(small("Session")).child(
                 row()
                     .gap(px(10.0))
-                    .child(
-                        segmented_bar()
-                            .child(segment(
-                                "Standard",
+                    .child({
+                        let mut bar = segmented_bar();
+                        for (label, target) in [
+                            ("Standard", LaunchMode::Fresh),
+                            ("Ephemeral", LaunchMode::Ephemeral),
+                        ] {
+                            bar = bar.child(segment(
+                                label,
                                 move || {
-                                    store
-                                        .open_prompt
-                                        .get()
-                                        .is_some_and(|(_, m, _)| m == LaunchMode::Fresh)
+                                    store.open_prompt.get().is_some_and(|(_, m, _)| m == target)
                                 },
                                 move || {
                                     store.open_prompt.update(|opt| {
                                         if let Some((_, m, _)) = opt {
-                                            *m = LaunchMode::Fresh;
+                                            *m = target;
                                         }
                                     });
                                 },
-                            ))
-                            .child(segment(
-                                "Ephemeral",
-                                move || {
-                                    store
-                                        .open_prompt
-                                        .get()
-                                        .is_some_and(|(_, m, _)| m == LaunchMode::Ephemeral)
-                                },
-                                move || {
-                                    store.open_prompt.update(|opt| {
-                                        if let Some((_, m, _)) = opt {
-                                            *m = LaunchMode::Ephemeral;
-                                        }
-                                    });
-                                },
-                            )),
-                    )
+                            ));
+                        }
+                        bar
+                    })
                     .child(view().flex_1())
                     .child(caption(move || {
                         store
@@ -600,57 +599,29 @@ fn open_prompt_modal(store: Store) -> View {
             column().gap(px(6.0)).child(small("Trust posture")).child(
                 row()
                     .gap(px(10.0))
-                    .child(
-                        segmented_bar()
-                            .child(segment(
-                                "Governed",
+                    .child({
+                        let mut bar = segmented_bar();
+                        for (label, target) in [
+                            ("Governed", Posture::Governed),
+                            ("Smart", Posture::Smart),
+                            ("Trusted", Posture::Trusted),
+                        ] {
+                            bar = bar.child(segment(
+                                label,
                                 move || {
-                                    store
-                                        .open_prompt
-                                        .get()
-                                        .is_some_and(|(_, _, p)| p == Posture::Governed)
+                                    store.open_prompt.get().is_some_and(|(_, _, p)| p == target)
                                 },
                                 move || {
                                     store.open_prompt.update(|opt| {
                                         if let Some((_, _, p)) = opt {
-                                            *p = Posture::Governed;
+                                            *p = target;
                                         }
                                     });
                                 },
-                            ))
-                            .child(segment(
-                                "Smart",
-                                move || {
-                                    store
-                                        .open_prompt
-                                        .get()
-                                        .is_some_and(|(_, _, p)| p == Posture::Smart)
-                                },
-                                move || {
-                                    store.open_prompt.update(|opt| {
-                                        if let Some((_, _, p)) = opt {
-                                            *p = Posture::Smart;
-                                        }
-                                    });
-                                },
-                            ))
-                            .child(segment(
-                                "Trusted",
-                                move || {
-                                    store
-                                        .open_prompt
-                                        .get()
-                                        .is_some_and(|(_, _, p)| p == Posture::Trusted)
-                                },
-                                move || {
-                                    store.open_prompt.update(|opt| {
-                                        if let Some((_, _, p)) = opt {
-                                            *p = Posture::Trusted;
-                                        }
-                                    });
-                                },
-                            )),
-                    )
+                            ));
+                        }
+                        bar
+                    })
                     .child(view().flex_1())
                     .child(caption(move || {
                         store
@@ -718,42 +689,36 @@ fn shutdown_status(store: Store) -> View {
     centered_layer(backdrop_view(), content)
 }
 
-fn confirm_quit_modal(store: Store) -> View {
-    let dialog = use_part::<DialogParts>(ids::CONFIRM_QUIT);
+fn confirm_sheet_modal(
+    store: Store,
+    dialog_id: &str,
+    title_text: impl IntoReactive<SharedString>,
+    body_text: impl IntoReactive<SharedString>,
+    cancel: (&'static str, impl Fn() + 'static),
+    confirm_label: impl IntoReactive<SharedString>,
+    on_confirm: impl Fn() + 'static,
+) -> View {
+    let dialog = use_part::<DialogParts>(dialog_id);
     let mut sheet = card()
         .w(px(430.0))
-        .rounded(px(12.0))
+        .rounded(px(R_MD))
         .p(px(20.0))
         .gap(px(16.0))
         .border_color(ink::line_strong())
         .shadow(components::floating())
-        .child(components::title(move || {
-            if store.stop_target.get().is_some() {
-                "Stop this host?"
-            } else {
-                "Quit Alan?"
-            }
-        }))
-        .child(body(move || store.stop_summary()))
+        .child(components::title(title_text))
+        .child(body(body_text))
         .child(divider_h())
         .child(
             row()
-                .gap(px(8.0))
+                .gap(px(12.0))
                 .child(view().flex_1())
-                .child(button("Keep Running", Tone::Quiet, move || {
-                    store.cancel_shutdown();
-                }))
+                .child(button(cancel.0, Tone::Quiet, cancel.1))
                 .child(button_sized(
-                    move || {
-                        if store.stop_target.get().is_some() {
-                            "Stop host"
-                        } else {
-                            "Stop & Quit"
-                        }
-                    },
+                    confirm_label,
                     Tone::Danger,
                     BtnSize::Md,
-                    move || store.confirm_shutdown(),
+                    on_confirm,
                 )),
         );
     if let Some(d) = &dialog {
@@ -763,6 +728,56 @@ fn confirm_quit_modal(store: Store) -> View {
         store,
         dialog,
         tactile::reveal(sheet, 0.0, -6.0, Some(0.97), tactile::PALETTE_MS, false),
+    )
+}
+
+fn confirm_quit_modal(store: Store) -> View {
+    confirm_sheet_modal(
+        store,
+        ids::CONFIRM_QUIT,
+        move || {
+            if store.stop_target.get().is_some() {
+                "Stop this host?"
+            } else {
+                "Quit Alan?"
+            }
+        },
+        move || store.stop_summary(),
+        ("Keep Running", move || store.cancel_shutdown()),
+        move || {
+            if store.stop_target.get().is_some() {
+                "Stop host"
+            } else {
+                "Stop & Quit"
+            }
+        },
+        move || store.confirm_shutdown(),
+    )
+}
+
+fn confirm_action_modal(store: Store) -> View {
+    confirm_sheet_modal(
+        store,
+        ids::CONFIRM_ACTION,
+        move || {
+            store
+                .confirm_action
+                .with(|opt| opt.as_ref().map(|a| a.title.clone()).unwrap_or_default())
+        },
+        move || {
+            store
+                .confirm_action
+                .with(|opt| opt.as_ref().map(|a| a.message.clone()).unwrap_or_default())
+        },
+        ("Cancel", move || store.cancel_confirm()),
+        move || {
+            store.confirm_action.with(|opt| {
+                opt.as_ref()
+                    .map(|a| a.confirm_label.clone())
+                    .unwrap_or_else(|| "Confirm".into())
+            })
+        },
+        move || store.accept_confirm(),
     )
 }
 
@@ -829,7 +844,18 @@ pub(crate) fn handle_escape(store: Store) {
     }
 }
 
-/// The single status word shown in the topbar chip.
+fn respond_current_yield_choice(store: Store, want_reject: bool, fallback: &'static str) {
+    if let Some((_, _, att)) = store.current_yield() {
+        let choice = att
+            .request
+            .choices()
+            .into_iter()
+            .find(|c| is_reject(c) == want_reject)
+            .unwrap_or_else(|| fallback.into());
+        store.respond(&att, &choice);
+    }
+}
+
 fn current_status_word(store: Store) -> String {
     if let Some(i) = store.focused() {
         return components::status_word(&i.state_text()).to_string();
@@ -956,21 +982,22 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
         }),
     );
 
-    let _ = use_button_parts(
-        ButtonPartsConfig::new(ids::YIELD_NEXT, "Next Yield", move || {
-            store.next_yield();
-            Ok(())
-        })
-        .section("Yield"),
-    );
-
-    let _ = use_button_parts(
-        ButtonPartsConfig::new(ids::YIELD_PREV, "Previous Yield", move || {
-            store.prev_yield();
-            Ok(())
-        })
-        .section("Yield"),
-    );
+    for (id, label, next) in [
+        (ids::YIELD_NEXT, "Next Yield", true),
+        (ids::YIELD_PREV, "Previous Yield", false),
+    ] {
+        let _ = use_button_parts(
+            ButtonPartsConfig::new(id, label, move || {
+                if next {
+                    store.next_yield();
+                } else {
+                    store.prev_yield();
+                }
+                Ok(())
+            })
+            .section("Yield"),
+        );
+    }
 
     let _ = use_button_parts(
         ButtonPartsConfig::with_args(ids::YIELD_JUMP, "Jump to Yield", move |_, _| {
@@ -1006,67 +1033,50 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
         }),
     );
 
-    let _ = use_button_parts(
-        ButtonPartsConfig::with_args(ids::YIELD_APPROVE, "Approve Yield", move |_, args| {
-            let pending = untracked(|| store.attention());
-            let (att, choice_override) = match resolve_confirmed_yield_target(&pending, args) {
-                Ok(target) => target,
-                Err(msg) => return ActionOutcome::Error(msg),
-            };
-            let choice = choice_override
-                .filter(|s| !is_reject(s))
-                .map(ToOwned::to_owned)
-                .or_else(|| att.request.choices().into_iter().find(|c| !is_reject(c)))
-                .unwrap_or_else(|| "approve".into());
-            store.respond(att, &choice);
-            ActionOutcome::Ok
-        })
-        .section("Yield")
-        .confirm("Approve the referenced Alan yield request?")
-        .on_ui_press(move || {
-            if let Some((_, _, att)) = store.current_yield() {
-                let choice = att
-                    .request
-                    .choices()
-                    .into_iter()
-                    .find(|c| !is_reject(c))
-                    .unwrap_or_else(|| "approve".into());
-                store.respond(&att, &choice);
-            }
-            Ok(())
-        }),
-    );
-
-    let _ = use_button_parts(
-        ButtonPartsConfig::with_args(ids::YIELD_DENY, "Deny Yield", move |_, args| {
-            let pending = untracked(|| store.attention());
-            let (att, choice_override) = match resolve_confirmed_yield_target(&pending, args) {
-                Ok(target) => target,
-                Err(msg) => return ActionOutcome::Error(msg),
-            };
-            let choice = choice_override
-                .filter(|s| is_reject(s))
-                .map(ToOwned::to_owned)
-                .or_else(|| att.request.choices().into_iter().find(|c| is_reject(c)))
-                .unwrap_or_else(|| "reject".into());
-            store.respond(att, &choice);
-            ActionOutcome::Ok
-        })
-        .section("Yield")
-        .confirm("Deny the referenced Alan yield request?")
-        .on_ui_press(move || {
-            if let Some((_, _, att)) = store.current_yield() {
-                let choice = att
-                    .request
-                    .choices()
-                    .into_iter()
-                    .find(|c| is_reject(c))
-                    .unwrap_or_else(|| "reject".into());
-                store.respond(&att, &choice);
-            }
-            Ok(())
-        }),
-    );
+    for (id, label, confirm_msg, want_reject, fallback) in [
+        (
+            ids::YIELD_APPROVE,
+            "Approve Yield",
+            "Approve the referenced Alan yield request?",
+            false,
+            "approve",
+        ),
+        (
+            ids::YIELD_DENY,
+            "Deny Yield",
+            "Deny the referenced Alan yield request?",
+            true,
+            "reject",
+        ),
+    ] {
+        let _ = use_button_parts(
+            ButtonPartsConfig::with_args(id, label, move |_, args| {
+                let pending = untracked(|| store.attention());
+                let (att, choice_override) = match resolve_confirmed_yield_target(&pending, args) {
+                    Ok(target) => target,
+                    Err(msg) => return ActionOutcome::Error(msg),
+                };
+                let choice = choice_override
+                    .filter(|s| is_reject(s) == want_reject)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        att.request
+                            .choices()
+                            .into_iter()
+                            .find(|c| is_reject(c) == want_reject)
+                    })
+                    .unwrap_or_else(|| fallback.into());
+                store.respond(att, &choice);
+                ActionOutcome::Ok
+            })
+            .section("Yield")
+            .confirm(confirm_msg)
+            .on_ui_press(move || {
+                respond_current_yield_choice(store, want_reject, fallback);
+                Ok(())
+            }),
+        );
+    }
 
     let _ = use_button_parts(
         ButtonPartsConfig::with_args(ids::YIELD_ANSWER, "Submit Yield Answer", move |_, args| {
@@ -1160,35 +1170,50 @@ pub(crate) fn resolve_confirmed_yield_target<'a, 'b>(
     Ok((att, value_override))
 }
 
-pub(crate) fn register_open_prompt_control(store: Store) {
+fn register_dismiss_dialog(
+    id: &'static str,
+    label: &'static str,
+    section: &'static str,
+    is_open: impl Fn() -> bool + Send + Sync + 'static,
+    on_close: impl Fn() + Send + Sync + 'static,
+) {
     let _ = use_dialog_parts(
-        DialogPartsConfig::new(
-            ids::OPEN_PROMPT_DIALOG,
-            "Open Project Sheet",
-            move || store.open_prompt.try_get().is_some_and(|opt| opt.is_some()),
-            move |open| {
-                if !open {
-                    store.close_open_prompt();
-                }
-            },
-        )
-        .section("Sidebar"),
+        DialogPartsConfig::new(id, label, is_open, move |open| {
+            if !open {
+                on_close();
+            }
+        })
+        .section(section),
+    );
+}
+
+pub(crate) fn register_open_prompt_control(store: Store) {
+    register_dismiss_dialog(
+        ids::OPEN_PROMPT_DIALOG,
+        "Open Project Sheet",
+        "Sidebar",
+        move || store.open_prompt.try_get().is_some_and(|opt| opt.is_some()),
+        move || store.close_open_prompt(),
     );
 }
 
 pub(crate) fn register_confirm_quit_control(store: Store) {
-    let _ = use_dialog_parts(
-        DialogPartsConfig::new(
-            ids::CONFIRM_QUIT,
-            "Quit Confirmation",
-            store.confirm_quit,
-            move |open| {
-                if !open {
-                    store.cancel_shutdown();
-                }
-            },
-        )
-        .section("App"),
+    register_dismiss_dialog(
+        ids::CONFIRM_QUIT,
+        "Quit Confirmation",
+        "App",
+        move || store.confirm_quit.try_get().unwrap_or(false),
+        move || store.cancel_shutdown(),
+    );
+}
+
+pub(crate) fn register_confirm_action_control(store: Store) {
+    register_dismiss_dialog(
+        ids::CONFIRM_ACTION,
+        "Confirm Destructive Action",
+        "App",
+        move || store.confirm_action.try_get().is_some_and(|o| o.is_some()),
+        move || store.cancel_confirm(),
     );
 }
 
@@ -1215,24 +1240,20 @@ fn shortcuts(store: Store) {
     });
     on_key("mod+\\", move |_| store.toggle_drawer());
     on_key("mod+i", move |_| store.toggle_drawer());
-    on_key("mod+t", move |_| {
-        store.stage_tab.update(|tab| {
-            *tab = if *tab == state::StageTab::Tape {
-                state::StageTab::Conversation
-            } else {
-                state::StageTab::Tape
-            };
+    for (key, target) in [
+        ("mod+t", state::StageTab::Tape),
+        ("mod+d", state::StageTab::Changes),
+    ] {
+        on_key(key, move |_| {
+            store.stage_tab.update(|tab| {
+                *tab = if *tab == target {
+                    state::StageTab::Conversation
+                } else {
+                    target
+                };
+            });
         });
-    });
-    on_key("mod+d", move |_| {
-        store.stage_tab.update(|tab| {
-            *tab = if *tab == state::StageTab::Changes {
-                state::StageTab::Conversation
-            } else {
-                state::StageTab::Changes
-            };
-        });
-    });
+    }
     on_key("mod+.", move |_| {
         if !store.stage_obscured() {
             store.interrupt();
@@ -1288,54 +1309,33 @@ fn yield_bar(store: Store) -> View {
     view().child(when(
         move || !store.settings_open.get() && !store.attention().is_empty(),
         move || {
-            let prev_btn = if let Some(p) = &yield_prev_parts {
-                p.bind_trigger(button_sized_view("‹", Tone::Quiet, BtnSize::Xs))
-            } else {
-                button_sized("‹", Tone::Quiet, BtnSize::Xs, move || store.prev_yield())
+            let bound_btn = |parts: &Option<ButtonParts>,
+                             label: &'static str,
+                             tone: Tone,
+                             fallback: fn(Store)| {
+                if let Some(p) = parts {
+                    p.bind_trigger(button_sized_view(label, tone, BtnSize::Xs))
+                } else {
+                    button_sized(label, tone, BtnSize::Xs, move || fallback(store))
+                }
             };
-            let next_btn = if let Some(p) = &yield_next_parts {
-                p.bind_trigger(button_sized_view("›", Tone::Quiet, BtnSize::Xs))
-            } else {
-                button_sized("›", Tone::Quiet, BtnSize::Xs, move || store.next_yield())
+            let prev_btn = bound_btn(&yield_prev_parts, "‹", Tone::Quiet, |s| s.prev_yield());
+            let next_btn = bound_btn(&yield_next_parts, "›", Tone::Quiet, |s| s.next_yield());
+            let inspect_label = move || {
+                if store.yield_inspect_open.get() { "Hide" } else { "Inspect" }
             };
             let inspect_btn = if let Some(d) = &yield_inspect_parts {
-                d.bind_trigger(
-                    button_sized_view(
-                        move || {
-                            if store.yield_inspect_open.get() {
-                                "Hide"
-                            } else {
-                                "Inspect"
-                            }
-                        },
-                        Tone::Plain,
-                        BtnSize::Xs,
-                    ),
-                    "Inspect Yield",
-                )
+                d.bind_trigger(button_sized_view(inspect_label, Tone::Plain, BtnSize::Xs), "Inspect Yield")
             } else {
-                button_sized(
-                    move || {
-                        if store.yield_inspect_open.get() {
-                            "Hide"
-                        } else {
-                            "Inspect"
-                        }
-                    },
-                    Tone::Plain,
-                    BtnSize::Xs,
-                    move || store.yield_inspect_open.update(|v| *v = !*v),
-                )
-            };
-            let jump_btn = if let Some(j) = &yield_jump_parts {
-                j.bind_trigger(button_sized_view("Jump ↗", Tone::Plain, BtnSize::Xs))
-            } else {
-                button_sized("Jump ↗", Tone::Plain, BtnSize::Xs, move || {
-                    if let Some((_, _, att)) = store.current_yield() {
-                        store.jump_to_yield(&att);
-                    }
+                button_sized(inspect_label, Tone::Plain, BtnSize::Xs, move || {
+                    store.yield_inspect_open.update(|v| *v = !*v);
                 })
             };
+            let jump_btn = bound_btn(&yield_jump_parts, "Jump ↗", Tone::Plain, |s| {
+                if let Some((_, _, att)) = s.current_yield() {
+                    s.jump_to_yield(&att);
+                }
+            });
 
             let mut bar = view()
                 .h(px(40.0))
@@ -1404,41 +1404,23 @@ fn yield_bar(store: Store) -> View {
                         let yield_approve_parts = yield_approve_parts.clone();
                         let yield_deny_parts = yield_deny_parts.clone();
                         move || {
-                            let approve_btn = if let Some(p) = &yield_approve_parts {
-                                p.bind_trigger(button_sized_view(
-                                    "Approve",
-                                    Tone::Primary,
-                                    BtnSize::Xs,
-                                ))
-                            } else {
-                                button_sized("Approve", Tone::Primary, BtnSize::Xs, move || {
-                                    if let Some((_, _, att)) = store.current_yield() {
-                                        let choice = att
-                                            .request
-                                            .choices()
-                                            .into_iter()
-                                            .find(|c| !is_reject(c))
-                                            .unwrap_or_else(|| "approve".into());
-                                        store.respond(&att, &choice);
-                                    }
-                                })
+                            let decision_btn = |parts: &Option<ButtonParts>,
+                                                label: &'static str,
+                                                tone: Tone,
+                                                want_reject: bool,
+                                                fallback: &'static str| {
+                                if let Some(p) = parts {
+                                    p.bind_trigger(button_sized_view(label, tone, BtnSize::Xs))
+                                } else {
+                                    button_sized(label, tone, BtnSize::Xs, move || {
+                                        respond_current_yield_choice(store, want_reject, fallback);
+                                    })
+                                }
                             };
-                            let deny_btn = if let Some(p) = &yield_deny_parts {
-                                p.bind_trigger(button_sized_view("Deny", Tone::Danger, BtnSize::Xs))
-                            } else {
-                                button_sized("Deny", Tone::Danger, BtnSize::Xs, move || {
-                                    if let Some((_, _, att)) = store.current_yield() {
-                                        let choice = att
-                                            .request
-                                            .choices()
-                                            .into_iter()
-                                            .find(|c| is_reject(c))
-                                            .unwrap_or_else(|| "reject".into());
-                                        store.respond(&att, &choice);
-                                    }
-                                })
-                            };
-                            row().gap(px(4.0)).child(approve_btn).child(deny_btn)
+                            row()
+                                .gap(px(4.0))
+                                .child(decision_btn(&yield_approve_parts, "Approve", Tone::Primary, false, "approve"))
+                                .child(decision_btn(&yield_deny_parts, "Deny", Tone::Danger, true, "reject"))
                         }
                     },
                 ))

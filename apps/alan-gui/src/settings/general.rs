@@ -80,7 +80,10 @@ pub fn render(store: Store) -> View {
                 segment(
                     "Standard",
                     move || store.default_mode.get() == LaunchMode::Fresh,
-                    move || store.default_mode.set(LaunchMode::Fresh),
+                    move || {
+                        store.default_mode.set(LaunchMode::Fresh);
+                        store.persist_prefs();
+                    },
                 )
             })
             .child(if let Some(p) = &launch_parts {
@@ -95,7 +98,10 @@ pub fn render(store: Store) -> View {
                 segment(
                     "Ephemeral",
                     move || store.default_mode.get() == LaunchMode::Ephemeral,
-                    move || store.default_mode.set(LaunchMode::Ephemeral),
+                    move || {
+                        store.default_mode.set(LaunchMode::Ephemeral);
+                        store.persist_prefs();
+                    },
                 )
             });
         if let Some(p) = &launch_parts {

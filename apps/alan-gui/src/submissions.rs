@@ -272,12 +272,32 @@ pub(crate) fn status(store: Store) -> impl IntoElement {
             })
             .unwrap_or_default()
     };
+    let has_pending_queue = move || {
+        store.focused().is_some_and(|i| {
+            i.snap_current()
+                && i.link == Link::Live
+                && i.snap.queue.known
+                && i.snap.queue.is_valid()
+                && !i.snap.queue.pending_submission_ids.is_empty()
+        })
+    };
     when(
         move || !entries().is_empty(),
         move || {
-            scroll()
-                .h(move || px((entries().len().min(4) * 21 + 6) as f32))
-                .child(mono_small(move || entries().join("\n")))
+            row()
+                .gap(px(8.0))
+                .items_center()
+                .child(
+                    scroll()
+                        .flex_1()
+                        .h(move || px((entries().len().min(4) * 21 + 6) as f32))
+                        .child(mono_small(move || entries().join("\n"))),
+                )
+                .child(when(has_pending_queue, move || {
+                    button_sized("✕ Discard", Tone::Quiet, BtnSize::Sm, move || {
+                        store.discard_queue();
+                    })
+                }))
         },
     )
 }
