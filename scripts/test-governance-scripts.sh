@@ -54,7 +54,7 @@ expect_fail() {
 # ---------------------------------------------------------------------------
 make_size_case() {
     local dir="$tmp_root/size-$1"
-    mkdir -p "$dir/scripts" "$dir/crates/demo/src"
+    mkdir -p "$dir/scripts" "$dir/crates/demo/src" "$dir/apps/alan-gui/src"
     cp "$repo_root/scripts/check-rust-source-size.sh" "$dir/scripts/"
     printf '# baseline\n' > "$dir/scripts/rust-source-size-baseline.txt"
     printf 'pub fn ok() {}\n' > "$dir/crates/demo/src/lib.rs"
@@ -76,6 +76,37 @@ size_new_over="$(make_size_case new-over)"
 write_lines "$size_new_over/crates/demo/src/big.rs" 1005
 expect_fail "source-size new file >1000 lines" "new Rust files must be <= 1000 lines" \
     bash "$size_new_over/scripts/check-rust-source-size.sh"
+
+gui="$(make_size_case gui)"
+source_path=apps/alan-gui/src/app.rs
+ledger="$gui/scripts/rust-source-size-baseline.txt"
+gate="$gui/scripts/check-rust-source-size.sh"
+write_lines "$gui/$source_path" 1500
+expect_fail "GUI oversized addition" "new Rust files" bash "$gate"
+printf '%s 1500\n' "$source_path" >> "$ledger"
+expect_fail "GUI new debt with ledger" "new Rust source-size debt entry" bash "$gate"
+printf '# baseline\n' > "$ledger"
+commit_all "$gui" "before GUI adoption"
+printf '# baseline\n%s 1500\n' "$source_path" > "$ledger"
+expect_pass "GUI adopts only base debt" bash "$gate"
+commit_all "$gui" "existing GUI debt"
+expect_pass "GUI untouched debt" bash "$gate"
+printf '// edited\n' > "$gui/$source_path"
+write_lines "$gui/rest" 1499
+cat "$gui/rest" >> "$gui/$source_path"
+expect_fail "GUI same-size edit" "must shrink" bash "$gate"
+write_lines "$gui/$source_path" 1499
+expect_fail "GUI stale maximum" "update the baseline" bash "$gate"
+printf '# baseline\n%s 1499\n' "$source_path" > "$ledger"
+expect_pass "GUI ratchet tightened" bash "$gate"
+commit_all "$gui" "lower GUI maximum"
+write_lines "$gui/$source_path" 1500
+printf '# baseline\n%s 1500\n' "$source_path" > "$ledger"
+expect_fail "GUI growth with ledger" "debt grew" bash "$gate"
+rm "$gui/$source_path"
+expect_fail "GUI orphaned entry" "no longer exists" bash "$gate"
+printf '# baseline\n' > "$ledger"
+expect_pass "GUI retired debt" bash "$gate"
 
 size_grew="$(make_size_case grew)"
 write_lines "$size_grew/crates/demo/src/legacy.rs" 1010

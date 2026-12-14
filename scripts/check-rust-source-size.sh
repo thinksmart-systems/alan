@@ -22,7 +22,7 @@ cd "$ROOT"
 while IFS= read -r file; do
     lines="$(wc -l < "$file" | tr -d ' ')"
     printf '%s %s\n' "$file" "$lines"
-done < <(rg --files crates -g '*.rs' | sort) > "$inventory"
+done < <(rg --files crates apps/alan-gui -g '*.rs' | sort) > "$inventory"
 
 awk -v max="$MAX_LINES" '
     NR == FNR {
@@ -68,6 +68,22 @@ fi
 
 if "${git_command[@]}" cat-file -e "$base_ref:$BASELINE_REL" 2>/dev/null; then
     "${git_command[@]}" show "$base_ref:$BASELINE_REL" >"$base_baseline"
+    # When adopting GUI files, use the base tree as the ceiling for existing GUI debt.
+    # Compare blobs too, including when pre-commit runs on an index snapshot.
+    while read -r file lines; do
+        [[ "$file" == apps/alan-gui/* ]] || continue
+        if ! blob="$("${git_command[@]}" rev-parse --verify "$base_ref:$file" 2>/dev/null)"; then
+            continue
+        fi
+        old="$("${git_command[@]}" cat-file blob "$blob" | wc -l)"
+        if (( old >= 1500 && lines >= old )) && [[ "$(git hash-object "$file")" != "$blob" ]]; then
+            printf 'error: %s starts at 1500+ lines and must shrink when touched\n' "$file" >&2
+            exit 1
+        fi
+        if (( old > MAX_LINES )) && ! grep -Fq "$file " "$base_baseline"; then
+            printf '%s %d\n' "$file" "$old" >>"$base_baseline"
+        fi
+    done <"$BASELINE"
     awk '
         NR == FNR {
             if ($0 ~ /^#/ || NF == 0) {
