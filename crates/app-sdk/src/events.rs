@@ -376,22 +376,22 @@ impl AppEventStream {
         }) else {
             return;
         };
-        let options = self
-            .read_trimmed(&format!("{base}/options"))
+        let raw_options = self.read_trimmed(&format!("{base}/options")).await;
+        let parsed = parse_request_options_envelope(raw_options.as_deref());
+        let title = title.or(parsed.title);
+        let options = parsed.options;
+        let default_option = self
+            .read_trimmed(&format!("{base}/default_option"))
             .await
-            .map(|raw| {
-                serde_json::from_str::<Vec<String>>(&raw).unwrap_or_else(|_| {
-                    raw.lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(ToString::to_string)
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
-        let default_option = self.read_trimmed(&format!("{base}/default_option")).await;
-        let capability = self.read_trimmed(&format!("{base}/capability")).await;
-        let reason = self.read_trimmed(&format!("{base}/reason")).await;
+            .or(parsed.default_option);
+        let capability = self
+            .read_trimmed(&format!("{base}/capability"))
+            .await
+            .or(parsed.capability);
+        let reason = self
+            .read_trimmed(&format!("{base}/reason"))
+            .await
+            .or(parsed.reason);
 
         let snapshot = PendingRequestSnapshot {
             kind: kind.clone(),
@@ -581,10 +581,78 @@ fn is_terminal_action_status(status: &str) -> bool {
     )
 }
 
+#[derive(Default)]
+struct ParsedRequestOptions {
+    options: Vec<String>,
+    default_option: Option<String>,
+    title: Option<String>,
+    capability: Option<String>,
+    reason: Option<String>,
+}
+
+fn parse_request_options_envelope(raw: Option<&str>) -> ParsedRequestOptions {
+    let Some(raw) = raw else {
+        return ParsedRequestOptions::default();
+    };
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+        if let Some(obj) = value.as_object() {
+            let options = obj
+                .get("options")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let get_str = |key: &str| {
+                obj.get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            };
+            return ParsedRequestOptions {
+                options,
+                default_option: get_str("default_option"),
+                title: get_str("title"),
+                capability: get_str("capability"),
+                reason: get_str("reason"),
+            };
+        }
+        if let Some(arr) = value.as_array() {
+            return ParsedRequestOptions {
+                options: arr
+                    .iter()
+                    .filter_map(|item| item.as_str().map(ToString::to_string))
+                    .collect(),
+                ..ParsedRequestOptions::default()
+            };
+        }
+    }
+    ParsedRequestOptions {
+        options: raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToString::to_string)
+            .collect(),
+        ..ParsedRequestOptions::default()
+    }
+}
+
 fn is_terminal_request_status(status: &str) -> bool {
     matches!(
         status,
-        "approved" | "denied" | "rejected" | "cancelled" | "expired" | "resolved" | "completed"
+        "answered"
+            | "closed"
+            | "approved"
+            | "denied"
+            | "rejected"
+            | "cancelled"
+            | "expired"
+            | "resolved"
+            | "completed"
     )
 }
 
@@ -785,7 +853,10 @@ mod tests {
             .await
             .unwrap();
         client
-            .create_and_write("/agent/root/requests/r1/options", br#"["approve","deny"]"#)
+            .create_and_write(
+                "/agent/root/requests/r1/options",
+                br#"{"options":["approve","deny"],"default_option":"approve","capability":"git.merge","reason":"merge PR"}"#,
+            )
             .await
             .unwrap();
         stream.handle_request_event("r1:options").await;
@@ -797,10 +868,25 @@ mod tests {
                 title: None,
                 prompt: "Approve merge?".to_string(),
                 options: vec!["approve".to_string(), "deny".to_string()],
-                default_option: None,
-                capability: None,
-                reason: None,
+                default_option: Some("approve".to_string()),
+                capability: Some("git.merge".to_string()),
+                reason: Some("merge PR".to_string()),
             })
         );
+
+        // AgentFS marks responded requests as `answered` (and closed as `closed`).
+        client
+            .create_and_write("/agent/root/requests/r1/status", b"answered")
+            .await
+            .unwrap();
+        stream.handle_request_event("r1:status").await;
+        assert_eq!(
+            stream.queued.pop_front(),
+            Some(AppEvent::YieldResolved {
+                request_id: "r1".to_string(),
+                status: "answered".to_string(),
+            })
+        );
+        assert!(is_terminal_request_status("closed"));
     }
 }
