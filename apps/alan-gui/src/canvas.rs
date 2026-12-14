@@ -2116,11 +2116,17 @@ fn composer(store: Store) -> View {
             |(cmd, _, group, _): &(String, String, String, String)| (cmd.clone(), group.clone()),
             move |item, _| {
                 let (cmd, desc, group, hint) = item.get();
+                let is_skill = group == "Skill";
                 let exec_cmd = cmd.clone();
                 popover_item_row()
                     .on_press(move || {
                         if !run_local_slash_command(store, &exec_cmd) {
-                            store.draft.set(format!("{exec_cmd} "));
+                            let next = if is_skill {
+                                format!("${} ", exec_cmd.trim_start_matches('/'))
+                            } else {
+                                format!("{exec_cmd} ")
+                            };
+                            store.draft.set(next);
                         }
                         input_ref.focus();
                     })
