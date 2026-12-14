@@ -67,16 +67,9 @@ pub(crate) fn register_palette_controls(store: Store) {
                     Vec::new(),
                     || None,
                     move |raw| {
-                        let query = untracked(|| store.palette_query.try_get()).unwrap_or_default();
-                        let visible = untracked(|| filter(items(store), &query));
-                        let picked = visible
+                        let picked = untracked(|| items(store))
                             .into_iter()
-                            .find(|item| format!("{:?}", item.command) == raw)
-                            .or_else(|| {
-                                untracked(|| items(store))
-                                    .into_iter()
-                                    .find(|item| format!("{:?}", item.command) == raw)
-                            });
+                            .find(|item| format!("{:?}", item.command) == raw);
                         let Some(item) = picked else {
                             return Err(format!("unknown command `{raw}`"));
                         };
@@ -670,6 +663,46 @@ fn move_highlight_index(current: usize, len: usize, key: &str) -> Option<usize> 
     }
 }
 
+// The visible list also contains UI-only commands and local completions.
+// bind_input would install a second key handler over the automation subset.
+fn picker_input(
+    field: Input,
+    combo: Option<ComboboxParts>,
+    label: &'static str,
+    query: Signal<String>,
+    selected: Signal<usize>,
+    count: impl Fn() -> usize + 'static,
+    close: impl Fn() + 'static,
+) -> Input {
+    let field = if let Some(cb) = combo {
+        field
+            .accessible(true)
+            .role(AccessibilityRole::Combobox)
+            .label(label)
+            .element_ref(&cb.trigger_ref())
+            .accessibility_controls(Some(cb.list_ref()))
+            .accessibility_state(|| AccessibilityState {
+                has_popup: true,
+                expanded: Some(true),
+                ..Default::default()
+            })
+            .on_change(move |value: &str| {
+                let _ = cb.set_query(value);
+            })
+    } else {
+        field.on_change(move |value: &str| query.set(value.to_string()))
+    };
+    field.on_key_press(move |key: &str| match key {
+        "Escape" => close(),
+        "ArrowDown" | "ArrowUp" | "Home" | "End" => {
+            if let Some(next) = move_highlight_index(selected.get_untracked(), count(), key) {
+                selected.set(next);
+            }
+        }
+        _ => {}
+    })
+}
+
 pub fn render(store: Store) -> View {
     let dialog = use_part::<DialogParts>(ids::PALETTE_OPEN);
     let combo = use_part::<ComboboxParts>(ids::PALETTE_QUERY);
@@ -682,7 +715,7 @@ pub fn render(store: Store) -> View {
     let run_highlighted = move || {
         let list = visible();
         let idx = selected_idx.get_untracked();
-        if let Some(item) = list.get(idx).or_else(|| list.first()) {
+        if let Some(item) = list.get(idx.min(list.len().saturating_sub(1))) {
             run(store, &item.command);
         }
     };
@@ -761,29 +794,18 @@ pub fn render(store: Store) -> View {
                         .caret_color(ink::accent())
                         .value(move || store.palette_query.get())
                         .on_submit(move |_: &str| run_highlighted());
-                    let combo_key = combo.clone();
-                    let bound = if let Some(cb) = &combo {
-                        cb.bind_input(inp)
-                    } else {
-                        inp.on_change(move |v: &str| store.palette_query.set(v.to_string()))
-                    };
-                    bound.on_key_press(move |key: &str| {
-                        if let Some(next) =
-                            move_highlight_index(selected_idx.get_untracked(), visible().len(), key)
-                        {
-                            selected_idx.set(next);
-                        } else if key == "Enter" {
-                            run_highlighted();
-                            return;
-                        } else if key == "Escape" {
+                    picker_input(
+                        inp,
+                        combo,
+                        "Command Palette Query",
+                        store.palette_query,
+                        selected_idx,
+                        move || visible().len(),
+                        move || {
                             store.palette_open.set(false);
                             store.palette_query.set(String::new());
-                            return;
-                        }
-                        if let Some(cb) = &combo_key {
-                            let _ = cb.handle_input_key(key);
-                        }
-                    })
+                        },
+                    )
                 }))
                 .child(esc_btn),
         )
@@ -1011,7 +1033,7 @@ pub fn render_mount_picker(store: Store) -> View {
     let attach_highlighted = move || {
         let list = visible();
         let idx = selected_idx.get_untracked();
-        if let Some(cand) = list.get(idx).or_else(|| list.first()).cloned() {
+        if let Some(cand) = list.get(idx.min(list.len().saturating_sub(1))).cloned() {
             attach_candidate(cand);
         }
     };
@@ -1108,32 +1130,15 @@ pub fn render_mount_picker(store: Store) -> View {
                                 .caret_color(ink::accent())
                                 .value(move || store.mount_picker_query.get())
                                 .on_submit(move |_: &str| attach_highlighted());
-                            let combo_key = combo.clone();
-                            let bound = if let Some(cb) = &combo {
-                                cb.bind_input(inp)
-                            } else {
-                                inp.on_change(move |v: &str| {
-                                    store.mount_picker_query.set(v.to_string())
-                                })
-                            };
-                            bound.on_key_press(move |key: &str| {
-                                if let Some(next) = move_highlight_index(
-                                    selected_idx.get_untracked(),
-                                    visible().len(),
-                                    key,
-                                ) {
-                                    selected_idx.set(next);
-                                } else if key == "Enter" {
-                                    attach_highlighted();
-                                    return;
-                                } else if key == "Escape" {
-                                    store.close_mount_picker();
-                                    return;
-                                }
-                                if let Some(cb) = &combo_key {
-                                    let _ = cb.handle_input_key(key);
-                                }
-                            })
+                            picker_input(
+                                inp,
+                                combo,
+                                "Host Mount Picker Query",
+                                store.mount_picker_query,
+                                selected_idx,
+                                move || visible().len(),
+                                move || store.close_mount_picker(),
+                            )
                         }),
                 )
                 .child(esc_btn),

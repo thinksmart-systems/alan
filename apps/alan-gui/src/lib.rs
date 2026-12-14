@@ -17,6 +17,7 @@ pub mod cli_bridge;
 pub mod client;
 mod components;
 pub mod control_ipc;
+mod decision;
 mod desktop;
 pub mod discovery;
 pub mod host_runner;
@@ -24,7 +25,6 @@ mod inspector;
 pub mod model;
 mod palette;
 mod prefs;
-pub mod rail;
 mod settings;
 pub mod state;
 mod store_cli;
@@ -33,23 +33,22 @@ pub mod tactile;
 mod tape_view;
 pub mod work;
 pub mod worker;
+mod workstream_form;
 
 use agent_bridge::{base_state, ids};
 use components::*;
 use host_runner::{LaunchMode, Posture};
-use model::{Activity, RequestKind, is_reject, option_label};
+use model::{Activity, RequestKind, is_reject};
 use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::{MenuItem, on_quit_request, set_application_menu, window};
-use nsh_core::element::input;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
 use nsh_ui_sdk::{
     AgentChoice, ButtonParts, ButtonPartsConfig, DialogParts, DialogPartsConfig, DisclosureParts,
-    DisclosurePartsConfig, InputParts, InputPartsConfig, LayerDismissReason, StatusParts,
-    StatusPartsConfig, TabsPartsConfig, use_button_parts, use_dialog_parts, use_disclosure_parts,
-    use_input_parts, use_layer_stack, use_part, use_revealed_scope_unit, use_status_parts,
-    use_tabs_parts,
+    DisclosurePartsConfig, InputPartsConfig, LayerDismissReason, StatusParts, StatusPartsConfig,
+    TabsPartsConfig, use_button_parts, use_dialog_parts, use_disclosure_parts, use_input_parts,
+    use_layer_stack, use_part, use_revealed_scope_unit, use_status_parts, use_tabs_parts,
 };
 use serde_json::{Value, json};
 use state::{Store, ThemeMode, preview};
@@ -73,13 +72,7 @@ pub fn theme_on_launch(theme: &str) {
 
 /// Explicit launch-time Settings Hub tab (`--settings mcp|routing|skills|memory|general`).
 pub fn settings_on_launch(tab: &str) {
-    let parsed = match tab.trim().to_ascii_lowercase().as_str() {
-        "routing" => state::SettingsTab::Routing,
-        "skills" => state::SettingsTab::Skills,
-        "memory" => state::SettingsTab::Memory,
-        "mcp" => state::SettingsTab::Mcp,
-        _ => state::SettingsTab::General,
-    };
+    let parsed = state::SettingsTab::from_wire(tab).unwrap_or_default();
     let _ = LAUNCH_SETTINGS.set(parsed);
 }
 
@@ -96,11 +89,7 @@ pub fn open_on_launch(project_dir: std::path::PathBuf) {
 
 /// Explicit launch-time stage view (`--stage conversation|tape|changes`).
 pub fn stage_on_launch(stage: &str) {
-    let parsed = match stage.trim().to_ascii_lowercase().as_str() {
-        "tape" => state::StageTab::Tape,
-        "changes" | "diff" => state::StageTab::Changes,
-        _ => state::StageTab::Conversation,
-    };
+    let parsed = state::StageTab::from_wire(stage).unwrap_or_default();
     let _ = LAUNCH_STAGE.set(parsed);
 }
 
@@ -188,11 +177,7 @@ pub fn App() -> impl IntoElement {
     if let Some(stage) = LAUNCH_STAGE.get().copied().or_else(|| {
         std::env::var("ALAN_GUI_STAGE")
             .ok()
-            .map(|s| match s.trim().to_ascii_lowercase().as_str() {
-                "tape" => state::StageTab::Tape,
-                "changes" | "diff" => state::StageTab::Changes,
-                _ => state::StageTab::Conversation,
-            })
+            .map(|value| state::StageTab::from_wire(&value).unwrap_or_default())
     }) {
         store.stage_tab.set(stage);
     }
@@ -212,15 +197,9 @@ pub fn App() -> impl IntoElement {
             .set(!LAUNCH_DRAWER_CLOSED.get().copied().unwrap_or(true));
     }
     if let Some(tab) = LAUNCH_SETTINGS.get().copied().or_else(|| {
-        std::env::var("ALAN_GUI_SETTINGS").ok().map(|t| {
-            match t.trim().to_ascii_lowercase().as_str() {
-                "routing" => state::SettingsTab::Routing,
-                "skills" => state::SettingsTab::Skills,
-                "memory" => state::SettingsTab::Memory,
-                "mcp" => state::SettingsTab::Mcp,
-                _ => state::SettingsTab::General,
-            }
-        })
+        std::env::var("ALAN_GUI_SETTINGS")
+            .ok()
+            .map(|value| state::SettingsTab::from_wire(&value).unwrap_or_default())
     }) {
         store.open_settings_tab(tab);
     }
@@ -439,7 +418,7 @@ fn workbench_root(store: Store) -> View {
                 .child(overlay(
                     store,
                     move || store.workstream_form_open.get(),
-                    rail::render,
+                    workstream_form::render,
                 ))
                 .child(overlay(
                     store,
@@ -1189,7 +1168,7 @@ pub(crate) fn register_open_prompt_control(store: Store) {
     register_dismiss_dialog(
         ids::OPEN_PROMPT_DIALOG,
         "Open Project Sheet",
-        "Sidebar",
+        "Project",
         move || store.open_prompt.try_get().is_some_and(|opt| opt.is_some()),
         move || store.close_open_prompt(),
     );
@@ -1302,7 +1281,6 @@ fn yield_bar(store: Store) -> View {
     let yield_deny_parts = use_part::<ButtonParts>(ids::YIELD_DENY);
     let yield_inspect_parts = use_part::<DisclosureParts>(ids::YIELD_INSPECT_OPEN);
     let yield_jump_parts = use_part::<ButtonParts>(ids::YIELD_JUMP);
-    let yield_answer_draft_parts = use_part::<InputParts>(ids::YIELD_ANSWER_DRAFT);
 
     view().child(when(
         move || !store.settings_open.get() && !store.attention().is_empty(),
@@ -1320,10 +1298,17 @@ fn yield_bar(store: Store) -> View {
             let prev_btn = bound_btn(&yield_prev_parts, "‹", Tone::Quiet, |s| s.prev_yield());
             let next_btn = bound_btn(&yield_next_parts, "›", Tone::Quiet, |s| s.next_yield());
             let inspect_label = move || {
-                if store.yield_inspect_open.get() { "Hide" } else { "Inspect" }
+                if store.yield_inspect_open.get() {
+                    "Hide"
+                } else {
+                    "Inspect"
+                }
             };
             let inspect_btn = if let Some(d) = &yield_inspect_parts {
-                d.bind_trigger(button_sized_view(inspect_label, Tone::Plain, BtnSize::Xs), "Inspect Yield")
+                d.bind_trigger(
+                    button_sized_view(inspect_label, Tone::Plain, BtnSize::Xs),
+                    "Inspect Yield",
+                )
             } else {
                 button_sized(inspect_label, Tone::Plain, BtnSize::Xs, move || {
                     store.yield_inspect_open.update(|v| *v = !*v);
@@ -1371,7 +1356,6 @@ fn yield_bar(store: Store) -> View {
                             .child(next_btn.clone())
                     }
                 }))
-
                 .child(
                     text(move || {
                         store
@@ -1402,23 +1386,40 @@ fn yield_bar(store: Store) -> View {
                         let yield_approve_parts = yield_approve_parts.clone();
                         let yield_deny_parts = yield_deny_parts.clone();
                         move || {
-                            let decision_btn = |parts: &Option<ButtonParts>,
-                                                label: &'static str,
-                                                tone: Tone,
-                                                want_reject: bool,
-                                                fallback: &'static str| {
-                                if let Some(p) = parts {
-                                    p.bind_trigger(button_sized_view(label, tone, BtnSize::Xs))
-                                } else {
-                                    button_sized(label, tone, BtnSize::Xs, move || {
-                                        respond_current_yield_choice(store, want_reject, fallback);
-                                    })
-                                }
-                            };
+                            let decision_btn =
+                                |parts: &Option<ButtonParts>,
+                                 label: &'static str,
+                                 tone: Tone,
+                                 want_reject: bool,
+                                 fallback: &'static str| {
+                                    if let Some(p) = parts {
+                                        p.bind_trigger(button_sized_view(label, tone, BtnSize::Xs))
+                                    } else {
+                                        button_sized(label, tone, BtnSize::Xs, move || {
+                                            respond_current_yield_choice(
+                                                store,
+                                                want_reject,
+                                                fallback,
+                                            );
+                                        })
+                                    }
+                                };
                             row()
                                 .gap(px(4.0))
-                                .child(decision_btn(&yield_approve_parts, "Approve", Tone::Primary, false, "approve"))
-                                .child(decision_btn(&yield_deny_parts, "Deny", Tone::Danger, true, "reject"))
+                                .child(decision_btn(
+                                    &yield_approve_parts,
+                                    "Approve",
+                                    Tone::Primary,
+                                    false,
+                                    "approve",
+                                ))
+                                .child(decision_btn(
+                                    &yield_deny_parts,
+                                    "Deny",
+                                    Tone::Danger,
+                                    true,
+                                    "reject",
+                                ))
                         }
                     },
                 ))
@@ -1431,7 +1432,6 @@ fn yield_bar(store: Store) -> View {
 
             let inspect_panel = when(move || store.yield_inspect_open.get(), {
                 let yield_inspect_parts = yield_inspect_parts.clone();
-                let yield_answer_draft_parts = yield_answer_draft_parts.clone();
                 move || {
                     let list = view().child(each(
                         move || {
@@ -1442,17 +1442,8 @@ fn yield_bar(store: Store) -> View {
                         },
                         |att: &state::Attention| att.identity(),
                         {
-                            let yield_answer_draft_parts = yield_answer_draft_parts.clone();
                             move |item: ReadSignal<state::Attention>, _| {
                                 let att = item.get();
-                                let att_for_choices = att.clone();
-                                let att_for_quick = att.clone();
-                                let att_for_submit = att.clone();
-                                let att_for_enter = att.clone();
-                                let is_conf = att.request.kind == RequestKind::Confirmation;
-                                let answerable = att.request.answerable_here();
-                                let choices = att.request.choices();
-                                let quick_answers = att.request.quick_answers();
                                 let mut box_col = column()
                                     .px(px(14.0))
                                     .py(px(10.0))
@@ -1480,98 +1471,9 @@ fn yield_bar(store: Store) -> View {
                                 if let Some(cap) = att.request.capability.clone() {
                                     box_col = box_col.child(mono(format!("Capability: {cap}")));
                                 }
-                                if is_conf {
-                                    let mut opts = row().gap(px(6.0));
-                                    for c in choices {
-                                        let att_btn = att_for_choices.clone();
-                                        let wire = c.clone();
-                                        let tone = if is_reject(&c) {
-                                            Tone::Danger
-                                        } else {
-                                            Tone::Plain
-                                        };
-                                        opts = opts.child(button_sized(
-                                            option_label(&c),
-                                            tone,
-                                            BtnSize::Xs,
-                                            move || store.respond(&att_btn, &wire),
-                                        ));
-                                    }
-                                    box_col = box_col.child(opts);
-                                } else if answerable {
-                                    if !quick_answers.is_empty() {
-                                        let mut qrow = row().gap(px(6.0));
-                                        for (wire, label) in quick_answers {
-                                            let att_q = att_for_quick.clone();
-                                            qrow = qrow.child(button_sized(
-                                                label,
-                                                Tone::Plain,
-                                                BtnSize::Xs,
-                                                move || store.respond(&att_q, &wire),
-                                            ));
-                                        }
-                                        box_col = box_col.child(qrow);
-                                    }
-                                    let ans_input = {
-                                        let inp = input()
-                                            .placeholder("Type answer and press Enter…")
-                                            .value(move || store.answer_draft.get())
-                                            .on_submit(move |_: &str| {
-                                                let ans = store.answer_draft.get_untracked();
-                                                if !ans.trim().is_empty() {
-                                                    store.respond(&att_for_enter, &ans);
-                                                }
-                                            });
-                                        if let Some(p) = &yield_answer_draft_parts {
-                                            p.bind_text_input(inp)
-                                        } else {
-                                            inp.on_change(move |v: &str| {
-                                                store.answer_draft.set(v.to_string())
-                                            })
-                                        }
-                                    };
-                                    box_col = box_col.child(
-                                        row()
-                                            .gap(px(8.0))
-                                            .child(
-                                                view()
-                                                    .flex_1()
-                                                    .px(px(8.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(4.0))
-                                                    .border_1()
-                                                    .border_color(ink::line())
-                                                    .bg(ink::card())
-                                                    .child(ans_input),
-                                            )
-                                            .child(button_sized(
-                                                "Send Answer",
-                                                Tone::Primary,
-                                                BtnSize::Xs,
-                                                move || {
-                                                    let ans = store.answer_draft.get_untracked();
-                                                    if !ans.trim().is_empty() {
-                                                        store.respond(&att_for_submit, &ans);
-                                                    }
-                                                },
-                                            )),
-                                    );
-                                } else {
-                                    box_col = box_col.child(
-                                        row()
-                                            .gap(px(8.0))
-                                            .child(small(
-                                                "This form has several fields. Answer it in the terminal.",
-                                            ))
-                                            .child(button_sized(
-                                                "Terminal ↗",
-                                                Tone::Plain,
-                                                BtnSize::Xs,
-                                                move || store.copy_attach(),
-                                            )),
-                                    );
-                                }
-                                column().child(hairline()).child(box_col)
+                                column()
+                                    .child(hairline())
+                                    .child(box_col.child(decision::answers(store, &att)))
                             }
                         },
                     ));
