@@ -84,20 +84,25 @@ fn path(store: Store, target: &Target) -> String {
         _ => String::new(),
     }
 }
+fn agent_messages(store: Store, target: &Target) -> Vec<crate::model::Message> {
+    if let Target::Agent(k, p) = target
+        && let Some(i) = instance(store, k)
+    {
+        if i.snap.agent == *p {
+            return i.snap.messages;
+        }
+        if let Some(peer) = i.snap.peers.into_iter().find(|peer| peer.path == *p) {
+            return peer.messages;
+        }
+    }
+    vec![]
+}
 fn topic(store: Store, t: &Target) -> String {
     match t {
-        Target::Agent(k, p) => instance(store, k)
-            .and_then(|i| {
-                let messages = if i.snap.agent == *p {
-                    &i.snap.messages
-                } else {
-                    &i.snap.peers.iter().find(|peer| peer.path == *p)?.messages
-                };
-                messages
-                    .iter()
-                    .find(|m| matches!(m.role, Role::User | Role::Command))
-                    .map(|m| preview(&m.text, 52).replace('\n', " "))
-            })
+        Target::Agent(..) => agent_messages(store, t)
+            .into_iter()
+            .find(|m| matches!(m.role, Role::User | Role::Command))
+            .map(|m| preview(&m.text, 52).replace('\n', " "))
             .unwrap_or_else(|| "Alan Agent".into()),
         Target::Namespace(_) => "Namespace".into(),
         Target::Project(_) => "Project".into(),
@@ -484,19 +489,7 @@ fn tag(store: Store, id: Id) -> View {
         )
 }
 fn passive(store: Store, id: Id) -> View {
-    let messages = move || {
-        if let Target::Agent(k, p) = target(store, id)
-            && let Some(i) = instance(store, &k)
-        {
-            if i.snap.agent == p {
-                return i.snap.messages;
-            }
-            if let Some(peer) = i.snap.peers.into_iter().find(|peer| peer.path == p) {
-                return peer.messages;
-            }
-        }
-        vec![]
-    };
+    let messages = move || agent_messages(store, &target(store, id));
     column()
         .flex_1()
         .min_h(px(0.))
@@ -520,15 +513,9 @@ fn passive(store: Store, id: Id) -> View {
                     ))
                     .child(each(
                         move || {
-                            messages()
-                                .into_iter()
-                                .rev()
-                                .take(6)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .enumerate()
-                                .collect::<Vec<_>>()
+                            let all = messages();
+                            let start = all.len().saturating_sub(6);
+                            all.into_iter().skip(start).enumerate().collect::<Vec<_>>()
                         },
                         |(n, m): &(usize, crate::model::Message)| {
                             (*n, crate::model::content_hash(m))

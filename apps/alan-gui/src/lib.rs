@@ -1264,16 +1264,16 @@ fn yield_bar(store: Store) -> View {
 
     view().child(when(
         move || {
-            let focused = store.focused().map(|i| (i.key().to_string(), i.agent_path()));
-            let focused_inline_visible =
-                !store.stage_obscured() && store.stage_tab.get() == state::StageTab::Conversation;
-            let has_background_yield = store.attention().iter().any(|a| {
-                !focused_inline_visible
-                    || focused
+            let inline = (!store.stage_obscured()
+                && store.stage_tab.get() == state::StageTab::Conversation)
+                .then(|| store.focused())
+                .flatten();
+            !store.settings_open.get()
+                && store.attention().iter().any(|a| {
+                    inline
                         .as_ref()
-                        .is_none_or(|(k, agent)| a.key != *k || a.agent != *agent)
-            });
-            !store.settings_open.get() && has_background_yield
+                        .is_none_or(|i| a.key != i.key() || a.agent != i.agent_path())
+                })
         },
         move || {
             let bound_btn = |parts: &Option<ButtonParts>,
