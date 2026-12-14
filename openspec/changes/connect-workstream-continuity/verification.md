@@ -340,3 +340,13 @@ original run ID the Root confirmed the request. Repeating the same request
 kept one idle persistent record with the requested title, original stable
 key, scope, checkpoint, rollout reference and read-only mode. There was no
 active Process or additional dispatch and the Host exited zero.
+
+In a fresh isolated Alan Dev process on macOS arm64, create the researcher
+from Quick Open. Switch to its live request, answer through the attached
+client and switch back to the original Root tile. The native action row
+showed the child's historical PID and completed status. Activate `Keep…`,
+edit the prefilled name and choose `Keep work`. The updated receipt showed
+the new title and `Kept`. An independent catalog read observed that title
+on one idle persistent record with one terminal dispatch and no active
+child. Quit stopped the managed Host and exited zero. The test did not
+exercise promotion from old history or a different boot.

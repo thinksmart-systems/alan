@@ -1268,8 +1268,11 @@ fn transcript(store: Store) -> View {
                     .selectable(true)
             },
         ))
+        .child(kept_work::receipts(store))
         .child(actions(store))
 }
+
+mod kept_work;
 
 pub(crate) fn message_row(message: Message) -> View {
     let (label, mark, content) = match message.role {
@@ -1398,7 +1401,16 @@ fn actions(store: Store) -> View {
             .map(|i| {
                 let scope = format!("{}|{}", i.key(), i.agent_path());
                 let n = i.snap.actions.len();
-                let raw = i.snap.actions[n.saturating_sub(16)..].to_vec();
+                let raw = i.snap.actions[n.saturating_sub(16)..]
+                    .iter()
+                    .filter(|action| {
+                        !i.snap
+                            .completed
+                            .iter()
+                            .any(|item| item.action_id == action.id)
+                    })
+                    .cloned()
+                    .collect();
                 group_actions(raw)
                     .into_iter()
                     .map(|g| (scope.clone(), g))
