@@ -83,6 +83,25 @@ struct ActionTrack {
     last_preview: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingRequestSnapshot {
+    kind: String,
+    title: Option<String>,
+    prompt: String,
+    options: Vec<String>,
+    default_option: Option<String>,
+    capability: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActionResultDocument {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    result_preview: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireUiEvent {
@@ -142,7 +161,7 @@ pub struct AppEventStream {
     active_thinking: String,
     thinking_open: bool,
     actions_state: HashMap<String, ActionTrack>,
-    emitted_requests: HashSet<String>,
+    emitted_requests: HashMap<String, PendingRequestSnapshot>,
     resolved_requests: HashSet<String>,
 }
 
@@ -174,7 +193,7 @@ impl AppEventStream {
             active_thinking: String::new(),
             thinking_open: false,
             actions_state: HashMap::new(),
-            emitted_requests: HashSet::new(),
+            emitted_requests: HashMap::new(),
             resolved_requests: HashSet::new(),
         })
     }
@@ -257,15 +276,34 @@ impl AppEventStream {
             .read_trimmed(&format!("{base}/name"))
             .await
             .unwrap_or_default();
-        let title = self
-            .read_trimmed(&format!("{base}/title"))
+        let result_doc = self
+            .read_trimmed(&format!("{base}/result"))
             .await
-            .unwrap_or_else(|| name.clone());
+            .and_then(|raw| serde_json::from_str::<ActionResultDocument>(&raw).ok());
+        let title = result_doc
+            .as_ref()
+            .and_then(|doc| doc.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(name.clone())
+                }
+            })
+            .unwrap_or_default();
         let status = self
             .read_trimmed(&format!("{base}/status"))
             .await
             .unwrap_or_default();
-        let preview = self.read_trimmed(&format!("{base}/preview")).await;
+        let preview = match result_doc
+            .as_ref()
+            .and_then(|doc| doc.result_preview.clone())
+            .filter(|p| !p.trim().is_empty())
+        {
+            Some(p) => Some(p),
+            None => self.read_trimmed(&format!("{base}/output")).await,
+        };
 
         let entry = self.actions_state.entry(call_id.to_string()).or_default();
         if !name.is_empty() {
@@ -312,6 +350,7 @@ impl AppEventStream {
             .unwrap_or_default();
 
         if is_terminal_request_status(&status) {
+            self.emitted_requests.remove(request_id);
             if self.resolved_requests.insert(request_id.to_string()) {
                 self.queued.push_back(AppEvent::YieldResolved {
                     request_id: request_id.to_string(),
@@ -321,18 +360,22 @@ impl AppEventStream {
             return;
         }
 
-        if !self.emitted_requests.insert(request_id.to_string()) {
-            return;
-        }
-        let kind = self
-            .read_trimmed(&format!("{base}/kind"))
-            .await
-            .unwrap_or_else(|| "unknown".to_string());
+        let kind = self.read_trimmed(&format!("{base}/kind")).await;
         let title = self.read_trimmed(&format!("{base}/title")).await;
         let prompt = self
             .read_trimmed(&format!("{base}/prompt"))
             .await
             .unwrap_or_default();
+        // Wait until the producer writes at least `kind` or `prompt` after `created:rN`.
+        let Some(kind) = kind.or_else(|| {
+            if prompt.is_empty() {
+                None
+            } else {
+                Some("unknown".to_string())
+            }
+        }) else {
+            return;
+        };
         let options = self
             .read_trimmed(&format!("{base}/options"))
             .await
@@ -349,6 +392,21 @@ impl AppEventStream {
         let default_option = self.read_trimmed(&format!("{base}/default_option")).await;
         let capability = self.read_trimmed(&format!("{base}/capability")).await;
         let reason = self.read_trimmed(&format!("{base}/reason")).await;
+
+        let snapshot = PendingRequestSnapshot {
+            kind: kind.clone(),
+            title: title.clone(),
+            prompt: prompt.clone(),
+            options: options.clone(),
+            default_option: default_option.clone(),
+            capability: capability.clone(),
+            reason: reason.clone(),
+        };
+        if self.emitted_requests.get(request_id) == Some(&snapshot) {
+            return;
+        }
+        self.emitted_requests
+            .insert(request_id.to_string(), snapshot);
 
         self.queued.push_back(AppEvent::PendingRequest {
             request_id: request_id.to_string(),
@@ -624,6 +682,125 @@ mod tests {
                     error: None,
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn event_stream_decodes_action_result_json_and_updates_pending_requests() {
+        let fs = Arc::new(MemFs::writable());
+        let client = ApClient::new(fs);
+        let root_fid = alan_ap::Fid(200);
+        for dir in [
+            vec!["agent"],
+            vec!["agent", "root"],
+            vec!["agent", "root", "io"],
+            vec!["agent", "root", "actions"],
+            vec!["agent", "root", "actions", "a1"],
+            vec!["agent", "root", "requests"],
+            vec!["agent", "root", "requests", "r1"],
+            vec!["agent", "root", "machine"],
+            vec!["agent", "root", "machine", "ui"],
+        ] {
+            let (name, parent) = dir.split_last().unwrap();
+            let parent_parts: Vec<String> = parent.iter().map(|s| s.to_string()).collect();
+            client
+                .server()
+                .walk(alan_ap::Fid::ROOT, root_fid, &parent_parts)
+                .await
+                .unwrap();
+            let new_fid = alan_ap::Fid(201);
+            client
+                .server()
+                .create(root_fid, new_fid, name, alan_ap::FileKind::Dir)
+                .await
+                .unwrap();
+            client.server().clunk(new_fid).await.unwrap();
+            client.server().clunk(root_fid).await.unwrap();
+        }
+
+        client
+            .create_and_write("/agent/root/io/output", b"")
+            .await
+            .unwrap();
+        client
+            .create_and_write("/agent/root/actions/events", b"")
+            .await
+            .unwrap();
+        client
+            .create_and_write("/agent/root/requests/events", b"")
+            .await
+            .unwrap();
+        client
+            .create_and_write("/agent/root/machine/ui/events", b"")
+            .await
+            .unwrap();
+
+        let mut stream = AppEventStream::open(client.clone(), "/agent/root")
+            .await
+            .unwrap();
+
+        // Action with AgentFS JSON `result` document (`title` + `result_preview`).
+        client
+            .create_and_write("/agent/root/actions/a1/name", b"bash")
+            .await
+            .unwrap();
+        client
+            .create_and_write("/agent/root/actions/a1/status", b"running")
+            .await
+            .unwrap();
+        client
+            .create_and_write(
+                "/agent/root/actions/a1/result",
+                br#"{"title":"Run tests","result_preview":"running 3 tests..."}"#,
+            )
+            .await
+            .unwrap();
+        stream.handle_action_event("created:a1").await;
+        assert_eq!(
+            stream.queued.pop_front(),
+            Some(AppEvent::ToolStarted {
+                call_id: "a1".to_string(),
+                name: "bash".to_string(),
+                title: "Run tests".to_string(),
+            })
+        );
+        assert_eq!(
+            stream.queued.pop_front(),
+            Some(AppEvent::ToolProgress {
+                call_id: "a1".to_string(),
+                preview: "running 3 tests...".to_string(),
+            })
+        );
+
+        // Request creation before metadata exists must not lock out subsequent updates.
+        stream.handle_request_event("created:r1").await;
+        assert!(stream.queued.is_empty());
+
+        client
+            .create_and_write("/agent/root/requests/r1/kind", b"confirmation")
+            .await
+            .unwrap();
+        client
+            .create_and_write("/agent/root/requests/r1/prompt", b"Approve merge?")
+            .await
+            .unwrap();
+        client
+            .create_and_write("/agent/root/requests/r1/options", br#"["approve","deny"]"#)
+            .await
+            .unwrap();
+        stream.handle_request_event("r1:options").await;
+        assert_eq!(
+            stream.queued.pop_front(),
+            Some(AppEvent::PendingRequest {
+                request_id: "r1".to_string(),
+                kind: "confirmation".to_string(),
+                title: None,
+                prompt: "Approve merge?".to_string(),
+                options: vec!["approve".to_string(), "deny".to_string()],
+                default_option: None,
+                capability: None,
+                reason: None,
+            })
         );
     }
 }
