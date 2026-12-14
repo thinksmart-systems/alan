@@ -40,7 +40,7 @@ Defines the `nsh-ui-sdk` semantic automation, dual-tier IPC capability surface (
 
 #### Scenario: Channel B snapshot, query, and observe hide non-viewport controls
 - **WHEN** a caller issues `snapshot`, `query`, or `observe` over `viewport.sock`
-- **THEN** `dispatch_viewport_ipc_request` returns only `alan.session.focus` and allowlisted `alan.viewport.*` controls (`stage_tab`, `bay_open`, `namespace_location`, `inspector_open`, `inspector_tab`, `diff_file`, `tape_frame`, `composer_draft`, `notice`), stripping all `alan.yield.*`, `alan.mount.*`, `alan.settings.*`, and `alan.composer.submit` entries
+- **THEN** `dispatch_viewport_ipc_request` returns only `alan.session.focus` and allowlisted `alan.viewport.*` controls (`stage_tab`, `namespace_location`, `inspector_open`, `inspector_tab`, `diff_file`, `tape_frame`, `composer_draft`, `notice`), stripping all `alan.yield.*`, `alan.mount.*`, `alan.settings.*`, and `alan.composer.submit` entries
 
 #### Scenario: Channel B act allows only presentation controls and denies privileged mutations
 - **WHEN** a caller issues `act` over `viewport.sock` targeting `alan.viewport.stage_tab` or `alan.viewport.composer_draft` versus targeting `alan.yield.approve`, `alan.settings.posture`, `alan.mount.*`, `alan.stage.rollback`, or `alan.composer.submit`
@@ -57,15 +57,15 @@ Defines the `nsh-ui-sdk` semantic automation, dual-tier IPC capability surface (
 - **AND** never forward raw runtime text, replay an existing notice on attach or focus change, or attribute successful file restoration to the hint
 
 ### Requirement: Incremental Headless Parts and Behaviors migration preserves keyboard and overlay behavior
-`Alan.app` SHALL adopt `nsh-ui-sdk` Headless Parts (`use_*_parts`), `use_revealed_scope_unit`, `AgentLayerStack`, and `RovingFocus` in owning view modules without regressing keyboard, overlay or agent-discovery behavior. Visual presentation (design system, navigator layout, appearance modes) is owned by `polish-alan-gui-pro-workbench`, which supersedes the earlier `Field` / `Swiss` and `hardware.rs` parity clause.
+`Alan.app` SHALL adopt `nsh-ui-sdk` Headless Parts (`use_*_parts`), `use_revealed_scope_unit`, and `AgentLayerStack` in owning view modules without regressing keyboard, overlay or agent-discovery behavior. Visual presentation (design system, navigator layout, appearance modes) is owned by `polish-alan-gui-pro-workbench`, which supersedes the earlier `Field` / `Swiss` and `hardware.rs` parity clause.
 
 #### Scenario: Closed overlays remain offPage-discoverable and auto-reveal on act
-- **WHEN** `Settings`, `Command Palette`, `Host Mount Picker`, the collapsed project agent list, or `Right Inspector` is closed and an `nsh-agent/0.3` caller snapshots with `includeOffPage: true` or acts on a nested child control
+- **WHEN** `Settings`, `Command Palette`, `Host Mount Picker`, or `Right Inspector` is closed and an `nsh-agent/0.3` caller snapshots with `includeOffPage: true` or acts on a nested child control
 - **THEN** `use_revealed_scope_unit` keeps `offPage` metadata registered and synchronously mounts the target subtree during `AgentRegistry::act` settle steps without breaking normal UI `effect` reactivity
 
-#### Scenario: Unified AgentLayerStack Escape cascade and RovingFocus preserve keyboard behavior
-- **WHEN** the user opens layered overlays and navigates sidebar project and agent rows with arrow keys
-- **THEN** `AgentLayerStack` dismisses the top-most dismissible layer in deterministic LIFO order on `Esc`, and `RovingFocus` navigates sidebar rows without mouse-cadence regressions
+#### Scenario: Unified AgentLayerStack Escape cascade and Quick Open preserve keyboard behavior
+- **WHEN** the user opens layered overlays and navigates Quick Open results with arrow keys
+- **THEN** `AgentLayerStack` dismisses the top-most dismissible layer in deterministic LIFO order on `Esc`, and arrow keys move through results and Enter activates the selected result
 
 ### Requirement: Semantic focus distinguishes a view from its target
 The registry SHALL distinguish tile identity, view kind and current scoped resource from the selected Process. Viewport hints SHALL remain presentation-only.

@@ -93,11 +93,11 @@ blanket-deny the full `pedantic`, `nursery`, `restriction`, or `cargo` groups.
   before making the lint fatal
 
 ### Requirement: Rust source debt ratchets downward
-New Rust source files under `crates/` SHALL contain no more than 1,000 lines.
+New Rust source files under `crates/` and `apps/alan-gui/` SHALL contain no more than 1,000 lines.
 Existing files above that ceiling MUST have exact checked-in maximums, MUST NOT
 grow, and MUST lower or remove their maximum whenever they shrink.
 
-Line count is an AI-navigability and review ceiling; it MUST NOT be treated as
+Line count is an AI-navigability and review ceiling. It MUST NOT be treated as
 proof of module depth or as permission for cosmetic file splitting.
 
 #### Scenario: New Rust file exceeds the ceiling
@@ -125,6 +125,15 @@ proof of module depth or as permission for cosmetic file splitting.
   and is added to the current ledger
 - **THEN** the new debt entry is rejected
 - **AND** the quality gate fails
+
+#### Scenario: Change an existing oversized GUI source
+- **WHEN** a contributor modifies a GUI Rust source starting at 1,500 or more lines
+- **THEN** its line count must decrease and the recorded maximum must follow
+- **AND** adopting the GUI inventory cannot authorize new debt or raise an existing limit
+
+#### Scenario: Standalone GUI change
+- **WHEN** a pull request changes only GUI sources
+- **THEN** required CI checks source sizes against the base revision even when CLI build jobs are skipped
 
 ### Requirement: Accepted dependency laws have one complete test surface
 Alan SHALL enforce accepted normal-dependency laws for Alan crates through one
@@ -247,14 +256,14 @@ baseline in the same PR. It MUST NOT increase another debt budget to compensate.
 
 ### Requirement: Rust oversized-source debt reaches zero
 This change SHALL reduce every Rust source under `crates/` to no more than 1,000
-lines and SHALL leave the oversized-source baseline empty. Extracted modules
+lines and SHALL leave no `crates/` entries in the oversized-source baseline. Extracted modules
 MUST represent coherent owners, adapters, models, or test suites rather than
 fixed line ranges.
 
 #### Scenario: Final Rust debt validation runs
 - **WHEN** all Rust refactor slices are complete
 - **THEN** no Rust source under `crates/` exceeds 1,000 lines
-- **AND** the checked-in oversized-source baseline has no entries
+- **AND** the checked-in oversized-source baseline has no entries under `crates/`
 
 #### Scenario: A cosmetic split is proposed
 - **WHEN** an extracted module has no named responsibility or narrower review

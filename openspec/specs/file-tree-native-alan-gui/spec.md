@@ -37,7 +37,7 @@ The `apps/alan-gui/` Rust package SHALL build and verify offline against the pac
 
 #### Scenario: Offline checks pass cleanly on macOS without root workspace changes
 - **WHEN** a developer runs `cargo check --offline --locked`, `cargo test --offline --locked`, and `CARGO_NET_OFFLINE=true nsh check` inside `apps/alan-gui/`
-- **THEN** all checks succeed with dependencies provisioned and without network access while Alan's root workspace files and architecture/source-size gates remain unaffected
+- **THEN** with dependencies provisioned, all checks pass offline and the GUI stays outside the CLI workspace. The repository size gate also checks the standalone GUI
 
 ### Requirement: Lifecycle covers all managed work
 

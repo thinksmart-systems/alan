@@ -60,7 +60,7 @@ Submitting a prompt from the Composer SHALL immediately render the user's messag
 - **AND** the running Agent remains discoverable via Quick Open, Overview, and the System Bar counter
 
 ### Requirement: Swiss Plan 9 visual tokens SHALL enforce sharp 0–2px geometry, progressive disclosure, and reactive theming
-All `apps/alan-gui` surfaces SHALL use unified `0–2px` corner radii (`R_SM = 0`, `R_MD = 2`), keep internal runtime jargon out of primary chrome, prefill and focus Composer when clicking Starter Prompts, render `▲`/`▼` sort indicators on Activity Overview column headers, and update theme colors reactively without remounting the view tree.
+All `apps/alan-gui` surfaces SHALL use unified `0–2px` corner radii (`R_SM = 0`, `R_MD = 2`), keep internal runtime jargon out of primary chrome, prefill and focus Composer when clicking Starter Prompts, and update theme colors reactively without remounting the view tree.
 
 #### Scenario: Starter Prompt prefills without blind submission
 - **WHEN** the user clicks a Starter Prompt on the Project Launchpad
