@@ -1,16 +1,15 @@
-//! Inspector (`320px`, collapsed by default, `⌘I`) with three tabs:
+//! Inspector (`320px`, collapsed by default, `⌘I`) with two tabs:
 //! - `Context`: host mounts and staged Mount Chips, isolation policy, Memory Stores and the
 //!   Cron Inbox.
 //! - `Usage`: session tokens, cost, context window, budget limits and model connections,
 //!   each figure shown once.
-//! - `Files`: read-only aP namespace browser and `Mount in Finder` (`alan ns reify`).
 
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, OffPageDescriptor};
 use nsh_ui_sdk::{
-    ButtonParts, ButtonPartsConfig, DisclosureParts, DisclosurePartsConfig, InputPartsConfig,
-    SwitchPartsConfig, TabsParts, TabsPartsConfig, use_button_parts, use_disclosure_parts,
-    use_input_parts, use_part, use_revealed_scope_unit, use_switch_parts, use_tabs_parts,
+    ButtonParts, ButtonPartsConfig, DisclosureParts, DisclosurePartsConfig, SwitchPartsConfig,
+    TabsParts, TabsPartsConfig, use_button_parts, use_disclosure_parts, use_part,
+    use_revealed_scope_unit, use_switch_parts, use_tabs_parts,
 };
 use serde_json::Value;
 
@@ -21,9 +20,6 @@ use crate::state::{DrawerTab, SettingsTab, Store};
 use crate::tactile;
 use nsh_ui_sdk::AgentChoice;
 
-/// Registers Right Inspector semantic controls: live `INSPECTOR_PINNED` & `INSPECTOR_OPEN`
-/// (`use_disclosure_parts`) plus `use_revealed_scope_unit`-scoped `INSPECTOR_TAB`,
-/// `INSPECTOR_FS_PATH`, and `INSPECTOR_FINDER_MOUNT`.
 pub(crate) fn register_inspector_controls(store: Store) {
     let _ = use_switch_parts(
         SwitchPartsConfig::new(
@@ -66,11 +62,6 @@ pub(crate) fn register_inspector_controls(store: Store) {
                 .reveals(true)
                 .items(DrawerTab::agent_items())
                 .actions(["setValue"]),
-            OffPageDescriptor::new("input")
-                .id(ids::INSPECTOR_FS_PATH)
-                .label("Namespace Filesystem Path")
-                .section("Inspector")
-                .actions(["setValue", "clear"]),
             OffPageDescriptor::new("button")
                 .id(ids::INSPECTOR_FINDER_MOUNT)
                 .label("Mount Namespace in Finder")
@@ -95,25 +86,6 @@ pub(crate) fn register_inspector_controls(store: Store) {
                 )
                 .section("Inspector")
                 .reveal_by(ids::INSPECTOR_OPEN, true),
-            );
-
-            let _ = use_input_parts(
-                InputPartsConfig::new(
-                    ids::INSPECTOR_FS_PATH,
-                    "Namespace Filesystem Path",
-                    move || untracked(|| store.fs_path.try_get()).unwrap_or_default(),
-                    move |next| {
-                        let path = if next.trim().is_empty() { "/" } else { next };
-                        store.browse_fs(path.to_string());
-                        Ok(())
-                    },
-                )
-                .section("Inspector")
-                .reveal_by(ids::INSPECTOR_OPEN, true)
-                .on_clear(move || {
-                    store.browse_fs("/".to_string());
-                    Ok(())
-                }),
             );
 
             let _ = use_button_parts(
@@ -177,8 +149,7 @@ pub fn render(store: Store) -> View {
     };
     let mut tabs_bar = segmented_bar()
         .child(tab("Context", DrawerTab::Mnt))
-        .child(tab("Usage", DrawerTab::Usage))
-        .child(tab("Files", DrawerTab::Fs));
+        .child(tab("Usage", DrawerTab::Usage));
     if let Some(tabs) = &tab_parts {
         tabs_bar = tabs.bind_list(tabs_bar);
     }
@@ -210,10 +181,6 @@ pub fn render(store: Store) -> View {
         .child(when(
             move || store.drawer_tab.get() == DrawerTab::Usage,
             move || usage_tab(store),
-        ))
-        .child(when(
-            move || store.drawer_tab.get() == DrawerTab::Fs,
-            move || fs_tab(store),
         ));
     if let Some(open) = &open_parts {
         panel = open.bind_content(panel);
@@ -263,6 +230,49 @@ fn mnt_tab(store: Store) -> View {
         .gap(px(20.0))
         .p(px(16.0))
         .child(project_mounts_section(store))
+        .child(when(
+            move || store.focus.get().is_some(),
+            move || {
+                let mounted = move || {
+                    store
+                        .focus
+                        .get()
+                        .and_then(|key| store.mounted_paths.with(|m| m.get(&key).cloned()))
+                };
+                let label = move || {
+                    if mounted().is_some() {
+                        "Unmount from Finder"
+                    } else {
+                        "Mount in Finder"
+                    }
+                };
+                view()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        if let Some(parts) = use_part::<ButtonParts>(ids::INSPECTOR_FINDER_MOUNT) {
+                            parts.bind_trigger(button_sized_view(label, Tone::Plain, BtnSize::Xs))
+                        } else {
+                            button_sized(label, Tone::Plain, BtnSize::Xs, move || {
+                                if let Some(key) = store.focus.get_untracked() {
+                                    store.toggle_finder_mount(&key);
+                                }
+                            })
+                        },
+                    )
+                    .child(when(
+                        move || mounted().is_some(),
+                        move || {
+                            path(move || {
+                                mounted()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default()
+                            })
+                        },
+                    ))
+            },
+        ))
         .child(memory_section(store))
         .child(inbox_section(store));
 
@@ -878,242 +888,6 @@ fn usage_tab(store: Store) -> View {
         .child(scroll().flex_1().min_h(px(0.0)).child(body_view))
 }
 
-fn fs_tab(store: Store) -> View {
-    let mounted = move || {
-        store
-            .focus
-            .get()
-            .and_then(|k| store.mounted_paths.with(|m| m.get(&k).cloned()))
-    };
-
-    let quick = row()
-        .gap(px(4.0))
-        .child(button_sized("/", Tone::Plain, BtnSize::Xs, move || {
-            store.browse_fs("/".into())
-        }))
-        .child(button_sized("/proc", Tone::Plain, BtnSize::Xs, move || {
-            store.browse_fs("/proc".into())
-        }))
-        .child(button_sized(
-            "/agent",
-            Tone::Plain,
-            BtnSize::Xs,
-            move || store.browse_fs("/agent".into()),
-        ))
-        .child(button_sized("/mnt", Tone::Plain, BtnSize::Xs, move || {
-            store.browse_fs("/mnt".into())
-        }))
-        .child(view().flex_1())
-        .child(button_sized("Up", Tone::Plain, BtnSize::Xs, move || {
-            let cur = store.fs_path.get_untracked();
-            store.browse_fs(parent_ns_path(&cur));
-        }));
-
-    let is_unlaunched = move || store.focused().is_none();
-
-    let tree = view()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .p(px(12.0))
-        .child(when(is_unlaunched, move || {
-            view()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .py(px(6.0))
-                .child(small(move || {
-                    if store.is_starting_selected_project() {
-                        "Root is starting… /fs namespace will mount automatically.".to_string()
-                    } else if store.focused_project().is_some() {
-                        "Project is idle — submit a prompt to inspect the live /fs namespace."
-                            .to_string()
-                    } else {
-                        "Select a project or attach a running Alan instance to browse /fs."
-                            .to_string()
-                    }
-                }))
-        }))
-        .child(when(
-            move || !is_unlaunched(),
-            move || {
-                card()
-                    .p(px(8.0))
-                    .gap(px(5.0))
-                    .child(
-                        row()
-                            .gap(px(6.0))
-                            .child(section("Namespace"))
-                            .child(view().flex_1())
-                            .child({
-                                let finder_btn_view = button_sized_view(
-                                    move || {
-                                        if mounted().is_some() {
-                                            "Unmount"
-                                        } else {
-                                            "Mount in Finder"
-                                        }
-                                    },
-                                    Tone::Plain,
-                                    BtnSize::Xs,
-                                );
-                                if let Some(parts) =
-                                    use_part::<ButtonParts>(ids::INSPECTOR_FINDER_MOUNT)
-                                {
-                                    parts.bind_trigger(finder_btn_view)
-                                } else {
-                                    button_sized(
-                                        move || {
-                                            if mounted().is_some() {
-                                                "Unmount"
-                                            } else {
-                                                "Mount in Finder"
-                                            }
-                                        },
-                                        Tone::Plain,
-                                        BtnSize::Xs,
-                                        move || {
-                                            if let Some(key) = store.focus.get_untracked() {
-                                                store.toggle_finder_mount(&key);
-                                            }
-                                        },
-                                    )
-                                }
-                            }),
-                    )
-                    .child(when(
-                        move || mounted().is_some(),
-                        move || {
-                            path(move || {
-                                mounted()
-                                    .map(|p| format!("Finder: {}", p.display()))
-                                    .unwrap_or_default()
-                            })
-                        },
-                    ))
-            },
-        ))
-        .child(when(move || !is_unlaunched(), move || quick.clone()))
-        .child(when(
-            move || !is_unlaunched(),
-            move || path(move || store.fs_path.get()),
-        ))
-        .child(when(move || !is_unlaunched(), divider_h))
-        .child(when(
-            move || !is_unlaunched() && store.fs_entries.with(Vec::is_empty),
-            || caption("Pick a folder above to browse the session namespace."),
-        ))
-        .child(when(
-            move || !is_unlaunched() && !store.fs_entries.with(Vec::is_empty),
-            move || {
-                view().flex().flex_col().gap(px(1.0)).child(each(
-                    move || {
-                        let fk = store.focus.get().unwrap_or_default();
-                        store
-                            .fs_entries
-                            .get()
-                            .into_iter()
-                            .map(|e| (fk.clone(), e))
-                            .collect::<Vec<_>>()
-                    },
-                    Clone::clone,
-                    move |entry, _| {
-                        let (_, e) = entry.get();
-                        let click_path = e.path.clone();
-                        let is_dir = e.is_dir;
-                        let selected_path = e.path.clone();
-                        list_row(
-                            move || {
-                                store
-                                    .fs_preview
-                                    .get()
-                                    .is_some_and(|p| p.path == selected_path)
-                            },
-                            move || {
-                                if is_dir {
-                                    store.browse_fs(click_path.clone());
-                                } else {
-                                    store.preview_fs(click_path.clone());
-                                }
-                            },
-                        )
-                        .flex_row()
-                        .items_center()
-                        .child(body(if e.is_dir {
-                            format!("{}/", e.name)
-                        } else {
-                            e.name
-                        }))
-                        .child(view().flex_1())
-                        .child(caption(if is_dir {
-                            "dir"
-                        } else {
-                            "file"
-                        }))
-                    },
-                ))
-            },
-        ))
-        .child(when(
-            move || store.fs_preview.get().is_some(),
-            move || {
-                view()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(divider_h())
-                    .child(path(move || {
-                        store
-                            .fs_preview
-                            .get()
-                            .map(|p| {
-                                if p.truncated {
-                                    format!("{} (truncated 16KB)", p.path)
-                                } else {
-                                    p.path
-                                }
-                            })
-                            .unwrap_or_default()
-                    }))
-                    .child(
-                        view()
-                            .flex()
-                            .flex_col()
-                            .p(px(8.0))
-                            .rounded(px(3.0))
-                            .border_1()
-                            .border_color(ink::line())
-                            .bg(ink::well())
-                            .child(mono(move || {
-                                store
-                                    .fs_preview
-                                    .get()
-                                    .map(|p| p.content)
-                                    .unwrap_or_default()
-                            })),
-                    )
-            },
-        ));
-
-    view()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .child(scroll().flex_1().min_h(px(0.0)).child(tree))
-}
-
-fn parent_ns_path(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == "/" {
-        return "/".into();
-    }
-    match trimmed.rsplit_once('/') {
-        Some(("", _)) | None => "/".into(),
-        Some((parent, _)) => parent.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn grant_row_and_ns_parent_paths_normalize_cleanly() {
+    fn grant_rows_normalize_cleanly() {
         assert_eq!(
             parse_grant_row("/mnt/host/notes · read_only"),
             ("/mnt/host/notes".to_string(), "RO".to_string())
@@ -1156,8 +930,5 @@ mod tests {
             parse_grant_row("/mnt/host/repo · read_write"),
             ("/mnt/host/repo".to_string(), "RW".to_string())
         );
-        assert_eq!(parent_ns_path("/agent/42/machine"), "/agent/42");
-        assert_eq!(parent_ns_path("/agent"), "/");
-        assert_eq!(parent_ns_path("/"), "/");
     }
 }

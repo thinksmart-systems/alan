@@ -14,9 +14,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::client::{Session, Snapshot, attach};
 use crate::discovery::Candidate;
-use crate::model::{
-    FsEntry, FsPreview, MountChip, Utf8Carry, format_prompt_with_mounts, parse_submission_intent,
-};
+use crate::model::{MountChip, Utf8Carry, format_prompt_with_mounts, parse_submission_intent};
 
 /// Debounce between an owner event and the re-read it triggers.
 const COALESCE: Duration = Duration::from_millis(120);
@@ -44,14 +42,6 @@ pub enum Intent {
         key: Key,
         agent: String,
         epoch: u64,
-    },
-    Browse {
-        key: Key,
-        path: String,
-    },
-    Preview {
-        key: Key,
-        path: String,
     },
     Control {
         key: Key,
@@ -124,15 +114,6 @@ pub enum Update {
         epoch: u64,
         end_offset: u64,
         text: String,
-    },
-    FsDir {
-        key: Key,
-        path: String,
-        entries: Vec<FsEntry>,
-    },
-    FsFile {
-        key: Key,
-        preview: FsPreview,
     },
     Lost {
         key: Key,
@@ -239,8 +220,6 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                     | Intent::Submit { key, .. }
                     | Intent::Respond { key, .. }
                     | Intent::FocusAgent { key, .. }
-                    | Intent::Browse { key, .. }
-                    | Intent::Preview { key, .. }
                     | Intent::Control { key, .. } => key.clone(),
                     _ => continue,
                 };
@@ -539,41 +518,6 @@ async fn refresh_loop(
                     Intent::Namespace{path,seq,..}=>{
                         let page=crate::desktop::read_page(session,&path).await;
                         let _=updates.send(Update::Namespace{key:key.into(),seq,page});
-                    }
-                    Intent::Browse { path, .. } => {
-                        match session.list_dir(&path).await {
-                            Ok(entries) => {
-                                let _ = updates.send(Update::FsDir {
-                                    key: key.to_string(),
-                                    path,
-                                    entries,
-                                });
-                            }
-                            Err(err) => {
-                                let _ = updates.send(Update::Receipt {
-                                    key: key.to_string(),
-                                    message: format!("{err:#}"),
-                                    ok: false,
-                                });
-                            }
-                        }
-                    }
-                    Intent::Preview { path, .. } => {
-                        match session.read_preview(&path).await {
-                            Ok(preview) => {
-                                let _ = updates.send(Update::FsFile {
-                                    key: key.to_string(),
-                                    preview,
-                                });
-                            }
-                            Err(err) => {
-                                let _ = updates.send(Update::Receipt {
-                                    key: key.to_string(),
-                                    message: format!("{err:#}"),
-                                    ok: false,
-                                });
-                            }
-                        }
                     }
                     other if last.as_ref().is_some_and(|s|s.child_issue.is_some())=>{
                         reject_write(other,updates);

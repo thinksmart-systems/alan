@@ -493,10 +493,10 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
             || {
                 use_part::<TabsParts>(ids::INSPECTOR_TAB)
                     .expect("INSPECTOR_TAB revealed")
-                    .select("files")
+                    .select("usage")
                     .unwrap();
             },
-            json!("files"),
+            json!("usage"),
             AgentStep::new(ids::INSPECTOR_TAB, "setValue").with_arg(json!("context")),
             json!("context"),
         );
@@ -550,14 +550,13 @@ fn phase2_off_page_auto_reveal_opens_closed_dialogs_and_disclosures() {
         assert_eq!(store.mount_picker_query.get_untracked(), "/tmp");
         store.close_mount_picker();
 
-        // 4. Right Inspector -> INSPECTOR_TAB & INSPECTOR_FS_PATH
         assert!(!store.drawer_open.get_untracked());
-        assert_off_page_auto_reveal(registry, ids::INSPECTOR_TAB, "setValue", &[json!("files")]);
+        assert_off_page_auto_reveal(registry, ids::INSPECTOR_TAB, "setValue", &[json!("usage")]);
         assert!(store.drawer_open.get_untracked());
-        assert_eq!(store.drawer_tab.get_untracked(), DrawerTab::Fs);
+        assert_eq!(store.drawer_tab.get_untracked(), DrawerTab::Usage);
         store.close_drawer();
 
-        // 5. Collapsed project agent list + nested `New workstream` 2-hop auto-reveal
+        assert!(<DrawerTab as nsh_ui_sdk::AgentChoice>::from_wire("files").is_none());
         store.close_rack_bay();
         assert!(!store.rack_bay_open.get_untracked());
         assert!(!store.workstream_form_open.get_untracked());
@@ -1243,8 +1242,7 @@ fn confirmed_guarded_controls_reject_missing_explicit_targets() {
         store.answer_draft.set("decoy ui answer".to_string());
         store.add_mount_chip(PathBuf::from("/tmp/chip-g1"), false);
 
-        // Open inspector & workstream form so revealed guarded controls are mounted.
-        assert_off_page_auto_reveal(registry, ids::INSPECTOR_TAB, "setValue", &[json!("files")]);
+        assert_off_page_auto_reveal(registry, ids::INSPECTOR_TAB, "setValue", &[json!("usage")]);
         assert_off_page_auto_reveal(
             registry,
             ids::RACK_WORKSTREAM_NAME,

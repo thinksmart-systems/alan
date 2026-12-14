@@ -491,11 +491,6 @@ pub fn items(store: Store) -> Vec<Item> {
         command: Command::OpenDrawer(DrawerTab::Usage),
     });
     out.push(Item {
-        label: "Inspector: Files".into(),
-        hint: "namespace".into(),
-        command: Command::OpenDrawer(DrawerTab::Fs),
-    });
-    out.push(Item {
         label: "Open Settings".into(),
         hint: "⌘,".into(),
         command: Command::OpenSettings,

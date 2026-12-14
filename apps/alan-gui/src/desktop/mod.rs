@@ -170,9 +170,6 @@ pub(crate) fn install(store: Store) {
             store.answer_draft.set(String::new());
             store.viewport_diff_file.set(None);
             store.viewport_tape_frame.set(None);
-            store.fs_preview.set(None);
-            store.fs_entries.set(vec![]);
-            store.fs_path.set("/".into());
         }
         d.owner.set(next.clone());
         d.board.update(|b| {

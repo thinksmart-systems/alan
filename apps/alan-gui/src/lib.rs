@@ -104,7 +104,7 @@ pub fn stage_on_launch(stage: &str) {
     let _ = LAUNCH_STAGE.set(parsed);
 }
 
-/// Explicit launch-time Inspector tab (`--drawer context|usage|files|closed`).
+/// Explicit launch-time Inspector tab (`--drawer context|usage|closed`).
 pub fn drawer_on_launch(drawer: &str) {
     let parsed = <state::DrawerTab as AgentChoice>::from_wire(drawer);
     let _ = LAUNCH_DRAWER.set(parsed.unwrap_or(state::DrawerTab::Mnt));
@@ -217,25 +217,6 @@ pub fn App() -> impl IntoElement {
     }) {
         store.open_settings_tab(tab);
     }
-    let last_fs_focus = signal::<Option<String>>(None);
-    effect(move || {
-        let cur_focus = store.focus.get();
-        let focus_changed = last_fs_focus.with_untracked(|prev| *prev != cur_focus);
-        if focus_changed {
-            last_fs_focus.set(cur_focus.clone());
-            store.fs_entries.set(Vec::new());
-            store.fs_preview.set(None);
-            store.fs_path.set("/".into());
-        }
-        if store.drawer_tab.get() == state::DrawerTab::Fs
-            && store.drawer_open.get()
-            && cur_focus.is_some()
-            && (focus_changed || store.fs_entries.with_untracked(Vec::is_empty))
-        {
-            let p = store.fs_path.get_untracked();
-            store.browse_fs(p);
-        }
-    });
     setup_menu(store);
     let opened = signal(true);
     effect(move || {

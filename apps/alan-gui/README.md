@@ -16,7 +16,7 @@ The Rust NSH 0.9 desktop displays multiple Alan instances on one horizontally sc
 | **Needs You bar** (`⌘J`) | Appears only while a decision is blocking: cycle, `Approve` / `Deny`, `Inspect`, `Jump ↗`. |
 | **Stage** | `Chat` (narrative, collapsed read summaries, subagent rows, Handoff Receipts after user-initiated work), `Tape` (`⌘T`, checkpoints and rollback), `Changes` (`⌘D`). |
 | **Composer** | `↩` send, `⇧↩` newline; while running `↩` queues, `⌘↩` steers, `Esc` stops. Footer: `Mount` (`⌘⇧M`, RO by default, `Tab` toggles RW), trust posture (editable before a session starts), live `ctx % · tokens · cost`. |
-| **Inspector** (`⌘I`) | `Context` (host mounts, memory, inbox), `Usage` (tokens, cost, context window, budget limits, model connections), `Files` (namespace browser, `Mount in Finder`). |
+| **Inspector** (`⌘I`) | `Context` (host mounts, explicit Finder mount, memory, inbox), `Usage` (tokens, cost, context window, budget limits, model connections). Browse files in Namespace. |
 
 Confirmations answer `{"choice":"<option>"}`; single-question forms answer `{"<id>": <value>}`; free-text yields answer plain text.
 
@@ -57,7 +57,7 @@ Supported CLI launch flags:
 - `--open <project-dir>` — open or bind a project directory on launch
 - `--attach <runtime-dir>` — attach directly to a running runtime directory
 - `--stage <conversation|tape|changes>` — initial stage view
-- `--drawer <context|usage|files|closed>` — initial Inspector tab
+- `--drawer <context|usage|closed>` — initial Inspector tab
 - `--settings <general|routing|mcp|skills|memory>` — open Settings on launch
 - `--theme <system|light|dark>` — appearance (`system` follows macOS)
 - `--probe [runtime-dir]` — print headless aP projection without opening a window
