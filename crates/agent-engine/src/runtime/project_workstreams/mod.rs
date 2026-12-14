@@ -8,6 +8,8 @@
 
 pub mod binding;
 mod checkpoint;
+mod fork;
+pub(in crate::runtime) use fork::ForkSource;
 pub mod inbox;
 pub mod lease;
 pub mod ledger;

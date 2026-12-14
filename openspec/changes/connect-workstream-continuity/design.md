@@ -112,3 +112,13 @@ root and read-only restriction as New Agent. Check again under the lease.
 A recorded cwd, saved mount or older Boot must never supply authority.
 A Tool budget wait retains the selected digest and call, so approving
 more budget cannot turn the selection into a model prompt.
+
+### Fork from the last verified result
+
+A bound Client writes the same selection as Resume to `/mnt/work/fork`,
+with a required `fork_title`. Resume rejects that field. Only the explicit
+Root operation reads the selected recorder. It verifies the same bytes
+it reads and quotes only the final assistant text. The existing pending
+tool call retains the selection during a budget pause. Fork creates a
+separate read-only stream and records the source name and digest. It
+takes no source lease, copies no approval and does not change the source.

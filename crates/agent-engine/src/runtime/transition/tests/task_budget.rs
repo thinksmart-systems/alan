@@ -248,7 +248,16 @@ async fn budget_limits_virtual_tool_batch_and_preserves_only_unexecuted_calls() 
 
 #[tokio::test]
 async fn new_agent_budget_extension_replays_exact_creation_without_generation() {
-    use alan_agent_protocol::{ContentPart, NewAgentRequest};
+    check_dispatch_extension(false).await;
+}
+
+#[tokio::test]
+async fn fork_selection_survives_only_the_paused_dispatch() {
+    check_dispatch_extension(true).await;
+}
+
+async fn check_dispatch_extension(fork: bool) {
+    use alan_agent_protocol::{ContentPart, NewAgentRequest, ResumeWorkRequest};
     let mut state = runtime_state_with_provider(SlowRetryableProvider {
         calls: Default::default(),
     });
@@ -262,17 +271,63 @@ async fn new_agent_budget_extension_replays_exact_creation_without_generation() 
     state.runtime_config.ad_hoc_subagent_spawn_enabled = true;
     state.core_config.task_budget.tool_calls = NonZeroU64::new(1).unwrap();
     let id = uuid::Uuid::new_v4();
-    let submission = NewAgentRequest {
+    let mut source = ResumeWorkRequest {
         version: 1,
         id,
         boot_id,
-        project_key: binding.project_key,
+        project_key: binding.project_key.clone(),
         root_pid: 1,
-        role: "review".into(),
+        stream_name: "review".into(),
+        checkpoint_sha256: String::new(),
+        fork_title: Some("Alternative".into()),
         task: "inspect".into(),
-    }
-    .into_submission()
-    .unwrap();
+    };
+    let submission = if fork {
+        use crate::rollout::{RolloutItem, RolloutRecorder};
+        use crate::tape::Message;
+        state.runtime_config.store_bindings = Some(crate::AgentRuntimeStoreBindings {
+            rollouts: dir.path().into(),
+            checkpoints: dir.path().join("checkpoints"),
+            cache: dir.path().join("cache"),
+            tmp: dir.path().join("tmp"),
+            metadata: dir.path().join("metadata"),
+        });
+        let file = dir.path().join("source.jsonl");
+        let msg = Message::Assistant {
+            parts: vec![ContentPart::text("review note")],
+            tool_requests: vec![],
+        };
+        let line = RolloutItem::Message(RolloutRecorder::message_record_from_tape_message(&msg));
+        std::fs::write(
+            &file,
+            format!("{}\n", serde_json::to_string(&line).unwrap()),
+        )
+        .unwrap();
+        let mut row = crate::WorkstreamRecord::new(
+            "review",
+            "review",
+            crate::WorkstreamPersistence::Persistent,
+        );
+        row.rollout_ref = Some(file.display().to_string());
+        row.last_checkpoint_ref.clone_from(&row.rollout_ref);
+        row.record_checkpoint(&binding.project_key, Some(dir.path()), file.to_str())
+            .await;
+        source.checkpoint_sha256 = row.checkpoint_sha256().unwrap().into();
+        crate::upsert_workstream(projects.path(), &binding.project_key, row).unwrap();
+        source.clone().into_submission().unwrap()
+    } else {
+        NewAgentRequest {
+            version: 1,
+            id,
+            boot_id,
+            project_key: binding.project_key,
+            root_pid: 1,
+            role: "review".into(),
+            task: "inspect".into(),
+        }
+        .into_submission()
+        .unwrap()
+    };
     state.machine.accept_submission(&submission.id);
     crate::runtime::task_budget::begin(&mut state)
         .await
@@ -305,6 +360,7 @@ async fn new_agent_budget_extension_replays_exact_creation_without_generation() 
             .tool_payload_by_call_id(&submission.id)
             .is_none()
     );
+    state.machine.finish_submission();
     let request_id = events
         .into_iter()
         .find_map(|e| match e {
@@ -337,10 +393,26 @@ async fn new_agent_budget_extension_replays_exact_creation_without_generation() 
     };
     assert_eq!(call.id, submission.id);
     assert_eq!(call.name, "spawn_subagent");
-    assert_eq!(
-        call.arguments["stream_name"],
-        format!("agent-{}", id.simple())
-    );
-    assert_eq!(call.arguments["create_only"], true);
     assert_eq!(call.arguments["read_only"], true);
+    if fork {
+        assert_eq!(
+            call.arguments["stream_name"],
+            format!("fork-{}", id.simple())
+        );
+        assert_eq!(
+            call.arguments["fork_from"]["checkpoint_sha256"],
+            source.checkpoint_sha256
+        );
+        assert_eq!(
+            state.machine.current_submission_id(),
+            Some(call.id.as_str())
+        );
+        assert_eq!(call.arguments["fork_result"], "review note");
+    } else {
+        assert_eq!(
+            call.arguments["stream_name"],
+            format!("agent-{}", id.simple())
+        );
+        assert_eq!(call.arguments["create_only"], true);
+    }
 }

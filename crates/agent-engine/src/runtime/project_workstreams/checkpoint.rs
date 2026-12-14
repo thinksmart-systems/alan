@@ -68,6 +68,20 @@ async fn revision(
     directory: Option<&Path>,
     checkpoint: Option<&str>,
 ) -> Option<String> {
+    read_revision(project, name, directory, checkpoint, false)
+        .await
+        .map(|(hash, _)| hash)
+}
+
+/// Read fork context from the same descriptor and bytes we hash. Ordinary
+/// verification streams the digest without buffering the recorder.
+pub(super) async fn read_revision(
+    project: &str,
+    name: &str,
+    directory: Option<&Path>,
+    checkpoint: Option<&str>,
+    capture: bool,
+) -> Option<(String, Vec<u8>)> {
     let path = Path::new(checkpoint?);
     if path.parent()? != directory? || path.extension()? != "jsonl" {
         return None;
@@ -97,17 +111,24 @@ async fn revision(
             return None;
         }
         use std::io::Read;
+        if capture && meta.len() > 32 * 1024 * 1024 {
+            return None;
+        }
+        let mut selected = Vec::new();
         let mut bytes = [0; 16384];
         let mut remaining = meta.len();
         while remaining != 0 {
             let count = remaining.min(bytes.len() as u64) as usize;
             file.read_exact(&mut bytes[..count]).ok()?;
             hash.update(&bytes[..count]);
+            if capture {
+                selected.extend_from_slice(&bytes[..count]);
+            }
             remaining -= count as u64;
         }
         let after = file.metadata().ok()?;
         (after.len() == meta.len() && after.modified().ok()? == meta.modified().ok()?)
-            .then(|| hex::encode(hash.finalize()))
+            .then(|| (hex::encode(hash.finalize()), selected))
     })
     .await
     .ok()?

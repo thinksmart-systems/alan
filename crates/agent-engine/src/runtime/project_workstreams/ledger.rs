@@ -92,6 +92,9 @@ pub struct WorkstreamRecord {
     /// Optional user-facing title. Never use as a lease or routing key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Immutable lineage only. Source authority never crosses this link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) forked_from: Option<Box<super::ForkSource>>,
     pub scope: String,
     pub persistence: WorkstreamPersistence,
     pub state: WorkstreamState,
@@ -126,6 +129,7 @@ impl WorkstreamRecord {
             version: WORKSTREAM_RECORD_VERSION,
             name: name.into(),
             display_name: None,
+            forked_from: None,
             scope: scope.into(),
             persistence,
             state: WorkstreamState::Running,

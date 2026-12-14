@@ -1,14 +1,20 @@
 //! One explicit creation or continuation is one governed tool call.
 //! Never ask a model to reinterpret the selection or retry the dispatch.
 use super::*;
+use crate::runtime::project_workstreams::ForkSource;
 use alan_agent_protocol::{
     ContentPart, InputIntent, InputMode, NewAgentRequest, ResumeWorkRequest,
 };
 use anyhow::{Context, ensure};
 
 enum Selection {
-    New { role: String },
-    Resume { checkpoint: String },
+    New {
+        role: String,
+    },
+    Resume {
+        checkpoint: String,
+        fork_title: Option<String>,
+    },
 }
 
 struct Dispatch {
@@ -48,6 +54,7 @@ impl Dispatch {
                 task: r.task,
                 selection: Selection::Resume {
                     checkpoint: r.checkpoint_sha256,
+                    fork_title: r.fork_title,
                 },
             }));
         }
@@ -108,7 +115,7 @@ where
     let store = startup.store.clone();
     ensure!(store.project_key == project, "project changed");
     let name = stream.clone();
-    let (role, revision, binding) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (role, source, binding) = tokio::task::spawn_blocking(move || -> Result<_> {
         let binding = crate::load_project_binding(&store.projects_root, &store.project_key)?
             .context("project unbound")?;
         ensure!(
@@ -122,10 +129,19 @@ where
                 ensure!(row.is_none(), "creation identity already has a Workstream");
                 Ok((role, None, binding))
             }
-            Selection::Resume { checkpoint } => {
+            Selection::Resume {
+                checkpoint,
+                fork_title,
+            } => {
                 let row = row.context("missing Workstream")?;
-                let role = row.display_name.unwrap_or(name).chars().take(120).collect();
-                Ok((role, Some(checkpoint), binding))
+                let role = row
+                    .display_name
+                    .as_deref()
+                    .unwrap_or(&name)
+                    .chars()
+                    .take(120)
+                    .collect();
+                Ok((role, Some((row, checkpoint, fork_title)), binding))
             }
         }
     })
@@ -136,15 +152,33 @@ where
     );
     let mut args = serde_json::json!({"role":role,"task":task,"background":true,
         "read_only":true,"write_mode":"read_only","stream_name":stream});
-    let action = if let Some(revision) = revision {
-        args["expected_checkpoint_sha256"] = revision.into();
+    let (action, role) = if let Some((row, checkpoint, title)) = source {
         args["persistence"] = "persistent".into();
-        "Resume"
+        if let Some(title) = title {
+            // Only the explicit Root request reads the source. Budget approval
+            // replays the same call with its quoted text, never a fresh read.
+            let link = ForkSource {
+                stream_name: stream,
+                checkpoint_sha256: checkpoint,
+            };
+            let (_, dir) = state.runtime_config.delegated_workstream_refs();
+            let note = link.context(&project, dir.as_deref(), &row).await?;
+            args["fork_from"] = serde_json::to_value(link)?;
+            args["fork_result"] = note.into();
+            args["stream_name"] = format!("fork-{}", id.simple()).into();
+            args["role"] = title.clone().into();
+            args["scope"] = title.clone().into();
+            args["create_only"] = true.into();
+            ("Fork", title)
+        } else {
+            args["expected_checkpoint_sha256"] = checkpoint.into();
+            ("Resume", role)
+        }
     } else {
         args["create_only"] = true.into();
         args["persistence"] = "one_off".into();
         args["scope"] = role.clone().into();
-        "New Agent"
+        ("New Agent", role)
     };
     let mut call = NormalizedToolCall {
         id: submission.id.clone(),

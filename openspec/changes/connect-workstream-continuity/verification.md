@@ -386,3 +386,14 @@ from `/mnt/project-request-1/marker.txt` alongside the prior transcript.
 Duplicate submission still yielded one new dispatch. The service test
 also alters checkpoint bytes before promotion, verifies refusal and an
 unchanged Ledger, then restores the exact bytes before the valid request.
+
+### Fork during an active resume
+
+Two isolated macOS arm64 CLI Hosts and a scripted loopback provider
+exercised Keep, restart and Resume. With the resumed child blocked,
+the Client submitted the same Fork operation twice. The original lease
+remained held. One independent read-only child saw the prior result,
+read the current project marker and received no prior tool request.
+The two idle records had distinct recorder references and the fork linked
+to the selected digest. A mismatched operation and stale digest were
+refused in the service test. This does not qualify a writable fork.
