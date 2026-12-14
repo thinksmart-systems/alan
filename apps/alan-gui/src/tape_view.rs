@@ -512,7 +512,7 @@ fn frame_row(
         .gap(px(8.0))
         .px(px(8.0))
         .py(px(7.0))
-        .rounded(px(6.0))
+        .rounded(px(crate::components::R_MD))
         .border_1()
         .border_color(move || {
             if is_selected_frame() || is_selected_cp() {
@@ -557,7 +557,7 @@ fn frame_row(
             view()
                 .px(px(6.0))
                 .py(px(1.0))
-                .rounded(px(4.0))
+                .rounded(px(crate::components::R_MD))
                 .bg(ink::well())
                 .child(
                     text(frame.kind.tag())
@@ -625,7 +625,7 @@ fn frame_row(
                 .mb(px(10.0))
                 .p(px(10.0))
                 .gap(px(8.0))
-                .rounded(px(8.0))
+                .rounded(px(crate::components::R_MD))
                 .border_1()
                 .border_color(ink::line())
                 .bg(ink::well())

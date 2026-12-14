@@ -425,7 +425,7 @@ fn stage_conversation(store: Store) -> View {
 
 fn normalize_isolation_badge(raw: &str) -> String {
     match IsolationBacking::parse(raw) {
-        Some(IsolationBacking::Cow) => "CoW".into(),
+        Some(IsolationBacking::Cow) => "Isolated".into(),
         Some(IsolationBacking::GitWorktree) => "Git worktree".into(),
         Some(IsolationBacking::Shared) => "Shared".into(),
         Some(IsolationBacking::ReadOnly) => "RO".into(),
@@ -457,6 +457,7 @@ fn starter_row(
     summary: &'static str,
     prompt: &'static str,
 ) -> View {
+    let draft_ref = use_part::<InputParts>(ids::COMPOSER_DRAFT).map(|p| p.input_ref());
     row()
         .px(px(12.0))
         .py(px(10.0))
@@ -465,7 +466,9 @@ fn starter_row(
         .hover(|s| s.bg(ink::hover()))
         .on_press(move || {
             store.draft.set(prompt.to_string());
-            store.submit(false);
+            if let Some(r) = &draft_ref {
+                r.focus();
+            }
         })
         .child(
             column()
@@ -474,7 +477,7 @@ fn starter_row(
                 .child(body(title_text).font_weight(FontWeight::MEDIUM))
                 .child(small(summary)),
         )
-        .child(caption("Send"))
+        .child(caption("Use"))
 }
 
 fn project_launchpad(store: Store) -> View {
@@ -644,6 +647,7 @@ fn process_receipts(store: Store) -> View {
                         } else {
                             p.title.clone()
                         };
+                        let pid_tip = format!("Process #{} · {}", p.pid, p.agent_path);
                         column()
                             .gap(px(0.0))
                             .child(when(move || idx.get() > 0, divider_h))
@@ -653,10 +657,13 @@ fn process_receipts(store: Store) -> View {
                                     .h(px(40.0))
                                     .gap(px(10.0))
                                     .cursor_pointer()
-                                    .bg(if active {
-                                        ink::accent_wash()
-                                    } else {
-                                        ink::clear()
+                                    .tooltip(crate::desktop::hint(pid_tip))
+                                    .bg(move || {
+                                        if active {
+                                            ink::accent_wash()
+                                        } else {
+                                            ink::clear()
+                                        }
                                     })
                                     .hover(|s| s.bg(ink::hover()))
                                     .on_press(move || store.reveal_process(&fk, &target))
@@ -668,7 +675,6 @@ fn process_receipts(store: Store) -> View {
                                     .child(
                                         body(title_text).font_weight(FontWeight::MEDIUM).truncate(),
                                     )
-                                    .child(mono_small(format!("#{}", p.pid)))
                                     .child(tag(iso))
                                     .child(view().flex_1())
                                     .child(status(move || p_status_badge.clone()))
@@ -728,15 +734,8 @@ fn notice_banner(store: Store) -> View {
                 .gap(px(4.0))
                 .p(px(12.0))
                 .child(
-                    row()
-                        .gap(px(8.0))
-                        .child(
-                            text(move || notice().map(|n| n.kind).unwrap_or_default())
-                                .text_size(px(ts::CAPTION))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(accent),
-                        )
-                        .child(view().flex_1()),
+                    section(move || notice().map(|n| n.kind).unwrap_or_default())
+                        .text_color(accent),
                 )
                 .child(body(move || {
                     notice().map(|n| n.message).unwrap_or_default()
@@ -1810,7 +1809,7 @@ fn mount_chip_view(
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(4.0))
+                .rounded(px(R_SM))
                 .cursor_pointer()
                 .hover(|s| s.bg(ink::hover()))
                 .on_press(move || store.remove_mount_chip(&remove_path))
@@ -2261,10 +2260,10 @@ fn composer(store: Store) -> View {
                 .px(px(12.0))
                 .pt(px(10.0))
                 .pb(px(8.0))
-                .rounded(px(R_MD + 2.0))
+                .rounded(px(R_MD))
                 .border_1()
-                .border_color(ink::line_strong())
-                .bg(ink::card())
+                .border_color(ink::line_strong)
+                .bg(ink::card)
                 .shadow(lifted())
                 .on_file_drop(move |ev: &FileDropEvent| {
                     handle_dropped_files(store, &ev.uris);

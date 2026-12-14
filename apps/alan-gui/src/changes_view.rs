@@ -232,7 +232,7 @@ fn pill(label: String, fg: Hsla, bg: Hsla, border: Hsla) -> View {
     view()
         .px(px(6.0))
         .py(px(2.0))
-        .rounded(px(4.0))
+        .rounded(px(crate::components::R_MD))
         .border_1()
         .border_color(border)
         .bg(bg)
@@ -382,7 +382,7 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
             view()
                 .w_full()
                 .p(px(10.0))
-                .rounded(px(6.0))
+                .rounded(px(crate::components::R_MD))
                 .border_1()
                 .border_color(ink::line())
                 .bg(ink::well())
@@ -407,7 +407,7 @@ fn changed_file_row(store: Store, file: ChangedFile) -> View {
         .gap(px(8.0))
         .px(px(6.0))
         .py(px(3.0))
-        .rounded(px(4.0))
+        .rounded(px(crate::components::R_MD))
         .border_1()
         .border_color(move || {
             if diff_file_matches(store.viewport_diff_file.get().as_deref(), &match_path) {

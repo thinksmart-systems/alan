@@ -531,6 +531,7 @@ pub(crate) fn restore(store: Store, id: Id) {
 }
 pub use namespace::PageContent;
 pub(crate) use namespace::{HISTORY, read_page};
+pub(crate) use surface::hint;
 
 #[cfg(test)]
 mod tests {

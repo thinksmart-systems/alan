@@ -73,7 +73,7 @@ pub fn render(store: Store) -> View {
             view()
                 .h(px(156.0))
                 .p(px(12.0))
-                .rounded(px(9.0))
+                .rounded(px(crate::components::R_MD))
                 .border_1()
                 .border_color(ink::line_strong())
                 .bg(ink::well())

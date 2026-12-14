@@ -24,8 +24,8 @@
 
 ## PR 3: P2 Swiss Plan 9 Visual Unity & Progressive Disclosure
 
-- [ ] 3.1 Unify `0–2px` sharp Swiss corners across all `apps/alan-gui` views (`R_SM = 0`, `R_MD = 2`).
-- [ ] 3.2 Move secondary jargon (`#pid`, `CoW · git`, `aP`, `Admission unconfirmed`, `BM25 + CJK`) out of primary chrome into progressive disclosure details/tooltips.
-- [ ] 3.3 Make Starter Prompts prefill and focus Composer instead of blind auto-submit.
+- [x] 3.1 Unify `0–2px` sharp Swiss corners across all `apps/alan-gui` views (`R_SM = 0`, `R_MD = 2`).
+- [x] 3.2 Move secondary jargon (`#pid`, `CoW · git`, `aP`, `Admission unconfirmed`, `BM25 + CJK`) out of primary chrome into progressive disclosure details/tooltips.
+- [x] 3.3 Make Starter Prompts prefill and focus Composer instead of blind auto-submit.
 - 3.4 Retired with Activity home. The desktop has no separate Activity table.
-- [ ] 3.5 Make theme tokens reactive (eliminating full-tree `each` remount on Light/Dark switch) and stabilize `each` keys in `inspector.rs` Usage tab and `canvas.rs` Handoff Receipt.
+- [x] 3.5 Make theme tokens reactive (eliminating full-tree `each` remount on Light/Dark switch) and stabilize `each` keys in `inspector.rs` Usage tab and `canvas.rs` Handoff Receipt.

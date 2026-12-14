@@ -1097,7 +1097,7 @@ pub fn render_mount_picker(store: Store) -> View {
 
     let mut panel = card()
         .w(px(540.0))
-        .rounded(px(4.0))
+        .rounded(px(R_MD))
         .border_color(ink::line_strong())
         .shadow(crate::components::floating())
         .child(
@@ -1117,7 +1117,7 @@ pub fn render_mount_picker(store: Store) -> View {
                         .flex_1()
                         .px(px(9.0))
                         .py(px(5.0))
-                        .rounded(px(3.0))
+                        .rounded(px(R_MD))
                         .border_1()
                         .border_color(ink::line())
                         .bg(ink::well())

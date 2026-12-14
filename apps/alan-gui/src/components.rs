@@ -28,17 +28,33 @@ pub mod ts {
 /// Corner radius for controls (buttons, segments, chips, inputs).
 pub const R_SM: f32 = 0.0;
 /// Corner radius for surfaces (cards, panels, composer, dialogs).
-pub const R_MD: f32 = 0.0;
+pub const R_MD: f32 = 2.0;
 
 static DARK_MODE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static DARK_SIGNAL: std::cell::RefCell<Option<Signal<bool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Binds a reactive UI-thread signal so `ink::*` closures repaint in place on theme switches.
+pub fn bind_dark_signal(sig: Signal<bool>) {
+    DARK_SIGNAL.with(|cell| *cell.borrow_mut() = Some(sig));
+}
 
 /// Records the resolved appearance the next render reads through [`ink`].
 pub fn set_dark(dark: bool) {
     DARK_MODE.store(dark, Ordering::Relaxed);
+    DARK_SIGNAL.with(|cell| {
+        if let Some(sig) = *cell.borrow() {
+            let _ = sig.try_set(dark);
+        }
+    });
 }
 
 pub fn is_dark() -> bool {
-    DARK_MODE.load(Ordering::Relaxed)
+    DARK_SIGNAL
+        .with(|cell| cell.borrow().and_then(|sig| sig.try_get()))
+        .unwrap_or_else(|| DARK_MODE.load(Ordering::Relaxed))
 }
 
 pub fn hex(rgb: u32) -> Hsla {
@@ -174,7 +190,12 @@ pub fn row() -> View {
     view().flex().flex_row().items_center().gap(px(8.0))
 }
 
-fn styled(value: impl IntoReactive<SharedString>, size: f32, line: f32, color: Hsla) -> Text {
+fn styled(
+    value: impl IntoReactive<SharedString>,
+    size: f32,
+    line: f32,
+    color: impl IntoReactive<nsh_core::prelude::AdaptiveColor>,
+) -> Text {
     text(value)
         .text_size(px(size))
         .line_height(px(line))
@@ -183,63 +204,63 @@ fn styled(value: impl IntoReactive<SharedString>, size: f32, line: f32, color: H
 
 /// 20pt semibold screen titles.
 pub fn display(value: impl IntoReactive<SharedString>) -> Text {
-    styled(value, ts::DISPLAY, 26.0, ink::text()).font_weight(FontWeight::SEMIBOLD)
+    styled(value, ts::DISPLAY, 26.0, ink::text).font_weight(FontWeight::SEMIBOLD)
 }
 
 /// 15pt semibold section and card titles.
 pub fn title(value: impl IntoReactive<SharedString>) -> Text {
-    styled(value, ts::TITLE, 21.0, ink::text()).font_weight(FontWeight::SEMIBOLD)
+    styled(value, ts::TITLE, 21.0, ink::text).font_weight(FontWeight::SEMIBOLD)
 }
 
 /// 13pt primary reading text.
 pub fn body(value: impl IntoReactive<SharedString>) -> Text {
-    styled(value, ts::BODY, 19.0, ink::text())
+    styled(value, ts::BODY, 19.0, ink::text)
 }
 
 /// 12pt secondary text.
 pub fn small(value: impl IntoReactive<SharedString>) -> Text {
-    styled(value, ts::SMALL, 17.0, ink::muted())
+    styled(value, ts::SMALL, 17.0, ink::muted)
 }
 
 /// 11pt tertiary text and metadata.
 pub fn caption(value: impl IntoReactive<SharedString>) -> Text {
-    styled(value, ts::CAPTION, 15.0, ink::faint())
+    styled(value, ts::CAPTION, 15.0, ink::faint)
 }
 
 /// 12pt tabular monospace for machine data.
 pub fn mono(value: impl IntoReactive<SharedString>) -> Text {
-    styled(value, ts::SMALL, 17.0, ink::text())
+    styled(value, ts::SMALL, 17.0, ink::text)
         .font_family(MONO)
         .tabular_nums()
 }
 
 /// 11pt tabular monospace for dense machine data.
 pub fn mono_small(value: impl IntoReactive<SharedString>) -> Text {
-    styled(value, ts::CAPTION, 15.0, ink::muted())
+    styled(value, ts::CAPTION, 15.0, ink::muted)
         .font_family(MONO)
         .tabular_nums()
 }
 
 /// Host or namespace path.
 pub fn path(value: impl IntoReactive<SharedString>) -> Text {
-    mono_small(value).text_color(ink::faint())
+    mono_small(value).text_color(ink::faint)
 }
 
 /// Sentence-case group label inside panels and pages.
 pub fn section(value: impl IntoReactive<SharedString>) -> Text {
-    styled(value, ts::CAPTION, 15.0, ink::faint()).font_weight(FontWeight::SEMIBOLD)
+    styled(value, ts::CAPTION, 15.0, ink::faint).font_weight(FontWeight::SEMIBOLD)
 }
 
 /// Uppercase sidebar group heading (the only uppercase chrome in the app).
 pub fn group_label(value: impl IntoReactive<SharedString>) -> Text {
-    styled(value, ts::CAPTION, 15.0, ink::faint())
+    styled(value, ts::CAPTION, 15.0, ink::faint)
         .font_weight(FontWeight::SEMIBOLD)
         .uppercase()
         .letter_spacing(px(0.4))
 }
 
 pub fn divider_h() -> View {
-    view().w_full().h(px(1.0)).bg(ink::line())
+    view().w_full().h(px(1.0)).bg(ink::line)
 }
 
 pub fn hairline() -> View {
@@ -247,7 +268,7 @@ pub fn hairline() -> View {
 }
 
 pub fn divider_v() -> View {
-    view().h_full().w(px(1.0)).bg(ink::line())
+    view().h_full().w(px(1.0)).bg(ink::line)
 }
 
 /// Surface with a 1px line and no shadow.
@@ -257,8 +278,8 @@ pub fn card() -> View {
         .flex_col()
         .rounded(px(R_MD))
         .border_1()
-        .border_color(ink::line())
-        .bg(ink::card())
+        .border_color(ink::line)
+        .bg(ink::card)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -294,11 +315,12 @@ pub fn button_sized_view(
     tone: Tone,
     size: BtnSize,
 ) -> View {
-    let (fg, border, bg) = match tone {
-        Tone::Primary => (hex(0xffffff), ink::accent(), ink::accent()),
-        Tone::Danger => (ink::danger(), ink::line_strong(), ink::card()),
-        Tone::Plain => (ink::text(), ink::line_strong(), ink::card()),
-        Tone::Quiet => (ink::muted(), ink::clear(), ink::clear()),
+    type ColorFn = fn() -> Hsla;
+    let (fg, border, bg): (ColorFn, ColorFn, ColorFn) = match tone {
+        Tone::Primary => (|| hex(0xffffff), ink::accent, ink::accent),
+        Tone::Danger => (ink::danger, ink::line_strong, ink::card),
+        Tone::Plain => (ink::text, ink::line_strong, ink::card),
+        Tone::Quiet => (ink::muted, ink::clear, ink::clear),
     };
     let (height, pad_x, font) = match size {
         BtnSize::Xs => (28.0, 10.0, ts::SMALL),
@@ -354,8 +376,8 @@ pub fn segmented_bar() -> View {
         .gap(px(2.0))
         .p(px(2.0))
         .h(px(28.0))
-        .rounded(px(R_SM + 2.0))
-        .bg(ink::select())
+        .rounded(px(R_MD))
+        .bg(ink::select)
 }
 
 /// Visual-only segment without a press handler, for Headless Parts binding.
@@ -497,15 +519,15 @@ pub fn kbd(value: impl IntoReactive<SharedString>) -> View {
         .flex_row()
         .items_center()
         .justify_center()
-        .rounded(px(4.0))
+        .rounded(px(R_MD))
         .border_1()
-        .border_color(ink::line())
-        .bg(ink::well())
+        .border_color(ink::line)
+        .bg(ink::well)
         .child(
             text(value)
                 .text_size(px(ts::CAPTION))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(ink::muted()),
+                .text_color(ink::muted),
         )
 }
 
@@ -521,8 +543,8 @@ pub fn badge(value: impl IntoReactive<SharedString>) -> View {
         .h(px(16.0))
         .flex()
         .items_center()
-        .rounded(px(8.0))
-        .bg(ink::wait())
+        .rounded(px(R_MD))
+        .bg(ink::wait)
         .child(
             text(value)
                 .tabular_nums()
@@ -534,17 +556,21 @@ pub fn badge(value: impl IntoReactive<SharedString>) -> View {
 
 /// Small neutral tag for short machine labels (isolation, `terminal`, `RO`).
 pub fn tag(value: impl IntoReactive<SharedString>) -> View {
-    tag_toned(value, ink::muted(), ink::select())
+    tag_toned(value, ink::muted, ink::select)
 }
 
-pub fn tag_toned(value: impl IntoReactive<SharedString>, fg: Hsla, bg: Hsla) -> View {
+pub fn tag_toned(
+    value: impl IntoReactive<SharedString>,
+    fg: impl IntoReactive<nsh_core::prelude::AdaptiveColor>,
+    bg: impl IntoReactive<nsh_core::prelude::AdaptiveColor>,
+) -> View {
     view()
         .px(px(5.0))
         .h(px(18.0))
         .flex()
         .items_center()
         .flex_shrink_0()
-        .rounded(px(4.0))
+        .rounded(px(R_MD))
         .bg(bg)
         .child(
             text(value)
@@ -561,13 +587,13 @@ pub fn meter(ratio: impl Fn() -> f32 + 'static) -> View {
     view()
         .w_full()
         .h(px(4.0))
-        .rounded(px(2.0))
-        .bg(ink::select())
+        .rounded(px(R_MD))
+        .bg(ink::select)
         .overflow_hidden()
         .child(
             view()
                 .h_full()
-                .rounded(px(2.0))
+                .rounded(px(R_MD))
                 .w(move || Length::from(Percentage(ratio().clamp(0.0, 1.0))))
                 .bg(move || {
                     let r = color_ratio();
@@ -716,5 +742,26 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "off-scale text sizes: {offenders:#?}");
+    }
+
+    #[test]
+    fn reactive_dark_signal_updates_ink_tokens_without_remount() {
+        let (mut harness, dark_sig) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let sig = signal(false);
+            bind_dark_signal(sig);
+            set_dark(false);
+            (view(), sig)
+        });
+        harness.with_agent(move |_| {
+            assert!(!is_dark());
+            let light_win = ink::window();
+            set_dark(true);
+            assert!(dark_sig.get_untracked());
+            assert!(is_dark());
+            assert_ne!(ink::window(), light_win);
+            set_dark(false);
+            assert!(!is_dark());
+            assert_eq!(ink::window(), light_win);
+        });
     }
 }

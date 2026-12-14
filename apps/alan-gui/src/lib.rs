@@ -149,6 +149,7 @@ pub fn App() -> impl IntoElement {
         store.default_posture.set(posture);
     }
     let initial_dark = initial_theme.resolve(dark());
+    components::bind_dark_signal(signal(initial_dark));
     components::set_dark(initial_dark);
     set_tokens(
         nsh_base::tokens_of(Some(&components::theme_json(initial_dark))).expect("valid theme"),
@@ -263,19 +264,19 @@ pub fn App() -> impl IntoElement {
                     desktop.focus();
                 }
             });
-            view().flex().flex_col().flex_1().child(each(
-                move || vec![store.theme.get().resolve(dark())],
-                |dark_mode: &bool| *dark_mode,
-                move |item, _| {
-                    let dark_mode = item.get();
-                    components::set_dark(dark_mode);
-                    set_tokens(
-                        nsh_base::tokens_of(Some(&components::theme_json(dark_mode)))
-                            .expect("valid theme"),
-                    );
-                    workbench_root(store)
-                },
-            ))
+            effect(move || {
+                let dark_mode = store.theme.get().resolve(dark());
+                components::set_dark(dark_mode);
+                set_tokens(
+                    nsh_base::tokens_of(Some(&components::theme_json(dark_mode)))
+                        .expect("valid theme"),
+                );
+            });
+            view()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .child(workbench_root(store))
         })
 }
 
@@ -312,7 +313,7 @@ fn backdrop_view() -> View {
         .left(px(0.0))
         .w_full()
         .h_full()
-        .bg(ink::backdrop())
+        .bg(ink::backdrop)
 }
 
 fn palette_overlay(store: Store) -> View {
@@ -368,8 +369,8 @@ fn workbench_root(store: Store) -> View {
         .flex()
         .flex_col()
         .flex_1()
-        .bg(ink::window())
-        .text_color(ink::text())
+        .bg(ink::window)
+        .text_color(ink::text)
         .on_layout(move |b: &Bounds<Points>| {
             let w = b.size.width.0;
             if w > 0.0 && (store.window_width.get_untracked() - w).abs() > 1.0 {
@@ -485,10 +486,10 @@ fn open_prompt_modal(store: Store) -> View {
     let dialog = use_part::<DialogParts>(ids::OPEN_PROMPT_DIALOG);
     let mut sheet = card()
         .w(px(460.0))
-        .rounded(px(12.0))
+        .rounded(px(R_MD))
         .p(px(20.0))
         .gap(px(16.0))
-        .border_color(ink::line_strong())
+        .border_color(ink::line_strong)
         .shadow(components::floating())
         .child(
             column()
@@ -657,7 +658,7 @@ fn confirm_sheet_modal(
         .rounded(px(R_MD))
         .p(px(20.0))
         .gap(px(16.0))
-        .border_color(ink::line_strong())
+        .border_color(ink::line_strong)
         .shadow(components::floating())
         .child(components::title(title_text))
         .child(body(body_text))
@@ -741,7 +742,7 @@ fn modal_backdrop(store: Store, dialog_parts: Option<DialogParts>, dialog: View)
         .left(px(0.0))
         .w_full()
         .h_full()
-        .bg(ink::backdrop());
+        .bg(ink::backdrop);
     let backdrop = if let Some(d) = dialog_parts {
         d.bind_backdrop(backdrop)
     } else {
@@ -1314,7 +1315,7 @@ fn yield_bar(store: Store) -> View {
             let mut bar = view()
                 .h(px(40.0))
                 .px(px(16.0))
-                .bg(ink::warn_wash())
+                .bg(ink::warn_wash)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1323,7 +1324,7 @@ fn yield_bar(store: Store) -> View {
                 .child(
                     small("Needs you")
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ink::wait()),
+                        .text_color(ink::wait),
                 )
                 .child(when(move || store.attention().len() > 1, {
                     let prev_btn = prev_btn.clone();
@@ -1342,7 +1343,7 @@ fn yield_bar(store: Store) -> View {
                                 .font_family(MONO)
                                 .tabular_nums()
                                 .text_size(px(components::ts::CAPTION))
-                                .text_color(ink::muted()),
+                                .text_color(ink::muted),
                             )
                             .child(next_btn.clone())
                     }
@@ -1362,7 +1363,7 @@ fn yield_bar(store: Store) -> View {
                     })
                     .text_size(px(components::ts::BODY))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(ink::text())
+                    .text_color(ink::text)
                     .truncate()
                     .min_w(px(0.0)),
                 )
@@ -1439,7 +1440,7 @@ fn yield_bar(store: Store) -> View {
                                     .px(px(14.0))
                                     .py(px(10.0))
                                     .gap(px(8.0))
-                                    .bg(ink::card())
+                                    .bg(ink::card)
                                     .child(
                                         row()
                                             .gap(px(8.0))
