@@ -233,6 +233,7 @@ mod tests {
             boot_id: crate::client::fresh_uuid_v4(),
             project_key: "project".into(),
             root_pid: 7,
+            root_rollout_id: None,
         };
         let req = root.request("reviewer", "inspect the patch").unwrap();
         let mut writes = vec![
