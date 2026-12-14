@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use crate::{ProviderModel, ReasoningEffort};
 
 /// Default Vertex AI Gemini model when no explicit override is configured.
-pub const GEMINI_DEFAULT_MODEL: &str = "gemini-2.5-flash";
+pub const GEMINI_DEFAULT_MODEL: &str = "gemini-3.8-flash";
 
 /// Standard 1M-token context window shared by current Gemini generations.
 pub const GEMINI_DEFAULT_CONTEXT_WINDOW: u32 = 1_048_576;
@@ -20,14 +20,14 @@ pub const GEMINI_DEFAULT_CONTEXT_WINDOW: u32 = 1_048_576;
 /// Used as the graceful fallback when live Vertex AI Model Garden discovery is
 /// unavailable (for example Express Mode API keys, IAM 403, or offline startup)
 /// and merged into live discovery so regional listings never drop baseline models.
+/// Reviewed against <https://docs.cloud.google.com/gemini/platform/models/model-versions>
+/// on 2026-12-14. Availability still depends on the caller's region and account.
 pub const VERTEX_BASELINE_MODEL_SLUGS: &[&str] = &[
-    "gemini-3.1-pro-preview",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-3-pro-preview",
-    "gemini-3-flash-preview",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-4-argon",
+    GEMINI_DEFAULT_MODEL,
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
 ];
 
 const MAX_PUBLISHER_SLUG_BYTES: usize = 128;
@@ -42,6 +42,8 @@ const NON_CHAT_SPECIALIZED_TOKENS: &[&str] = &[
     "imagen",
     "live",
     "music",
+    "banana",
+    "omni",
     "robotics",
     "speech",
     "transcribe",
@@ -178,6 +180,19 @@ pub fn model_requires_call_signatures(model: &str) -> bool {
     }
 }
 
+/// Match the request encoder to the advertised thinking levels.
+/// <https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking>
+pub(crate) fn supports_minimal_level(model: &str) -> bool {
+    is_gemini_flash(model)
+        && !matches!(
+            parse_gemini_version(model),
+            Some(GeminiVersion {
+                major: 3,
+                minor: 7 | 8
+            })
+        )
+}
+
 /// Infer [`ProviderModel`] capabilities for any official Gemini publisher slug
 /// using family-based generation rules.
 pub fn infer_gemini_provider_model(slug: &str) -> ProviderModel {
@@ -188,8 +203,13 @@ pub fn infer_gemini_provider_model(slug: &str) -> ProviderModel {
     let (supported_reasoning_efforts, default_reasoning_effort) =
         match parse_gemini_version(&canonical) {
             Some(version) if version.major >= 3 => {
-                if is_flash {
-                    let default = if is_flash_lite {
+                if supports_minimal_level(&canonical) {
+                    let default = if matches!(
+                        canonical.as_str(),
+                        "gemini-3.5-flash-lite" | "gemini-3.1-flash-lite"
+                    ) {
+                        ReasoningEffort::Minimal
+                    } else if is_flash_lite {
                         ReasoningEffort::Low
                     } else {
                         ReasoningEffort::Medium
@@ -210,14 +230,20 @@ pub fn infer_gemini_provider_model(slug: &str) -> ProviderModel {
                         Some(ReasoningEffort::High),
                     )
                 } else {
-                    // Gemini 3.1+ and 4.x+ Pro/general models support low/medium/high thinkingLevel.
+                    let default = if is_flash
+                        || matches!(canonical.as_str(), "gemini-4-argon" | "gemini-4-carbon")
+                    {
+                        ReasoningEffort::Medium
+                    } else {
+                        ReasoningEffort::High
+                    };
                     (
                         vec![
                             ReasoningEffort::Low,
                             ReasoningEffort::Medium,
                             ReasoningEffort::High,
                         ],
-                        Some(ReasoningEffort::High),
+                        Some(default),
                     )
                 }
             }
@@ -393,6 +419,8 @@ mod tests {
             "gemini-embedding-001",
             "gemini-2.5-flash-preview-tts",
             "gemini-2.5-flash-image",
+            "gemini-omni-1.2-flash",
+            "gemini-nano-banana-3",
             "gemini-2.0-flash-live-001",
             "gemini-2.5-flash-native-audio-preview",
             "gemini-robotics-er-1.5-preview",
@@ -485,8 +513,8 @@ mod tests {
         assert_eq!(slugs[0], "gemini-4-pro");
         assert_eq!(slugs[1], "gemini-4-pro-preview");
         assert_eq!(slugs[2], "gemini-4-flash");
-        assert!(slugs.contains(&"gemini-3.1-pro-preview"));
-        assert!(slugs.contains(&"gemini-2.5-flash"));
+        assert!(slugs.contains(&"gemini-4-argon"));
+        assert!(slugs.contains(&GEMINI_DEFAULT_MODEL));
         assert!(slugs.contains(&"gemini-2.0-flash"));
         assert!(!slugs.contains(&"gemini-embedding-001"));
         assert!(!slugs.contains(&"imagen-3.0-generate-002"));

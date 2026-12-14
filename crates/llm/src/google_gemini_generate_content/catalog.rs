@@ -227,7 +227,7 @@ pub(super) fn build_gemini_request_thinking_config(
     if let Some(version) = version
         && version.major >= 3
     {
-        let level = if is_gemini_flash(model) {
+        let level = if crate::gemini_catalog::supports_minimal_level(model) {
             "minimal"
         } else {
             "low"
@@ -281,10 +281,12 @@ pub(super) fn build_gemini_thinking_config(
                     version.major
                 )
             }
-            ReasoningEffort::Minimal if is_flash => "minimal",
+            ReasoningEffort::Minimal if crate::gemini_catalog::supports_minimal_level(model) => {
+                "minimal"
+            }
             ReasoningEffort::Minimal => {
                 anyhow::bail!(
-                    "Gemini {} Pro does not support reasoning effort `minimal`",
+                    "Gemini {} model does not support reasoning effort `minimal`",
                     version.major
                 )
             }
@@ -364,16 +366,15 @@ mod tests {
     };
 
     #[test]
-    fn catalog_includes_gemini_25_and_gemini_3_models_with_valid_efforts() {
+    fn baseline_includes_current_text_models_with_valid_efforts() {
         let catalog = vertex_baseline_catalog();
+        assert_eq!(catalog.len(), 5);
         for required in [
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-3-pro-preview",
-            "gemini-3-flash-preview",
-            "gemini-3.1-pro-preview",
-            "gemini-3.1-flash-lite-preview",
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3.1-flash-lite",
         ] {
             let model = catalog
                 .iter()
@@ -387,6 +388,28 @@ mod tests {
             if let Some(default) = model.default_reasoning_effort {
                 assert!(model.supported_reasoning_efforts.contains(&default));
             }
+        }
+    }
+
+    #[test]
+    fn structured_output_uses_the_lowest_supported_level() {
+        for slug in ["gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-argon"] {
+            let model = infer_gemini_provider_model(slug);
+            assert!(
+                !model
+                    .supported_reasoning_efforts
+                    .contains(&ReasoningEffort::Minimal)
+            );
+            assert_eq!(
+                model.default_reasoning_effort,
+                Some(ReasoningEffort::Medium)
+            );
+            assert!(build_gemini_thinking_config(slug, Some(ReasoningEffort::Minimal)).is_err());
+            let bounded = build_gemini_request_thinking_config(slug, None, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bounded.thinking_level.as_deref(), Some("low"));
+            assert!(bounded.include_thoughts.is_none());
         }
     }
 

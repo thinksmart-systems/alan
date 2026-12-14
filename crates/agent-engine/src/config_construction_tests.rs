@@ -8,7 +8,7 @@ fn test_config_default() {
     assert_eq!(config.google_gemini_generate_content_location, "global");
     assert_eq!(
         config.google_gemini_generate_content_model,
-        "gemini-2.5-flash"
+        "gemini-3.8-flash"
     );
     assert_eq!(
         config.openai_responses_base_url,
@@ -130,7 +130,7 @@ fn test_config_for_google_gemini_generate_content_defaults() {
     assert_eq!(config.google_gemini_generate_content_location, "global");
     assert_eq!(
         config.google_gemini_generate_content_model,
-        "gemini-2.5-flash"
+        "gemini-3.8-flash"
     );
 }
 

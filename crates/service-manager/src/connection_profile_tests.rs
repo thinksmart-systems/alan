@@ -73,7 +73,7 @@ fn vertex_profile_supports_adc_and_express_mode() {
     assert_eq!(adc_config.google_gemini_generate_content_location, "global");
     assert_eq!(
         adc_config.google_gemini_generate_content_model,
-        "gemini-2.5-flash"
+        "gemini-3.8-flash"
     );
 
     // Express Mode: API key credential with no project_id required.

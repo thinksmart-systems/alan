@@ -206,7 +206,8 @@ async fn live_discovery_paginates_filters_deduplicates_merges_baseline_and_infer
     let slugs: Vec<&str> = models.iter().map(|m| m.slug.as_str()).collect();
 
     assert_eq!(slugs[0], "gemini-4.0-pro-preview");
-    assert_eq!(slugs[1], "gemini-3.5-flash");
+    assert_eq!(slugs[1], "gemini-4-argon");
+    assert_eq!(slugs[2], "gemini-3.8-flash");
     for baseline in VERTEX_BASELINE_MODEL_SLUGS {
         assert!(
             slugs.contains(baseline),

@@ -19,8 +19,8 @@
 - [ ] 3.3 Add regression tests proving a child workstream cannot access `/mnt/github`, `/mnt/gdrive`, or `/mnt/mcp/*` unless explicitly mounted.
 
 ## 4. Vertex AI Catalog & Optional `/mnt/media`
-- [ ] 4.1 Update `VERTEX_BASELINE_MODEL_SLUGS` in `crates/llm/src/gemini_catalog.rs` and verify discovery against supported provider fixtures.
-- [ ] 4.2 Define the `media-fileserver` (`/mnt/media`) package contract reusing Host-owned Vertex AI Connection credentials.
+- [x] 4.1 Update `VERTEX_BASELINE_MODEL_SLUGS` in `crates/llm/src/gemini_catalog.rs` and verify discovery against supported provider fixtures.
+- [x] 4.2 Define the `media-fileserver` (`/mnt/media`) package contract reusing Host-owned Vertex AI Connection credentials.
 
 ## 5. Discovery and parity
 - [ ] 5.1 Exercise scoped catalog invalidation, colliding names, traversal, pagination, inert Skill reads and stale handles with a fixture server.

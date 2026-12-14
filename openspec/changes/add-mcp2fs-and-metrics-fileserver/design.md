@@ -38,6 +38,24 @@ supply a second route to an omitted or narrowed service.
 - Keep `crates/llm/src/gemini_catalog.rs` dynamically discovering official `gemini-*` models while refreshing `VERTEX_BASELINE_MODEL_SLUGS` for offline/Express fallback.
 - Optional `media-fileserver` (`/mnt/media`) runs as a standard `kind = "fileserver"` package on the Host, reusing the configured Vertex AI Connection profile so credentials never enter child workstreams or containers.
 
+#### Vertex catalog refresh
+
+The offline and Express fallback follows Google's [model lifecycle](https://docs.cloud.google.com/gemini/platform/models/model-versions) for stable general-purpose `generateContent` models. Recheck the [thinking levels](https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking) when changing the default. In particular, `gemini-3.7-flash` and `gemini-3.8-flash` reject `minimal` thinking; the catalog and structured-output request encoder must agree on the lowest supported level (`low`).
+
+Use `gemini-3.8-flash` for newly defaulted profiles. Keep configured slugs intact and permit live discovery of additional official models. Availability still depends on region and account; a fallback entry does not qualify access or silently replace a user's retired selection.
+
+#### Optional `media-fileserver` (`/mnt/media`) package contract
+
+`media-fileserver` is an optional `kind = "fileserver"` export with service ID `media`, activated on the Host. It is absent from the default namespace. Installing a package with that name confers no Connection authority. This specifies the contract for an implementation without shipping a speculative single-consumer media package or making external generation requests:
+
+1. **Explicit binding & least privilege**: An operator binds the trusted package revision and a configured Vertex profile to a project. Require network authorization for the selected provider endpoint and an explicit `/mnt/media` grant. Only an authorized writer can submit; a missing mount returns `NotFound`. Read-only access permits discovery, never generation. No child inherits `/mnt/media` through a wildcard or acquires its parent's receipts.
+2. **Inert discovery**: Read `README`, `status`, and `schema.json` without resolving credentials, calling a provider, or listing private profiles. The schema declares the operations and bounds available for this binding. No request may supply a profile override, key, URL, arbitrary Host path, or HTTP headers.
+3. **Governed `call` & durable effect identity**: Write one bounded JSON request to `call` and clunk. The effect UUID, operation, selected media model, and arguments identify the requested work. Check schema, cost budget, policy, and any required HITE approval against that exact payload. Revalidate the caller, package, grant, and Connection selection before spending. Reserve the effect durably before sending; a retry through any adapter returns the recorded outcome, rejects changed arguments, or requires reconciliation of an unknown send.
+4. **Host-owned credentials (ADR-0051)**: Following [ADR-0051](../../../docs/adr/0051-connection-service-owns-profiles-host-adapters-own-secrets.md), Connection Service resolves profile metadata and its bound Host adapter performs the authenticated request. A package process has no access to the secret store. Never copy tokens into environment variables, manifests, standard streams, Agent files, logs, or containers. Without an authorized Host adapter, refuse the request before dispatch.
+5. **Bounded asset delivery & revocation**: The Host validates the returned media type and size and stores the asset under the caller's authority. The sole successful payload in this scope's `results` is an opaque asset reference correlated with the effect UUID; `events` carries redacted status and correlation data. No inline provider bytes, presigned URL, or raw error body is returned as a result. Opening a reference requires a separate current read grant, and grant loss revokes access on existing handles.
+
+To qualify a future `media-fileserver` package implementation, exercise an isolated Connection and a counting provider: verify zero sends on unmounted, read-only, denied, expired, or mutated requests; one send and one reference on approval (including a duplicate via the command adapter); no resend on retry of an interrupted send with the same UUID; absence of test-secret and response-body markers in Agent views and receipts; and handle revocation on grant loss.
+
 ### 5. Discovery and execution
 
 [OpenAI mcpfs](https://github.com/openai/mcpfs) separates a common virtual tree from FUSE and virtiofs adapters. Reuse the discovery pattern with Alan's own aP transport. Keep native domain trees such as `/mnt/github` independent. The outward `alan mcp-serve` control plane remains a separate direction.
