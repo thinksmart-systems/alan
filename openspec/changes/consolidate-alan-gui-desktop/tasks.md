@@ -8,5 +8,5 @@
 
 ## 2. Verify
 
-- [ ] 2.1 Verify standalone builds, keyboard and agent access, Namespace, status and shutdown. Record the net reduction.
+- [x] 2.1 Verify standalone builds, keyboard and agent access, Namespace, status and shutdown. Record the net reduction.
 - [ ] 2.2 Validate OpenSpec, quality, CI and final review. Sync and archive after merge.
