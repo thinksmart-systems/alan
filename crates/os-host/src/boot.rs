@@ -294,28 +294,42 @@ impl HostBootConfig {
 
     /// Build product inputs and optionally restore the selected Root Agent rollout.
     pub fn product_with_root_resume(resume_root: bool) -> Result<Self> {
+        Self::product_with_app_options(resume_root, None, None)
+    }
+
+    /// Build product inputs with optional isolated per-app state (`--app-id` / `--state-dir`)
+    /// and an optional Agent Definition directory (`--definition`), while always sharing
+    /// global `Connection Service` profiles and `Host Store` credentials (ADR-0069).
+    pub fn product_with_app_options(
+        resume_root: bool,
+        app_state_store: Option<SystemStorePaths>,
+        definition_dir: Option<&Path>,
+    ) -> Result<Self> {
         crate::installation::validate_current_invocation()?;
         let installation_access =
             Arc::new(crate::installation::InstallationPaths::detect()?.access()?);
-        let system_store = SystemStorePaths::detect()?;
+        let global_system_store = SystemStorePaths::detect()?;
+        let state_store = app_state_store.unwrap_or_else(|| global_system_store.clone());
         let host_store = HostStorePaths::detect()?;
         let namespace = Namespace::new();
         let mut process = AgentProcessConfig::from(Config::load_with_metadata()?);
-        let mut launch_context = prepare_root_launch(&system_store, namespace, &mut process, None)?;
+        let definition_override = definition_dir.map(snapshot_agent_definition).transpose()?;
+        let mut launch_context =
+            prepare_root_launch(&state_store, namespace, &mut process, definition_override)?;
         let instance_id = format!("alan-{}", std::process::id());
         let (cow_manager, _gc_report) = crate::CowWorkspaceManager::new(
-            crate::CowWorkspaceConfig::new(system_store.clone(), instance_id.clone())?,
+            crate::CowWorkspaceConfig::new(state_store.clone(), instance_id.clone())?,
         )?;
         let (reified_mounts, _reified_gc_report) =
-            crate::ReifiedMountManager::new(system_store.clone(), instance_id)?;
+            crate::ReifiedMountManager::new(state_store.clone(), instance_id)?;
         let cow_runtime = crate::CowHostRuntime::new(cow_manager);
         launch_context.namespace.mount(
             "/mnt/branch",
             InProcessTransport::new(cow_runtime.branch_fs().clone()),
             Access::ReadWrite,
         );
-        let connection_store = system_store.connection_bindings()?;
-        let packages_dir = system_store.packages()?;
+        let connection_store = global_system_store.connection_bindings()?;
+        let packages_dir = global_system_store.packages()?;
         let root_package_bindings =
             alan_service_manager::PackageService::load_root_bindings_from_store(&packages_dir)?;
         let tools = product_tool_registry(Arc::new(process.agent_config.core_config.clone()));
@@ -327,7 +341,7 @@ impl HostBootConfig {
         });
 
         Ok(Self {
-            product_store: Some(system_store),
+            product_store: Some(state_store),
             service_manager: ServiceManagerConfig {
                 process,
                 resume_root,
@@ -356,6 +370,22 @@ impl HostBootConfig {
             cow_runtime: Some(cow_runtime),
             reified_mounts: Some(reified_mounts),
         })
+    }
+
+    /// Mount an external `aP` [`alan_ap::FileServer`] into the Root namespace (e.g. `/mnt/my-app`).
+    pub fn with_namespace_mount(
+        mut self,
+        path: impl Into<String>,
+        server: Arc<dyn alan_ap::FileServer>,
+        access: Access,
+    ) -> Self {
+        let path = path.into();
+        self.service_manager.launch_context.namespace.mount(
+            &path,
+            InProcessTransport::new(server),
+            access,
+        );
+        self
     }
 
     /// Explicit test-only inputs. Product callers never select this implicitly.

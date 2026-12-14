@@ -126,6 +126,14 @@ impl SystemStorePaths {
     pub fn connection_bindings(&self) -> Result<ConnectionStoreBindings> {
         ConnectionStoreBindings::new(self.connections_metadata()?)
     }
+
+    /// Resolve an isolated per-app System Store subtree (`System Store/apps/<app_id>/`)
+    /// for app-scoped `memfs`, rollouts, checkpoints, and metadata while sharing global
+    /// `Connection Service` profiles and `Host Store` credentials (ADR-0069).
+    pub fn app_state(&self, app_id: &str) -> Result<Self> {
+        validate_store_segment("app id", app_id)?;
+        Self::from_root(&self.root.join("apps").join(app_id))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,5 +307,18 @@ mod tests {
         );
         assert!(store.instance_reified_mounts("../escape").is_err());
         assert!(store.instance_reified_mounts("").is_err());
+    }
+
+    #[test]
+    fn app_state_partitions_by_validated_app_id() {
+        let store = SystemStorePaths::from_data_dir(Path::new("/data")).unwrap();
+        let m3 = store.app_state("m3").unwrap();
+        assert_eq!(m3.root, store.root.join("apps/m3"));
+        assert_eq!(
+            m3.memory_stores().unwrap(),
+            store.root.join("apps/m3/services/memory/stores")
+        );
+        assert!(store.app_state("../escape").is_err());
+        assert!(store.app_state("").is_err());
     }
 }

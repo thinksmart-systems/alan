@@ -32,6 +32,7 @@ dependencies = [
  "alan-agent-engine",
  "alan-agent-protocol",
  "alan-ap",
+ "alan-app-sdk",
  "alan-auth",
  "alan-kernel",
  "alan-llm",
@@ -141,6 +142,22 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "alan-app-sdk"
+version = "0.1.11"
+dependencies = [
+ "alan-ap",
+ "anyhow",
+ "dirs",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

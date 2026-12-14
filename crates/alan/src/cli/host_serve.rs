@@ -42,6 +42,21 @@ pub struct HostServeArgs {
     /// Leave the global resume pointer (`metadata/root-rollout`) untouched (also `ALAN_NO_RESUME=1`).
     #[arg(long)]
     pub no_resume_update: bool,
+    /// Isolate per-app durable state under `<System Store>/apps/<APP_ID>/` while sharing global
+    /// Connection Service profiles and Host Store credentials (ADR-0069).
+    #[arg(long = "app-id", value_name = "APP_ID")]
+    pub app_id: Option<String>,
+    /// Explicit absolute directory for isolated per-app durable state (overrides `--app-id` path),
+    /// while still sharing global Connection Service profiles and Host Store credentials (ADR-0069).
+    #[arg(long = "state-dir", value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// Optional Agent Definition directory (`agent.toml`, `persona/`, `skills/`, `policy.yaml`)
+    /// snapshotted into `/lib/agents/root`.
+    #[arg(long = "definition", value_name = "DIR")]
+    pub definition: Option<PathBuf>,
+    /// Repeatable app-exported `aP` Unix socket mount (`<NS_PATH>=<UNIX_SOCK>[:ro|:rw]`).
+    #[arg(long = "mount", value_name = "NS_PATH=SOCK[:ro|:rw]")]
+    pub mounts: Vec<String>,
     #[command(flatten)]
     pub trust: super::trust::BareTrustArgs,
 }
@@ -339,6 +354,20 @@ fn validate_explicit_cwd(cwd: Option<&Path>) -> Result<Option<PathBuf>> {
     .transpose()
 }
 
+fn resolve_app_state_store(
+    state_dir: Option<&Path>,
+    app_id: Option<&str>,
+) -> Result<Option<SystemStorePaths>> {
+    if let Some(dir) = state_dir {
+        return Ok(Some(SystemStorePaths::from_root(dir)?));
+    }
+    if let Some(id) = app_id {
+        let global = SystemStorePaths::detect()?;
+        return Ok(Some(global.app_state(id)?));
+    }
+    Ok(None)
+}
+
 fn should_auto_mount_cwd(candidate: &Path) -> bool {
     let canonical = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
     if !canonical.is_dir() || canonical == Path::new("/") {
@@ -440,6 +469,13 @@ pub async fn run(args: HostServeArgs) -> Result<()> {
         "`--ephemeral` cannot be combined with `--resume`"
     );
     let explicit_cwd = validate_explicit_cwd(args.cwd.as_deref())?;
+    let parsed_mounts: Vec<super::host_serve_mounts::ParsedExternalMount> = args
+        .mounts
+        .iter()
+        .map(|raw| super::host_serve_mounts::parse_external_mount(raw))
+        .collect::<Result<_>>()?;
+    let app_state_store =
+        resolve_app_state_store(args.state_dir.as_deref(), args.app_id.as_deref())?;
     let no_resume_update = super::dispatch::resolve_no_resume_update(
         args.no_resume_update,
         std::env::var("ALAN_NO_RESUME").ok().as_deref(),
@@ -452,8 +488,12 @@ pub async fn run(args: HostServeArgs) -> Result<()> {
     let ambient_cwd = std::env::current_dir().ok();
     let candidate_cwd = explicit_cwd.or(ambient_cwd);
 
-    let base_config = super::trust::apply_boot_trust_options(
-        HostBootConfig::product_with_root_resume(resume_root)?,
+    let mut base_config = super::trust::apply_boot_trust_options(
+        HostBootConfig::product_with_app_options(
+            resume_root,
+            app_state_store.clone(),
+            args.definition.as_deref(),
+        )?,
         trust_options,
         resume_rollout_id,
         args.ephemeral,
@@ -461,10 +501,18 @@ pub async fn run(args: HostServeArgs) -> Result<()> {
         None,
         EvaluationSurface::Redirected,
     )?;
+    for mount_spec in &parsed_mounts {
+        let (ns_path, server, access) =
+            super::host_serve_mounts::connect_external_mount(mount_spec).await?;
+        base_config = base_config.with_namespace_mount(ns_path, server, access);
+    }
     let config = if args.ephemeral {
         base_config
     } else {
-        let store = SystemStorePaths::detect()?;
+        let store = match app_state_store {
+            Some(isolated) => isolated,
+            None => SystemStorePaths::detect()?,
+        };
         let projects_root = store.projects()?;
         if let Some(dir) = candidate_cwd.as_deref() {
             let startup_context =
