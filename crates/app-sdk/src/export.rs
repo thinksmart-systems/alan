@@ -91,6 +91,9 @@ pub async fn serve_fileserver_unix(
     let next_server_fid = Arc::new(AtomicU64::new(1));
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
+        let active_scopes: Arc<Mutex<HashMap<u64, Arc<ConnectionScopedFileServer>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let mut next_conn_id: u64 = 1;
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
@@ -109,16 +112,27 @@ pub async fn serve_fileserver_unix(
                             continue;
                         }
                     }
+                    let conn_id = next_conn_id;
+                    next_conn_id = next_conn_id.wrapping_add(1);
                     let scoped = Arc::new(ConnectionScopedFileServer::new(
                         server.clone(),
                         next_server_fid.clone(),
                     ));
+                    active_scopes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(conn_id, scoped.clone());
+                    let scopes_cleanup = active_scopes.clone();
                     connections.spawn(async move {
                         let (read, write) = stream.into_split();
                         if let Err(error) = export_file_server(scoped.clone(), BufReader::new(read), write).await {
                             tracing::debug!(%error, "app FileServer aP connection ended");
                         }
                         scoped.clunk_all().await;
+                        scopes_cleanup
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&conn_id);
                     });
                 }
                 _ = connections.join_next(), if !connections.is_empty() => {}
@@ -126,6 +140,15 @@ pub async fn serve_fileserver_unix(
         }
         connections.abort_all();
         while connections.join_next().await.is_some() {}
+        let remaining_scopes: Vec<Arc<ConnectionScopedFileServer>> = active_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, scope)| scope)
+            .collect();
+        for scope in remaining_scopes {
+            scope.clunk_all().await;
+        }
     });
 
     Ok(ExportServerHandle {
