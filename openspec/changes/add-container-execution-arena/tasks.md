@@ -15,7 +15,7 @@
 ## 3. Workstream integration and visibility
 - [x] 3.1 Connect the scoped socket to the Apple guest and prove authorized `/mnt/metrics` and `/mnt/github` reads, omitted mounts and revocation from inside the VM.
 - [x] 3.2 Report required and actual isolation, workspace mode and service scope in process status, TUI and the existing Inspector Context.
-- [ ] 3.3 Verify sanitized read-only project dependency snapshots and private writable caches for Cargo, pnpm and pip under System Store.
+- [x] 3.3 Verify sanitized read-only project dependency snapshots and private writable caches for Cargo, pnpm and pip under System Store.
 
 ## 4. Linux Container Backends (`LibkrunBackend` & `RootlessOciBackend`)
 - [ ] 4.1 Implement `LibkrunBackend` (`crun --krun` / `libkrun` inside rootless userns) for KVM-capable Linux hosts.

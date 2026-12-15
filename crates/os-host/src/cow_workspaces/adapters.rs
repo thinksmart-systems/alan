@@ -488,10 +488,10 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
 /// [`CowWorkspaceManager`] and [`HostMountService`].
 #[derive(Clone, Debug)]
 pub struct CowWorkspaceIsolationAdapter {
-    manager: CowWorkspaceManager,
+    pub(super) manager: CowWorkspaceManager,
     host_mount: Arc<OnceLock<Arc<HostMountService>>>,
     parent_pid: Arc<OnceLock<Arc<AtomicU64>>>,
-    source_grants: Arc<Mutex<HashMap<String, String>>>,
+    pub(super) source_grants: Arc<Mutex<HashMap<String, String>>>,
     fallback_policy: CloneFallbackPolicy,
 }
 
@@ -563,16 +563,15 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
             service.process_holds_grant(Pid(owner), grant),
             "microVM source grant is no longer active"
         );
-        self.manager
-            .check_in_microvm(
-                Pid(owner),
-                service.clone(),
-                grant.to_owned(),
-                command,
-                files,
-                timeout,
-            )
-            .await
+        self.run_apple(
+            Pid(owner),
+            service.clone(),
+            grant.to_owned(),
+            command,
+            files,
+            timeout,
+        )
+        .await
     }
 
     async fn allocate_workspace(
@@ -831,7 +830,7 @@ impl CowHostRuntime {
     }
 }
 
-fn resolve_grant_host_root(
+pub(super) fn resolve_grant_host_root(
     host_mount: &HostMountService,
     grant_id: &str,
 ) -> std::result::Result<PathBuf, String> {

@@ -16,7 +16,6 @@ use std::sync::Arc;
 use alan_agent_engine::tools::{PROTECTED_SUBPATHS, Sandbox, SandboxSpec, ToolExecutionAdapter};
 use alan_ap::InProcessTransport;
 use alan_hostfs::{HostDirAccess, HostDirFs, HostDirPolicy};
-use alan_kernel::Access;
 use alan_service_manager::{
     HostMountAccess, HostMountExport, HostMountExportAdapter, HostMountGrantRecord,
     HostMountService, HostMountToolProjection,
@@ -37,6 +36,16 @@ struct NativeHostMountExport {
 impl std::fmt::Debug for NativeHostMountExport {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("NativeHostMountExport")
+    }
+}
+
+impl NativeHostMountExport {
+    fn root_is_current(&self) -> bool {
+        canonical_host_path(&self.host_path).is_ok_and(|path| {
+            path == self.host_path
+                && self.tree.root() == path
+                && self.tree.backing_root_is_current()
+        })
     }
 }
 
@@ -227,11 +236,7 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
                 );
                 // Sandbox construction must not move authority to a retargeted root.
                 anyhow::ensure!(
-                    canonical_host_path(&export.host_path).is_ok_and(|path| {
-                        path == export.host_path
-                            && export.tree.root() == path
-                            && export.tree.backing_root_is_current()
-                    }),
+                    export.root_is_current(),
                     "Host Mount backing changed or is unavailable at {}",
                     projection.namespace_path.display()
                 );
@@ -323,9 +328,9 @@ fn native_export_checked(
     access: HostMountAccess,
     validated: Option<&std::fs::File>,
 ) -> Result<Arc<dyn HostMountExport>> {
-    let kernel_access = match access {
-        HostMountAccess::ReadOnly => Access::ReadOnly,
-        HostMountAccess::ReadWrite => Access::ReadWrite,
+    let access_mode = match access {
+        HostMountAccess::ReadOnly => HostDirAccess::ReadOnly,
+        HostMountAccess::ReadWrite => HostDirAccess::ReadWrite,
     };
     let host_path = canonical_host_path(host_path)?;
     let policy = HostDirPolicy::for_host_mount(
@@ -334,7 +339,7 @@ fn native_export_checked(
         PROTECTED_SUBPATHS,
     );
     let tree = Arc::new(
-        HostDirFs::new(&host_path, hostfs_access(kernel_access))
+        HostDirFs::new(&host_path, access_mode)
             .map(|fs| fs.with_policy(policy))
             .with_context(|| {
                 format!(
@@ -360,6 +365,7 @@ pub(crate) fn native_export_host_path(export: &dyn HostMountExport) -> Option<Pa
     export
         .as_any()
         .downcast_ref::<NativeHostMountExport>()
+        .filter(|native| native.root_is_current())
         .map(|native| native.host_path.clone())
 }
 
@@ -429,20 +435,13 @@ fn host_paths_overlap(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
-fn hostfs_access(access: Access) -> HostDirAccess {
-    match access {
-        Access::ReadOnly => HostDirAccess::ReadOnly,
-        Access::ReadWrite => HostDirAccess::ReadWrite,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use alan_agent_engine::tools::{ToolExecutionAuthority, ToolExecutionBinding};
     use alan_ap::{ErrorCode, Fid, OpenMode, Request, Response};
-    use alan_kernel::{LiveNamespace, MountFs, Namespace, Pid};
+    use alan_kernel::{Access, LiveNamespace, MountFs, Namespace, Pid};
 
     pub(super) fn service() -> Arc<HostMountService> {
         HostMountService::new(Arc::new(NativeHostMountExportAdapter))
