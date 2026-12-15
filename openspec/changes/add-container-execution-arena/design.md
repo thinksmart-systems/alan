@@ -27,7 +27,7 @@ The Host owns preparation, execution and teardown. Report the effective isolatio
 1. Before starting the arena, `AlanOsHost` binds service access to that workstream's narrowed `Namespace` (enforcing Phase 6 mount allowlists and `AgentActorView` write boundaries).
 2. **macOS (`AppleContainerBackend`)**: launch with networking disabled and only the scoped workspace and optional vetted cache. The Apple CLI publishes a guest listener to the Host. Test the guest helper listening at `/run/alan/ap.sock` and the Host connecting to the private published socket. The guest sends aP requests over the connected stream and the Host serves the scoped tree. Verify this direction before enabling services. Never publish the Host login socket.
 3. **Linux (`LibkrunBackend` / `RootlessOciBackend`)**: exposes `<scoped_ap.sock>` over `AF_VSOCK` or rootless bind-mount at `/run/alan/ap.sock` with `--network none`.
-4. **Guest FUSE (`alan-guest-mount`)**: runs inside Linux. Project only authorized `/mnt/*` services and the scoped `/agent/self` view. The macOS Host does not require macFUSE.
+4. **Guest FUSE (`alan-guest-mount`)**: runs inside Linux. Project only authorized `/mnt/*` services and the scoped `/agent/self` view. The macOS Host does not require macFUSE. The Linux-only helper depends on `alan-ap` alone among Alan crates. It accepts a single connection before running the workload, mounts the two views, drops capabilities and sets no-new-privileges. Refuse the workload if setup fails. Limit the initial POSIX projection to directories and regular files. Never open a clone or stream as a side effect of listing files.
 
 ## Per-Project Dependency Cache Volumes
 

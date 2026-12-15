@@ -1,0 +1,19 @@
+[package]
+name = "alan-guest-mount"
+description = "Linux guest FUSE client for a workstream-scoped aP connection"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+alan-ap = { path = "../ap" }
+anyhow.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = "0.19"
+rustix = { version = "1.1", features = ["thread"] }
+
+[lints]
+workspace = true

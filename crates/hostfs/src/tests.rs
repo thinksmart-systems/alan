@@ -54,6 +54,12 @@ async fn revoked_export_rejects_old_fids_and_discards_unsaved_writes() {
     fs.write(Fid(1), 0, b"modified").await.unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"original");
 
+    assert_eq!(fs.read(Fid(1), 2, 3).await.unwrap(), b"dif");
+    fs.walk(Fid::ROOT, Fid(2), &["notes.txt".into()])
+        .await
+        .unwrap();
+    fs.open(Fid(2), OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(Fid(2), 0, 100).await.unwrap(), b"original");
     fs.revoke();
     fs.revoke();
     assert!(fs.state.lock().unwrap().fids.is_empty());

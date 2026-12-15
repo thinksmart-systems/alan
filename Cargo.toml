@@ -9,6 +9,7 @@ members = [
     "crates/knowledge",
     "crates/memfs",
     "crates/hostfs",
+    "crates/guest-mount",
     "crates/routefs",
     "crates/editfs",
     "crates/branchfs",

@@ -8,6 +8,7 @@ alan-app-sdk|alan-ap
 alan-auth|
 alan-branchfs|alan-ap alan-knowledge
 alan-editfs|alan-ap
+alan-guest-mount|alan-ap
 alan-hostfs|alan-ap
 alan-kernel|alan-ap
 alan-knowledge|
