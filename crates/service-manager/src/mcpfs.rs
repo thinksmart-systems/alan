@@ -186,8 +186,9 @@ impl FileServer for McpFileServer {
         Ok(opened)
     }
     async fn read(&self, fid: Fid, offset: u64, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        // Do not reload two catalogs just to return EOF. A read that
-        // releases data still verifies the current remote view and grant.
+        // Verify grant on every chunk, but only re-discover the remote catalog
+        // at offset 0 (or when no snapshot exists) so multi-chunk reads of
+        // large resources do not multiply list RPCs per 4 KiB chunk.
         self.check().await?;
         let current = self.snapshot.borrow().clone();
         let tree = match current {
@@ -195,7 +196,7 @@ impl FileServer for McpFileServer {
             None => self.discover().await?.0,
         };
         let bytes = self.actor.read(fid, offset, count).await?;
-        if !bytes.is_empty() || offset == 0 {
+        if offset == 0 {
             self.discover().await?;
         }
         self.same(&tree)?;

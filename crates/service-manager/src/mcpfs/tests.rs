@@ -10,6 +10,7 @@ use tokio::{
 #[derive(Default)]
 struct Fixture {
     connections: AtomicU32,
+    lists: AtomicU32,
     hidden: AtomicBool,
     wrong_resource: AtomicBool,
     reads: AtomicU32,
@@ -84,6 +85,7 @@ impl Fixture {
                 json!({"tools":[{"name":"a_b","inputSchema":{"type":"object"}}],"nextCursor":"p2"})
             }
             "resources/list" => {
+                self.lists.fetch_add(1, Ordering::Relaxed);
                 json!({"resources":[{"name":"review","uri":"skill://review/SKILL.md"}]})
             }
             "resources/read" if self.wrong_resource.swap(false, Ordering::Relaxed) => {
@@ -122,7 +124,13 @@ async fn discovery_is_lazy_scoped_and_inert_even_across_open_handles() {
     assert_eq!(fixture.connections.load(Ordering::Relaxed), 0);
     let list = open(&fs, "tools").await;
     assert_eq!(fs.read(list, 0, 3).await.unwrap(), b"a.b");
+    let lists_after_first_chunk = fixture.lists.load(Ordering::Relaxed);
     assert_eq!(fs.read(list, 3, 4).await.unwrap(), b"\na_b");
+    assert_eq!(
+        fixture.lists.load(Ordering::Relaxed),
+        lists_after_first_chunk,
+        "continuation chunks must not trigger full catalog rediscovery"
+    );
     assert_eq!(
         fs.walk(list, Fid::fresh(), &["../resources".into()]).await,
         Err(ErrorCode::BadRequest)
