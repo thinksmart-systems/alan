@@ -220,6 +220,10 @@ jobs:
           export ALAN_REQUIRE_NOTARIZE=1
           ./scripts/assemble-cli-release.sh
 
+          ALAN_SIGN_PROOF_OUT="$PWD/dist/signing-proof-host-${RELEASE_TARGET}.txt" \
+          ALAN_NOTARY_JSON_OUT="$PWD/dist/notary-host-${RELEASE_TARGET}.json" \
+            ./scripts/assemble-cli-release.sh --variant host
+
           if [ "$RELEASE_TARGET" = "aarch64-apple-darwin" ]; then
             tar -xzf "dist/alan-${RELEASE_VERSION}-${RELEASE_TARGET}.tar.gz" -C "$work" ./alan
             mv "$work/alan" "$work/alan-cli"
@@ -257,6 +261,7 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/assemble-cli-release.sh
+          ./scripts/assemble-cli-release.sh --variant host
           if [ "${ALAN_TARGET}" = "aarch64-apple-darwin" ]; then
             app_tmp="$(mktemp -d)"
             tar -xzf "dist/alan-${ALAN_RELEASE_VERSION}-${ALAN_TARGET}.tar.gz" -C "$app_tmp" ./alan
@@ -298,6 +303,12 @@ jobs:
               sys.exit(1)
           PY
           if [ "$RELEASE_TARGET" = "aarch64-apple-darwin" ]; then
+            host_proof="dist/signing-proof-host-${RELEASE_TARGET}.txt"
+            host_notary="dist/notary-host-${RELEASE_TARGET}.json"
+            test -f "$host_proof"
+            test -f "$host_notary"
+            grep -F -q "signed=true" "$host_proof"
+            grep -F -q "notarized=true" "$host_proof"
             app_notary="dist/notary-app-${RELEASE_TARGET}.json"
             app_proof="dist/signing-proof-app-${RELEASE_TARGET}.txt"
             app_zip="dist/Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip"
@@ -334,33 +345,35 @@ jobs:
           RELEASE_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          asset="alan-${RELEASE_VERSION}-${RELEASE_TARGET}.tar.gz"
-          test -f "dist/${asset}"
-          test -f "dist/${asset}.sha256"
-          if command -v shasum >/dev/null 2>&1; then
-            (cd dist && shasum -a 256 -c "${asset}.sha256")
-          else
-            (cd dist && sha256sum -c "${asset}.sha256")
-          fi
-          listing="$(tar -tzf "dist/${asset}")"
-          echo "$listing"
-          printf '%s\n' "$listing" | grep -F -q "./alan"
-          printf '%s\n' "$listing" | grep -F -q "./manifest.json"
-          if printf '%s\n' "$listing" | grep -Eq 'alan-dev|alan-os-host'; then
-            echo "forbidden legacy executable found in archive" >&2
-            exit 1
-          fi
-          if [ "${RELEASE_TARGET}" = "x86_64-unknown-linux-gnu" ] || [ "${RELEASE_TARGET}" = "aarch64-apple-darwin" ]; then
-            smoke_dir="$(mktemp -d)"
-            tar -xzf "dist/${asset}" -C "$smoke_dir" ./alan
-            "$smoke_dir/alan" --version
-            short_ver="$("$smoke_dir/alan" -V)"
-            test "$short_ver" = "alan $RELEASE_VERSION"
-            if [ "$RELEASE_CHANNEL" = "beta" ]; then
-              "$smoke_dir/alan" --version | grep -F -q "beta"
+          for asset in "alan-${RELEASE_VERSION}-${RELEASE_TARGET}.tar.gz" "alan-host-${RELEASE_VERSION}-${RELEASE_TARGET}.tar.gz"; do
+            test -f "dist/${asset}"
+            test -f "dist/${asset}.sha256"
+            if command -v shasum >/dev/null 2>&1; then
+              (cd dist && shasum -a 256 -c "${asset}.sha256")
+            else
+              (cd dist && sha256sum -c "${asset}.sha256")
             fi
-            rm -rf "$smoke_dir"
-          fi
+            listing="$(tar -tzf "dist/${asset}")"
+            echo "$listing"
+            printf '%s\n' "$listing" | grep -F -q "./alan"
+            printf '%s\n' "$listing" | grep -F -q "./manifest.json"
+            if printf '%s\n' "$listing" | grep -Eq 'alan-dev|alan-os-host'; then
+              echo "forbidden legacy executable found in archive" >&2
+              exit 1
+            fi
+            if [ "${RELEASE_TARGET}" = "x86_64-unknown-linux-gnu" ] || [ "${RELEASE_TARGET}" = "aarch64-apple-darwin" ]; then
+              smoke_dir="$(mktemp -d)"
+              tar -xzf "dist/${asset}" -C "$smoke_dir" ./alan
+              "$smoke_dir/alan" --version
+              short_ver="$("$smoke_dir/alan" -V)"
+              test "$short_ver" = "alan $RELEASE_VERSION"
+              "$smoke_dir/alan" host serve --help >/dev/null
+              if [ "$RELEASE_CHANNEL" = "beta" ]; then
+                "$smoke_dir/alan" --version | grep -F -q "beta"
+              fi
+              rm -rf "$smoke_dir"
+            fi
+          done
           if [ "${RELEASE_TARGET}" = "aarch64-apple-darwin" ]; then
             app_zip="Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip"
             test -f "dist/${app_zip}"
@@ -421,6 +434,7 @@ jobs:
             --channel "$CHANNEL" \
             --repo "$REPO" \
             --require-app-targets aarch64-apple-darwin \
+            --require-host-targets aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu \
             --verify-archives \
             "${extra_flags[@]}"
           (cd release-assets && sha256sum -c checksums.txt)
@@ -449,6 +463,8 @@ jobs:
           payload_assets=(
             release-assets/alan-"${VERSION}"-*.tar.gz
             release-assets/alan-"${VERSION}"-*.tar.gz.sha256
+            release-assets/alan-host-"${VERSION}"-*.tar.gz
+            release-assets/alan-host-"${VERSION}"-*.tar.gz.sha256
             release-assets/Alan-"${VERSION}"-*.zip
             release-assets/Alan-"${VERSION}"-*.zip.sha256
             release-assets/signing-proof-*.txt
@@ -557,8 +573,9 @@ jobs:
               "x86_64-unknown-linux-gnu",
               "aarch64-unknown-linux-gnu",
           )
+          target_pat = "|".join(re.escape(t) for t in targets)
           asset_re = re.compile(
-              r"^(?:alan-(.+)-(" + "|".join(re.escape(t) for t in targets) + r")\.tar\.gz|Alan-(.+)-(" + "|".join(re.escape(t) for t in targets) + r")\.zip)(?:\.sha256)?$"
+              rf"^(?:(?:alan-host|alan)-(.+)-({target_pat})\.tar\.gz|Alan-(.+)-({target_pat})\.zip)(?:\.sha256)?$"
           )
 
           def semver_key(ver: str):

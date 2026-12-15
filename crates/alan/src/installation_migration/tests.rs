@@ -128,11 +128,7 @@ async fn authored_data_and_history_are_preserved_and_unknown_layouts_fail_closed
     fs::write(history.join("composer-history.v1.jsonl"), "\"old input\"\n").unwrap();
     fs::write(
         history.join("composer-history.v2.jsonl"),
-        serde_json::to_string(&alan_tui::composer::HistoryEntry {
-            body: "new input".into(),
-            intent: alan_agent_protocol::InputIntent::Agent,
-        })
-        .unwrap(),
+        r#"{"body":"new input","intent":"agent"}"#,
     )
     .unwrap();
     validate_store_pair(&system, &host).await.unwrap();

@@ -757,5 +757,39 @@ class ReleaseManifestTests(unittest.TestCase):
                 require_app_targets=("aarch64-apple-darwin",),
             )
 
+    def test_host_bundle_archives_and_checksums(self) -> None:
+        version = "0.1.11"
+        self.populate_all_targets(version=version, with_apple_proofs=False)
+        target = "aarch64-apple-darwin"
+        host_asset = f"alan-host-{version}-{target}.tar.gz"
+        host_path = self.assets_dir / host_asset
+        make_tarball(host_path, version=version, target=target)
+        digest = manifest_mod.compute_sha256(host_path)
+        (self.assets_dir / f"{host_asset}.sha256").write_text(
+            f"{digest}  {host_asset}\n",
+            encoding="utf-8",
+        )
+
+        manifest, checksums = manifest_mod.build_release_manifest(
+            assets_dir=self.assets_dir,
+            version=version,
+            require_host_targets=(target,),
+            verify_archives=True,
+        )
+        self.assertIn("host_bundles", manifest)
+        self.assertEqual(manifest["host_bundles"][target]["asset"], host_asset)
+        self.assertEqual(manifest["host_bundles"][target]["sha256"], digest)
+        self.assertIn(f"{digest}  {host_asset}\n", checksums)
+
+        # Missing required host bundle target fails closed.
+        host_path.unlink()
+        with self.assertRaisesRegex(manifest_mod.ManifestError, "Missing required host bundle"):
+            manifest_mod.build_release_manifest(
+                assets_dir=self.assets_dir,
+                version=version,
+                require_host_targets=(target,),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

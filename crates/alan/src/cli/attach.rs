@@ -7,7 +7,10 @@
 
 use std::path::{Path, PathBuf};
 
-use alan_os_host::{AttachedNamespace, HostEndpointPaths, LocalAttachment};
+use alan_os_host::HostEndpointPaths;
+#[cfg(any(feature = "tui", test))]
+use alan_os_host::{AttachedNamespace, LocalAttachment};
+#[cfg(any(feature = "tui", test))]
 use alan_shell::Shell;
 use anyhow::{Context, Result};
 use clap::Args;
@@ -82,6 +85,7 @@ fn resolve_runtime_paths_with_env(
 }
 
 /// Connect via `AttachClient` (`AgentActorView::Client`) and verify the target agent path exists.
+#[cfg(any(feature = "tui", test))]
 pub(crate) async fn connect_for_attach(
     paths: HostEndpointPaths,
     agent_path: &str,
@@ -115,11 +119,22 @@ pub(crate) async fn connect_for_attach(
 
 /// Execute `alan attach`.
 pub async fn run(args: AttachArgs) -> Result<()> {
-    let agent_path = validate_agent_path(&args.agent)?;
-    let paths = resolve_runtime_paths(args.runtime_dir.as_deref())?;
-    let (attached, normalized_agent) = connect_for_attach(paths, &agent_path, args.boot_id).await?;
-    let config = alan_tui::FileBackedRunConfig::new(attached.root, normalized_agent);
-    alan_tui::run_file_backed(config).await
+    #[cfg(not(feature = "tui"))]
+    {
+        let _ = args;
+        anyhow::bail!(
+            "`alan attach` interactive TUI is not included in the trimmed `alan-host` bundle; install the full `alan` CLI"
+        );
+    }
+    #[cfg(feature = "tui")]
+    {
+        let agent_path = validate_agent_path(&args.agent)?;
+        let paths = resolve_runtime_paths(args.runtime_dir.as_deref())?;
+        let (attached, normalized_agent) =
+            connect_for_attach(paths, &agent_path, args.boot_id).await?;
+        let config = alan_tui::FileBackedRunConfig::new(attached.root, normalized_agent);
+        alan_tui::run_file_backed(config).await
+    }
 }
 
 #[cfg(test)]

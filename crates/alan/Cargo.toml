@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "alan"
 path = "src/main.rs"
 
+[features]
+default = ["tui"]
+tui = ["dep:alan-terminal-ui"]
+
 [dependencies]
 alan-auth.workspace = true
 alan-ap = { path = "../ap" }
@@ -22,7 +26,7 @@ alan-kernel = { path = "../kernel" }
 alan-os-host.workspace = true
 alan-service-manager.workspace = true
 alan-shell = { path = "../shell" }
-alan-terminal-ui.workspace = true
+alan-terminal-ui = { workspace = true, optional = true }
 alan-swebench-tooling.workspace = true
 alan-tools.workspace = true
 tokio.workspace = true

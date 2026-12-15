@@ -425,6 +425,7 @@ def build_release_manifest(
     signed_targets: Iterable[str] = (),
     notarized_targets: Iterable[str] = (),
     require_app_targets: Iterable[str] = (),
+    require_host_targets: Iterable[str] = (),
     require_apple_notarized: bool = False,
     verify_archives: bool = False,
 ) -> tuple[dict, str]:
@@ -445,6 +446,7 @@ def build_release_manifest(
     signed_set = set(signed_targets)
     notarized_set = set(notarized_targets)
     require_app_set = set(require_app_targets)
+    require_host_set = set(require_host_targets)
     unknown_signed = sorted(signed_set - target_set)
     if unknown_signed:
         raise ManifestError(f"Unknown target(s) in signed_targets: {', '.join(unknown_signed)}")
@@ -456,6 +458,11 @@ def build_release_manifest(
         raise ManifestError(
             f"Unknown target(s) in require_app_targets: {', '.join(unknown_app)}"
         )
+    unknown_host = sorted(require_host_set - target_set)
+    if unknown_host:
+        raise ManifestError(
+            f"Unknown target(s) in require_host_targets: {', '.join(unknown_host)}"
+        )
 
     base_repo_url = f"https://github.com/{repo.strip('/')}"
     resolved_release_url = release_url or f"{base_repo_url}/releases/tag/{resolved_tag}"
@@ -464,6 +471,7 @@ def build_release_manifest(
 
     missing_targets: list[str] = []
     target_records: dict[str, dict] = {}
+    host_bundle_records: dict[str, dict] = {}
     app_records: dict[str, dict] = {}
     checksum_rows: list[tuple[str, str]] = []
 
@@ -511,6 +519,51 @@ def build_release_manifest(
             "notarized": notarized,
         }
         checksum_rows.append((asset_name, sha256))
+
+        host_asset_name = f"alan-host-{clean_version}-{target}.tar.gz"
+        host_path = find_unique_file(assets_dir, host_asset_name)
+        if host_path is None:
+            if target in require_host_set:
+                raise ManifestError(
+                    f"Missing required host bundle archive {host_asset_name!r} for target {target}"
+                )
+        else:
+            host_size = host_path.stat().st_size
+            if host_size <= 0:
+                raise ManifestError(f"Host bundle archive {host_path} is empty")
+            host_sha256 = compute_sha256(host_path)
+            if not HEX64_RE.match(host_sha256):
+                raise ManifestError(
+                    f"Unexpected digest format for {host_path}: {host_sha256!r}"
+                )
+            host_sidecar = find_unique_file(assets_dir, f"{host_asset_name}.sha256")
+            if host_sidecar is not None:
+                verify_sha256_sidecar(host_sidecar, host_asset_name, host_sha256)
+            if verify_archives:
+                verify_archive_contents(host_path, clean_version, target)
+            host_signed, host_notarized = detect_signing_status(
+                assets_dir,
+                target,
+                signed_override=(target in signed_set),
+                notarized_override=(target in notarized_set),
+                proof_prefix="signing-proof-host",
+                notary_prefix="notary-host",
+            )
+            if require_apple_notarized and target.endswith("-apple-darwin"):
+                if not host_signed or not host_notarized:
+                    raise ManifestError(
+                        f"macOS host bundle {host_asset_name} must be signed and notarized "
+                        f"(signed={host_signed}, notarized={host_notarized})"
+                    )
+            host_bundle_records[target] = {
+                "asset": host_asset_name,
+                "url": f"{resolved_download_base}/{host_asset_name}",
+                "sha256": host_sha256,
+                "size": host_size,
+                "signed": host_signed,
+                "notarized": host_notarized,
+            }
+            checksum_rows.append((host_asset_name, host_sha256))
 
         if target.endswith("-apple-darwin") or target in require_app_set:
             app_asset_name = f"Alan-{clean_version}-{target}.zip"
@@ -574,6 +627,8 @@ def build_release_manifest(
     if clean_commit is not None:
         manifest["commit"] = clean_commit
     manifest["targets"] = target_records
+    if host_bundle_records:
+        manifest["host_bundles"] = host_bundle_records
     if app_records:
         manifest["apps"] = app_records
 
@@ -622,6 +677,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Comma-separated targets that must include an Alan-<version>-<target>.zip app archive",
     )
     parser.add_argument(
+        "--require-host-targets",
+        help="Comma-separated targets that must include an alan-host-<version>-<target>.tar.gz trimmed bundle",
+    )
+    parser.add_argument(
         "--require-apple-notarized",
         action="store_true",
         help="Fail unless all *-apple-darwin targets are both signed and notarized",
@@ -661,6 +720,9 @@ def main(argv: list[str] | None = None) -> int:
     require_app_set = parse_csv_targets(
         args.require_app_targets, target_set, "--require-app-targets"
     )
+    require_host_set = parse_csv_targets(
+        args.require_host_targets, target_set, "--require-host-targets"
+    )
 
     manifest, checksums_text = build_release_manifest(
         assets_dir=args.assets_dir,
@@ -678,6 +740,7 @@ def main(argv: list[str] | None = None) -> int:
         signed_targets=signed_set,
         notarized_targets=notarized_set,
         require_app_targets=require_app_set,
+        require_host_targets=require_host_set,
         require_apple_notarized=args.require_apple_notarized,
         verify_archives=args.verify_archives,
     )
