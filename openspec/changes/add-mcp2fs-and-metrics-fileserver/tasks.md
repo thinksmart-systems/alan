@@ -3,10 +3,10 @@
 > Apply the [entry conditions](proposal.md) before starting these tasks.
 
 ## 1. `mcp2fs` Bridge (`/mnt/mcp/<server>/`)
-- [ ] 1.1 Implement `McpFileServer` (`ActorFileServer`) exposing `README`, `status`, `tools/<name>/schema.json`, `call`, and `events` over a governed MCP process.
-- [ ] 1.2 Route `call` writes through existing Alan policy and HITE Yield approval gates without bypassing grants.
+- [x] 1.1 Implement `McpFileServer` (`ActorFileServer`) exposing `README`, `status`, `tools/<name>/schema.json`, `call`, and `events` over a governed MCP process.
+- [x] 1.2 Route `call` writes through existing Alan policy and HITE Yield approval gates without bypassing grants.
 - [x] 1.3 Wire Quartermaster MCP server projections to mount under `/mnt/mcp/<server>/` with opt-in zero-bloat discovery mode.
-- [ ] 1.4 Add integration tests verifying 0 startup prompt tool-schema inflation and end-to-end tool invocation via `aP`.
+- [x] 1.4 Add integration tests verifying 0 startup prompt tool-schema inflation and end-to-end tool invocation via `aP`.
 
 ## 2. `/mnt/metrics` Telemetry FileServer
 - [ ] 2.1 Implement read-only `MetricsFileServer` projecting `summary.json`, `workstreams/<name>.json`, and `events` (NDJSON).
@@ -24,7 +24,7 @@
 
 ## 5. Discovery and parity
 - [x] 5.1 Exercise scoped catalog invalidation, colliding names, traversal, pagination, inert Skill reads and stale handles with a fixture server.
-- [ ] 5.2 Verify file and command parity for denial, revocation, duplicate delivery, ambiguous timeout and scrubbed receipts.
+- [x] 5.2 Verify file and command parity for denial, revocation, duplicate delivery, ambiguous timeout and scrubbed receipts.
 - [ ] 5.3 Verify partial telemetry and child visibility across direct, bridged and native service configurations.
 
 ## 6. Delivery

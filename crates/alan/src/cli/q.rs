@@ -209,15 +209,12 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
                     !skills_only && !allow_network && access.is_none(),
                     "unexpected mcp2fs options"
                 );
-                let mode = if allow_calls {
-                    RootBindingMode::Mcp2fsCalls
-                } else {
-                    RootBindingMode::Mcp2fs
-                };
+                let mode = [RootBindingMode::Mcp2fs, RootBindingMode::Mcp2fsCalls]
+                    [usize::from(allow_calls)];
                 service.bind_for_root(&package_id, mode, None)?;
-                let mode = mode.as_str();
                 return Ok(format!(
-                    "enabled `{package_id}` in `{mode}` mode on next launch\n"
+                    "enabled `{package_id}` in `{}` mode on next launch\n",
+                    mode.as_str()
                 ));
             }
             if skills_only {

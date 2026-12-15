@@ -605,36 +605,33 @@ impl AgentRuntimeService {
             .await
             .context("Agent Machine failed to start")?;
         if launch.is_primary_root {
-            if !launch.template.ephemeral_rollout {
+            let t = &launch.template;
+            let rollout = startup
+                .rollout_path
+                .clone()
+                .or_else(|| t.process.recovery_rollout_path.clone());
+            if !t.ephemeral_rollout {
                 crate::mcpfs::binding::attach(
-                    &launch.template.launch_context,
-                    &launch.template.process,
+                    &t.launch_context,
+                    &t.process,
                     inbox,
                     &controller.handle,
                 );
-                if !launch.template.no_resume_update {
-                    root_recovery::publish(
-                        &launch.template.process,
-                        startup.rollout_path.as_deref(),
-                    )?;
+                if !t.no_resume_update {
+                    root_recovery::publish(&t.process, startup.rollout_path.as_deref())?;
                 }
-                if let (Some(stores), Some(rollout_path)) = (
-                    launch.template.process.store_bindings.as_ref(),
-                    startup.rollout_path.as_deref().or(launch
-                        .template
+                if let (Some(stores), Some(rollout_path)) =
+                    (t.process.store_bindings.as_ref(), rollout.as_deref())
+                {
+                    let key = t
                         .process
-                        .recovery_rollout_path
-                        .as_deref()),
-                ) {
+                        .project_startup_context
+                        .as_ref()
+                        .map(|c| c.store.project_key.as_str());
                     let scope = self.resolve_active_project_scope(
                         Some(pid.0),
-                        &launch.template.process.namespace_cwd,
-                        launch
-                            .template
-                            .process
-                            .project_startup_context
-                            .as_ref()
-                            .map(|c| c.store.project_key.as_str()),
+                        &t.process.namespace_cwd,
+                        key,
                     );
                     let _ = history_discovery::record_rollout_project_index(
                         stores,
@@ -643,10 +640,6 @@ impl AgentRuntimeService {
                     );
                 }
             }
-            let rollout = startup
-                .rollout_path
-                .clone()
-                .or_else(|| launch.template.process.recovery_rollout_path.clone());
             *self
                 .current_root_rollout
                 .lock()
