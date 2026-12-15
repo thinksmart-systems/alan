@@ -72,6 +72,11 @@ Guests SHALL receive only a scoped workspace clone, optional vetted read-only de
 - **THEN** the source project stays unchanged until explicit promotion
 - **AND** the Host reclaims guest resources and private scratch on every exit path
 
+#### Scenario: Promote reviewed text from an isolated Workstream
+- **WHEN** a guest prints a proposed change and the Workstream stages that text in its own CoW mount
+- **THEN** the guest tree is discarded and the original remains unchanged through handoff
+- **AND** the native Host operator can apply only the reviewed handoff from the live instance using its workspace and patch references. Recheck the source write grant and refuse a superseded patch, changed workspace or conflicting Host edit. Neither guest output nor completion authorizes promotion.
+
 #### Scenario: A grant is revoked
 - **WHEN** a guest retains a service handle during revocation
 - **THEN** deny subsequent operations including on existing handles and tear down the broker and scratch on exit without merging artifacts

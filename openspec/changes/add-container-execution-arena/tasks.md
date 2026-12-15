@@ -5,7 +5,7 @@
 ## 1. macOS execution and refusal
 - [x] 1.1 Run an offline Rust task in a dedicated Apple microVM with a sanitized CoW workspace at `/workspace`, private scratch, no Host credentials and no direct network.
 - [x] 1.2 Enforce the required minimum before execution and on recovery. Test missing virtualization and unmet sandbox requirements without native fallback.
-- [ ] 1.3 Verify real guest execution, no network or credential access, unchanged source, teardown on success, failure and cancellation, and explicit Host promotion.
+- [x] 1.3 Verify real guest execution, no network or credential access, unchanged source, teardown on success, failure and cancellation, and explicit Host promotion.
 
 ## 2. Scoped `aP` Socket & Linux Guest FUSE (`alan-guest-mount`)
 - [x] 2.1 Implement per-workstream capability-scoped `aP` Unix socket export bound to the child's narrowed `Namespace`.

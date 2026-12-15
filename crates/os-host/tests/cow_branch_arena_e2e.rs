@@ -19,9 +19,8 @@ use alan_branchfs::contains_raw_host_path;
 use alan_kernel::{Access, LiveNamespace, MountFs, Namespace, Pid};
 use alan_llm::MockLlmProvider;
 use alan_os_host::{
-    AlanOsHost, CowHostRuntime, CowWorkspaceConfig, CowWorkspaceIsolationAdapter,
-    CowWorkspaceManager, HostBootConfig, HostEndpointPaths, LocalAttachment, SystemStorePaths,
-    host_mounts,
+    AlanOsHost, CowHostRuntime, CowWorkspaceConfig, CowWorkspaceManager, HostBootConfig,
+    HostCommandPlane, HostEndpointPaths, LocalAttachment, SystemStorePaths, host_mounts,
 };
 use alan_service_manager::{HostMountAccess, HostMountService};
 use alan_shell::Shell;
@@ -462,6 +461,21 @@ async fn alan_os_host_boots_mounts_branchfs_and_flushes_cow_on_shutdown() {
 
 #[tokio::test]
 async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_conflict() {
+    check_promotion(false).await;
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test]
+#[ignore = "requires Apple container with kernel and pinned Rust guest"]
+async fn apple_guest_text_requires_reviewed_host_promotion() {
+    check_promotion(true).await;
+}
+
+async fn check_promotion(from_guest: bool) {
+    use alan_agent_engine::{
+        Config,
+        tools::{Tool, ToolContext, ToolExecutionAuthority, ToolExecutionBinding},
+    };
     let temp = tempfile::tempdir().unwrap();
     let host_repo = temp.path().join("project");
     init_temp_git_repo(&host_repo);
@@ -473,9 +487,21 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
     )
     .unwrap();
 
-    let host_mount = HostMountService::new(Arc::new(host_mounts::NativeHostMountExportAdapter));
-    let parent_pid = Pid(77);
-    host_mount.register_process(parent_pid, LiveNamespace::new(Namespace::new()));
+    let config = HostBootConfig::ephemeral(
+        Default::default(),
+        LlmClient::new(MockLlmProvider::new()),
+        ToolRegistry::new(),
+    )
+    .with_cow_workspace_manager(cow_manager.clone());
+    let paths = HostEndpointPaths::from_runtime_dir(&temp.path().join("runtime")).unwrap();
+    let host = AlanOsHost::boot(config, paths.clone()).await.unwrap();
+    let host_mount = host.host_mount_service();
+    let parent_pid = host.root_pid();
+    let adapter = host.cow_runtime().unwrap().isolation_adapter().clone();
+    let control = HostCommandPlane::new(paths);
+    let stop = CancellationToken::new();
+    let done = stop.clone();
+    let server = tokio::spawn(host.serve_until(done.cancelled_owned()));
     let req_id = host_mount
         .request_project_mount(parent_pid, HostMountAccess::ReadWrite)
         .unwrap();
@@ -487,12 +513,6 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
         "local-user",
     )
     .unwrap();
-
-    let adapter = CowWorkspaceIsolationAdapter::with_host_mount_and_pid(
-        cow_manager.clone(),
-        host_mount.clone(),
-        parent_pid,
-    );
 
     // 1. Allocate isolated workspace for `write_mode = "cow_workspace"`, mutate via narrowed child mount, sync_back cleanly.
     let alloc1 = adapter
@@ -522,13 +542,46 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
             std::slice::from_ref(&alloc1.narrowed_grant),
         )
         .unwrap();
-    let child1_shell = Shell::new(InProcessTransport::new(Arc::new(
-        MountFs::from_live_namespace(child1_ns),
-    )));
-    child1_shell
-        .write(
-            &format!("{}/src/lib.rs", source_grant.namespace_path),
-            b"pub fn val() -> i32 {\n    77\n}\n",
+    let binding = ToolExecutionBinding::awaiting_host_projection(
+        alloc1.narrowed_grant.target.clone(),
+        temp.path().join("scratch"),
+    )
+    .with_workspace_isolation(Some(adapter.clone()));
+    let ctx = ToolContext::from_binding(
+        host_mount.reconcile(child1_pid.0, binding).unwrap(),
+        Arc::new(Config::default()),
+    )
+    .with_namespace(
+        child1_pid.0,
+        InProcessTransport::new(Arc::new(MountFs::from_live_namespace(child1_ns))),
+    );
+    let original = "pub fn val() -> i32 {\n    1\n}\n";
+    let expected = original.replace("    1", "    77");
+    let proposal = if from_guest {
+        let result = alan_tools::BashTool
+            .execute(
+                json!({
+                    "command":"sed -i 's/    1/    77/' src/lib.rs && cat src/lib.rs",
+                    "isolation":"microvm", "inputs":["src/lib.rs"]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["execution"]["actual"], "apple-microvm");
+        result["stdout"].as_str().unwrap().to_owned()
+    } else {
+        expected.clone()
+    };
+    assert_eq!(proposal, expected);
+    // The guest chooses neither the path nor the authority for staging.
+    alan_tools::EditFileTool
+        .execute(
+            json!({
+                "path":"src/lib.rs", "old_string":original, "new_string":proposal,
+            }),
+            &ctx,
         )
         .await
         .unwrap();
@@ -558,13 +611,38 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
         .unwrap();
     assert_ne!(fresh.patch_evidence_ref, handoff.patch_evidence_ref);
     assert!(adapter.sync_back(&alloc1, &handoff).await.is_err());
+    let promote = |h: &alan_agent_engine::WorkspaceMergeHandoff| {
+        control.promote_workspace(
+            h.workspace_ref.clone(),
+            h.patch_evidence_ref.clone().unwrap(),
+        )
+    };
+    assert!(promote(&handoff).await.is_err());
     assert!(
         !fs::read_to_string(canonical_repo.join("src/lib.rs"))
             .unwrap()
             .contains("77")
     );
-    let synced = adapter.sync_back(&alloc1, &fresh).await.unwrap();
-    assert_eq!(synced.sync_status, WorkspaceSyncStatus::SyncedBack);
+    let reviewed = fresh
+        .patch_evidence_ref
+        .as_deref()
+        .unwrap()
+        .strip_prefix("evidence://patches/")
+        .unwrap();
+    let patch = fs::read_to_string(
+        system_store
+            .cow_workspace_evidence()
+            .unwrap()
+            .join(reviewed),
+    )
+    .unwrap();
+    assert!(patch.contains("+    77"), "{patch}");
+    if from_guest {
+        promote(&fresh).await.unwrap();
+    } else {
+        let synced = adapter.sync_back(&alloc1, &fresh).await.unwrap();
+        assert_eq!(synced.sync_status, WorkspaceSyncStatus::SyncedBack);
+    }
     assert_eq!(
         fs::read_to_string(canonical_repo.join("src/lib.rs")).unwrap(),
         "pub fn val() -> i32 {\n    77\n}\n"
@@ -624,6 +702,13 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
         )
         .await
         .unwrap();
+    assert!(
+        promote(&preview)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("conflict")
+    );
     let conflicted = adapter.sync_back(&alloc2, &preview).await.unwrap();
     assert_eq!(conflicted.sync_status, WorkspaceSyncStatus::ConflictAborted);
     assert_eq!(conflicted.conflicts.len(), 1);
@@ -636,6 +721,13 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
 
     // Existing evidence does not confer authority after revocation.
     host_mount.revoke(&source_grant.id, "test").unwrap();
+    assert!(
+        promote(&preview)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("source grant is not writable")
+    );
     let err = adapter.sync_back(&alloc2, &preview).await.unwrap_err();
     assert!(err.to_string().contains("source grant is not writable"));
     assert_eq!(
@@ -648,4 +740,6 @@ async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_con
         .await
         .unwrap();
     assert_eq!(cow_manager.active_count(), 0);
+    stop.cancel();
+    server.await.unwrap().unwrap();
 }

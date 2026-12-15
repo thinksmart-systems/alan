@@ -207,6 +207,13 @@ pub enum HostMountAction {
         request_id: String,
         host_path: PathBuf,
     },
+    /// Apply a reviewed Workstream change to its original project
+    Promote {
+        workspace: String,
+        /// Exact evidence://patches/ URI after reviewing the patch and delivery manifest
+        #[arg(long)]
+        reviewed_patch: String,
+    },
     /// Revoke an active grant
     Revoke { grant_id: String },
 }
@@ -701,6 +708,15 @@ async fn dispatch_host(action: HostAction) -> Result<Option<LegacyStateAction>> 
                         .await?;
                     println!("grant_id: {}", grant.id);
                     println!("namespace_path: {}", grant.namespace_path);
+                }
+                HostMountAction::Promote {
+                    workspace,
+                    reviewed_patch,
+                } => {
+                    alan_os_host::HostCommandPlane::new(paths)
+                        .promote_workspace(workspace, reviewed_patch)
+                        .await?;
+                    println!("Applied the reviewed Workstream change.");
                 }
                 HostMountAction::Revoke { grant_id } => {
                     alan_os_host::HostCommandPlane::new(paths)
