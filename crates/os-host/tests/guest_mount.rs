@@ -81,6 +81,20 @@ async fn guest_files_obey_the_exported_namespace() -> anyhow::Result<()> {
             test "$(cat /mnt/rw/note)" = original+
             printf 'x' | dd of=/mnt/rw/note conv=notrunc bs=1 seek=2
             test "$(cat /mnt/rw/note)" = orxginal+
+            rustc -o /tmp/readback - <<'RS'
+use std::io::{Read,Seek,Write};
+fn main() {
+    let path = "/mnt/rw/note";
+    let mut f = std::fs::File::options().read(true).write(true).open(path).unwrap();
+    f.write_all(b"abc").unwrap();
+    f.rewind().unwrap();
+    let mut actual = [0; 3];
+    f.read_exact(&mut actual).unwrap();
+    assert_eq!(&actual, b"abc");
+    assert_eq!(std::fs::read(path).unwrap(), b"orxginal+");
+}
+RS
+            /tmp/readback
             exec 4<>/mnt/rw/note
             exec 5>&4
             printf 'mod' >&4

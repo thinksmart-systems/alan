@@ -335,26 +335,40 @@ impl FileServer for HostDirFs {
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
         let (rel, handle) = {
             let state = self.live_state()?;
-            let fids = &state.fids;
-            if fid != Fid::ROOT {
-                let fid_state = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-                if !matches!(fid_state.mode, Some(OpenMode::Read | OpenMode::ReadWrite)) {
-                    return Err(ErrorCode::NoAccess);
-                }
+            let rel = Self::rel_for_fid(&state.fids, fid)?;
+            let open = state.fids.get(&fid);
+            if let Some(entry) = open
+                && !matches!(entry.mode, Some(OpenMode::Read | OpenMode::ReadWrite))
+            {
+                return Err(ErrorCode::NoAccess);
             }
-            let rel = Self::rel_for_fid(fids, fid)?;
             self.policy.check_read(&rel)?;
             let handle = self.existing_handle(&rel)?;
+            if handle.metadata.is_file() && count as usize > MAX_BUFFERED_FILE_BYTES {
+                return Err(ErrorCode::BadRequest);
+            }
+            if let Some(writer) = open.filter(|entry| entry.wrote) {
+                let identity = writer.write_identity.ok_or(ErrorCode::BadRequest)?;
+                ensure_same_file_identity(&handle.metadata, identity)?;
+                return Ok(slice(&writer.write_buf, offset, count));
+            }
             (rel, handle)
         };
-        let bytes = if handle.metadata.is_dir() {
-            directory_listing(handle.file, &rel, &self.policy)?
-        } else if handle.metadata.is_file() {
-            return read_file_range(handle.file, offset, count).await;
-        } else {
+        if handle.metadata.is_dir() {
+            let bytes = directory_listing(handle.file, &rel, &self.policy)?;
+            return Ok(slice(&bytes, offset, count));
+        }
+        if !handle.metadata.is_file() {
             return Err(ErrorCode::Unsupported);
-        };
-        Ok(slice(bytes, offset, count))
+        }
+        let mut file = tokio::fs::File::from_std(handle.file);
+        file.seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|_| ErrorCode::Io)?;
+        let mut bytes = vec![0; count as usize];
+        let read = file.read(&mut bytes).await.map_err(|_| ErrorCode::Io)?;
+        bytes.truncate(read);
+        Ok(bytes)
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
@@ -848,25 +862,6 @@ fn map_remove_error(error: std::io::Error) -> ErrorCode {
     }
 }
 
-async fn read_file_range(
-    file: std::fs::File,
-    offset: Offset,
-    count: u32,
-) -> Result<Vec<u8>, ErrorCode> {
-    let count = count as usize;
-    if count > MAX_BUFFERED_FILE_BYTES {
-        return Err(ErrorCode::BadRequest);
-    }
-    let mut file = tokio::fs::File::from_std(file);
-    file.seek(SeekFrom::Start(offset))
-        .await
-        .map_err(|_| ErrorCode::Io)?;
-    let mut bytes = vec![0; count];
-    let read = file.read(&mut bytes).await.map_err(|_| ErrorCode::Io)?;
-    bytes.truncate(read);
-    Ok(bytes)
-}
-
 fn read_file_for_write_seed(file: std::fs::File) -> Result<Vec<u8>, ErrorCode> {
     let mut limited = file.take(MAX_BUFFERED_FILE_BYTES as u64 + 1);
     let mut bytes = Vec::new();
@@ -989,7 +984,7 @@ fn qid_version_from_duration(duration: Duration) -> u32 {
     hasher.finish() as u32
 }
 
-fn slice(bytes: Vec<u8>, offset: Offset, count: u32) -> Vec<u8> {
+fn slice(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
     let start = (offset as usize).min(bytes.len());
     let end = bytes.len().min(start + count as usize);
     bytes[start..end].to_vec()
