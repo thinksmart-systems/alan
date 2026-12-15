@@ -708,29 +708,48 @@ where
         }
         NsAction::Metrics { workstream, follow } => {
             if follow {
-                let mut stream = shell
-                    .tail_from("/mnt/metrics/events", 0)
-                    .await
-                    .context("open /mnt/metrics/events")?;
-                loop {
-                    let read_result = tokio::select! {
-                        biased;
-                        _ = &mut shutdown => break,
-                        res = stream.read(65_536) => res,
-                    };
-                    match read_result {
-                        Ok(bytes) if bytes.is_empty() => break,
-                        Ok(bytes) => {
-                            out.write_all(&bytes).await?;
-                            out.flush().await?;
-                        }
-                        Err(err) => {
-                            let _ = stream.close().await;
-                            return Err(err.into());
+                'reopen: loop {
+                    let mut stream = shell
+                        .tail_from("/mnt/metrics/events", 0)
+                        .await
+                        .context("open /mnt/metrics/events")?;
+                    loop {
+                        let read_result = tokio::select! {
+                            biased;
+                            _ = &mut shutdown => {
+                                let _ = stream.close().await;
+                                break 'reopen;
+                            }
+                            res = stream.read(65_536) => res,
+                        };
+                        match read_result {
+                            Ok(bytes) if bytes.is_empty() => {
+                                let _ = stream.close().await;
+                                break 'reopen;
+                            }
+                            Ok(bytes) => {
+                                out.write_all(&bytes).await?;
+                                out.flush().await?;
+                                if bytes.split(|b| *b == b'\n').any(|line| {
+                                    serde_json::from_slice::<serde_json::Value>(line)
+                                        .ok()
+                                        .is_some_and(|v| v["reopen"].as_bool() == Some(true))
+                                }) {
+                                    let _ = stream.close().await;
+                                    continue 'reopen;
+                                }
+                            }
+                            Err(alan_ap::ErrorCode::NotFound) => {
+                                let _ = stream.close().await;
+                                continue 'reopen;
+                            }
+                            Err(err) => {
+                                let _ = stream.close().await;
+                                return Err(err.into());
+                            }
                         }
                     }
                 }
-                let _ = stream.close().await;
             } else {
                 let path = match workstream {
                     Some(name) => {

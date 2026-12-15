@@ -47,7 +47,7 @@ impl Readers {
             budget: start_budget(shell.clone(), tx.clone(), jobs),
             system1: start_system1(shell.clone(), tx.clone(), jobs),
             routing: start_routing(shell.clone(), tx.clone(), jobs),
-            metrics: start_kind(shell, Kind::Metrics, tx, jobs),
+            metrics: start_metrics(shell, tx, jobs),
         }
     }
 
@@ -211,6 +211,66 @@ pub(super) fn start_routing(
     jobs: &mut tokio::task::JoinSet<()>,
 ) -> Request {
     start_kind(shell, Kind::Routing, tx, jobs)
+}
+
+fn start_metrics(
+    shell: alan_shell::Shell,
+    tx: tokio::sync::mpsc::Sender<FileBackedEvent>,
+    jobs: &mut tokio::task::JoinSet<()>,
+) -> Request {
+    let req = start_kind(shell.clone(), Kind::Metrics, tx, jobs);
+    let watcher_req = req.clone();
+    jobs.spawn(async move {
+        'reopen: loop {
+            if watcher_req.is_closed() {
+                break;
+            }
+            let Ok(mut stream) = shell.tail_from("/mnt/metrics/events", 0).await else {
+                break;
+            };
+            request(&watcher_req, "/mnt/metrics".into());
+            loop {
+                let read_result = tokio::select! {
+                    biased;
+                    _ = watcher_req.closed() => {
+                        let _ = stream.close().await;
+                        break 'reopen;
+                    }
+                    res = stream.read(65_536) => res,
+                };
+                match read_result {
+                    Ok(bytes) if bytes.is_empty() => {
+                        let _ = stream.close().await;
+                        break 'reopen;
+                    }
+                    Ok(bytes) => {
+                        if watcher_req.is_closed() {
+                            let _ = stream.close().await;
+                            break 'reopen;
+                        }
+                        request(&watcher_req, "/mnt/metrics".into());
+                        if bytes.split(|b| *b == b'\n').any(|line| {
+                            serde_json::from_slice::<serde_json::Value>(line)
+                                .ok()
+                                .is_some_and(|v| v["reopen"].as_bool() == Some(true))
+                        }) {
+                            let _ = stream.close().await;
+                            continue 'reopen;
+                        }
+                    }
+                    Err(alan_ap::ErrorCode::NotFound) => {
+                        let _ = stream.close().await;
+                        continue 'reopen;
+                    }
+                    Err(_) => {
+                        let _ = stream.close().await;
+                        break 'reopen;
+                    }
+                }
+            }
+        }
+    });
+    req
 }
 
 fn start_kind(
