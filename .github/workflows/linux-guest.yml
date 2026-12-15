@@ -33,7 +33,6 @@ jobs:
           test -c /dev/kvm
           sudo apt-get update
           sudo apt-get install -y acl btrfs-progs busybox-static
-          sudo setfacl -m "u:$(id -u):rw" /dev/kvm
           # Ubuntu restricts user namespaces. Opt in only the namespace launcher
           # on this disposable VM, keeping the runner's global policy in place.
           sudo apparmor_parser -a <<'PROFILE'
@@ -42,7 +41,7 @@ jobs:
             userns,
           }
           PROFILE
-          /usr/bin/unshare --user --map-root-user --net --mount test -w /dev/kvm
+          /usr/bin/unshare --user --map-root-user --net --mount id -u
       - name: Install pinned libkrun and firmware on the disposable runner
         working-directory: ${{ runner.temp }}
         run: |
@@ -62,20 +61,13 @@ jobs:
           export ALAN_GUEST_MOUNT="$PWD/target/x86_64-unknown-linux-musl/debug/alan-guest-mount"
           ALAN_GUEST_BUSYBOX="$(command -v busybox)"
           export ALAN_GUEST_BUSYBOX
+          cargo test --locked -p alan-os-host --test cow_branch_arena_e2e --no-run
           truncate -s 1G "$RUNNER_TEMP/cow.img"
           mkfs.btrfs "$RUNNER_TEMP/cow.img"
           mkdir "$RUNNER_TEMP/cow"
           sudo mount -o loop "$RUNNER_TEMP/cow.img" "$RUNNER_TEMP/cow"
           trap 'sudo umount "$RUNNER_TEMP/cow"' EXIT
           sudo chown "$(id -u)" "$RUNNER_TEMP/cow"
-          # Show the trusted launcher diagnostics separately. The Workstream
-          # deliberately withholds pre-boot stdout and Host errors from Agents.
-          src="$PWD/crates/os-host/src/cow_workspaces"
-          root="$RUNNER_TEMP/cow/boot probe"
-          mkdir -p "$root"/{bin,dev,proc,sys,tmp,run,etc,workspace,deps}
-          cp "$ALAN_GUEST_BUSYBOX" "$root/bin/busybox"
-          cp "$ALAN_GUEST_MOUNT" "$root/mount"
-          cp "$src/krun-boot.sh" "$root/boot.sh"
-          { echo 'set -x'; cat "$src/guest-start.sh"; echo 'uname -r; cat /proc/mounts; ip route'; } >"$root/start"
-          /usr/bin/env -i /usr/bin/unshare --user --map-root-user --net --mount /usr/bin/python3 -IS -c "$(cat "$src/krun.py")" "$root" </dev/null
+          sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          /usr/bin/unshare --user --map-root-user --net --mount test -w /dev/kvm
           TMPDIR="$RUNNER_TEMP/cow" ALAN_HOST_ONLY=private cargo test --locked -p alan-os-host --test cow_branch_arena_e2e linux_kvm -- --ignored --nocapture

@@ -38,14 +38,11 @@ impl CowWorkspaceIsolationAdapter {
             !BUSYBOX.is_empty() && !HELPER.is_empty(),
             "microVM requires a Host built with static Linux BusyBox and alan-guest-mount"
         );
-        ensure!(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/kvm")
-                .is_ok(),
-            "microVM requires accessible KVM"
-        );
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .context("microVM requires accessible KVM")?;
         ensure!(
             fs::metadata("/proc/self")?.uid() != 0,
             "microVM requires an unprivileged Host user"
