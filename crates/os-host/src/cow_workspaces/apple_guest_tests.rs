@@ -103,7 +103,14 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
             && stdout.contains("no_direct_network ... ok"),
         "{stdout}"
     );
-    assert_eq!(check("exit 33").await?["exit_code"], 33);
+    let mut inherited = ctx.clone();
+    inherited.isolation = Some(alan_agent_protocol::ExecutionIsolation::Microvm);
+    let result = BashTool.execute(
+        json!({"command":"test $(uname -s) = Linux && exit 33","isolation":"sandbox","inputs":[]}),
+        &inherited,
+    ).await?;
+    assert_eq!(result["exit_code"], 33);
+    assert_eq!(result["isolation"], "microvm");
     assert_eq!(fs::read_to_string(source.join("src/lib.rs"))?, module);
     assert!(!source.join("Cargo.lock").exists());
     let has_tree = |suffix: &str| {

@@ -71,6 +71,8 @@ pub struct ToolExecutionBinding {
     pub namespace_cwd: PathBuf,
     /// Opaque selected Host Mount identity; revalidated by the owning service.
     pub cwd_grant_id: Option<String>,
+    /// Minimum command isolation inherited from the Process.
+    pub isolation: Option<alan_agent_protocol::ExecutionIsolation>,
     /// Scratch directory for temporary files.
     pub scratch_dir: PathBuf,
     /// Host-provided workspace operations. Absence denies guest execution.
@@ -126,6 +128,7 @@ impl ToolExecutionBinding {
         Self {
             namespace_cwd,
             cwd_grant_id: None,
+            isolation: None,
             scratch_dir,
             workspace_isolation: None,
             adapter: None,
@@ -202,6 +205,8 @@ pub struct ToolContext {
     pub namespace_cwd: PathBuf,
     /// Opaque selected Host Mount identity; revalidated by the owning service.
     pub cwd_grant_id: Option<String>,
+    /// Minimum command isolation inherited from the Process.
+    pub isolation: Option<alan_agent_protocol::ExecutionIsolation>,
     /// Scratch directory for temporary files
     pub scratch_dir: PathBuf,
     /// Host-provided workspace operations. Absence denies guest execution.
@@ -224,6 +229,7 @@ impl ToolContext {
         Self {
             namespace_cwd: binding.namespace_cwd,
             cwd_grant_id: binding.cwd_grant_id,
+            isolation: binding.isolation,
             scratch_dir: binding.scratch_dir,
             workspace_isolation: binding.workspace_isolation,
             config,
@@ -331,6 +337,7 @@ impl ToolContext {
         ToolExecutionBinding {
             namespace_cwd: self.namespace_cwd.clone(),
             cwd_grant_id: self.cwd_grant_id.clone(),
+            isolation: self.isolation,
             scratch_dir: self.scratch_dir.clone(),
             workspace_isolation: self.workspace_isolation.clone(),
             adapter: self.adapter.clone(),

@@ -279,8 +279,9 @@ fn sanitize_segment(raw: &str) -> String {
 
 fn context_scope_key(ctx: &ToolContext) -> String {
     format!(
-        "{:?}|{}|{}",
+        "{:?}|{:?}|{}|{}",
         ctx.trust_posture(),
+        ctx.isolation,
         ctx.namespace_cwd.display(),
         ctx.cwd_grant_id.as_deref().unwrap_or("<none>")
     )

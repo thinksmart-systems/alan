@@ -686,6 +686,10 @@ async fn executable_mode_isolates_contenders_coordinates_branchfs_purges_losers_
             assert_eq!(spec.host_mounts.len(), 2);
         } else {
             assert!(!spec.runtime_overrides.read_only);
+            assert_eq!(
+                spec.runtime_overrides.isolation,
+                Some(alan_agent_protocol::ExecutionIsolation::Microvm)
+            );
             assert_eq!(spec.host_mounts.len(), 1);
             assert_eq!(spec.host_mounts[0].access, SpawnMountAccess::ReadWrite);
             assert_ne!(spec.host_mounts[0].grant, "grant-project");

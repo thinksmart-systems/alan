@@ -190,6 +190,30 @@ impl Sandbox {
             .unwrap_or_else(super::sandbox_backend::detect_backend)
     }
 
+    /// Pin the backend verified for this launch. A later probe must never
+    /// replace an enforcing backend with the path guard.
+    pub fn verify_native(
+        mut self,
+        minimum: Option<alan_agent_protocol::ExecutionIsolation>,
+    ) -> Result<Self> {
+        use alan_agent_protocol::ExecutionIsolation;
+        match minimum {
+            None => {}
+            Some(ExecutionIsolation::Microvm) => {
+                return Err(anyhow!("microVM required, native execution denied"));
+            }
+            Some(ExecutionIsolation::Sandbox) => {
+                let backend = self.active_backend();
+                anyhow::ensure!(
+                    !self.trust_posture.is_unsandboxed_host_account() && backend.is_os_enforced(),
+                    "required OS sandbox unavailable"
+                );
+                self.backend_override = Some(backend);
+            }
+        }
+        Ok(self)
+    }
+
     /// Name of the active sandbox backend.
     pub fn backend_name(&self) -> &'static str {
         self.active_backend().name()

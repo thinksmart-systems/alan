@@ -172,9 +172,20 @@ impl SpawnToolProfileOverride {
     }
 }
 
+/// Minimum execution boundary. Ordering is by strength so requests can only
+/// narrow the Host policy, including when resuming a persistent Workstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecutionIsolation {
+    Sandbox,
+    Microvm,
+}
+
 /// Runtime overrides applied to the child runtime at launch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SpawnRuntimeOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<ExecutionIsolation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,7 +205,8 @@ pub struct SpawnRuntimeOverrides {
 
 impl SpawnRuntimeOverrides {
     pub fn is_empty(&self) -> bool {
-        self.model.is_none()
+        self.isolation.is_none()
+            && self.model.is_none()
             && self.model_reasoning_effort.is_none()
             && self.policy_path.is_none()
             && self
@@ -393,6 +405,7 @@ mod tests {
                 access: SpawnMountAccess::ReadOnly,
             }],
             runtime_overrides: SpawnRuntimeOverrides {
+                isolation: Some(ExecutionIsolation::Microvm),
                 model: Some("gpt-5.4".to_string()),
                 model_reasoning_effort: Some(ReasoningEffort::High),
                 policy_path: Some("policy.yaml".to_string()),

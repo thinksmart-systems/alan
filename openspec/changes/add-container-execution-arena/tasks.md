@@ -8,12 +8,12 @@
 - [ ] 1.3 Verify real guest execution, no network or credential access, unchanged source, teardown on success, failure and cancellation, and explicit Host promotion.
 
 ## 2. Scoped `aP` Socket & Linux Guest FUSE (`alan-guest-mount`)
-- [ ] 2.1 Implement per-workstream capability-scoped `aP` Unix socket export bound to the child's narrowed `Namespace`.
+- [x] 2.1 Implement per-workstream capability-scoped `aP` Unix socket export bound to the child's narrowed `Namespace`.
 - [x] 2.2 Implement minimal static Linux `alan-guest-mount` binary mounting `/run/alan/ap.sock` via Linux `/dev/fuse` into container `/mnt/*` and `/agent/self`.
 - [x] 2.3 Add contract tests verifying `read_only` / `read_write` / `NotFound` enforcement across the `aP` socket boundary.
 
 ## 3. Workstream integration and visibility
-- [ ] 3.1 Connect the scoped socket to the Apple guest and prove authorized `/mnt/metrics` and `/mnt/github` reads, omitted mounts and revocation from inside the VM.
+- [x] 3.1 Connect the scoped socket to the Apple guest and prove authorized `/mnt/metrics` and `/mnt/github` reads, omitted mounts and revocation from inside the VM.
 - [ ] 3.2 Report required and actual isolation, workspace mode and service scope in process status, TUI and the existing Inspector Context.
 - [ ] 3.3 Verify sanitized read-only project dependency snapshots and private writable caches for Cargo, pnpm and pip under System Store.
 

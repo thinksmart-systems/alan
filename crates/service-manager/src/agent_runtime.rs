@@ -793,12 +793,13 @@ impl AgentRuntimeService {
         scratch_dir: Option<PathBuf>,
     ) -> Result<()> {
         let scratch_dir = scratch_dir.unwrap_or_default();
-        let binding = alan_agent_engine::tools::ToolExecutionBinding::awaiting_host_projection(
+        let mut binding = alan_agent_engine::tools::ToolExecutionBinding::awaiting_host_projection(
             Path::new(&launch_context.cwd).to_path_buf(),
             scratch_dir,
         )
         .with_workspace_isolation(self.workspace_isolation_port.get().cloned())
         .with_optional_secret_resolver(launch_context.tool_secret_resolver.clone());
+        binding.isolation = launch_context.isolation;
         let binding = self.host_mount.reconcile(pid.0, binding)?;
         self.tool_runner.register_process_binding(pid.0, binding);
         if !launch_context.packaged_tools.is_empty() {

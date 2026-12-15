@@ -172,6 +172,11 @@ where
         }
     };
 
+    ensure!(
+        record.isolation.is_none(),
+        "stateful cron cannot enforce the isolation minimum for stream `{}`; resume interactively",
+        spec.stream_name
+    );
     let prev_failures = record
         .cron_binding
         .as_ref()

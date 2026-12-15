@@ -78,8 +78,8 @@ impl Tool for BashTool {
                     "description": "Optional alan9 working directory (e.g. `/mnt/grants/<id>` or a path relative to Process cwd). Defaults to Process cwd."
                 },
                 "isolation": {
-                    "type":"string", "enum":["microvm"],
-                    "description":"Require a disposable offline Linux microVM. Only inputs are copied to /workspace. Edits are discarded. Failure never retries on the Host."
+                    "type":"string", "enum":["sandbox","microvm"],
+                    "description":"Minimum isolation. sandbox requires OS enforcement. Use microvm for untrusted builds in a disposable offline Linux VM. Only inputs are copied to /workspace. Edits are discarded. Failure never retries on the Host."
                 },
                 "inputs": {
                     "type":"array", "items":{"type":"string"},
@@ -103,41 +103,28 @@ impl Tool for BashTool {
         {
             return Box::pin(async { Err(anyhow::anyhow!("bash `cwd` must be a string")) });
         }
-        let requested_cwd = args
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let (cwd, sandbox) = match requested_cwd {
-            Some(cwd_arg) => match ctx.shell_execution_at(cwd_arg) {
-                Ok(resolved) => resolved,
-                Err(err) => return Box::pin(async move { Err(err) }),
+        use alan_agent_protocol::ExecutionIsolation;
+        let requested = match args.get("isolation") {
+            None => None,
+            Some(raw) => match serde_json::from_value::<ExecutionIsolation>(raw.clone()) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    return Box::pin(async {
+                        Err(anyhow::anyhow!("unsupported execution isolation"))
+                    });
+                }
             },
-            None => {
-                let sandbox = match ctx.shell_sandbox() {
-                    Ok(sandbox) => sandbox,
-                    Err(err) => return Box::pin(async move { Err(err) }),
-                };
-                let cwd = match ctx.cwd() {
-                    Ok(cwd) => cwd,
-                    Err(err) => return Box::pin(async move { Err(err) }),
-                };
-                (cwd, sandbox)
-            }
         };
+        let minimum = ctx.isolation.max(requested);
         let adapter = match ctx.execution_adapter() {
             Ok(adapter) => adapter,
             Err(err) => return Box::pin(async move { Err(err) }),
         };
         let command = args["command"].as_str().unwrap_or("").to_string();
         let timeout_secs = parse_bash_timeout_secs(&args["timeout"]);
-        if requests_guest_execution(&args) {
+        if minimum == Some(ExecutionIsolation::Microvm) {
             let ctx = ctx.clone();
             return Box::pin(async move {
-                anyhow::ensure!(
-                    args["isolation"] == "microvm",
-                    "unsupported execution isolation"
-                );
                 anyhow::ensure!(
                     args.get("cwd").is_none(),
                     "microVM uses the current Process cwd only"
@@ -185,6 +172,35 @@ impl Tool for BashTool {
                 }))
             });
         }
+        if args.get("inputs").is_some() {
+            return Box::pin(async { Err(anyhow::anyhow!("inputs require guest execution")) });
+        }
+        let requested_cwd = args
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (cwd, sandbox) = match requested_cwd {
+            Some(cwd_arg) => match ctx.shell_execution_at(cwd_arg) {
+                Ok(resolved) => resolved,
+                Err(err) => return Box::pin(async move { Err(err) }),
+            },
+            None => {
+                let sandbox = match ctx.shell_sandbox() {
+                    Ok(sandbox) => sandbox,
+                    Err(err) => return Box::pin(async move { Err(err) }),
+                };
+                let cwd = match ctx.cwd() {
+                    Ok(cwd) => cwd,
+                    Err(err) => return Box::pin(async move { Err(err) }),
+                };
+                (cwd, sandbox)
+            }
+        };
+        let sandbox = match sandbox.verify_native(minimum) {
+            Ok(verified) => verified,
+            Err(err) => return Box::pin(async move { Err(err) }),
+        };
         let capability = classify_bash_command(&command);
         let progress = ctx.progress_callback();
 
@@ -420,6 +436,15 @@ mod tests {
             temp.path().join("tmp"),
             Arc::new(Config::default()),
         );
+        let mut inherited = ctx.clone();
+        inherited.isolation = Some(alan_agent_protocol::ExecutionIsolation::Microvm);
+        for args in [
+            json!({"command":"touch native"}),
+            json!({"command":"touch native","isolation":"sandbox","inputs":[]}),
+        ] {
+            assert!(BashTool.execute(args, &inherited).await.is_err());
+            assert!(!temp.path().join("native").exists());
+        }
         for isolation in ["microvm", "unsupported"] {
             let args = json!({"command":"touch native","isolation":isolation,"inputs":[]});
             assert!(BashTool.execute(args, &ctx).await.is_err());
