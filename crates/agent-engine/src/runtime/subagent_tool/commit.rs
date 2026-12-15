@@ -327,6 +327,9 @@ pub(super) fn subagent_arguments_json(request: &SubagentSpawnRequest) -> Value {
     if let Some(cwd) = request.cwd.as_ref() {
         arguments["cwd"] = json!(cwd.to_string_lossy());
     }
+    if let Some(isolation) = request.isolation {
+        arguments["isolation"] = json!(isolation);
+    }
     if !request.allowed_mounts.is_empty() {
         arguments["allowed_mounts"] = json!(request.allowed_mounts);
     }
@@ -443,6 +446,9 @@ where
 
 fn attach_workstream_fields(payload: &mut Value, ws: &WorkstreamRecord) {
     payload["stream_name"] = json!(ws.name);
+    if let Some(minimum) = ws.isolation {
+        payload["required_isolation"] = json!(minimum);
+    }
     payload["persistence"] = json!(match ws.persistence {
         WorkstreamPersistence::Persistent => "persistent",
         WorkstreamPersistence::OneOff => "one_off",

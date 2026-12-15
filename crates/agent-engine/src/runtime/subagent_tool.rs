@@ -144,6 +144,7 @@ pub(in crate::runtime) struct SubagentSpawnRequest {
     pub(in crate::runtime) model: Option<String>,
     pub(in crate::runtime) read_only: bool,
     pub(in crate::runtime) cwd: Option<PathBuf>,
+    pub(in crate::runtime) isolation: Option<alan_agent_protocol::ExecutionIsolation>,
     pub(in crate::runtime) allowed_mounts: Vec<String>,
     pub(in crate::runtime) host_mounts: Vec<SpawnHostMount>,
     pub(in crate::runtime) timeout_secs: Option<u64>,
@@ -197,6 +198,11 @@ pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
                     "type": "string",
                     "description": "Optional normalized alan9 namespace cwd for the subagent. Defaults to parent cwd if mounted or '/' otherwise.",
                     "maxLength": MAX_DELEGATED_PATH_CHARS
+                },
+                "isolation": {
+                    "type": "string",
+                    "enum": ["sandbox", "microvm"],
+                    "description": "Minimum command isolation. Use microvm for untrusted builds. Children and resumed Workstreams cannot lower it. Guest bash requires explicit inputs."
                 },
                 "allowed_mounts": {
                     "type": "array",
@@ -389,6 +395,11 @@ pub(in crate::runtime) fn parse_subagent_spawn_request(
         model,
         read_only,
         cwd,
+        isolation: arguments
+            .get("isolation")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .ok()?,
         allowed_mounts,
         host_mounts,
         timeout_secs,
@@ -469,6 +480,7 @@ pub(in crate::runtime) fn resolve_subagent_spawn_spec(
         host_mounts: request.host_mounts.clone(),
         runtime_overrides: SpawnRuntimeOverrides {
             model: request.model.clone(),
+            isolation: request.isolation,
             allowed_mounts: request.allowed_mounts.clone(),
             read_only: request.read_only,
             ..SpawnRuntimeOverrides::default()
@@ -693,6 +705,7 @@ mod tests {
             model: None,
             read_only: true,
             cwd: Some(PathBuf::from("/mnt/project")),
+            isolation: None,
             allowed_mounts: Vec::new(),
             host_mounts: vec![SpawnHostMount {
                 grant: "grant-1".to_string(),
@@ -720,6 +733,7 @@ mod tests {
             model: None,
             read_only: false,
             cwd: None,
+            isolation: None,
             allowed_mounts: Vec::new(),
             host_mounts: Vec::new(),
             timeout_secs: None,

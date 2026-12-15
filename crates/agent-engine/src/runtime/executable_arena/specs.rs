@@ -252,6 +252,8 @@ pub fn build_executable_contender_spawn_spec(
         host_mounts: vec![contender_mount.clone()],
         runtime_overrides: SpawnRuntimeOverrides {
             model: contender.model.clone(),
+            // Candidate builds run code produced by an independent contender.
+            isolation: Some(alan_agent_protocol::ExecutionIsolation::Microvm),
             read_only: false,
             ..SpawnRuntimeOverrides::default()
         },

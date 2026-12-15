@@ -95,6 +95,15 @@ pub(super) fn child_template(
     };
 
     let mut launch_context = parent.launch_context.child();
+    // Package-supplied Agents may use mediated files. Never grant a native
+    // execution path for their builds or binaries.
+    launch_context.isolation = if matches!(spec.target, SpawnTarget::PackageChildAgent { .. }) {
+        Some(alan_agent_engine::ExecutionIsolation::Microvm)
+    } else {
+        launch_context
+            .isolation
+            .max(spec.runtime_overrides.isolation)
+    };
     launch_context.namespace = invocation.namespace.clone();
     launch_context.credentials = invocation.credentials.clone();
     launch_context.cwd = spec

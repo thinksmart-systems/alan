@@ -315,7 +315,11 @@ async fn persistent_workstream_saves_checkpoint_and_resumes_with_revalidation() 
     let spawn_fn: SubagentSpawnFn = {
         let observed_resumes = Arc::clone(&observed_resumes);
         let call_num = Arc::clone(&call_num);
-        Arc::new(move |_runtime, _spec, _cancel, resume, _tracker| {
+        Arc::new(move |_runtime, spec, _cancel, resume, _tracker| {
+            assert_eq!(
+                spec.runtime_overrides.isolation,
+                Some(alan_agent_protocol::ExecutionIsolation::Microvm)
+            );
             observed_resumes.lock().unwrap().push(resume);
             let mut n = call_num.lock().unwrap();
             *n += 1;
@@ -351,6 +355,7 @@ async fn persistent_workstream_saves_checkpoint_and_resumes_with_revalidation() 
         arguments: json!({
             "role": "implementer",
             "task": "Start auth module",
+            "isolation": "microvm",
             "stream_name": "auth",
             "persistence": "persistent",
             "scope": "Authentication module",
@@ -373,6 +378,7 @@ async fn persistent_workstream_saves_checkpoint_and_resumes_with_revalidation() 
     let payload_1 = last_tool_payload(&harness.machine, "call_ws_1");
     assert_eq!(payload_1["stream_name"], "auth");
     assert_eq!(payload_1["persistence"], "persistent");
+    assert_eq!(payload_1["required_isolation"], "microvm");
     assert_eq!(payload_1["workstream_state"], "idle");
     assert_eq!(
         payload_1["last_checkpoint_ref"],
@@ -395,6 +401,7 @@ async fn persistent_workstream_saves_checkpoint_and_resumes_with_revalidation() 
         arguments: json!({
             "role": "implementer",
             "task": "Continue auth tests",
+            "isolation": "sandbox",
             "stream_name": "auth",
             "persistence": "persistent",
             "host_mounts": [{"grant": "grant-repo", "target": "/mnt/project", "access": "read_write"}]

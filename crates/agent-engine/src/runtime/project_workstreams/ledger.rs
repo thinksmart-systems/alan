@@ -113,6 +113,9 @@ pub struct WorkstreamRecord {
     pub budget_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_override: Option<String>,
+    /// Only a minimum, never an assertion that the previous backend is still available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<alan_agent_protocol::ExecutionIsolation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cron_binding: Option<CronStreamPolicy>,
     pub updated_at: String,
@@ -140,6 +143,7 @@ impl WorkstreamRecord {
             worktree_ref: None,
             budget_profile: None,
             model_override: None,
+            isolation: None,
             cron_binding: None,
             updated_at: Utc::now().to_rfc3339(),
         }

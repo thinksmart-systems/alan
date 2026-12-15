@@ -43,6 +43,12 @@ The Host SHALL verify the effective isolation minimum before launch and on resta
 - **WHEN** an untrusted build, third-party Agent binary or explicit policy requires a microVM and no qualified backend exists
 - **THEN** refuse launch with a reason even if a native sandbox, CoW workspace or rootless OCI runtime is available
 
+#### Scenario: A weaker request cannot downgrade a Workstream
+- **WHEN** the Host launch context, parent Workstream, persistent record or explicit command asks for `sandbox` or `microvm`
+- **THEN** use the strongest minimum, recheck the actual backend at command dispatch and preserve a Workstream minimum across resume
+- **AND** a path guard or Host-account execution cannot satisfy `sandbox`
+- **AND** a package-supplied child Agent or independent build contender requires `microvm` for command execution. Refuse unsupported binaries before native launch.
+
 #### Scenario: Trusted native work
 - **WHEN** policy and task permit native execution and its required sandbox is verified
 - **THEN** report the actual native sandbox. A write by itself does not mandate virtualization or widen a grant

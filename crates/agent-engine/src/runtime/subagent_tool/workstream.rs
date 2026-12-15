@@ -91,6 +91,7 @@ pub(in crate::runtime) struct PreparedWriteIsolation {
 pub(in crate::runtime) struct PreparedWorkstreamLaunch {
     pub(in crate::runtime) tracked: Option<TrackedWorkstream>,
     pub(in crate::runtime) checkpoint_resume: Option<ResumeTarget>,
+    pub(in crate::runtime) isolation: Option<alan_agent_protocol::ExecutionIsolation>,
     pub(in crate::runtime) effective_model: Option<String>,
     pub(in crate::runtime) write_isolation: PreparedWriteIsolation,
 }
@@ -207,6 +208,7 @@ pub(super) async fn prepare_workstream_launch(
         return Ok(PreparedWorkstreamLaunch {
             tracked: None,
             checkpoint_resume: None,
+            isolation: request.isolation,
             effective_model: request.model.clone(),
             write_isolation,
         });
@@ -231,6 +233,7 @@ pub(super) async fn prepare_workstream_launch(
         return Ok(PreparedWorkstreamLaunch {
             tracked: None,
             checkpoint_resume: None,
+            isolation: request.isolation,
             effective_model: request.model.clone(),
             write_isolation,
         });
@@ -382,6 +385,7 @@ pub(super) async fn prepare_workstream_launch(
                             lease: Some(lease),
                         }),
                         checkpoint_resume: None,
+                        isolation: persisted.isolation,
                         effective_model,
                         write_isolation,
                     });
@@ -457,6 +461,7 @@ pub(super) async fn prepare_workstream_launch(
                         lease: Some(lease),
                     }),
                     checkpoint_resume,
+                    isolation: resumed.isolation,
                     effective_model,
                     write_isolation,
                 });
@@ -496,6 +501,7 @@ pub(super) async fn prepare_workstream_launch(
         record.forked_from = Some(Box::new(link.clone()));
     }
     record.model_override.clone_from(&request.model);
+    record.isolation = request.isolation;
 
     let persisted =
         upsert_workstream(&store.projects_root, &store.project_key, record).map_err(|err| {
@@ -513,6 +519,7 @@ pub(super) async fn prepare_workstream_launch(
             lease: Some(lease),
         }),
         checkpoint_resume: None,
+        isolation: request.isolation,
         effective_model: request.model.clone(),
         write_isolation,
     })
@@ -565,6 +572,10 @@ fn apply_launch_overrides_to_record(
     }
     if &record.model_override != effective_model {
         record.model_override.clone_from(effective_model);
+        updated = true;
+    }
+    if record.isolation < request.isolation {
+        record.isolation = request.isolation;
         updated = true;
     }
     if record.write_mode != write_isolation.write_mode {

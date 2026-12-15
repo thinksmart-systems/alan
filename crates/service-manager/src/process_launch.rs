@@ -10,6 +10,8 @@ use anyhow::Result;
 #[derive(Clone)]
 pub struct ProcessLaunchContext {
     pub namespace: Namespace,
+    /// Host floor for command execution, inherited by children.
+    pub isolation: Option<alan_agent_engine::ExecutionIsolation>,
     pub descriptors: BTreeMap<String, ProcessDescriptor>,
     pub package_references: Vec<ProcessPackageReference>,
     pub packaged_tools: Vec<Arc<dyn Tool>>,
@@ -46,6 +48,7 @@ impl ProcessLaunchContext {
     ) -> Result<Self> {
         Ok(Self {
             namespace,
+            isolation: None,
             descriptors: BTreeMap::new(),
             package_references: Vec::new(),
             packaged_tools: Vec::new(),
@@ -101,19 +104,7 @@ impl ProcessLaunchContext {
     }
 
     pub fn child(&self) -> Self {
-        Self {
-            namespace: self.namespace_snapshot(),
-            descriptors: self.descriptors.clone(),
-            package_references: self.package_references.clone(),
-            packaged_tools: self.packaged_tools.clone(),
-            mcp_mounts: self.mcp_mounts.clone(),
-            packaged_tool_manifests: self.packaged_tool_manifests.clone(),
-            tool_secret_resolver: self.tool_secret_resolver.clone(),
-            credentials: self.credentials.clone(),
-            cwd: self.cwd.clone(),
-            live_namespace: None,
-            retained_authorities: self.retained_authorities.clone(),
-        }
+        self.rebound(self.namespace_snapshot(), self.credentials.clone())
     }
 
     pub fn namespace_snapshot(&self) -> Namespace {
@@ -126,32 +117,18 @@ impl ProcessLaunchContext {
     pub fn rebound(&self, namespace: Namespace, credentials: Credentials) -> Self {
         Self {
             namespace,
-            descriptors: self.descriptors.clone(),
-            package_references: self.package_references.clone(),
-            packaged_tools: self.packaged_tools.clone(),
-            mcp_mounts: self.mcp_mounts.clone(),
-            packaged_tool_manifests: self.packaged_tool_manifests.clone(),
-            tool_secret_resolver: self.tool_secret_resolver.clone(),
             credentials,
-            cwd: self.cwd.clone(),
             live_namespace: None,
-            retained_authorities: self.retained_authorities.clone(),
+            ..self.clone()
         }
     }
 
     pub fn rebound_live(&self, namespace: LiveNamespace, credentials: Credentials) -> Self {
         Self {
             namespace: namespace.snapshot(),
-            descriptors: self.descriptors.clone(),
-            package_references: self.package_references.clone(),
-            packaged_tools: self.packaged_tools.clone(),
-            mcp_mounts: self.mcp_mounts.clone(),
-            packaged_tool_manifests: self.packaged_tool_manifests.clone(),
-            tool_secret_resolver: self.tool_secret_resolver.clone(),
             credentials,
-            cwd: self.cwd.clone(),
             live_namespace: Some(namespace),
-            retained_authorities: self.retained_authorities.clone(),
+            ..self.clone()
         }
     }
 }

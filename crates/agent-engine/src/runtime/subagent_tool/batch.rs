@@ -113,7 +113,7 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
     tool_call: &NormalizedToolCall,
     tool_arguments: &Value,
 ) -> Result<PreparedChildSlot> {
-    let Some(request) = super::parse_subagent_spawn_request(tool_arguments) else {
+    let Some(mut request) = super::parse_subagent_spawn_request(tool_arguments) else {
         return Ok(PreparedChildSlot {
             index,
             tool_call: tool_call.clone(),
@@ -124,6 +124,7 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                     model: None,
                     read_only: false,
                     cwd: None,
+                    isolation: None,
                     allowed_mounts: Vec::new(),
                     host_mounts: Vec::new(),
                     timeout_secs: None,
@@ -150,9 +151,14 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
         });
     };
 
+    let inherited = runtime
+        .tool_execution()
+        .execution_binding()
+        .and_then(|b| b.isolation);
+    request.isolation = request.isolation.max(inherited);
     let label = request.role.clone();
-    let persisted_arguments = subagent_arguments_json(&request);
     if !(subagent_spawn_enabled && runtime.prompt_cache.supports_delegated_skill_invocation()) {
+        let persisted_arguments = subagent_arguments_json(&request);
         return Ok(PreparedChildSlot {
             index,
             tool_call: tool_call.clone(),
@@ -235,6 +241,8 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                                 .task
                                 .push_str(&tool_call.arguments["fork_result"].to_string());
                         }
+                        request.isolation = prepared_ws.isolation;
+                        spec.runtime_overrides.isolation = prepared_ws.isolation;
                         if let Some(model) = prepared_ws.effective_model {
                             spec.runtime_overrides.model = Some(model);
                         }
@@ -294,6 +302,7 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
         Err(failure) => Err(*failure),
     };
 
+    let persisted_arguments = subagent_arguments_json(&request);
     Ok(PreparedChildSlot {
         index,
         tool_call: tool_call.clone(),

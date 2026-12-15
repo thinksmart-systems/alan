@@ -554,10 +554,10 @@ impl Tool for PackagedTool {
         let (sandbox, cwd) = resolve_execution_sandbox_and_cwd(ctx);
 
         Box::pin(async move {
+            let (sandbox, cwd) = (sandbox?, cwd?);
             let (argv, stdin_payload) = encode_tool_invocation(&manifest, &arguments)?;
             let resolved_secrets =
                 resolve_tool_secrets(&manifest, resolver.as_deref(), &scratch_dir)?;
-            let (sandbox, cwd) = (sandbox?, cwd?);
             let proxy = if allow_network {
                 Some(NetworkDomainProxy::start(manifest.network_domains.clone()).await?)
             } else {
@@ -850,7 +850,7 @@ fn ctx_env_home(cwd: &Path) -> PathBuf {
 pub(crate) fn resolve_execution_sandbox_and_cwd(
     ctx: &ToolContext,
 ) -> (Result<Sandbox>, Result<PathBuf>) {
-    if ctx.execution_adapter().is_ok() {
+    let (sandbox, cwd) = if ctx.execution_adapter().is_ok() {
         (ctx.sandbox(), ctx.cwd())
     } else {
         let scratch = ctx.scratch_dir.clone();
@@ -858,7 +858,8 @@ pub(crate) fn resolve_execution_sandbox_and_cwd(
         spec.read_denylist = Vec::new();
         let sandbox = Sandbox::from_spec(spec).with_trust_posture(ctx.trust_posture());
         (Ok(sandbox), Ok(scratch))
-    }
+    };
+    (sandbox.and_then(|s| s.verify_native(ctx.isolation)), cwd)
 }
 
 pub(crate) fn configure_sanitized_subprocess(
