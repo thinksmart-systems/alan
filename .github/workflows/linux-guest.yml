@@ -34,7 +34,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y acl btrfs-progs busybox-static
           sudo setfacl -m "u:$(id -u):rw" /dev/kvm
-          unshare --user --map-root-user --net --mount test -w /dev/kvm
+          # Ubuntu restricts user namespaces. Opt in only the namespace launcher
+          # on this disposable VM, keeping the runner's global policy in place.
+          sudo apparmor_parser -a <<'PROFILE'
+          abi <abi/4.0>,
+          profile alan-guest-ci /usr/bin/unshare flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          /usr/bin/unshare --user --map-root-user --net --mount test -w /dev/kvm
       - name: Install pinned libkrun and firmware on the disposable runner
         working-directory: ${{ runner.temp }}
         run: |
