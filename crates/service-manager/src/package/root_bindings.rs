@@ -27,6 +27,8 @@ pub enum RootBindingMode {
     SkillsOnly,
     /// Discover this MCP package through scoped files without projecting any tools into the prompt.
     Mcp2fs,
+    /// Permit governed MCP file operations on this explicitly selected server package.
+    Mcp2fsCalls,
     /// Project Skills and enable runtime capabilities (packaged Tools, MCP servers, or confined FileServers).
     Active,
 }
@@ -37,6 +39,7 @@ impl RootBindingMode {
         match self {
             Self::SkillsOnly => "skills_only",
             Self::Mcp2fs => "mcp2fs",
+            Self::Mcp2fsCalls => "mcp2fs_calls",
             Self::Active => "active",
         }
     }
@@ -229,7 +232,7 @@ fn validate_binding_options(
     fileserver: Option<&RootFileserverActivation>,
 ) -> Result<()> {
     match (mode, record.export_kind) {
-        (RootBindingMode::Mcp2fs, kind) => {
+        (RootBindingMode::Mcp2fs | RootBindingMode::Mcp2fsCalls, kind) => {
             ensure!(
                 kind == PackageExportKind::Mcp && fileserver.is_none(),
                 "mcp2fs requires an MCP package without fileserver options"

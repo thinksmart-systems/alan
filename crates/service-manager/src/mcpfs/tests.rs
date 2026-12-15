@@ -15,6 +15,8 @@ struct Fixture {
     wrong_resource: AtomicBool,
     reads: AtomicU32,
     calls: AtomicU32,
+    unique: AtomicBool,
+    malformed: AtomicBool,
 }
 
 impl Fixture {
@@ -78,6 +80,16 @@ impl Fixture {
             }
             "notifications/initialized" => json!({}),
             "tools/list" if self.hidden.load(Ordering::Acquire) => json!({"tools":[]}),
+            "tools/list" if self.unique.load(Ordering::Acquire) => {
+                json!({"tools":[{"name":"a_b","inputSchema":{"type":"object"}}]})
+            }
+            "tools/call" => {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if self.malformed.load(Ordering::Relaxed) {
+                    return json!({});
+                }
+                json!({"content":[{"type":"text","text":"private result"}]})
+            }
             "tools/list" if req["params"]["cursor"] == "p2" => {
                 json!({"tools":[{"name":"a.b","inputSchema":{"type":"object"}}]})
             }
@@ -170,35 +182,8 @@ async fn package_projection_keeps_login_root_and_delegated_sessions_distinct() {
     use alan_shell::Shell;
     let fixture = Arc::new(Fixture::default());
     let dir = tempfile::tempdir().unwrap();
-    let url = fixture.serve().await;
-    std::fs::write(
-        dir.path().join("alan-package.toml"),
-        format!(
-            r#"kind = "mcp"
-description = "MCP isolation"
-[[mcps]]
-id = "demo"
-[mcps.transport]
-type = "streamable_http"
-url = "{url}"
-"#
-        ),
-    )
-    .unwrap();
     let service = PackageService::ephemeral().unwrap();
-    let result = crate::run_q_command_with_package_service(
-        &service,
-        Some(dir.path()),
-        &[
-            "install".into(),
-            "--name".into(),
-            "fixture".into(),
-            crate::CLI_IMPORT_MOUNT_PATH.into(),
-        ],
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.exit_code, 0);
+    install(&fixture, &service, &dir).await;
     service
         .bind_for_root("fixture", RootBindingMode::Mcp2fs, None)
         .unwrap();
@@ -257,4 +242,180 @@ async fn failed_open_cannot_borrow_a_sibling_resource_read() {
     let other = open(&fs, &format!("skills/{key}/SKILL.md")).await;
     assert_eq!(fs.read(other, 0, 100).await.unwrap(), b"run a_b");
     assert!(fs.read(failed, 0, 100).await.is_err());
+}
+
+async fn install(
+    fixture: &Arc<Fixture>,
+    service: &Arc<crate::PackageService>,
+    dir: &tempfile::TempDir,
+) {
+    let url = fixture.serve().await;
+    std::fs::write(
+        dir.path().join("alan-package.toml"),
+        format!(
+            r#"kind = "mcp"
+description = "MCP isolation"
+[[mcps]]
+id = "demo"
+[mcps.transport]
+type = "streamable_http"
+url = "{url}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let result = crate::run_q_command_with_package_service(
+        service,
+        Some(dir.path()),
+        &[
+            "install".into(),
+            "--name".into(),
+            "fixture".into(),
+            crate::CLI_IMPORT_MOUNT_PATH.into(),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.exit_code, 0);
+}
+
+#[tokio::test]
+async fn governed_file_call_keeps_receipts_separate_and_never_repeats_uncertain_io() {
+    use crate::{
+        PackageService, ProcessLaunchContext, RootBindingMode, ServiceManager, ServiceManagerConfig,
+    };
+    use alan_agent_engine::{
+        AgentProcessConfig, AgentRuntimeStoreBindings, LlmClient, ProjectStartupContext,
+        ToolRegistry, bind_project_dir,
+        runtime::{HookDecision, ToolPolicyHook},
+    };
+    struct Confirm;
+    impl ToolPolicyHook for Confirm {
+        fn evaluate(&self, name: &str, args: &Value, _: ToolCapability) -> HookDecision {
+            assert_eq!(name, "mcp_demo_a_b");
+            assert_eq!(args["value"], "private input");
+            HookDecision::Escalate("Confirm fixture".into())
+        }
+    }
+    let fixture = Arc::new(Fixture::default());
+    fixture.unique.store(true, Ordering::Release);
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let path = home.path();
+    let packages = path.join("packages");
+    let service = PackageService::open(packages.clone()).unwrap();
+    install(&fixture, &service, &tempfile::tempdir().unwrap()).await;
+    service
+        .bind_for_root("fixture", RootBindingMode::Mcp2fsCalls, None)
+        .unwrap();
+    let grant = service.root_binding("fixture").unwrap().unwrap();
+    let projects = path.join("projects");
+    let binding = bind_project_dir(&projects, project.path(), None).unwrap();
+    let mut process = AgentProcessConfig::default();
+    process.set_project_startup_context(Some(
+        ProjectStartupContext::load_read_only(&projects, &binding).unwrap(),
+    ));
+    process.agent_config.core_config.memory.enabled = false;
+    process.tool_policy_hook = Some(Arc::new(Confirm));
+    for dir in ["metadata", "tmp", "checkpoints", "rollouts", "cache"] {
+        std::fs::create_dir_all(path.join(dir)).unwrap();
+    }
+    process.store_bindings = Some(AgentRuntimeStoreBindings {
+        rollouts: path.join("rollouts"),
+        metadata: path.join("metadata"),
+        checkpoints: path.join("checkpoints"),
+        tmp: path.join("tmp"),
+        cache: path.join("cache"),
+    });
+    let mut config = ServiceManagerConfig::ephemeral(
+        process,
+        ProcessLaunchContext::root(),
+        LlmClient::new(alan_llm::MockLlmProvider::new()),
+        ToolRegistry::new(),
+    )
+    .with_ephemeral_rollout(false)
+    .with_root_package_bindings(vec![grant]);
+    config.package_store = Some(packages);
+    let manager = ServiceManager::boot(config).await.unwrap();
+    let shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(
+        manager.local_entry().namespace_for_local_client(),
+    ));
+    assert_eq!(fixture.connections.load(Ordering::Relaxed), 0);
+    let metadata: Value = serde_json::from_slice(
+        &shell
+            .cat("/mnt/mcp/demo/tools/a_b/metadata.json")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mut call = json!({"version":1,"effect_id":uuid::Uuid::new_v4(),"tool":"a_b","schema_revision":metadata["schema_revision"],"arguments":{"value":"private input"}});
+    let mut events = shell.tail_from("/mnt/mcp/demo/events", 0).await.unwrap();
+    for (n, (choice, status, count)) in [
+        ("reject", "not_dispatched", 0),
+        ("approve", "succeeded", 1),
+        ("approve", "succeeded", 1),
+        ("approve", "unknown", 2),
+        ("approve", "unknown", 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if n == 3 {
+            fixture.malformed.store(true, Ordering::Release);
+            call["effect_id"] = json!(uuid::Uuid::new_v4());
+        }
+        shell
+            .write("/mnt/mcp/demo/call", &serde_json::to_vec(&call).unwrap())
+            .await
+            .unwrap();
+        let req = format!("/agent/root/requests/r{n}");
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while shell.cat(&format!("{req}/kind")).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fixture.calls.load(Ordering::Relaxed),
+            if n == 1 || n == 3 { count - 1 } else { count }
+        );
+        shell
+            .write(
+                &format!("{req}/response"),
+                json!({"choice":choice}).to_string().as_bytes(),
+            )
+            .await
+            .unwrap();
+        let bytes = tokio::time::timeout(Duration::from_secs(6), events.read(2048))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("private"));
+        let row: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(row["status"], status);
+        assert_eq!(row["effect_id"], call["effect_id"]);
+        assert_eq!(fixture.calls.load(Ordering::Relaxed), count);
+    }
+    events.close().await.unwrap();
+    let bytes = shell.cat("/mnt/mcp/demo/results").await.unwrap();
+    let result = String::from_utf8(bytes).unwrap();
+    assert!(result.contains("private result") && !result.contains("private input"));
+    let mut pending = shell
+        .tail_from("/mnt/mcp/demo/events", u64::MAX)
+        .await
+        .unwrap();
+    alan_agent_engine::unbind_project_dir(&projects, project.path()).unwrap();
+    assert!(pending.read(256).await.is_err());
+    pending.close().await.unwrap();
+    assert!(shell.cat("/mnt/mcp/demo/results").await.is_err());
+    assert!(
+        shell
+            .write("/mnt/mcp/demo/call", &serde_json::to_vec(&call).unwrap())
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.calls.load(Ordering::Relaxed), 2);
+    manager.shutdown().await.unwrap();
 }

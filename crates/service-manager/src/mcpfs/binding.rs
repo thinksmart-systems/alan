@@ -1,5 +1,8 @@
 //! A durable binding authorizes a factory, never a shared connection or catalog.
-use super::McpFileServer;
+use super::{
+    McpFileServer,
+    invoke::{Owner, Port, Slot},
+};
 use crate::{
     LocalEntryService, McpPackageExport, PackageExportKind, PackageReferenceLease, PackageService,
     ProcessLaunchContext, RootPackageBinding, temporary_store::TemporaryStore,
@@ -17,6 +20,7 @@ pub(crate) struct Bridge {
     lease: Arc<PackageReferenceLease>,
     export: McpPackageExport,
     endpoint: Option<InProcessTransport>,
+    slot: Option<Slot>,
 }
 
 impl Bridge {
@@ -29,7 +33,7 @@ impl Bridge {
     }
 
     pub(crate) fn owns(&self, mount: &Resolved) -> bool {
-        mount.access == Access::ReadOnly
+        (mount.access == Access::ReadOnly || self.slot.is_some())
             && self
                 .endpoint
                 .as_ref()
@@ -37,24 +41,51 @@ impl Bridge {
             && self.current()
     }
 
+    fn access(&self) -> Access {
+        if self.slot.is_some() {
+            Access::ReadWrite
+        } else {
+            Access::ReadOnly
+        }
+    }
+
+    pub(crate) fn discovery_only(&mut self) {
+        self.slot = None;
+        self.endpoint = None;
+    }
+
     fn fresh(&self) -> Result<InProcessTransport> {
         let scratch = TemporaryStore::new("mcp-discovery")?;
         let config = super::server_config(&self.lease, &self.export, scratch.path())?;
         let sandbox = Sandbox::from_spec(SandboxSpec::seed(scratch.path().to_owned()));
         let mut pinned = self.clone();
-        pinned.endpoint = None;
+        pinned.discovery_only();
+        let slot = self.slot.clone();
         let valid = Arc::new(move || {
             let _keep = &scratch;
-            pinned.current()
+            pinned.current() && slot.as_ref().is_none_or(Slot::bound)
         });
-        Ok(InProcessTransport::new(Arc::new(McpFileServer::new(
-            config, sandbox, valid,
-        ))))
+        let port = self.slot.clone().map(|owner| {
+            Arc::new(Port {
+                owner,
+                package: self.binding.package_id.clone(),
+                revision: self.lease.record().revision.clone(),
+                grant: self.binding.updated_at.to_rfc3339(),
+                connection: format!("{}:{}", self.lease.record().revision, self.export.server_id),
+                server: config.server_id.clone(),
+                capability: config.capability,
+                timeout: config.timeout,
+                current: valid.clone(),
+            })
+        });
+        Ok(InProcessTransport::new(Arc::new(
+            McpFileServer::configured(config, sandbox, valid, port),
+        )))
     }
 
     pub(crate) fn mount(&mut self, namespace: &mut Namespace, path: &str) -> Result<()> {
         let transport = self.fresh()?;
-        namespace.mount(path, transport.clone(), Access::ReadOnly);
+        namespace.mount(path, transport.clone(), self.access());
         self.endpoint = Some(transport);
         Ok(())
     }
@@ -85,13 +116,14 @@ pub(crate) fn stage(
             lease: lease.clone(),
             export: export.clone(),
             endpoint: None,
+            slot: (binding.mode == crate::RootBindingMode::Mcp2fsCalls).then(Slot::default),
         };
         ensure!(bridge.current(), "MCP authorization changed");
         let client = bridge.fresh()?;
         pending.push((path, bridge, client));
     }
     for (path, bridge, client) in pending {
-        login.mount_service(&path, client, Access::ReadOnly);
+        login.mount_service(&path, client, bridge.access());
         context.mcp_mounts.insert(path, bridge);
     }
     Ok(())
@@ -105,9 +137,33 @@ pub(crate) fn delegated(
     let mut namespace = source.clone();
     context.mcp_mounts.retain(|path, _| allowed.contains(path));
     for (path, bridge) in &mut context.mcp_mounts {
+        bridge.discovery_only();
         namespace.unmount(path);
         bridge.mount(&mut namespace, path)?;
     }
     context.namespace = namespace.clone();
     Ok(namespace)
+}
+
+pub(crate) fn attach(
+    context: &ProcessLaunchContext,
+    process: &alan_agent_engine::AgentProcessConfig,
+    inbox: alan_agent_engine::runtime::mcp::McpInbox,
+    handle: &alan_agent_engine::runtime::RuntimeHandle,
+) {
+    let Some(stores) = process.store_bindings.as_ref() else {
+        return;
+    };
+    let Some(project) = process.project_startup_context.as_ref() else {
+        return;
+    };
+    let owner = Arc::new(Owner {
+        store: project.store.clone(),
+        metadata: stores.metadata.clone(),
+        inbox,
+        tx: handle.submission_tx.downgrade(),
+    });
+    for slot in context.mcp_mounts.values().filter_map(|b| b.slot.as_ref()) {
+        *slot.0.lock().expect("MCP Root slot poisoned") = Some(owner.clone());
+    }
 }

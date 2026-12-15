@@ -54,6 +54,8 @@ pub enum NsAction {
         #[arg(long)]
         follow: bool,
     },
+    /// Queue a single v1 MCP file request from stdin. Read events for completion.
+    McpCall { server: String },
     /// Write stdin bytes to a client-writable `aP` path (commit-on-clunk).
     Write {
         /// Absolute namespace file path.
@@ -364,6 +366,12 @@ pub async fn run(args: NsArgs) -> Result<()> {
     let shell = Shell::new(attached.root);
 
     let stdin_bytes = match &args.action {
+        NsAction::McpCall { .. } => {
+            let mut bytes = Vec::new();
+            std::io::stdin().take(65537).read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() <= 65536, "MCP request exceeds 64 KiB");
+            Some(bytes)
+        }
         NsAction::Write { .. } => Some(read_all_stdin_bytes()?),
         NsAction::Submit { prompt: None, .. } => {
             Some(read_all_stdin_utf8("`alan ns submit`")?.into_bytes())
@@ -515,6 +523,15 @@ where
             };
             let _ = tail.close().await;
             result
+        }
+        NsAction::McpCall { server } => {
+            alan_service_manager::validate_package_id(&server)?;
+            let path = format!("/mnt/mcp/{server}/call");
+            shell
+                .write(&path, &stdin_bytes.unwrap_or_default())
+                .await
+                .map_err(|code| anyhow::anyhow!("MCP submission failed: {code:?}"))?;
+            Ok(())
         }
         NsAction::Write { path } => {
             let path = validate_namespace_path(&path)?;

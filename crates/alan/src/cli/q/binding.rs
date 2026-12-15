@@ -4,6 +4,7 @@ use super::{FileserverMountAccess, RootBindingMode, RootPackageBinding};
 pub(super) fn format_root_binding_label(binding: Option<&RootPackageBinding>) -> String {
     match binding {
         None => "catalog".to_string(),
+        Some(b) if b.mode == RootBindingMode::Mcp2fsCalls => "mcp2fs(calls)".into(),
         Some(b) if b.mode == RootBindingMode::Mcp2fs => "mcp2fs".into(),
         Some(b) if b.mode == RootBindingMode::SkillsOnly => "skills".to_string(),
         Some(b) => match b.fileserver.as_ref() {
@@ -42,6 +43,18 @@ mod tests {
         for option in ["--skills-only", "--allow-network", "--access=ro"] {
             assert!(Cli::try_parse_from(args.into_iter().chain([option])).is_err());
         }
+        assert!(Cli::try_parse_from(["q", "enable", "example", "--allow-calls"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(args.into_iter().chain(["--allow-calls"]))
+                .unwrap()
+                .q
+                .action,
+            QAction::Enable {
+                mcp2fs: true,
+                allow_calls: true,
+                ..
+            }
+        ));
         let action = Cli::try_parse_from(args).unwrap().q.action;
         assert!(matches!(action, QAction::Enable { mcp2fs: true, .. }));
         let packages = PackageService::ephemeral().unwrap();

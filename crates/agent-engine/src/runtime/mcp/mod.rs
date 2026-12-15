@@ -2,7 +2,10 @@
 
 mod client;
 mod http;
+pub(crate) mod inbox;
+pub use inbox::{McpEffect, McpInbox};
 mod protocol;
+mod schema;
 mod stdio;
 #[cfg(test)]
 mod tests;

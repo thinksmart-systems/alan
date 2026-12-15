@@ -526,7 +526,8 @@ fn transition_leaf_workflows_do_not_receive_the_runtime_loop_aggregate() {
         );
     }
     assert!(tool_authorization_runtime.contains("ToolAuthorizationRuntime"));
-    assert!(transition.contains("fn tool_authorization_runtime("));
+    let tool_inputs = read_runtime_source("transition/tool_inputs.rs");
+    assert!(tool_inputs.contains("fn tool_authorization_runtime("));
     let tool_authorization = read_runtime_source("tool_authorization.rs");
     assert!(tool_authorization.contains("authorize_tool_call"));
     for displaced_owner in [
@@ -553,7 +554,7 @@ fn transition_leaf_workflows_do_not_receive_the_runtime_loop_aggregate() {
         );
     }
     assert!(tool_resolution_runtime.contains("ToolResolutionRuntime"));
-    assert!(transition.contains("fn tool_resolution_runtime("));
+    assert!(tool_inputs.contains("fn tool_resolution_runtime("));
     assert!(read_runtime_source("tool_resolution.rs").contains("resolve_tool_call"));
     for displaced_operation in [
         "discover_packages(",
@@ -579,7 +580,7 @@ fn transition_leaf_workflows_do_not_receive_the_runtime_loop_aggregate() {
         );
     }
     assert!(tool_execution_runtime.contains("ToolExecutionRuntime"));
-    assert!(transition.contains("fn tool_execution_runtime("));
+    assert!(tool_inputs.contains("fn tool_execution_runtime("));
     assert!(read_runtime_source("tool_execution.rs").contains("execute_allowed_tool_call"));
     assert!(!tool_batch.contains("ToolEffectLifecycle"));
 

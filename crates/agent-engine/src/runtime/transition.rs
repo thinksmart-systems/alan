@@ -6,6 +6,7 @@
 pub(crate) mod accepted_submission;
 pub(crate) mod directory_control;
 mod explicit_command;
+mod mcp_file;
 mod submission;
 pub(crate) use submission::{
     handle_submission_with_cancel, handle_submission_with_cancel_and_steering,
@@ -48,7 +49,7 @@ pub use namespace_environment::{
 use std::collections::VecDeque;
 
 use alan_agent_protocol::{Event, Op, Submission};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -318,51 +319,10 @@ where
     .await
 }
 
-pub(super) fn tool_resolution_runtime(
-    state: &mut RuntimeLoopState,
-) -> super::tool_resolution::ToolResolutionRuntime<'_> {
-    let tool_execution = state.tool_execution();
-    super::tool_resolution::ToolResolutionRuntime::new(&mut state.machine, tool_execution)
-}
-
-pub(super) fn tool_authorization_runtime(
-    state: &mut RuntimeLoopState,
-) -> super::tool_authorization::ToolAuthorizationRuntime<'_> {
-    let generation = state.namespace_generation();
-    let agent_files = state.agent_files();
-    let authority = state.tool_authorization();
-    let llm_request_timeout_secs = state.runtime_config.llm_request_timeout_secs;
-    super::tool_authorization::ToolAuthorizationRuntime::new(
-        &mut state.machine,
-        &state.runtime_config.policy_engine,
-        &state.runtime_config.governance,
-        generation,
-        agent_files,
-        llm_request_timeout_secs,
-    )
-    .with_trust_posture(state.runtime_config.trust_posture)
-    .with_guardian_profile(state.runtime_config.guardian_profile.as_deref())
-    .with_smart_evaluator_profile(state.runtime_config.smart_evaluator_profile.as_deref())
-    .with_guardian_config(state.runtime_config.guardian.clone())
-    .with_tool_policy_hook(state.runtime_config.tool_policy_hook.clone())
-    .with_authority(authority)
-}
-
-pub(super) fn tool_execution_runtime(
-    state: &mut RuntimeLoopState,
-) -> super::tool_execution::ToolExecutionRuntime<'_> {
-    let agent_files = state.agent_files();
-    let host_mount_requests = state.environment.host_mount_requests();
-    let tool_execution = state.tool_execution();
-    let process_path = state.process_path();
-    super::tool_execution::ToolExecutionRuntime::new(
-        &mut state.machine,
-        agent_files,
-        host_mount_requests,
-        tool_execution,
-        process_path,
-    )
-}
+mod tool_inputs;
+pub(super) use tool_inputs::{
+    tool_authorization_runtime, tool_execution_runtime, tool_resolution_runtime,
+};
 
 pub(super) fn turn_memory_runtime(
     state: &mut RuntimeLoopState,
@@ -578,7 +538,9 @@ where
         approved_execution;
     let tool_arguments = tool_call.arguments.clone();
 
-    if inputs.explicit_command
+    let bridge = mcp_file::is_call(tool_call);
+    if !bridge
+        && inputs.explicit_command
         && let Some(outcome) =
             explicit_command::try_standalone_cd(state, tool_call, emit, inputs.cancel, task_cancel)
                 .await?
@@ -620,28 +582,53 @@ where
         VirtualToolOutcome::EndTurn => return Ok(ToolOrchestratorOutcome::EndTurn),
     }
 
-    let resolution_runtime = tool_resolution_runtime(state);
-    let resolution_request = ToolResolutionRequest {
-        tool_call,
-        tool_arguments: &tool_arguments,
-    };
-    let resolved_tool =
-        match resolve_tool_call(resolution_runtime, resolution_request, emit).await? {
-            ToolResolutionOutcome::Resolved(resolved) => resolved,
-            ToolResolutionOutcome::Unavailable => {
-                return Ok(ToolOrchestratorOutcome::ContinueToolBatch {
-                    refresh_context: false,
-                });
+    struct Requeue<'a>(
+        &'a crate::runtime::mcp::inbox::McpInbox,
+        &'a str,
+        Option<crate::runtime::mcp::inbox::Pending>,
+    );
+    impl Drop for Requeue<'_> {
+        fn drop(&mut self) {
+            if let Some(p) = self.2.take() {
+                let _ = self.0.pause(self.1, p);
             }
+        }
+    }
+    let inbox = state.environment.mcp_inbox.clone();
+    let (mcp_pending, resolved_tool, capability, cwd) = if bridge {
+        let guard = Requeue(
+            &inbox,
+            &tool_call.id,
+            Some(inbox.take(&tool_call.id, &tool_call.name, &tool_call.arguments)?),
+        );
+        let p = guard.2.as_ref().context("missing pending MCP effect")?;
+        p.effect.validate().await?;
+        let capability = p.effect.capability();
+        (Some(guard), None, capability, None)
+    } else {
+        let request = ToolResolutionRequest {
+            tool_call,
+            tool_arguments: &tool_arguments,
         };
+        let ToolResolutionOutcome::Resolved(tool) =
+            resolve_tool_call(tool_resolution_runtime(state), request, emit).await?
+        else {
+            return Ok(ToolOrchestratorOutcome::ContinueToolBatch {
+                refresh_context: false,
+            });
+        };
+        let capability = tool.capability;
+        let cwd = tool.current_cwd.clone();
+        (None, Some(tool), capability, cwd)
+    };
 
     let authorization_runtime = tool_authorization_runtime(state);
     let authorization_request = ToolAuthorizationRequest {
-        explicit_command: inputs.explicit_command,
+        explicit_command: !bridge && inputs.explicit_command,
         tool_call,
         tool_arguments: &tool_arguments,
-        tool_capability: resolved_tool.capability,
-        current_tool_cwd: resolved_tool.current_cwd.as_deref(),
+        tool_capability: capability,
+        current_tool_cwd: cwd.as_deref(),
         allow_approved_tool_escalation_execution,
         cancel: inputs.cancel,
     };
@@ -654,15 +641,28 @@ where
     {
         ToolAuthorizationOutcome::Authorized { audit } => Some(audit),
         ToolAuthorizationOutcome::Completed => {
+            if let Some(mut guard) = mcp_pending {
+                guard.2.take();
+            }
             return Ok(ToolOrchestratorOutcome::ContinueToolBatch {
                 refresh_context: false,
             });
         }
         ToolAuthorizationOutcome::PauseTurn => {
+            if let Some(mut guard) = mcp_pending
+                && let Some(p) = guard.2.take()
+            {
+                state.environment.mcp_inbox.pause(&tool_call.id, p)?;
+            }
             return Ok(ToolOrchestratorOutcome::PauseTurn);
         }
     };
 
+    if let Some(mut guard) = mcp_pending {
+        let p = guard.2.take().context("missing pending MCP effect")?;
+        return mcp_file::dispatch(state, tool_call, p, tool_audit, inputs.cancel, emit).await;
+    }
+    let resolved_tool = resolved_tool.context("missing resolved mounted tool")?;
     let execution_runtime = tool_execution_runtime(state);
     let execution_request = ToolExecutionRequest {
         task_cancel,

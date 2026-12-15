@@ -590,7 +590,7 @@ async fn apply_single_root_binding(
 ) -> Result<()> {
     let record = package_service.resolve(&binding.package_id)?;
     match binding.mode {
-        RootBindingMode::Mcp2fs => crate::mcpfs::binding::stage(
+        RootBindingMode::Mcp2fs | RootBindingMode::Mcp2fsCalls => crate::mcpfs::binding::stage(
             package_service,
             binding,
             &system_namespace.snapshot(),

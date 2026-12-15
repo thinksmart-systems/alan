@@ -170,6 +170,7 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
             QArgs {
                 action: QAction::Enable {
                     mcp2fs: false,
+                    allow_calls: false,
                     package_id: "gemini-api".to_string(),
                     access: None,
                     allow_network: false,
@@ -187,6 +188,7 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
             QArgs {
                 action: QAction::Enable {
                     mcp2fs: false,
+                    allow_calls: false,
                     package_id: "gemini-api".to_string(),
                     access: Some(alan::cli::q::FileserverAccessArg::ReadOnly),
                     allow_network: true,
@@ -204,6 +206,7 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
             QArgs {
                 action: QAction::Enable {
                     mcp2fs: false,
+                    allow_calls: false,
                     package_id: "gemini-api".to_string(),
                     access: None,
                     allow_network: true,
@@ -275,6 +278,7 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
                 QArgs {
                     action: QAction::Enable {
                         mcp2fs: false,
+                        allow_calls: false,
                         package_id: "colab-compute".to_string(),
                         access: None,
                         allow_network: false,
@@ -290,6 +294,7 @@ async fn reference_packages_validate_and_default_to_skills_only_zero_authority()
             QArgs {
                 action: QAction::Enable {
                     mcp2fs: false,
+                    allow_calls: false,
                     package_id: "colab-compute".to_string(),
                     access: None,
                     allow_network: true,

@@ -71,8 +71,13 @@ impl RuntimeSubmissionQueues {
     }
 
     pub(super) async fn capture_input(&self, input: &Submission) -> Result<()> {
-        // Deterministic commands are routed by the existing command handler, not generation.
-        if is_direct_command(input) {
+        // Deterministic commands and authenticated MCP file calls do not need generation.
+        let is_mcp_file = crate::runtime::mcp::inbox::is_submission(input)
+            && self
+                .environment
+                .as_ref()
+                .is_some_and(|env| env.mcp_inbox().contains(&input.id));
+        if is_direct_command(input) || is_mcp_file {
             return Ok(());
         }
         if !matches!(
@@ -239,8 +244,10 @@ impl RuntimeSubmissionQueues {
         let Some(environment) = &self.environment else {
             return Ok(());
         };
-        if is_direct_command(input) {
-            // Also ignore legacy captured bindings: a command must not inherit generation authority.
+        let is_mcp_file = crate::runtime::mcp::inbox::is_submission(input)
+            && environment.mcp_inbox().contains(&input.id);
+        if is_direct_command(input) || is_mcp_file {
+            // Also ignore legacy captured bindings: deterministic calls must not inherit generation authority.
             *environment
                 .active_binding
                 .write()

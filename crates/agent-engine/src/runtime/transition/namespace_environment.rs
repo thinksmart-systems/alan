@@ -221,6 +221,7 @@ pub struct NamespaceRuntimeEnvironment {
     child_run_registry: super::super::child_runs::ChildRunRegistry,
     async_workstreams: super::super::async_workstreams::AsyncWorkstreamRegistry,
     write_isolation_queue: super::super::write_isolation::SharedWriteQueueRegistry,
+    pub(super) mcp_inbox: crate::runtime::mcp::McpInbox,
     workspace_isolation: Option<Arc<dyn super::super::write_isolation::WorkspaceIsolationPort>>,
     pub(crate) model_bindings:
         Arc<tokio::sync::Mutex<super::super::model_binding::ProcessBindings>>,
@@ -442,6 +443,7 @@ impl NamespaceRuntimeEnvironment {
             child_run_registry: super::super::child_runs::ChildRunRegistry::default(),
             async_workstreams: super::super::async_workstreams::AsyncWorkstreamRegistry::new(),
             write_isolation_queue: super::super::write_isolation::SharedWriteQueueRegistry::new(),
+            mcp_inbox: Default::default(),
             workspace_isolation: None,
         }
     }
@@ -764,6 +766,11 @@ impl NamespaceRuntimeEnvironment {
         &self,
     ) -> Option<&Arc<dyn super::super::write_isolation::WorkspaceIsolationPort>> {
         self.workspace_isolation.as_ref()
+    }
+
+    /// The Host may wire a file bridge to this Process only.
+    pub fn mcp_inbox(&self) -> crate::runtime::mcp::McpInbox {
+        self.mcp_inbox.clone()
     }
 
     pub fn root_transport(&self) -> InProcessTransport {
