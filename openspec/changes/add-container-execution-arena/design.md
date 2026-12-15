@@ -41,4 +41,8 @@ For native review, inspect the patch and its referenced delivery manifest (inclu
 
 ## Per-Project Dependency Cache Volumes
 
-Use only optional sanitized read-only dependencies scoped by project, toolchain and trust. Writable caches are private per run. Never mount home directories, credential stores or shared writable caches. Exclude secrets from workspace inputs. Revoke sockets and handles on cancellation, failure and teardown. Review output diffs separately through the Host.
+The native operator may provision a flat directory at `System Store/services/guest-deps/microvm/<image-digest>/<device>-<inode>-<path-hash>/`. Use the pinned image SHA-256 without its prefix, decimal device and inode from the approved project directory, and lowercase SHA-256 of the canonical path bytes without a trailing newline. CoW Workstreams use the live source project. Neither a command nor a package can select a Host path. An absent directory gives an empty `/deps`.
+
+Place only reviewed, credential-free `.crate`, `.tgz` and `.whl` files there. Finish provisioning before launch. The operator reviews archive contents. The Host checks file types, rejects links, hidden files and unrelated entries, and copies regular file bytes into a private snapshot. It never unpacks an archive or mounts the original directory. Only the guest sees the snapshot at read-only `/deps`. No credentials, registry configuration or ambient caches are imported.
+
+In the guest, unpack local crates and use Cargo offline, install local tarballs with pnpm offline or install a wheel with pip using `/deps` as the offline source. Cargo home, the pnpm store and the pip cache use separate subdirectories of the disposable `/workspace/.cache`. The Rust image includes Cargo. Supply any additional runtime in reviewed archives and run it inside the guest. A new run gets fresh writable directories. Review output separately through the Host.

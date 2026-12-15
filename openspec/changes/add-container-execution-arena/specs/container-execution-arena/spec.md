@@ -66,6 +66,8 @@ Guests SHALL receive only a scoped workspace clone, optional vetted read-only de
 #### Scenario: Workspaces share dependencies
 - **WHEN** parallel guests use the same project cache
 - **THEN** neither can modify shared dependencies, access unrelated files or import host credentials
+- **AND** only a reviewed snapshot for the granted project, pinned toolchain and isolation tier is eligible. Links, hidden files and configuration files are refused before execution.
+- **AND** Cargo, pnpm and pip write to per-run caches in the disposable workspace. No cache writes survive into a concurrent or subsequent run.
 
 #### Scenario: An offline development task exits
 - **WHEN** a guest edits the workspace and runs tests, succeeds, fails or is cancelled

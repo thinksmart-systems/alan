@@ -1,5 +1,6 @@
 //! Platform qualification with a real Apple VM and the Host's native CoW clone.
 //! Run explicitly with an installed kernel and a locally cached arm64 Rust image.
+use super::apple_guest::{dependency_dir, stage_dependencies};
 use super::*;
 use crate::SystemStorePaths;
 use alan_agent_engine::{
@@ -11,6 +12,42 @@ use alan_kernel::{Access, LiveNamespace, MountFs, Namespace};
 use alan_service_manager::githubfs::{GithubFs, MemoryGithubBackend};
 use alan_tools::BashTool;
 use serde_json::json;
+
+#[test]
+fn guest_packages_exclude_other_projects_credentials_and_links() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = SystemStorePaths::from_root(&tmp.path().join("store"))?;
+    let project = tmp.path().join("project");
+    let other = tmp.path().join("other");
+    let out = tmp.path().join("out");
+    for dir in [&project, &other, &out] {
+        fs::create_dir(dir)?;
+    }
+    let root = dependency_dir(&store, &project)?;
+    fs::create_dir_all(&root)?;
+    let secret = tmp.path().join("secret");
+    fs::write(&secret, "host-only")?;
+    let stage = || stage_dependencies(&store, &project, &out);
+    for name in [".npmrc", "credentials.toml", "pip.conf", ".secret.whl"] {
+        fs::write(root.join(name), "do not copy")?;
+        assert!(stage().is_err());
+        fs::remove_file(root.join(name))?;
+    }
+    let package = root.join("sample.tgz");
+    std::os::unix::fs::symlink(&secret, &package)?;
+    assert!(stage().is_err());
+    fs::remove_file(&package)?;
+    fs::hard_link(&secret, &package)?;
+    assert!(stage().is_err());
+    fs::remove_file(&package)?;
+    fs::write(&package, "reviewed")?;
+    stage_dependencies(&store, &other, &out)?;
+    assert_eq!(fs::read_dir(&out)?.count(), 0);
+    stage()?;
+    fs::write(&package, "next version")?;
+    assert_eq!(fs::read(out.join("sample.tgz"))?, b"reviewed");
+    Ok(())
+}
 
 #[tokio::test]
 #[ignore = "requires Apple container, a running service and the Rust guest image"]
@@ -41,6 +78,11 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
     fs::write(source.join(".env"), "must not be copied")?;
     fs::write(source.join("omitted.rs"), "outside the grant")?;
     let store = SystemStorePaths::from_root(&tmp.path().join("System Store"))?;
+    let deps = dependency_dir(&store, &source.canonicalize()?)?;
+    fs::create_dir_all(&deps)?;
+    for name in ["test.crate", "test.tgz", "test.whl"] {
+        fs::write(deps.join(name), "reviewed")?;
+    }
     let instance = store.instance_workspaces("apple-test")?;
     let (manager, _) = CowWorkspaceManager::new(CowWorkspaceConfig::new(store, "apple-test")?)?;
     let service = HostMountService::new(Arc::new(crate::host_mounts::NativeHostMountExportAdapter));
@@ -84,10 +126,29 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
             &ctx,
         )
     };
+    let race = r#"
+        set -e
+        for path in /deps/test.*; do
+          test "$(cat "$path")" = reviewed
+          if (echo overwrite > "$path"); then exit 2; fi
+        done
+        for cache in "$CARGO_HOME" "$npm_config_store_dir" "$PIP_CACHE_DIR"; do
+          test ! -e "$cache/poison"
+          echo private >"$cache/poison"
+        done
+    "#;
+    let (first, second) = tokio::try_join!(check(race), check(race))?;
+    for result in [first, second] {
+        assert_eq!(result["exit_code"], 0, "{result}");
+    }
+    for file in fs::read_dir(&deps)? {
+        assert_eq!(fs::read(file?.path())?, b"reviewed");
+    }
     let result = check(
         r#"
         set -e
         test "$PWD" = /workspace
+        test -z "$(find .cache -name poison)"
         test ! -e .env && test ! -e omitted.rs || exit 1
         test -z "${ALAN_HOST_ONLY+x}"
         printf '\n// guest edit\n' >> src/lib.rs

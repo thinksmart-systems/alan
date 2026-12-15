@@ -7,7 +7,7 @@ use alan_ap::{
 };
 use alan_kernel::MountFs;
 use anyhow::ensure;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -24,8 +24,72 @@ const IMAGE: &str = "docker.io/library/rust@sha256:3c38f3f82c2f3d73da3b38e18d279
 
 const APPLE_CLI: &str = r#"-R=anchor apple generic and identifier "com.apple.container.cli" and certificate leaf[subject.OU] = "UPBK2H6LZM""#;
 
-impl CowWorkspaceManager {
-    pub(super) async fn check_in_microvm(
+// The native operator provisions a flat set of reviewed distribution archives.
+// Never use a developer's live Cargo, npm or pip directories as a guest mount.
+pub(super) fn dependency_dir(store: &crate::SystemStorePaths, project: &Path) -> Result<PathBuf> {
+    let meta = project.symlink_metadata()?;
+    ensure!(meta.is_dir(), "missing project");
+    let key = format!(
+        "{}-{}-{}",
+        meta.dev(),
+        meta.ino(),
+        hash::to_hex(&hash::Sha256::digest_bytes(
+            project.as_os_str().as_encoded_bytes()
+        ))
+    );
+    let digest = IMAGE.split_once("sha256:").context("unpinned guest")?.1;
+    Ok(store
+        .service("guest-deps")?
+        .join("microvm")
+        .join(digest)
+        .join(key))
+}
+
+pub(super) fn stage_dependencies(
+    store: &crate::SystemStorePaths,
+    project: &Path,
+    output: &Path,
+) -> Result<()> {
+    let root = dependency_dir(store, project)?;
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    ensure!(
+        root.canonicalize()?
+            == store
+                .root
+                .canonicalize()?
+                .join(root.strip_prefix(&store.root)?),
+        "linked dependency directory"
+    );
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        ensure!(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.'))
+                && matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("crate" | "tgz" | "whl")
+                )
+                && entry.file_type()?.is_file(),
+            "expected only reviewed dependency archives"
+        );
+        let mut source = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = source.metadata()?;
+        ensure!(meta.is_file() && meta.nlink() == 1, "linked dependency");
+        let mut copy = fs::File::create_new(output.join(entry.file_name()))?;
+        std::io::copy(&mut source, &mut copy)?;
+    }
+    Ok(())
+}
+
+impl CowWorkspaceIsolationAdapter {
+    pub(super) async fn run_apple(
         &self,
         owner: Pid,
         service: Arc<HostMountService>,
@@ -45,8 +109,11 @@ impl CowWorkspaceManager {
             guest.is_none() || !HELPER.is_empty(),
             "scoped microVM requires a Host built with ALAN_GUEST_MOUNT"
         );
-        let manager = self.clone();
-        let (input, cli) = tokio::task::spawn_blocking(move || {
+        let manager = self.manager.clone();
+        let source_grants = self.source_grants.clone();
+        let mounts = service.clone();
+        let source = grant.clone();
+        let (input, cli, source_grant) = tokio::task::spawn_blocking(move || {
             let cli = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
                 .filter(|path| path.is_absolute())
                 .map(|path| path.join("container"))
@@ -64,12 +131,31 @@ impl CowWorkspaceManager {
                 "Apple container signature verification failed"
             );
 
-            let instance = manager
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .instance_dir
-                .clone();
+            let (instance, store, workspace) = {
+                let state = manager.state.lock().unwrap_or_else(|e| e.into_inner());
+                let projected = state
+                    .workspaces
+                    .values()
+                    .find(|r| r.projected_grant_ids.contains(&source));
+                (
+                    state.instance_dir.clone(),
+                    state.config.system_store.clone(),
+                    projected.map(|r| r.workspace_ref.clone()),
+                )
+            };
+            // CoW children share the original project's vetted packages, never a
+            // project selected by the command, its cwd string or a reusable grant ID.
+            let source = match workspace {
+                Some(id) => source_grants
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(id.as_str())
+                    .cloned()
+                    .unwrap_or(source),
+                None => source,
+            };
+            let project =
+                adapters::resolve_grant_host_root(&mounts, &source).map_err(anyhow::Error::msg)?;
             let stage = tempfile::tempdir_in(instance)?;
             for (path, bytes) in files {
                 ensure!(
@@ -89,7 +175,10 @@ impl CowWorkspaceManager {
                 owner,
                 CloneFallbackPolicy::RequireNativeCow,
             )?;
-            Ok::<_, anyhow::Error>((input, cli))
+            let deps = input.record.workspace_dir.join("deps");
+            fs::create_dir(&deps)?;
+            stage_dependencies(&store, &project, &deps)?;
+            Ok::<_, anyhow::Error>((input, cli, source))
         })
         .await??;
         // Create a stopped VM before attaching. Cancelling a single "run" client
@@ -110,7 +199,8 @@ impl CowWorkspaceManager {
                     .tree_path
                     .to_str()
                     .context("invalid guest workspace")?;
-                ensure!(!tree.contains(':'), "unsupported volume path");
+                ensure!(!tree.contains([':', ',']), "unsupported volume path");
+                let deps = input.record.workspace_dir.join("deps");
                 let name = format!("alan-check-{}", uuid::Uuid::new_v4());
                 let cached = apple().args(["image", "inspect", IMAGE]).output().await?;
                 ensure!(
@@ -123,6 +213,11 @@ impl CowWorkspaceManager {
                     .args(["create", "--name", &name, "--network", "none", "--no-dns"])
                     .args(["--cpus", "1", "--memory", "768M", "--volume"])
                     .arg(format!("{tree}:/workspace"))
+                    .arg("--mount")
+                    .arg(format!(
+                        "type=bind,source={},target=/deps,readonly",
+                        deps.display()
+                    ))
                     .args(["--workdir", "/workspace"]);
                 // Publish only the guest listener. The private Host directory
                 // survives until deletion, and contains no login attachment.
@@ -152,6 +247,8 @@ impl CowWorkspaceManager {
                 };
                 let authorized = || {
                     service.process_holds_grant(owner, &grant)
+                        && (source_grant == grant
+                            || service.active_grant_export(&source_grant).is_some())
                         && (guest.is_none() || service.guest_services_live(owner))
                 };
                 ensure!(authorized(), "guest authority revoked");
@@ -161,6 +258,12 @@ impl CowWorkspaceManager {
                            test "$(uname -s)" = Linux
                            test "$(ls /sys/class/net)" = lo
                            grep -q '^CapEff:[[:space:]]*0*$' /proc/self/status
+                           if touch /deps/.probe 2>/dev/null; then exit 1; fi
+                           export CARGO_HOME=/workspace/.cache/cargo
+                           export npm_config_store_dir=/workspace/.cache/pnpm
+                           export PIP_CACHE_DIR=/workspace/.cache/pip
+                           export PIP_NO_INDEX=1 PIP_FIND_LINKS=/deps CARGO_NET_OFFLINE=true
+                           mkdir -p "$CARGO_HOME" "$npm_config_store_dir" "$PIP_CACHE_DIR"
                            printf 'alan-ready\n'
                            exec /bin/sh -c "$1""#,
                         "alan",
