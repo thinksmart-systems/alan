@@ -20,7 +20,7 @@ evidence, and `Connection Service` credentials on the Host. Container execution 
 
 ### Requirement: Scoped `aP` namespace projects into the container via socket and Guest FUSE
 `AlanOsHost` SHALL expose a per-workstream capability-scoped `aP` socket into `/run/alan/ap.sock`
-(via `--publish-socket` / `vsock` on Apple Containers or `AF_VSOCK` / bind-mount on Linux), and
+(via a verified bidirectional stream on Apple Containers or `AF_VSOCK` / bind-mount on Linux), and
 `alan-guest-mount` SHALL mount it via Linux Guest FUSE so containerized processes access allowed
 `/mnt/*` services as ordinary POSIX files.
 
@@ -49,6 +49,11 @@ Guests SHALL receive only a scoped workspace clone, optional vetted read-only de
 #### Scenario: Workspaces share dependencies
 - **WHEN** parallel guests use the same project cache
 - **THEN** neither can modify shared dependencies, access unrelated files or import host credentials
+
+#### Scenario: An offline development task exits
+- **WHEN** a guest edits the workspace and runs tests, succeeds, fails or is cancelled
+- **THEN** the source project stays unchanged until explicit promotion
+- **AND** the Host reclaims guest resources and private scratch on every exit path
 
 #### Scenario: A grant is revoked
 - **WHEN** a guest retains a service handle during revocation
