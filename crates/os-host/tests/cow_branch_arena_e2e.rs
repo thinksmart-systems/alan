@@ -471,6 +471,13 @@ async fn apple_guest_text_requires_reviewed_host_promotion() {
     check_promotion(true).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires KVM, libkrun, embedded guest binaries and a CoW volume"]
+async fn linux_kvm_requires_reviewed_host_promotion() {
+    check_promotion(true).await;
+}
+
 async fn check_promotion(from_guest: bool) {
     use alan_agent_engine::{
         Config,
@@ -558,6 +565,36 @@ async fn check_promotion(from_guest: bool) {
     let original = "pub fn val() -> i32 {\n    1\n}\n";
     let expected = original.replace("    1", "    77");
     let proposal = if from_guest {
+        #[cfg(target_os = "linux")]
+        {
+            let check = alan_tools::BashTool
+                .execute(
+                    json!({
+                        "command":r#"set -e
+                    test -z "$ALAN_HOST_ONLY"
+                    test ! -e .git
+                    grep -q virtiofs /proc/mounts
+                    test -z "$(ip route)"
+                    test "$(ls /sys/class/net)" = lo
+                    uname -r
+                    exit 33"#,
+                        "isolation":"microvm", "inputs":["src/lib.rs"]
+                    }),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(check["exit_code"], 33, "{check}");
+            let release = check["stdout"].as_str().unwrap().trim();
+            assert!(!release.is_empty());
+            assert_ne!(
+                release,
+                fs::read_to_string("/proc/sys/kernel/osrelease")
+                    .unwrap()
+                    .trim()
+            );
+            eprintln!("guest kernel {release}");
+        }
         let result = alan_tools::BashTool
             .execute(
                 json!({
@@ -569,7 +606,14 @@ async fn check_promotion(from_guest: bool) {
             .await
             .unwrap();
         assert_eq!(result["exit_code"], 0, "{result}");
-        assert_eq!(result["execution"]["actual"], "apple-microvm");
+        assert_eq!(
+            result["execution"]["actual"],
+            if cfg!(target_os = "linux") {
+                "linux-kvm"
+            } else {
+                "apple-microvm"
+            }
+        );
         result["stdout"].as_str().unwrap().to_owned()
     } else {
         expected.clone()

@@ -546,7 +546,7 @@ impl CowWorkspaceIsolationAdapter {
 
 #[async_trait]
 impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     async fn check_in_microvm(
         &self,
         owner: u64,
@@ -563,7 +563,7 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
             service.process_holds_grant(Pid(owner), grant),
             "microVM source grant is no longer active"
         );
-        self.run_apple(
+        self.run_microvm(
             Pid(owner),
             service.clone(),
             grant.to_owned(),
