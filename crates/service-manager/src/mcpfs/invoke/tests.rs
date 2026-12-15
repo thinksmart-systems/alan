@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+
 fn scope() -> Authority<'static> {
     Authority {
         principal: "project-red",
@@ -10,6 +11,7 @@ fn scope() -> Authority<'static> {
         connection: "test-profile",
     }
 }
+
 fn request() -> Call {
     Call {
         version: 1,
@@ -19,6 +21,7 @@ fn request() -> Call {
         arguments: json!({"nested":{"z":1,"a":"private text"}}),
     }
 }
+
 #[test]
 fn only_one_writer_crosses_the_dispatch_boundary() {
     let dir = tempfile::tempdir().unwrap();
@@ -26,26 +29,25 @@ fn only_one_writer_crosses_the_dispatch_boundary() {
     let gate = std::sync::Barrier::new(2);
     let submit = || {
         gate.wait();
-        reserve(dir.path(), &scope(), &call).unwrap()
+        reserve_effect(dir.path(), &scope(), &call).unwrap()
     };
     let (a, b) = std::thread::scope(|s| {
         let left = s.spawn(submit);
         let right = submit();
         (left.join().unwrap(), right)
     });
-    let (writer, prior) = match (a, b) {
-        (Admission::Dispatch(w), Admission::Existing(r))
-        | (Admission::Existing(r), Admission::Dispatch(w)) => (w, r),
+    let ((writer_receipt, (path, record)), prior) = match (a, b) {
+        ((wr, Some(w)), (r, None)) | ((r, None), (wr, Some(w))) => ((wr, w), r),
         _ => panic!("expected one reservation"),
     };
-    assert_eq!(prior, writer.receipt());
+    assert_eq!(prior, writer_receipt);
     assert_eq!(prior.outcome, Outcome::Unknown);
-    let receipt = writer.finish(false).unwrap();
+    let receipt = finish_effect(path, record, false).unwrap();
     assert_eq!(receipt.outcome, Outcome::Succeeded);
     let mut retry = call;
     retry.arguments = json!({"nested":{"a":"private text","z":1}});
     assert!(
-        matches!(reserve(dir.path(),&scope(),&retry).unwrap(),Admission::Existing(r) if r==receipt)
+        matches!(reserve_effect(dir.path(), &scope(), &retry).unwrap(), (r, None) if r == receipt)
     );
     let bytes = fs::read_to_string(
         dir.path()
@@ -56,18 +58,19 @@ fn only_one_writer_crosses_the_dispatch_boundary() {
         assert!(!bytes.contains(secret));
     }
 }
+
 #[test]
 fn unknown_survives_restart_without_confusing_retries_and_conflicts() {
     let dir = tempfile::tempdir().unwrap();
     let mut call = request();
-    let Admission::Dispatch(permit) = reserve(dir.path(), &scope(), &call).unwrap() else {
+    let (_, Some(permit)) = reserve_effect(dir.path(), &scope(), &call).unwrap() else {
         panic!()
     };
     drop(permit);
-    let resume = |req: &Call| reserve(dir.path(), &scope(), req);
-    assert!(matches!(resume(&call).unwrap(),Admission::Existing(r) if r.outcome==Outcome::Unknown));
+    let resume = |req: &Call| reserve_effect(dir.path(), &scope(), req);
+    assert!(matches!(resume(&call).unwrap(), (r, None) if r.outcome == Outcome::Unknown));
     assert!(
-        reserve(
+        reserve_effect(
             dir.path(),
             &Authority {
                 principal: "other",
@@ -78,7 +81,7 @@ fn unknown_survives_restart_without_confusing_retries_and_conflicts() {
         .is_err()
     );
     assert!(
-        reserve(
+        reserve_effect(
             dir.path(),
             &Authority {
                 grant: "replaced",
@@ -97,6 +100,7 @@ fn unknown_survives_restart_without_confusing_retries_and_conflicts() {
     assert!(Call::decode(&bytes).is_ok());
     assert!(Call::decode(&vec![b' '; MAX_CALL_BYTES + 1]).is_err());
 }
+
 #[cfg(unix)]
 #[test]
 fn malformed_receipts_and_symlinked_store_never_authorize_dispatch() {
@@ -104,9 +108,9 @@ fn malformed_receipts_and_symlinked_store_never_authorize_dispatch() {
     let path = dir.path().join("mcp-effects");
     let call = request();
     std::os::unix::fs::symlink(dir.path(), &path).unwrap();
-    assert!(reserve(dir.path(), &scope(), &call).is_err());
+    assert!(reserve_effect(dir.path(), &scope(), &call).is_err());
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
     fs::write(path.join(format!("{}.json", call.effect_id)), b"{").unwrap();
-    assert!(reserve(dir.path(), &scope(), &call).is_err());
+    assert!(reserve_effect(dir.path(), &scope(), &call).is_err());
 }

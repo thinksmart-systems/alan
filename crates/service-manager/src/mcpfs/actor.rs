@@ -3,8 +3,7 @@
 //! reconnect to a server offering identically named entries.
 use super::{
     Session,
-    effects::MAX_CALL_BYTES,
-    invoke::Port,
+    invoke::{MAX_CALL_BYTES, Port},
     journal::Journal,
     tree::{Entry, Tree},
 };

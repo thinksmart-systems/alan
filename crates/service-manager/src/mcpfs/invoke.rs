@@ -1,19 +1,203 @@
-//! Host-only effect adapter. A discovery handle carries no dispatch rights.
-use super::{
-    effects::{self, Admission, Authority, Call, Outcome},
-    journal::Journal,
-};
+//! Host-only effect adapter and durable replay barrier. A discovery handle
+//! carries no dispatch rights. Only an already authorized operation may
+//! reserve immediately before remote I/O.
+use super::journal::Journal;
 use alan_agent_engine::runtime::mcp::{McpClient, McpEffect, McpInbox, canonical_mcp_tool_name};
 use alan_agent_engine::{Submission, tools::ToolCapability};
 use alan_ap::ErrorCode;
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
-    path::PathBuf,
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
+use tempfile::NamedTempFile;
 use tokio::sync::mpsc::WeakSender;
+use uuid::Uuid;
+
+pub(super) const MAX_CALL_BYTES: usize = 64 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Call {
+    version: u8,
+    effect_id: Uuid,
+    tool: String,
+    schema_revision: String,
+    arguments: Value,
+}
+
+impl Call {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.len() <= MAX_CALL_BYTES, "MCP call exceeds limit");
+        let mut call: Self =
+            serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid MCP call"))?;
+        call.arguments.sort_all_objects();
+        call.validate()?;
+        Ok(call)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.version == 1
+                && !self.effect_id.is_nil()
+                && self.arguments.is_object()
+                && !self.tool.trim().is_empty()
+                && self.tool.len() <= 1024
+                && !self.tool.chars().any(char::is_control)
+                && self.schema_revision.len() == 64
+                && self
+                    .schema_revision
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                && serde_json::to_vec(self)?.len() <= MAX_CALL_BYTES,
+            "invalid MCP call"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct Authority<'a> {
+    principal: &'a str,
+    server: &'a str,
+    package: &'a str,
+    revision: &'a str,
+    grant: &'a str,
+    connection: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Unknown,
+    Succeeded,
+    RemoteError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    effect_id: Uuid,
+    outcome: Outcome,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    version: u8,
+    fingerprint: String,
+    receipt: Receipt,
+}
+
+fn stage_record(path: &Path, record: &Record) -> Result<NamedTempFile> {
+    let mut temp = NamedTempFile::new_in(path.parent().context("missing effects store")?)?;
+    temp.write_all(&serde_json::to_vec(record)?)?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
+fn read_existing_receipt(path: &Path, expected: &Record) -> Result<Receipt> {
+    let info = fs::symlink_metadata(path)?;
+    ensure!(info.is_file() && info.len() <= 1024, "invalid MCP receipt");
+    let mut opts = File::options();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut bytes = Vec::new();
+    opts.open(path)?.take(1025).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 1024, "invalid MCP receipt");
+    let record: Record =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid MCP receipt"))?;
+    ensure!(
+        record.version == expected.version
+            && record.receipt.effect_id == expected.receipt.effect_id
+            && record.fingerprint == expected.fingerprint,
+        "MCP effect identity conflict"
+    );
+    Ok(record.receipt)
+}
+
+fn reserve_effect(
+    metadata: &Path,
+    authority: &Authority<'_>,
+    call: &Call,
+) -> Result<(Receipt, Option<(PathBuf, Record)>)> {
+    call.validate()?;
+    ensure!(
+        [
+            authority.principal,
+            authority.server,
+            authority.package,
+            authority.revision,
+            authority.grant,
+            authority.connection,
+        ]
+        .iter()
+        .all(|s| !s.trim().is_empty()),
+        "incomplete MCP authority"
+    );
+    ensure!(
+        fs::symlink_metadata(metadata)?.is_dir(),
+        "missing Host metadata directory"
+    );
+    let dir = metadata.join("mcp-effects");
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    ensure!(
+        fs::symlink_metadata(&dir)?.is_dir(),
+        "invalid MCP effects directory"
+    );
+    File::open(metadata)?.sync_all()?;
+    let path = dir.join(format!("{}.json", call.effect_id));
+    let mut identity = serde_json::to_value((authority, call))?;
+    identity.sort_all_objects();
+    let record = Record {
+        version: 1,
+        fingerprint: hex::encode(Sha256::digest(serde_json::to_vec(&identity)?)),
+        receipt: Receipt {
+            effect_id: call.effect_id,
+            outcome: Outcome::Unknown,
+        },
+    };
+    let receipt = record.receipt;
+    match stage_record(&path, &record)?.persist_noclobber(&path) {
+        Ok(_) => {
+            File::open(dir)?.sync_all()?;
+            Ok((receipt, Some((path, record))))
+        }
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok((read_existing_receipt(&path, &record)?, None))
+        }
+        Err(e) => Err(e.error.into()),
+    }
+}
+
+fn finish_effect(path: PathBuf, mut record: Record, remote_error: bool) -> Result<Receipt> {
+    ensure!(
+        read_existing_receipt(&path, &record)?.outcome == Outcome::Unknown,
+        "effect already settled"
+    );
+    record.receipt.outcome = if remote_error {
+        Outcome::RemoteError
+    } else {
+        Outcome::Succeeded
+    };
+    stage_record(&path, &record)?.persist(&path)?;
+    File::open(path.parent().context("missing effects store")?)?.sync_all()?;
+    Ok(record.receipt)
+}
 
 /// Replaced on Root startup. Hold only a weak reference in pending calls.
 pub(super) struct Owner {
@@ -184,8 +368,8 @@ impl McpEffect for Operation {
         self.validate().await?;
         let (port, owner) = self.current().await?;
         let call = self.call.clone();
-        let admission = tokio::task::spawn_blocking(move || {
-            effects::reserve(
+        let (existing_receipt, pending_write) = tokio::task::spawn_blocking(move || {
+            reserve_effect(
                 &owner.metadata,
                 &Authority {
                     principal: &owner.store.project_key,
@@ -199,9 +383,9 @@ impl McpEffect for Operation {
             )
         })
         .await??;
-        let (receipt, data) = match admission {
-            Admission::Existing(receipt) => (receipt, None),
-            Admission::Dispatch(right) => {
+        let (receipt, data) = match pending_write {
+            None => (existing_receipt, None),
+            Some((path, record)) => {
                 self.status = Some("unknown");
                 self.current().await?;
                 let output = self
@@ -209,7 +393,9 @@ impl McpEffect for Operation {
                     .call_tool(&self.call.tool, self.call.arguments.clone())
                     .await?;
                 let failed = output.is_error;
-                let receipt = tokio::task::spawn_blocking(move || right.finish(failed)).await??;
+                let receipt =
+                    tokio::task::spawn_blocking(move || finish_effect(path, record, failed))
+                        .await??;
                 self.current().await?;
                 (receipt, Some(serde_json::to_value(output)?))
             }
@@ -225,3 +411,6 @@ impl McpEffect for Operation {
         Ok(receipt.outcome == Outcome::Succeeded)
     }
 }
+
+#[cfg(test)]
+mod tests;

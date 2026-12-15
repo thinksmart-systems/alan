@@ -17,6 +17,19 @@ pub(crate) fn is_call(call: &crate::agent_machine::NormalizedToolCall) -> bool {
     call.id.starts_with(PREFIX) && call.name.starts_with("mcp_")
 }
 
+pub(crate) fn is_submission(input: &Submission) -> bool {
+    let Op::Input { parts, mode } = &input.op else {
+        return false;
+    };
+    let [ContentPart::Structured { data }] = parts.as_slice() else {
+        return false;
+    };
+    input.intent == InputIntent::ForceAgent
+        && *mode == InputMode::FollowUp
+        && data.get("mcp2fs_v1").and_then(Value::as_str) == Some(input.id.as_str())
+        && data.as_object().is_some_and(|o| o.len() == 1)
+}
+
 /// Implemented by the Host for one effect. Dropping an unsent effect
 /// releases the request. Dispatch consumes the only right to send it.
 #[async_trait::async_trait]
@@ -79,6 +92,14 @@ impl McpInbox {
             },
         });
         Ok(())
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .expect("MCP inbox poisoned")
+            .get(id)
+            .is_some_and(|p| !p.started && p.valid())
     }
 
     pub(crate) fn start(&self, id: &str) -> Result<(String, Value)> {

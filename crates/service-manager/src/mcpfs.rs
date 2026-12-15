@@ -3,7 +3,6 @@
 mod actor;
 pub(crate) mod binding;
 mod catalog;
-pub mod effects;
 mod invoke;
 mod journal;
 mod tree;
