@@ -565,7 +565,7 @@ pub fn provider_catalog() -> &'static [ProviderDescriptor] {
     const GEMINI_DEFAULTS: &[(&str, &str)] = &[
         ("project_id", ""),
         ("location", "global"),
-        ("model", "gemini-2.5-flash"),
+        ("model", alan_llm::gemini_catalog::GEMINI_DEFAULT_MODEL),
     ];
 
     static CATALOG: std::sync::OnceLock<Vec<ProviderDescriptor>> = std::sync::OnceLock::new();

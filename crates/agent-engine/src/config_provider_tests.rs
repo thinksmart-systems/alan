@@ -337,7 +337,7 @@ fn test_default_functions() {
     assert_eq!(default_google_gemini_generate_content_location(), "global");
     assert_eq!(
         default_google_gemini_generate_content_model(),
-        "gemini-2.5-flash"
+        "gemini-3.8-flash"
     );
     assert_eq!(
         default_openai_responses_base_url(),

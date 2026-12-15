@@ -349,7 +349,7 @@ fn rejects_unqualified_extended_reasoning_efforts() {
 }
 
 #[tokio::test]
-async fn express_mode_model_catalog_returns_none_while_baseline_exposes_gemini_25_and_3_models() {
+async fn express_mode_skips_discovery_and_falls_back_to_the_current_text_models() {
     let client = GoogleGeminiGenerateContentClient::from_vertex_config(VertexClientConfig {
         project_id: None,
         location: "global".to_string(),
@@ -365,13 +365,10 @@ async fn express_mode_model_catalog_returns_none_while_baseline_exposes_gemini_2
 
     let baseline = crate::gemini_catalog::vertex_baseline_catalog();
     let slugs: Vec<&str> = baseline.iter().map(|m| m.slug.as_str()).collect();
-    assert!(slugs.contains(&"gemini-2.5-pro"));
-    assert!(slugs.contains(&"gemini-2.5-flash"));
-    assert!(slugs.contains(&"gemini-2.5-flash-lite"));
-    assert!(slugs.contains(&"gemini-3-pro-preview"));
-    assert!(slugs.contains(&"gemini-3-flash-preview"));
-    assert!(slugs.contains(&"gemini-3.1-pro-preview"));
-    assert!(slugs.contains(&"gemini-3.1-flash-lite-preview"));
+    assert!(slugs.contains(&"gemini-3.8-flash"));
+    assert!(slugs.contains(&"gemini-4-argon"));
+    assert!(!slugs.contains(&"gemini-2.5-flash"));
+    assert!(!slugs.iter().any(|id| id.contains("preview")));
 }
 
 #[test]
@@ -406,6 +403,16 @@ fn structured_schema_request_serializes_response_json_schema_and_bounds_thinking
         wire["generationConfig"]["thinkingConfig"]
             .get("includeThoughts")
             .is_none()
+    );
+
+    let flash = GoogleGeminiGenerateContentClient::with_params("p", "global", "gemini-3.8-flash");
+    let request = crate::GenerationRequest::new()
+        .with_user_message("evaluate")
+        .with_response_schema(schema);
+    let wire = serde_json::to_value(flash.build_request(request, false).unwrap()).unwrap();
+    assert_eq!(
+        wire["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "low"
     );
 
     let flash_cfg = build_gemini_request_thinking_config("gemini-3-flash-preview", None, true)

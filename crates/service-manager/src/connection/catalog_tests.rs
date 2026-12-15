@@ -474,7 +474,7 @@ async fn openrouter_live_catalogs_and_static_provider_catalogs_publish_cleanly()
 
     for (provider, expected_model) in [
         (ProviderId::OpenAiResponses, "gpt-5.4"),
-        (ProviderId::GoogleGeminiGenerateContent, "gemini-2.5-flash"),
+        (ProviderId::GoogleGeminiGenerateContent, "gemini-3.8-flash"),
         (ProviderId::AnthropicMessages, "claude-sonnet-4-6"),
     ] {
         let factory = Arc::new(CatalogFactory::default());

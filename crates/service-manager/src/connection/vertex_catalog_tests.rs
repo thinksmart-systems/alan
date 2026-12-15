@@ -478,7 +478,7 @@ async fn real_vertex_client_express_and_failed_adc_stay_bundled_until_explicit_r
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["model"] == "gemini-2.5-flash")
+            .any(|m| m["model"] == "gemini-3.8-flash")
     );
 
     // 2. ADC Mode: transient 403 keeps llmfs at `bundled-gemini` (not falsely `live`) and
@@ -531,7 +531,7 @@ async fn real_vertex_client_express_and_failed_adc_stay_bundled_until_explicit_r
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|m| m["model"] == "gemini-2.5-flash")
+                .any(|m| m["model"] == "gemini-3.8-flash")
         );
     }
     assert_eq!(

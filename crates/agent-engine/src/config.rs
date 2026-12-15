@@ -206,7 +206,7 @@ pub struct Config {
     #[serde(skip, default = "default_google_gemini_generate_content_location")]
     pub google_gemini_generate_content_location: String,
 
-    /// GOOGLE_GEMINI_GENERATE_CONTENT_MODEL (default: gemini-2.5-flash)
+    /// GOOGLE_GEMINI_GENERATE_CONTENT_MODEL (default: gemini-3.8-flash)
     #[serde(skip, default = "default_google_gemini_generate_content_model")]
     pub google_gemini_generate_content_model: String,
 

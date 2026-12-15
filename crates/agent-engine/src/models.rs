@@ -579,7 +579,12 @@ mod tests {
             .collect();
         assert_eq!(actual, expected);
 
-        let alias_hit = base_catalog()
+        let explicit = base_catalog()
+            .with_google_gemini_models(vec![alan_llm::gemini_catalog::infer_gemini_provider_model(
+                "gemini-3-pro-preview",
+            )])
+            .unwrap();
+        let alias_hit = explicit
             .find_model_info(
                 ModelCatalogProvider::GoogleGeminiGenerateContent,
                 "gemini-3.0-pro",
@@ -602,7 +607,7 @@ mod tests {
             overlaid
                 .find_model_info(
                     ModelCatalogProvider::GoogleGeminiGenerateContent,
-                    "gemini-2.5-flash"
+                    "gemini-3.8-flash"
                 )
                 .is_some(),
             "overlay must retain existing baseline models"
