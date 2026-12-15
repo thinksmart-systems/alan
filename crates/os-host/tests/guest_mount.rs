@@ -82,15 +82,20 @@ async fn guest_files_obey_the_exported_namespace() -> anyhow::Result<()> {
             printf 'x' | dd of=/mnt/rw/note conv=notrunc bs=1 seek=2
             test "$(cat /mnt/rw/note)" = orxginal+
             rustc -o /tmp/readback - <<'RS'
-use std::io::{Read,Seek,Write};
+use std::io::{Read,Seek,SeekFrom,Write};
 fn main() {
     let path = "/mnt/rw/note";
     let mut f = std::fs::File::options().read(true).write(true).open(path).unwrap();
+    assert!(std::fs::File::options().append(true).open(path).is_err());
     f.write_all(b"abc").unwrap();
     f.rewind().unwrap();
     let mut actual = [0; 3];
     f.read_exact(&mut actual).unwrap();
     assert_eq!(&actual, b"abc");
+    f.seek(SeekFrom::End(0)).unwrap();
+    f.write_all(b"z").unwrap();
+    assert_eq!(f.metadata().unwrap().len(), 10);
+    assert_eq!(f.seek(SeekFrom::End(0)).unwrap(), 10);
     assert_eq!(std::fs::read(path).unwrap(), b"orxginal+");
 }
 RS
@@ -121,7 +126,7 @@ RS
         }
     };
     let revoke = async {
-        while fs::read(tmp.path().join("mnt/rw/note"))? != b"modified+" {
+        while fs::read(tmp.path().join("mnt/rw/note"))? != b"modified+z" {
             sleep(Duration::from_millis(100)).await;
         }
         sources[0].revoke();
@@ -148,7 +153,10 @@ RS
             .await;
         anyhow::bail!("guest mount probe failed: {result:?}");
     }
-    assert_eq!(fs::read(tmp.path().join("mnt/rw/note"))?, b"modified+final");
+    assert_eq!(
+        fs::read(tmp.path().join("mnt/rw/note"))?,
+        b"modified+zfinal"
+    );
     root.clunk_all().await;
     assert_eq!(fs::read(tmp.path().join("mnt/ro/note"))?, b"original");
     Ok(())

@@ -445,6 +445,11 @@ impl FileServer for HostDirFs {
         let kind = entry_kind_from_stat(&stat)?;
         let qid = qid_for_entry_stat(&stat)?;
         let length = match kind {
+            HostEntryKind::File if let Some(writer) = state.fids.get(&fid).filter(|f| f.wrote) => {
+                let identity = writer.write_identity.ok_or(ErrorCode::BadRequest)?;
+                ensure_same_file_identity(&self.existing_handle(&rel)?.metadata, identity)?;
+                writer.write_buf.len() as u64
+            }
             HostEntryKind::File => u64::try_from(stat.st_size).map_err(|_| ErrorCode::Io)?,
             HostEntryKind::Dir => {
                 let handle = self.existing_handle(&rel)?;

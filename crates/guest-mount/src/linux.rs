@@ -1,5 +1,6 @@
 //! Two FUSE views over one private aP connection. The Host owns all access
 //! decisions. The guest never receives a login socket or a project mount.
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::process::{Command, ExitCode};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,10 +19,12 @@ use tokio::runtime::Runtime;
 const SOCKET: &str = "/run/alan/ap.sock";
 const CHUNK: u32 = 64 * 1024;
 
+type Writers = HashMap<Vec<String>, Fid>;
+
 struct View {
     paths: Mutex<Vec<Vec<String>>>,
     runtime: Arc<Runtime>,
-    writers: Arc<(Mutex<usize>, Condvar)>,
+    writers: Arc<(Mutex<Writers>, Condvar)>,
     wire: Arc<Mutex<WireTransportClient<BufReader<OwnedReadHalf>, OwnedWriteHalf>>>,
 }
 
@@ -48,7 +51,7 @@ pub(super) fn run() -> anyhow::Result<ExitCode> {
         BufReader::new(reader),
         writer,
     )));
-    let writers = Arc::new((Mutex::new(0), Condvar::new()));
+    let writers = Arc::new((Mutex::new(Writers::new()), Condvar::new()));
     let mut mounts = Vec::new();
     for path in ["/mnt", "/agent/self"] {
         let view = View {
@@ -58,7 +61,7 @@ pub(super) fn run() -> anyhow::Result<ExitCode> {
             wire: wire.clone(),
         };
         anyhow::ensure!(
-            matches!(view.path(INodeNo::ROOT).and_then(|p| view.attr(p)), Ok(a) if a.kind == FileType::Directory),
+            matches!(view.path(INodeNo::ROOT).and_then(|p| view.attr(p, None)), Ok(a) if a.kind == FileType::Directory),
             "missing scoped directory {path}"
         );
         std::fs::create_dir_all(path)?;
@@ -88,9 +91,9 @@ pub(super) fn run() -> anyhow::Result<ExitCode> {
     let status = Command::new("/bin/sh").arg("-c").arg(command).status()?;
     // Linux can deliver the final release after the shell exits. Keep both
     // mounts alive until the Host acknowledges all writable clunks.
-    let (count, drained) = &*writers;
+    let (active, drained) = &*writers;
     let _guard = drained
-        .wait_while(count.lock().expect("guest writers"), |n| *n != 0)
+        .wait_while(active.lock().expect("guest writers"), |map| !map.is_empty())
         .expect("guest writers");
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
@@ -135,10 +138,24 @@ impl View {
         Ok(fid)
     }
 
-    fn attr(&self, path: Vec<String>) -> Result<FileAttr, Errno> {
-        let fid = self.walk(path.clone())?;
-        let response = self.call(Op::Stat { fid });
-        self.call(Op::Clunk { fid })?;
+    fn attr(&self, path: Vec<String>, fh: Option<FileHandle>) -> Result<FileAttr, Errno> {
+        // Linux may omit the handle even on fstat and SEEK_END. In that
+        // case stat the sole open writer so the length includes pending bytes.
+        let writer = self
+            .writers
+            .0
+            .lock()
+            .map_err(|_| Errno::EIO)?
+            .get(&path)
+            .copied();
+        let response = if let Some(fid) = fh.map(|h| Fid(h.0)).or(writer) {
+            self.call(Op::Stat { fid })
+        } else {
+            let fid = self.walk(path.clone())?;
+            let stat = self.call(Op::Stat { fid });
+            self.call(Op::Clunk { fid })?;
+            stat
+        };
         let Response::Stat {
             stat:
                 Stat {
@@ -194,7 +211,7 @@ impl View {
         }
         let mut path = self.path(parent)?;
         path.push(name.to_owned());
-        self.attr(path)
+        self.attr(path, None)
     }
 
     fn open_fid(&self, ino: INodeNo, mode: OpenMode) -> Result<Fid, Errno> {
@@ -224,8 +241,8 @@ impl Filesystem for View {
             Err(e) => reply.error(e),
         }
     }
-    fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.path(ino).and_then(|p| self.attr(p)) {
+    fn getattr(&self, _: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        match self.path(ino).and_then(|p| self.attr(p, fh)) {
             Ok(attr) => reply.attr(&Duration::ZERO, &attr),
             Err(e) => reply.error(e),
         }
@@ -237,13 +254,21 @@ impl Filesystem for View {
             // starts empty, so partial and append opens need the existing bytes.
             OpenAccMode::O_WRONLY | OpenAccMode::O_RDWR => OpenMode::ReadWrite,
         };
-        match self.open_fid(ino, mode) {
-            Ok(fid) => {
-                if mode != OpenMode::Read {
-                    *self.writers.0.lock().expect("guest writers") += 1;
-                }
-                reply.opened(FileHandle(fid.0), FopenFlags::FOPEN_DIRECT_IO)
+        let open = || {
+            if mode == OpenMode::Read {
+                return self.open_fid(ino, mode);
             }
+            let path = self.path(ino)?;
+            let mut active = self.writers.0.lock().map_err(|_| Errno::EIO)?;
+            if active.contains_key(&path) {
+                return Err(Errno::EBUSY);
+            }
+            let fid = self.open_fid(ino, mode)?;
+            active.insert(path, fid);
+            Ok(fid)
+        };
+        match open() {
+            Ok(fid) => reply.opened(FileHandle(fid.0), FopenFlags::FOPEN_DIRECT_IO),
             Err(e) => reply.error(e),
         }
     }
@@ -307,10 +332,10 @@ impl Filesystem for View {
             if result.is_err() {
                 std::process::exit(1);
             }
-            let (count, drained) = &*self.writers;
-            let mut n = count.lock().expect("guest writers");
-            *n -= 1;
-            if *n == 0 {
+            let (active, drained) = &*self.writers;
+            let mut writers = active.lock().expect("guest writers");
+            writers.retain(|_, fid| fid.0 != fh.0);
+            if writers.is_empty() {
                 drained.notify_one();
             }
         }
