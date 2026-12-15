@@ -1,6 +1,5 @@
 //! Two FUSE views over one private aP connection. The Host owns all access
 //! decisions. The guest never receives a login socket or a project mount.
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex};
@@ -21,9 +20,6 @@ const CHUNK: u32 = 64 * 1024;
 
 struct View {
     paths: Mutex<Vec<Vec<String>>>,
-    // The kernel reports flush errors to close(2) but ignores release errors.
-    // Remember written handles until release so each document commits only once.
-    pending: Mutex<HashMap<Fid, bool>>,
     runtime: Arc<Runtime>,
     wire: Arc<Mutex<WireTransportClient<BufReader<OwnedReadHalf>, OwnedWriteHalf>>>,
 }
@@ -55,7 +51,6 @@ pub(super) fn run() -> anyhow::Result<ExitCode> {
     for path in ["/mnt", "/agent/self"] {
         let view = View {
             paths: Mutex::new(vec![path[1..].split('/').map(str::to_owned).collect()]),
-            pending: Mutex::default(),
             runtime: runtime.clone(),
             wire: wire.clone(),
         };
@@ -229,8 +224,9 @@ impl Filesystem for View {
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
         let mode = match flags.acc_mode() {
             OpenAccMode::O_RDONLY => OpenMode::Read,
-            OpenAccMode::O_WRONLY => OpenMode::Write,
-            OpenAccMode::O_RDWR => OpenMode::ReadWrite,
+            // FUSE handles truncation separately (unsupported here). aP Write
+            // starts empty, so partial and append opens need the existing bytes.
+            OpenAccMode::O_WRONLY | OpenAccMode::O_RDWR => OpenMode::ReadWrite,
         };
         match self.open_fid(ino, mode) {
             Ok(fid) => reply.opened(FileHandle(fid.0), FopenFlags::FOPEN_DIRECT_IO),
@@ -275,53 +271,32 @@ impl Filesystem for View {
             offset,
             data: data.to_vec(),
         }) {
-            Ok(Response::Write { count }) => {
-                self.pending
-                    .lock()
-                    .expect("guest write handles")
-                    .insert(Fid(fh.0), true);
-                reply.written(count)
-            }
+            Ok(Response::Write { count }) => reply.written(count),
             Err(e) => reply.error(e),
             _ => reply.error(Errno::EIO),
         }
     }
-    fn flush(&self, _: &Request, _: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
-        let fid = Fid(fh.0);
-        let commit = self
-            .pending
-            .lock()
-            .expect("guest write handles")
-            .get_mut(&fid)
-            .is_some_and(std::mem::take);
-        if commit && let Err(error) = self.call(Op::Clunk { fid }) {
-            return reply.error(error);
-        }
-        reply.ok();
-    }
+    // flush runs for each dup/fork close. Only release owns the last reference.
     fn release(
         &self,
         _: &Request,
         _: INodeNo,
         fh: FileHandle,
-        _: OpenFlags,
+        flags: OpenFlags,
         _: Option<LockOwner>,
         _: bool,
         reply: ReplyEmpty,
     ) {
-        let fid = Fid(fh.0);
-        if self
-            .pending
-            .lock()
-            .expect("guest write handles")
-            .remove(&fid)
-            == Some(false)
-        {
-            return reply.ok();
-        }
-        match self.call(Op::Clunk { fid }) {
+        match self.call(Op::Clunk { fid: Fid(fh.0) }) {
             Ok(_) => reply.ok(),
-            Err(e) => reply.error(e),
+            Err(e) => {
+                // Linux ignores release errors. Surface a failed commit to the
+                // Host through the guest exit status instead of reporting success.
+                reply.error(e);
+                if flags.acc_mode() != OpenAccMode::O_RDONLY {
+                    std::process::exit(1);
+                }
+            }
         }
     }
     fn readdir(

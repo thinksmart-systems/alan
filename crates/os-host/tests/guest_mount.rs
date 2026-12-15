@@ -77,9 +77,16 @@ async fn guest_files_obey_the_exported_namespace() -> anyhow::Result<()> {
             test ! -e /mnt/hidden
             if (echo denied >>/mnt/ro/note); then exit 11; fi
             exec 3</mnt/ro/note
+            printf '+' >>/mnt/rw/note
+            test "$(cat /mnt/rw/note)" = original+
+            printf 'x' | dd of=/mnt/rw/note conv=notrunc bs=1 seek=2
+            test "$(cat /mnt/rw/note)" = orxginal+
             exec 4<>/mnt/rw/note
-            printf 'modified' >&4
+            exec 5>&4
+            printf 'mod' >&4
             exec 4>&-
+            printf 'ified' >&5
+            exec 5>&-
             while ! test -e /mnt/rw/revoked; do sleep 0.1; done
             if cat <&3; then exit 12; fi
         "#,
@@ -99,7 +106,7 @@ async fn guest_files_obey_the_exported_namespace() -> anyhow::Result<()> {
         }
     };
     let revoke = async {
-        while fs::read(tmp.path().join("mnt/rw/note"))? != b"modified" {
+        while fs::read(tmp.path().join("mnt/rw/note"))? != b"modified+" {
             sleep(Duration::from_millis(100)).await;
         }
         sources[0].revoke();
