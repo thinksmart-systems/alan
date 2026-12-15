@@ -55,9 +55,10 @@ async fn budget_paused_cd_resumes_the_process_directory_without_native_shell_rep
     let (mut state, _) = create_namespace_test_state_and_shell().await;
     let tools = ToolRegistry::new();
     let runner = crate::tools::ToolProcessRunner::from_registry(&tools);
-    let binding = crate::tools::ToolExecutionBinding::awaiting_host_projection(
+    let mut binding = crate::tools::ToolExecutionBinding::awaiting_host_projection(
         PathBuf::from("/mnt/source"), PathBuf::from("/tmp"),
     ).with_adapter(Arc::new(MetadataCwdAdapter));
+    binding.isolation = Some(alan_agent_protocol::ExecutionIsolation::Microvm);
     runner.register_process_binding(1, binding);
     runner.register_process_authority(1, Arc::new(MetadataCwdAuthority));
     state.environment = state.environment.clone().with_tool_process_context(1, runner);
@@ -92,11 +93,12 @@ async fn standalone_cd_handler_projects_actual_cwd_and_failure_without_command_p
     let (mut state, shell) = create_namespace_test_state_and_shell().await;
     let tools = ToolRegistry::new();
     let runner = crate::tools::ToolProcessRunner::from_registry(&tools);
-    let binding = crate::tools::ToolExecutionBinding::awaiting_host_projection(
+    let mut binding = crate::tools::ToolExecutionBinding::awaiting_host_projection(
         PathBuf::from("/mnt/source"),
         PathBuf::from("/tmp"),
     )
     .with_adapter(Arc::new(MetadataCwdAdapter));
+    binding.isolation = Some(alan_agent_protocol::ExecutionIsolation::Sandbox);
     runner.register_process_binding(1, binding);
     runner.register_process_authority(1, Arc::new(MetadataCwdAuthority));
     state.environment = state
