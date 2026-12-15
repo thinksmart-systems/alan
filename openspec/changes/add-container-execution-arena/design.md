@@ -20,7 +20,7 @@ call sites. Keep native execution on its existing path until then.
 
 Resolve the effective minimum from Host policy, workload risk and explicit request. Select within those constraints. Trusted work can run in the native OS sandbox. Rootless OCI shares the kernel. Require a microVM for untrusted builds and third-party agents. A CoW workspace protects original bytes, independent of execution isolation and service grants. Verify actual backend and enforcement before admitting work, including on recovery. Fail closed on a missing requirement. The existing path guard and any explicit Host-account posture remain subject to `os-sandbox-enforcement`. Neither satisfies a request for VM isolation. Treat backend names, versions and flags below as candidates until demonstrated on the target platform.
 
-The Host owns preparation, execution and teardown. Report the effective isolation separately from workspace mode and service grants in `/proc/<pid>/status` and `Alan.app` Inspector `Context`.
+The Host owns preparation, execution and teardown. Report the effective isolation separately from workspace mode and service grants in the read-only `/proc/<pid>/isolation` file. Keep the existing `status` lifecycle bytes unchanged. The runner supplies the latest completed shell command’s report for the command Process and its calling Process. The Kernel keeps opaque bytes only. TUI Status and Inspector Context read the same file for the selected Agent. A refusal or an interrupted attempt supplies no new execution evidence.
 
 ## `aP over vsock` + `alan-guest-mount`
 

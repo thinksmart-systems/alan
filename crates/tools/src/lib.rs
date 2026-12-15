@@ -168,7 +168,8 @@ impl Tool for BashTool {
                     "stderr": adapter.project_text(&result.stderr),
                     "exit_code":result.exit_code,
                     "success":result.exit_code==0,
-                    "isolation":"microvm"
+                    "isolation":"microvm",
+                    "execution":result.isolation
                 }))
             });
         }
@@ -216,7 +217,7 @@ impl Tool for BashTool {
                 );
                 wrapped
             });
-            let result = sandbox
+            let mut result = sandbox
                 .exec_with_timeout_capability_and_progress(
                     &command,
                     &cwd,
@@ -226,6 +227,7 @@ impl Tool for BashTool {
                 )
                 .await?;
 
+            result.isolation.required = minimum;
             let mut projected_stderr = adapter.project_text(&result.stderr);
             if result.exit_code != 0
                 && let Some(hint) = sandbox.sensitive_read_deny_hint(&result.stderr)
@@ -244,7 +246,8 @@ impl Tool for BashTool {
                 "stdout": adapter.project_text(&result.stdout),
                 "stderr": projected_stderr,
                 "exit_code": result.exit_code,
-                "success": result.exit_code == 0
+                "success": result.exit_code == 0,
+                "execution": result.isolation
             }))
         })
     }

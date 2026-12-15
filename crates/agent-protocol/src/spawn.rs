@@ -181,6 +181,45 @@ pub enum ExecutionIsolation {
     Microvm,
 }
 
+/// Host observations for a completed command. Never used as launch authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandIsolation {
+    pub required: Option<ExecutionIsolation>,
+    pub actual: String,
+    pub workspace: String,
+    pub services: Vec<String>,
+}
+
+impl CommandIsolation {
+    /// Only a concrete Agent identity can select Process evidence.
+    pub fn path_for(agent: &str) -> Option<String> {
+        let pid = agent.strip_prefix("/agent/")?.parse::<u64>().ok()?;
+        Some(format!("/proc/{pid}/isolation"))
+    }
+
+    /// Keep execution distinct from project backing and configured defaults.
+    pub fn rows(&self) -> [(&'static str, String); 4] {
+        let required = match self.required {
+            None => "default",
+            Some(ExecutionIsolation::Sandbox) => "sandbox",
+            Some(ExecutionIsolation::Microvm) => "microvm",
+        };
+        [
+            ("Required", required.into()),
+            ("Actual", self.actual.clone()),
+            ("Workspace", self.workspace.clone()),
+            (
+                "Guest aP",
+                if self.services.is_empty() {
+                    "none".into()
+                } else {
+                    format!("RO {}", self.services.join(", "))
+                },
+            ),
+        ]
+    }
+}
+
 /// Runtime overrides applied to the child runtime at launch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SpawnRuntimeOverrides {

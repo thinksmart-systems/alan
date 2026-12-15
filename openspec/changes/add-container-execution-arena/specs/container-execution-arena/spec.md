@@ -50,6 +50,11 @@ The Host SHALL verify the effective isolation minimum before launch and on resta
 - **AND** a path guard or Host-account execution cannot satisfy `sandbox`
 - **AND** a package-supplied child Agent or independent build contender requires `microvm` for command execution. Refuse unsupported binaries before native launch.
 
+#### Scenario: Inspect the last completed shell command
+- **WHEN** a shell command returns a verified execution result, including a nonzero exit
+- **THEN** the Host publishes its required minimum, actual backend, workspace mode and guest service scope at read-only `/proc/<pid>/isolation` for the command and calling Process, preserving lifecycle `status`
+- **AND** TUI Status and Inspector Context show that Process's last observed result separately from workspace backing and Host defaults. Missing data is unknown. Never use credentials, command output, mount access or a requested minimum as proof of execution.
+
 #### Scenario: Trusted native work
 - **WHEN** policy and task permit native execution and its required sandbox is verified
 - **THEN** report the actual native sandbox. A write by itself does not mandate virtualization or widen a grant

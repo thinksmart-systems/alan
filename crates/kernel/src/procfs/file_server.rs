@@ -52,6 +52,7 @@ impl State {
             | Node::Proc(p)
             | Node::IoDir(p)
             | Node::Status(p)
+            | Node::Isolation(p)
             | Node::Parent(p)
             | Node::Credentials(p)
             | Node::Exit(p)
@@ -92,7 +93,7 @@ impl State {
                     Err(ErrorCode::NotFound)
                 }
             }
-            Node::Proc(pid) => match name {
+            Node::Proc(pid) | Node::SelfProc(pid) => match name {
                 "status" => Ok(Node::Status(*pid)),
                 "parent" => Ok(Node::Parent(*pid)),
                 "credentials" => Ok(Node::Credentials(*pid)),
@@ -100,19 +101,9 @@ impl State {
                 "wait" => Ok(Node::Wait(*pid)),
                 "ctl" => Ok(Node::Ctl(*pid)),
                 "io" => Ok(Node::IoDir(*pid)),
+                "namespace" if matches!(node, Node::SelfProc(_)) => Ok(Node::SelfNamespace),
                 "namespace" => Ok(Node::NamespaceInfo(*pid)),
-                "descriptors" => Ok(Node::Descriptors(*pid)),
-                _ => Err(ErrorCode::NotFound),
-            },
-            Node::SelfProc(pid) => match name {
-                "status" => Ok(Node::Status(*pid)),
-                "parent" => Ok(Node::Parent(*pid)),
-                "credentials" => Ok(Node::Credentials(*pid)),
-                "exit" => Ok(Node::Exit(*pid)),
-                "wait" => Ok(Node::Wait(*pid)),
-                "ctl" => Ok(Node::Ctl(*pid)),
-                "io" => Ok(Node::IoDir(*pid)),
-                "namespace" => Ok(Node::SelfNamespace),
+                "isolation" => Ok(Node::Isolation(*pid)),
                 "descriptors" => Ok(Node::Descriptors(*pid)),
                 _ => Err(ErrorCode::NotFound),
             },
@@ -143,11 +134,13 @@ impl State {
                 names.join("\n").into_bytes()
             }
             Node::SelfProc(_) | Node::Proc(_) => {
-                "status\nparent\ncredentials\nexit\nwait\nctl\nio\nnamespace\ndescriptors"
+                "status\nisolation\nparent\ncredentials\nexit\nwait\nctl\nio\nnamespace\ndescriptors"
                     .to_string()
                     .into_bytes()
             }
             Node::IoDir(_) => b"input\noutput\nevents".to_vec(),
+            Node::Isolation(pid) => self.table.get(*pid).ok_or(ErrorCode::NotFound)?
+                .isolation.as_deref().unwrap_or_default().to_vec(),
             Node::Status(pid) => match self.table.get(*pid).map(|p| p.status) {
                 Some(Status::Running) => b"running\n".to_vec(),
                 Some(Status::Exited) => b"exited\n".to_vec(),
@@ -651,6 +644,16 @@ impl FileServer for ProcFs {
                     let task = tokio::spawn(async move {
                         let _ = start_rx.await;
                         let outcome = runner.run(invocation.clone()).await;
+                        if let Some(bytes) = outcome.isolation {
+                            let evidence = Arc::<[u8]>::from(bytes);
+                            let mut state = events.state.lock().await;
+                            state
+                                .table
+                                .record_isolation(invocation.pid, evidence.clone());
+                            if let Some(parent) = invocation.parent {
+                                state.table.record_isolation(parent, evidence);
+                            }
+                        }
                         if !outcome.output.is_empty() {
                             let count = outcome.output.len() as u32;
                             events
@@ -712,6 +715,7 @@ fn node_identity(node: &Node) -> (FileKind, u64) {
         Node::Proc(p) => (FileKind::Dir, tagged_identity(1, p.0)),
         Node::IoDir(p) => (FileKind::Dir, tagged_identity(2, p.0)),
         Node::Output(p) => (FileKind::Stream, tagged_identity(3, p.0)),
+        Node::Isolation(p) => (FileKind::File, tagged_identity(16, p.0)),
         Node::Status(p) => (FileKind::File, tagged_identity(4, p.0)),
         Node::Parent(p) => (FileKind::File, tagged_identity(5, p.0)),
         Node::Credentials(p) => (FileKind::File, tagged_identity(6, p.0)),

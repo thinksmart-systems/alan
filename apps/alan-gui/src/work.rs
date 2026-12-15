@@ -155,7 +155,6 @@ mod tests {
             agent_path: "/agent/9".into(),
             parent_pid: Some(8),
             title: "Subagent".into(),
-            isolation: "subagent".into(),
             status: "running".into(),
         }];
         let child = serde_json::json!({"root_pid":8,"child_pid":9,"child_run_id":"run","running":true,"role":"Reviewer"});

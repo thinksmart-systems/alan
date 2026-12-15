@@ -605,7 +605,6 @@ mod tests {
                 agent_path: "/agent/8".into(),
                 status: "running".into(),
                 title: "Root".into(),
-                isolation: "root".into(),
                 parent_pid: None,
             });
             i

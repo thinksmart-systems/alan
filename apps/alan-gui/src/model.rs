@@ -929,7 +929,6 @@ pub struct ProcessNode {
     pub agent_path: String,
     pub parent_pid: Option<u64>,
     pub status: String,
-    pub isolation: String,
     pub title: String,
 }
 

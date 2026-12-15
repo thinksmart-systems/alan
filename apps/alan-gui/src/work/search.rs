@@ -215,7 +215,6 @@ mod tests {
             pid: 9,
             parent_pid: Some(8),
             title: "review".into(),
-            isolation: "subagent".into(),
             status: "running".into(),
         }];
         let choices = |d: &serde_json::Value| {

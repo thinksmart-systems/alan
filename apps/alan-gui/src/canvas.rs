@@ -22,9 +22,8 @@ use crate::cli_bridge::WorkstreamDto;
 use crate::components::*;
 use crate::host_runner::Posture;
 use crate::model::{
-    ActionReceipt, Activity, BranchInfo, IsolationBacking, Message, MountChip, PlanStep, Role,
-    TurnTelemetry, compact_cost, compact_ms, compact_tokens, content_hash, is_passing_branch_check,
-    plan_glyph,
+    ActionReceipt, Activity, BranchInfo, Message, MountChip, PlanStep, Role, TurnTelemetry,
+    compact_cost, compact_ms, compact_tokens, content_hash, is_passing_branch_check, plan_glyph,
 };
 use crate::state::{
     Attention, ConfirmedSubmitTarget, DrawerTab, Instance, Link, SettingsTab, StageTab, Store,
@@ -423,16 +422,6 @@ fn stage_conversation(store: Store) -> View {
     )
 }
 
-fn normalize_isolation_badge(raw: &str) -> String {
-    match IsolationBacking::parse(raw) {
-        Some(IsolationBacking::Cow) => "Isolated".into(),
-        Some(IsolationBacking::GitWorktree) => "Git worktree".into(),
-        Some(IsolationBacking::Shared) => "Shared".into(),
-        Some(IsolationBacking::ReadOnly) => "RO".into(),
-        None => raw.trim().to_string(),
-    }
-}
-
 const STARTERS: [(&str, &str, &str); 3] = [
     (
         "Map the codebase",
@@ -640,7 +629,6 @@ fn process_receipts(store: Store) -> View {
                         let seed = p.agent_path.clone();
                         let p_status = p.status.clone();
                         let p_status_badge = p.status.clone();
-                        let iso = normalize_isolation_badge(&p.isolation);
                         let active = cur == p.agent_path;
                         let title_text = if p.title.trim().is_empty() {
                             "Process".to_string()
@@ -675,7 +663,6 @@ fn process_receipts(store: Store) -> View {
                                     .child(
                                         body(title_text).font_weight(FontWeight::MEDIUM).truncate(),
                                     )
-                                    .child(tag(iso))
                                     .child(view().flex_1())
                                     .child(status(move || p_status_badge.clone()))
                                     .child(caption(if active { "Viewing" } else { "Open" })),
@@ -2649,7 +2636,7 @@ mod tests {
         inst.snap.telemetry = TurnTelemetry {
             elapsed_ms: Some(1000),
             cost_usd: Some(0.0),
-            isolation: Some(IsolationBacking::Shared),
+            isolation: Some(crate::model::IsolationBacking::Shared),
             ..Default::default()
         };
         assert!(is_empty_live_session(&inst));

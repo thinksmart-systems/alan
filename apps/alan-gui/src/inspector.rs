@@ -1,5 +1,5 @@
 //! Inspector (`320px`, collapsed by default, `⌘I`) with two tabs:
-//! - `Context`: host mounts and staged Mount Chips, isolation policy, Memory Stores and the
+//! - `Context`: host mounts and staged Mount Chips, workspace backing, command isolation, Memory Stores and the
 //!   Cron Inbox.
 //! - `Usage`: session tokens, cost, context window, budget limits and model connections,
 //!   each figure shown once.
@@ -198,13 +198,6 @@ fn isolation_policy_labels(backing: IsolationBacking) -> (&'static str, Option<&
     }
 }
 
-fn active_isolation_policy(store: Store) -> Option<IsolationBacking> {
-    store
-        .focused()
-        .filter(|i| i.snap_current() && i.link == crate::state::Link::Live)
-        .and_then(|i| i.snap.telemetry.isolation)
-}
-
 fn parse_grant_row(raw: &str) -> (String, String) {
     if let Some((ns, access)) = raw.rsplit_once(" · ") {
         let lower = access.trim().to_ascii_lowercase();
@@ -285,6 +278,13 @@ fn mnt_tab(store: Store) -> View {
 }
 
 fn project_mounts_section(store: Store) -> View {
+    let current = move || {
+        store
+            .focused()
+            .filter(|i| i.snap_current() && i.link == crate::state::Link::Live)
+    };
+    let backing = move || current().and_then(|i| i.snap.telemetry.isolation);
+    let command = move || current().and_then(|i| i.snap.command);
     let is_managed = move || store.focused().is_some_and(|i| i.managed);
     let grants = move || store.focused().map(|i| i.snap.grants).unwrap_or_default();
 
@@ -328,45 +328,40 @@ fn project_mounts_section(store: Store) -> View {
                         BtnSize::Xs,
                         move || store.request_unbind(),
                     ))
-                    .child(when(
-                        move || active_isolation_policy(store).is_some(),
-                        move || {
-                            let policy = active_isolation_policy(store)
-                                .unwrap_or(IsolationBacking::ReadOnly);
-                            let (label, subtag) = isolation_policy_labels(policy);
-                            row()
-                                .pt(px(2.0))
-                                .gap(px(6.0))
-                                .child(caption("Policy"))
-                                .child(view().flex_1())
-                                .child(policy_pill(label))
-                                .child(when(
-                                    move || subtag.is_some(),
-                                    move || caption(subtag.unwrap_or_default()),
-                                ))
-                        },
-                    ))
             },
         ))
-        .child(when(
-            move || store.focused_project().is_none() && store.focused().is_some(),
-            move || {
+        .child(each(
+            move || backing().into_iter().collect::<Vec<_>>(),
+            |b| *b,
+            move |item, _| {
+                let (label, subtag) = isolation_policy_labels(item.get());
                 row()
                     .gap(px(6.0))
-                    .child(caption("Isolation"))
+                    .child(caption("Project backing"))
                     .child(view().flex_1())
-                    .child(when(
-                        move || active_isolation_policy(store).is_some(),
-                        move || {
-                            let policy = active_isolation_policy(store)
-                                .unwrap_or(IsolationBacking::ReadOnly);
-                            let (label, subtag) = isolation_policy_labels(policy);
-                            row().gap(px(4.0)).child(policy_pill(label)).child(when(
-                                move || subtag.is_some(),
-                                move || caption(subtag.unwrap_or_default()),
-                            ))
-                        },
-                    ))
+                    .child(policy_pill(label))
+                    .child(caption(subtag.unwrap_or_default()))
+            },
+        ))
+        .child(section("Last completed shell command"))
+        .child(when(
+            move || command().is_none(),
+            || caption("No execution evidence"),
+        ))
+        .child(each(
+            move || {
+                command()
+                    .into_iter()
+                    .flat_map(|c| c.rows())
+                    .collect::<Vec<_>>()
+            },
+            |(label, _)| *label,
+            |item, _| {
+                row()
+                    .gap(px(8.0))
+                    .child(caption(item.get().0))
+                    .child(view().flex_1())
+                    .child(mono_small(move || item.get().1).max_w(px(190.0)))
             },
         ))
         .child(when(

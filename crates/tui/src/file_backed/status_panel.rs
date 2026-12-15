@@ -19,6 +19,7 @@ use crate::history::clean_text;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::file_backed) struct StatusDiagnostics {
     pub loaded: bool,
+    pub command: Option<(String, alan_agent_protocol::CommandIsolation)>,
     pub mnt_entries: Vec<String>,
     pub host_grants: Vec<String>,
     pub fileserver_packages: Vec<String>,
@@ -319,10 +320,21 @@ pub(in crate::file_backed) fn build_rows(app: &FileBackedApp) -> Vec<Line<'stati
         Span::styled(clean_text(&trust), isolation_style),
     ]));
     rows.push(Line::from(vec![
-        Span::styled(format!("  {:<12}", "backend"), label_style),
+        Span::styled(format!("  {:<12}", "Host default"), label_style),
         Span::styled(clean_text(&backend), isolation_style),
     ]));
-    rows.push(kv_row("process", &safe(&app.agent_path), label_style));
+    let owner = app.action_owner();
+    rows.push(kv_row("process", &safe(owner), label_style));
+    rows.push(Line::styled("Last completed shell command", header_style));
+    if let Some((path, command)) = &diag.command
+        && path == owner
+    {
+        for (key, value) in command.rows() {
+            rows.push(kv_row(key, &safe(&value), label_style));
+        }
+    } else {
+        rows.push(Line::styled("  No execution evidence", label_style));
+    }
 
     rows
 }
@@ -341,10 +353,11 @@ pub(in crate::file_backed) fn start(
     tx: &tokio::sync::mpsc::Sender<FileBackedEvent>,
 ) {
     let generation = app.modal.generation;
+    let owner = app.action_owner().to_owned();
     let shell = shell.clone();
     let tx = tx.clone();
     tokio::spawn(async move {
-        let diagnostics = collect_diagnostics(&shell).await;
+        let diagnostics = collect_diagnostics(&shell, &owner).await;
         let _ = tx
             .send(FileBackedEvent::StatusPanelLoaded {
                 generation,
@@ -385,7 +398,17 @@ pub(in crate::file_backed) async fn read_cow_branch_count(shell: &alan_shell::Sh
 
 pub(in crate::file_backed) async fn collect_diagnostics(
     shell: &alan_shell::Shell,
+    owner: &str,
 ) -> StatusDiagnostics {
+    let command = match alan_agent_protocol::CommandIsolation::path_for(owner) {
+        Some(path) => shell
+            .cat(&path)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .map(|report| (owner.to_owned(), report)),
+        None => None,
+    };
     let mut mnt_entries: Vec<String> = shell
         .ls("/mnt")
         .await
@@ -510,6 +533,7 @@ pub(in crate::file_backed) async fn collect_diagnostics(
 
     StatusDiagnostics {
         loaded: true,
+        command,
         mnt_entries,
         host_grants,
         fileserver_packages,

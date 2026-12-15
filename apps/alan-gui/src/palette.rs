@@ -1183,7 +1183,6 @@ mod tests {
                 parent_pid: Some(8),
                 title: "background".into(),
                 status: "running".into(),
-                isolation: String::new(),
             };
             i.snap.processes.push(child.clone());
             other.snap.processes.push(child);

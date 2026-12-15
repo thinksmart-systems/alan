@@ -929,6 +929,8 @@ mod tests {
             (Fid::ROOT, Fid(108), "proc", FileKind::Dir),
             (Fid(108), Fid(109), "8", FileKind::Dir),
             (Fid(109), Fid(110), "status", FileKind::File),
+            (Fid(108), Fid(120), "7", FileKind::Dir),
+            (Fid(120), Fid(121), "isolation", FileKind::File),
             (Fid::ROOT, Fid(111), "mnt", FileKind::Dir),
             (Fid(111), Fid(112), "service-manager", FileKind::Dir),
             (Fid(112), Fid(113), "units", FileKind::Dir),
@@ -1083,25 +1085,20 @@ mod tests {
     async fn missing_child_tape_does_not_disconnect_a_live_sibling() {
         use crate::client::ChildIssue;
         let session = test_session().await;
-        session
-            .shell
-            .write("/mnt/service-manager/units/root-agent/pid", b"7")
+        let sh = &session.shell;
+        sh.write("/mnt/service-manager/units/root-agent/pid", b"7")
             .await
             .unwrap();
-        session
-            .shell
-            .write("/proc/8/status", b"running")
-            .await
-            .unwrap();
+        sh.write("/proc/8/status", b"running").await.unwrap();
+        sh.write("/proc/7/isolation", br#"{"required":"microvm","actual":"apple-microvm","workspace":"disposable CoW","services":[]}"#).await.unwrap();
+        let root = session.snapshot("/agent/7").await.unwrap();
+        assert_eq!(root.command.unwrap().actual, "apple-microvm");
         let child = "/agent/8";
         let snap = session.snapshot(child).await.unwrap();
         assert_eq!(snap.child_issue, Some(ChildIssue::Unavailable));
+        assert!(snap.command.is_none());
         assert!(snap.processes.iter().any(|p| p.pid == 7));
-        session
-            .shell
-            .write("/proc/8/status", b"exited")
-            .await
-            .unwrap();
+        sh.write("/proc/8/status", b"exited").await.unwrap();
         let (tx, mut commands) = mpsc::unbounded_channel();
         let (updates, mut rx) = mpsc::unbounded_channel();
         tx.send(Intent::Submit {

@@ -4,7 +4,7 @@
 
 ## 1. macOS execution and refusal
 - [x] 1.1 Run an offline Rust task in a dedicated Apple microVM with a sanitized CoW workspace at `/workspace`, private scratch, no Host credentials and no direct network.
-- [ ] 1.2 Enforce the required minimum before execution and on recovery. Test missing virtualization and unmet sandbox requirements without native fallback.
+- [x] 1.2 Enforce the required minimum before execution and on recovery. Test missing virtualization and unmet sandbox requirements without native fallback.
 - [ ] 1.3 Verify real guest execution, no network or credential access, unchanged source, teardown on success, failure and cancellation, and explicit Host promotion.
 
 ## 2. Scoped `aP` Socket & Linux Guest FUSE (`alan-guest-mount`)
@@ -14,7 +14,7 @@
 
 ## 3. Workstream integration and visibility
 - [x] 3.1 Connect the scoped socket to the Apple guest and prove authorized `/mnt/metrics` and `/mnt/github` reads, omitted mounts and revocation from inside the VM.
-- [ ] 3.2 Report required and actual isolation, workspace mode and service scope in process status, TUI and the existing Inspector Context.
+- [x] 3.2 Report required and actual isolation, workspace mode and service scope in process status, TUI and the existing Inspector Context.
 - [ ] 3.3 Verify sanitized read-only project dependency snapshots and private writable caches for Cargo, pnpm and pip under System Store.
 
 ## 4. Linux Container Backends (`LibkrunBackend` & `RootlessOciBackend`)

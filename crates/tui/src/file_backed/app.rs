@@ -296,12 +296,12 @@ impl FileBackedApp {
                 generation,
                 diagnostics,
             } => {
-                self.cow_branch_count = diagnostics.cow_branches.len();
-                self.status_diagnostics = diagnostics;
                 if self.modal.active
                     && self.modal.mode == action_modal::ModalMode::Status
                     && generation == self.modal.generation
                 {
+                    self.cow_branch_count = diagnostics.cow_branches.len();
+                    self.status_diagnostics = diagnostics;
                     self.modal.rows = super::status_panel::build_rows(self);
                 }
                 None

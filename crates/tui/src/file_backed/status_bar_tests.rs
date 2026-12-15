@@ -379,6 +379,15 @@ fn ctrl_t_and_ctrl_o_s_open_status_panel_with_sandbox_diagnostics() {
     app.sandbox_backend = Some("seatbelt".into());
     app.status_diagnostics = StatusDiagnostics {
         loaded: true,
+        command: Some((
+            "/agent/1".into(),
+            alan_agent_protocol::CommandIsolation {
+                required: Some(alan_agent_protocol::ExecutionIsolation::Microvm),
+                actual: "apple-microvm".into(),
+                workspace: "disposable CoW".into(),
+                services: vec!["/mnt/github".into()],
+            },
+        )),
         mnt_entries: vec!["branch".into(), "github".into(), "project".into()],
         host_grants: vec!["/mnt/project (read_write, active)".into()],
         fileserver_packages: vec!["github-fileserver -> /mnt/github (active)".into()],
@@ -392,7 +401,7 @@ fn ctrl_t_and_ctrl_o_s_open_status_panel_with_sandbox_diagnostics() {
     assert!(app.modal.active);
     assert_eq!(app.modal.mode, ModalMode::Status);
 
-    let panel_text = render_screen(&app, 100, 38).join("\n");
+    let panel_text = render_screen(&app, 100, 48).join("\n");
     for expected in [
         "Status · /agent/1",
         "[s:Status]",
@@ -412,6 +421,10 @@ fn ctrl_t_and_ctrl_o_s_open_status_panel_with_sandbox_diagnostics() {
         "System 1 (Fast Evaluator)",
         "OS Sandbox & Isolation",
         "seatbelt",
+        "Last completed shell command",
+        "apple-microvm",
+        "disposable CoW",
+        "RO /mnt/github",
     ] {
         assert!(
             panel_text.contains(expected),
@@ -725,7 +738,7 @@ async fn budget_read_and_status_panel_diagnostics_read_live_namespace_files() {
 
     // Collect live Status Panel diagnostics + active CoW branch count.
     assert_eq!(status_panel::read_cow_branch_count(&shell).await, 1);
-    let diag = status_panel::collect_diagnostics(&shell).await;
+    let diag = status_panel::collect_diagnostics(&shell, &owner).await;
     assert!(diag.loaded);
     assert!(
         diag.fileserver_packages
