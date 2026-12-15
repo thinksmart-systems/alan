@@ -10,6 +10,16 @@ pub struct HostProjectMount {
 }
 
 impl HostCommandPlane {
+    /// Apply the operator's exact reviewed CoW handoff on the selected live Host.
+    pub async fn promote_workspace(&self, workspace: String, reviewed_patch: String) -> Result<()> {
+        self.call(LocalRequest::PromoteWorkspace {
+            workspace,
+            reviewed_patch,
+        })
+        .await?;
+        Ok(())
+    }
+
     pub async fn approve_host_mount(
         &self,
         request_id: impl Into<String>,

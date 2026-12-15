@@ -666,35 +666,13 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
             )
             .await?;
         anyhow::ensure!(&handoff == approved, "stale or mismatched handoff");
-        let ws_ref = WorkspaceRef::parse(&allocation.workspace_ref)?;
-        let provenance = build_single_line_provenance(
-            Some(&approved.workstream_name),
-            approved.rollout_ref.as_deref(),
-            Some(&approved.why),
-            "Isolated M8.3 CoW workstream delta",
-        )
-        .map_err(anyhow::Error::msg)?;
-
-        let manager = self.manager.clone();
-        let expected = handoff
+        let expected = approved
             .patch_evidence_ref
             .as_deref()
-            .and_then(|uri| uri.strip_prefix("evidence://patches/"))
-            .ok_or_else(|| anyhow::anyhow!("missing delivery reference"))?
-            .to_owned();
-        let (mount, pid) = self.require_host_and_pid()?;
-        let source = handoff.source_grant_id.clone();
-        let sync_res = tokio::task::spawn_blocking(move || {
-            manager.sync_authorized(&ws_ref, &provenance, &expected, || {
-                anyhow::ensure!(
-                    mount.process_can_write_grant(pid, &source),
-                    "source grant is not writable"
-                );
-                Ok(())
-            })
-        })
-        .await?;
-
+            .ok_or_else(|| anyhow::anyhow!("missing delivery reference"))?;
+        let sync_res = self
+            .promote_workspace(&allocation.workspace_ref, expected)
+            .await;
         match sync_res {
             Ok(_) => {
                 handoff.sync_status = WorkspaceSyncStatus::SyncedBack;

@@ -33,6 +33,12 @@ The first Apple path exports only a child's explicitly delegated `/mnt/metrics` 
 
 To qualify the scoped path, build `alan-guest-mount` for `aarch64-unknown-linux-musl`, then set `ALAN_GUEST_MOUNT` to the absolute path of that trusted binary **when compiling the Host**. The Host embeds it. A scoped run without the embedded entrypoint is refused. Run the ignored `apple_guest_runs_alan_ap_tests_offline_in_a_private_clone` test both with and without that build input. The independent `guest_mount` hardware test takes the same binary via `ALAN_TEST_GUEST_MOUNT` at test time.
 
+## Explicit promotion
+
+Use a Workstream with `write_mode: "cow_workspace"` and a delegated writable project. A command may print a candidate text file on stdout. Review it and use the existing `edit_file` on the Workstream clone to stage the intended edit. Neither stdout nor the disposable guest tree is executable Host input. Completion prepares the usual Workstream handoff.
+
+For native review, inspect the patch and its referenced delivery manifest (including all paths and modes) under the System Store rollout directory's `cow-evidence/`. With `ALAN_INSTANCE_RUNTIME_DIR` selecting that live Host, use `alan host mount promote <workspace_ref> --reviewed-patch <patch_evidence_ref>` only after approving the complete change. The reference is the exact `evidence://patches/…` URI. The Host resolves it against the current prepared handoff, never a caller-provided file path. A failed or interrupted operation requires inspection before another decision.
+
 ## Per-Project Dependency Cache Volumes
 
 Use only optional sanitized read-only dependencies scoped by project, toolchain and trust. Writable caches are private per run. Never mount home directories, credential stores or shared writable caches. Exclude secrets from workspace inputs. Revoke sockets and handles on cancellation, failure and teardown. Review output diffs separately through the Host.

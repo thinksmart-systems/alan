@@ -1,6 +1,47 @@
 use super::*;
 
 impl CowWorkspaceIsolationAdapter {
+    /// Both the native operator and the typed Workstream port use the same
+    /// frozen change and the live source grant. Never resolve a caller's path.
+    pub(crate) async fn promote_workspace(
+        &self,
+        workspace: &str,
+        reviewed_patch: &str,
+    ) -> Result<(), CowWorkspaceError> {
+        let id = WorkspaceRef::parse(workspace)?;
+        let prepared = self
+            .manager
+            .prepared_handoff(&id)
+            .ok_or(CowWorkspaceError::NoChangesToExport)?;
+        if reviewed_patch.strip_prefix("evidence://patches/") != Some(&prepared.patch_file_name) {
+            return Err(CowWorkspaceError::InvalidInput(
+                "stale or mismatched handoff".into(),
+            ));
+        }
+        let source = self
+            .source_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(workspace)
+            .cloned()
+            .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace.into()))?;
+        let (mount, pid) = self.require_host_and_pid()?;
+        let manager = self.manager.clone();
+        tokio::task::spawn_blocking(move || {
+            manager
+                .sync_authorized(&id, &prepared.provenance, &prepared.patch_file_name, || {
+                    anyhow::ensure!(
+                        mount.process_can_write_grant(pid, &source),
+                        "source grant is not writable"
+                    );
+                    Ok(())
+                })
+                .map(|_| ())
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+
     pub(super) async fn describe_handoff(
         &self,
         allocation: &IsolatedWorkspaceAllocation,
@@ -23,7 +64,9 @@ impl CowWorkspaceIsolationAdapter {
         let provenance_clone = provenance.clone();
         let (diff, patch_evidence_ref) = tokio::task::spawn_blocking(move || {
             let evidence = if reuse {
-                manager.prepared_handoff(&ws_ref_clone)
+                manager
+                    .prepared_handoff(&ws_ref_clone)
+                    .filter(|e| e.provenance == provenance_clone)
             } else {
                 manager.deliver(&ws_ref_clone, &provenance_clone, None, false)?
             };

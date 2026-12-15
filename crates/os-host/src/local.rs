@@ -46,6 +46,10 @@ enum LocalRequest {
         host_path: PathBuf,
     },
     MountProject(project_mount::ProjectMountRequest),
+    PromoteWorkspace {
+        workspace: String,
+        reviewed_patch: String,
+    },
     CancelHostMount {
         request_id: String,
     },
@@ -360,6 +364,10 @@ impl AlanOsHost {
                     let cow_runtime = self.cow_runtime.clone();
                     connections.spawn(async move {
                         let (mut read, mut write) = stream.into_split();
+                        let completion = |result: Result<()>| LocalResponse {
+                            operation_id: None, boot_id, grant: None, host_path: None,
+                            error: result.err().map(|error| error.to_string()),
+                        };
                         match read_local_request(&mut read).await? {
                             LocalRequest::Attach => {
                                 let (entry_id, _, namespace) = local_entry
@@ -414,51 +422,24 @@ impl AlanOsHost {
                                 }
                                 write_local_response(&mut write, response).await
                             }
+                            LocalRequest::PromoteWorkspace { workspace, reviewed_patch } => {
+                                let result = match cow_runtime {
+                                    Some(runtime) => runtime.isolation_adapter()
+                                        .promote_workspace(&workspace, &reviewed_patch)
+                                        .await.map_err(anyhow::Error::from),
+                                    None => Err(anyhow::anyhow!("CoW workspace unavailable")),
+                                };
+                                write_local_response(&mut write, completion(result)).await
+                            }
                             LocalRequest::CancelHostMount { request_id } => {
-                                let result = host_mount.cancel_request(
-                                    &request_id,
-                                    "cancelled by native user",
-                                    "local-user",
-                                );
-                                write_local_response(
-                                    &mut write,
-                                    LocalResponse {
-                                        operation_id: None,
-                                        boot_id,
-                                        grant: None,
-                                        host_path: None,
-                                        error: result.err().map(|error| error.to_string()),
-                                    },
-                                )
-                                .await
+                                let result = host_mount.cancel_request(&request_id, "cancelled by native user", "local-user");
+                                write_local_response(&mut write, completion(result)).await
                             }
                             LocalRequest::RevokeHostMount { grant_id } => {
-                                let result = host_mount.revoke(&grant_id, "local-user");
-                                write_local_response(
-                                    &mut write,
-                                    LocalResponse {
-                                        operation_id: None,
-                                        boot_id,
-                                        grant: None,
-                                        host_path: None,
-                                        error: result.err().map(|error| error.to_string()),
-                                    },
-                                )
-                                .await
+                                write_local_response(&mut write, completion(host_mount.revoke(&grant_id, "local-user"))).await
                             }
                             LocalRequest::ReloadConnections => {
-                                let result = connection.reload_connections().await;
-                                write_local_response(
-                                    &mut write,
-                                    LocalResponse {
-                                        operation_id: None,
-                                        boot_id,
-                                        grant: None,
-                                        host_path: None,
-                                        error: result.err().map(|error| error.to_string()),
-                                    },
-                                )
-                                .await
+                                write_local_response(&mut write, completion(connection.reload_connections().await)).await
                             }
                         }
                     });
