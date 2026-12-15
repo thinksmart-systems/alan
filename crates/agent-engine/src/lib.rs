@@ -41,9 +41,9 @@ pub use alan_agent_protocol::{
     AgentExecutableRequest, AgentExecutableResult, AgentExecutableStatus, ContentPart,
     HistoryCoverage, InputIntent, InputMode, MEMORY_STORE_DESCRIPTOR as MEMORY_STORE_FD,
     NewAgentRequest, Op, OwnerWorkControl, OwnerWorkRequest, PromoteAgentRequest,
-    ResumeWorkRequest, SpawnHandle, SpawnHostMount, SpawnMountAccess, SpawnSpec, SpawnTarget,
-    Submission, UiActivitySnapshot, UiActivityState, UiEvent, UiNoticeKind, UiNoticeSnapshot,
-    UiQueueSnapshot, UserInputRecord, YieldKind,
+    ResumeWorkRequest, SpawnHandle, SpawnHostMount, SpawnMountAccess, SpawnTarget, Submission,
+    UiActivitySnapshot, UiActivityState, UiEvent, UiNoticeKind, UiNoticeSnapshot, UiQueueSnapshot,
+    UserInputRecord, YieldKind,
 };
 #[cfg(feature = "mock")]
 pub use alan_llm::MockLlmProvider;
