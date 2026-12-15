@@ -9,8 +9,8 @@
 
 ## 2. Scoped `aP` Socket & Linux Guest FUSE (`alan-guest-mount`)
 - [ ] 2.1 Implement per-workstream capability-scoped `aP` Unix socket export bound to the child's narrowed `Namespace`.
-- [ ] 2.2 Implement minimal static Linux `alan-guest-mount` binary mounting `/run/alan/ap.sock` via Linux `/dev/fuse` into container `/mnt/*` and `/agent/self`.
-- [ ] 2.3 Add contract tests verifying `read_only` / `read_write` / `NotFound` enforcement across the `aP` socket boundary.
+- [x] 2.2 Implement minimal static Linux `alan-guest-mount` binary mounting `/run/alan/ap.sock` via Linux `/dev/fuse` into container `/mnt/*` and `/agent/self`.
+- [x] 2.3 Add contract tests verifying `read_only` / `read_write` / `NotFound` enforcement across the `aP` socket boundary.
 
 ## 3. Workstream integration and visibility
 - [ ] 3.1 Connect the scoped socket to the Apple guest and prove authorized `/mnt/metrics` and `/mnt/github` reads, omitted mounts and revocation from inside the VM.

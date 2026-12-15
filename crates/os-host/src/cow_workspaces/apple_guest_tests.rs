@@ -3,11 +3,12 @@
 use super::*;
 use crate::SystemStorePaths;
 use alan_agent_engine::{
-    Config,
+    Config, SpawnHostMount, SpawnMountAccess,
     tools::{Tool, ToolContext, ToolExecutionAuthority, ToolExecutionBinding},
 };
 use alan_ap::InProcessTransport;
-use alan_kernel::{LiveNamespace, MountFs, Namespace};
+use alan_kernel::{Access, LiveNamespace, MountFs, Namespace};
+use alan_service_manager::githubfs::{GithubFs, MemoryGithubBackend};
 use alan_tools::BashTool;
 use serde_json::json;
 
@@ -45,11 +46,23 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
     let service = HostMountService::new(Arc::new(crate::host_mounts::NativeHostMountExportAdapter));
     let pid = Pid(42);
     let ns = LiveNamespace::new(Namespace::new());
-    service.register_process(pid, ns.clone());
-    let request = service.request_project_mount(pid, HostMountAccess::ReadOnly)?;
+    let parent = Pid(41);
+    service.register_process(parent, LiveNamespace::new(Namespace::new()));
+    let request = service.request_project_mount(parent, HostMountAccess::ReadOnly)?;
     let grant =
         crate::host_mounts::approve_host_mount(&service, &request, &source, "test", "user")?;
-    let port = CowWorkspaceIsolationAdapter::with_host_mount_and_pid(manager, service.clone(), pid);
+    service.register_child_process(
+        parent,
+        pid,
+        ns.clone(),
+        &[SpawnHostMount {
+            grant: grant.id.clone(),
+            target: grant.namespace_path.clone().into(),
+            access: SpawnMountAccess::ReadOnly,
+        }],
+    )?;
+    let port =
+        CowWorkspaceIsolationAdapter::with_host_mount_and_pid(manager, service.clone(), parent);
     let binding = ToolExecutionBinding::awaiting_host_projection(
         grant.namespace_path.into(),
         tmp.path().join("scratch"),
@@ -124,6 +137,65 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
     }
     drop(pending);
     wait(false, "").await?;
+    ns.mount(
+        "/mnt/github",
+        InProcessTransport::new(Arc::new(GithubFs::new(
+            Arc::new(MemoryGithubBackend::new()),
+        ))),
+        Access::ReadWrite,
+    );
+    ns.mount(
+        "/mnt/metrics",
+        InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::with_read_only_file(
+            "summary.json",
+            r#"{"workstream":42}"#,
+        ))),
+        Access::ReadOnly,
+    );
+    service.bind_guest_services(pid, &["/mnt/github".into(), "/mnt/metrics".into()])?;
+    if cfg!(embedded_guest_mount) {
+        let mut pending = check(
+            r#"
+            set -e
+            test "$(cat /agent/self/pid)" = 42
+            test "$(ls /mnt)" = "$(printf 'github\nmetrics')"
+            grep -q workstream /mnt/metrics/summary.json
+            grep -q watched_repos /mnt/github/status
+            test ! -e /mnt/github/events
+            test ! -e /mnt/llm && test ! -e /agent/root && test ! -e /run/alan/ap.sock || exit 7
+            if (echo sync >>/mnt/github/ctl); then exit 8; fi
+            exec 3</mnt/github/status
+            touch check-revocation
+            while ! test -e revoked; do sleep 0.1; done
+            if cat <&3; then exit 9; fi
+            echo revoked
+        "#,
+        );
+        tokio::select! {
+            result = &mut pending => panic!("exited before service revocation: {result:?}"),
+            started = wait(true, "tree/check-revocation") => started?,
+        }
+        ns.unmount("/mnt/github");
+        for entry in fs::read_dir(&instance)? {
+            let tree = entry?.path().join("tree");
+            if tree.join("check-revocation").exists() {
+                fs::write(tree.join("revoked"), b"ok")?;
+            }
+        }
+        let result = pending.await?;
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["stdout"], "revoked\n", "{result}");
+        assert!(check("touch native").await.is_err());
+    } else {
+        assert!(
+            check("touch native")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("ALAN_GUEST_MOUNT")
+        );
+    }
+    assert!(!has_tree(""));
     service.revoke(&grant.id, "test")?;
     assert!(check("touch native").await.is_err());
     assert!(!source.join("native").exists());

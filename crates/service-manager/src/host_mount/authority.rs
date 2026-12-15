@@ -40,7 +40,7 @@ impl HostMountService {
         let namespace = state
             .processes
             .get(&pid)
-            .cloned()
+            .map(|(ns, _)| ns.clone())
             .with_context(|| format!("unknown Process {pid:?}"))?;
         ensure!(
             !state.grants.contains_key(&id) && !state.requests.contains_key(&id),

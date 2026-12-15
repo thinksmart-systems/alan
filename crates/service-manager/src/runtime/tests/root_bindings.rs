@@ -546,7 +546,7 @@ async fn child_workstream_mount_allowlist_enforces_least_privilege_end_to_end() 
                 "role": "worker",
                 "task": "probe-child-mounts-ro",
                 "read_only": true,
-                "allowed_mounts": ["/mnt/github"]
+                "allowed_mounts": ["/mnt/github", "/mnt/metrics"]
             }),
             Some(false),
             None,
@@ -657,6 +657,32 @@ async fn child_workstream_mount_allowlist_enforces_least_privilege_end_to_end() 
         );
 
         let child_ns = manager.host_mount.process_namespace(child_pid).unwrap();
+        let guest = manager.host_mount.guest_namespace(child_pid).unwrap();
+        assert_eq!(guest.is_some(), expect_github_rw.is_some());
+        assert!(
+            manager
+                .host_mount
+                .guest_namespace(root_pid)
+                .unwrap()
+                .is_none()
+        );
+        if let Some(ns) = guest {
+            let guest_shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(Arc::new(
+                alan_kernel::MountFs::new(ns),
+            )));
+            guest_shell.cat("/mnt/github/status").await.unwrap();
+            assert_eq!(
+                guest_shell.write("/mnt/github/ctl", b"denied").await,
+                Err(ErrorCode::NoAccess)
+            );
+            assert_eq!(
+                guest_shell.cat("/mnt/metrics/summary.json").await.is_ok(),
+                expect_github_rw == Some(false)
+            );
+            for hidden in ["/mnt/gdrive/status", "/mnt/llm", "/agent/root", "/proc"] {
+                assert_eq!(guest_shell.cat(hidden).await, Err(ErrorCode::NotFound));
+            }
+        }
         let child_shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(Arc::new(
             alan_kernel::MountFs::from_live_namespace(child_ns),
         )));
