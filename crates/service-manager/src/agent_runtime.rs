@@ -317,7 +317,10 @@ impl AgentRuntimeService {
             {
                 continue;
             }
-            ensure!(remaining.remove(path.as_str()), "child mount not allowed");
+            ensure!(
+                remaining.remove(path.as_str()),
+                "service outside its allowlist"
+            );
             ensure!(
                 !policy.read_only || ro,
                 "read-only child got writable mount"
