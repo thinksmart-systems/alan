@@ -81,21 +81,51 @@ where
         emit,
     )
     .await;
-    if matches!(result, Ok(ToolOrchestratorOutcome::PauseTurn)) {
-        explicit_command::retain_pending_tool_batch(state, std::slice::from_ref(&call));
-        state.machine.set_turn_activity(TurnActivityState::Paused);
-        return Ok(true);
+    match result {
+        Ok(ToolOrchestratorOutcome::PauseTurn) => {
+            explicit_command::retain_pending_tool_batch(state, std::slice::from_ref(&call));
+            state.machine.set_turn_activity(TurnActivityState::Paused);
+            return Ok(true);
+        }
+        Err(error) if error.is::<crate::agent_machine::task_budget::Exhausted>() => {
+            let paused = crate::runtime::task_budget::pause_tool_batch(
+                state,
+                error
+                    .downcast_ref::<crate::agent_machine::task_budget::Exhausted>()
+                    .expect("typed exhaustion"),
+                std::slice::from_ref(&call),
+                false,
+                emit,
+            )
+            .await?;
+            if paused {
+                state.machine.set_turn_activity(TurnActivityState::Paused);
+            } else {
+                inbox.discard(&call.id);
+                state.machine.set_turn_activity(TurnActivityState::Idle);
+                if state.machine.tool_payload_by_call_id(&call.id).is_none() {
+                    state.machine.add_tool_message(
+                        &call.id,
+                        &call.name,
+                        json!({"success":false,"status":"unconfirmed"}),
+                    );
+                }
+            }
+            return Ok(true);
+        }
+        other => {
+            inbox.discard(&call.id);
+            state.machine.set_turn_activity(TurnActivityState::Idle);
+            if state.machine.tool_payload_by_call_id(&call.id).is_none() {
+                state.machine.add_tool_message(
+                    &call.id,
+                    &call.name,
+                    json!({"success":false,"status":"unconfirmed"}),
+                );
+            }
+            other?;
+        }
     }
-    inbox.discard(&call.id);
-    state.machine.set_turn_activity(TurnActivityState::Idle);
-    if state.machine.tool_payload_by_call_id(&call.id).is_none() {
-        state.machine.add_tool_message(
-            &call.id,
-            &call.name,
-            json!({"success":false,"status":"unconfirmed"}),
-        );
-    }
-    result?;
     crate::runtime::ui_surfaces::turn_completed(&files, false).await?;
     emit(Event::TurnCompleted { summary: None }).await;
     Ok(true)
