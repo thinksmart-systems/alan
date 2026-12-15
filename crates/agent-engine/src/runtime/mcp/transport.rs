@@ -106,7 +106,8 @@ pub fn validate_safe_http_headers(headers: &BTreeMap<String, String>, label: &st
         let lower = name.trim().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "authorization"
+            "mcp-session-id"
+                | "authorization"
                 | "proxy-authorization"
                 | "cookie"
                 | "set-cookie"

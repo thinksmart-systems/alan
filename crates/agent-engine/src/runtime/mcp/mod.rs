@@ -10,7 +10,9 @@ mod tool_adapter;
 mod transport;
 
 pub use client::McpClient;
-pub use protocol::{McpRemoteToolDefinition, McpServerCapabilities, McpToolCallOutput};
+pub use protocol::{
+    McpRemoteToolDefinition, McpResource, McpResourceBody, McpServerCapabilities, McpToolCallOutput,
+};
 pub use tool_adapter::{McpProjectedTool, McpServerSession, canonical_mcp_tool_name};
 pub use transport::{
     McpHttpTransportConfig, McpServerConfig, McpStdioTransportConfig, McpTransportKind,

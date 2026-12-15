@@ -167,7 +167,7 @@ impl AgentRuntimeService {
         template.task_budget_binding = Default::default();
         let source = namespace_with_package_references(
             system_namespace.snapshot(),
-            &template.launch_context,
+            &mut template.launch_context,
         )?;
         let namespace = project_boot_unit_namespace(&source.snapshot(), unit)?;
         let live_namespace = LiveNamespace::new(namespace);

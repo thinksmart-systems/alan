@@ -62,6 +62,9 @@ pub enum QAction {
         /// Authorize outbound network inside OS confinement (requires manifest `allow_network = true`).
         #[arg(long = "allow-network")]
         allow_network: bool,
+        /// Project MCP discovery files on demand instead of registering direct tools.
+        #[arg(long,conflicts_with_all=["skills_only","allow_network","access"])]
+        mcp2fs: bool,
         /// Attach read-only Skills / Companion Skills only without enabling runtime execution.
         #[arg(long = "skills-only")]
         skills_only: bool,
@@ -184,10 +187,21 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
             package_id,
             access,
             allow_network,
+            mcp2fs,
             skills_only,
         } => {
             validate_package_id(&package_id)?;
             let record = service.resolve(&package_id)?;
+            if mcp2fs {
+                ensure!(
+                    !skills_only && !allow_network && access.is_none(),
+                    "unexpected mcp2fs options"
+                );
+                service.bind_for_root(&package_id, RootBindingMode::Mcp2fs, None)?;
+                return Ok(format!(
+                    "enabled `{package_id}` in `mcp2fs` mode on next launch\n"
+                ));
+            }
             if skills_only {
                 ensure!(
                     access.is_none() && !allow_network,
@@ -371,26 +385,8 @@ fn comma_skill_ids(record: &PackageRecord) -> String {
         .join(", ")
 }
 
-fn format_root_binding_label(binding: Option<&RootPackageBinding>) -> String {
-    match binding {
-        None => "catalog".to_string(),
-        Some(b) if b.mode == RootBindingMode::SkillsOnly => "skills".to_string(),
-        Some(b) => match b.fileserver.as_ref() {
-            Some(fs) => {
-                let access = match fs.access {
-                    FileserverMountAccess::ReadOnly => "ro",
-                    FileserverMountAccess::ReadWrite => "rw",
-                };
-                if fs.allow_network {
-                    format!("active({access},net)")
-                } else {
-                    format!("active({access})")
-                }
-            }
-            None => "active".to_string(),
-        },
-    }
-}
+mod binding;
+use binding::format_root_binding_label;
 
 fn emit_inactive_runtime_hint(note: &mut String, package_id: &str, record: &PackageRecord) {
     use std::fmt::Write;
@@ -682,6 +678,7 @@ mod tests {
                 package_id: package_id.to_string(),
                 access,
                 allow_network,
+                mcp2fs: false,
                 skills_only: false,
             },
         )

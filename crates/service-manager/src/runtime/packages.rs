@@ -4,13 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use alan_agent_engine::TrustPosture;
-use alan_agent_engine::runtime::mcp::{
-    McpHttpTransportConfig, McpServerConfig, McpServerSession, McpStdioTransportConfig,
-    McpTransportKind,
-};
+use alan_agent_engine::runtime::mcp::McpServerSession;
 use alan_agent_engine::runtime::tool_packages::{
     PackagedTool, ToolExecutionHints, ToolPackageManifest,
 };
@@ -26,9 +22,9 @@ use crate::fileserver_service::{FileserverLaunchGrant, FileserverManager};
 use crate::local_entry::LocalEntryService;
 use crate::process_launch::ProcessLaunchContext;
 use crate::{
-    FileserverMountAccess, McpPackageExport, McpTransportSpec, PackageExportKind, PackageKind,
-    PackageReferenceLease, PackageService, PackageSnapshot, PackageSnapshotEntry, RootBindingMode,
-    RootPackageBinding, ToolPackageExport,
+    FileserverMountAccess, McpPackageExport, PackageExportKind, PackageKind, PackageReferenceLease,
+    PackageService, PackageSnapshot, PackageSnapshotEntry, RootBindingMode, RootPackageBinding,
+    ToolPackageExport,
 };
 
 const GITHUB_FILESERVER_PACKAGE_ID: &str = "github-fileserver";
@@ -104,8 +100,12 @@ pub(crate) fn seed_preinstalled_packages(package_service: &Arc<PackageService>) 
 
 pub(crate) fn namespace_with_package_references(
     mut base: Namespace,
-    launch_context: &ProcessLaunchContext,
+    launch_context: &mut ProcessLaunchContext,
 ) -> Result<LiveNamespace> {
+    for (path, bridge) in &mut launch_context.mcp_mounts {
+        ensure!(base.union_at(path).is_empty(), "MCP namespace occupied");
+        bridge.mount(&mut base, path)?;
+    }
     for reference in &launch_context.package_references {
         base.mount(
             &reference.namespace_path,
@@ -222,34 +222,7 @@ pub(crate) async fn project_package_reference_async(
     for mcp_export in &acquired.mcp_exports {
         let scratch = crate::temporary_store::TemporaryStore::new("mcp-discovery")?;
         let scratch_dir = scratch.path().to_path_buf();
-        let transport = match &mcp_export.transport {
-            McpTransportSpec::Stdio {
-                command,
-                args,
-                env,
-                allow_network,
-            } => McpTransportKind::Stdio(McpStdioTransportConfig {
-                executable: acquired.lease.content_file_path(command)?,
-                args: args.clone(),
-                env: env.clone(),
-                cwd: scratch_dir.clone(),
-                scratch_dir: scratch_dir.clone(),
-                allow_network: *allow_network,
-            }),
-            McpTransportSpec::StreamableHttp { url, headers } => {
-                McpTransportKind::StreamableHttp(McpHttpTransportConfig {
-                    url: url.clone(),
-                    headers: headers.clone(),
-                })
-            }
-        };
-        let server_config = McpServerConfig {
-            server_id: mcp_export.server_id.clone(),
-            description: mcp_export.description.clone(),
-            transport,
-            capability: mcp_export.capability,
-            timeout: Duration::from_secs(mcp_export.timeout_secs.max(1) as u64),
-        };
+        let server_config = crate::mcpfs::server_config(&acquired.lease, mcp_export, &scratch_dir)?;
         let discovery_sandbox = Sandbox::from_spec(SandboxSpec::seed(scratch_dir));
         let session = Arc::new(McpServerSession::new(server_config));
         let discovered = session
@@ -617,6 +590,13 @@ async fn apply_single_root_binding(
 ) -> Result<()> {
     let record = package_service.resolve(&binding.package_id)?;
     match binding.mode {
+        RootBindingMode::Mcp2fs => crate::mcpfs::binding::stage(
+            package_service,
+            binding,
+            &system_namespace.snapshot(),
+            local_entry,
+            launch_context,
+        ),
         RootBindingMode::SkillsOnly => {
             if !record.exports.is_empty() {
                 project_package_skills_only(package_service, launch_context, &binding.package_id)?;

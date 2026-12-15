@@ -25,6 +25,8 @@ const MAX_ROOT_BINDINGS_BYTES: u64 = 1024 * 1024;
 pub enum RootBindingMode {
     /// Mount `/lib/pkg/<id>` read-only and project Skills / Companion Skills without launching runtimes or `/bin` tools.
     SkillsOnly,
+    /// Discover this MCP package through scoped files without projecting any tools into the prompt.
+    Mcp2fs,
     /// Project Skills and enable runtime capabilities (packaged Tools, MCP servers, or confined FileServers).
     Active,
 }
@@ -34,6 +36,7 @@ impl RootBindingMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SkillsOnly => "skills_only",
+            Self::Mcp2fs => "mcp2fs",
             Self::Active => "active",
         }
     }
@@ -226,6 +229,12 @@ fn validate_binding_options(
     fileserver: Option<&RootFileserverActivation>,
 ) -> Result<()> {
     match (mode, record.export_kind) {
+        (RootBindingMode::Mcp2fs, kind) => {
+            ensure!(
+                kind == PackageExportKind::Mcp && fileserver.is_none(),
+                "mcp2fs requires an MCP package without fileserver options"
+            );
+        }
         (RootBindingMode::SkillsOnly, _) => {
             ensure!(
                 fileserver.is_none(),
