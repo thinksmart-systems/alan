@@ -76,7 +76,7 @@ impl RuntimeSubmissionQueues {
             && self
                 .environment
                 .as_ref()
-                .is_some_and(|env| env.mcp_inbox.contains(&input.id));
+                .is_some_and(|env| env.mcp_inbox().contains(&input.id));
         if is_direct_command(input) || is_mcp_file {
             return Ok(());
         }
@@ -245,7 +245,7 @@ impl RuntimeSubmissionQueues {
             return Ok(());
         };
         let is_mcp_file = crate::runtime::mcp::inbox::is_submission(input)
-            && environment.mcp_inbox.contains(&input.id);
+            && environment.mcp_inbox().contains(&input.id);
         if is_direct_command(input) || is_mcp_file {
             // Also ignore legacy captured bindings: deterministic calls must not inherit generation authority.
             *environment
