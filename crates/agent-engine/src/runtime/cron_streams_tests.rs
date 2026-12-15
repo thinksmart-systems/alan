@@ -21,6 +21,42 @@ fn test_spec(project_key: &str) -> CronStreamExecutionSpec {
 }
 
 #[tokio::test]
+async fn cron_stream_refuses_isolated_resumes_before_mutating_the_record() {
+    use crate::ExecutionIsolation::{Microvm, Sandbox};
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("projects");
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let binding = bind_project_dir(&root, &repo, Some("repo-rw".into())).unwrap();
+    let spec = test_spec(&binding.project_key);
+    for minimum in [Sandbox, Microvm] {
+        let mut record = WorkstreamRecord::new(
+            &spec.stream_name,
+            "triage",
+            WorkstreamPersistence::Persistent,
+        );
+        record.state = WorkstreamState::Idle;
+        record.isolation = Some(minimum);
+        record.last_checkpoint_ref = Some("original.jsonl".into());
+        let saved = upsert_workstream(&root, &spec.project_key, record).unwrap();
+        let err = prepare_stateful_cron_stream_run(&root, &spec, "run", "log", || {
+            panic!("must refuse before grant revalidation")
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot enforce the isolation minimum")
+        );
+        assert_eq!(
+            load_workstream_record(&root, &spec.project_key, &spec.stream_name).unwrap(),
+            Some(saved)
+        );
+    }
+}
+
+#[tokio::test]
 async fn cron_stream_defers_cleanly_on_interactive_lease_lock_contention_and_logs_inbox() {
     let temp = TempDir::new().unwrap();
     let projects_root = temp.path().join("projects");

@@ -46,6 +46,7 @@ The Host SHALL verify the effective isolation minimum before launch and on resta
 #### Scenario: A weaker request cannot downgrade a Workstream
 - **WHEN** the Host launch context, parent Workstream, persistent record or explicit command asks for `sandbox` or `microvm`
 - **THEN** use the strongest minimum, recheck the actual backend at command dispatch and preserve a Workstream minimum across resume
+- **AND** a scheduled resume refuses a restricted Workstream before changing its record or checkpoint if the scheduler cannot enforce that minimum
 - **AND** a path guard or Host-account execution cannot satisfy `sandbox`
 - **AND** a package-supplied child Agent or independent build contender requires `microvm` for command execution. Refuse unsupported binaries before native launch.
 
