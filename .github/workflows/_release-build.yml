@@ -573,8 +573,9 @@ jobs:
               "x86_64-unknown-linux-gnu",
               "aarch64-unknown-linux-gnu",
           )
+          target_pat = "|".join(re.escape(t) for t in targets)
           asset_re = re.compile(
-              r"^(?:alan-(.+)-(" + "|".join(re.escape(t) for t in targets) + r")\.tar\.gz|Alan-(.+)-(" + "|".join(re.escape(t) for t in targets) + r")\.zip)(?:\.sha256)?$"
+              rf"^(?:(?:alan-host|alan)-(.+)-({target_pat})\.tar\.gz|Alan-(.+)-({target_pat})\.zip)(?:\.sha256)?$"
           )
 
           def semver_key(ver: str):
