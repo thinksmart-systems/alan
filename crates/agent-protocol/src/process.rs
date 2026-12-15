@@ -91,6 +91,11 @@ pub struct AgentExecutableRequest {
     /// to Root's foreground process lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub async_workstream_lease: Option<String>,
+    /// Optional workstream display name for telemetry (`workstreams/<name>.json`),
+    /// independent of whether the child runs in the foreground or background.
+    /// Confers no grant and cannot select another Process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream_name: Option<String>,
 }
 
 /// Terminal state emitted by `/bin/alan-agent` through `/proc/<pid>/io/output`.
@@ -321,6 +326,7 @@ mod tests {
             recovery_rollout: None,
             inherited_resume: false,
             async_workstream_lease: None,
+            workstream_name: None,
         };
         let encoded = serde_json::to_string(&request).unwrap();
         assert!(
@@ -350,6 +356,7 @@ mod tests {
             recovery_rollout: None,
             inherited_resume: true,
             async_workstream_lease: None,
+            workstream_name: None,
         };
 
         let encoded = serde_json::to_vec(&request).unwrap();

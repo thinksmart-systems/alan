@@ -713,6 +713,11 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
         &connection_service.role_bindings(),
     );
     let local_entry = local_entry.context("Local Entry Boot Unit did not start")?;
+    local_entry.mount_service(
+        crate::metrics::PATH,
+        agent_runtime.metrics.client(),
+        alan_kernel::Access::ReadOnly,
+    );
     if !ephemeral_rollout
         && !process.ephemeral_context
         && let Some(context) = &process.project_startup_context

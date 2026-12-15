@@ -265,8 +265,11 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                         };
                         match lease {
                             Ok(lease) => {
-                                let child_runtime =
-                                    runtime.child_launch_runtime_with_lease(&spec, lease);
+                                let child_runtime = runtime.child_launch_runtime_with_lease(
+                                    &spec,
+                                    lease,
+                                    request.stream_name.clone(),
+                                );
                                 let resume = if matches!(guard, LaunchGuard::Normal) {
                                     crate::agent_machine::pending_resume::resume_target_for(
                                         &runtime.machine.pending_delegated_resumes,

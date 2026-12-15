@@ -22,12 +22,17 @@ fn rust_item_body<'a>(source: &'a str, marker: &str) -> &'a str {
 #[test]
 fn agent_runtime_service_owns_the_alan_agent_process_image() {
     let service = include_str!("../src/agent_runtime.rs");
+    let child_template = include_str!("../src/agent_runtime/child_template.rs");
+    assert!(
+        child_template.contains("fn child_template"),
+        "Agent Runtime Service is missing Process-image ownership marker `fn child_template`"
+    );
     for marker in [
         "const AGENT_EXECUTABLE: &str = \"/bin/alan-agent\"",
         "async fn launch_root",
         "async fn run_agent_process",
         "fn prepare_launch",
-        "fn child_template",
+        "child_template(",
         "AgentFs::new()",
         "bind_process(",
         "set_root_process(",

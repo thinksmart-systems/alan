@@ -132,13 +132,14 @@ impl<'a> DelegatedSkillRuntime<'a> {
     }
 
     pub(in crate::runtime) fn child_launch_runtime(&self, spec: &SpawnSpec) -> ChildLaunchRuntime {
-        self.child_launch_runtime_with_lease(spec, None)
+        self.child_launch_runtime_with_lease(spec, None, None)
     }
 
     pub(in crate::runtime) fn child_launch_runtime_with_lease(
         &self,
         spec: &SpawnSpec,
         async_workstream_lease: Option<String>,
+        workstream_name: Option<String>,
     ) -> ChildLaunchRuntime {
         let (plan_explanation, plan_items) = match self.machine.plan_snapshot() {
             Some(snapshot) => (snapshot.explanation.as_deref(), snapshot.items.as_slice()),
@@ -160,6 +161,7 @@ impl<'a> DelegatedSkillRuntime<'a> {
             task_context,
         )
         .with_async_workstream_lease(async_workstream_lease)
+        .with_workstream_name(workstream_name)
     }
 }
 

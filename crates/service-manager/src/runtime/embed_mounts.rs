@@ -12,6 +12,7 @@ pub(crate) const RESERVED_MNT_ROOTS: &[&str] = &[
     "host-mount",
     "llm",
     "mem",
+    "metrics",
     "package",
     "route",
     "service-manager",
@@ -30,9 +31,8 @@ fn reserved_mnt_root(path: &str) -> Option<&'static str> {
         .find(|reserved| *reserved == segment)
 }
 
-/// Extract caller-supplied `/mnt/<name>` mounts while rejecting any reserved
-/// Alan OS mount root (`connections`, `host-mount`, `llm`, `mem`, `package`,
-/// `route`, `service-manager`, or `/mnt` itself).
+/// Extract caller mounts and reject `/mnt` itself and all subtrees named
+/// in [`RESERVED_MNT_ROOTS`].
 pub(crate) fn caller_mnt_mounts(namespace: &Namespace) -> Result<Vec<(String, Access)>> {
     let mut mounts = Vec::new();
     for (path, access) in namespace.describe() {
@@ -122,6 +122,8 @@ mod tests {
             "/mnt/package",
             "/mnt/route",
             "/mnt/service-manager",
+            "/mnt/metrics",
+            "/mnt/metrics/events",
             "/mnt/work",
             "/mnt/work/catalog",
             "/mnt/llm/nested",

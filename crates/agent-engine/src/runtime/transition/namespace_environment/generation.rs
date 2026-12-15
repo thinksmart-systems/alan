@@ -329,7 +329,11 @@ impl NamespaceAgentFiles {
         let bytes = serde_json::to_vec(snapshot).context("serialize budget snapshot")?;
         NamespaceClient::new(self.root.clone())
             .write_document(&format!("{}/machine/ui/budget", self.agent_path), &bytes)
-            .await
+            .await?;
+        self.observe(crate::runtime::metrics::Observation::Budget(
+            snapshot.clone(),
+        ));
+        Ok(())
     }
 
     /// Replace `machine/ui/system1`; AgentFS announces the change as `ui:system1`.

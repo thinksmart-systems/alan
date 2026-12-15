@@ -19,6 +19,7 @@ mod host_mount;
 mod local_entry;
 pub mod manpages;
 pub mod mcpfs;
+mod metrics;
 mod package;
 mod process_launch;
 mod process_runner;

@@ -289,6 +289,21 @@ type = "stdio"
             ),
         ),
         (
+            "reserved-metrics-id",
+            fs_snapshot_with_manifest(
+                "reserved",
+                r#"
+kind = "fileserver"
+[fileserver]
+id = "metrics"
+entrypoint = "bin/fs"
+[fileserver.transport]
+type = "stdio"
+"#,
+                vec![("bin/fs", b"#!/bin/sh\n", true)],
+            ),
+        ),
+        (
             "reserved-service-id",
             fs_snapshot_with_manifest(
                 "reserved",

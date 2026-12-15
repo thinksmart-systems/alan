@@ -30,19 +30,14 @@ const DEFAULT_TIMEOUT_SECS: usize = 30;
 const MIN_FILESERVER_MESSAGE_BYTES: usize = 1024;
 const MAX_FILESERVER_MESSAGE_BYTES: usize = alan_ap::MAX_WIRE_FRAME_BYTES;
 const MAX_ARGS_COUNT: usize = 64;
+// These additional package IDs are reserved even without a /mnt root.
 const RESERVED_FILESERVER_IDS: &[&str] = &[
-    "service-manager",
-    "route",
-    "llm",
     "agent-runtime",
     "connection",
-    "connections",
-    "package",
     "packages",
-    "host-mount",
     "host-mounts",
     "local-entry",
-    "mem",
+    "mcp",
 ];
 const FIRST_PARTY_PROVIDER_IDS: &[&str] = &[
     "openai_responses",
@@ -708,7 +703,8 @@ fn validate_fileserver_export(
 ) -> Result<FileserverPackageExport> {
     validate_canonical_identifier(&raw.id, "fileserver service")?;
     ensure!(
-        !RESERVED_FILESERVER_IDS.contains(&raw.id.as_str()),
+        !RESERVED_FILESERVER_IDS.contains(&raw.id.as_str())
+            && !crate::runtime::embed_mounts::RESERVED_MNT_ROOTS.contains(&raw.id.as_str()),
         "fileserver service id `{}` collides with a reserved system service",
         raw.id
     );

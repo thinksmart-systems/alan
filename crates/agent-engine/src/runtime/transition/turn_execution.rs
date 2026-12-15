@@ -607,6 +607,10 @@ where
         };
         live.check()?;
 
+        agent_files.observe(crate::runtime::metrics::Observation::generation(
+            response.usage.as_ref(),
+            u64::from(state.runtime_config.context_window_tokens),
+        ));
         if let Some(usage) = response.usage {
             info!(
                 prompt_tokens = usage.prompt_tokens,

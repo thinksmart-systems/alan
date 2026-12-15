@@ -111,6 +111,12 @@ fn format_doctor_lines(app: &FileBackedApp) -> Vec<Line<'static>> {
         row("catalog", catalog_value),
         row("trust", format!("{trust} · sandbox {sandbox}")),
         row("context", context_usage),
+        row(
+            "metrics",
+            app.metrics_summary
+                .clone()
+                .unwrap_or_else(|| "unavailable".to_string()),
+        ),
         row("activity", activity_queue),
         Line::styled(
             "  Tip: run `alan doctor` in your shell for full store, binary, and credential diagnostics.",

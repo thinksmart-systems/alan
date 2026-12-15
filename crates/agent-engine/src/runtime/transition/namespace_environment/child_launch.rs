@@ -28,6 +28,7 @@ impl NamespaceChildLaunch {
                 control_offset: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 submission_response_schemas: Default::default(),
                 submission_reasoning_efforts: Default::default(),
+                metrics: None,
                 action_recorder: None,
             },
             super::NamespaceProcessFiles {
