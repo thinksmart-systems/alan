@@ -193,6 +193,11 @@ EOF
 expect_fail "architecture dependency ratchet expansion" "Rust dependency allowance expanded: alan-kernel -> alan-llm" \
     bash "$arch_ratchet/scripts/check-rust-architecture.sh"
 
+arch_guest="$(make_arch_case guest)"
+printf 'alan-ap|\nalan-guest-mount|alan-ap alan-kernel\nalan-kernel|alan-ap\nalan-llm|\n' > "$arch_guest/scripts/rust-dependency-baseline.txt"
+expect_fail "guest helper may only depend on aP" "Rust dependency allowance expanded: alan-guest-mount -> alan-kernel" \
+    bash "$arch_guest/scripts/check-rust-architecture.sh"
+
 arch_mismatch="$(make_arch_case mismatch)"
 cat >> "$arch_mismatch/crates/kernel/Cargo.toml" <<'EOF'
 alan-llm = { path = "../llm" }

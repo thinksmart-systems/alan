@@ -3,7 +3,7 @@
 > Apply the [entry conditions](proposal.md) before starting these tasks.
 
 ## 1. macOS execution and refusal
-- [ ] 1.1 Run an offline Rust task in a dedicated Apple microVM with a sanitized CoW workspace at `/workspace`, private scratch, no Host credentials and no direct network.
+- [x] 1.1 Run an offline Rust task in a dedicated Apple microVM with a sanitized CoW workspace at `/workspace`, private scratch, no Host credentials and no direct network.
 - [ ] 1.2 Enforce the required minimum before execution and on recovery. Test missing virtualization and unmet sandbox requirements without native fallback.
 - [ ] 1.3 Verify real guest execution, no network or credential access, unchanged source, teardown on success, failure and cancellation, and explicit Host promotion.
 

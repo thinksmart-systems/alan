@@ -1,0 +1,372 @@
+//! Two FUSE views over one private aP connection. The Host owns all access
+//! decisions. The guest never receives a login socket or a project mount.
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::process::{Command, ExitCode};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+use alan_ap::{
+    ErrorCode, Fid, FileKind, OpenMode, Request as Op, Response, Stat, WireTransportClient,
+};
+use anyhow::Context;
+use fuser::*;
+use rustix::thread;
+use tokio::io::BufReader;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::runtime::Runtime;
+
+const SOCKET: &str = "/run/alan/ap.sock";
+const CHUNK: u32 = 64 * 1024;
+
+struct View {
+    paths: Mutex<Vec<Vec<String>>>,
+    // The kernel reports flush errors to close(2) but ignores release errors.
+    // Remember written handles until release so each document commits only once.
+    pending: Mutex<HashMap<Fid, bool>>,
+    runtime: Arc<Runtime>,
+    wire: Arc<Mutex<WireTransportClient<BufReader<OwnedReadHalf>, OwnedWriteHalf>>>,
+}
+
+pub(super) fn run() -> anyhow::Result<ExitCode> {
+    let command = std::env::args_os()
+        .nth(1)
+        .context("missing guest command")?;
+    std::fs::create_dir_all("/run/alan")?;
+    let listener = std::os::unix::net::UnixListener::bind(SOCKET)?;
+    let (socket, _) = listener.accept()?;
+    drop(listener);
+    std::fs::remove_file(SOCKET)?;
+    socket.set_nonblocking(true)?;
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?,
+    );
+    let (reader, writer) = {
+        let _entered = runtime.enter();
+        tokio::net::UnixStream::from_std(socket)?.into_split()
+    };
+    let wire = Arc::new(Mutex::new(WireTransportClient::new(
+        BufReader::new(reader),
+        writer,
+    )));
+    let mut mounts = Vec::new();
+    for path in ["/mnt", "/agent/self"] {
+        let view = View {
+            paths: Mutex::new(vec![path[1..].split('/').map(str::to_owned).collect()]),
+            pending: Mutex::default(),
+            runtime: runtime.clone(),
+            wire: wire.clone(),
+        };
+        anyhow::ensure!(
+            matches!(view.path(INodeNo::ROOT).and_then(|p| view.attr(p)), Ok(a) if a.kind == FileType::Directory),
+            "missing scoped directory {path}"
+        );
+        std::fs::create_dir_all(path)?;
+        mounts.push(Session::new(view, path, &Config::default())?);
+    }
+    // Mount before spawning any thread. Both FUSE workers and the workload
+    // must inherit the same empty capability sets, including after exec.
+    thread::set_no_new_privs(true)?;
+    for (_, cap) in thread::CapabilitySet::all().iter_names() {
+        if thread::capability_is_in_bounding_set(cap)? {
+            thread::remove_capability_from_bounding_set(cap)?;
+        }
+    }
+    let empty = thread::CapabilitySet::empty();
+    thread::set_capabilities(
+        None,
+        thread::CapabilitySets {
+            effective: empty,
+            permitted: empty,
+            inheritable: empty,
+        },
+    )?;
+    let _sessions = mounts
+        .into_iter()
+        .map(Session::spawn)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let status = Command::new("/bin/sh").arg("-c").arg(command).status()?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+impl View {
+    fn call(&self, op: Op) -> Result<Response, Errno> {
+        let mut wire = self.wire.lock().map_err(|_| Errno::EIO)?;
+        self.runtime
+            .block_on(wire.call(op))
+            .map_err(|error| match error {
+                ErrorCode::NotFound => Errno::ENOENT,
+                ErrorCode::NoAccess => Errno::EACCES,
+                ErrorCode::NotDirectory => Errno::ENOTDIR,
+                ErrorCode::IsDirectory => Errno::EISDIR,
+                ErrorCode::BadRequest => Errno::EINVAL,
+                _ => Errno::EIO,
+            })
+    }
+
+    fn path(&self, ino: INodeNo) -> Result<Vec<String>, Errno> {
+        let index = ino.0.checked_sub(1).ok_or(Errno::ENOENT)?;
+        self.paths
+            .lock()
+            .map_err(|_| Errno::EIO)?
+            .get(index as usize)
+            .cloned()
+            .ok_or(Errno::ENOENT)
+    }
+
+    fn walk(&self, names: Vec<String>) -> Result<Fid, Errno> {
+        let fid = Fid::fresh();
+        let response = self.call(Op::Walk {
+            fid: Fid::ROOT,
+            newfid: fid,
+            names,
+        })?;
+        if !matches!(response,Response::Walk{qid} if matches!(qid.kind,FileKind::Dir|FileKind::File))
+        {
+            self.call(Op::Clunk { fid })?;
+            return Err(Errno::ENOENT);
+        }
+        Ok(fid)
+    }
+
+    fn attr(&self, path: Vec<String>) -> Result<FileAttr, Errno> {
+        let fid = self.walk(path.clone())?;
+        let response = self.call(Op::Stat { fid });
+        self.call(Op::Clunk { fid })?;
+        let Response::Stat {
+            stat:
+                Stat {
+                    qid,
+                    length,
+                    writable,
+                    ..
+                },
+        } = response?
+        else {
+            return Err(Errno::EIO);
+        };
+        let (kind, perm) = match qid.kind {
+            FileKind::Dir => (FileType::Directory, 0o500),
+            FileKind::File => (FileType::RegularFile, if writable { 0o600 } else { 0o400 }),
+            FileKind::Stream | FileKind::Clone => return Err(Errno::ENOENT),
+        };
+        // Remember only names the Host confirmed. Negative lookups allocate no inode.
+        let ino = {
+            let mut paths = self.paths.lock().map_err(|_| Errno::EIO)?;
+            if let Some(i) = paths.iter().position(|p| p == &path) {
+                INodeNo(1 + i as u64)
+            } else {
+                if paths.len() >= 65536 {
+                    return Err(Errno::ENOSPC);
+                }
+                paths.push(path);
+                INodeNo(paths.len() as u64)
+            }
+        };
+        Ok(FileAttr {
+            ino,
+            kind,
+            perm,
+            size: length,
+            blocks: length.div_ceil(512),
+            atime: UNIX_EPOCH,
+            mtime: UNIX_EPOCH,
+            ctime: UNIX_EPOCH,
+            crtime: UNIX_EPOCH,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            flags: 0,
+            blksize: 4096,
+        })
+    }
+
+    fn child(&self, parent: INodeNo, name: &str) -> Result<FileAttr, Errno> {
+        if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
+            return Err(Errno::ENOENT);
+        }
+        let mut path = self.path(parent)?;
+        path.push(name.to_owned());
+        self.attr(path)
+    }
+
+    fn open_fid(&self, ino: INodeNo, mode: OpenMode) -> Result<Fid, Errno> {
+        let fid = self.walk(self.path(ino)?)?;
+        if let Err(e) = self.call(Op::Open { fid, mode }) {
+            let _ = self.call(Op::Clunk { fid });
+            return Err(e);
+        }
+        Ok(fid)
+    }
+}
+
+impl Filesystem for View {
+    fn init(&mut self, _: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
+        config
+            .set_max_write(CHUNK)
+            .map_err(|_| std::io::Error::other("guest write size unavailable"))?;
+        Ok(())
+    }
+    fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        match name
+            .to_str()
+            .ok_or(Errno::ENOENT)
+            .and_then(|n| self.child(parent, n))
+        {
+            Ok(attr) => reply.entry(&Duration::ZERO, &attr, Generation(0)),
+            Err(e) => reply.error(e),
+        }
+    }
+    fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        match self.path(ino).and_then(|p| self.attr(p)) {
+            Ok(attr) => reply.attr(&Duration::ZERO, &attr),
+            Err(e) => reply.error(e),
+        }
+    }
+    fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
+        let mode = match flags.acc_mode() {
+            OpenAccMode::O_RDONLY => OpenMode::Read,
+            OpenAccMode::O_WRONLY => OpenMode::Write,
+            OpenAccMode::O_RDWR => OpenMode::ReadWrite,
+        };
+        match self.open_fid(ino, mode) {
+            Ok(fid) => reply.opened(FileHandle(fid.0), FopenFlags::FOPEN_DIRECT_IO),
+            Err(e) => reply.error(e),
+        }
+    }
+    fn read(
+        &self,
+        _: &Request,
+        _: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        match self.call(Op::Read {
+            fid: Fid(fh.0),
+            offset,
+            count: size.min(CHUNK),
+        }) {
+            Ok(Response::Read { data }) => reply.data(&data),
+            Err(e) => reply.error(e),
+            _ => reply.error(Errno::EIO),
+        }
+    }
+    fn write(
+        &self,
+        _: &Request,
+        _: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        _: WriteFlags,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        match self.call(Op::Write {
+            fid: Fid(fh.0),
+            offset,
+            data: data.to_vec(),
+        }) {
+            Ok(Response::Write { count }) => {
+                self.pending
+                    .lock()
+                    .expect("guest write handles")
+                    .insert(Fid(fh.0), true);
+                reply.written(count)
+            }
+            Err(e) => reply.error(e),
+            _ => reply.error(Errno::EIO),
+        }
+    }
+    fn flush(&self, _: &Request, _: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
+        let fid = Fid(fh.0);
+        let commit = self
+            .pending
+            .lock()
+            .expect("guest write handles")
+            .get_mut(&fid)
+            .is_some_and(std::mem::take);
+        if commit && let Err(error) = self.call(Op::Clunk { fid }) {
+            return reply.error(error);
+        }
+        reply.ok();
+    }
+    fn release(
+        &self,
+        _: &Request,
+        _: INodeNo,
+        fh: FileHandle,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        _: bool,
+        reply: ReplyEmpty,
+    ) {
+        let fid = Fid(fh.0);
+        if self
+            .pending
+            .lock()
+            .expect("guest write handles")
+            .remove(&fid)
+            == Some(false)
+        {
+            return reply.ok();
+        }
+        match self.call(Op::Clunk { fid }) {
+            Ok(_) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+    fn readdir(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
+        let entries = (|| {
+            let fid = self.open_fid(ino, OpenMode::Read)?;
+            let response = self.call(Op::Read {
+                fid,
+                offset: 0,
+                count: CHUNK,
+            });
+            self.call(Op::Clunk { fid })?;
+            let Response::Read { data } = response? else {
+                return Err(Errno::EIO);
+            };
+            if data.len() >= CHUNK as usize {
+                return Err(Errno::EOVERFLOW);
+            }
+            for (i, name) in std::str::from_utf8(&data)
+                .map_err(|_| Errno::EIO)?
+                .lines()
+                .enumerate()
+                .skip(offset as usize)
+            {
+                match self.child(ino, name) {
+                    Ok(a) => {
+                        if reply.add(a.ino, 1 + i as u64, a.kind, name) {
+                            break;
+                        }
+                    }
+                    Err(Errno::ENOENT) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })();
+        match entries {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+}
