@@ -103,6 +103,7 @@ RS
             exec 5>&-
             while ! test -e /mnt/rw/revoked; do sleep 0.1; done
             if cat <&3; then exit 12; fi
+            printf final >>/mnt/rw/note
         "#,
         ])
         .kill_on_drop(true);
@@ -147,6 +148,7 @@ RS
             .await;
         anyhow::bail!("guest mount probe failed: {result:?}");
     }
+    assert_eq!(fs::read(tmp.path().join("mnt/rw/note"))?, b"modified+final");
     root.clunk_all().await;
     assert_eq!(fs::read(tmp.path().join("mnt/ro/note"))?, b"original");
     Ok(())

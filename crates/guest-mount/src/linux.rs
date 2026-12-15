@@ -2,7 +2,7 @@
 //! decisions. The guest never receives a login socket or a project mount.
 use std::ffi::OsStr;
 use std::process::{Command, ExitCode};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use alan_ap::{
@@ -21,6 +21,7 @@ const CHUNK: u32 = 64 * 1024;
 struct View {
     paths: Mutex<Vec<Vec<String>>>,
     runtime: Arc<Runtime>,
+    writers: Arc<(Mutex<usize>, Condvar)>,
     wire: Arc<Mutex<WireTransportClient<BufReader<OwnedReadHalf>, OwnedWriteHalf>>>,
 }
 
@@ -47,11 +48,13 @@ pub(super) fn run() -> anyhow::Result<ExitCode> {
         BufReader::new(reader),
         writer,
     )));
+    let writers = Arc::new((Mutex::new(0), Condvar::new()));
     let mut mounts = Vec::new();
     for path in ["/mnt", "/agent/self"] {
         let view = View {
             paths: Mutex::new(vec![path[1..].split('/').map(str::to_owned).collect()]),
             runtime: runtime.clone(),
+            writers: writers.clone(),
             wire: wire.clone(),
         };
         anyhow::ensure!(
@@ -83,6 +86,12 @@ pub(super) fn run() -> anyhow::Result<ExitCode> {
         .map(Session::spawn)
         .collect::<std::io::Result<Vec<_>>>()?;
     let status = Command::new("/bin/sh").arg("-c").arg(command).status()?;
+    // Linux can deliver the final release after the shell exits. Keep both
+    // mounts alive until the Host acknowledges all writable clunks.
+    let (count, drained) = &*writers;
+    let _guard = drained
+        .wait_while(count.lock().expect("guest writers"), |n| *n != 0)
+        .expect("guest writers");
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
@@ -229,7 +238,12 @@ impl Filesystem for View {
             OpenAccMode::O_WRONLY | OpenAccMode::O_RDWR => OpenMode::ReadWrite,
         };
         match self.open_fid(ino, mode) {
-            Ok(fid) => reply.opened(FileHandle(fid.0), FopenFlags::FOPEN_DIRECT_IO),
+            Ok(fid) => {
+                if mode != OpenMode::Read {
+                    *self.writers.0.lock().expect("guest writers") += 1;
+                }
+                reply.opened(FileHandle(fid.0), FopenFlags::FOPEN_DIRECT_IO)
+            }
             Err(e) => reply.error(e),
         }
     }
@@ -287,16 +301,22 @@ impl Filesystem for View {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        match self.call(Op::Clunk { fid: Fid(fh.0) }) {
-            Ok(_) => reply.ok(),
-            Err(e) => {
-                // Linux ignores release errors. Surface a failed commit to the
-                // Host through the guest exit status instead of reporting success.
-                reply.error(e);
-                if flags.acc_mode() != OpenAccMode::O_RDONLY {
-                    std::process::exit(1);
-                }
+        let result = self.call(Op::Clunk { fid: Fid(fh.0) });
+        if flags.acc_mode() != OpenAccMode::O_RDONLY {
+            // Linux ignores release errors. Fail the workload on a lost commit.
+            if result.is_err() {
+                std::process::exit(1);
             }
+            let (count, drained) = &*self.writers;
+            let mut n = count.lock().expect("guest writers");
+            *n -= 1;
+            if *n == 0 {
+                drained.notify_one();
+            }
+        }
+        match result {
+            Ok(_) => reply.ok(),
+            Err(e) => reply.error(e),
         }
     }
     fn readdir(
