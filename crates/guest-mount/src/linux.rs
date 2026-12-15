@@ -29,9 +29,8 @@ struct View {
 }
 
 pub(super) fn run() -> anyhow::Result<ExitCode> {
-    let command = std::env::args_os()
-        .nth(1)
-        .context("missing guest command")?;
+    let mut args = std::env::args_os().skip(1);
+    let command = args.next().context("missing guest command")?;
     std::fs::create_dir_all("/run/alan")?;
     let listener = std::os::unix::net::UnixListener::bind(SOCKET)?;
     let (socket, _) = listener.accept()?;
@@ -88,7 +87,11 @@ pub(super) fn run() -> anyhow::Result<ExitCode> {
         .into_iter()
         .map(Session::spawn)
         .collect::<std::io::Result<Vec<_>>>()?;
-    let status = Command::new("/bin/sh").arg("-c").arg(command).status()?;
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .args(args)
+        .status()?;
     // Linux can deliver the final release after the shell exits. Keep both
     // mounts alive until the Host acknowledges all writable clunks.
     let (active, drained) = &*writers;

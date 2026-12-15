@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 mod authority;
 mod delegation;
 mod file_server;
+mod guest;
 
 use delegation::{ensure_no_ambient_child_projections, resolve_child_delegations};
 use file_server::{HostMountEventStreams, HostMountFs};
@@ -211,7 +212,8 @@ pub(super) struct HostMountRequestSnapshot {
 struct State {
     requests: BTreeMap<String, RequestState>,
     grants: BTreeMap<String, Grant>,
-    processes: BTreeMap<Pid, LiveNamespace>,
+    // An eligible Workstream pins the generation of its checked service bindings.
+    processes: BTreeMap<Pid, (LiveNamespace, Option<u32>)>,
     audit: Vec<AuditRecord>,
     next_id: u64,
 }
@@ -260,7 +262,7 @@ impl HostMountService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .processes
-            .insert(pid, namespace);
+            .insert(pid, (namespace, None));
     }
 
     #[cfg(test)]
@@ -270,7 +272,7 @@ impl HostMountService {
             .unwrap_or_else(|e| e.into_inner())
             .processes
             .get(&pid)
-            .cloned()
+            .map(|(ns, _)| ns.clone())
     }
 
     /// Register a child Process and project only handles explicitly delegated by its parent.
@@ -289,7 +291,7 @@ impl HostMountService {
         ensure_no_ambient_child_projections(&state, parent_pid, &namespace.snapshot())?;
         let delegated = resolve_child_delegations(&state, parent_pid, requested)?;
 
-        state.processes.insert(pid, namespace.clone());
+        state.processes.insert(pid, (namespace.clone(), None));
         for projection in delegated {
             namespace.replace_mount(
                 &projection.target,
@@ -531,7 +533,7 @@ impl HostMountService {
         let namespace = state
             .processes
             .get(&pid)
-            .cloned()
+            .map(|(ns, _)| ns.clone())
             .with_context(|| format!("unknown Process {pid:?}"))?;
         let (namespace_path, access, export) = {
             let grant = state

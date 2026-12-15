@@ -2,7 +2,19 @@
 //! cleanup outlive the caller if its Tool Process gets cancelled.
 use super::*;
 use alan_agent_engine::tools::ExecResult;
+use alan_ap::{
+    ErrorCode, InProcessTransport, read_tagged_request_frame, write_tagged_response_frame,
+};
+use alan_kernel::MountFs;
 use anyhow::ensure;
+use std::os::unix::fs::PermissionsExt;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::UnixStream;
+
+#[cfg(embedded_guest_mount)]
+const HELPER: &[u8] = include_bytes!(env!("ALAN_GUEST_MOUNT"));
+#[cfg(not(embedded_guest_mount))]
+const HELPER: &[u8] = &[];
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -16,10 +28,19 @@ impl CowWorkspaceManager {
     pub(super) async fn check_in_microvm(
         &self,
         owner: Pid,
+        service: Arc<HostMountService>,
+        grant: String,
         command: String,
         files: Vec<(PathBuf, Vec<u8>)>,
         timeout: Duration,
     ) -> anyhow::Result<ExecResult> {
+        let guest = service
+            .guest_namespace(owner)?
+            .map(|ns| Arc::new(MountFs::new(ns)));
+        ensure!(
+            guest.is_none() || !HELPER.is_empty(),
+            "scoped microVM requires a Host built with ALAN_GUEST_MOUNT"
+        );
         let manager = self.clone();
         let (input, cli) = tokio::task::spawn_blocking(move || {
             let cli = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -93,26 +114,47 @@ impl CowWorkspaceManager {
                     "microVM requires Apple container with cached image {IMAGE}"
                 );
                 ensure!(!tx.is_closed(), "guest cancelled");
-                let created = apple()
+                let mut create = apple();
+                create
                     .args(["create", "--name", &name, "--network", "none", "--no-dns"])
-                    .args([
-                        "--cap-drop",
-                        "ALL",
-                        "--cpus",
-                        "1",
-                        "--memory",
-                        "768M",
-                        "--volume",
-                    ])
+                    .args(["--cpus", "1", "--memory", "768M", "--volume"])
                     .arg(format!("{tree}:/workspace"))
+                    .args(["--workdir", "/workspace"]);
+                // Publish only the guest listener. The private Host directory
+                // survives until deletion, and contains no login attachment.
+                let bridge;
+                let socket = if guest.is_some() {
+                    bridge = tempfile::tempdir_in("/private/tmp")?;
+                    fs::set_permissions(bridge.path(), fs::Permissions::from_mode(0o700))?;
+                    let bin = bridge.path().join("bin");
+                    fs::create_dir(&bin)?;
+                    let helper = bin.join("mount");
+                    fs::write(&helper, HELPER)?;
+                    fs::set_permissions(&helper, fs::Permissions::from_mode(0o555))?;
+                    let socket = bridge.path().join("ap");
+                    create
+                        .args(["--cap-add", "CAP_SYS_ADMIN", "--mount"])
+                        .arg(format!(
+                            "type=bind,source={},target=/opt/alan,readonly",
+                            bin.display()
+                        ))
+                        .arg("--publish-socket")
+                        .arg(format!("{}:/run/alan/ap.sock", socket.display()))
+                        .args(["--entrypoint", "/opt/alan/mount", IMAGE]);
+                    Some(socket)
+                } else {
+                    create.args(["--cap-drop", "ALL", "--entrypoint", "/bin/sh", IMAGE, "-c"]);
+                    None
+                };
+                let authorized = || {
+                    service.process_holds_grant(owner, &grant)
+                        && (guest.is_none() || service.guest_services_live(owner))
+                };
+                ensure!(authorized(), "guest authority revoked");
+                let created = create
                     .args([
-                        "--workdir",
-                        "/workspace",
-                        "--entrypoint",
-                        "/bin/sh",
-                        IMAGE,
-                        "-ec",
-                        r#"test "$(uname -s)" = Linux
+                        r#"set -e
+                           test "$(uname -s)" = Linux
                            test "$(ls /sys/class/net)" = lo
                            grep -q '^CapEff:[[:space:]]*0*$' /proc/self/status
                            printf 'alan-ready\n'
@@ -123,7 +165,43 @@ impl CowWorkspaceManager {
                     .output()
                     .await?;
                 ensure!(created.status.success(), "Apple VM creation failed");
+                let broker = async {
+                    if let (Some(socket), Some(root)) = (&socket, &guest) {
+                        // The Apple proxy may accept before the Linux listener
+                        // is ready. Admit just the first peer to send a frame.
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let Ok(stream) = UnixStream::connect(socket).await else {
+                                continue;
+                            };
+                            let (read, mut write) = stream.into_split();
+                            let mut read = BufReader::new(read);
+                            if !matches!(read.fill_buf().await,Ok(b) if !b.is_empty()) {
+                                continue;
+                            }
+                            let tree = InProcessTransport::new(root.clone());
+                            while let Some((tag, request)) =
+                                read_tagged_request_frame(&mut read).await?
+                            {
+                                let response = if authorized() {
+                                    let result = tree.call(request).await;
+                                    if authorized() {
+                                        result
+                                    } else {
+                                        Err(ErrorCode::NoAccess)
+                                    }
+                                } else {
+                                    Err(ErrorCode::NoAccess)
+                                };
+                                write_tagged_response_frame(&mut write, tag, &response).await?;
+                            }
+                            break;
+                        }
+                    }
+                    std::future::pending::<Result<ExecResult>>().await
+                };
                 let run = async {
+                    ensure!(authorized(), "guest authority revoked");
                     let mut child = apple()
                         .args(["start", "--attach", &name])
                         .stdout(Stdio::piped())
@@ -159,7 +237,11 @@ impl CowWorkspaceManager {
                     () = tx.closed() => Err(anyhow::anyhow!("guest cancelled")),
                     () = tokio::time::sleep(timeout) => Err(anyhow::anyhow!("guest timed out")),
                     result = run => result,
+                    error = broker => error,
                 };
+                if let Some(root) = &guest {
+                    root.clunk_all().await;
+                }
                 let deleted = apple().args(["delete", "--force", &name]).output().await?;
                 if !deleted.status.success() {
                     tracing::error!(%name, "Apple VM cleanup failed");

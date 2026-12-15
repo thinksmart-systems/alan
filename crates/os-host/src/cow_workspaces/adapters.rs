@@ -564,7 +564,14 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
             "microVM source grant is no longer active"
         );
         self.manager
-            .check_in_microvm(Pid(owner), command, files, timeout)
+            .check_in_microvm(
+                Pid(owner),
+                service.clone(),
+                grant.to_owned(),
+                command,
+                files,
+                timeout,
+            )
             .await
     }
 

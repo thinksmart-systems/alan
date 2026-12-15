@@ -473,6 +473,10 @@ impl AgentRuntimeService {
             ))),
             Access::ReadWrite,
         );
+        if let Some(request) = &launch.request {
+            self.host_mount
+                .bind_guest_services(pid, &request.spawn.runtime_overrides.allowed_mounts)?;
+        }
         let root = InProcessTransport::new(Arc::new(alan_kernel::MountFs::from_live_namespace(
             launch.namespace.clone(),
         )));

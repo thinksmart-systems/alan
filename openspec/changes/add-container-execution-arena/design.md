@@ -25,9 +25,13 @@ The Host owns preparation, execution and teardown. Report the effective isolatio
 ## `aP over vsock` + `alan-guest-mount`
 
 1. Before starting the arena, `AlanOsHost` binds service access to that workstream's narrowed `Namespace` (enforcing Phase 6 mount allowlists and `AgentActorView` write boundaries).
-2. **macOS (`AppleContainerBackend`)**: launch with networking disabled and only the scoped workspace and optional vetted cache. The Apple CLI publishes a guest listener to the Host. Test the guest helper listening at `/run/alan/ap.sock` and the Host connecting to the private published socket. The guest sends aP requests over the connected stream and the Host serves the scoped tree. Verify this direction before enabling services. Never publish the Host login socket.
+2. **macOS (`AppleContainerBackend`)**: launch with networking disabled and only the scoped workspace and optional vetted cache. The Apple CLI publishes a guest listener to the Host. The guest helper listens at `/run/alan/ap.sock` and the Host connects to the private published socket. The guest sends aP requests over the connected stream and the Host serves the scoped tree. Never publish the Host login socket.
 3. **Linux (`LibkrunBackend` / `RootlessOciBackend`)**: exposes `<scoped_ap.sock>` over `AF_VSOCK` or rootless bind-mount at `/run/alan/ap.sock` with `--network none`.
 4. **Guest FUSE (`alan-guest-mount`)**: runs inside Linux. Project only authorized `/mnt/*` services and the scoped `/agent/self` view. The macOS Host does not require macFUSE. The Linux-only helper depends on `alan-ap` alone among Alan crates. It accepts a single connection before running the workload, mounts the two views, drops capabilities and sets no-new-privileges. Refuse the workload if setup fails. Limit the initial POSIX projection to directories and regular files. Never open a clone or stream as a side effect of listing files.
+
+The first Apple path exports only a child's explicitly delegated `/mnt/metrics` and `/mnt/github`, narrowed to read-only, and `/agent/self/pid`. The Host checks the source grant and the child's pinned namespace generation on each request. A mount change invalidates the attachment, including open files. Start a fresh Workstream to change scope. Root commands and children without these grants keep the socket-free offline path.
+
+To qualify the scoped path, build `alan-guest-mount` for `aarch64-unknown-linux-musl`, then set `ALAN_GUEST_MOUNT` to the absolute path of that trusted binary **when compiling the Host**. The Host embeds it. A scoped run without the embedded entrypoint is refused. Run the ignored `apple_guest_runs_alan_ap_tests_offline_in_a_private_clone` test both with and without that build input. The independent `guest_mount` hardware test takes the same binary via `ALAN_TEST_GUEST_MOUNT` at test time.
 
 ## Per-Project Dependency Cache Volumes
 
