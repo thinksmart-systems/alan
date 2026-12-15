@@ -128,6 +128,10 @@ async fn mcp_file_approval_is_process_local_single_use_and_revalidates() {
             .await;
             if choice == "revoke" {
                 assert!(resumed.unwrap_err().to_string().contains("revoked"));
+                assert!(
+                    state.machine.tool_payload_by_call_id(&input.id).is_some(),
+                    "failed approval replay must close the assistant tool call on the Tape"
+                );
             } else {
                 resumed.unwrap();
             }

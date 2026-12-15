@@ -242,6 +242,23 @@ async fn record_missing_command_action(
 ) -> Result<()> {
     if mcp_file::is_call(tool_call) {
         state.environment.mcp_inbox.discard(&tool_call.id);
+        if state
+            .machine
+            .tool_payload_by_call_id(&tool_call.id)
+            .is_none()
+        {
+            let message = emitted_error
+                .unwrap_or("MCP file call did not produce a correlated result")
+                .to_string();
+            state.machine.add_tool_message(
+                &tool_call.id,
+                &tool_call.name,
+                serde_json::json!({
+                    "success": false,
+                    "error": message,
+                }),
+            );
+        }
         return Ok(());
     }
     let payload = state.machine.tool_payload_by_call_id(&tool_call.id);
