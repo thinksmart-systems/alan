@@ -363,7 +363,7 @@ where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
-    if tool_call.name != "bash" {
+    if tool_call.name != "bash" || crate::tools::requests_guest_execution(&tool_call.arguments) {
         return Ok(None);
     }
     let Some(command) = tool_call

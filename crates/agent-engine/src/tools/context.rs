@@ -73,6 +73,8 @@ pub struct ToolExecutionBinding {
     pub cwd_grant_id: Option<String>,
     /// Scratch directory for temporary files.
     pub scratch_dir: PathBuf,
+    /// Host-provided workspace operations. Absence denies guest execution.
+    workspace_isolation: Option<Arc<dyn crate::WorkspaceIsolationPort>>,
     adapter: Option<Arc<dyn ToolExecutionAdapter>>,
     secret_resolver: Option<Arc<dyn ToolSecretResolver>>,
 }
@@ -125,9 +127,19 @@ impl ToolExecutionBinding {
             namespace_cwd,
             cwd_grant_id: None,
             scratch_dir,
+            workspace_isolation: None,
             adapter: None,
             secret_resolver: None,
         }
+    }
+
+    /// Make the Host's isolated command execution available to this Process.
+    pub fn with_workspace_isolation(
+        mut self,
+        port: Option<Arc<dyn crate::WorkspaceIsolationPort>>,
+    ) -> Self {
+        self.workspace_isolation = port;
+        self
     }
 
     /// Attach an optional Host-owned secret resolver hook for confined packaged Tools.
@@ -184,6 +196,7 @@ impl ToolExecutionBinding {
 
 /// Context provided to tools during execution.
 /// Contains all dependencies needed by tools.
+#[derive(Clone)]
 pub struct ToolContext {
     /// Agent-visible Alan OS working directory.
     pub namespace_cwd: PathBuf,
@@ -191,6 +204,8 @@ pub struct ToolContext {
     pub cwd_grant_id: Option<String>,
     /// Scratch directory for temporary files
     pub scratch_dir: PathBuf,
+    /// Host-provided workspace operations. Absence denies guest execution.
+    workspace_isolation: Option<Arc<dyn crate::WorkspaceIsolationPort>>,
     /// Global configuration
     pub config: Arc<Config>,
     adapter: Option<Arc<dyn ToolExecutionAdapter>>,
@@ -210,6 +225,7 @@ impl ToolContext {
             namespace_cwd: binding.namespace_cwd,
             cwd_grant_id: binding.cwd_grant_id,
             scratch_dir: binding.scratch_dir,
+            workspace_isolation: binding.workspace_isolation,
             config,
             adapter: binding.adapter,
             secret_resolver: binding.secret_resolver,
@@ -287,12 +303,36 @@ impl ToolContext {
         }))
     }
 
+    /// Run an explicitly isolated command. No native fallback or workspace promotion.
+    pub async fn check_in_microvm(
+        &self,
+        command: String,
+        files: Vec<(PathBuf, Vec<u8>)>,
+        timeout: std::time::Duration,
+    ) -> Result<super::ExecResult> {
+        let grant = self
+            .cwd_grant_id
+            .as_deref()
+            .context("microVM requires a Host Mount")?;
+        let owner = self
+            .namespace
+            .as_ref()
+            .context("microVM requires an attached process")?
+            .0;
+        self.workspace_isolation
+            .as_ref()
+            .context("microVM isolation unavailable")?
+            .check_in_microvm(owner, grant, command, files, timeout)
+            .await
+    }
+
     /// Return the current execution binding.
     pub fn binding(&self) -> ToolExecutionBinding {
         ToolExecutionBinding {
             namespace_cwd: self.namespace_cwd.clone(),
             cwd_grant_id: self.cwd_grant_id.clone(),
             scratch_dir: self.scratch_dir.clone(),
+            workspace_isolation: self.workspace_isolation.clone(),
             adapter: self.adapter.clone(),
             secret_resolver: self.secret_resolver.clone(),
         }

@@ -63,3 +63,8 @@ pub use sandbox_backend::{
     preferred_linux_backend_with_reification, preferred_linux_backend_with_reification_and_runner,
     probe_linux_reification, seatbelt_profile,
 };
+
+/// Even a malformed guest request must bypass native shell shortcuts and retries.
+pub fn requests_guest_execution(args: &serde_json::Value) -> bool {
+    args.get("isolation").is_some() || args.get("inputs").is_some()
+}

@@ -2,11 +2,18 @@
 //! Run explicitly with an installed kernel and a locally cached arm64 Rust image.
 use super::*;
 use crate::SystemStorePaths;
-use std::process::Command;
+use alan_agent_engine::{
+    Config,
+    tools::{Tool, ToolContext, ToolExecutionAuthority, ToolExecutionBinding},
+};
+use alan_ap::InProcessTransport;
+use alan_kernel::{LiveNamespace, MountFs, Namespace};
+use alan_tools::BashTool;
+use serde_json::json;
 
-#[test]
+#[tokio::test]
 #[ignore = "requires Apple container, a running service and the Rust guest image"]
-fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::Result<()> {
+async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let source = tmp.path().join("input");
     fs::create_dir_all(source.join("src"))?;
@@ -30,65 +37,87 @@ fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::Result
         source.join("Cargo.toml"),
         "[package]\nname='alan-ap-probe'\nversion='0.0.0'\nedition='2024'\n",
     )?;
-    let canary = tmp.path().join("host-only");
-    fs::write(&canary, "outside the grant")?;
-
+    fs::write(source.join(".env"), "must not be copied")?;
+    fs::write(source.join("omitted.rs"), "outside the grant")?;
     let store = SystemStorePaths::from_root(&tmp.path().join("System Store"))?;
+    let instance = store.instance_workspaces("apple-test")?;
     let (manager, _) = CowWorkspaceManager::new(CowWorkspaceConfig::new(store, "apple-test")?)?;
-    let input = manager.pin_input(
-        source.clone(),
-        "probe".into(),
-        Pid(1),
-        CloneFallbackPolicy::RequireNativeCow,
-    )?;
-    let tree = input.record.tree_path.clone();
-    let name = format!("alan-test-{}", uuid::Uuid::new_v4());
-    let output = Command::new("container")
-        .env("ALAN_HOST_ONLY", "must-stay-on-host")
-        .args([
-            "run",
-            "--rm",
-            "--name",
-            &name,
-            "--network",
-            "none",
-            "--no-dns",
-        ])
-        .args(["--cpus", "1", "--memory", "768M", "--volume"])
-        .arg(format!("{}:/workspace", tree.display()))
-        .args(["--workdir", "/workspace", "--entrypoint", "/bin/sh"])
-        .args([
-            "docker.io/library/rust@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900",
-            "-ec",
-            r#"
-            test "$(uname -s)" = Linux
-            test ! -e "$1"
-            test -z "${ALAN_HOST_ONLY+x}"
-            test "$(ls /sys/class/net)" = lo
-            printf '\n// guest edit\n' >> src/lib.rs
-            export CARGO_TARGET_DIR=/tmp/target
-            cargo test --offline --lib
-        "#,
-            "probe",
-        ])
-        .arg(&canary)
-        .output()?;
-    assert!(
-        output.status.success(),
-        "Apple VM failed: {} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let service = HostMountService::new(Arc::new(crate::host_mounts::NativeHostMountExportAdapter));
+    let pid = Pid(42);
+    let ns = LiveNamespace::new(Namespace::new());
+    service.register_process(pid, ns.clone());
+    let request = service.request_project_mount(pid, HostMountAccess::ReadOnly)?;
+    let grant =
+        crate::host_mounts::approve_host_mount(&service, &request, &source, "test", "user")?;
+    let port = CowWorkspaceIsolationAdapter::with_host_mount_and_pid(manager, service.clone(), pid);
+    let binding = ToolExecutionBinding::awaiting_host_projection(
+        grant.namespace_path.into(),
+        tmp.path().join("scratch"),
+    )
+    .with_workspace_isolation(Some(Arc::new(port)));
+    let ctx = ToolContext::from_binding(
+        service.reconcile(pid.0, binding)?,
+        Arc::new(Config::default()),
+    )
+    .with_namespace(
+        pid.0,
+        InProcessTransport::new(Arc::new(MountFs::new(ns.snapshot()))),
     );
-    let stdout = String::from_utf8(output.stdout)?;
+    let check = |command: &str| {
+        BashTool.execute(
+            json!({
+                "command":command,"isolation":"microvm","inputs":["Cargo.toml","src/lib.rs"]
+            }),
+            &ctx,
+        )
+    };
+    let result = check(
+        r#"
+        set -e
+        test "$PWD" = /workspace
+        test ! -e .env && test ! -e omitted.rs || exit 1
+        test -z "${ALAN_HOST_ONLY+x}"
+        printf '\n// guest edit\n' >> src/lib.rs
+        CARGO_TARGET_DIR=/tmp/target cargo test --offline --lib
+    "#,
+    )
+    .await?;
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert_eq!(result["isolation"], "microvm");
+    let stdout = result["stdout"].as_str().unwrap();
     assert!(
         stdout.contains("bump_increments_only_that_key ... ok")
             && stdout.contains("no_direct_network ... ok"),
         "{stdout}"
     );
-    assert!(fs::read_to_string(tree.join("src/lib.rs"))?.ends_with("// guest edit\n"));
+    assert_eq!(check("exit 33").await?["exit_code"], 33);
     assert_eq!(fs::read_to_string(source.join("src/lib.rs"))?, module);
     assert!(!source.join("Cargo.lock").exists());
-    drop(input);
-    assert!(!tree.exists());
+    let has_tree = |suffix: &str| {
+        fs::read_dir(&instance)
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().is_dir() && e.path().join(suffix).exists())
+    };
+    assert!(!has_tree(""));
+    // Cancel only after the workload itself has started, not during image lookup.
+    let mut pending = check("touch ready && sleep 90");
+    let wait = |present: bool, suffix: &'static str| {
+        let probe = &has_tree;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async move {
+            while probe(suffix) != present {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+    };
+    tokio::select! {
+        result = &mut pending => panic!("guest exited before cancellation: {result:?}"),
+        started = wait(true,"tree/ready") => started?,
+    }
+    drop(pending);
+    wait(false, "").await?;
+    service.revoke(&grant.id, "test")?;
+    assert!(check("touch native").await.is_err());
+    assert!(!source.join("native").exists());
     Ok(())
 }

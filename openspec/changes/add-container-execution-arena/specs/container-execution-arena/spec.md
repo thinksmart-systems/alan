@@ -34,6 +34,11 @@ evidence, and `Connection Service` credentials on the Host. Container execution 
 
 The Host SHALL verify the effective isolation minimum before launch and on restart, including any stronger user request. Report required and effective isolation, workspace type and service scope separately in status and Inspector.
 
+#### Scenario: Explicit offline Rust check
+- **WHEN** a caller supplies `isolation: "microvm"` and relative Rust `inputs` to `bash`
+- **THEN** read only those regular project files through the current Process namespace, recheck the grant and execute offline in a disposable clone or refuse
+- **AND** return the guest exit status without retrying natively, exporting Host secrets or applying guest edits
+
 #### Scenario: Required virtualization is absent
 - **WHEN** an untrusted build, third-party Agent binary or explicit policy requires a microVM and no qualified backend exists
 - **THEN** refuse launch with a reason even if a native sandbox, CoW workspace or rootless OCI runtime is available
