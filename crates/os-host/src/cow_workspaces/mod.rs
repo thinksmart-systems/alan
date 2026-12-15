@@ -8,6 +8,10 @@
 //! projection helpers without leaking raw Host paths above `alan-os-host` (`ADR-0050`).
 
 pub mod adapters;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple_guest;
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod apple_guest_tests;
 mod clone;
 mod evidence;
 #[cfg(test)]

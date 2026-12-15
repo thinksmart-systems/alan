@@ -546,6 +546,28 @@ impl CowWorkspaceIsolationAdapter {
 
 #[async_trait]
 impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    async fn check_in_microvm(
+        &self,
+        owner: u64,
+        grant: &str,
+        command: String,
+        files: Vec<(PathBuf, Vec<u8>)>,
+        timeout: std::time::Duration,
+    ) -> Result<alan_agent_engine::tools::ExecResult> {
+        let service = self
+            .host_mount
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("missing Host Mount authority"))?;
+        anyhow::ensure!(
+            service.process_holds_grant(Pid(owner), grant),
+            "microVM source grant is no longer active"
+        );
+        self.manager
+            .check_in_microvm(Pid(owner), command, files, timeout)
+            .await
+    }
+
     async fn allocate_workspace(
         &self,
         request: IsolatedWorkspaceRequest,

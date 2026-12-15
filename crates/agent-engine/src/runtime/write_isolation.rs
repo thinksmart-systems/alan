@@ -98,6 +98,19 @@ pub struct WorkspaceMergeHandoff {
 /// `cow_workspace` / `worktree` clones (`Task 3.1` / `@cow-substrate` integration seam).
 #[async_trait]
 pub trait WorkspaceIsolationPort: Send + Sync + std::fmt::Debug {
+    /// Execute an explicit offline check. Only the supplied files may enter the
+    /// disposable guest. A missing Host implementation must never run it locally.
+    async fn check_in_microvm(
+        &self,
+        _owner: u64,
+        _grant: &str,
+        _command: String,
+        _files: Vec<(PathBuf, Vec<u8>)>,
+        _timeout: std::time::Duration,
+    ) -> Result<crate::tools::ExecResult> {
+        bail!("this Host cannot provide microVM isolation")
+    }
+
     /// Allocate an isolated writable workspace and return its narrowed Host Mount grant.
     async fn allocate_workspace(
         &self,

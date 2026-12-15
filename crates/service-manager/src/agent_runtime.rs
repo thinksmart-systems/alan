@@ -793,6 +793,7 @@ impl AgentRuntimeService {
             Path::new(&launch_context.cwd).to_path_buf(),
             scratch_dir,
         )
+        .with_workspace_isolation(self.workspace_isolation_port.get().cloned())
         .with_optional_secret_resolver(launch_context.tool_secret_resolver.clone());
         let binding = self.host_mount.reconcile(pid.0, binding)?;
         self.tool_runner.register_process_binding(pid.0, binding);

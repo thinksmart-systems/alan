@@ -1,0 +1,131 @@
+//! Platform qualification with a real Apple VM and the Host's native CoW clone.
+//! Run explicitly with an installed kernel and a locally cached arm64 Rust image.
+use super::*;
+use crate::SystemStorePaths;
+use alan_agent_engine::{
+    Config,
+    tools::{Tool, ToolContext, ToolExecutionAuthority, ToolExecutionBinding},
+};
+use alan_ap::InProcessTransport;
+use alan_kernel::{LiveNamespace, MountFs, Namespace};
+use alan_tools::BashTool;
+use serde_json::json;
+
+#[tokio::test]
+#[ignore = "requires Apple container, a running service and the Rust guest image"]
+async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("input");
+    fs::create_dir_all(source.join("src"))?;
+    // Stage exactly one dependency-free Alan module. Never export a checkout or
+    // the developer's package caches to a platform qualification run.
+    let module = concat!(
+        include_str!("../../../ap/src/version.rs"),
+        r#"
+        #[test]
+        fn no_direct_network() {
+            use std::net::{TcpStream, UdpSocket};
+            let dst = "192.0.2.1:443".parse().unwrap();
+            let timeout = std::time::Duration::from_secs(1);
+            assert!(TcpStream::connect_timeout(&dst, timeout).is_err());
+            assert!(UdpSocket::bind("0.0.0.0:0").unwrap().connect(dst).is_err());
+        }
+        "#
+    );
+    fs::write(source.join("src/lib.rs"), module)?;
+    fs::write(
+        source.join("Cargo.toml"),
+        "[package]\nname='alan-ap-probe'\nversion='0.0.0'\nedition='2024'\n",
+    )?;
+    fs::write(source.join(".env"), "must not be copied")?;
+    fs::write(source.join("omitted.rs"), "outside the grant")?;
+    let store = SystemStorePaths::from_root(&tmp.path().join("System Store"))?;
+    let instance = store.instance_workspaces("apple-test")?;
+    let (manager, _) = CowWorkspaceManager::new(CowWorkspaceConfig::new(store, "apple-test")?)?;
+    let service = HostMountService::new(Arc::new(crate::host_mounts::NativeHostMountExportAdapter));
+    let pid = Pid(42);
+    let ns = LiveNamespace::new(Namespace::new());
+    service.register_process(pid, ns.clone());
+    let request = service.request_project_mount(pid, HostMountAccess::ReadOnly)?;
+    let grant =
+        crate::host_mounts::approve_host_mount(&service, &request, &source, "test", "user")?;
+    let port = CowWorkspaceIsolationAdapter::with_host_mount_and_pid(manager, service.clone(), pid);
+    let binding = ToolExecutionBinding::awaiting_host_projection(
+        grant.namespace_path.into(),
+        tmp.path().join("scratch"),
+    )
+    .with_workspace_isolation(Some(Arc::new(port)));
+    let ctx = ToolContext::from_binding(
+        service.reconcile(pid.0, binding)?,
+        Arc::new(Config::default()),
+    )
+    .with_namespace(
+        pid.0,
+        InProcessTransport::new(Arc::new(MountFs::new(ns.snapshot()))),
+    );
+    let check = |command: &str| {
+        BashTool.execute(
+            json!({
+                "command":command,"isolation":"microvm","inputs":["Cargo.toml","src/lib.rs"]
+            }),
+            &ctx,
+        )
+    };
+    let result = check(
+        r#"
+        set -e
+        test "$PWD" = /workspace
+        test ! -e .env && test ! -e omitted.rs || exit 1
+        test -z "${ALAN_HOST_ONLY+x}"
+        printf '\n// guest edit\n' >> src/lib.rs
+        CARGO_TARGET_DIR=/tmp/target cargo test --offline --lib
+    "#,
+    )
+    .await?;
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert_eq!(result["isolation"], "microvm");
+    let stdout = result["stdout"].as_str().unwrap();
+    assert!(
+        stdout.contains("bump_increments_only_that_key ... ok")
+            && stdout.contains("no_direct_network ... ok"),
+        "{stdout}"
+    );
+    assert_eq!(check("exit 33").await?["exit_code"], 33);
+    assert_eq!(fs::read_to_string(source.join("src/lib.rs"))?, module);
+    assert!(!source.join("Cargo.lock").exists());
+    let has_tree = |suffix: &str| {
+        fs::read_dir(&instance)
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().is_dir() && e.path().join(suffix).exists())
+    };
+    assert!(!has_tree(""));
+    for command in ["yes verbose", "yes verbose >&2"] {
+        let error = check(command).await.unwrap_err();
+        assert!(
+            error.to_string().contains("guest output exceeded"),
+            "{error}"
+        );
+        assert!(!has_tree(""));
+    }
+    // Cancel only after the workload itself has started, not during image lookup.
+    let mut pending = check("touch ready && sleep 90");
+    let wait = |present: bool, suffix: &'static str| {
+        let probe = &has_tree;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async move {
+            while probe(suffix) != present {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+    };
+    tokio::select! {
+        result = &mut pending => panic!("guest exited before cancellation: {result:?}"),
+        started = wait(true,"tree/ready") => started?,
+    }
+    drop(pending);
+    wait(false, "").await?;
+    service.revoke(&grant.id, "test")?;
+    assert!(check("touch native").await.is_err());
+    assert!(!source.join("native").exists());
+    Ok(())
+}
