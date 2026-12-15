@@ -7,6 +7,20 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-15
+
+### Added
+
+- Add `alan-app-sdk` (`crates/app-sdk`), ADR-0069 bidirectional App-as-FileServer + thin `aP` client integration, and `alan host serve` flags (`--app-id`, `--state-dir`, `--mount`, `--definition`) for vertical apps (`#1333`).
+- Add trimmed `alan-host` release bundle artifact (`alan-host-<VERSION>-<TARGET>.tar.gz` + `.sha256`, built with `--no-default-features` omitting `alan-terminal-ui`/`ratatui`) and `host_bundles` release manifest metadata (`#1354`).
+- Add read-only `mcp2fs` on-demand discovery and Quartermaster projection (`#1355`), per-workstream `allowed_mounts` delegation (`#1352`), and refreshed Gemini baseline catalog + `media-fileserver` contract (`#1353`).
+- Consolidate and polish `apps/alan-gui` desktop shell (`nsh-ui-sdk v0.13.0`, Quick Open for agents/projects/work, Acme tag bar, Settings tile, unified slash commands, Swiss corners, progressive disclosure, and reactive theme tokens) (`#1335`, `#1337`, `#1338`, `#1340`–`#1349`, `#1351`).
+- Add verified workstream checkpoint resume and Root continuation fork flows (`#1330`, `#1336`, `#1339`).
+
+### Fixed
+
+- Fix single-projection kernel service mounting per source mount and destination (`#1350`) and POSIX manifest reading on clean desktops (`#1334`).
+
 ## [0.1.11] - 2026-11-27
 
 ### Added
