@@ -129,20 +129,22 @@ impl CowWorkspaceManager {
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
                         .spawn()?;
-                    let mut stdout = Vec::new();
-                    let mut stderr = Vec::new();
-                    const MAX: u64 = 1 << 20;
-                    let mut out = child.stdout.take().context("no stdout")?.take(MAX + 1);
-                    let mut err = child.stderr.take().context("no stderr")?.take(MAX + 1);
-                    let (status, _, _) = tokio::try_join!(
-                        child.wait(),
-                        out.read_to_end(&mut stdout),
-                        err.read_to_end(&mut stderr)
-                    )?;
-                    ensure!(
-                        stdout.len() <= MAX as usize && stderr.len() <= MAX as usize,
-                        "guest output exceeded 1 MiB"
-                    );
+                    // Return from the reader on overflow. Waiting for exit with a
+                    // full pipe would leave a verbose child blocked until timeout.
+                    async fn read_output(
+                        stream: impl tokio::io::AsyncRead + Unpin,
+                    ) -> std::io::Result<Vec<u8>> {
+                        const MAX: u64 = 1 << 20;
+                        let mut data = Vec::new();
+                        if stream.take(MAX + 1).read_to_end(&mut data).await? > MAX as usize {
+                            return Err(std::io::Error::other("guest output exceeded 1 MiB"));
+                        }
+                        Ok(data)
+                    }
+                    let out = child.stdout.take().context("no stdout")?;
+                    let err = child.stderr.take().context("no stderr")?;
+                    let (status, stdout, stderr) =
+                        tokio::try_join!(child.wait(), read_output(out), read_output(err))?;
                     let stdout = stdout
                         .strip_prefix(b"alan-ready\n")
                         .context("offline Apple VM not established")?;

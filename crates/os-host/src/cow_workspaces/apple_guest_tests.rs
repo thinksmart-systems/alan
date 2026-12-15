@@ -100,6 +100,14 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
             .any(|e| e.path().is_dir() && e.path().join(suffix).exists())
     };
     assert!(!has_tree(""));
+    for command in ["yes verbose", "yes verbose >&2"] {
+        let error = check(command).await.unwrap_err();
+        assert!(
+            error.to_string().contains("guest output exceeded"),
+            "{error}"
+        );
+        assert!(!has_tree(""));
+    }
     // Cancel only after the workload itself has started, not during image lookup.
     let mut pending = check("touch ready && sleep 90");
     let wait = |present: bool, suffix: &'static str| {
