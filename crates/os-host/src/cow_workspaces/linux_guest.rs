@@ -14,13 +14,6 @@ pub(super) const BUSYBOX: &[u8] = include_bytes!(env!("ALAN_GUEST_BUSYBOX"));
 #[cfg(not(embedded_busybox))]
 pub(super) const BUSYBOX: &[u8] = &[];
 
-const BOOT: &str = r#"set -e
-/bin/busybox --install -s /bin
-mount -o bind /deps /deps
-mount -o remount,bind,ro /deps
-exec /mount --offline
-"#;
-
 const START: &str = concat!(
     "grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status || exit 1\n",
     include_str!("guest-start.sh"),
@@ -75,7 +68,7 @@ impl CowWorkspaceIsolationAdapter {
                 fs::write(&target, bytes)?;
                 fs::set_permissions(target, fs::Permissions::from_mode(0o555))?;
             }
-            fs::write(root.join("boot.sh"), BOOT)?;
+            fs::write(root.join("boot.sh"), include_str!("krun-boot.sh"))?;
             fs::write(root.join("start"), START)?;
             fs::write(root.join("task"), command)?;
             Ok((input, root, source))

@@ -574,7 +574,8 @@ async fn check_promotion(from_guest: bool) {
                     test -z "$ALAN_HOST_ONLY"
                     test ! -e .git
                     grep -q virtiofs /proc/mounts
-                    test -z "$(ip route)"
+                    ip route > /tmp/routes
+                    test ! -s /tmp/routes
                     test "$(ls /sys/class/net)" = lo
                     uname -r
                     exit 33"#,
