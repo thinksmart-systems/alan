@@ -55,6 +55,12 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    /// Compare a mounted endpoint with an independently held handle.
+    /// The caller cannot obtain the underlying transport or raise access.
+    pub fn is_backed_by(&self, expected: &InProcessTransport) -> bool {
+        self.tree.same_server(expected)
+    }
+
     /// Canonical absolute path of this resolved target in the shared kernel
     /// lease domain, preserving the underlying mount identity across `bind` /
     /// `project_mounts` aliases and normalizing empty/`.`/`..` segments.

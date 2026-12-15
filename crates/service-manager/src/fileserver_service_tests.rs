@@ -195,8 +195,33 @@ for line in sys.stdin:
         .await
         .unwrap();
     assert_eq!(mgr.list().await.len(), 1);
+    let path = "/mnt/racefs";
+    let issued = ns.resolve(path).unwrap();
+    assert!(mgr.owns_mount(path, &issued));
+    let process = {
+        let instances = mgr.instances.lock().unwrap();
+        let Some(ServiceSlot::Running(service)) = instances.get("racefs") else {
+            panic!("missing winner");
+        };
+        service.guard.child.clone()
+    };
+    let held = process.lock().await;
+    assert!(!mgr.owns_mount(path, &issued));
+    drop(held);
+    ns.mount(
+        path,
+        InProcessTransport::new(Arc::new(MockTarget(StdMutex::new(Vec::new())))),
+        Access::ReadOnly,
+    );
+    assert!(!mgr.owns_mount(path, &ns.resolve(path).unwrap()));
     mgr.stop_all().await.unwrap();
+    assert!(!mgr.owns_mount(path, &issued));
     assert!(srvfs.lookup("racefs").await.is_none());
+    mgr.start(FileserverLaunchGrant::new("race-pack"))
+        .await
+        .unwrap();
+    assert!(!mgr.owns_mount(path, &issued));
+    mgr.stop_all().await.unwrap();
 }
 
 #[cfg(unix)]

@@ -45,7 +45,25 @@ impl LlmProvider for Provider {
     }
 }
 
+// Match the normal child launch. A raw /proc/clone request that simply
+// copies the root service catalog must fail even with a valid budget.
+pub(super) fn child_mount(path: &str) -> bool {
+    !path.starts_with("/memory")
+        && path != "/mnt"
+        && (!path.starts_with("/mnt/")
+            || matches!(path, "/mnt/llm" | "/mnt/route" | "/mnt/host-mount")
+            || path.starts_with("/mnt/llm/"))
+}
+
 async fn spawn_child(shell: &alan_shell::Shell, root: Pid) -> String {
+    spawn_with_mounts(shell, root, child_mount).await
+}
+
+async fn spawn_with_mounts(
+    shell: &alan_shell::Shell,
+    root: Pid,
+    retain: fn(&str) -> bool,
+) -> String {
     let descriptors: Value = serde_json::from_slice(
         &shell
             .cat(&format!("/proc/{}/descriptors", root.0))
@@ -60,7 +78,8 @@ async fn spawn_child(shell: &alan_shell::Shell, root: Pid) -> String {
         .lines()
         .filter_map(|line| {
             let (path, access) = line.rsplit_once(' ').unwrap();
-            (!path.starts_with("/memory")).then(|| json!({"path":path,"access":access}))
+            let access = if path == "/mnt/route" { "ro" } else { access };
+            retain(path).then(|| json!({"path":path,"access":access}))
         })
         .collect();
     let generation = shell.stat(&namespace_path).await.unwrap().qid.version;
@@ -147,6 +166,12 @@ async fn agent_executable_cannot_start_without_or_escape_its_parent_task_budget(
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
         .await
         .unwrap();
+    let broad = spawn_with_mounts(&shell, manager.root_pid(), |path| {
+        !path.starts_with("/memory")
+    })
+    .await;
+    let denied = String::from_utf8(child_output(&shell, &broad).await).unwrap();
+    assert!(denied.contains("service outside its allowlist"), "{denied}");
     let pid = spawn_child(&shell, manager.root_pid()).await;
     let output = child_output(&shell, &pid).await;
     gate.release.notify_one();

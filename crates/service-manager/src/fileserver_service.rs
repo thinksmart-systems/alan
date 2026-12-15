@@ -417,6 +417,32 @@ impl FileserverManager {
         Some(meta)
     }
 
+    /// Verify that `mount` at `path` is backed by a live supervised fileserver
+    /// instance without escalating its authorized access mode.
+    pub(crate) fn owns_mount(&self, path: &str, mount: &alan_kernel::Resolved) -> bool {
+        let Some(id) = path.strip_prefix("/mnt/") else {
+            return false;
+        };
+        let instances = self
+            .instances
+            .lock()
+            .expect("fileserver instances lock poisoned");
+        let Some(ServiceSlot::Running(service)) = instances.get(id) else {
+            return false;
+        };
+        if service.base_status.mount_path != path
+            || !mount.is_backed_by(&service.transport)
+            || (mount.access == Access::ReadWrite
+                && service.base_status.mount_access != Access::ReadWrite)
+        {
+            return false;
+        }
+        let Ok(mut child) = service.guard.child.try_lock() else {
+            return false;
+        };
+        matches!(child.as_mut().map(Child::try_wait), Some(Ok(None)))
+    }
+
     /// List all supervised `fileserver` instances.
     pub async fn list(&self) -> Vec<FileserverStatus> {
         let items: Vec<_> = {

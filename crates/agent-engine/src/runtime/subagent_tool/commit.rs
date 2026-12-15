@@ -327,6 +327,9 @@ pub(super) fn subagent_arguments_json(request: &SubagentSpawnRequest) -> Value {
     if let Some(cwd) = request.cwd.as_ref() {
         arguments["cwd"] = json!(cwd.to_string_lossy());
     }
+    if !request.allowed_mounts.is_empty() {
+        arguments["allowed_mounts"] = json!(request.allowed_mounts);
+    }
     if !request.host_mounts.is_empty() {
         arguments["host_mounts"] = json!(request.host_mounts);
     }

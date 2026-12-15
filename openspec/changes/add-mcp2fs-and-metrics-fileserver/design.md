@@ -63,3 +63,15 @@ To qualify a future `media-fileserver` package implementation, exercise an isola
 Index visible `resources/`, `skills/` and tools on demand. Scope search, pagination, caches and negative results by server identity, connection, grant revision and catalog generation. Encode names reversibly, disambiguate collisions and reject traversal. Refresh after server change, reconnect or expiry. Treat descriptions and Skill content as untrusted data. Exposing a Skill never installs or activates it.
 
 Optional `/bin` adapters use the identical call path. A read-only mount cannot by itself authorize running a command. Validate current visibility, schema, limits and approval before dispatch. Preserve durable effect identity on timeout and reconcile with the owner. Direct mode remains an explicit alternative without duplicate exposure.
+
+## Child service selection
+
+Use `spawn_subagent.allowed_mounts` on input and
+`SpawnSpec.runtime_overrides.allowed_mounts` at the Process boundary.
+An omitted list serializes as before. Accept up to 16 distinct exact
+`/mnt/<service>` or `/mnt/mcp/<server>` paths. Reject aliases, reserved
+runtime names, globs and overlaps with requested Host Mounts. Project
+directories continue to require explicit Host grants. A syntactically valid
+name proves no authority. The parent must have the exact mount, the child
+must be allowed the requested access and the service owner must identify
+the backing as a live delegable service before launch.

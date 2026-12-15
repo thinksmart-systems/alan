@@ -183,6 +183,10 @@ pub struct SpawnRuntimeOverrides {
     pub policy_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_profile: Option<SpawnToolProfileOverride>,
+    /// Exact optional service mounts requested from the parent. Never
+    /// substitutes for a Host Mount grant or a mandatory runtime binding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_mounts: Vec<String>,
     /// Constrain the launched child Process to read-only mounts and read-only tools.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
@@ -197,6 +201,7 @@ impl SpawnRuntimeOverrides {
                 .tool_profile
                 .as_ref()
                 .is_none_or(SpawnToolProfileOverride::is_empty)
+            && self.allowed_mounts.is_empty()
             && !self.read_only
     }
 }
@@ -239,6 +244,19 @@ impl SpawnSpec {
             }
             _ => {}
         }
+        let mounts = &self.runtime_overrides.allowed_mounts;
+        if mounts.len() > 16
+            || mounts.iter().enumerate().any(|(i, path)| {
+                !optional_service_path(path)
+                    || mounts[..i].contains(path)
+                    || self.host_mounts.iter().any(|host| {
+                        host.target.starts_with(path)
+                            || std::path::Path::new(path).starts_with(&host.target)
+                    })
+            })
+        {
+            return Err(SpawnSpecValidationError::InvalidAllowedMounts);
+        }
         if self.runtime_overrides.read_only
             && self
                 .host_mounts
@@ -279,12 +297,46 @@ impl SpawnSpec {
     }
 }
 
+/// Validate that `path` is an exact optional service mount path (`/mnt/<service>`
+/// or `/mnt/mcp/<server>`) rather than a reserved runtime mount, glob, or traversal.
+fn optional_service_path(path: &str) -> bool {
+    let Some(name) = path.strip_prefix("/mnt/") else {
+        return false;
+    };
+    let segment = if let Some(server) = name.strip_prefix("mcp/") {
+        server
+    } else {
+        if matches!(
+            name,
+            "connections"
+                | "host-mount"
+                | "llm"
+                | "mem"
+                | "mcp"
+                | "package"
+                | "route"
+                | "service-manager"
+                | "work"
+        ) {
+            return false;
+        }
+        name
+    };
+    (1..=128).contains(&segment.len())
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
 /// Invalid or not-yet-supported `/bin/alan-agent` launch input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnSpecValidationError {
     UnsupportedDefinitionDescriptor,
     InvalidSubagentRole,
     ReadOnlyHostMountConflict,
+    InvalidAllowedMounts,
     ArtifactRoutingUnsupported,
     CwdNotUtf8,
     CwdNotAbsolute,
@@ -302,6 +354,9 @@ impl std::fmt::Display for SpawnSpecValidationError {
             }
             Self::ReadOnlyHostMountConflict => {
                 "Read-only child Agent Process cannot request a read_write Host Mount"
+            }
+            Self::InvalidAllowedMounts => {
+                "Choose up to 16 distinct optional service mounts without overlapping Host Mounts"
             }
             Self::ArtifactRoutingUnsupported => {
                 "Child Agent Process launches do not support artifact routing yet"
@@ -341,6 +396,7 @@ mod tests {
                 model: Some("gpt-5.4".to_string()),
                 model_reasoning_effort: Some(ReasoningEffort::High),
                 policy_path: Some("policy.yaml".to_string()),
+                allowed_mounts: vec!["/mnt/github".into()],
                 tool_profile: Some(SpawnToolProfileOverride {
                     allowed_tools: vec!["read_file".to_string(), "grep".to_string()],
                 }),
@@ -485,6 +541,45 @@ mod tests {
         assert_eq!(encoded["target"]["kind"], "ad_hoc_subagent");
         assert_eq!(encoded["target"]["role"], "researcher");
         assert_eq!(encoded["runtime_overrides"]["read_only"], true);
+        assert!(encoded["runtime_overrides"].get("allowed_mounts").is_none());
+        for path in ["/mnt/github", "/mnt/mcp/calendar"] {
+            spec.runtime_overrides.allowed_mounts = vec![path.into()];
+            spec.validate_agent_process_launch().unwrap();
+        }
+        for path in [
+            "/mnt",
+            "/mnt/",
+            "/mnt/mcp",
+            "/mnt/llm",
+            "/mnt/work",
+            "/mnt/connections",
+            "/mnt/project",
+            "/mnt/mcp/..",
+            "/mnt/mcp/a/b",
+            "/mnt/../escape",
+            "/mnt/*",
+            "/mnt/foo/",
+            "/mnt/%2e",
+            "/mnt/foo/sub",
+        ] {
+            spec.runtime_overrides.allowed_mounts = vec![path.into()];
+            assert_eq!(
+                spec.validate_agent_process_launch(),
+                Err(SpawnSpecValidationError::InvalidAllowedMounts),
+                "{path}"
+            );
+        }
+        for invalid in [
+            vec!["/mnt/github".into(); 2],
+            (0..17).map(|i| format!("/mnt/s{i}")).collect(),
+        ] {
+            spec.runtime_overrides.allowed_mounts = invalid;
+            assert_eq!(
+                spec.validate_agent_process_launch(),
+                Err(SpawnSpecValidationError::InvalidAllowedMounts)
+            );
+        }
+        spec.runtime_overrides.allowed_mounts.clear();
 
         spec.host_mounts[0].access = SpawnMountAccess::ReadWrite;
         assert_eq!(

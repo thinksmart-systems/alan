@@ -297,6 +297,45 @@ impl AgentRuntimeService {
             .get(&parent_pid.0)
             .cloned()
             .context("parent Agent Process has no runtime template")?;
+        request.spawn.validate_agent_process_launch()?;
+        let policy = &request.spawn.runtime_overrides;
+        let mut remaining: std::collections::BTreeSet<&str> =
+            policy.allowed_mounts.iter().map(String::as_str).collect();
+        for (path, access) in invocation.namespace.describe() {
+            if path != "/mnt" && !path.starts_with("/mnt/") {
+                continue;
+            }
+            match path.as_str() {
+                "/mnt/route" if access == Access::ReadOnly => continue,
+                "/mnt/host-mount" | "/mnt/llm" | "/mnt/llm/default" | "/mnt/llm/system1"
+                | "/mnt/llm/system2" => continue,
+                "/mnt/mem"
+                    if request.spawn.has_handle(SpawnHandle::Memory)
+                        && access == Access::ReadOnly =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            ensure!(
+                remaining.remove(path.as_str()),
+                "child received a service outside its allowlist"
+            );
+            ensure!(
+                !policy.read_only || access == Access::ReadOnly,
+                "read-only child received a writable service"
+            );
+            let mounts = invocation.namespace.union_at(&path);
+            let owned = self
+                .service_activation
+                .get()
+                .is_some_and(|d| matches!(mounts.as_slice(), [one] if d.fileserver_manager.owns_mount(&path, one)));
+            ensure!(owned, "service binding unavailable for delegation");
+        }
+        ensure!(
+            remaining.is_empty(),
+            "requested service mount missing from child namespace"
+        );
         let template = child_template(&parent, invocation, &request)?;
         Ok(AgentLaunch {
             template,
@@ -756,7 +795,6 @@ fn child_template(
     request: &AgentExecutableRequest,
 ) -> Result<RootAgentTemplate> {
     let spec = &request.spawn;
-    spec.validate_agent_process_launch()?;
     ensure!(
         !spec.runtime_overrides.read_only
             || spec

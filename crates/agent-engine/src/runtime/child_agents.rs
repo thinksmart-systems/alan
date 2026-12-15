@@ -494,12 +494,14 @@ fn build_child_namespace_plan(
         "/srv",
         AGENT_EXECUTABLE,
         "/mnt/llm",
-        "/mnt/route",
         "/mnt/host-mount",
         "/man",
     ] {
         retain_exact_mount(parent_mounts, &mut selected, path)?;
     }
+    // The parent's route control plane is not delegated by a service
+    // request. Keep the child view read-only regardless of projection order.
+    retain_exact_mount_read_only(parent_mounts, &mut selected, "/mnt/route")?;
     // Preserve bound runtime role mounts (`/mnt/llm/{default,system1,system2}`)
     // from the parent namespace so `/proc/clone` does not omit non-restrictive
     // descendants under `/mnt/llm` and `RoleMounts::narrow` retains them.
@@ -537,6 +539,26 @@ fn build_child_namespace_plan(
         retain_resolving_mount_read_only(parent_mounts, &mut selected, memory)?;
         if parent_mounts.iter().any(|mount| mount.path == "/mnt/mem") {
             retain_exact_mount_read_only(parent_mounts, &mut selected, "/mnt/mem")?;
+        }
+    }
+    // Select exact service roots only. A broad parent, an overmount, or an
+    // ordered union must never silently change which service is passed.
+    // The launcher also verifies the backing before admitting the child.
+    for path in &spec.runtime_overrides.allowed_mounts {
+        let mut subtree = parent_mounts
+            .iter()
+            .filter(|mount| Path::new(&mount.path).starts_with(path));
+        let one = subtree
+            .next()
+            .context("parent does not hold requested service")?;
+        ensure!(
+            one.path == *path && subtree.next().is_none(),
+            "service needs a unique exact mount"
+        );
+        if spec.runtime_overrides.read_only {
+            retain_exact_mount_read_only(parent_mounts, &mut selected, path)?;
+        } else {
+            retain_exact_mount(parent_mounts, &mut selected, path)?;
         }
     }
     let mut effective = selected.clone();

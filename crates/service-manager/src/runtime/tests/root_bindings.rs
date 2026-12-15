@@ -441,3 +441,275 @@ async fn boot_preinstalls_github_fileserver_catalog_only_without_ambient_authori
 
     manager.shutdown().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_workstream_mount_allowlist_enforces_least_privilege_end_to_end() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    fn install_service_pkg(store_root: &std::path::Path, pkg_id: &str, service_id: &str) {
+        let service = PackageService::open(store_root.to_path_buf()).unwrap();
+        let manifest = format!(
+            "schema_version = 1\nkind = \"fileserver\"\ndescription = \"{pkg_id}\"\n\n\
+             [fileserver]\nid = \"{service_id}\"\nentrypoint = \"bin/server.py\"\n\
+             allow_network = false\n\n[fileserver.transport]\ntype = \"stdio\"\n"
+        );
+        let snap = PackageSnapshot {
+            source_name: pkg_id.to_string(),
+            entries: vec![
+                PackageSnapshotEntry {
+                    path: "alan-package.toml".to_string(),
+                    bytes: manifest.into_bytes(),
+                    executable: false,
+                },
+                PackageSnapshotEntry {
+                    path: "bin/server.py".to_string(),
+                    bytes: PID_STATUS_STDIO_FILESERVER.as_bytes().to_vec(),
+                    executable: true,
+                },
+            ],
+        };
+        let installed = service
+            .execute(PackageCommand::Install {
+                request_id: format!("install-{pkg_id}"),
+                package_id: pkg_id.to_string(),
+                snapshot: snap,
+            })
+            .unwrap();
+        assert!(installed.success, "{}", installed.message);
+    }
+
+    struct SpawnScript {
+        calls: Arc<AtomicUsize>,
+        spawn_args: Vec<serde_json::Value>,
+        child_entered: Arc<Notify>,
+        child_release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for SpawnScript {
+        async fn generate_stream(
+            &mut self,
+            req: alan_llm::GenerationRequest,
+        ) -> Result<tokio::sync::mpsc::Receiver<alan_llm::StreamChunk>> {
+            let is_child = req.messages.iter().any(|m| {
+                m.role == alan_llm::MessageRole::User && m.content.contains("probe-child-mounts")
+            });
+            let mut resp = MockLlmProvider::new().generate(req.clone()).await?;
+            if is_child {
+                self.child_entered.notify_one();
+                self.child_release.notified().await;
+                resp.content = "child done".into();
+            } else {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(args) = self.spawn_args.get(idx) {
+                    resp.content.clear();
+                    resp.tool_calls.push(alan_llm::ToolCall {
+                        id: Some(format!("spawn-{idx}")),
+                        name: "spawn_subagent".into(),
+                        arguments: args.clone(),
+                    });
+                } else {
+                    resp.content = "root done".into();
+                }
+            }
+            MockLlmProvider::new()
+                .with_response(resp)
+                .generate_stream(req)
+                .await
+        }
+        fn provider_name(&self) -> &'static str {
+            "mock"
+        }
+    }
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let pkg_store = store_dir.path().join("packages");
+    install_service_pkg(&pkg_store, "github-test-fs", "github");
+    install_service_pkg(&pkg_store, "gdrive-test-fs", "gdrive");
+
+    let cases = [
+        // Case 0: omitted allowed_mounts -> neither github, gdrive, nor mcp/* visible
+        (
+            serde_json::json!({
+                "role": "worker",
+                "task": "probe-child-mounts-none",
+                "read_only": false
+            }),
+            None,
+            None,
+        ),
+        // Case 1: allowed_mounts=["/mnt/github"] + read_only=true -> github RO, gdrive & mcp hidden
+        (
+            serde_json::json!({
+                "role": "worker",
+                "task": "probe-child-mounts-ro",
+                "read_only": true,
+                "allowed_mounts": ["/mnt/github"]
+            }),
+            Some(false),
+            None,
+        ),
+        // Case 2: allowed_mounts=["/mnt/github", "/mnt/gdrive"] + read_only=false ->
+        // github RW (Root has RW), gdrive RO (Root has RO; no escalation), mcp hidden
+        (
+            serde_json::json!({
+                "role": "worker",
+                "task": "probe-child-mounts-rw",
+                "read_only": false,
+                "allowed_mounts": ["/mnt/github", "/mnt/gdrive"]
+            }),
+            Some(true),
+            Some(false),
+        ),
+    ];
+
+    for (spawn_arg, expect_github_rw, expect_gdrive_rw) in cases {
+        let child_entered = Arc::new(Notify::new());
+        let child_release = Arc::new(Notify::new());
+        let mut process = AgentProcessConfig::default();
+        process.agent_config.core_config.memory.enabled = false;
+        let launch = ProcessLaunchContext::root().with_descriptor(
+            alan_agent_engine::AGENT_DEFINITION_DESCRIPTOR,
+            alan_agent_engine::ProcessDescriptor::with_file_tree(
+                "/lib/agents/root",
+                alan_agent_engine::ProcessFileTree::new(BTreeMap::new()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut cfg = ServiceManagerConfig::ephemeral(
+            process,
+            launch,
+            LlmClient::new(SpawnScript {
+                calls: Arc::new(AtomicUsize::new(0)),
+                spawn_args: vec![spawn_arg],
+                child_entered: child_entered.clone(),
+                child_release: child_release.clone(),
+            }),
+            ToolRegistry::new(),
+        )
+        .with_explicit_root_package_bindings(vec![
+            RootPackageBinding {
+                package_id: "github-test-fs".to_string(),
+                mode: RootBindingMode::Active,
+                fileserver: Some(RootFileserverActivation {
+                    access: FileserverMountAccess::ReadWrite,
+                    allow_network: false,
+                    host_grant_ids: Vec::new(),
+                }),
+                updated_at: chrono::Utc::now(),
+            },
+            RootPackageBinding {
+                package_id: "gdrive-test-fs".to_string(),
+                mode: RootBindingMode::Active,
+                fileserver: Some(RootFileserverActivation {
+                    access: FileserverMountAccess::ReadOnly,
+                    allow_network: false,
+                    host_grant_ids: Vec::new(),
+                }),
+                updated_at: chrono::Utc::now(),
+            },
+        ]);
+        cfg.package_store = Some(pkg_store.clone());
+
+        let manager = ServiceManager::boot(cfg).await.unwrap();
+        let root_pid = manager.root_pid();
+        let root_shell = alan_shell::Shell::new(manager.root_namespace.clone());
+        // Verify Root holds /mnt/github rw and /mnt/gdrive ro.
+        assert!(root_shell.write("/mnt/github/ctl", b"root").await.is_ok());
+        assert!(root_shell.cat("/mnt/gdrive/status").await.is_ok());
+        assert_eq!(
+            root_shell.write("/mnt/gdrive/ctl", b"root").await,
+            Err(ErrorCode::NoAccess)
+        );
+
+        root_shell
+            .write("/agent/root/io/input", b"delegate workstream")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), child_entered.notified())
+            .await
+            .expect("child workstream should start and enter model call");
+
+        // Locate the live child PID from /proc.
+        let proc_entries = root_shell.ls("/proc").await.unwrap();
+        let child_pid = proc_entries
+            .into_iter()
+            .filter_map(|e| e.parse::<u64>().ok().map(Pid))
+            .find(|&pid| {
+                pid != root_pid
+                    && pid != manager.manager_pid
+                    && manager.host_mount.process_namespace(pid).is_some()
+            })
+            .expect("running child process namespace must be registered");
+
+        let child_ns_text = String::from_utf8(
+            root_shell
+                .cat(&format!("/proc/{}/namespace", child_pid.0))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            child_ns_text.lines().any(|l| l == "/mnt/route ro"),
+            "child must receive read-only /mnt/route: {child_ns_text}"
+        );
+
+        let child_ns = manager.host_mount.process_namespace(child_pid).unwrap();
+        let child_shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(Arc::new(
+            alan_kernel::MountFs::from_live_namespace(child_ns),
+        )));
+
+        // Unmounted MCP path is always NotFound.
+        assert_eq!(
+            child_shell.cat("/mnt/mcp/payments/status").await,
+            Err(ErrorCode::NotFound)
+        );
+
+        match expect_github_rw {
+            None => {
+                assert!(!child_ns_text.contains("/mnt/github"));
+                assert_eq!(
+                    child_shell.cat("/mnt/github/status").await,
+                    Err(ErrorCode::NotFound)
+                );
+            }
+            Some(false) => {
+                assert!(child_ns_text.lines().any(|l| l == "/mnt/github ro"));
+                assert!(child_shell.cat("/mnt/github/status").await.is_ok());
+                assert_eq!(
+                    child_shell.write("/mnt/github/ctl", b"denied").await,
+                    Err(ErrorCode::NoAccess)
+                );
+            }
+            Some(true) => {
+                assert!(child_ns_text.lines().any(|l| l == "/mnt/github rw"));
+                assert!(child_shell.cat("/mnt/github/status").await.is_ok());
+                assert!(child_shell.write("/mnt/github/ctl", b"ok").await.is_ok());
+            }
+        }
+
+        match expect_gdrive_rw {
+            None => {
+                assert!(!child_ns_text.contains("/mnt/gdrive"));
+                assert_eq!(
+                    child_shell.cat("/mnt/gdrive/status").await,
+                    Err(ErrorCode::NotFound)
+                );
+            }
+            Some(false) => {
+                assert!(child_ns_text.lines().any(|l| l == "/mnt/gdrive ro"));
+                assert!(child_shell.cat("/mnt/gdrive/status").await.is_ok());
+                assert_eq!(
+                    child_shell.write("/mnt/gdrive/ctl", b"denied").await,
+                    Err(ErrorCode::NoAccess)
+                );
+            }
+            Some(true) => unreachable!("Root only holds /mnt/gdrive ro"),
+        }
+
+        child_release.notify_one();
+        manager.shutdown().await.unwrap();
+    }
+}

@@ -539,9 +539,14 @@ async fn child_agent_executes_through_proc_clone_and_cleans_up_agentfs() {
                 "rw" => alan_agent_protocol::ProcessNamespaceAccess::ReadWrite,
                 other => panic!("unexpected namespace access {other}"),
             };
+            let access = if path == "/mnt/route" {
+                alan_agent_protocol::ProcessNamespaceAccess::ReadOnly
+            } else {
+                access
+            };
             alan_agent_protocol::ProcessNamespaceMount::new(path, access)
         })
-        .filter(|mount| mount.path != "/memory")
+        .filter(|mount| child_budget::child_mount(&mount.path))
         .collect();
     let request = alan_agent_protocol::AgentExecutableRequest {
         spawn: alan_agent_protocol::SpawnSpec {

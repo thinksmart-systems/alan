@@ -263,6 +263,16 @@ impl HostMountService {
             .insert(pid, namespace);
     }
 
+    #[cfg(test)]
+    pub(crate) fn process_namespace(&self, pid: Pid) -> Option<LiveNamespace> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .processes
+            .get(&pid)
+            .cloned()
+    }
+
     /// Register a child Process and project only handles explicitly delegated by its parent.
     pub fn register_child_process(
         &self,

@@ -124,6 +124,7 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                     model: None,
                     read_only: false,
                     cwd: None,
+                    allowed_mounts: Vec::new(),
                     host_mounts: Vec::new(),
                     timeout_secs: None,
                     stream_name: None,
@@ -237,7 +238,11 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                         if let Some(model) = prepared_ws.effective_model {
                             spec.runtime_overrides.model = Some(model);
                         }
-                        if prepared_ws.write_isolation.write_mode == WorkstreamWriteMode::ReadOnly {
+                        if prepared_ws.write_isolation.write_mode == WorkstreamWriteMode::ReadOnly
+                            && (request.allowed_mounts.is_empty()
+                                || request.read_only
+                                || request.write_mode == Some(WorkstreamWriteMode::ReadOnly))
+                        {
                             spec.runtime_overrides.read_only = true;
                         }
                         if let Some(isolated) =
