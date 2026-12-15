@@ -145,6 +145,14 @@ async fn run_status_bar_child(dumb: bool, quota: serde_json::Value) -> Result<()
     );
     let owner = format!("/agent/{pid}");
     let process_path = format!("/proc/{pid}");
+    live.mount(
+        &process_path,
+        InProcessTransport::new(Arc::new(MemFs::with_read_only_file(
+            "isolation",
+            br#"{"required":"microvm","actual":"apple-microvm","workspace":"disposable CoW","services":["/mnt/metrics"]}"#,
+        ))),
+        Access::ReadOnly,
+    );
     let models = UiModelSnapshot {
         version: UI_SURFACE_VERSION,
         process_path,
@@ -386,9 +394,9 @@ fn pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8() -> Result<()> {
         assert!(!narrow.contains("seatbelt"), "{narrow}");
         write_master(&master_write, b"\x7f")?;
 
-        // Restore wide width and open Ctrl+T Status Panel (42 rows fits all 7 sections cleanly).
-        resize_pty(master_fd, 42, 112)?;
-        screen.resize_parser(42, 112);
+        // Restore wide width and open Ctrl+T Status Panel, including the last command.
+        resize_pty(master_fd, 50, 112)?;
+        screen.resize_parser(50, 112);
         let before_modal_raw = screen.raw_len();
         write_master(&master_write, b"\x14")?; // Ctrl+T
         let panel = screen.wait_for("Ctrl+T status panel", Duration::from_secs(5), |s, _| {
@@ -396,6 +404,8 @@ fn pty_e2e_status_bar_wide_narrow_modal_mouse_and_osc8() -> Result<()> {
                 && s.contains("18m00s / 30m00s")
                 && s.contains("OS Sandbox & Isolation")
                 && s.contains("seatbelt")
+                && s.contains("apple-microvm")
+                && s.contains("RO /mnt/metrics")
                 && s.contains("System 1 (Fast Evaluator)")
                 && s.contains("rev 5")
         })?;

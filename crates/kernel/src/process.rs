@@ -233,6 +233,8 @@ impl ProcessWaitRecord {
 
 /// One process-table entry — the whole kernel ontology of a running thing.
 pub struct Process {
+    /// Last completed command in this Process. Never inherited across spawn.
+    pub(crate) isolation: Option<std::sync::Arc<[u8]>>,
     pub pid: Pid,
     pub parent: Option<Pid>,
     pub credentials: Credentials,
@@ -398,6 +400,7 @@ impl ProcessTable {
             slot,
             Process {
                 pid: slot,
+                isolation: None,
                 parent: pending.parent,
                 credentials: pending.credentials,
                 namespace: pending.namespace,
@@ -410,6 +413,15 @@ impl ProcessTable {
         // A process became public: the /proc listing changed.
         self.versions.bump(LISTING_KEY);
         Some(slot)
+    }
+
+    pub(crate) fn record_isolation(&mut self, pid: Pid, evidence: std::sync::Arc<[u8]>) {
+        if let Some(process) = self.processes.get_mut(&pid)
+            && process.status == Status::Running
+        {
+            process.isolation = Some(evidence);
+            self.bump_generation(pid);
+        }
     }
 
     /// Discard a pending slot (spawn aborted/rejected). It was never public, so

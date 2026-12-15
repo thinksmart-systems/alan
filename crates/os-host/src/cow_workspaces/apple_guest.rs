@@ -34,9 +34,13 @@ impl CowWorkspaceManager {
         files: Vec<(PathBuf, Vec<u8>)>,
         timeout: Duration,
     ) -> anyhow::Result<ExecResult> {
-        let guest = service
-            .guest_namespace(owner)?
-            .map(|ns| Arc::new(MountFs::new(ns)));
+        let guest = service.guest_namespace(owner)?;
+        let services = guest
+            .iter()
+            .flat_map(|ns| ns.describe())
+            .map(|(path, _)| path)
+            .collect();
+        let guest = guest.map(|ns| Arc::new(MountFs::new(ns)));
         ensure!(
             guest.is_none() || !HELPER.is_empty(),
             "scoped microVM requires a Host built with ALAN_GUEST_MOUNT"
@@ -227,6 +231,12 @@ impl CowWorkspaceManager {
                         .strip_prefix(b"alan-ready\n")
                         .context("offline Apple VM not established")?;
                     Ok::<_, anyhow::Error>(ExecResult {
+                        isolation: alan_agent_protocol::CommandIsolation {
+                            required: Some(alan_agent_protocol::ExecutionIsolation::Microvm),
+                            actual: "apple-microvm".into(),
+                            workspace: "disposable CoW".into(),
+                            services,
+                        },
                         stdout: String::from_utf8_lossy(stdout).into_owned(),
                         stderr: String::from_utf8_lossy(&stderr).into_owned(),
                         exit_code: status.code().unwrap_or(-1),

@@ -1560,7 +1560,6 @@ fn idle_boot(boot: &str) -> crate::state::Instance {
             agent_path: format!("/agent/{pid}"),
             parent_pid: None,
             status: "live".into(),
-            isolation: String::new(),
             title: String::new(),
         });
     }

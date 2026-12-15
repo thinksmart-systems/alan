@@ -76,6 +76,32 @@ async fn same_agent_clients_keep_results_and_ordered_cwd_after_targeted_cancel()
     assert_eq!(failed["call_id"], failure);
     assert_eq!(failed["exit_code"], 7);
     assert_eq!(failed["output"]["stderr"], "failure");
+    let pid = String::from_utf8(
+        a.cat("/mnt/service-manager/units/root-agent/pid")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let owner = format!("/proc/{}/isolation", pid.trim());
+    let bytes = a.cat(&owner).await.unwrap();
+    assert_eq!(
+        bytes,
+        b.cat(&format!(
+            "{}/isolation",
+            failed["process"].as_str().unwrap()
+        ))
+        .await
+        .unwrap()
+    );
+    let report: alan_agent_protocol::CommandIsolation = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(report.required, None);
+    assert_eq!(
+        report.actual,
+        alan_agent_engine::tools::active_backend_name()
+    );
+    assert!(report.services.is_empty());
+    assert!(a.write(&owner, b"microvm").await.is_err());
+    assert_eq!(b.cat(&owner).await.unwrap(), bytes);
     assert_eq!(command_result(&b, &failure).await, failed);
     assert_eq!(command_result(&a, &a_id).await, a_result);
 

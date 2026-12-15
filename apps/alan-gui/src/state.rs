@@ -2421,7 +2421,6 @@ mod tests {
             agent_path: "/agent/7".into(),
             parent_pid: None,
             status: "running".into(),
-            isolation: String::new(),
             title: String::new(),
         });
         assert_eq!(

@@ -198,6 +198,14 @@ impl Session {
         let usage = parse_usage(&sh.cat(&ui("usage")).await.unwrap_or_default());
         let budget = parse_budget(&sh.cat(&ui("budget")).await.unwrap_or_default());
         let grants = self.grants().await;
+        let command = match alan_agent_protocol::CommandIsolation::path_for(agent) {
+            Some(path) => sh
+                .cat(&path)
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_slice(&v).ok()),
+            None => None,
+        };
         let telemetry = build_turn_telemetry(
             usage.as_ref(),
             budget.as_ref(),
@@ -231,6 +239,7 @@ impl Session {
             usage,
             budget,
             telemetry,
+            command,
             notice,
             rollback_event: None,
             grants,
@@ -358,7 +367,6 @@ impl Session {
                     agent_path: format!("/agent/{pid}"),
                     parent_pid: None,
                     status: "unknown".into(),
-                    isolation: String::new(),
                     title: "Agent".into(),
                 });
                 continue;
@@ -371,22 +379,6 @@ impl Session {
                 .trim()
                 .parse::<u64>()
                 .ok();
-            let cred = lossy(self.shell.cat(&format!("{base}/credentials")).await)
-                .trim()
-                .to_string();
-            let is_root = Some(pid) == root_pid;
-            let isolation = if is_root {
-                "root".to_string()
-            } else if cred.is_empty() || cred == "system" {
-                "subagent".to_string()
-            } else {
-                cred
-            };
-            let title = if is_root {
-                "Root".to_string()
-            } else {
-                "Subagent".to_string()
-            };
             nodes.push(ProcessNode {
                 pid,
                 agent_path: format!("/agent/{pid}"),
@@ -396,8 +388,12 @@ impl Session {
                 } else {
                     status
                 },
-                isolation,
-                title,
+                title: if Some(pid) == root_pid {
+                    "Root"
+                } else {
+                    "Subagent"
+                }
+                .into(),
             });
         }
         (nodes, complete)
@@ -913,6 +909,7 @@ pub struct Snapshot {
     pub usage: Option<Usage>,
     pub budget: Option<Budget>,
     pub telemetry: TurnTelemetry,
+    pub command: Option<alan_agent_protocol::CommandIsolation>,
     pub notice: Option<RuntimeNotice>,
     pub(crate) rollback_event: Option<u64>,
     pub grants: Vec<String>,
@@ -951,7 +948,6 @@ mod tests {
         assert_eq!(nodes[0].agent_path, "/agent/34");
         assert_eq!(nodes[33].agent_path, "/agent/33");
         assert_eq!(nodes[33].status, "unknown");
-        assert!(nodes[33].isolation.is_empty());
     }
 
     #[tokio::test]

@@ -55,6 +55,7 @@ enum PathCheckMode {
 /// Execution result from sandbox
 #[derive(Debug, Clone)]
 pub struct ExecResult {
+    pub isolation: alan_agent_protocol::CommandIsolation,
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
@@ -425,6 +426,12 @@ impl Sandbox {
             let output =
                 command_process::output_with_progress(command, timeout, None, progress).await?;
             return Ok(ExecResult {
+                isolation: alan_agent_protocol::CommandIsolation {
+                    required: None,
+                    actual: "unsandboxed-host-account".into(),
+                    workspace: "Host cwd".into(),
+                    services: vec![],
+                },
                 stdout: String::from_utf8_lossy(&output.stdout).to_string(),
                 stderr: String::from_utf8_lossy(&output.stderr).to_string(),
                 exit_code: output.status.code().unwrap_or(-1),
@@ -507,6 +514,12 @@ impl Sandbox {
             command_process::output_with_progress(command, timeout, None, progress).await?;
 
         Ok(ExecResult {
+            isolation: alan_agent_protocol::CommandIsolation {
+                required: None,
+                actual: backend.name().into(),
+                workspace: "Process mount".into(),
+                services: vec![],
+            },
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
             exit_code: output.status.code().unwrap_or(-1),

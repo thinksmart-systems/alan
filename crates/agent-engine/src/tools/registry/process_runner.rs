@@ -48,6 +48,7 @@ pub struct ToolProcessInvocation {
 /// Kernel-neutral terminal result produced by one Tool executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolProcessOutcome {
+    pub isolation: Option<Vec<u8>>,
     pub output: Vec<u8>,
     pub exit_code: i32,
 }
@@ -56,6 +57,7 @@ impl ToolProcessOutcome {
     pub fn exited(exit_code: i32, output: impl Into<Vec<u8>>) -> Self {
         Self {
             output: output.into(),
+            isolation: None,
             exit_code,
         }
     }
@@ -481,7 +483,7 @@ impl ToolProcessRunner {
             .process_bindings
             .lock()
             .expect("process binding mutex poisoned")
-            .get(&invocation.parent.unwrap_or(invocation.pid))
+            .get(&authority_pid)
             .cloned();
         let binding = process_binding.or_else(|| {
             self.inner
@@ -496,7 +498,6 @@ impl ToolProcessRunner {
                 serde_json::json!({"success": false, "error": "Tool Process has no explicit execution binding"}),
             );
         };
-        let authority_pid = invocation.parent.unwrap_or(invocation.pid);
         let authority = self
             .inner
             .process_authorities
@@ -567,6 +568,16 @@ impl ToolProcessRunner {
         };
         match result {
             Ok(mut output) => {
+                // Only the built-in shell supplies execution metadata, never
+                // stdout, a package response, or the caller's requested minimum.
+                let isolation = if name == "bash" && self.inner.tools.contains_key(name) {
+                    output
+                        .as_object_mut()
+                        .and_then(|o| o.remove("execution"))
+                        .and_then(|v| serde_json::to_vec(&v).ok())
+                } else {
+                    None
+                };
                 context.project_value(&mut output);
                 if let Some(scope) = read_only_before
                     && self.process_presentation_scope(authority_pid).as_ref() == Some(&scope)
@@ -582,7 +593,10 @@ impl ToolProcessRunner {
                         receipts.pop_first();
                     }
                 }
-                process_json_outcome(0, output)
+                ToolProcessOutcome {
+                    isolation,
+                    ..process_json_outcome(0, output)
+                }
             }
             Err(error) => process_json_outcome(
                 1,
@@ -628,6 +642,9 @@ impl alan_kernel::ProcessRunner for ToolProcessRunner {
                 alan_ap::InProcessTransport::new(Arc::new(mount_fs)),
             )
             .await;
-        alan_kernel::ProcessOutcome::exited(outcome.exit_code, outcome.output)
+        alan_kernel::ProcessOutcome {
+            isolation: outcome.isolation,
+            ..alan_kernel::ProcessOutcome::exited(outcome.exit_code, outcome.output)
+        }
     }
 }

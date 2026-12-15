@@ -10,6 +10,7 @@
 //!   self/                 # current Process view; namespace qid versions live authority
 //!   <pid>/
 //!     status              # "running" | "exited"
+//!     isolation           # last command report from the runner, or empty
 //!     parent              # parent pid, or "" for none
 //!     credentials         # uname
 //!     exit                # exit code once exited, else ""
@@ -63,6 +64,8 @@ pub struct ProcessInvocation {
 
 /// The terminal result produced by a user-space process runner.
 pub struct ProcessOutcome {
+    /// Optional opaque isolation evidence supplied by the trusted runner.
+    pub isolation: Option<Vec<u8>>,
     pub output: Vec<u8>,
     pub exit_code: i32,
 }
@@ -71,6 +74,7 @@ impl ProcessOutcome {
     pub fn exited(exit_code: i32, output: impl Into<Vec<u8>>) -> Self {
         Self {
             output: output.into(),
+            isolation: None,
             exit_code,
         }
     }
@@ -95,6 +99,7 @@ enum Node {
     SelfNamespace,
     Proc(Pid),
     Status(Pid),
+    Isolation(Pid),
     Parent(Pid),
     Credentials(Pid),
     Exit(Pid),

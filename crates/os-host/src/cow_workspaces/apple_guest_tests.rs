@@ -109,6 +109,10 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
         json!({"command":"test $(uname -s) = Linux && exit 33","isolation":"sandbox","inputs":[]}),
         &inherited,
     ).await?;
+    assert_eq!(
+        result["execution"],
+        json!({"required":"microvm","actual":"apple-microvm","workspace":"disposable CoW","services":[]})
+    );
     assert_eq!(result["exit_code"], 33);
     assert_eq!(result["isolation"], "microvm");
     assert_eq!(fs::read_to_string(source.join("src/lib.rs"))?, module);
@@ -192,6 +196,14 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
         let result = pending.await?;
         assert_eq!(result["exit_code"], 0, "{result}");
         assert_eq!(result["stdout"], "revoked\n", "{result}");
+        let mut services = result["execution"]["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>();
+        services.sort();
+        assert_eq!(services, ["/agent/self", "/mnt/github", "/mnt/metrics"]);
         assert!(check("touch native").await.is_err());
     } else {
         assert!(

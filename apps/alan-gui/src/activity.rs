@@ -258,7 +258,6 @@ mod tests {
             status: "running".into(),
             parent_pid: Some(8),
             title: "Reviewer".into(),
-            isolation: String::new(),
         });
         assert_eq!(i.agent_status(path), "unknown");
         i.snap.peers_observed = Some(std::time::Instant::now());

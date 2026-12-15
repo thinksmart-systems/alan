@@ -101,6 +101,12 @@ impl LinuxReifiedNamespaceRunner {
         let exit_code = output.status.code().unwrap_or(-1);
         if setup_marker_was_written(&temp_root.setup_marker) {
             return Ok(ExecResult {
+                isolation: alan_agent_protocol::CommandIsolation {
+                    required: None,
+                    actual: SandboxBackendKind::LinuxReifiedNamespace.name().into(),
+                    workspace: "reified namespace".into(),
+                    services: vec![],
+                },
                 stdout,
                 stderr,
                 exit_code,

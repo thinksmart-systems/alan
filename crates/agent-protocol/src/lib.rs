@@ -50,10 +50,10 @@ pub use process::{
 };
 pub use reasoning::{ReasoningControls, ReasoningEffort};
 pub use spawn::{
-    AGENT_DEFINITION_DESCRIPTOR_NAME, DelegatedCapabilityDecision, DelegatedCapabilityRecovery,
-    DelegatedCapabilityRequirement, DelegatedNamespaceSummary, DelegatedSpawnContext,
-    ExecutionIsolation, SpawnHandle, SpawnHostMount, SpawnLaunchInputs, SpawnMountAccess,
-    SpawnRuntimeOverrides, SpawnSpec, SpawnSpecValidationError, SpawnTarget,
+    AGENT_DEFINITION_DESCRIPTOR_NAME, CommandIsolation, DelegatedCapabilityDecision,
+    DelegatedCapabilityRecovery, DelegatedCapabilityRequirement, DelegatedNamespaceSummary,
+    DelegatedSpawnContext, ExecutionIsolation, SpawnHandle, SpawnHostMount, SpawnLaunchInputs,
+    SpawnMountAccess, SpawnRuntimeOverrides, SpawnSpec, SpawnSpecValidationError, SpawnTarget,
     SpawnToolProfileOverride,
 };
 mod ui_skills;

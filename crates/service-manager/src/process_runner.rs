@@ -75,7 +75,10 @@ impl ProcessRunner for SystemProcessRunner {
                         )),
                     )
                     .await;
-                ProcessOutcome::exited(outcome.exit_code, outcome.output)
+                ProcessOutcome {
+                    isolation: outcome.isolation,
+                    ..ProcessOutcome::exited(outcome.exit_code, outcome.output)
+                }
             }
             None => ProcessOutcome::exited(127, b"executable has no Process image\n"),
         }
