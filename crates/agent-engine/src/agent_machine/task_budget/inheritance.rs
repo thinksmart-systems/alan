@@ -1,6 +1,6 @@
 //! Process-bound access to an existing Machine ledger, never a new task manager.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -28,8 +28,7 @@ pub struct TaskBudgetBinding {
     current: Arc<Mutex<Option<TaskBudget>>>,
     parent: Option<TaskBudget>,
     process_stop: super::CancellationToken,
-    authorized_workstreams: Arc<Mutex<HashMap<String, Option<String>>>>,
-    workstream: Option<String>,
+    authorized_workstreams: Arc<Mutex<HashSet<String>>>,
 }
 
 impl TaskBudgetBinding {
@@ -48,7 +47,6 @@ impl TaskBudgetBinding {
         Ok(Self {
             current: Default::default(),
             parent: Some(parent),
-            workstream: None,
             process_stop: self.process_stop.child_token(),
             authorized_workstreams: Default::default(),
         })
@@ -57,10 +55,7 @@ impl TaskBudgetBinding {
     /// Mint a single-use in-memory lease authorizing a Root-dispatched async
     /// child workstream to run beyond Root's immediate dispatch turn while
     /// staying bound to the parent Process lifetime (`process_stop`).
-    pub(crate) async fn authorize_async_workstream(
-        &self,
-        name: Option<&str>,
-    ) -> Result<Option<String>> {
+    pub(crate) async fn authorize_async_workstream(&self) -> Result<Option<String>> {
         ensure!(
             !self.process_stop.is_cancelled(),
             "parent Agent Process has exited"
@@ -82,7 +77,7 @@ impl TaskBudgetBinding {
         self.authorized_workstreams
             .lock()
             .expect("authorized workstreams mutex poisoned")
-            .insert(lease_id.clone(), name.map(str::to_owned));
+            .insert(lease_id.clone());
         Ok(Some(lease_id))
     }
 
@@ -97,21 +92,16 @@ impl TaskBudgetBinding {
             .lock()
             .expect("authorized workstreams mutex poisoned")
             .remove(lease_id);
-        let workstream = removed
-            .context("child Agent Process async workstream lease is invalid or already consumed")?;
+        ensure!(
+            removed,
+            "child Agent Process async workstream lease is invalid or already consumed"
+        );
         Ok(Self {
             current: Default::default(),
             parent: None,
-            workstream,
             process_stop: self.process_stop.child_token(),
             authorized_workstreams: Default::default(),
         })
-    }
-
-    /// Optional display identity carried by the single-use lease.
-    /// It confers no grant and cannot select another Process.
-    pub fn workstream(&self) -> Option<&str> {
-        self.workstream.as_deref()
     }
 
     /// Notify the trusted host's Process-exit guard; captured work cannot outlive it.

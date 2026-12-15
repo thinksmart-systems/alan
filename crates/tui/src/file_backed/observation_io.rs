@@ -11,6 +11,7 @@ enum Kind {
     Budget,
     System1,
     Routing,
+    Metrics,
 }
 
 pub(super) enum Snapshot {
@@ -20,6 +21,7 @@ pub(super) enum Snapshot {
     Budget(Option<alan_agent_protocol::UiBudgetSnapshot>),
     System1(Option<alan_agent_protocol::UiSystem1Snapshot>),
     Routing(Option<routing::RoutingSnapshot>),
+    Metrics(Option<String>),
 }
 
 pub(super) struct Readers {
@@ -29,6 +31,7 @@ pub(super) struct Readers {
     pub budget: Request,
     pub system1: Request,
     pub routing: Request,
+    pub metrics: Request,
 }
 
 impl Readers {
@@ -43,7 +46,8 @@ impl Readers {
             usage: start_usage(shell.clone(), tx.clone(), jobs),
             budget: start_budget(shell.clone(), tx.clone(), jobs),
             system1: start_system1(shell.clone(), tx.clone(), jobs),
-            routing: start_routing(shell, tx, jobs),
+            routing: start_routing(shell.clone(), tx.clone(), jobs),
+            metrics: start_kind(shell, Kind::Metrics, tx, jobs),
         }
     }
 
@@ -65,6 +69,9 @@ impl Readers {
         }
         if !app.routing.owner.is_empty() {
             request(&self.routing, app.routing.owner.clone());
+        }
+        if !app.agent_path.is_empty() {
+            request(&self.metrics, app.agent_path.clone());
         }
     }
 
@@ -98,7 +105,8 @@ impl Readers {
             }
             FileBackedEvent::UsageChanged { owner } => {
                 if owner == app.usage.owner {
-                    request(&self.usage, owner);
+                    request(&self.usage, owner.clone());
+                    request(&self.metrics, owner);
                 }
             }
             FileBackedEvent::UsageUnavailable { owner } => {
@@ -109,7 +117,8 @@ impl Readers {
             }
             FileBackedEvent::BudgetChanged { owner } => {
                 if owner == app.budget.owner {
-                    request(&self.budget, owner);
+                    request(&self.budget, owner.clone());
+                    request(&self.metrics, owner);
                 }
             }
             FileBackedEvent::BudgetUnavailable { owner } => {
@@ -143,6 +152,7 @@ impl Readers {
                     Snapshot::Budget(_) => &self.budget,
                     Snapshot::System1(_) => &self.system1,
                     Snapshot::Routing(_) => &self.routing,
+                    Snapshot::Metrics(_) => &self.metrics,
                 };
                 apply(app, req, revision, &owner, snapshot);
             }
@@ -223,6 +233,7 @@ fn start_kind(
                 Kind::Budget => Snapshot::Budget(budget::read_budget(&shell, &owner).await),
                 Kind::System1 => Snapshot::System1(system1::read_system1(&shell, &owner).await),
                 Kind::Routing => Snapshot::Routing(routing::read_routing(&shell, &owner).await),
+                Kind::Metrics => Snapshot::Metrics(read_metrics_summary(&shell).await),
             };
             if tx
                 .send(FileBackedEvent::ObservationRead {
@@ -279,8 +290,30 @@ pub(super) fn apply(
             app.apply_routing(owner, snapshot);
             refresh_status_modal_if_open(app);
         }
+        Snapshot::Metrics(summary) => {
+            app.metrics_summary = summary;
+        }
         _ => {}
     }
+}
+
+async fn read_metrics_summary(shell: &alan_shell::Shell) -> Option<String> {
+    let bytes = shell.cat("/mnt/metrics/summary.json").await.ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let active = value["active_workstreams"].as_u64().unwrap_or(0);
+    let idle = value["idle_workstreams"].as_u64().unwrap_or(0);
+    let tokens = match value["total_tokens"].as_u64() {
+        Some(total) => format!("{total} tok"),
+        None => "tokens partial".to_string(),
+    };
+    let partial = if value["partial"].as_bool() == Some(true) {
+        " · partial"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{tokens} · {active} active / {idle} idle workstreams{partial}"
+    ))
 }
 
 #[cfg(test)]

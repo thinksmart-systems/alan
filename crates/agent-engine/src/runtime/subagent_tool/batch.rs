@@ -251,10 +251,7 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                             apply_isolated_workspace_to_spawn_spec(&mut spec, isolated);
                         }
                         let lease = if request.background {
-                            match runtime
-                                .authorize_async_workstream(request.stream_name.as_deref())
-                                .await
-                            {
+                            match runtime.authorize_async_workstream().await {
                                 Ok(lease) => Ok(lease),
                                 Err(err) => Err(PrelaunchFailure {
                                     status: "task_budget_exhausted".to_string(),
@@ -268,8 +265,11 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                         };
                         match lease {
                             Ok(lease) => {
-                                let child_runtime =
-                                    runtime.child_launch_runtime_with_lease(&spec, lease);
+                                let child_runtime = runtime.child_launch_runtime_with_lease(
+                                    &spec,
+                                    lease,
+                                    request.stream_name.clone(),
+                                );
                                 let resume = if matches!(guard, LaunchGuard::Normal) {
                                     crate::agent_machine::pending_resume::resume_target_for(
                                         &runtime.machine.pending_delegated_resumes,

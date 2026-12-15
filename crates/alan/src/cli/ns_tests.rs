@@ -261,6 +261,22 @@ async fn ns_commands_work_over_live_host_and_enforce_client_write_bounds() {
     assert_eq!(stats["total_tokens"], 15, "{stats}");
     assert!(stats["cost_usd"].is_null());
     assert_eq!(stats["partial"], true);
+    let mut metrics_out = Vec::new();
+    run_with_shell(
+        &shell,
+        NsAction::Metrics {
+            workstream: None,
+            follow: false,
+        },
+        None,
+        &mut metrics_out,
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    let cli_stats: serde_json::Value = serde_json::from_slice(&metrics_out).unwrap();
+    assert_eq!(cli_stats["total_tokens"], 15);
+    assert_eq!(cli_stats["partial"], true);
     let bytes = tokio::time::timeout(std::time::Duration::from_secs(3), telemetry.read(65536))
         .await
         .unwrap()

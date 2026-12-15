@@ -119,6 +119,15 @@ pub enum NsAction {
         #[arg(long = "mount-dir", value_name = "PATH")]
         mount_dir: PathBuf,
     },
+    /// Read live read-only telemetry from `/mnt/metrics` (`summary.json`, `workstreams/<name>.json`, or `events`).
+    Metrics {
+        /// Optional workstream name (reads `/mnt/metrics/workstreams/<name>.json` instead of `summary.json`).
+        #[arg(long, value_name = "NAME")]
+        workstream: Option<String>,
+        /// Follow live NDJSON telemetry events from `/mnt/metrics/events`.
+        #[arg(long, conflicts_with = "workstream")]
+        follow: bool,
+    },
 }
 
 /// CLI value enum for `InputMode`.
@@ -696,6 +705,56 @@ where
         }
         NsAction::Reify { .. } => {
             anyhow::bail!("`alan ns reify` must be invoked directly via `alan ns reify`")
+        }
+        NsAction::Metrics { workstream, follow } => {
+            if follow {
+                let mut stream = shell
+                    .tail_from("/mnt/metrics/events", 0)
+                    .await
+                    .context("open /mnt/metrics/events")?;
+                loop {
+                    let read_result = tokio::select! {
+                        biased;
+                        _ = &mut shutdown => break,
+                        res = stream.read(65_536) => res,
+                    };
+                    match read_result {
+                        Ok(bytes) if bytes.is_empty() => break,
+                        Ok(bytes) => {
+                            out.write_all(&bytes).await?;
+                            out.flush().await?;
+                        }
+                        Err(err) => {
+                            let _ = stream.close().await;
+                            return Err(err.into());
+                        }
+                    }
+                }
+                let _ = stream.close().await;
+            } else {
+                let path = match workstream {
+                    Some(name) => {
+                        anyhow::ensure!(
+                            !name.is_empty()
+                                && !name.contains(['/', '\\'])
+                                && !matches!(name.as_str(), "." | ".."),
+                            "invalid workstream name `{name}`"
+                        );
+                        format!("/mnt/metrics/workstreams/{name}.json")
+                    }
+                    None => "/mnt/metrics/summary.json".to_string(),
+                };
+                let bytes = shell
+                    .cat(&path)
+                    .await
+                    .with_context(|| format!("read `{path}`"))?;
+                out.write_all(&bytes).await?;
+                if !bytes.ends_with(b"\n") {
+                    out.write_all(b"\n").await?;
+                }
+                out.flush().await?;
+            }
+            Ok(())
         }
     }
 }

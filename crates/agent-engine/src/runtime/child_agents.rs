@@ -272,6 +272,7 @@ impl ChildProcessLaunch<'_> {
                     attempt_spec.clone(),
                     self.resume,
                     self.parent.async_workstream_lease.clone(),
+                    self.parent.workstream_name.clone(),
                 );
                 Ok((plan, decision, descriptors, request))
             })();
@@ -322,6 +323,7 @@ fn build_child_executable_request(
     attempt_spec: SpawnSpec,
     resume: Option<&crate::agent_machine::pending_resume::ResumeTarget>,
     async_workstream_lease: Option<String>,
+    workstream_name: Option<String>,
 ) -> AgentExecutableRequest {
     AgentExecutableRequest {
         initial_task: task_context::build_child_task_text(task_context, &attempt_spec),
@@ -333,6 +335,7 @@ fn build_child_executable_request(
         // workstream checkpoint recovery passes an empty request_id for a fresh Op::Turn.
         inherited_resume: resume.is_some_and(|target| !target.request_id.is_empty()),
         async_workstream_lease,
+        workstream_name,
     }
 }
 

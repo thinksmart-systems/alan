@@ -34,6 +34,7 @@ pub(crate) struct ChildLaunchRuntime {
     pub(super) capability_view: Option<ResolvedCapabilityView>,
     pub(super) task_context: ChildTaskContext,
     pub(super) async_workstream_lease: Option<String>,
+    pub(super) workstream_name: Option<String>,
 }
 
 impl ChildLaunchRuntime {
@@ -53,11 +54,17 @@ impl ChildLaunchRuntime {
             capability_view,
             task_context,
             async_workstream_lease: None,
+            workstream_name: None,
         }
     }
 
     pub(crate) fn with_async_workstream_lease(mut self, lease: Option<String>) -> Self {
         self.async_workstream_lease = lease;
+        self
+    }
+
+    pub(crate) fn with_workstream_name(mut self, name: Option<String>) -> Self {
+        self.workstream_name = name;
         self
     }
 }

@@ -41,6 +41,7 @@ mod tests {
             recovery_rollout: None,
             inherited_resume: inherited,
             async_workstream_lease: None,
+            workstream_name: None,
         }
     }
 

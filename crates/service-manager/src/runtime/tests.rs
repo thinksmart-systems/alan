@@ -567,6 +567,7 @@ async fn child_agent_executes_through_proc_clone_and_cleans_up_agentfs() {
         inherited_resume: false,
         recovery_rollout: None,
         async_workstream_lease: None,
+        workstream_name: None,
     };
     let exec = alan_agent_protocol::ProcessExecSpec {
         executable: "/bin/alan-agent".to_string(),

@@ -362,7 +362,10 @@ impl AgentRuntimeService {
         let metrics = self.metrics.start(
             pid.0,
             parent,
-            launch.template.task_budget_binding.workstream(),
+            launch
+                .request
+                .as_ref()
+                .and_then(|request| request.workstream_name.as_deref()),
             &launch.namespace,
         );
         let credentials = invocation.credentials.clone();

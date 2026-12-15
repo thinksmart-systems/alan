@@ -320,9 +320,16 @@ fn workstream_checkpoint_recovery_uses_recovery_rollout_without_inherited_resume
         child_pid: None,
         rollout_path: Some("/tmp/ws-ckpt.jsonl".to_string()),
     };
-    let ws_req = build_child_executable_request(&ctx, spec(), Some(&ckpt_target), None);
+    let ws_req = build_child_executable_request(
+        &ctx,
+        spec(),
+        Some(&ckpt_target),
+        None,
+        Some("review".to_string()),
+    );
     assert_eq!(ws_req.resume, None);
     assert!(!ws_req.inherited_resume);
+    assert_eq!(ws_req.workstream_name.as_deref(), Some("review"));
     assert_eq!(
         ws_req.recovery_rollout.as_deref(),
         Some("/tmp/ws-ckpt.jsonl")
@@ -333,7 +340,8 @@ fn workstream_checkpoint_recovery_uses_recovery_rollout_without_inherited_resume
         child_pid: Some("9".to_string()),
         rollout_path: Some("/tmp/inherited.jsonl".to_string()),
     };
-    let inherited_req = build_child_executable_request(&ctx, spec(), Some(&inherited_target), None);
+    let inherited_req =
+        build_child_executable_request(&ctx, spec(), Some(&inherited_target), None, None);
     assert_eq!(inherited_req.resume.as_deref(), Some("req-1"));
     assert!(inherited_req.inherited_resume);
     assert_eq!(
