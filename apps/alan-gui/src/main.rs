@@ -108,6 +108,7 @@ fn main() -> std::process::ExitCode {
             app_id: alan_gui::APP_ID.to_owned(),
             size: (1280, 820),
             keep_alive_on_close: true,
+            background: std::env::var("ALAN_GUI_BACKGROUND").as_deref() == Ok("1"),
             ..Default::default()
         },
     )
