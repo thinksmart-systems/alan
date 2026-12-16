@@ -1,5 +1,17 @@
 # Tasks
 
+## Product readiness prerequisites
+
+Use the [delivery order](../../../docs/adr/0068-personal-computing-and-composable-intelligence.md#delivery-map)
+and [scenario matrix](acceptance-matrix.md#product-regression-scenarios).
+Open the scoped changes in sequence. Verify the current main after each merge.
+
+- [ ] Record distinct release and candidate identities, run the same checks and retain failures and unsupported cases.
+- [ ] Check independent first use (A1, A3, A4) and command and delegation evidence (B1–B2).
+- [ ] Verify B3 and C1–C3 from the actual desktop against independent runtime and file observations.
+- [ ] Verify A2 in Codex and Antigravity separately, including upgrades and disconnect.
+- [ ] Calibrate D1–D2 before freezing the formal sample. Keep primary-Agent results separate.
+
 ## 1. Delivery bookkeeping and pilot
 - [x] 1.1 Verify the merged canonical closure of Linux, installation, repeated development and composer; validate exact deltas, archive references and current disposition receipts. See [post-merge verification](planning-delivery.md#post-merge-verification--2026-10-23).
 - [ ] 1.2 Freeze a finite pilot plan and isolated Alan/website snapshots; verify the primary website checkout and its deployment remain unchanged.

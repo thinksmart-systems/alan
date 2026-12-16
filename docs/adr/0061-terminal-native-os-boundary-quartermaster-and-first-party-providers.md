@@ -1,5 +1,9 @@
 # Terminal-native Alan, OS-boundary security, Quartermaster extension hub and four first-party providers
 
+Scope amendment — [ADR-0064](0064-file-tree-native-alan-gui-direction.md)
+allows the optional file-native NSH companion. The retirement below applies
+to the former terminal-host desktop. Standard terminals remain independent.
+
 Status: accepted 2026-11-19. Amends ADR-0054 (terminal-host preference), ADR-0056
 (Herdr wording) and the sequencing of ADR-0060; retains ADR-0030 (Quartermaster),
 ADR-0050 (Host Mount grant ownership) and ADR-0051 (Connection Service owns

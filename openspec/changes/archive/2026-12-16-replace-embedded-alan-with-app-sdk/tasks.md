@@ -1,7 +1,7 @@
 # Tasks
 
 ## 1. Architecture & Specification
-- [x] Author [ADR-0069](../../../docs/adr/0069-app-fileserver-and-thin-ap-client.md) documenting shared identity, isolated app state, `alan-app-sdk` bidirectional `aP` decoupling, and `EmbeddedAlan` deprecation.
+- [x] Author [ADR-0069](../../../../docs/adr/0069-app-fileserver-and-thin-ap-client.md) documenting shared identity, isolated app state, `alan-app-sdk` bidirectional `aP` decoupling, and `EmbeddedAlan` deprecation.
 - [x] Create OpenSpec change `replace-embedded-alan-with-app-sdk` (`proposal.md`, `design.md`, `tasks.md`, `specs/app-sdk/spec.md`, `specs/embed-alan-runtime/spec.md`) and verify `just openspec-check`.
 
 ## 2. Thin `alan-app-sdk` Crate (`crates/app-sdk`)
@@ -21,3 +21,4 @@
 
 ## 4. Verification
 - [x] Run `just openspec-check`, `just fmt`, targeted `cargo test`, `scripts/check-rust-architecture.sh`, `scripts/check-rust-source-size.sh`, and `just quality`.
+- [x] Verify [#1333](https://github.com/thinksmart-systems/alan/pull/1333) merged as `bb877e99`, with review threads resolved. Sync app-sdk and embed-alan-runtime, then archive. This covers the SDK and Host boundary, not downstream application migrations.

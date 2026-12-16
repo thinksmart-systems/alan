@@ -10,11 +10,9 @@ historical plans.
 ### Requirement: Product lifecycle and implementation status are explicit
 Current specifications and active plans SHALL distinguish supported product
 surfaces, accepted but unimplemented direction, parked work, and cancelled
-work. Alan for macOS and its desktop implementation are retired; desktop-only
-contracts are historical rather than active maintenance obligations. This does
-not retire macOS platform support, alan9 Host, credentials, Host Mounts,
-sandboxing, or user stores. The standalone CLI/Host distribution is the
-supported delivery surface.
+work. The former terminal-host desktop is retired. The standalone CLI and
+optional NSH companion have distinct distribution contracts. macOS platform
+security, credentials, Host Mounts and user stores remain supported.
 
 #### Scenario: Removed desktop contract is consulted
 - **WHEN** an agent encounters a former macOS desktop, shell-workspace,
@@ -28,8 +26,8 @@ supported delivery surface.
   command-line product
 - **THEN** it uses the standalone CLI/Host capability and current Rust/Host
   guides
-- **AND** it does not select an app-bundle, Sparkle, appcast, or embedded-CLI
-  path
+- **AND** it consults [alan-app-distribution](../alan-app-distribution/spec.md)
+  for macOS bundle selection and keeps the standalone archive GUI-independent
 
 #### Scenario: An old implementation plan is resumed
 - **WHEN** an agent considers a parked or cancelled change
@@ -131,7 +129,7 @@ system outside OpenSpec.
   `docs/spec/`, `plans/`, or `docs/superpowers/` contract-source links
 
 ### Requirement: Removed desktop contracts are historical
-After desktop source removal, Alan SHALL treat its desktop-only macOS,
+Alan SHALL treat the removed terminal-host desktop,
 shell-core and workspace contracts as retired history, not active maintenance
 or deferred GUI delivery. Current plans SHALL preserve standalone CLI/Host
 platform security and existing q Skill distribution. Generic executable

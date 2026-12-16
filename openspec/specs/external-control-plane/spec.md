@@ -1,6 +1,10 @@
-# Spec Delta
+# external-control-plane Specification
 
-## ADDED Requirements
+## Purpose
+
+Define foreground attachment, file-native command, RPC and MCP behavior over aP.
+
+## Requirements
 
 ### Requirement: Engine emits AgentSettled quiescence and correlated ControlResult events
 The Agent Engine SHALL emit `UiEvent::AgentSettled` on `machine/ui/events` after transitioning to `UiActivityState::Idle` with empty pending and active queues, no active retries or recovery, and zero unresolved blocking yields, and SHALL execute `ctl-v1` envelopes written to `machine/ctl` and emit correlated `UiEvent::ControlResult` events while rejecting `unsafe-host-account` fail-closed.
@@ -56,8 +60,8 @@ The Agent Engine SHALL emit `UiEvent::AgentSettled` on `machine/ui/events` after
 `alan mcp-serve [--attach]` SHALL speak JSON-RPC 2.0 over stdin/stdout using workspace dependencies only, exposing `alan_start`, `alan_submit`, `alan_wait`, `alan_respond_yield`, `alan_control`, `alan_inspect`, and `alan_stop` plus read-only `alan://` resources, and SHALL end hosted instances cleanly on stdin EOF without spawning an ambient background daemon.
 
 #### Scenario: MCP client initializes, drives a turn, and inspects alan:// resources
-- **WHEN** an MCP client sends `initialize`, `tools/list`, `tools/call` for `alan_start` / `alan_submit` / `alan_wait`, and `resources/read` for `alan://agent/root/machine/status`
-- **THEN** `alan mcp-serve` returns valid JSON-RPC 2.0 results backed exclusively by `RootAgentClient` and `EmbedEventStream` over `aP`, keeping stdout free of non-protocol logs
+- **WHEN** an MCP client sends `initialize`, `tools/list`, `tools/call` for `alan_start` / `alan_submit` / `alan_wait`, and `resources/read` for `alan://<instance_id>/agent/root/machine/ui/activity`
+- **THEN** `alan mcp-serve` returns valid JSON-RPC 2.0 results backed by the attached `aP` namespace and its event streams, keeping stdout free of non-protocol logs
 
 #### Scenario: MCP client stops or closes stdin
 - **WHEN** the MCP client calls `alan_stop` or closes stdin

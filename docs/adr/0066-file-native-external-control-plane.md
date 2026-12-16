@@ -1,6 +1,6 @@
 # File-Native External Control Plane (Layered aP, Host Serve, RPC, and MCP)
 
-Status: external control design. See the owning change for closure status.
+Implemented in #1222. See the [external control contract](../../openspec/specs/external-control-plane/spec.md).
 ADR-0068 preserves this boundary. The desktop and Live Apps cannot use
 presentation controls as a privileged route to this command plane.
 Refines [ADR-0024](0024-plan9-kernel-model.md),
@@ -34,6 +34,23 @@ At the same time, Alan already ships a stronger multi-client file-server substra
 What is missing is a coherent, layered external control plane built **strictly on top of `aP` and `AgentActorView::Client`** that connects Alan's file-tree substrate to script, RPC, and MCP callers without introducing a background daemon or a side-channel control protocol.
 
 ## Decisions
+
+### Product readiness direction (pending)
+
+Keep the seven tools below. Make common tasks usable without a Skill. Use
+tool descriptions for entry, the authorized Namespace for live discovery,
+and shared guidance for advanced workflows. Client registration belongs to
+the Host. It confers neither model credentials nor project grants.
+Pin the explicitly selected boot and Agent. Require authorization before
+reuse. See [ADR-0071](0071-revocable-agent-delegation.md).
+
+Use command intent for deterministic execution and Agent intent for reasoning.
+Quiescence is distinct from a turn outcome and independent verification.
+Preserve submission identity, bounded previews, actual exit status when known
+and evidence paths. On ambiguous attribution or timeout inspect before retry.
+Keep one outstanding delegation per target until results can be attributed.
+MCP wait reports `yield`. One-shot JSON reports `yielded` on interruption
+for user input.
 
 ### Layer 0: Quiescence and Correlated Control Contracts (`crates/agent-protocol`, `crates/agentfs`, `crates/agent-engine`)
 
@@ -78,7 +95,7 @@ What is missing is a coherent, layered external control plane built **strictly o
 1. **`alan mcp-serve`**:
    Pure-Rust JSON-RPC 2.0 stdio MCP server (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `resources/list`, `resources/read`) compiled with existing workspace dependencies over `AlanOsHost` / `RootAgentClient` / `EmbedEventStream` (plus `--attach` support for an existing live instance).
    - **7 coarse-grained tools**: `alan_start`, `alan_submit`, `alan_wait`, `alan_respond_yield`, `alan_control`, `alan_inspect`, `alan_stop`.
-   - **Read-only `alan://` resources**: `alan://proc`, `alan://agent/root/machine/status`, `alan://agent/root/machine/tape`, `alan://agent/root/requests` (and agent-scoped variants).
+   - **Read-only `alan://` resources**: the selected target’s activity, plan and Tape, plus `alan://<instance_id>/proc`. Use `alan_inspect` for scoped directory and file reads.
 2. **External orchestrator skill (`.agents/skills/alan-external-control/SKILL.md`)**:
    Documents when and how external orchestrators (such as Antigravity) delegate tasks to Alan—highlighting OS sandboxing + `--grant` + `--smart`, Tier-3 CoW isolation, `response_schema`, `memfs` continuity, HITE `alan attach` handoff, `alan mcp-serve`, `alan rpc` / `scripts/external-control/alan_rpc_client.py`, and `alan host serve --reify-ro` + `alan ns`.
 
@@ -106,4 +123,4 @@ What is missing is a coherent, layered external control plane built **strictly o
 - [ADR-0061: Terminal-Native Alan, OS-Boundary Security, Quartermaster and First-Party Providers](0061-terminal-native-os-boundary-quartermaster-and-first-party-providers.md)
 - [ADR-0063: Actor-Isolated FileServers, Multi-Writer Boundaries, and Event-Driven Process Supervision](0063-actor-fileserver-multi-writer-and-event-supervision.md)
 - [ADR-0064: File-Tree-Native Alan GUI Direction](0064-file-tree-native-alan-gui-direction.md)
-- [OpenSpec change `add-file-native-external-control-plane`](../../openspec/changes/add-file-native-external-control-plane/proposal.md)
+- [OpenSpec change `add-file-native-external-control-plane`](../../openspec/changes/archive/2026-12-16-add-file-native-external-control-plane/proposal.md)

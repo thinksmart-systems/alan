@@ -23,5 +23,5 @@ None.
 
 ## Impact
 
-- Records [ADR-0066](../../../docs/adr/0066-file-native-external-control-plane.md) and enables external tools and humans to share the exact same live `/agent/root` over `AgentActorView::Client` (Human-in-the-End) without adding workspace dependencies, background daemons, or side-channel transports.
+- Records [ADR-0066](../../../../docs/adr/0066-file-native-external-control-plane.md) and enables external tools and humans to share the exact same live `/agent/root` over `AgentActorView::Client` (Human-in-the-End) without adding workspace dependencies, background daemons, or side-channel transports.
 - Preserves existing `host-command-plane`, `local-alan-os-attachment`, `os-boundary-security`, and `embed-alan-runtime` contracts.

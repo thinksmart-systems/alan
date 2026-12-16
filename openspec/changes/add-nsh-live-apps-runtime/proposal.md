@@ -1,6 +1,6 @@
 # Proposal: Plan 9 `rio`-Style Alan Desktop OS UI, `nsh` `.nshpkg` Live Apps Runtime, and `/mnt/ui/<app>` Bridge
 
-> Follow Phase 7. Exercise the two real starter apps through direct scoped operations. Keep Fusion and guest verification separate. No generic handler registry is required. Phases 3–5 are deferred.
+> **Paused.** Require an explicit decision after product readiness and daily-use qualification. Exercise the two real starter apps through direct scoped operations. Keep Fusion and guest verification separate. No generic handler registry is required. Phases 3–5 are deferred.
 
 ## Why
 

@@ -6,6 +6,12 @@ Alan can complete bounded coding tasks, but historical qualification does not es
 
 ## What Changes
 
+- Verify Alan as the primary Agent without external clients. Score external
+  use of OS operations and delegation to Alan separately. Keep the standard
+  terminal cohort and add native GUI and MCP regression evidence.
+- Compare an identified baseline with a distinct candidate using identical
+  checks. Keep deterministic fixtures separate from real model outcomes.
+
 - Qualify personal macOS work in a standard terminal in Alan and active TypeScript/`pnpm` web repositories (`thinksmart.systems`, `alan/website`, and optionally `realmorrisliu.com`) over two consecutive weeks and at least fifty real tasks.
 - Preserve initial outcomes, classify every intervention, verify actual effects, and compare matched tasks with Codex where possible.
 - Freeze task budgets and acceptance inputs after a bounded pilot; report unavailable cost honestly.

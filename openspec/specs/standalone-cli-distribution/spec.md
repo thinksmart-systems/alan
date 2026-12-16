@@ -2,20 +2,20 @@
 
 ## Purpose
 Defines the supported terminal distribution boundary for the standalone Alan
-CLI and its linked foreground alan9 composition after the macOS desktop product
-is retired.
+CLI and its linked foreground alan9 composition. The optional macOS bundle
+has a separate [distribution contract](../alan-app-distribution/spec.md).
 ## Requirements
 ### Requirement: Standalone distribution contains the foreground CLI
 
 The supported local and release distribution SHALL provide `alan` as a
 standalone executable with its linked foreground alan9 composition. It SHALL
 NOT require or distribute separate product executables named `alan-os-host` or
-`alan-os-host-dev`. The distribution MUST NOT provide an `alan-dev` alias or a second install channel. Native platform adapters and service
+`alan-os-host-dev`. The distribution MUST NOT provide an `alan-dev` alias or a second dev executable identity. Native platform adapters and service
 libraries remain part of the CLI composition.
 
 #### Scenario: Release archive is assembled
 
-- **WHEN** a release archive is produced for a supported target
+- **WHEN** a standalone CLI archive is produced for a supported target
 - **THEN** it contains only the `alan` executable and distribution metadata
 - **AND** its manifest identifies the target and the CLI entry points
 - **AND** it does not contain separate Host executables
@@ -36,8 +36,8 @@ libraries remain part of the CLI composition.
 
 ### Requirement: Installation is explicit and non-destructive
 
-The repository SHALL provide one installer with a configurable destination for
-the standalone `alan` CLI. The installer MUST refuse to overwrite
+The repository SHALL provide a configurable destination for the standalone
+`alan` CLI. By default the standalone installer MUST refuse to overwrite
 or retire a non-owned or modified file and MUST NOT edit shell startup files,
 user data stores, credentials, installed applications, or launchd registrations.
 Before changing files, it MUST verify every existing owned current or legacy installation path it
@@ -69,7 +69,7 @@ will replace or retire against the applicable verified ownership manifest.
 
 #### Scenario: Destination contains an unrelated file
 
-- **WHEN** a requested target path contains a file not owned by the installer
+- **WHEN** a requested target path contains an unrelated file and no override was requested
 - **THEN** installation fails with the exact conflicting path
 - **AND** the existing file is unchanged
 
