@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Assemble a self-contained macOS Alan.app bundle containing both the Alan
 # pure-Rust nsh GUI binary (`Contents/MacOS/Alan`) and the bundled `alan` CLI
-# binary (`Contents/MacOS/alan`) for app-first `host serve` and terminal attach.
+# binary (`Contents/Resources/bin/alan`) for app-first `host serve` and terminal attach.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -84,9 +84,7 @@ cat >"$APP_BUNDLE/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key>
   <string>Alan</string>
   <key>CFBundleIconFile</key>
-  <string>AppIcon</string>
-  <key>CFBundleIconName</key>
-  <string>AppIcon</string>
+  <string>AppIcon.icns</string>
   <key>CFBundleIdentifier</key>
   <string>systems.thinksmart.alan</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -120,53 +118,10 @@ doc["version"] = version
 pathlib.Path(dst).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 PY
 
-ICON_BUNDLE="$GUI_DIR/assets/AppIcon.icon"
-ICON_MASTER_PNG="$ICON_BUNDLE/Assets/alan-mascot.png"
-if xcrun --find actool >/dev/null 2>&1 && [ -d "$ICON_BUNDLE" ]; then
-  icon_plist_tmp="$(mktemp "${TMPDIR:-/tmp}/alan-icon-plist.XXXXXX")"
-  if ! xcrun actool "$ICON_BUNDLE" \
-    --compile "$APP_BUNDLE/Contents/Resources" \
-    --output-format human-readable-text \
-    --notices --warnings --errors \
-    --output-partial-info-plist "$icon_plist_tmp" \
-    --app-icon AppIcon \
-    --include-all-app-icons \
-    --enable-on-demand-resources NO \
-    --development-region en \
-    --target-device mac \
-    --minimum-deployment-target 14.0 \
-    --platform macosx; then
-    echo "warning: actool failed compiling $ICON_BUNDLE; falling back to iconutil" >&2
-  fi
-  rm -f "$icon_plist_tmp"
-fi
-
-if [ ! -f "$APP_BUNDLE/Contents/Resources/AppIcon.icns" ] && [ -f "$ICON_MASTER_PNG" ]; then
-  iconset_tmp="$(mktemp -d "${TMPDIR:-/tmp}/alan-iconset.XXXXXX")/AppIcon.iconset"
-  mkdir -p "$iconset_tmp"
-  for spec in \
-    "16 icon_16x16.png" \
-    "32 icon_16x16@2x.png" \
-    "32 icon_32x32.png" \
-    "64 icon_32x32@2x.png" \
-    "128 icon_128x128.png" \
-    "256 icon_128x128@2x.png" \
-    "256 icon_256x256.png" \
-    "512 icon_256x256@2x.png" \
-    "512 icon_512x512.png" \
-    "1024 icon_512x512@2x.png"; do
-    sz="${spec%% *}"
-    out_name="${spec#* }"
-    sips -z "$sz" "$sz" "$ICON_MASTER_PNG" --out "$iconset_tmp/$out_name" >/dev/null
-  done
-  iconutil -c icns "$iconset_tmp" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-  rm -rf "$(dirname "$iconset_tmp")"
-fi
-
-if [ ! -s "$APP_BUNDLE/Contents/Resources/AppIcon.icns" ]; then
-  echo "error: failed to generate AppIcon.icns in $APP_BUNDLE/Contents/Resources" >&2
-  exit 1
-fi
+# Keep the approved 16/32 pt “a” and larger “Alan” renditions together.
+# Use one 32 px source. A duplicate 16 pt @2x slot adds a second inset on macOS 27.
+test -s "$GUI_DIR/assets/AppIcon.icns" || { echo "Missing or empty AppIcon.icns" >&2; exit 1; }
+cp "$GUI_DIR/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 SIGN_IDENTITY="${ALAN_CODESIGN_IDENTITY:-${ALAN_SIGN_IDENTITY:-}}"
 SIGN_KEYCHAIN="${ALAN_SIGN_KEYCHAIN:-}"
