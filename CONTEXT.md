@@ -303,6 +303,20 @@ to a handler. Opening a reference never grants the handler additional access.
 LLM role binds select available capabilities within a Process namespace.
 _Avoid_: Kernel Process types, trust levels, mandatory routing stages
 
+## Proactive personal computing (ADR-0070 direction)
+
+**Standing intent** — A goal the user wants Alan to revisit when circumstances
+change. Remembering a goal conveys no permission to observe or act.
+
+**Observation** — A change or fact read from an authorized source, with enough
+identity to revisit its evidence. An unavailable source leaves a gap in coverage.
+
+**Finding** — An observation checked against a standing intent and the relevant
+domain evidence. A finding can be recorded quietly.
+
+**Proposal** — A specific next action offered for a decision, with the evidence
+and target revision that justify it. Accepting it does not broaden existing grants.
+
 ## Terminal presentation
 
 **Renderer-generated role label** — An Alan-authored category label attached to
