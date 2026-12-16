@@ -10,6 +10,19 @@ Without an explicit launch destination or remembered project the desktop SHALL o
 - **THEN** actions above the composer offer project selection, local command entry and setup instructions for external agents without submitting text or granting access
 - **AND** a draft attached to a live instance offers its session history in place of project selection in that list
 
+#### Scenario: Start a separate conversation in the same window tile
+
+- **WHEN** a user presses ⌘N in a project and submits a first task
+- **THEN** the new draft SHALL keep the project and start a fresh conversation in its own tile, without sending to the previous Agent or copying messages, extra grants or drafts
+- **AND** finishing startup in the background SHALL NOT move focus back to the initiating tile
+- **AND** choosing a folder for a new chat SHALL NOT require selecting an existing conversation
+
+#### Scenario: Start without the current project
+
+- **WHEN** a user presses ⇧⌘N, or uses ⌘N without a project
+- **THEN** the same draft SHALL open without a project, disclose temporary scope and start no Host until submission
+- **AND** the first submission SHALL stay in the same tile
+
 #### Scenario: Cancel setup
 
 - **WHEN** a person enters a task and cancels connection or project selection

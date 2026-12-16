@@ -1171,10 +1171,6 @@ pub(crate) fn register_confirm_action_control(store: Store) {
 }
 
 fn shortcuts(store: Store) {
-    on_key("alt+[", move |_| store.step(-1));
-    on_key("alt+]", move |_| store.step(1));
-    on_key("mod+n", move |_| store.new_view());
-
     on_key("mod+k", move |_| {
         store.mount_picker_open.set(false);
         store.palette_open.update(|open| *open = !*open);

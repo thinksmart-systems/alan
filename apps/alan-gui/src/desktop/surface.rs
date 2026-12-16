@@ -1,8 +1,4 @@
-use super::{
-    Target, instance,
-    layout::{GAP, Id},
-    namespace,
-};
+use super::{Target, instance, layout::Id, namespace};
 use crate::{
     canvas,
     components::*,
@@ -59,6 +55,12 @@ fn project(store: Store, target: &Target) -> String {
 }
 fn tag_project(store: Store, id: Id) -> String {
     let t = target(store, id);
+    if t.boot()
+        .and_then(|key| instance(store, key))
+        .is_some_and(|i| i.is_scratchpad())
+    {
+        return "Alan Agent".into();
+    }
     let label = project(store, &t);
     if let Some(key) = t.boot()
         && store
@@ -326,7 +328,7 @@ fn tag(store: Store, id: Id) -> View {
                 .child(
                     body(move || match target(store, id) {
                         Target::Agent(_, p) => format!("{}  {p}", tag_project(store, id)),
-                        Target::Blank(_) => "New Agent".to_string(),
+                        Target::Blank(_) => "Alan Agent".to_string(),
                         Target::Project(_) => tag_project(store, id),
                         t => topic(store, &t),
                     })
@@ -690,9 +692,13 @@ pub(crate) fn render(store: Store) -> View {
         jump(next);
     });
     let available = move || d.board.with(|b| !b.overview && b.active.is_some());
+    let gap = move || px(d.board.with(|b| b.gap()));
     let list = move || {
-        d.board
-            .with(|b| b.visible().map(|t| t.id).collect::<Vec<_>>())
+        d.board.with(|b| {
+            b.visible()
+                .map(|t| (t.id, matches!(t.target, Target::Blank(_)), t.starting))
+                .collect::<Vec<_>>()
+        })
     };
     let workspace = column()
         .flex_1()
@@ -718,9 +724,9 @@ pub(crate) fn render(store: Store) -> View {
                         .flex()
                         .flex_row()
                         .h_full()
-                        .p(px(GAP))
-                        .gap(px(GAP))
-                        .child(each(list, |id: &Id| *id, move |v, _| tile(store, v.get()))),
+                        .p(gap)
+                        .gap(gap)
+                        .child(each(list, |key| *key, move |v, _| tile(store, v.get().0))),
                 )
         }))
         .child(when(
@@ -739,7 +745,7 @@ pub(crate) fn render(store: Store) -> View {
                             .child(super::blank::rabbit().w(px(200.)).h(px(250.)))
                             .child(
                                 row()
-                                    .child(button("New Agent", Tone::Primary, move || {
+                                    .child(button("New chat", Tone::Primary, move || {
                                         store.new_view()
                                     }))
                                     .child(button("Quick Open", Tone::Plain, move || {
@@ -789,8 +795,8 @@ pub(crate) fn render(store: Store) -> View {
         })
         .child(each(
             list,
-            |id: &Id| *id,
-            move |v, _| mini(store, v.get(), map, false),
+            |key| *key,
+            move |v, _| mini(store, v.get().0, map, false),
         ))
         .child(
             view()

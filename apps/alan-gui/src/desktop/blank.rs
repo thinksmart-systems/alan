@@ -3,7 +3,8 @@
 use super::{Id, Store, Target, current, instance, layout::Environment};
 use crate::{
     components::*,
-    state::{ConfirmedSubmitTarget, Link, ProjectAction},
+    host_runner::LaunchMode,
+    state::{Link, ProjectAction},
 };
 use nsh_core::{
     element::input,
@@ -26,7 +27,7 @@ pub(super) fn label(store: Store, env: &Environment) -> String {
     match env {
         Environment::Home => "Alan".into(),
         Environment::Boot(k) => instance(store, k)
-            .map(|i| format!("{} · {}", i.label(), i.candidate.short_id()))
+            .map(|i| i.label())
             .unwrap_or_else(|| "Offline".into()),
         Environment::Project(k) => store.projects.with(|list| {
             list.iter()
@@ -47,6 +48,10 @@ impl Store {
         })
     }
 
+    pub(crate) fn new_unbound_view(&self) {
+        self.open_tile(Target::Blank(Environment::Home), true);
+    }
+
     pub(crate) fn new_view(&self) {
         let source = self
             .desktop
@@ -54,7 +59,13 @@ impl Store {
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()))
             .unwrap_or_else(|| current(*self));
         let env = match source {
-            Target::Agent(k, _) | Target::Namespace(k) => Environment::Boot(k),
+            Target::Agent(k, _) | Target::Namespace(k) => {
+                if instance(*self, &k).is_some_and(|i| i.is_scratchpad()) {
+                    Environment::Home
+                } else {
+                    Environment::Boot(k)
+                }
+            }
             Target::Project(k) => Environment::Project(k),
             Target::Blank(e) => e,
             Target::Home | Target::Settings => Environment::Home,
@@ -106,7 +117,7 @@ impl Store {
             {
                 if let ProjectAction::Draft(_) = action {
                     let access = format!(
-                        "{} will be saved as a project. Sending uses an attached instance or starts Alan with read and write access to this folder. Nothing is sent now.",
+                        "{} will be saved as a project. Sending starts a new conversation with read and write access to this folder. Nothing is sent now.",
                         dir.display()
                     );
                     store.request_confirm("Use this project?", access, "Use project", move || {
@@ -119,28 +130,14 @@ impl Store {
         });
     }
 
-    pub(crate) fn set_draft_project(&self, id: Id, key: String, dir: std::path::PathBuf) {
-        let boot = self.instances.with_untracked(|list| {
-            crate::state::primary_instance_for_dir(list, &dir).map(|i| i.key().to_owned())
-        });
-        if let Some(boot) = boot {
-            self.set_draft_environment(id, Environment::Boot(boot));
-        } else if self.has_project_boot(&dir) {
-            self.choosing_boot.set(Some((dir, Some(id))));
-            self.quick("");
-        } else {
-            self.set_draft_environment(id, Environment::Project(key));
-        }
-    }
-
-    pub(crate) fn set_draft_environment(&self, id: Id, env: Environment) {
+    pub(crate) fn set_draft_project(&self, id: Id, key: String) {
         self.desktop.board.update(|b| {
             if let Some(tile) = b
                 .tiles
                 .iter_mut()
-                .find(|t| t.id == id && matches!(t.target, Target::Blank(_)))
+                .find(|t| t.id == id && !t.starting && matches!(t.target, Target::Blank(_)))
             {
-                tile.target = Target::Blank(env);
+                tile.target = Target::Blank(Environment::Project(key));
             }
         })
     }
@@ -154,7 +151,12 @@ impl Store {
             .with_untracked(|b| {
                 let tile = b.tile(id)?;
                 match &tile.target {
-                    Target::Blank(env) if !tile.hidden && b.active == Some(id) && !b.overview => {
+                    Target::Blank(env)
+                        if !tile.starting
+                            && !tile.hidden
+                            && b.active == Some(id)
+                            && !b.overview =>
+                    {
                         Some(env.clone())
                     }
                     _ => None,
@@ -169,38 +171,83 @@ impl Store {
             return Err("Enter a question or command".into());
         }
         crate::model::parse_submission_intent(&body)?;
-        match env {
-            Environment::Home => self.start_scratchpad(Some(body))?,
-            Environment::Project(project_key) => {
-                self.submit_confirmed(
-                    ConfirmedSubmitTarget::Project {
-                        project_key: project_key.clone(),
-                    },
-                    body,
-                    false,
-                    vec![],
-                )?;
-                self.open_tile(Target::Project(project_key), false);
-            }
-            Environment::Boot(key) => {
-                let agent = instance(*self, &key)
-                    .filter(|i| i.link == Link::Live)
-                    .map(|i| i.snap.root_agent)
-                    .filter(|path| {
-                        path.strip_prefix("/agent/")
-                            .and_then(|p| p.parse::<u64>().ok())
-                            .is_some_and(|p| p > 0)
+        let project = match env {
+            Environment::Home => None,
+            Environment::Project(k) => Some(
+                self.projects
+                    .with_untracked(|list| {
+                        list.iter()
+                            .find(|p| p.project_key == k)
+                            .map(|p| p.canonical_root_path.clone())
                     })
+                    .ok_or("Choose the project again")?,
+            ),
+            Environment::Boot(key) => {
+                let i = instance(*self, &key)
+                    .filter(|i| i.link == Link::Live)
                     .ok_or("This environment is offline. Your draft is still here.")?;
-                self.open_agent(key.clone(), agent.clone(), false);
-                if !self.queue_first_input(key, agent, body) {
-                    self.activate(id);
-                    return Err("Alan unavailable. Your draft is still here.".into());
+                Some(
+                    i.project_dir
+                        .filter(|_| i.managed)
+                        .or_else(|| {
+                            self.matched_project_for_instance(&key)
+                                .map(|p| p.canonical_root_path)
+                        })
+                        .ok_or("Choose a project for this conversation")?,
+                )
+            }
+        };
+        let temporary = project.is_none();
+        let (dir, mode) = if let Some(dir) = project {
+            if self.is_starting_project(&dir) {
+                return Err("Another chat is starting. Try again shortly.".into());
+            }
+            (dir, self.default_mode.get_untracked())
+        } else {
+            let dir = std::env::temp_dir().join(format!(
+                "alan-scratch-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_micros()
+            ));
+            std::fs::create_dir(&dir).map_err(|e| format!("Cannot start chat: {e}"))?;
+            (dir, LaunchMode::Ephemeral)
+        };
+        d.board.update(|b| {
+            if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id) {
+                t.starting = true
+            }
+        });
+        self.spawn_project_host(
+            dir,
+            mode,
+            self.default_posture.get_untracked(),
+            vec![],
+            Some((id, temporary)),
+        );
+        Ok(())
+    }
+
+    // Retain the tile, its position and the user's current focus while the Host starts.
+    pub(crate) fn finish_blank(&self, id: Id, boot: Option<&str>) -> Option<(String, bool)> {
+        let d = self.desktop;
+        let mut active = false;
+        let mut bound = false;
+        d.board.update(|b| {
+            if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id && t.starting) {
+                t.starting = false;
+                if let Some(k) = boot {
+                    t.target = Target::Agent(k.into(), "/agent/root".into());
+                    active = b.active == Some(id) && !b.overview;
+                    bound = true;
                 }
             }
+        });
+        if !bound {
+            return None;
         }
-        self.dismiss(id, true);
-        Ok(())
+        let mut body = None;
+        d.blank_text.update(|m| body = m.remove(&id));
+        body.map(|text| (text, active))
     }
 }
 
@@ -232,7 +279,10 @@ pub(super) fn render(store: Store, id: Id) -> View {
     use crate::state::SettingsTab;
 
     let d = store.desktop;
-    let active = move || d.board.with(|b| b.active == Some(id) && !b.overview);
+    let starting = d
+        .board
+        .with_untracked(|b| b.tile(id).is_some_and(|t| t.starting));
+    let active = move || !starting && d.board.with(|b| b.active == Some(id) && !b.overview);
     let draft = move || {
         d.blank_text
             .with(|m| m.get(&id).cloned().unwrap_or_default())
@@ -244,11 +294,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
         })
     };
     let profile = move || store.default_profile();
-    let connect = move || {
-        !draft().trim_start().starts_with('!')
-            && !matches!(env(), Environment::Boot(_))
-            && profile().is_none()
-    };
+    let connect = move || !draft().trim_start().starts_with('!') && profile().is_none();
     let submit = move || {
         if !active()
             || store.confirm_quit.get_untracked()
@@ -277,10 +323,11 @@ pub(super) fn render(store: Store, id: Id) -> View {
         },
         move |_| submit(),
     );
-    let width = move || d.board.with(|b| b.tile(id).map_or(0., |t| b.width(t) - 9.));
+    let width = move || d.board.with(|b| b.tile(id).map_or(0., |t| b.width(t) - 2.));
     let height = signal(640f32);
     // Window height less the system bar, tag, gutters and Dock.
-    let window_height = move || height.get() + crate::BAR + 36. + 14. + 44.;
+    let window_height =
+        move || height.get() + crate::BAR + 36. + 2. + 2. * d.board.with(|b| b.gap()) + 44.;
     let plate_width = move || (window_height() * 0.17).min(174.);
     let title_size = move || (width() * 0.035).clamp(23., ts::HERO);
     let editor = element_ref();
@@ -366,8 +413,12 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 height.set(h);
             }
         })
-        .child(view().flex_1())
-        .child(
+        .child(if starting {
+            column().flex_1().min_h(px(0.)).overflow_hidden().child(crate::canvas::reading(
+                column().p(px(18.)).child(small("You").font_weight(FontWeight::SEMIBOLD))
+                    .child(body(draft()).font_family(draft_font(&draft())))))
+        } else {
+            column().flex_1().gap(px(0.)).child(view().flex_1()).child(
             column()
                 .items_center()
                 .gap(px(0.))
@@ -395,6 +446,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 .child(actions),
         )
         .child(view().h(move || px((window_height()*0.057).min(62.))))
+        })
         .child(crate::canvas::reading(
             column()
                 .gap(px(0.))
@@ -438,7 +490,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             .on_press(move || store.activate(id))
                             .child(
                                 body(move || {
-                                    if draft().is_empty() {
+                                    if starting { "Starting Alan…".into() } else if draft().is_empty() {
                                         "Continue draft".into()
                                     } else {
                                         draft()
@@ -460,15 +512,12 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             row()
                                 .min_w(px(0.))
                                 .cursor_pointer()
-                                .on_press(move || store.pick_project_for(ProjectAction::Draft(id)))
+                                .on_press(move || if !starting {store.pick_project_for(ProjectAction::Draft(id))})
                                 .child(glyph("M2 19V5h7l2 2h11v12z"))
                                 .child(
                                     body(move || match env() {
-                                        Environment::Home => "No project".into(),
-                                        Environment::Project(k) => {
-                                            format!("{} · RW", label(store, &Environment::Project(k)))
-                                        }
-                                        e => label(store, &e),
+                                        Environment::Home => "No project · Temporary".into(),
+                                        e => format!("{} · RW", label(store, &e)),
                                     })
                                     .text_size(px(ts::PATH))
                                     .truncate(),
@@ -481,7 +530,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                     "M9 14l6-6M10 6l2-2a5 5 0 0 1 7 7l-3 3M14 18l-2 2a5 5 0 0 1-7-7l3-3",
                                 ))
                                 .cursor_pointer()
-                                .on_press(move || store.open_settings_tab(SettingsTab::Routing))
+                                .on_press(move || if !starting {store.open_settings_tab(SettingsTab::Routing)})
                                 .child(
                                     body(move || {
                                         format!("{}  ⌄", profile().unwrap_or_else(|| "No model".into()))
@@ -494,7 +543,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         .child(
                             button_sized_view(
                                 move || {
-                                    if connect() {
+                                    if starting { "Sending…" } else if connect() {
                                         "Connect  ↑"
                                     } else if draft().trim_start().starts_with('!') {
                                         "Run  ↑"
@@ -538,7 +587,7 @@ mod tests {
             let settings = d.board.get().active.expect("connection settings");
             store.dismiss(settings, true);
             assert_eq!(d.board.get().active, Some(id));
-            store.set_draft_project(id, "project".into(), "/project".into());
+            store.set_draft_project(id, "project".into());
             assert_eq!(store.focus_view()["environment"]["project_key"], "project");
             assert_eq!(d.blank_text.get()[&id], "!pwd");
             assert!(store.instances.get().is_empty() && store.waking_projects.get().is_empty());
@@ -551,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn choosing_an_open_project_binds_the_existing_root_without_sending() {
+    fn choosing_an_open_project_preselects_its_scope_without_sending() {
         use crate::agent_bridge::tests::mock_live_instance;
         let (mut harness, store) =
             nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
@@ -564,21 +613,53 @@ mod tests {
             });
             let a = mock_live_instance("a", "/agent/7", "/agent/1");
             let dir = a.project_dir.clone().unwrap();
-            store.instances.set(vec![a.clone()]);
-            store.set_draft_project(id, "project".into(), dir.clone());
-            assert_eq!(store.focus_view()["environment"]["boot_id"], "a");
             let mut b = mock_live_instance("b", "/agent/8", "/agent/2");
-            b.project_dir = Some(dir.clone());
+            b.project_dir = Some(dir);
             store.instances.set(vec![a, b]);
-            store.set_draft_project(id, "project".into(), dir);
-            assert!(store.palette_open.get());
-            let choices = crate::palette::items(store);
-            assert_eq!(choices.len(), 2);
-            crate::palette::run(store, &choices[1].command);
-            assert_eq!(store.focus_view()["environment"]["boot_id"], "b");
+            store.set_draft_project(id, "project".into());
+            assert!(!store.palette_open.get());
+            assert_eq!(store.focus_view()["environment"]["project_key"], "project");
             assert_eq!(d.board.get().active, Some(id));
             assert_eq!(d.blank_text.get()[&id], "!pwd");
             assert!(store.waking_projects.get().is_empty());
+        });
+    }
+
+    #[test]
+    fn new_chat_keeps_its_tile_and_finishing_in_the_background_does_not_take_focus() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let d = store.desktop;
+            d.board.update(|b| {
+                b.open(Target::Agent("old".into(), "/agent/8".into()), false);
+            });
+            store.new_view();
+            let id = d.board.get().active.unwrap();
+            assert_eq!(store.focus_view()["environment"]["boot_id"], "old");
+            d.blank_text.update(|m| {
+                m.insert(id, "!ls".into());
+            });
+            d.board.update(|b| b.tiles[1].starting = true);
+            assert!(store.ask_from_view(id).is_err());
+            assert_eq!(store.finish_blank(id, None), None);
+            assert_eq!(d.blank_text.get()[&id], "!ls");
+            d.board.update(|b| b.tiles[1].starting = true);
+            store.new_unbound_view();
+            let fresh = store.focus_view();
+            assert!(fresh["environment"].is_null());
+            assert_eq!(
+                store.finish_blank(id, Some("new")),
+                Some(("!ls".into(), false))
+            );
+            assert_eq!(store.finish_blank(id, Some("new")), None);
+            assert_eq!(store.focus_view(), fresh);
+            let board = d.board.get();
+            assert_eq!(board.tiles.len(), 3);
+            assert_eq!(board.tiles[0].target.boot(), Some("old"));
+            assert_eq!(board.tiles[1].id, id);
+            assert_eq!(board.tiles[1].target.boot(), Some("new"));
+            assert!(d.blank_text.get().is_empty());
         });
     }
 

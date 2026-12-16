@@ -1,5 +1,5 @@
 //! Geometry in desktop points. The viewport and the map use the same extents.
-pub(super) const GAP: f32 = 6.;
+
 pub(super) type Id = u64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -33,6 +33,7 @@ pub(super) struct Tile {
     pub id: Id,
     pub target: Target,
     pub hidden: bool,
+    pub starting: bool,
     width: Option<f32>,
     zoom: bool,
 }
@@ -81,6 +82,7 @@ impl Board {
                         id,
                         target,
                         hidden: false,
+                        starting: false,
                         width: None,
                         zoom: false,
                     },
@@ -120,14 +122,17 @@ impl Board {
                 .map(|t| t.id);
         }
     }
+    pub fn gap(&self) -> f32 {
+        if self.viewport <= 850. { 4. } else { 6. }
+    }
     pub fn width(&self, t: &Tile) -> f32 {
-        let max = (self.viewport - 2. * GAP).max(1.);
+        let max = (self.viewport - 2. * self.gap()).max(1.);
         let count = self.visible().count();
         if self.viewport < 960. || t.zoom || (count <= 1 && t.width.is_none()) {
             return max;
         }
         if count == 2 && t.width.is_none() && self.columns == 2 {
-            return ((max - GAP) / 2.).max(374.).min(max);
+            return ((max - self.gap()) / 2.).max(374.).min(max);
         }
         let ratio = match self.columns {
             1 => 1.,
@@ -140,7 +145,7 @@ impl Board {
         if let Some(t) = self.tile(id) {
             let w = (self.width(t) + delta)
                 .max(374.)
-                .min(self.viewport - 2. * GAP);
+                .min(self.viewport - 2. * self.gap());
             if let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) {
                 t.width = Some(w);
                 t.zoom = false;
@@ -160,19 +165,20 @@ impl Board {
         }
     }
     pub fn start(&self, id: Id) -> f32 {
-        GAP + self
-            .visible()
-            .take_while(|t| t.id != id)
-            .map(|t| self.width(t) + GAP)
-            .sum::<f32>()
+        self.gap()
+            + self
+                .visible()
+                .take_while(|t| t.id != id)
+                .map(|t| self.width(t) + self.gap())
+                .sum::<f32>()
     }
     pub fn extent(&self) -> f32 {
         self.start(0).max(self.viewport)
     }
     pub fn reveal(&self, id: Id, x: f32) -> f32 {
         let Some(t) = self.tile(id) else { return 0. };
-        let left = self.start(id) - GAP;
-        let right = left + self.width(t) + 2. * GAP;
+        let left = self.start(id) - self.gap();
+        let right = left + self.width(t) + 2. * self.gap();
         x.max(right - self.viewport)
             .min(left)
             .clamp(0., self.extent() - self.viewport)
@@ -216,6 +222,9 @@ mod tests {
         let right = board.open(agent("two"), false);
         assert_eq!(board.reveal(right, 0.), board.extent() - board.viewport);
         assert_eq!(board.width(board.tile(left).expect("first window")), 919.);
+        board.viewport = 820.;
+        assert_eq!(board.width(board.tile(left).expect("first window")), 812.);
+        assert_eq!(board.reveal(right, 0.), board.extent() - board.viewport);
         board.viewport = 1440.;
         assert_eq!(board.extent(), board.viewport);
     }
@@ -245,10 +254,10 @@ mod tests {
         b.resize(c, 100.);
         assert_eq!(b.reveal(d, 0.), end + 100.);
         b.move_by(d, -1500.);
-        assert_eq!(b.start(d), GAP);
+        assert_eq!(b.start(d), b.gap());
         assert_eq!(b.reveal(d, end), 0.);
         b.zoom(a);
-        assert_eq!(b.reveal(a, 0.), b.start(a) - GAP);
+        assert_eq!(b.reveal(a, 0.), b.start(a) - b.gap());
         b.retile(3);
         assert_eq!(b.extent(), b.viewport);
     }
@@ -257,11 +266,11 @@ mod tests {
     fn adaptive_layout_fills_one_or_two_tiles_and_scrolls_on_three() {
         let mut b = Board::default();
         let a = b.open(agent("a"), false);
-        assert_eq!(b.width(b.tile(a).expect("a")), b.viewport - 2. * GAP);
+        assert_eq!(b.width(b.tile(a).expect("a")), b.viewport - 2. * b.gap());
         assert_eq!(b.extent(), b.viewport);
 
         let c = b.open(agent("c"), false);
-        let two_w = (b.viewport - 3. * GAP) / 2.;
+        let two_w = (b.viewport - 3. * b.gap()) / 2.;
         assert!((b.width(b.tile(a).expect("a")) - two_w).abs() < 0.01);
         assert!((b.width(b.tile(c).expect("c")) - two_w).abs() < 0.01);
         assert!((b.extent() - b.viewport).abs() < 0.01);

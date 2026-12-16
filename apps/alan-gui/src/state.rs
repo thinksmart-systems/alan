@@ -26,7 +26,8 @@ pub enum ConfirmedSubmitTarget {
 }
 
 mod choices;
-mod scratchpad;
+mod first_turn;
+
 pub use choices::{DrawerTab, SettingsTab, StageTab, TapeFilter, ThemeMode, parse_theme_mode};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,7 +310,7 @@ pub struct Store {
     pub drawer_open: Signal<bool>,
     pub drawer_pinned: Signal<bool>,
     pub palette_open: Signal<bool>,
-    pub(crate) choosing_boot: Signal<Option<(PathBuf, Option<u64>)>>,
+    pub(crate) choosing_boot: Signal<Option<PathBuf>>,
     pub palette_query: Signal<String>,
     pub mount_chips: Signal<Vec<MountChip>>,
     pub mount_picker_open: Signal<bool>,
@@ -516,13 +517,6 @@ impl Store {
         self.persist_prefs();
     }
 
-    pub(crate) fn queue_first_input(&self, key: String, agent: String, body: String) -> bool {
-        !self.quitting.get_untracked()
-            && self.bridge.with(|b| {
-                b.as_ref()
-                    .is_some_and(|bridge| bridge.try_send(Intent::FirstInput { key, agent, body }))
-            })
-    }
     pub(crate) fn send(&self, intent: Intent) {
         if self.quitting.get_untracked() && !matches!(intent, Intent::Detach(_)) {
             return;
@@ -610,7 +604,7 @@ impl Store {
                         upsert_bound_project_in(list, record);
                     });
                     if let ProjectAction::Draft(id) = action {
-                        store.set_draft_project(id, pk, root);
+                        store.set_draft_project(id, pk);
                         return;
                     }
                     if matches!(action, ProjectAction::NewInstance) {
@@ -707,32 +701,23 @@ impl Store {
 
     /// Launch an isolated `alan host serve` child process for `project_dir`.
     pub fn open_project(&self, project_dir: PathBuf, mode: LaunchMode, posture: Posture) {
-        self.open_project_with_grants(project_dir, mode, posture, Vec::new());
+        self.spawn_project_host(project_dir, mode, posture, Vec::new(), None);
     }
 
-    /// Launch `alan host serve` with pending `MountChip` grants saved & passed via `--grant <id>`.
-    pub fn open_project_with_grants(
+    pub(crate) fn spawn_project_host(
         &self,
         project_dir: PathBuf,
         mode: LaunchMode,
         posture: Posture,
         mounts: Vec<MountChip>,
+        draft: Option<(u64, bool)>,
     ) {
-        self.spawn_project_host(project_dir, mode, posture, mounts, false);
-    }
-
-    fn spawn_project_host(
-        &self,
-        project_dir: PathBuf,
-        mode: LaunchMode,
-        posture: Posture,
-        mounts: Vec<MountChip>,
-        scratchpad: bool,
-    ) {
+        let scratchpad = draft.is_some_and(|(_, temporary)| temporary);
         if self.quitting.get_untracked() {
             return;
         }
-        if mode == LaunchMode::Fresh && !scratchpad && self.has_project_boot(&project_dir) {
+        let independent = mode == LaunchMode::Fresh && self.has_project_boot(&project_dir);
+        if independent && draft.is_none() {
             self.choose_project_boot(&project_dir);
             return;
         }
@@ -750,7 +735,7 @@ impl Store {
         });
         let store = *self;
         let label = if scratchpad {
-            "Quick Chat".to_string()
+            "No project · Temporary".to_string()
         } else {
             crate::host_runner::project_label(&project_dir)
         };
@@ -777,13 +762,22 @@ impl Store {
                         resolved_chips.push(chip);
                     }
                 }
-                let host = ManagedHost::spawn_with_grants(&dir, mode, posture, &grant_ids)?;
+                let host = if independent {
+                    ManagedHost::independent(&dir, posture, None)?
+                } else {
+                    ManagedHost::spawn_with_grants(&dir, mode, posture, &grant_ids)?
+                };
                 Ok((host, resolved_chips))
             })
             .await;
             store.waking_projects.update(|set| {
                 clear_waking(set, &project_dir);
             });
+            if !matches!(&booted, Ok(Ok(_)))
+                && let Some((id, _)) = draft
+            {
+                store.finish_blank(id, None);
+            }
             match booted {
                 Ok(Ok((host, resolved_chips))) => {
                     if !resolved_chips.is_empty() {
@@ -792,9 +786,23 @@ impl Store {
                         });
                         store.refresh_host_grants();
                     }
-                    let inputs = store
-                        .pending_start_prompts
-                        .with(|map| take_start_prompts(map, &project_dir));
+                    let (inputs, focus) = if let Some((id, _)) = draft {
+                        let Some((body, focus)) =
+                            store.finish_blank(id, Some(&host.candidate.status.boot_id))
+                        else {
+                            store.drain_resources(vec![], vec![host]);
+                            store.finish_shutdown();
+                            return;
+                        };
+                        (vec![(body, false, vec![])], focus)
+                    } else {
+                        (
+                            store
+                                .pending_start_prompts
+                                .with(|map| take_start_prompts(map, &project_dir)),
+                            true,
+                        )
+                    };
                     if !inputs.is_empty() {
                         store.awaiting_root.with(|pending| {
                             pending.insert(
@@ -811,6 +819,7 @@ impl Store {
                         host,
                         mode == LaunchMode::Ephemeral,
                         scratchpad,
+                        focus,
                     );
                     if mode != LaunchMode::Ephemeral {
                         store.refresh_projects();
@@ -825,57 +834,12 @@ impl Store {
         });
     }
 
-    fn handle_open_failure(&self, dir: &Path, project: Option<String>, err: String) {
-        let inputs = self
-            .pending_start_prompts
-            .with(|map| map.remove(dir).unwrap_or_default());
-        self.restore_launch(project, inputs);
-        self.toast
-            .set(Some((format!("Start failed: {err}"), false)));
-    }
-
-    fn restore_launch(&self, project: Option<String>, inputs: Vec<PendingStartPrompt>) {
-        for (body, _, mounts) in inputs {
-            if let Some(project) = &project {
-                self.restore_draft(
-                    crate::desktop::Target::Project(project.clone()),
-                    body,
-                    mounts,
-                );
-            } else {
-                self.recover_blank(body);
-            }
-        }
-    }
-
-    fn release_start_prompts(&self, key: &str, active: Option<&str>) {
-        let Some(pending) = self.awaiting_root.with(|map| map.remove(key)) else {
-            return;
-        };
-        if active == Some(&pending.root) {
-            for (body, steer, mounts) in pending.inputs {
-                self.send(Intent::Submit {
-                    key: key.to_owned(),
-                    agent: pending.root.clone(),
-                    body,
-                    steer,
-                    mounts,
-                });
-            }
-        } else {
-            self.restore_launch(pending.project, pending.inputs);
-            self.toast.set(Some((
-                "Start target changed. Input withheld.".into(),
-                false,
-            )));
-        }
-    }
-
     pub(crate) fn attach_managed_with_options(
         &self,
         host: ManagedHost,
         ephemeral: bool,
         scratchpad: bool,
+        focus: bool,
     ) {
         if self.quitting.get_untracked() {
             self.drain_resources(vec![], vec![host]);
@@ -917,7 +881,9 @@ impl Store {
                 attach_epoch = Some(0);
             }
         });
-        self.select_instance(&key);
+        if focus {
+            self.select_instance(&key);
+        }
         if let Some(epoch) = attach_epoch {
             self.send(Intent::Attach { candidate, epoch });
         }
@@ -1079,7 +1045,7 @@ impl Store {
         if let Some(inst) = self.project_boot(dir) {
             self.select_instance(inst.key());
         } else {
-            self.choosing_boot.set(Some((dir.to_owned(), None)));
+            self.choosing_boot.set(Some(dir.to_owned()));
             self.quick("");
         }
     }
@@ -1445,33 +1411,6 @@ impl Store {
                 self.start_with_input(&project, body, steer, mounts)
             }
         }
-    }
-
-    fn start_with_input(
-        &self,
-        project: &ProjectRecordDto,
-        body: String,
-        steer: bool,
-        mounts: Vec<MountChip>,
-    ) -> Result<(), String> {
-        let dir = &project.canonical_root_path;
-        if self.has_project_boot(dir) {
-            return Err("Select the running instance before sending".into());
-        }
-        if self.is_starting_project(dir)
-            && !self.pending_start_prompts.with(|m| m.contains_key(dir))
-        {
-            return Err("A separate instance is starting. Select it before sending".into());
-        }
-        self.pending_start_prompts
-            .with(|m| enqueue_start_prompt(m, dir, body, steer, mounts.clone()));
-        self.open_project_with_grants(
-            dir.clone(),
-            self.default_mode.get_untracked(),
-            self.default_posture.get_untracked(),
-            mounts,
-        );
-        Ok(())
     }
 
     pub fn respond(&self, attention: &Attention, answer: &str) {
@@ -2087,7 +2026,7 @@ fn managed_instance_metadata(
     scratchpad: bool,
 ) -> (String, Option<PathBuf>) {
     if scratchpad {
-        ("Quick Chat".to_string(), None)
+        ("No project · Temporary".to_string(), None)
     } else {
         (project_name.to_string(), Some(project_dir.to_path_buf()))
     }
@@ -2649,6 +2588,9 @@ mod tests {
                     epoch: 0,
                 })
             };
+            store.open_agent("wanted".into(), "/agent/root".into(), false);
+            store.new_unbound_view();
+            let foreground = store.focus_view();
             bind();
             live("another", "/agent/7");
             assert!(rx.try_recv().is_err());
@@ -2657,6 +2599,10 @@ mod tests {
                 matches!(rx.try_recv(),Ok(Intent::Submit{key,agent,mounts,body,..}) if
                 key=="wanted" && agent=="/agent/7" && mounts==vec![chip.clone()] && body=="first")
             );
+            assert_eq!(store.focus_view(), foreground);
+            store.step(-1);
+            assert_eq!(store.focus_view()["path"], "/agent/7");
+            store.new_unbound_view();
             live("wanted", "/agent/7");
             assert!(rx.try_recv().is_err());
             bind();
@@ -2820,7 +2766,7 @@ mod tests {
 
         let (scratch_name, scratch_dir) =
             managed_instance_metadata("scratch", Path::new("/tmp/alan-scratch-1"), true);
-        assert_eq!(scratch_name, "Quick Chat");
+        assert_eq!(scratch_name, "No project · Temporary");
         assert_eq!(scratch_dir, None);
 
         let mut scratchpad = instance("ffffffff-1", Link::Live, 0);

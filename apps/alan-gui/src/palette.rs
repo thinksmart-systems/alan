@@ -213,7 +213,7 @@ pub enum Command {
 
     ToggleDesktop,
     OpenProject,
-    OpenScratchpad,
+    UnboundView,
     OpenMountPicker,
     OpenSettings,
     SelectProject(String),
@@ -239,7 +239,7 @@ pub struct Item {
 }
 
 pub fn items(store: Store) -> Vec<Item> {
-    if let Some((dir, _)) = store.choosing_boot.get() {
+    if let Some(dir) = store.choosing_boot.get() {
         return store.instances.with(|list| {
             list.iter()
                 .filter(|i| i.belongs_to(&dir))
@@ -258,19 +258,19 @@ pub fn items(store: Store) -> Vec<Item> {
             command: Command::ToggleDesktop,
         },
         Item {
-            label: "New Agent".into(),
+            label: "New chat".into(),
             hint: "Draft  ·  ⌘N".into(),
             command: Command::NewView,
+        },
+        Item {
+            label: "Chat without a project".into(),
+            hint: "⇧⌘N".into(),
+            command: Command::UnboundView,
         },
         Item {
             label: "Open project…".into(),
             hint: "⌘O".into(),
             command: Command::OpenProject,
-        },
-        Item {
-            label: "Quick Chat".into(),
-            hint: "Temporary".into(),
-            command: Command::OpenScratchpad,
         },
         Item {
             label: "Mount folder…".into(),
@@ -581,9 +581,9 @@ pub(crate) fn run(store: Store, command: &Command) {
             store.settings_open.set(false);
             store.pick_project();
         }
-        Command::OpenScratchpad => {
+        Command::UnboundView => {
             store.settings_open.set(false);
-            store.open_scratchpad();
+            store.new_unbound_view();
         }
         Command::OpenMountPicker => {
             store.settings_open.set(false);
@@ -599,20 +599,15 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::Focus(key) => {
             let choice = store.choosing_boot.get_untracked();
             if !store.instances.with_untracked(|list| {
-                list.iter().any(|i| {
-                    i.key() == key && choice.as_ref().is_none_or(|(dir, _)| i.belongs_to(dir))
-                })
+                list.iter()
+                    .any(|i| i.key() == key && choice.as_ref().is_none_or(|dir| i.belongs_to(dir)))
             }) {
                 store.toast.set(Some(("Session unavailable".into(), false)));
                 return;
             }
-            if let Some((_, Some(id))) = choice {
-                store.set_draft_environment(id, crate::desktop::Environment::Boot(key.clone()));
-            } else {
-                store.select_instance(key);
-                if choice.is_some() {
-                    store.persist_prefs();
-                }
+            store.select_instance(key);
+            if choice.is_some() {
+                store.persist_prefs();
             }
         }
         Command::Attach(boot) => {

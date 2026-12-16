@@ -8,8 +8,8 @@ mod namespace;
 mod surface;
 use crate::model::MountChip;
 use crate::state::{Instance, StageTab, Store};
+pub(crate) use layout::Target;
 use layout::{Board, Id};
-pub(crate) use layout::{Environment, Target};
 pub(crate) use menu::menu;
 use nsh_core::prelude::*;
 use std::collections::{HashMap, VecDeque};
@@ -82,7 +82,7 @@ impl Desktop {
 
     // Migrate the identity of an existing view, including drafts parked while
     // the host was starting in the background. Only aliases are rewritten.
-    fn rebind(&self, alias: Target, target: &Target) {
+    pub(crate) fn rebind(&self, alias: Target, target: &Target) {
         if &alias == target {
             return;
         }
@@ -126,6 +126,11 @@ impl Desktop {
 }
 
 pub(crate) fn install(store: Store) {
+    on_key("alt+[", move |_| store.step(-1));
+    on_key("alt+]", move |_| store.step(1));
+    on_key("mod+n", move |_| store.new_view());
+    on_key("mod+shift+n", move |_| store.new_unbound_view());
+
     let d = store.desktop;
     effect(move || {
         let next = current(store);
