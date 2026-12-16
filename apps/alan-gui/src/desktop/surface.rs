@@ -518,8 +518,8 @@ fn tile(store: Store, id: Id) -> View {
         .min_w(px(0.))
         .min_h(px(0.))
         .overflow_hidden();
-    if let Target::Blank(env) = target(store, id) {
-        content = content.child(super::blank::render(store, id, env));
+    if let Target::Blank(_) = target(store, id) {
+        content = content.child(super::blank::render(store, id));
     } else if let Target::Namespace(key) = target(store, id) {
         content = content.child(namespace::render(store, key));
     } else if target(store, id) == Target::Settings {
@@ -717,28 +717,17 @@ pub(crate) fn render(store: Store) -> View {
                     .justify_center()
                     .p(px(24.))
                     .child(
-                        card()
-                            .w(px(440.))
-                            .p(px(24.))
-                            .gap(px(14.))
-                            .child(title("Alan OS Desktop"))
-                            .child(small(
-                                "Open a project, start a new view, or press ⌘K to jump anywhere.",
-                            ))
+                        column()
+                            .items_center()
+                            .gap(px(18.))
+                            .child(super::blank::rabbit().w(px(200.)).h(px(250.)))
                             .child(
                                 row()
-                                    .gap(px(8.))
-                                    .child(button("New view", Tone::Primary, move || {
-                                        store.new_view();
+                                    .child(button("New Agent", Tone::Primary, move || {
+                                        store.new_view()
                                     }))
-                                    .child(button("Open project…", Tone::Plain, move || {
-                                        store.pick_project();
-                                    }))
-                                    .child(button("Quick Chat", Tone::Quiet, move || {
-                                        store.open_scratchpad();
-                                    }))
-                                    .child(button("Settings", Tone::Quiet, move || {
-                                        store.open_settings();
+                                    .child(button("Quick Open", Tone::Plain, move || {
+                                        store.quick("")
                                     })),
                             ),
                     )

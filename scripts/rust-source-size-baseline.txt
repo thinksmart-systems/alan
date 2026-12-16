@@ -5,6 +5,6 @@ apps/alan-gui/src/canvas.rs 2727
 apps/alan-gui/src/client.rs 1026
 apps/alan-gui/src/lib.rs 1483
 apps/alan-gui/src/model.rs 1870
-apps/alan-gui/src/palette.rs 1361
-apps/alan-gui/src/state.rs 2927
+apps/alan-gui/src/palette.rs 1360
+apps/alan-gui/src/state.rs 2892
 apps/alan-gui/src/worker.rs 1382

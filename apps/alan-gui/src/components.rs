@@ -1,7 +1,7 @@
 //! Design system for Alan.app.
 //!
 //! One neutral SF Pro–based system that follows macOS appearance, a single
-//! accent, a five-step type scale, a 4px spacing grid and two corner radii.
+//! accent, a semantic type scale, a 4px spacing grid and two corner radii.
 //! Monospace is reserved for machine data (paths, PIDs, token counts, costs,
 //! durations, commands and diffs). Views take sizes, radii and colors from
 //! here instead of hard-coding them.
@@ -10,19 +10,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nsh_core::prelude::*;
 
-pub const MONO: &str = "monospace";
+pub const MONO: &str = "ui-monospace, SFMono-Regular, SF Mono, Menlo, monospace";
 
-/// Five-step type scale (font size in points).
+/// Semantic type scale (font size in points).
 pub mod ts {
     pub const CAPTION: f32 = 11.0;
     pub const SMALL: f32 = 12.0;
     pub const BODY: f32 = 13.0;
     pub const TITLE: f32 = 15.0;
+    pub const CODE: f32 = 14.;
+    pub const PROMPT: f32 = 17.;
+    pub const HERO: f32 = 42.;
     pub const DISPLAY: f32 = 20.0;
 
     /// Every size a view may pass to `text_size`.
     #[cfg(test)]
-    pub const ALL: [f32; 5] = [CAPTION, SMALL, BODY, TITLE, DISPLAY];
+    pub const ALL: [f32; 8] = [CAPTION, SMALL, BODY, CODE, TITLE, PROMPT, DISPLAY, HERO];
 }
 
 /// Corner radius for controls (buttons, segments, chips, inputs).
@@ -182,6 +185,14 @@ pub fn lifted() -> Vec<BoxShadow> {
         vec![layer(0.0, 1.0, 3.0, 0.0, 0x00000040)]
     } else {
         vec![layer(0.0, 1.0, 3.0, 0.0, 0x0000000d)]
+    }
+}
+
+pub fn draft_font(text: &str) -> &'static str {
+    if text.trim_start().starts_with('!') {
+        MONO
+    } else {
+        "system-ui"
     }
 }
 
