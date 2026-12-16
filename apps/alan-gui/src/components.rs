@@ -22,7 +22,7 @@ pub mod ts {
     pub const TITLE: f32 = 15.0;
     pub const CODE: f32 = 14.;
     pub const PROMPT: f32 = 17.;
-    pub const HERO: f32 = 42.;
+    pub const HERO: f32 = 34.;
     pub const DISPLAY: f32 = 20.0;
 
     /// Every size a view may pass to `text_size`.
@@ -192,10 +192,18 @@ pub fn draft_font(text: &str) -> &'static str {
 }
 
 pub fn glyph(path: &'static str) -> impl IntoElement {
+    line_glyph(path, ink::text)
+}
+
+pub fn accent_glyph(path: &'static str) -> impl IntoElement {
+    line_glyph(path, ink::accent)
+}
+
+fn line_glyph(path: &'static str, color: fn() -> Hsla) -> impl IntoElement {
     canvas(move || {
         Painter::new()
             .scale(0.7, 0.7)
-            .stroke_color(ink::text())
+            .stroke_color(color())
             .line_width(1.7)
             .stroke_svg(path)
     })
@@ -211,7 +219,7 @@ pub fn row() -> View {
     view().flex().flex_row().items_center().gap(px(8.0))
 }
 
-fn styled(
+pub(crate) fn styled(
     value: impl IntoReactive<SharedString>,
     size: f32,
     line: f32,

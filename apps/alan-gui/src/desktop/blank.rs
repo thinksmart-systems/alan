@@ -278,98 +278,144 @@ pub(super) fn render(store: Store, id: Id) -> View {
         move |_| submit(),
     );
     let width = move || d.board.with(|b| b.tile(id).map_or(0., |t| b.width(t) - 9.));
-    let wide = move || width() > 900.;
-    let plate_width = move || (width() * 0.28).min(356.);
-    let title_size = move || (width() * 0.03).clamp(29., ts::HERO);
+    let height = signal(640f32);
+    // Window height less the system bar, tag, gutters and Dock.
+    let window_height = move || height.get() + crate::BAR + 36. + 14. + 44.;
+    let plate_width = move || (window_height() * 0.17).min(174.);
+    let title_size = move || (width() * 0.035).clamp(23., ts::HERO);
     let editor = element_ref();
-    let prefill = move |prompt: &'static str| {
+    let history_boot = move || match env() {
+        Environment::Boot(key)
+            if store
+                .instances
+                .with(|list| list.iter().any(|i| i.key() == key && i.link == Link::Live)) =>
+        {
+            Some(key)
+        }
+        _ => None,
+    };
+    let command = move || {
         if !active() {
             store.activate(id);
         }
-        if !draft().is_empty() {
-            store.request_confirm("Replace this draft?", prompt, "Replace", move || {
-                if active() {
-                    d.blank_text.update(|m| {
-                        m.insert(id, prompt.to_owned());
-                    });
-                    editor.focus();
-                }
+        if draft().is_empty() {
+            d.blank_text.update(|m| {
+                m.insert(id, "!".to_owned());
             });
-            return;
+        } else if !draft().trim_start().starts_with('!') {
+            store.toast.set(Some((
+                "Start a command with !. Your draft is unchanged.".into(),
+                false,
+            )));
         }
-        d.blank_text.update(|m| {
-            m.insert(id, prompt.to_owned());
-        });
         editor.focus();
     };
-    let starter = move |icon: &'static str,
-                        name: &'static str,
-                        detail: &'static str,
-                        prompt: &'static str| {
+    let starter = move |icon: &'static str, name: &'static str, detail: &'static str| {
         row()
-            .h(px(42.))
+            .h(px(43.))
             .px(px(4.))
             .cursor_pointer()
-            .gap(px(14.))
-            .hover(|s| s.bg(ink::hover()))
-            .on_press(move || prefill(prompt))
-            .child(glyph(icon))
-            .child(body(name).text_size(px(14.)).letter_spacing(px(-0.08)))
+            .gap(px(12.))
+            .hover(|s| s.bg(ink::select()))
+            .child(accent_glyph(icon))
+            .child(
+                body(name)
+                    .text_size(px(14.))
+                    .font_weight(FontWeight(470))
+                    .letter_spacing(px(-0.12)),
+            )
             .child(view().flex_1())
-            .child(small(detail).text_size(px(13.)))
+            .child(small(detail).text_size(px(12.)).truncate())
+            .child(accent_glyph("M5 19L19 5M5 5h14v14"))
     };
-    let intro = column()
-        .min_w(px(0.))
-        .max_w(px(606.))
+    let actions = column().w_full().max_w(px(452.)).gap(px(0.))
+        .child(when(move || history_boot().is_none(), move || {
+            starter("M2 19V5h7l2 2h11v12z", "Choose a project", "Work in a local folder")
+                .on_press(move || store.pick_project_for(ProjectAction::Draft(id)))
+        }))
+        .child(when(move || history_boot().is_some(), move || {
+            starter("M4 11a8 8 0 1 1 2 7M4 5v6h6M12 7v5l3 2", "Session history", "Continue saved work")
+                .on_press(move || {
+                    if let Some(key) = history_boot() {
+                        store.browse(key, super::HISTORY.into());
+                    }
+                })
+        }))
+        .child(divider_h())
+        .child(starter("M4 5l7 7-7 7m9-1h7", "Run a command", "No model needed")
+            .on_press(command))
+        .child(divider_h())
+        .child(starter("M9 14l6-6M10 6l2-2a5 5 0 0 1 7 7l-3 3M14 18l-2 2a5 5 0 1 1-7-7l3-3",
+            "Connect an agent", "Codex or Antigravity")
+            .tooltip(super::hint("Use Alan from Codex or Antigravity.\nClick to review the MCP setup command."))
+            .on_press(move || {
+                store.request_confirm(
+                    "Use Alan from another agent",
+                    "Use alan mcp-serve as a stdio server in Codex or Antigravity. Review its working directory in your client. Alan does not edit your settings.",
+                    "Copy server command",
+                    move || drop(set_clipboard_text("alan mcp-serve".to_string())),
+                );
+            }));
+    column()
+        .flex_1()
+        .min_h(px(0.))
         .gap(px(0.))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let h = bounds.size.height.0;
+            if h > 0. && (height.get_untracked() - h).abs() > 0.5 {
+                height.set(h);
+            }
+        })
+        .child(view().flex_1())
         .child(
-            row().gap(px(10.))
-                .child(view().w(px(22.)).h(px(2.)).bg(ink::accent))
+            column()
+                .items_center()
+                .gap(px(0.))
+                .child(when(
+                    move || height.get() > 430.,
+                    move || {
+                        rabbit()
+                            .w(move || px(plate_width()))
+                            .h(move || px(plate_width() * 1.248))
+                    },
+                ))
                 .child(
-                    text("ALAN AGENT")
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(ts::CAPTION))
-                        .letter_spacing(px(1.28))
-                        .text_color(ink::accent),
-                ),
+                    view()
+                        .mt(px(16.))
+                        .mb(move || px((window_height()*0.033).min(36.)))
+                        .child(
+                            text("What are we working on?")
+                                .font_weight(FontWeight(590))
+                                .text_color(ink::text)
+                                .text_size(move || px(title_size()))
+                                .line_height(move || px(title_size() * 1.14))
+                                .letter_spacing(move || px(-0.035 * title_size())),
+                        ),
+                )
+                .child(actions),
         )
-        .child(
-            view().mt(px(14.5)).mb(px(20.5)).child(
-                text("What are we working on?")
-                    .font_weight(FontWeight(610))
-                    .text_color(ink::text)
-                    .text_size(move || px(title_size()))
-                    .line_height(move || px(title_size()*1.15))
-                    .letter_spacing(move || px(-0.031*title_size())),
-            ),
-        )
-        .child(
+        .child(view().h(move || px((window_height()*0.057).min(62.))))
+        .child(crate::canvas::reading(
             column()
                 .gap(px(0.))
                 .border_1()
-                .border_color(move || {
-                    if active() {
-                        ink::accent()
-                    } else {
-                        ink::line_strong()
-                    }
-                })
+                .border_color(ink::line_strong)
                 .bg(ink::card)
                 .child(when(active, move || {
-                    view().px(px(16.)).pt(px(18.)).pb(px(14.)).child(
+                    view().px(px(14.)).py(px(11.)).child(
                         input()
                             .multiline(true)
                             .auto_focus(true)
                             .element_ref(&editor)
                             .submit_behavior(SubmitBehavior::Submit)
-                            .placeholder("Ask Alan, or type ! for a command…")
-                            .h(px(62.))
+                            .placeholder("Describe a task, or type ! for a command…")
+                            .h(px(40.))
                             .font_family(move || draft_font(&draft()))
                             .text_size(move || {
                                 px(if draft_font(&draft()) == MONO {
                                     ts::CODE
                                 } else {
-                                    ts::PROMPT
+                                    ts::READING
                                 })
                             })
                             .text_color(ink::text)
@@ -387,8 +433,8 @@ pub(super) fn render(store: Store, id: Id) -> View {
                     move || {
                         view()
                             .cursor_pointer()
-                            .h(px(94.))
-                            .p(px(16.))
+                            .h(px(62.))
+                            .p(px(14.))
                             .on_press(move || store.activate(id))
                             .child(
                                 body(move || {
@@ -407,7 +453,8 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 .child(
                     row()
                         .h(px(42.))
-                        .pl(px(14.)).pr(px(7.))
+                        .pl(px(14.))
+                        .pr(px(7.))
                         .gap(px(18.))
                         .child(
                             row()
@@ -417,29 +464,30 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                 .child(glyph("M2 19V5h7l2 2h11v12z"))
                                 .child(
                                     body(move || match env() {
-                                        Environment::Home => "Add project".into(),
-                                        Environment::Project(k) => format!(
-                                            "{} · RW",
-                                            label(store, &Environment::Project(k))
-                                        ),
+                                        Environment::Home => "No project".into(),
+                                        Environment::Project(k) => {
+                                            format!("{} · RW", label(store, &Environment::Project(k)))
+                                        }
                                         e => label(store, &e),
                                     })
-                                    .text_size(px(ts::PATH)).truncate(),
+                                    .text_size(px(ts::PATH))
+                                    .truncate(),
                                 ),
                         )
                         .child(
-                            row().gap(px(6.))
-                                .child(glyph("M9 14l6-6M10 6l2-2a5 5 0 0 1 7 7l-3 3M14 18l-2 2a5 5 0 0 1-7-7l3-3"))
+                            row()
+                                .gap(px(6.))
+                                .child(glyph(
+                                    "M9 14l6-6M10 6l2-2a5 5 0 0 1 7 7l-3 3M14 18l-2 2a5 5 0 0 1-7-7l3-3",
+                                ))
                                 .cursor_pointer()
                                 .on_press(move || store.open_settings_tab(SettingsTab::Routing))
                                 .child(
                                     body(move || {
-                                        format!(
-                                            "{}  ⌄",
-                                            profile().unwrap_or_else(|| "No model".into())
-                                        )
+                                        format!("{}  ⌄", profile().unwrap_or_else(|| "No model".into()))
                                     })
-                                    .text_size(px(ts::PATH)).truncate(),
+                                    .text_size(px(ts::PATH))
+                                    .truncate(),
                                 ),
                         )
                         .child(view().flex_1())
@@ -457,7 +505,8 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                 Tone::Primary,
                                 BtnSize::Sm,
                             )
-                            .h(px(29.)).px(px(16.))
+                            .h(px(29.))
+                            .px(px(16.))
                             .on_press(move || {
                                 if active() {
                                     submit()
@@ -467,84 +516,8 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             }),
                         ),
                 ),
-        )
-        .child(view().h(px(20.)))
-        .child(starter(
-            "M5 2h9l5 5v15H5zM14 2v6h5M9 12h6m-6 4h6",
-            "Try a sample task",
-            "Explore a project ↗",
-            "Explain how this project works and cite the files you read.",
         ))
-        .child(divider_h())
-        .child(starter(
-            "M4 5l7 7-7 7m9-1h7",
-            "Run a command",
-            "No model needed ↗",
-            "!pwd",
-        ))
-        .child(divider_h())
-        .child(
-            row()
-                .h(px(42.))
-                .px(px(4.))
-                .cursor_pointer()
-                .gap(px(14.))
-                .hover(|s| s.bg(ink::hover()))
-                .on_press(move || {
-                    store.request_confirm(
-                        "Use Alan from another agent",
-                        "Use alan mcp-serve as a stdio server in Codex or Antigravity. Review its working directory in your client. Alan does not edit your settings.",
-                        "Copy server command",
-                        move || drop(set_clipboard_text("alan mcp-serve".to_string())),
-                    );
-                })
-                .child(glyph(
-                    "M9 14l6-6M10 6l2-2a5 5 0 0 1 7 7l-3 3M14 18l-2 2a5 5 0 1 1-7-7l3-3",
-                ))
-                .child(body("Connect another agent").text_size(px(14.)).letter_spacing(px(-0.08)))
-                .child(view().flex_1())
-                .child(small("Codex or Antigravity ↗").text_size(px(13.))),
-        )
-        .child(divider_h());
-    row()
-        .flex_1()
-        .justify_center()
-        .px(px(24.))
-        .gap(move || {
-            px(if wide() {
-                (width() * 0.06).clamp(38., 100.)
-            } else {
-                0.
-            })
-        })
-        .child(when(wide, move || {
-            rabbit()
-                .w(move || px(plate_width()))
-                .h(move || px(plate_width() * 1.248))
-        }))
-        .child(
-            column()
-                .flex_1()
-                .max_w(move || {
-                    px(if wide() {
-                        (width() * 0.5).min(606.)
-                    } else {
-                        550.
-                    })
-                })
-                .mt(px(6.))
-                .gap(px(22.))
-                .justify_center()
-                .child(when(
-                    move || !wide(),
-                    || {
-                        row()
-                            .justify_center()
-                            .child(rabbit().w(px(125.)).h(px(153.)))
-                    },
-                ))
-                .child(intro),
-        )
+        .child(view().h(px(31.)))
 }
 
 #[cfg(test)]
