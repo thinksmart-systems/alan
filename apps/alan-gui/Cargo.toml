@@ -16,6 +16,7 @@ alan-ap = { path = "../../crates/ap" }
 alan-shell = { path = "../../crates/shell" }
 alan-agent-protocol = { path = "../../crates/agent-protocol" }
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 libc = "0.2"
 nsh-core = "=0.9.0"
 nsh-base = "=0.9.0"

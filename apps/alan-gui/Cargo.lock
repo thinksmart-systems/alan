@@ -46,6 +46,7 @@ dependencies = [
  "alan-ap",
  "alan-shell",
  "anyhow",
+ "chrono",
  "libc",
  "nsh-base",
  "nsh-core",

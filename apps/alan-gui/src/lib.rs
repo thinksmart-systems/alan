@@ -56,7 +56,7 @@ use state::{Store, ThemeMode, preview};
 /// Bundle identifier shared by the desktop launchers.
 pub const APP_ID: &str = "systems.thinksmart.alan";
 
-const BAR: f32 = 42.0;
+const BAR: f32 = 40.0;
 
 static LAUNCH_ATTACH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static LAUNCH_OPEN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -113,7 +113,7 @@ fn window_attributes() -> WindowAttributes {
     bar.controls_offset = Some(point(px(14.0), px(12.0)));
     let mut attrs = WindowAttributes::default();
     attrs.title_bar = Some(bar);
-    attrs.min_size = Some(Some(size(px(1080.0), px(700.0))));
+    attrs.min_size = Some(Some(size(px(820.0), px(700.0))));
     attrs
 }
 
@@ -374,7 +374,6 @@ fn workbench_root(store: Store) -> View {
             }
         })
         .child(desktop::bar(store))
-        .child(divider_h())
         .child(
             view()
                 .relative()
@@ -383,9 +382,10 @@ fn workbench_root(store: Store) -> View {
                 .flex_1()
                 .min_h(px(0.0))
                 .child(workspace())
-                .child(when(
-                    move || store.desktop.menu.get(),
-                    move || desktop::menu(store),
+                .child(each(
+                    move || store.desktop.menu.get().into_iter().collect::<Vec<_>>(),
+                    |name| *name,
+                    move |name, _| desktop::menu(store, name.get()),
                 ))
                 .child(overlay(
                     store,
@@ -767,8 +767,8 @@ fn modal_backdrop(store: Store, dialog_parts: Option<DialogParts>, dialog: View)
 /// `confirm_quit` -> `mount_picker` -> `open_prompt` -> `palette` -> `settings` ->
 /// `yield_inspect` -> `StageTab::Conversation` -> interrupt running agent.
 pub(crate) fn handle_escape(store: Store) {
-    if store.desktop.menu.get_untracked() {
-        store.desktop.menu.set(false);
+    if store.desktop.menu.get_untracked().is_some() {
+        store.desktop.menu.set(None);
         return;
     }
 

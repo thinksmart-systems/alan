@@ -3,15 +3,17 @@
 mod blank;
 pub(crate) mod delegation;
 mod layout;
+mod menu;
 mod namespace;
 mod surface;
 use crate::model::MountChip;
 use crate::state::{Instance, StageTab, Store};
 pub(crate) use layout::Target;
 use layout::{Board, Id};
+pub(crate) use menu::menu;
 use nsh_core::prelude::*;
 use std::collections::{HashMap, VecDeque};
-pub(crate) use surface::{bar, menu, render};
+pub(crate) use surface::{bar, render};
 
 #[derive(Default, Clone, PartialEq)]
 struct Draft {
@@ -23,7 +25,7 @@ struct Draft {
 #[derive(Clone, Copy)]
 pub(crate) struct Desktop {
     board: Signal<Board>,
-    pub menu: Signal<bool>,
+    pub menu: Signal<Option<&'static str>>,
     blank_text: Signal<HashMap<Id, String>>,
     drafts: Signal<HashMap<Target, Draft>>,
     parked: Signal<HashMap<Target, VecDeque<Draft>>>,
@@ -39,7 +41,7 @@ impl Desktop {
     pub fn new() -> Self {
         Self {
             board: signal(Board::default()),
-            menu: signal(false),
+            menu: signal(None),
             blank_text: signal(HashMap::new()),
             drafts: signal(HashMap::new()),
             parked: signal(HashMap::new()),
@@ -382,7 +384,7 @@ impl Store {
     }
     fn activate_selected(&self) {
         let d = self.desktop;
-        d.menu.set(false);
+        d.menu.set(None);
         let target = d
             .board
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()));
@@ -459,19 +461,27 @@ impl Store {
             self.activate(id);
         }
     }
-    /// Both the inline receipt and Quick Open can outlive the observed Process.
+    // Receipts, Quick Open and Namespace pages can outlive the observed Process.
+    fn live_agent(&self, key: &str, path: &str) -> Option<String> {
+        self.instances.with(|list| {
+            let i = list
+                .iter()
+                .find(|i| i.key() == key && i.link == crate::state::Link::Live)?;
+            let path = if path == "/agent/root" {
+                &i.snap.root_agent
+            } else {
+                path
+            };
+            i.snap
+                .processes
+                .iter()
+                .find(|p| p.agent_path == path && p.status != "exited")
+                .map(|p| p.agent_path.clone())
+        })
+    }
     pub(crate) fn reveal_process(&self, key: &str, path: &str) {
-        if self.instances.with_untracked(|list| {
-            list.iter().any(|i| {
-                i.key() == key
-                    && i.link == crate::state::Link::Live
-                    && i.snap
-                        .processes
-                        .iter()
-                        .any(|p| p.agent_path == path && p.status != "exited")
-            })
-        }) {
-            self.open_agent(key.to_owned(), path.to_owned(), false);
+        if let Some(path) = self.live_agent(key, path) {
+            self.open_agent(key.to_owned(), path, false);
         } else {
             self.toast
                 .set(Some(("Agent no longer available".into(), false)));
@@ -486,13 +496,13 @@ impl Store {
         self.desktop.reveal.update(|n| *n += 1);
     }
     pub(crate) fn quick(&self, query: &str) {
-        self.desktop.menu.set(false);
+        self.desktop.menu.set(None);
         self.mount_picker_open.set(false);
         self.palette_query.set(query.into());
         self.palette_open.set(true);
     }
     pub(crate) fn delegate(&self) {
-        self.desktop.menu.set(false);
+        self.desktop.menu.set(None);
         self.desktop.resuming.set(None);
         self.desktop.delegation.set(true);
     }

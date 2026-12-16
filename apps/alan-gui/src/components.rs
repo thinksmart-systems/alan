@@ -76,46 +76,49 @@ pub mod ink {
     }
 
     pub fn window() -> Hsla {
-        pick(0xf9faf6, 0x161618)
+        pick(0xfbfaf4, 0x191f2a)
     }
     pub fn sidebar() -> Hsla {
-        pick(0xf0f3ef, 0x1c1c1f)
+        pick(0xebefed, 0x242e3b)
     }
     pub fn panel() -> Hsla {
         sidebar()
     }
     /// Raised surface: cards, composer, popovers.
     pub fn card() -> Hsla {
-        pick(0xffffff, 0x202023)
+        pick(0xfffef9, 0x171c26)
     }
     /// Inset rows, code and readouts.
     pub fn well() -> Hsla {
-        pick(0xf1f1f3, 0x18181b)
+        pick(0xeceeea, 0x222c3a)
     }
     pub fn line() -> Hsla {
-        pick_a(0x0000001a, 0xffffff14)
+        pick(0xd8d9d2, 0x343d4c)
     }
     pub fn line_strong() -> Hsla {
-        pick_a(0x0000002b, 0xffffff24)
+        pick(0x9ea6b1, 0x4c596b)
     }
     pub fn text() -> Hsla {
-        pick(0x172322, 0xededf0)
+        pick(0x172038, 0xedece2)
     }
     pub fn muted() -> Hsla {
-        pick(0x52635e, 0xa1a1aa)
+        pick(0x626879, 0xa9b2c7)
     }
     pub fn faint() -> Hsla {
-        pick(0x657771, 0x71717a)
+        pick(0x687287, 0x929aad)
     }
     /// The single accent: primary action, current selection, "act here".
     pub fn accent() -> Hsla {
-        pick(0x002fa7, 0x5b82ff)
+        pick(0x002fa7, 0x97baff)
+    }
+    pub fn action() -> Hsla {
+        pick(0x002fa7, 0x194caf)
     }
     pub fn accent_wash() -> Hsla {
-        pick_a(0x002fa714, 0x5b82ff24)
+        pick_a(0x002fa714, 0x97baff24)
     }
     pub fn accent_border() -> Hsla {
-        pick_a(0x002fa766, 0x5b82ff73)
+        pick_a(0x002fa766, 0x97baff73)
     }
     pub fn select() -> Hsla {
         pick_a(0x0000000f, 0xffffff12)
@@ -180,6 +183,18 @@ pub fn lifted() -> Vec<BoxShadow> {
     } else {
         vec![layer(0.0, 1.0, 3.0, 0.0, 0x0000000d)]
     }
+}
+
+pub fn glyph(path: &'static str) -> impl IntoElement {
+    canvas(move || {
+        Painter::new()
+            .scale(0.7, 0.7)
+            .stroke_color(ink::text())
+            .line_width(1.7)
+            .stroke_svg(path)
+    })
+    .w(px(17.))
+    .h(px(17.))
 }
 
 pub fn column() -> View {
@@ -317,7 +332,7 @@ pub fn button_sized_view(
 ) -> View {
     type ColorFn = fn() -> Hsla;
     let (fg, border, bg): (ColorFn, ColorFn, ColorFn) = match tone {
-        Tone::Primary => (|| hex(0xffffff), ink::accent, ink::accent),
+        Tone::Primary => (|| hex(0xffffff), ink::action, ink::action),
         Tone::Danger => (ink::danger, ink::line_strong, ink::card),
         Tone::Plain => (ink::text, ink::line_strong, ink::card),
         Tone::Quiet => (ink::muted, ink::clear, ink::clear),
@@ -613,13 +628,13 @@ pub fn theme_json(dark: bool) -> String {
     let (bg, fg, card, secondary, border, input, muted_fg, primary, accent_bg, destructive) =
         if dark {
             (
-                "#161618", "#ededf0", "#202023", "#1c1c1f", "#2c2c31", "#34343a", "#a1a1aa",
-                "#5b82ff", "#1d2747", "#ef4444",
+                "#191f2a", "#edece2", "#171c26", "#242e3b", "#2c2c31", "#34343a", "#a9b2c7",
+                "#97baff", "#1d2747", "#ef4444",
             )
         } else {
             (
-                "#f7f7f8", "#18181b", "#ffffff", "#efeff1", "#dcdce0", "#d4d4d8", "#5c5c66",
-                "#2f5bea", "#e8eefd", "#dc2626",
+                "#fbfaf4", "#222c3a", "#ffffff", "#ebefed", "#d8d9d2", "#9ea6b1", "#626879",
+                "#002fa7", "#e8eefd", "#dc2626",
             )
         };
     let scheme = format!(
