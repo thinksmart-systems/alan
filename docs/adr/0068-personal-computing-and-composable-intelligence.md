@@ -72,7 +72,28 @@ Preserve the personal daily-use qualification gates.
 | GUI consolidation | [Workbench contract](../../openspec/specs/alan-gui-pro-workbench/spec.md), [verification](../../openspec/changes/archive/2026-12-14-consolidate-alan-gui-desktop/verification.md) | Archived. The Dock, Quick Open and on-demand Namespace own desktop navigation and browsing. The Rust size ratchet covers the standalone GUI. |
 | 6 | [mcp2fs & metrics contract](../../openspec/specs/mcp2fs-and-metrics-fileserver/spec.md), [verification](../../openspec/changes/archive/2026-12-15-add-mcp2fs-and-metrics-fileserver/verification.md) | Archived. Scoped `mcp2fs` discovery and governed effects, read-only `/mnt/metrics`, per-workstream `allowed_mounts`, and Vertex AI baseline alignment landed across #1350–#1357. |
 | 7 | [Execution arena contract](../../openspec/specs/container-execution-arena/spec.md), [verification](../../openspec/changes/archive/2026-12-16-add-container-execution-arena/verification.md) | Archived. Offline Workstream checks report verified Apple microVM, Linux KVM or explicit rootless OCI execution, or refuse launch. Promotion requires separate Host review. |
-| 8 | [`add-nsh-live-apps-runtime`](../../openspec/changes/add-nsh-live-apps-runtime/proposal.md) | Verify, run, inspect and promote a scoped app |
+| Product Readiness & Daily-use Qualification | [Qualification](../../openspec/changes/qualify-personal-daily-development/roadmap.md), [delegation](0071-revocable-agent-delegation.md) | Verify independent Alan use, external clients, human control and the frozen real-work gates. |
+| 8 (paused) | [`add-nsh-live-apps-runtime`](../../openspec/changes/add-nsh-live-apps-runtime/proposal.md) | Verify, run, inspect and promote a scoped app |
+
+### Product readiness order
+
+The same environment serves people using Alan as their primary Agent and
+clients using its OS capabilities without an Alan model. Assess each path
+separately. Keep a single desktop and no permanent mode choice.
+
+0. Reconcile shipped contracts, capture a distinct baseline and begin bounded pilots.
+1. `align-alan-first-run-and-distribution` — verify clean install, first task,
+   model connection and project consent with no external agent installed.
+2. Verify direct commands, waiting and result evidence on existing interfaces.
+3. `scope-agent-delegation-and-handoff` — prove revocation and queue behavior
+   before exposing guidance, takeover and hand-back in the native desktop.
+4. `connect-external-agents` — verify Codex and Antigravity separately from
+   registration to a task with independent evidence and safe disconnection.
+5. Apply the [daily-use gates](../../openspec/changes/qualify-personal-daily-development/acceptance-matrix.md).
+   Review the outcome before an explicit decision to resume Phase 8.
+
+These are ordered slices. Open each proposed change at its turn. Keep pilots
+out of the formal denominator and retain failed trials.
 
 Use the existing Ledger, cooperative leases and domain receipts in Phase 2.
 An unknown external result stops automatic replay. Reconcile against the owner

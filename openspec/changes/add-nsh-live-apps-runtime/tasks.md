@@ -1,6 +1,6 @@
 # Tasks: `add-nsh-live-apps-runtime`
 
-> Apply the [entry conditions](proposal.md) before starting these tasks.
+> **Paused.** Preserve completed desktop work. See [entry conditions](proposal.md) before resuming.
 
 ## 1. Plan 9 `rio`-Style Alan Desktop OS UI (`Alan.app`)
 - [x] 1.1 Build the system bar, creation and attention entry points, and a single Dock launcher with an unlabelled scroll map and hover descriptions.

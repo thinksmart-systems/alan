@@ -27,6 +27,6 @@ Vertical Alan Apps (`M3`, `Cadio`, `Slowpage`) previously integrated Alan by lin
 
 ## Impact
 
-- Records [ADR-0069](../../../docs/adr/0069-app-fileserver-and-thin-ap-client.md).
+- Records [ADR-0069](../../../../docs/adr/0069-app-fileserver-and-thin-ap-client.md).
 - Updates workspace `Cargo.toml`, `scripts/rust-dependency-baseline.txt`, and `scripts/check-rust-architecture.sh` to admit `alan-app-sdk|alan-ap` while keeping all other Alan-crate dependency ratchets intact.
 - Preserves zero-daemon foreground lifecycle (`ADR-0056`, `ADR-0064`), `AgentActorView::Client` write boundaries (`ADR-0063`), and shared `Connection Service` / `Host Store` credential ownership (`ADR-0051`).

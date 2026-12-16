@@ -2,7 +2,7 @@
 
 ## Context
 
-This change implements [ADR-0066](../../../docs/adr/0066-file-native-external-control-plane.md), layering programmatic external control strictly over `alan9`'s existing `aP` file-server substrate (`namespace.ap.sock`, `AgentActorView::Client`, `OpenMode::WriteExclusive`, `/proc/<pid>/wait`, `EmbeddedAlan`, `macos_nfs_reification`, and `UserInputRecord`).
+This change implements [ADR-0066](../../../../docs/adr/0066-file-native-external-control-plane.md), layering programmatic external control strictly over `alan9`'s existing `aP` file-server substrate (`namespace.ap.sock`, `AgentActorView::Client`, `OpenMode::WriteExclusive`, `/proc/<pid>/wait`, `EmbeddedAlan`, `macos_nfs_reification`, and `UserInputRecord`).
 
 ```text
   External Caller (MCP Client / Python AlanRpcClient / Shell / Human Terminal)

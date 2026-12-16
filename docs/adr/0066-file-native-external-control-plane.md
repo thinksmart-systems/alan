@@ -35,6 +35,23 @@ What is missing is a coherent, layered external control plane built **strictly o
 
 ## Decisions
 
+### Product readiness direction (pending)
+
+Keep the seven tools below. Make common tasks usable without a Skill. Use
+tool descriptions for entry, the authorized Namespace for live discovery,
+and shared guidance for advanced workflows. Client registration belongs to
+the Host. It confers neither model credentials nor project grants.
+Pin the explicitly selected boot and Agent. Require authorization before
+reuse. See [ADR-0071](0071-revocable-agent-delegation.md).
+
+Use command intent for deterministic execution and Agent intent for reasoning.
+Quiescence is distinct from a turn outcome and independent verification.
+Preserve submission identity, bounded previews, actual exit status when known
+and evidence paths. On ambiguous attribution or timeout inspect before retry.
+Keep one outstanding delegation per target until results can be attributed.
+MCP wait reports `yield`. One-shot JSON reports `yielded` on interruption
+for user input.
+
 ### Layer 0: Quiescence and Correlated Control Contracts (`crates/agent-protocol`, `crates/agentfs`, `crates/agent-engine`)
 
 1. **`UiEvent::AgentSettled` quiescence contract**:
@@ -78,7 +95,7 @@ What is missing is a coherent, layered external control plane built **strictly o
 1. **`alan mcp-serve`**:
    Pure-Rust JSON-RPC 2.0 stdio MCP server (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `resources/list`, `resources/read`) compiled with existing workspace dependencies over `AlanOsHost` / `RootAgentClient` / `EmbedEventStream` (plus `--attach` support for an existing live instance).
    - **7 coarse-grained tools**: `alan_start`, `alan_submit`, `alan_wait`, `alan_respond_yield`, `alan_control`, `alan_inspect`, `alan_stop`.
-   - **Read-only `alan://` resources**: `alan://proc`, `alan://agent/root/machine/status`, `alan://agent/root/machine/tape`, `alan://agent/root/requests` (and agent-scoped variants).
+   - **Read-only `alan://` resources**: the selected target’s activity, plan and Tape, plus `alan://<instance_id>/proc`. Use `alan_inspect` for scoped directory and file reads.
 2. **External orchestrator skill (`.agents/skills/alan-external-control/SKILL.md`)**:
    Documents when and how external orchestrators (such as Antigravity) delegate tasks to Alan—highlighting OS sandboxing + `--grant` + `--smart`, Tier-3 CoW isolation, `response_schema`, `memfs` continuity, HITE `alan attach` handoff, `alan mcp-serve`, `alan rpc` / `scripts/external-control/alan_rpc_client.py`, and `alan host serve --reify-ro` + `alan ns`.
 

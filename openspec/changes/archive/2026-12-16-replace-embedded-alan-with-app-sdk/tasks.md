@@ -1,7 +1,7 @@
 # Tasks
 
 ## 1. Architecture & Specification
-- [x] Author [ADR-0069](../../../docs/adr/0069-app-fileserver-and-thin-ap-client.md) documenting shared identity, isolated app state, `alan-app-sdk` bidirectional `aP` decoupling, and `EmbeddedAlan` deprecation.
+- [x] Author [ADR-0069](../../../../docs/adr/0069-app-fileserver-and-thin-ap-client.md) documenting shared identity, isolated app state, `alan-app-sdk` bidirectional `aP` decoupling, and `EmbeddedAlan` deprecation.
 - [x] Create OpenSpec change `replace-embedded-alan-with-app-sdk` (`proposal.md`, `design.md`, `tasks.md`, `specs/app-sdk/spec.md`, `specs/embed-alan-runtime/spec.md`) and verify `just openspec-check`.
 
 ## 2. Thin `alan-app-sdk` Crate (`crates/app-sdk`)

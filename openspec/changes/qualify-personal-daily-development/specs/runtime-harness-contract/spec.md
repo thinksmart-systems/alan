@@ -22,3 +22,22 @@ Qualification SHALL require median zero permission interruptions after initial a
 #### Scenario: Comparison model differs
 - **WHEN** Codex cannot use the same effective model and effort
 - **THEN** the result is labeled a whole-product comparison rather than a harness-only ranking
+
+### Requirement: Product comparisons preserve identity and independent evidence
+The harness SHALL identify both revisions, input conditions and distinct
+comparison variable. It SHALL separate offline probes, autonomous client use
+and independent primary-Agent qualification. Successful registration or a
+completed turn alone MUST NOT establish task success.
+
+#### Scenario: Unchanged comparison
+- **WHEN** both runs use the same code, inputs and profile
+- **THEN** the run cannot establish a promotion comparison
+
+#### Scenario: A user starts with Alan alone
+- **WHEN** the user completes a task without another agent installed
+- **THEN** the result is checked against independent evidence and reported separately from assisted work
+
+#### Scenario: Human control crosses the desktop and an external client
+- **WHEN** an operator takes over while another view has focus
+- **THEN** inspect the target identity, native interaction and resulting effects independently
+- **AND** any wrong target, unauthorized approval or false success fails acceptance

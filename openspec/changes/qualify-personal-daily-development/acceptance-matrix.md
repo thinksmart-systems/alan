@@ -42,3 +42,39 @@ Every admitted failed, blocked, abandoned or budget-exhausted task remains in th
 scored denominator. An unsupported prerequisite discovered after admission cannot
 become a retrospective intake exclusion. Candidate reruns retain the original
 candidate denominator and result ledger.
+
+## Product regression scenarios
+
+Run relevant deterministic checks on PRs, paired samples on candidate builds,
+and actual installation and client checks before release claims. The rows
+below are coverage, not entries in the fifty-task sample. Retain failures.
+Report independent Alan, external OS use and delegated reasoning separately.
+
+| ID | Observable outcome |
+|---|---|
+| A1 | Clean install and upgrade identify the actual CLI or app executable. CLI-only still works. |
+| A2 | Each external client registers once with consent, loads and calls a tool, detects stale versions and disconnects without losing custom settings. |
+| A3a | With neither external client installed, enter a real task in Alan, cancel and retry login without losing the draft, authorize the project, submit once and independently verify the answer. Returning users skip setup. |
+| A3b | Without an Alan model, read authorized files or run a permitted explicit command with no model calls. |
+| A4 | Verify minimal project scope, refusal, optional remembered grant, reuse and revocation. |
+| B1 | A failing command exposes its actual exit, truncation and corresponding evidence. |
+| B2 | Check findings against source. Two submissions remain attributable. Timeout does not trigger a second execution. |
+| B3 | Guide, take over mid-turn, check pending work stays paused, reject stale writes, hand back without replay. |
+| C1 | Discover a new external Host and a child on an attached Host. Read no private task details before authorized attachment. |
+| C2 | Switch to B while A needs input. Preserve B's draft, route the decision to A and reject stale approval. |
+| C3 | Hide a window, disconnect a delegate, quit an owner and try an old boot. Check actual Process lifetime and explicit recovery. |
+| D1 | Verify an Alan Rust fix with a failing then passing regression and protected-path diff. |
+| D2 | Verify TypeScript work with applicable pnpm checks, build and visible results without publishing. |
+
+Use NSH semantic state for fast assertions, native input and rendered views
+for reachability, and aP, actual file changes or independent checks for truth.
+Capture human first-use effort separately. A wrong target, improper approval,
+false success or privilege expansion fails the candidate.
+
+Pilot targets only: connect in two deliberate actions without editing configs
+or entering IDs, first deterministic result within three minutes, locate an
+Agent in two actions and take over or hand back in one. Report total elapsed
+time and separate download and OAuth waits. On matched release hardware record
+sample size and cold/warm P50 and P95. Calibrate P95 for handshake (500 ms),
+Host readiness (2 s), switching (150 ms), feedback (100 ms) and visible pending
+decisions (1 s) before setting gates. Build time is not product latency.

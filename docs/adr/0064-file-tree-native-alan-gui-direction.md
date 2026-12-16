@@ -77,7 +77,7 @@ zero private business database and uses zero side-channel RPC APIs:
   [ADR-0063](0063-actor-fileserver-multi-writer-and-event-supervision.md)) and event-driven
   waits (`/proc/<pid>/wait`, `/agent/<pid>/events`).
 - **App-Hosted Multi-Root without a background daemon**: `Alan.app` bundles the official
-  `alan` CLI alongside `Alan.app/Contents/MacOS/Alan` (`install-app.sh` links `~/.local/bin/alan`
+  `alan` CLI alongside `Alan.app/Contents/MacOS/Alan` (the remote installer links `~/.local/bin/alan`
   to the bundled binary, mirroring M3's one-step install). An explicit launch or first submission
   starts an isolated `alan host serve --cwd <dir>` child process (keeping its stdin pipe open
   for graceful checkpoint & shutdown on stop or `⌘Q`, without pulling `alan-os-host` into the
@@ -101,10 +101,20 @@ evidence. Keep Settings and administrative actions out of the conversation.
 Preserve aP ownership, symmetric terminal attachment and the separate
 presentation and trusted control channels. See [ADR-0068](0068-personal-computing-and-composable-intelligence.md).
 
+### Product readiness direction
+
+Start in the existing blank Agent view. Let a person enter a task, connect a
+model and choose a project as needed without installing any external client.
+Keep the draft across cancellation and retry. Offer optional external client
+setup and an example without a mandatory setup wizard or persistent mode.
+Discover minimal Host metadata before explicit attachment. Keep guidance,
+takeover and hand-back in the Agent tag and Composer, using the same actions
+from Quick Open. Follow [ADR-0071](0071-revocable-agent-delegation.md).
+
 ### 4. Coexistence with Vertical Alan Apps
 
 Purpose-built vertical Alan Apps (such as `M3` and `SuperReader`) keep their domain-native
-UX built over `EmbeddedAlan` and app-owned file-server adapters. `Alan.app` serves as the
+UX with app-owned adapters via the [thin aP SDK](0069-app-fileserver-and-thin-ap-client.md). `Alan.app` serves as the
 personal computing workbench for cross-project workstreams, explicit boundaries, Memory
 Stores, Quartermaster `q` packages, LLM Connections, and HITE exception triage—never forcing
 vertical domain workflows into generic chat.

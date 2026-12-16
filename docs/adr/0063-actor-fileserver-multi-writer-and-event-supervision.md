@@ -43,6 +43,10 @@ However, recent multi-writer audits (`#1187`) and concurrency/lifecycle reviews
 
 ## Decisions
 
+[ADR-0071](0071-revocable-agent-delegation.md) treats Client write paths as
+an upper bound for future delegated attachments. A permitted path alone
+will not authorize a delegated write.
+
 ### 1. Mount-time `AgentActorView` without wire-identity bloat
 
 Write authority over `/agent` is enforced at mount time by scoped projections
