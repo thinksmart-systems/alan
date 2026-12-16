@@ -1,6 +1,6 @@
 //! A single libkrun process per command. The guest root contains only trusted
 //! boot files, the staged project and the private dependency snapshot.
-use super::guest::{HELPER, capture};
+use super::guest::{HELPER, capture, guest_scope, serve_guest};
 use super::*;
 use alan_agent_engine::tools::ExecResult;
 use anyhow::ensure;
@@ -30,10 +30,7 @@ impl CowWorkspaceIsolationAdapter {
         files: Vec<(PathBuf, Vec<u8>)>,
         timeout: Duration,
     ) -> Result<ExecResult> {
-        ensure!(
-            service.guest_namespace(owner)?.is_none(),
-            "scoped Linux guest unavailable"
-        );
+        let (guest, services) = guest_scope(&service, owner)?;
         ensure!(
             !BUSYBOX.is_empty() && !HELPER.is_empty(),
             "microVM requires a Host built with static Linux BusyBox and alan-guest-mount"
@@ -74,15 +71,16 @@ impl CowWorkspaceIsolationAdapter {
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let result = async {
-                ensure!(
-                    !tx.is_closed()
-                        && service.process_holds_grant(owner, &grant)
-                        && service.active_grant_export(&source).is_some(),
-                    "guest authority revoked"
-                );
+                let authorized = || {
+                    service.process_holds_grant(owner, &grant)
+                        && service.active_grant_export(&source).is_some()
+                        && (guest.is_none() || service.guest_services_live(owner))
+                };
+                ensure!(!tx.is_closed() && authorized(), "guest authority revoked");
                 // No shell, no fork after unshare, no user data on the kernel
                 // command line. Kill and reap the VMM before removing its root.
-                let mut child = Command::new("/usr/bin/unshare")
+                let mut launch = Command::new("/usr/bin/unshare");
+                launch
                     .args([
                         "--user",
                         "--map-root-user",
@@ -93,7 +91,18 @@ impl CowWorkspaceIsolationAdapter {
                         "-c",
                         include_str!("krun.py"),
                     ])
-                    .arg(&root)
+                    .arg(&root);
+                let bridge;
+                let listener = if guest.is_some() {
+                    bridge = tempfile::tempdir_in("/tmp")?;
+                    fs::set_permissions(bridge.path(), fs::Permissions::from_mode(0o700))?;
+                    let socket = bridge.path().join("ap");
+                    launch.arg(&socket);
+                    Some(tokio::net::UnixListener::bind(socket)?)
+                } else {
+                    None
+                };
+                let mut child = launch
                     .current_dir("/")
                     .env_clear()
                     .kill_on_drop(true)
@@ -102,11 +111,27 @@ impl CowWorkspaceIsolationAdapter {
                     .stderr(Stdio::piped())
                     .spawn()
                     .context("cannot launch rootless libkrun")?;
+                let vmm = child.id().context("missing VMM process")?;
+                let broker = async {
+                    if let (Some(listener), Some(tree)) = (listener, &guest) {
+                        let (peer, _) = listener.accept().await?;
+                        ensure!(
+                            peer.peer_cred()?.pid() == Some(vmm as i32),
+                            "unexpected socket peer"
+                        );
+                        drop(listener);
+                        let (read, write) = peer.into_split();
+                        serve_guest(tokio::io::BufReader::new(read), write, tree, authorized)
+                            .await?;
+                    }
+                    std::future::pending::<Result<ExecResult>>().await
+                };
                 let result = tokio::select! {
                     biased;
                     () = tx.closed() => Err(anyhow::anyhow!("guest cancelled")),
                     () = tokio::time::sleep(timeout) => Err(anyhow::anyhow!("guest timed out")),
-                    result = capture(&mut child, "linux-kvm", vec![]) => result,
+                    result = capture(&mut child, "linux-kvm", services) => result,
+                    error = broker => error,
                 };
                 if child.try_wait()?.is_none() {
                     child.kill().await?;
@@ -114,6 +139,9 @@ impl CowWorkspaceIsolationAdapter {
                 result
             }
             .await;
+            if let Some(tree) = guest {
+                tree.clunk_all().await;
+            }
             drop(input);
             let _ = tx.send(result);
         });

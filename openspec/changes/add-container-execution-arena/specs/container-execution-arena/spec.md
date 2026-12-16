@@ -44,6 +44,11 @@ The Host SHALL verify the effective isolation minimum before launch and on resta
 - **THEN** run under an unprivileged user namespace with KVM, a private guest kernel and only sanitized CoW inputs
 - **AND** disable direct and Host-proxied networking. Confirm guest execution before reporting `linux-kvm`, including for a nonzero exit. Never retry the command outside the VM.
 
+#### Scenario: Linux guest with a delegated service
+- **WHEN** a KVM Workstream has an explicitly delegated service
+- **THEN** attach only that scoped aP projection through one private vsock mapping without Internet or ambient Unix socket forwarding
+- **AND** serve only the VMM for that invocation. Reject reads through open descriptors after revocation, and remove the socket and workspace after cancellation.
+
 #### Scenario: Required virtualization is absent
 - **WHEN** an untrusted build, third-party Agent binary or explicit policy requires a microVM and no qualified backend exists
 - **THEN** refuse launch with a reason even if a native sandbox, CoW workspace or rootless OCI runtime is available

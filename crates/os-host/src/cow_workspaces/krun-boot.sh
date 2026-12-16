@@ -4,4 +4,4 @@ set -e
 if test -d /sys/class/net/dummy0; then ip link delete dummy0; fi
 mount -o bind /deps /deps
 mount -o remount,bind,ro /deps
-exec /mount --offline
+exec /mount "$1"
