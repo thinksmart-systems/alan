@@ -38,6 +38,15 @@ pub(super) fn label(store: Store, env: &Environment) -> String {
 }
 
 impl Store {
+    pub(crate) fn default_profile(&self) -> Option<String> {
+        self.routing.with(|r| {
+            r.as_ref()?
+                .connections
+                .iter()
+                .find_map(|s| s.strip_prefix("default_profile: ").map(str::to_owned))
+        })
+    }
+
     pub(crate) fn new_view(&self) {
         let source = self
             .desktop
@@ -234,14 +243,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
             _ => Environment::Home,
         })
     };
-    let profile = move || {
-        store.routing.with(|r| {
-            r.as_ref()?
-                .connections
-                .iter()
-                .find_map(|s| s.strip_prefix("default_profile: ").map(str::to_owned))
-        })
-    };
+    let profile = move || store.default_profile();
     let connect = move || {
         !draft().trim_start().starts_with('!')
             && !matches!(env(), Environment::Boot(_))
@@ -308,7 +310,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
             .h(px(42.))
             .px(px(4.))
             .cursor_pointer()
-            .gap(px(12.))
+            .gap(px(14.))
             .hover(|s| s.bg(ink::hover()))
             .on_press(move || prefill(prompt))
             .child(glyph(icon))
@@ -332,7 +334,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 ),
         )
         .child(
-            view().mt(px(13.)).mb(px(22.)).child(
+            view().mt(px(14.5)).mb(px(20.5)).child(
                 text("What are we working on?")
                     .font_weight(FontWeight(610))
                     .text_color(ink::text)
@@ -354,7 +356,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 })
                 .bg(ink::card)
                 .child(when(active, move || {
-                    view().p(px(16.)).child(
+                    view().px(px(16.)).pt(px(18.)).pb(px(14.)).child(
                         input()
                             .multiline(true)
                             .auto_focus(true)
@@ -405,8 +407,8 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 .child(
                     row()
                         .h(px(42.))
-                        .px(px(8.))
-                        .gap(px(12.))
+                        .pl(px(14.)).pr(px(7.))
+                        .gap(px(18.))
                         .child(
                             row()
                                 .min_w(px(0.))
@@ -422,7 +424,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                         ),
                                         e => label(store, &e),
                                     })
-                                    .truncate(),
+                                    .text_size(px(ts::PATH)).truncate(),
                                 ),
                         )
                         .child(
@@ -437,7 +439,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                             profile().unwrap_or_else(|| "No model".into())
                                         )
                                     })
-                                    .truncate(),
+                                    .text_size(px(ts::PATH)).truncate(),
                                 ),
                         )
                         .child(view().flex_1())
@@ -455,7 +457,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                 Tone::Primary,
                                 BtnSize::Sm,
                             )
-                            .h(px(30.)).px(px(14.))
+                            .h(px(29.)).px(px(16.))
                             .on_press(move || {
                                 if active() {
                                     submit()
@@ -466,7 +468,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         ),
                 ),
         )
-        .child(view().h(px(22.)))
+        .child(view().h(px(20.)))
         .child(starter(
             "M5 2h9l5 5v15H5zM14 2v6h5M9 12h6m-6 4h6",
             "Try a sample task",
@@ -486,7 +488,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 .h(px(42.))
                 .px(px(4.))
                 .cursor_pointer()
-                .gap(px(12.))
+                .gap(px(14.))
                 .hover(|s| s.bg(ink::hover()))
                 .on_press(move || {
                     store.request_confirm(
@@ -530,7 +532,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         550.
                     })
                 })
-                .mt(px(5.))
+                .mt(px(6.))
                 .gap(px(22.))
                 .justify_center()
                 .child(when(

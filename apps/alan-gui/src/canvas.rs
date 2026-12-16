@@ -31,7 +31,7 @@ use crate::state::{
 };
 use crate::{tactile, tape_view};
 
-const READING: f32 = 760.0;
+const READING: f32 = 776.0;
 
 fn submit_composer_or_slash(store: Store) {
     let draft = store.draft.get_untracked();
@@ -289,7 +289,7 @@ pub fn render(store: Store) -> View {
         .child(when(show_dock, move || dock(store)))
 }
 
-/// Centered reading column (`max_w 760px`).
+/// Centered reading column (`max_w 776px`).
 pub fn reading(child: impl IntoElement) -> View {
     view()
         .flex()
@@ -395,14 +395,15 @@ fn stage_conversation(store: Store) -> View {
             .child(reading(
                 column()
                     .gap(px(16.0))
-                    .py(px(24.0))
+                    .py(px(18.0))
+                    .px(px(14.))
                     .child(when(
                         move || !has_focus() && has_project(),
                         move || project_launchpad(store),
                     ))
                     .child(when(has_focus, move || {
                         column()
-                            .gap(px(16.0))
+                            .gap(px(0.))
                             .child(lost_banner(store))
                             .child(notice_banner(store))
                             .child(when(is_empty, move || empty_live_session(store)))
@@ -410,7 +411,7 @@ fn stage_conversation(store: Store) -> View {
                                 move || !is_empty(),
                                 move || {
                                     column()
-                                        .gap(px(16.0))
+                                        .gap(px(0.))
                                         .child(plan(store))
                                         .child(process_receipts(store))
                                         .child(transcript(store))
@@ -799,7 +800,7 @@ fn transcript(store: Store) -> View {
         .child(each(
             messages,
             |(scope, idx, m): &(String, usize, Message)| (scope.clone(), *idx, content_hash(m)),
-            |m, _| message_row(m.get().2),
+            move |m, _| message_row(m.get().2, Some(store)),
         ))
         .child(each(
             pending_messages,
@@ -809,10 +810,19 @@ fn transcript(store: Store) -> View {
                 column()
                     .gap(px(4.0))
                     .opacity(0.72)
-                    .child(message_row(Message {
-                        role: Role::User,
-                        text: preview_text,
-                    }))
+                    .child(message_row(
+                        Message {
+                            role: if preview_text.trim_start().starts_with('!') {
+                                Role::Command
+                            } else {
+                                Role::User
+                            },
+                            command_id: None,
+                            output: None,
+                            text: preview_text,
+                        },
+                        None,
+                    ))
                     .child(view().pl(px(36.0)).child(caption("sending…")))
             },
         ))
@@ -824,6 +834,9 @@ fn transcript(store: Store) -> View {
                         let live = store.focused().map(|i| i.live).unwrap_or_default();
                         Some(SharedString::from(format!("{live} ▍")))
                     })
+                    .text_size(px(ts::READING))
+                    .line_height(px(23.56))
+                    .letter_spacing(px(-0.13))
                     .options(MarkdownOptions {
                         streaming: true,
                         ..Default::default()
@@ -837,62 +850,8 @@ fn transcript(store: Store) -> View {
 
 mod kept_work;
 
-pub(crate) fn message_row(message: Message) -> View {
-    let (label, mark, content) = match message.role {
-        Role::Assistant => (
-            "Alan",
-            ink::accent(),
-            view().child(
-                text_view()
-                    .markdown(Some(SharedString::from(message.text)))
-                    .selectable(true),
-            ),
-        ),
-        Role::User => (
-            "You",
-            ink::sidebar(),
-            view().child(body(message.text).line_height(px(21.)).selectable(true)),
-        ),
-        Role::Command => (
-            "Command",
-            ink::sidebar(),
-            view().child(mono(message.text).selectable(true)),
-        ),
-    };
-    view()
-        .flex()
-        .flex_row()
-        .gap(px(12.))
-        .child(
-            view()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(25.))
-                .h(px(25.))
-                .bg(mark)
-                .child(
-                    view()
-                        .border_2()
-                        .border_color(if message.role == Role::Assistant {
-                            hex(0xffffff)
-                        } else {
-                            ink::muted()
-                        })
-                        .w(px(13.))
-                        .h(px(13.))
-                        .rounded(px(7.)),
-                ),
-        )
-        .child(
-            column()
-                .flex_1()
-                .min_w(px(0.))
-                .gap(px(9.))
-                .child(body(label).font_weight(FontWeight::BOLD))
-                .child(content),
-        )
-}
+mod message;
+pub(crate) use message::{message_row, usage_readout};
 
 fn is_read_only_action(name: &str) -> bool {
     const RO: &[&str] = &[
@@ -955,15 +914,12 @@ fn actions(store: Store) -> View {
             .focused()
             .map(|i| {
                 let scope = format!("{}|{}", i.key(), i.agent_path());
-                let n = i.snap.actions.len();
-                let raw = i.snap.actions[n.saturating_sub(16)..]
+                let snap = &i.snap;
+                let inline = snap.messages.iter().filter_map(|m| m.output.as_ref());
+                let raw = snap.actions[snap.actions.len().saturating_sub(16)..]
                     .iter()
-                    .filter(|action| {
-                        !i.snap
-                            .completed
-                            .iter()
-                            .any(|item| item.action_id == action.id)
-                    })
+                    .filter(|a| !inline.clone().any(|(id, _, _)| id == &a.id))
+                    .filter(|a| !snap.completed.iter().any(|item| item.action_id == a.id))
                     .cloned()
                     .collect();
                 group_actions(raw)
@@ -1187,6 +1143,11 @@ fn build_handoff_receipt(i: &Instance) -> Option<HandoffReceiptData> {
         || !i.live.is_empty()
         || user_messages(i) == 0
         || !has_completed_work(i)
+    {
+        return None;
+    }
+    if i.snap.messages.last().is_some_and(|m| m.output.is_some())
+        && crate::model::selected_candidate(&i.snap.branches).is_none()
     {
         return None;
     }
@@ -1443,8 +1404,8 @@ fn focused_attention(store: Store) -> Vec<Attention> {
 fn dock(store: Store) -> View {
     reading(
         column()
-            .gap(px(10.0))
-            .pb(px(18.0))
+            .gap(px(8.0))
+            .pb(px(6.0))
             .on_file_drop(move |ev: &FileDropEvent| {
                 handle_dropped_files(store, &ev.uris);
             })
@@ -1739,22 +1700,6 @@ fn active_posture_label(raw: &str, is_tty: bool) -> String {
         }
         other => other.to_string(),
     }
-}
-
-pub(crate) fn usage_readout(i: &Instance) -> Option<String> {
-    let u = i.snap.usage.as_ref()?;
-    let mut parts = Vec::new();
-    if u.context_window > 0 {
-        let pct = (u.context_tokens as f64 / u.context_window as f64 * 100.0).round();
-        parts.push(format!("ctx {pct:.0}%"));
-    }
-    if u.session_tokens > 0 {
-        parts.push(format!("session {} tok", compact_tokens(u.session_tokens)));
-    }
-    if let Some(cost) = u.session_cost_usd {
-        parts.push(format!("session {}", compact_cost(cost)));
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn mount_chip_view(
@@ -2130,17 +2075,17 @@ fn composer(store: Store) -> View {
             .auto_focus(true)
             .multiline(true)
             .submit_behavior(SubmitBehavior::Submit)
-            .text_size(px(ts::BODY))
+            .h(px(40.))
+            .font_family(move || draft_font(&store.draft.get()))
+            .text_size(move || px(if is_cmd() { ts::CODE } else { ts::READING }))
             .placeholder(move || {
                 if store
                     .focused()
                     .is_some_and(|i| i.snap.activity == Activity::Running)
                 {
                     "Queue a follow-up, or ⌘↩ to steer the current run"
-                } else if store.focused().is_some_and(|i| i.is_scratchpad()) {
-                    "Ask anything"
                 } else {
-                    "Message Alan · ! runs a command · @ adds context · / for commands"
+                    "Ask a follow-up, or type / for actions…"
                 }
             })
             .caret_color(ink::accent())
@@ -2158,7 +2103,7 @@ fn composer(store: Store) -> View {
     let posture_control = move || {
         if let Some(i) = store.focused() {
             let label = active_posture_label(&i.posture, i.is_tty());
-            tag(label)
+            view().child(small(label))
         } else {
             posture_trigger_parts.bind_trigger(button_sized_view(
                 move || format!("{} ▾", store.default_posture.get().label()),
@@ -2172,15 +2117,16 @@ fn composer(store: Store) -> View {
         let submit_parts = submit_parts.clone();
         let steer_parts = steer_parts.clone();
         let interrupt_parts = interrupt_parts.clone();
-        move |is_running: bool| {
+        move |(is_running, command): (bool, bool)| {
             let bound = |parts: &Option<ButtonParts>,
                          label: &'static str,
                          tone: Tone,
                          fallback: fn(Store)| {
+                let size = if is_running { BtnSize::Xs } else { BtnSize::Sm };
                 if let Some(p) = parts {
-                    p.bind_trigger(button_sized_view(label, tone, BtnSize::Xs))
+                    p.bind_trigger(button_sized_view(label, tone, size))
                 } else {
-                    button_sized(label, tone, BtnSize::Xs, move || fallback(store))
+                    button_sized(label, tone, size, move || fallback(store))
                 }
             };
             if is_running {
@@ -2205,16 +2151,12 @@ fn composer(store: Store) -> View {
                         |s| s.interrupt(),
                     )))
             } else {
-                row()
-                    .gap(px(10.0))
-                    .child(shortcut_hint("send", "↩"))
-                    .child(shortcut_hint("newline", "⇧↩"))
-                    .child(bound(
-                        &submit_parts,
-                        "Send",
-                        Tone::Primary,
-                        submit_composer_or_slash,
-                    ))
+                row().gap(px(10.0)).child(bound(
+                    &submit_parts,
+                    if command { "Run  ↑" } else { "Send  ↑" },
+                    Tone::Primary,
+                    submit_composer_or_slash,
+                ))
             }
         }
     };
@@ -2243,61 +2185,101 @@ fn composer(store: Store) -> View {
         ))
         .child(
             column()
-                .gap(px(8.0))
-                .px(px(12.0))
-                .pt(px(10.0))
-                .pb(px(8.0))
-                .rounded(px(R_MD))
+                .gap(px(0.))
                 .border_1()
                 .border_color(ink::line_strong)
                 .bg(ink::card)
-                .shadow(lifted())
                 .on_file_drop(move |ev: &FileDropEvent| {
                     handle_dropped_files(store, &ev.uris);
                 })
                 .child(chips_row)
+                .child(view().px(px(14.)).py(px(11.)).child(draft_input))
+                .child(divider_h())
                 .child(
                     row()
-                        .gap(px(8.0))
-                        .items_start()
-                        .child(when(is_cmd, || {
-                            tag_toned("CMD", ink::accent, ink::accent_wash)
-                        }))
-                        .child(view().flex_1().min_w(px(0.0)).child(draft_input)),
-                )
-                .child(
-                    row()
-                        .gap(px(6.0))
-                        .child(button_sized("Mount", Tone::Quiet, BtnSize::Xs, move || {
-                            store.open_mount_picker();
-                        }))
-                        .child(view().child(each(
-                            move || {
-                                vec![(
-                                    store.focused().map(|i| (i.posture.clone(), i.is_tty())),
-                                    store.default_posture.get().label(),
-                                )]
-                            },
-                            Clone::clone,
-                            move |_, _| posture_control(),
-                        )))
-                        .child(view().flex_1())
+                        .h(px(42.))
+                        .px(px(7.))
+                        .gap(px(8.))
                         .child(
-                            mono_small(move || {
-                                store
-                                    .focused()
-                                    .as_ref()
-                                    .and_then(usage_readout)
-                                    .unwrap_or_default()
-                            })
-                            .text_color(ink::faint),
+                            row()
+                                .px(px(7.))
+                                .gap(px(6.))
+                                .cursor_pointer()
+                                .tooltip(crate::desktop::hint("Mount a folder"))
+                                .on_press(move || store.open_mount_picker())
+                                .child(glyph("M2 19V5h7l2 2h11v12z"))
+                                .child(
+                                    body(move || {
+                                        store
+                                            .focused()
+                                            .and_then(|i| i.project_name)
+                                            .unwrap_or_else(|| "Mount".into())
+                                    })
+                                    .text_size(px(ts::PATH))
+                                    .truncate(),
+                                ),
                         )
+                        .child(
+                            view()
+                                .cursor_pointer()
+                                .on_press(move || store.open_settings_tab(SettingsTab::Routing))
+                                .child(
+                                    body(move || {
+                                        format!(
+                                            "{}  ⌄",
+                                            store
+                                                .default_profile()
+                                                .unwrap_or_else(|| "No model".into())
+                                        )
+                                    })
+                                    .text_size(px(ts::PATH))
+                                    .truncate(),
+                                ),
+                        )
+                        .child(view().flex_1())
                         .child(view().child(each(
-                            move || vec![running()],
-                            |r: &bool| *r,
+                            move || vec![(running(), is_cmd())],
+                            |r: &(bool, bool)| *r,
                             move |r, _| run_controls(r.get()),
                         ))),
                 ),
+        )
+        .child(
+            row()
+                .px(px(5.))
+                .gap(px(10.))
+                .child(view().child(each(
+                    move || {
+                        vec![(
+                            store.focused().map(|i| (i.posture.clone(), i.is_tty())),
+                            store.default_posture.get().label(),
+                        )]
+                    },
+                    Clone::clone,
+                    move |_, _| posture_control(),
+                )))
+                .child(small(move || {
+                    if is_cmd()
+                        || store.focused().is_some_and(|i| {
+                            i.snap
+                                .messages
+                                .last()
+                                .is_some_and(|m| m.role == Role::Command)
+                        })
+                    {
+                        "·   Local command"
+                    } else {
+                        ""
+                    }
+                }))
+                .child(view().flex_1())
+                .child(mono_small(move || {
+                    store
+                        .focused()
+                        .as_ref()
+                        .and_then(usage_readout)
+                        .unwrap_or_default()
+                })),
         )
 }
 
@@ -2379,6 +2361,8 @@ mod tests {
 
     fn mk_msg(role: Role, text: &str) -> Message {
         Message {
+            command_id: None,
+            output: None,
             role,
             text: text.into(),
         }
