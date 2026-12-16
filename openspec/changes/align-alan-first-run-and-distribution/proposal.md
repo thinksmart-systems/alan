@@ -5,11 +5,11 @@ The desktop opens on a project picker before a person can write down the task. A
 ## What Changes
 
 - Start with the ordinary draft tile. Keep the same draft across project selection and provider setup.
-- Reuse CLI-owned browser sign-in and ephemeral Quick Chat. Keep the actual project access visible.
+- Reuse CLI-owned browser sign-in. New chat keeps the current project, while Shift-Command-N starts without one. Show temporary scope without a separate Quick Chat mode.
 - Verify the installed entry points separately from a development build.
 
 ## Impact
 
-- Affected specs: alan-os-desktop-ux
+- Affected specs: alan-os-desktop-ux, alan-gui-workbench-ux, alan-gui-pro-workbench
 - Affected code: apps/alan-gui, existing host and connection CLI clients
 - External delegation, registration and Live Apps remain out of scope.

@@ -324,24 +324,10 @@ fn is_empty_live_session(i: &Instance) -> bool {
         && i.snap.requests.is_empty()
 }
 
-fn empty_live_session(store: Store) -> View {
+fn empty_live_session() -> View {
     column()
-        .gap(px(4.0))
-        .pt(px(48.0))
-        .child(title(move || {
-            if store.focused().is_some_and(|i| i.is_scratchpad()) {
-                "Quick Chat"
-            } else {
-                "Session ready"
-            }
-        }))
-        .child(small(move || {
-            if store.focused().is_some_and(|i| i.is_scratchpad()) {
-                "Ask anything. Quick Chat is ephemeral and stays out of your projects."
-            } else {
-                "Send a message below. It also appears in any terminal attached to this session."
-            }
-        }))
+        .pt(px(48.))
+        .child(small("Send a message to start this conversation."))
 }
 
 fn stage_conversation(store: Store) -> View {
@@ -406,7 +392,7 @@ fn stage_conversation(store: Store) -> View {
                             .gap(px(0.))
                             .child(lost_banner(store))
                             .child(notice_banner(store))
-                            .child(when(is_empty, move || empty_live_session(store)))
+                            .child(when(is_empty, empty_live_session))
                             .child(when(
                                 move || !is_empty(),
                                 move || {
@@ -1476,7 +1462,7 @@ const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("/discard", "Discard queued follow-up prompts", "Core", "✕"),
     ("/mount", "Mount a host folder (RO)", "Workspace", "⌘⇧M"),
     ("/project", "Switch bound project", "Workspace", "⌘O"),
-    ("/new", "Open a new blank view", "Workspace", "⌘N"),
+    ("/new", "Start a new chat", "Workspace", "⌘N"),
     ("/tape", "Show the tape and checkpoints", "Workspace", "⌘T"),
     ("/diff", "Show changes", "Workspace", "⌘D"),
     (
@@ -2615,7 +2601,7 @@ mod tests {
         inst.snap.activity = Activity::Idle;
         inst.managed = true;
         inst.ephemeral = true;
-        inst.project_name = Some("Quick Chat".into());
+        inst.project_name = Some("No project".into());
         inst.posture = "governed".into();
         inst.snap.telemetry = TurnTelemetry {
             elapsed_ms: Some(1000),

@@ -69,14 +69,12 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
             })),
         _ => list
             .left(px(160.))
-            .child(item("New Agent", "Start with a draft   ⌘N", |s| {
-                s.new_view()
+            .child(item("New chat", "Current project   ⌘N", |s| s.new_view()))
+            .child(item("Chat without a project", "Temporary   ⇧⌘N", |s| {
+                s.new_unbound_view()
             }))
             .child(item("Open project…", "Choose a folder   ⌘O", |s| {
                 s.pick_project()
-            }))
-            .child(item("Quick Chat", "Temporary scratchpad", |s| {
-                s.open_scratchpad()
             }))
             .child(item("Delegate", "Read-only background task", |s| {
                 s.delegate()

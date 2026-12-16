@@ -269,7 +269,7 @@ impl Store {
                     set.remove(&dir);
                 });
                 match result {
-                    Ok(Ok(host)) => store.attach_managed_with_options(host, false, false),
+                    Ok(Ok(host)) => store.attach_managed_with_options(host, false, false, true),
                     Ok(Err(e)) => store.toast.set(Some((e.to_string(), false))),
                     Err(_) => store.toast.set(Some(("Host launch failed".into(), false))),
                 }

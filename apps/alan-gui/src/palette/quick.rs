@@ -9,7 +9,7 @@ impl Command {
             Agent(..) | Window(_) | Work(_) => (1, "Agents & windows"),
             SelectProject(_) | Focus(_) => (2, "Projects & sessions"),
             Namespace(path) if path == crate::desktop::HISTORY => (2, "Projects & sessions"),
-            NewView | OpenProject | OpenScratchpad | NewWorkstream | NewAgent | Independent => {
+            NewView | OpenProject | UnboundView | NewWorkstream | NewAgent | Independent => {
                 (3, "Start")
             }
             Namespace(_) | OpenMountPicker | ToggleMountFinder => (4, "Files & namespace"),
