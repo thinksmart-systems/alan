@@ -1,6 +1,6 @@
 //! Platform qualification with a real Apple VM and the Host's native CoW clone.
 //! Run explicitly with an installed kernel and a locally cached arm64 Rust image.
-use super::apple_guest::{dependency_dir, stage_dependencies};
+use super::guest::{dependency_dir, stage_dependencies};
 use super::*;
 use crate::SystemStorePaths;
 use alan_agent_engine::{
@@ -174,7 +174,7 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
         result["execution"],
         json!({"required":"microvm","actual":"apple-microvm","workspace":"disposable CoW","services":[]})
     );
-    assert_eq!(result["exit_code"], 33);
+    assert_eq!(result["exit_code"], 33, "{result}");
     assert_eq!(result["isolation"], "microvm");
     assert_eq!(fs::read_to_string(source.join("src/lib.rs"))?, module);
     assert!(!source.join("Cargo.lock").exists());

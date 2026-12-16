@@ -1,0 +1,78 @@
+name: Linux Guest
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/linux-guest.yml
+      - crates/guest-mount/**
+      - crates/os-host/build.rs
+      - crates/os-host/src/cow_workspaces/**
+      - crates/os-host/tests/cow_branch_arena_e2e.rs
+      - crates/tools/src/lib.rs
+permissions:
+  contents: read
+
+jobs:
+  guest:
+    name: Workstream on Linux KVM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Require KVM and an unprivileged user namespace
+        run: |
+          test -c /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs busybox-static
+          # Ubuntu restricts user namespaces. Opt in only the namespace launcher
+          # on this disposable VM, keeping the runner's global policy in place.
+          sudo apparmor_parser -a <<'PROFILE'
+          abi <abi/4.0>,
+          profile alan-guest-ci /usr/bin/unshare flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          /usr/bin/unshare --user --map-root-user --net --mount id -u
+      - name: Install pinned libkrun and firmware on the disposable runner
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://codeload.github.com/libkrun/libkrun/tar.gz/refs/tags/v1.19.8 -o krun.tar.gz
+          curl -fsSL --retry 3 https://github.com/libkrun/libkrunfw/releases/download/v5.6.4/libkrunfw-x86_64.tgz -o fw.tgz
+          echo '8896c71117462f868f41d26efd157c3270091814eaab3af27ca70c6857a85eb2  krun.tar.gz' | sha256sum -c -
+          echo '25a5554137dcc11dd71246627264f67539154ee783aa8450acfa79139e802e64  fw.tgz' | sha256sum -c -
+          tar xzf krun.tar.gz
+          tar xzf fw.tgz
+          cargo build --manifest-path libkrun-1.19.8/Cargo.toml --locked -p libkrun
+          sudo install libkrun-1.19.8/target/debug/libkrun.so /usr/local/lib/libkrun.so.1
+          sudo install lib/x86_64-linux-gnu/libkrunfw.so.5.6.4 /usr/local/lib/libkrunfw.so.5
+          sudo ldconfig
+      - name: Exercise an isolated child and reviewed promotion on a CoW volume
+        run: |
+          cargo build --locked -p alan-guest-mount --target x86_64-unknown-linux-musl
+          export ALAN_GUEST_MOUNT="$PWD/target/x86_64-unknown-linux-musl/debug/alan-guest-mount"
+          ALAN_GUEST_BUSYBOX="$(command -v busybox)"
+          export ALAN_GUEST_BUSYBOX
+          cargo test --locked -p alan-os-host --test cow_branch_arena_e2e --no-run
+          truncate -s 1G "$RUNNER_TEMP/cow.img"
+          mkfs.btrfs "$RUNNER_TEMP/cow.img"
+          mkdir "$RUNNER_TEMP/cow"
+          sudo mount -o loop "$RUNNER_TEMP/cow.img" "$RUNNER_TEMP/cow"
+          trap 'sudo umount "$RUNNER_TEMP/cow"' EXIT
+          sudo chown "$(id -u)" "$RUNNER_TEMP/cow"
+          # One-off ACLs are lost between successive VM launches on this runner.
+          # Keep the device private to this job's user across udev events.
+          printf 'KERNEL=="kvm", OWNER:="%s", MODE:="0600"\n' "$(id -u)" | sudo tee /etc/udev/rules.d/99-alan-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm --settle
+          stat -c '%U %G %a' /dev/kvm
+          /usr/bin/unshare --user --map-root-user --net --mount test -w /dev/kvm
+          TMPDIR="$RUNNER_TEMP/cow" ALAN_HOST_ONLY=private cargo test --locked -p alan-os-host --test cow_branch_arena_e2e linux_kvm -- --ignored --nocapture

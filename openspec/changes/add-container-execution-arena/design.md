@@ -33,6 +33,12 @@ The first Apple path exports only a child's explicitly delegated `/mnt/metrics` 
 
 To qualify the scoped path, build `alan-guest-mount` for `aarch64-unknown-linux-musl`, then set `ALAN_GUEST_MOUNT` to the absolute path of that trusted binary **when compiling the Host**. The Host embeds it. A scoped run without the embedded entrypoint is refused. Run the ignored `apple_guest_runs_alan_ap_tests_offline_in_a_private_clone` test both with and without that build input. The independent `guest_mount` hardware test takes the same binary via `ALAN_TEST_GUEST_MOUNT` at test time.
 
+## Linux KVM
+
+The first Linux execution uses a separate libkrun process in a rootless user, mount and network namespace. Disable libkrun's implicit vsock device to prevent socket impersonation. No virtual NIC is configured. The VMM receives only the prepared private root. Its fixed BusyBox entrypoint remounts dependencies read-only and drops capabilities through the static guest helper before running the command. The command text stays in the guest root, outside the VMM launch arguments. An unavailable backend or missing guest support is a refusal.
+
+Build the Host with absolute paths to the trusted static `ALAN_GUEST_BUSYBOX` and `ALAN_GUEST_MOUNT` for the guest architecture. This minimal guest runs shell tasks. Its toolchain key is the BusyBox SHA-256. The Host needs Python 3 with ctypes, unshare, libkrun 1.19.8 and libkrunfw 5.6.4, access to KVM as an unprivileged user, and a reflink-capable System Store. The Linux Guest workflow exercises a real Workstream and operator promotion on Btrfs. Cross-compilation alone never qualifies a backend.
+
 ## Explicit promotion
 
 Use a Workstream with `write_mode: "cow_workspace"` and a delegated writable project. A command may print a candidate text file on stdout. Review it and use the existing `edit_file` on the Workstream clone to stage the intended edit. Neither stdout nor the disposable guest tree is executable Host input. Completion prepares the usual Workstream handoff.

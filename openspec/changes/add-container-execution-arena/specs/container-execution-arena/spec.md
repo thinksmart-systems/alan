@@ -39,6 +39,11 @@ The Host SHALL verify the effective isolation minimum before launch and on resta
 - **THEN** read only those regular project files through the current Process namespace, recheck the grant and execute offline in a disposable clone or refuse
 - **AND** return the guest exit status without retrying natively, exporting Host secrets or applying guest edits
 
+#### Scenario: Offline shell on Linux KVM
+- **WHEN** a Linux Workstream requires a microVM and the Host admits an offline check
+- **THEN** run under an unprivileged user namespace with KVM, a private guest kernel and only sanitized CoW inputs
+- **AND** disable direct and Host-proxied networking. Confirm guest execution before reporting `linux-kvm`, including for a nonzero exit. Never retry the command outside the VM.
+
 #### Scenario: Required virtualization is absent
 - **WHEN** an untrusted build, third-party Agent binary or explicit policy requires a microVM and no qualified backend exists
 - **THEN** refuse launch with a reason even if a native sandbox, CoW workspace or rootless OCI runtime is available

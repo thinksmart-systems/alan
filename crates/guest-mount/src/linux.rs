@@ -28,9 +28,33 @@ struct View {
     wire: Arc<Mutex<WireTransportClient<BufReader<OwnedReadHalf>, OwnedWriteHalf>>>,
 }
 
+fn drop_capabilities() -> anyhow::Result<()> {
+    thread::set_no_new_privs(true)?;
+    for (_, cap) in thread::CapabilitySet::all().iter_names() {
+        if thread::capability_is_in_bounding_set(cap)? {
+            thread::remove_capability_from_bounding_set(cap)?;
+        }
+    }
+    let empty = thread::CapabilitySet::empty();
+    thread::set_capabilities(
+        None,
+        thread::CapabilitySets {
+            effective: empty,
+            permitted: empty,
+            inheritable: empty,
+        },
+    )?;
+    Ok(())
+}
+
 pub(super) fn run() -> anyhow::Result<ExitCode> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next().context("missing guest command")?;
+    if command == "--offline" {
+        use std::os::unix::process::CommandExt;
+        drop_capabilities()?;
+        return Err(Command::new("/bin/sh").arg("/start").exec().into());
+    }
     std::fs::create_dir_all("/run/alan")?;
     let listener = std::os::unix::net::UnixListener::bind(SOCKET)?;
     let (socket, _) = listener.accept()?;
@@ -68,21 +92,7 @@ pub(super) fn run() -> anyhow::Result<ExitCode> {
     }
     // Mount before spawning any thread. Both FUSE workers and the workload
     // must inherit the same empty capability sets, including after exec.
-    thread::set_no_new_privs(true)?;
-    for (_, cap) in thread::CapabilitySet::all().iter_names() {
-        if thread::capability_is_in_bounding_set(cap)? {
-            thread::remove_capability_from_bounding_set(cap)?;
-        }
-    }
-    let empty = thread::CapabilitySet::empty();
-    thread::set_capabilities(
-        None,
-        thread::CapabilitySets {
-            effective: empty,
-            permitted: empty,
-            inheritable: empty,
-        },
-    )?;
+    drop_capabilities()?;
     let _sessions = mounts
         .into_iter()
         .map(Session::spawn)
