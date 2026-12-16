@@ -1,7 +1,8 @@
 ## 1. Desktop entry
 - [x] 1.1 Reuse the blank tile, draft and existing submission path.
 - [x] 1.2 Preserve the draft through explicit project choice and CLI-owned sign-in.
-- [x] 1.3 Exercise a first command without a configured model. Verified with `!pwd` from a clean Alan Dev draft on macOS arm64. The Host completed the command. Inline output rendering is tracked separately.
+- [x] 1.3 Exercise a first command without a configured model. Verified with `!pwd` from a clean Alan Dev draft on macOS arm64. The Host completed the command. The matched action displayed its directory and exit code in Chat.
+- [x] 1.4 Match native typography and group Quick Open. Verify that Down crosses a heading and Up from the first option scrolls to the last option.
 
 ## 2. Qualification
 - [ ] 2.1 Verify install and upgrade executable identity and CLI-only use (A1).

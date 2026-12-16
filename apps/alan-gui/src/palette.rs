@@ -258,22 +258,22 @@ pub fn items(store: Store) -> Vec<Item> {
             command: Command::ToggleDesktop,
         },
         Item {
-            label: "Open Project…".into(),
+            label: "New Agent".into(),
+            hint: "Draft  ·  ⌘N".into(),
+            command: Command::NewView,
+        },
+        Item {
+            label: "Open project…".into(),
             hint: "⌘O".into(),
             command: Command::OpenProject,
         },
         Item {
-            label: "New".into(),
-            hint: "Blank view · ⌘N".into(),
-            command: Command::NewView,
-        },
-        Item {
-            label: "New Quick Chat".into(),
-            hint: "ephemeral".into(),
+            label: "Quick Chat".into(),
+            hint: "Temporary".into(),
             command: Command::OpenScratchpad,
         },
         Item {
-            label: "Mount Host Folder…".into(),
+            label: "Mount folder…".into(),
             hint: "⌘⇧M".into(),
             command: Command::OpenMountPicker,
         },
@@ -287,7 +287,7 @@ pub fn items(store: Store) -> Vec<Item> {
         });
     }
     let mut presented = HashSet::new();
-    for (id, label, hidden) in crate::desktop::window_commands(store) {
+    for (id, label, hidden, current) in crate::desktop::window_commands(store) {
         let extra = if let Some((boot, path)) = crate::desktop::destination(store, id) {
             presented.insert((boot.clone(), path.clone()));
             store.instances.with(|list| {
@@ -299,6 +299,9 @@ pub fn items(store: Store) -> Vec<Item> {
         } else {
             "Window".to_owned()
         };
+        if current && store.palette_query.with(|q| q.trim().is_empty()) {
+            continue;
+        }
         desktop.push(Item {
             label,
             hint: if hidden {
@@ -371,12 +374,12 @@ pub fn items(store: Store) -> Vec<Item> {
             });
         }
         desktop.push(Item {
-            label: "New Agent".into(),
+            label: "Delegate to an Agent…".into(),
             hint: "Read-only background task".into(),
             command: Command::NewAgent,
         });
         desktop.push(Item {
-            label: "New independent instance".into(),
+            label: "Start independent instance".into(),
             hint: "Governed".into(),
             command: Command::Independent,
         });
@@ -386,8 +389,7 @@ pub fn items(store: Store) -> Vec<Item> {
             command: Command::AnotherView,
         });
     }
-    desktop.append(&mut out);
-    let mut out = desktop;
+    out.append(&mut desktop);
     if !store.attention().is_empty() {
         out.push(Item {
             label: "Go to next decision waiting for you".into(),
@@ -443,7 +445,7 @@ pub fn items(store: Store) -> Vec<Item> {
     store.candidates.with(|list| {
         for c in list {
             out.push(Item {
-                label: format!("Attach alan · {}", c.short_id()),
+                label: format!("Attach terminal · {}", c.short_id()),
                 hint: format!("pid {}", c.status.pid),
                 command: Command::Attach(c.status.boot_id.clone()),
             });
@@ -492,7 +494,7 @@ pub fn items(store: Store) -> Vec<Item> {
         command: Command::OpenDrawer(DrawerTab::Usage),
     });
     out.push(Item {
-        label: "Open Settings".into(),
+        label: "Open settings".into(),
         hint: "⌘,".into(),
         command: Command::OpenSettings,
     });
@@ -523,6 +525,15 @@ pub fn items(store: Store) -> Vec<Item> {
             command: Command::Stop,
         });
     }
+    if store.focused().is_none() && store.focused_project().is_none() {
+        out.retain(|i| {
+            !matches!(
+                i.command,
+                Command::Stage(_) | Command::ToggleDrawer | Command::OpenDrawer(_)
+            )
+        });
+    }
+    out.sort_by_key(|item| item.command.section().0);
     out
 }
 
@@ -717,114 +728,8 @@ fn picker_panel() -> View {
         .shadow(floating())
 }
 
-pub fn render(store: Store) -> View {
-    let dialog = use_part::<DialogParts>(ids::PALETTE_OPEN);
-    let combo = use_part::<ComboboxParts>(ids::PALETTE_QUERY);
-    let visible = move || filter(items(store), &store.palette_query.get());
-    let selected_idx = signal(0usize);
-    effect(move || {
-        let _ = store.palette_query.get();
-        selected_idx.set(0);
-    });
-    let run_highlighted = move || {
-        let list = visible();
-        let idx = selected_idx.get_untracked();
-        if let Some(item) = list.get(idx.min(list.len().saturating_sub(1))) {
-            run(store, &item.command);
-        }
-    };
-
-    let close = move || {
-        store.palette_open.set(false);
-        store.palette_query.set(String::new());
-    };
-    let esc_btn = if let Some(d) = &dialog {
-        d.bind_close(kbd("Esc").cursor_pointer(), "Close Command Palette")
-    } else {
-        kbd("Esc").cursor_pointer().on_press(close)
-    };
-
-    let mut list_box = picker_list(move || visible().is_empty(), "No matching commands")
-        .px(px(10.))
-        .py(px(5.))
-        .child(each(
-            visible,
-            |item: &Item| format!("{:?}", item.command),
-            {
-                let combo = combo.clone();
-                move |item, index| {
-                    let item_val = item.get();
-                    let command = item_val.command;
-                    let key = format!("{:?}", command);
-                    let is_selected = move || {
-                        let len = visible().len();
-                        len > 0 && index.get() == selected_idx.get().min(len - 1)
-                    };
-                    let row_view = if let Some(cb) = &combo {
-                        cb.bind_option(list_row_view(is_selected), key, item_val.label)
-                    } else {
-                        list_row(is_selected, move || run(store, &command))
-                    };
-                    row_view
-                        .px(px(10.))
-                        .py(px(9.))
-                        .flex_row()
-                        .items_center()
-                        .child(
-                            view().flex_1().min_w(px(0.)).child(
-                                body(move || item.get().label)
-                                    .text_size(px(ts::CODE))
-                                    .truncate(),
-                            ),
-                        )
-                        .child(
-                            small(move || item.get().hint)
-                                .text_size(px(ts::BODY))
-                                .truncate(),
-                        )
-                }
-            },
-        ));
-    if let Some(cb) = &combo {
-        list_box = cb.bind_list(list_box);
-    }
-
-    let mut panel = picker_panel()
-        .child(
-            row()
-                .px(px(18.))
-                .gap(px(14.))
-                .h(px(53.))
-                .child(glyph(
-                    "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l6 6",
-                ))
-                .child(view().flex_1().child({
-                    let inp = input()
-                        .text_size(px(ts::PROMPT))
-                        .placeholder("Open windows, Agents, paths and commands")
-                        .auto_focus(true)
-                        .caret_color(ink::accent())
-                        .value(move || store.palette_query.get())
-                        .on_submit(move |_: &str| run_highlighted());
-                    picker_input(
-                        inp,
-                        combo,
-                        "Command Palette Query",
-                        store.palette_query,
-                        selected_idx,
-                        move || visible().len(),
-                        close,
-                    )
-                }))
-                .child(esc_btn),
-        )
-        .child(divider_h())
-        .child(scroll().max_h(px(452.)).child(list_box));
-    if let Some(d) = &dialog {
-        (panel, _) = d.bind_content(panel);
-    }
-    tactile::reveal(panel, 0.0, -6.0, Some(0.97), tactile::PALETTE_MS, false)
-}
+mod quick;
+pub use quick::render;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountCandidate {

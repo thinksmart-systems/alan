@@ -514,7 +514,7 @@ fn instance(store: Store, key: &str) -> Option<Instance> {
         .with(|list| list.iter().find(|i| i.key() == key).cloned())
 }
 
-pub(crate) fn window_commands(store: Store) -> Vec<(Id, String, bool)> {
+pub(crate) fn window_commands(store: Store) -> Vec<(Id, String, bool, bool)> {
     store.desktop.board.with(|b| {
         b.tiles
             .iter()
@@ -523,6 +523,7 @@ pub(crate) fn window_commands(store: Store) -> Vec<(Id, String, bool)> {
                     tile.id,
                     surface::description(store, &tile.target),
                     tile.hidden,
+                    b.active == Some(tile.id) && !b.overview,
                 )
             })
             .collect()
