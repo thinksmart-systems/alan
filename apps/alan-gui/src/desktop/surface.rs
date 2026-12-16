@@ -16,14 +16,14 @@ use nsh_core::{
 
 pub(super) fn tag_color(active: bool) -> Hsla {
     match (is_dark(), active) {
-        (false, true) => hex(0xdffafa),
-        (false, false) => hex(0xeaffff),
-        (true, true) => hex(0x164545),
-        (true, false) => hex(0x203738),
+        (false, true) => hex(0xd9f6f7),
+        (false, false) => hex(0xebefed),
+        (true, true) => hex(0x1e414c),
+        (true, false) => hex(0x242e3b),
     }
 }
 fn desk() -> Hsla {
-    hex(if is_dark() { 0x333e3b } else { 0xb4bab6 })
+    hex(if is_dark() { 0x0f141e } else { 0xddded9 })
 }
 pub(crate) fn hint(label: impl IntoReactive<SharedString>) -> View {
     view()
@@ -39,7 +39,7 @@ fn action(label: &'static str, f: impl Fn() + 'static) -> View {
         .px(px(4.))
         .py(px(5.))
         .on_press(f)
-        .child(mono(label).text_color(ink::text))
+        .child(body(label))
 }
 fn project(store: Store, target: &Target) -> String {
     if let Target::Blank(env) = target {
@@ -97,7 +97,7 @@ fn agent_messages(store: Store, target: &Target) -> Vec<crate::model::Message> {
     }
     vec![]
 }
-fn topic(store: Store, t: &Target) -> String {
+pub(super) fn topic(store: Store, t: &Target) -> String {
     match t {
         Target::Agent(..) => agent_messages(store, t)
             .into_iter()
@@ -140,46 +140,73 @@ pub(crate) fn bar(store: Store) -> View {
     let work = move || {
         store
             .instances
-            .with(|list| crate::activity::Work::total(list).summary())
+            .with(|list| crate::activity::Work::total(list))
     };
+    let item = move |name: &'static str, label: &'static str| {
+        view()
+            .cursor_pointer()
+            .px(px(4.))
+            .py(px(6.))
+            .hover(|s| s.bg(hexa(0xffffff20)))
+            .on_press(move || d.menu.update(|m| *m = (*m != Some(name)).then_some(name)))
+            .child(
+                text(label)
+                    .text_size(px(ts::BODY))
+                    .text_color(hex(0xffffff))
+                    .font_weight(FontWeight::MEDIUM),
+            )
+    };
+    let now = || chrono::Local::now().format("%H:%M").to_string();
+    let clock = signal(now());
+    drop(spawn(async move {
+        loop {
+            let seconds = chrono::Local::now().timestamp().rem_euclid(60);
+            nsh_core::element::timer(std::time::Duration::from_secs((60 - seconds) as u64)).await;
+            clock.set(now());
+        }
+    }));
     row()
         .h(px(crate::BAR))
+        .flex_shrink_0()
         .pl(move || px(title_bar().left.0.max(76.) + 8.))
-        .pr(px(12.))
+        .pr(px(16.))
         .gap(px(10.))
-        .bg(ink::window)
+        .bg(|| hex(if is_dark() { 0x08216a } else { 0x002fa7 }))
         .child(
             row()
                 .cursor_pointer()
-                .tooltip(hint("Overview   ⌘0"))
                 .on_press(move || {
-                    d.board.update(|b| b.overview = !b.overview);
-                    d.reveal.update(|n| *n += 1);
+                    d.menu
+                        .update(|m| *m = (*m != Some("Alan")).then_some("Alan"))
                 })
                 .child(
-                    view().bg(ink::accent).px(px(5.)).py(px(3.)).child(
-                        mono("a9")
-                            .text_color(hex(0xffffff))
-                            .font_weight(FontWeight::BOLD),
-                    ),
+                    text("Alan")
+                        .text_size(px(ts::DISPLAY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hex(0xffffff))
+                        .letter_spacing(px(-0.6)),
                 )
-                .child(title("Alan")),
+                .child(text("⌄").text_color(hex(0xffffff))),
         )
+        .child(view().w(px(1.)).h(px(17.)).bg(hexa(0xffffff55)))
+        .child(item("New", "＋ New"))
         .child(
-            row()
-                .gap(px(0.))
-                .child(action("+ New", move || store.new_view()).tooltip(hint("New view   ⌘N")))
+            view()
+                .cursor_pointer()
+                .on_press(move || store.browse_active("/"))
                 .child(
-                    action("▾", move || d.menu.update(|m| *m = !*m))
-                        .tooltip(hint("More ways to open")),
+                    text("Namespace")
+                        .text_size(px(ts::BODY))
+                        .text_color(hex(0xffffff)),
                 ),
         )
+        .child(item("Window", "Window  ⌄"))
         .child(view().flex_1().h_full().window_drag(true))
         .child(when(
             move || store.toast.get().is_some() || store.viewport_notice.get().is_some(),
             move || {
                 view().max_w(px(292.)).child(
-                    small(move || {
+                    text(move || {
                         store
                             .toast
                             .get()
@@ -192,122 +219,42 @@ pub(crate) fn bar(store: Store) -> View {
                             })
                             .unwrap_or_default()
                     })
-                    .text_color(move || {
-                        if store.toast.get().is_some_and(|(_, ok)| !ok) {
-                            ink::danger()
-                        } else {
-                            ink::muted()
-                        }
-                    })
+                    .text_color(hex(0xfff1ac))
                     .truncate(),
                 )
             },
         ))
+        .child(when(
+            move || {
+                let w = work();
+                w.partial || w.running + w.waiting > 0
+            },
+            move || {
+                view()
+                    .cursor_pointer()
+                    .on_press(move || store.quick("running"))
+                    .child(text(move || work().summary()).text_color(hex(0xffffff)))
+            },
+        ))
+        .child(when(
+            move || !store.attention().is_empty(),
+            move || {
+                view()
+                    .cursor_pointer()
+                    .on_press(move || store.quick("needs you"))
+                    .child(
+                        text(move || format!("◆  {} needs you", store.attention().len()))
+                            .text_color(hex(0xfff1ac)),
+                    )
+            },
+        ))
+        .child(item("Help", "Help"))
+        .child(view().w(px(1.)).h(px(17.)).bg(hexa(0xffffff55)))
         .child(
-            view()
-                .cursor_pointer()
-                .on_press(move || store.quick("running"))
-                .child(small(move || format!("▪  {}", work())).text_color(ink::run)),
-        )
-        .child(
-            view()
-                .cursor_pointer()
-                .on_press(move || store.quick("needs you"))
-                .child(
-                    small(move || format!("▪  {} needs you", store.attention().len()))
-                        .text_color(ink::wait),
-                ),
-        )
-        .child(
-            action("Tile", move || {
-                d.board.update(|b| b.retile(b.columns % 3 + 1));
-                d.reveal.update(|n| *n += 1);
-            })
-            .tooltip(hint("Cycle one, two or three columns")),
-        )
-        .child(action("‹", move || store.step(-1)))
-        .child(mono_small(move || {
-            d.board.with(|b| {
-                format!(
-                    "{} / {}",
-                    b.visible()
-                        .position(|t| Some(t.id) == b.active)
-                        .map_or(0, |p| p + 1),
-                    b.visible().count()
-                )
-            })
-        }))
-        .child(action("›", move || store.step(1)))
-}
-
-pub(crate) fn menu(store: Store) -> View {
-    let d = store.desktop;
-    let item = move |label: &'static str, detail: &'static str, click: fn(Store)| {
-        column()
-            .gap(px(2.))
-            .px(px(16.))
-            .py(px(10.))
-            .cursor_pointer()
-            .hover(|s| s.bg(ink::accent_wash()))
-            .on_press(move || {
-                d.menu.set(false);
-                click(store)
-            })
-            .child(body(label).font_weight(FontWeight::SEMIBOLD))
-            .child(caption(detail))
-    };
-    view()
-        .absolute()
-        .top(px(0.))
-        .left(px(0.))
-        .w_full()
-        .h_full()
-        .child(
-            view()
-                .absolute()
-                .w_full()
-                .h_full()
-                .on_press(move || d.menu.set(false)),
-        )
-        .child(
-            column()
-                .absolute()
-                .left(px(158.))
-                .w(px(306.))
-                .bg(ink::card)
-                .border_1()
-                .border_color(ink::line_strong)
-                .shadow(floating())
-                .child(item("Open project…", "Choose a folder    ⌘O", |s| {
-                    s.pick_project()
-                }))
-                .child(item("New Agent", "Read-only background task", |s| {
-                    s.delegate()
-                }))
-                .child(item("Quick Chat", "Temporary scratchpad", |s| {
-                    s.open_scratchpad()
-                }))
-                .child(item(
-                    "Settings",
-                    "Providers, MCP, skills, memory    ⌘,",
-                    |s| s.open_settings(),
-                ))
-                .child(divider_h())
-                .child(item(
-                    "New instance",
-                    "Independent Root in this project",
-                    |s| s.independent(None),
-                ))
-                .child(item(
-                    "Session history",
-                    "Browse and resume in a new instance",
-                    |s| s.browse_active(namespace::HISTORY),
-                ))
-                .child(item(
-                    "Namespace",
-                    "Browse the attached workspace files",
-                    |s| s.browse_active("/"),
-                )),
+            text(move || clock.get())
+                .text_size(px(ts::BODY))
+                .tabular_nums()
+                .text_color(hex(0xffffff)),
         )
 }
 
@@ -334,16 +281,22 @@ fn tag(store: Store, id: Id) -> View {
         .h(px(38.))
         .flex_shrink_0()
         .gap(px(6.))
-        .px(px(6.))
+        .pr(px(7.))
         .bg(move || tag_color(active(store, id)))
         .overflow_hidden()
         .child(
-            view()
-                .w(px(28.))
-                .h(px(28.))
-                .flex()
-                .items_center()
+            row()
+                .w(px(21.))
+                .h_full()
                 .justify_center()
+                .flex_shrink_0()
+                .bg(move || {
+                    if active(store, id) {
+                        hex(0x8fdde3)
+                    } else {
+                        ink::line()
+                    }
+                })
                 .cursor_pointer()
                 .tooltip(hint("Click to zoom · Drag to reorder"))
                 .on_press(move || {
@@ -356,53 +309,42 @@ fn tag(store: Store, id: Id) -> View {
                         store.activate(id);
                     }
                 })
-                .child(
-                    view()
-                        .w(px(12.))
-                        .h(px(12.))
-                        .border_1()
-                        .border_color(ink::muted)
-                        .bg(move || {
-                            if active(store, id) {
-                                hex(0x82cecc)
-                            } else {
-                                ink::clear()
-                            }
-                        }),
-                ),
+                .child(mono("≡").text_color(hex(0x243d59))),
         )
         .child(
             view()
-                .max_w(px(138.))
-                .cursor_pointer()
-                .on_press(move || store.activate(id))
-                .child(
-                    mono(move || tag_project(store, id))
-                        .font_weight(FontWeight::BOLD)
-                        .truncate(),
-                ),
-        )
-        .child(
-            view()
-                .flex_1()
+                .max_w(px(224.))
                 .min_w(px(0.))
                 .cursor_pointer()
-                .on_press(move || store.activate(id))
+                .tooltip(hint(move || description(store, &target(store, id))))
+                .on_press(move || match target(store, id) {
+                    Target::Agent(k, p) => store.browse(k, p),
+                    Target::Namespace(k) => store.browse(k, "/".into()),
+                    _ => store.activate(id),
+                })
                 .child(
-                    mono(move || {
-                        let t = target(store, id);
-                        let p = path(store, &t);
-                        if ns && !p.is_empty() {
-                            format!("/ Namespace · {p}")
+                    mono(move || match target(store, id) {
+                        Target::Agent(_, p) => format!("{}  {p}", tag_project(store, id)),
+                        Target::Blank(_) => "New Agent".to_string(),
+                        Target::Project(_) => tag_project(store, id),
+                        t => topic(store, &t),
+                    })
+                    .text_color(move || {
+                        if active(store, id) {
+                            ink::accent()
                         } else {
-                            format!("/ {}", topic(store, &t))
+                            ink::text()
                         }
                     })
                     .truncate(),
                 ),
-        );
+        )
+        .child(view().w(px(1.)).h(px(15.)).bg(ink::line_strong));
+    if blank {
+        bar = bar.child(small("Draft"));
+    }
     if ns {
-        for (label, p) in [("Root", "/"), ("History", namespace::HISTORY)] {
+        for (label, p) in [("Files", "/"), ("History", namespace::HISTORY)] {
             bar = bar.child(action(label, move || {
                 if let Some(k) = target(store, id).boot() {
                     store.browse(k.into(), p.into())
@@ -464,6 +406,20 @@ fn tag(store: Store, id: Id) -> View {
             );
         }
     }
+    bar = bar.child(view().flex_1());
+    if is_agent_like {
+        bar = bar.child(
+            view()
+                .cursor_pointer()
+                .p(px(4.))
+                .tooltip(hint("Context & Usage   ⌘I"))
+                .on_press(move || {
+                    store.activate(id);
+                    store.toggle_drawer()
+                })
+                .child(glyph("M2 4h20v16H2zM14 4v16")),
+        );
+    }
     bar.child(action("Hide", move || store.dismiss(id, false)))
         .child(
             action("Close", move || {
@@ -505,7 +461,7 @@ fn passive(store: Store, id: Id) -> View {
                     .child(when(
                         move || messages().is_empty(),
                         move || {
-                            small(move || {
+                            text(move || {
                                 target(store, id)
                                     .boot()
                                     .and_then(|k| instance(store, k))
@@ -657,7 +613,13 @@ fn tile(store: Store, id: Id) -> View {
                 ink::line()
             }
         })
-        .bg(ink::card)
+        .bg(move || {
+            if matches!(target(store, id), Target::Namespace(_)) {
+                ink::card()
+            } else {
+                ink::window()
+            }
+        })
         .child(tag(store, id))
         .child(divider_h())
         .child(
@@ -666,12 +628,11 @@ fn tile(store: Store, id: Id) -> View {
                 .flex_row()
                 .flex_1()
                 .min_h(px(0.))
-                .child(view().w(px(4.)).bg(move || {
-                    let hue = crate::avatar::seed_color(&project(store, &target(store, id)));
-                    if active(store, id) {
-                        hue
+                .child(view().w(px(7.)).bg(move || {
+                    if is_dark() {
+                        hex(0x414749)
                     } else {
-                        hue.opacity(0.45)
+                        hex(0xdddcc5)
                     }
                 }))
                 .child(content),
@@ -720,7 +681,7 @@ pub(crate) fn render(store: Store) -> View {
     let workspace = column()
         .flex_1()
         .min_h(px(0.))
-        .bg(desk())
+        .bg(desk)
         .overflow_hidden()
         .on_layout(move |bounds: &Bounds<Points>| {
             let width = bounds.size.width.0;
@@ -787,9 +748,9 @@ pub(crate) fn render(store: Store) -> View {
     let axis = row()
         .relative()
         .gap(px(0.))
-        .h(px(34.))
+        .h(px(32.))
         .flex_1()
-        .bg(desk())
+        .bg(desk)
         .overflow_hidden()
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0;
@@ -846,15 +807,21 @@ pub(crate) fn render(store: Store) -> View {
     let dock = row()
         .h(px(48.))
         .flex_shrink_0()
-        .px(px(12.))
-        .gap(px(14.))
+        .px(px(4.))
+        .gap(px(6.))
         .bg(ink::window)
         .child(
             row()
+                .w(px(36.))
+                .h(px(36.))
+                .justify_center()
                 .cursor_pointer()
+                .hover(|s| s.bg(ink::accent_wash()))
+                .tooltip(hint("Quick Open   ⌘K"))
                 .on_press(move || store.quick(""))
-                .child(body("Open").font_weight(FontWeight::SEMIBOLD))
-                .child(mono_small("⌘K")),
+                .child(glyph(
+                    "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l6 6",
+                )),
         )
         .child(axis)
         .child(each(
@@ -871,21 +838,14 @@ pub(crate) fn render(store: Store) -> View {
             move |v, _| mini(store, v.get(), map, true),
         ))
         .child(
-            column()
-                .items_center()
-                .gap(px(2.))
+            row()
+                .w(px(36.))
+                .h(px(36.))
+                .justify_center()
                 .cursor_pointer()
-                .p(px(6.))
                 .tooltip(hint("Show or restore desktop   ⌘0"))
                 .on_press(move || store.toggle_desktop())
-                .child(
-                    view()
-                        .w(px(17.))
-                        .h(px(12.))
-                        .border_1()
-                        .border_color(ink::text),
-                )
-                .child(view().w(px(10.)).h(px(1.)).bg(ink::text)),
+                .child(glyph("M2 4h20v14H2zM9 21h6m-3-3v3")),
         );
     column()
         .flex_1()
@@ -898,16 +858,13 @@ pub(crate) fn render(store: Store) -> View {
 // The thumbnail contains only geometry. Its text lives in the native hover overlay.
 fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
     let d = store.desktop;
+    let ns = matches!(target(store, id), Target::Namespace(_));
     let mut panel = column()
-        .h(px(26.))
+        .h(px(24.))
         .gap(px(0.))
         .bg(move || {
             if active(store, id) {
-                if is_dark() {
-                    hex(0x20334d)
-                } else {
-                    hex(0xeaf1ff)
-                }
+                ink::accent_wash()
             } else {
                 ink::card()
             }
@@ -918,7 +875,7 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
             if active(store, id) {
                 ink::accent()
             } else {
-                ink::muted()
+                ink::line_strong()
             }
         })
         .overflow_hidden()
@@ -926,27 +883,34 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
         .on_press(move || store.activate(id))
         .child(view().h(px(5.)).bg(move || tag_color(active(store, id))))
         .child(
-            row()
-                .px(px(6.))
-                .gap(px(5.))
-                .h(px(17.))
-                .child(view().w(px(4.)).h(px(10.)).bg(move || {
-                    let t = target(store, id);
-                    if matches!(t, Target::Namespace(_)) {
-                        ink::run()
+            view()
+                .absolute()
+                .w(px(4.))
+                .h_full()
+                .bg(move || if ns { ink::run() } else { ink::accent() })
+                .opacity(0.55),
+        )
+        .child(
+            view()
+                .mt(px(4.))
+                .ml(px(12.))
+                .w(relative(0.46))
+                .h(px(1.))
+                .bg(ink::line_strong),
+        )
+        .child(
+            view()
+                .mt(px(3.))
+                .ml(px(12.))
+                .w(relative(0.7))
+                .h(if ns { px(4.) } else { px(1.) })
+                .bg(move || {
+                    if ns {
+                        hex(0xfcf1ac)
                     } else {
-                        crate::avatar::seed_color(&project(store, &t))
+                        ink::line_strong()
                     }
-                }))
-                .child(
-                    column()
-                        .gap(px(2.))
-                        .flex_1()
-                        .max_w(px(64.))
-                        .child(view().h(px(2.)).bg(ink::line_strong))
-                        .child(view().h(px(2.)).mr(px(10.)).bg(ink::line_strong))
-                        .child(view().h(px(2.)).mr(px(22.)).bg(ink::line)),
-                ),
+                }),
         )
         .child(
             view()

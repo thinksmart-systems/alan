@@ -1,5 +1,5 @@
 //! Geometry in desktop points. The viewport and the map use the same extents.
-pub(super) const GAP: f32 = 10.;
+pub(super) const GAP: f32 = 6.;
 pub(super) type Id = u64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -123,7 +123,7 @@ impl Board {
     pub fn width(&self, t: &Tile) -> f32 {
         let max = (self.viewport - 2. * GAP).max(1.);
         let count = self.visible().count();
-        if t.zoom || (count <= 1 && t.width.is_none()) {
+        if self.viewport < 960. || t.zoom || (count <= 1 && t.width.is_none()) {
             return max;
         }
         if count == 2 && t.width.is_none() && self.columns == 2 {
@@ -205,6 +205,19 @@ mod tests {
     use super::*;
     fn agent(key: &str) -> Target {
         Target::Agent(key.into(), "/agent/42".into())
+    }
+    #[test]
+    fn compact_viewport_tracks_one_window_and_recovers_the_split() {
+        let mut board = Board {
+            viewport: 931.,
+            ..Default::default()
+        };
+        let left = board.open(agent("one"), false);
+        let right = board.open(agent("two"), false);
+        assert_eq!(board.reveal(right, 0.), board.extent() - board.viewport);
+        assert_eq!(board.width(board.tile(left).expect("first window")), 919.);
+        board.viewport = 1440.;
+        assert_eq!(board.extent(), board.viewport);
     }
     #[test]
     fn identical_pids_on_distinct_boots_survive_hide_and_close() {

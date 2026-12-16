@@ -4,7 +4,7 @@ use crate::client::Session;
 use crate::components::*;
 use crate::host_runner::ManagedHost;
 use crate::model::{FsEntry, FsPreview};
-use crate::state::{Link, Store, preview};
+use crate::state::{DrawerTab, Link, StageTab, Store, preview};
 use crate::worker::Intent;
 use alan_agent_protocol::HistoryCoverage;
 use nsh_core::{element::input, prelude::*};
@@ -202,7 +202,7 @@ impl Store {
         self.send(Intent::Namespace { key, path, seq });
     }
     pub(crate) fn browse_active(&self, path: &str) {
-        self.desktop.menu.set(false);
+        self.desktop.menu.set(None);
         if let Some(key) = self.focus.get_untracked() {
             self.browse(key, path.into());
         } else {
@@ -223,7 +223,7 @@ impl Store {
     }
     pub(crate) fn independent(&self, resume: Option<(String, String)>) {
         let store = *self;
-        store.desktop.menu.set(false);
+        store.desktop.menu.set(None);
         let Some(dir) = store
             .focused()
             .and_then(|i| i.project_dir)
@@ -294,6 +294,79 @@ impl Store {
     }
 }
 
+fn inspect_agent(store: Store, key: String, path: String) -> View {
+    let dest = Target::Agent(key.clone(), path.clone());
+    let enter = move |tab: StageTab, context: bool| {
+        if store.live_agent(&key, &path).is_none() {
+            store
+                .toast
+                .set(Some(("Agent no longer available".into(), false)));
+            return;
+        }
+        let mut id = 0;
+        store
+            .desktop
+            .board
+            .update(|b| id = b.open(Target::Agent(key.clone(), path.clone()), false));
+        store.activate_tab(id, tab);
+        if context {
+            store.open_drawer(DrawerTab::Mnt);
+        }
+    };
+    let tape = enter.clone();
+    let info = enter.clone();
+    let heading = dest.clone();
+    column()
+        .gap(px(0.))
+        .px(px(24.))
+        .py(px(18.))
+        .child(
+            row()
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(3.))
+                        .child(display(move || super::surface::topic(store, &heading)).truncate())
+                        .child(small(move || match &dest {
+                            Target::Agent(k, p) => instance(store, k)
+                                .map(|i| format!("{} · {}", i.label(), i.agent_status(p)))
+                                .unwrap_or_default(),
+                            _ => String::new(),
+                        })),
+                )
+                .child(button("Open Agent chat  ↗", Tone::Primary, move || {
+                    enter(StageTab::Conversation, false)
+                })),
+        )
+        .child(view().h(px(18.)))
+        .child(divider_h())
+        .child(
+            row()
+                .cursor_pointer()
+                .py(px(12.))
+                .hover(|s| s.bg(ink::hover()))
+                .on_press(move || tape(StageTab::Tape, false))
+                .child(body("Tape").font_weight(FontWeight::SEMIBOLD))
+                .child(small("View events in this Agent"))
+                .child(view().flex_1())
+                .child(body("↗").text_color(ink::accent)),
+        )
+        .child(divider_h())
+        .child(
+            row()
+                .cursor_pointer()
+                .py(px(12.))
+                .hover(|s| s.bg(ink::hover()))
+                .on_press(move || info(StageTab::Conversation, true))
+                .child(body("Context").font_weight(FontWeight::SEMIBOLD))
+                .child(small("Project access and process identity"))
+                .child(view().flex_1())
+                .child(body("›").text_color(ink::accent)),
+        )
+        .child(divider_h())
+}
+
 pub(super) fn render(store: Store, key: String) -> View {
     let k = key.clone();
     let page = move || {
@@ -317,12 +390,17 @@ pub(super) fn render(store: Store, key: String) -> View {
             let refresh = key.clone();
             let back = key.clone();
             let bar = row()
-                .h(px(46.))
-                .px(px(14.))
-                .child(button("Up", Tone::Quiet, move || {
+                .h(px(39.))
+                .bg(ink::window)
+                .px(px(10.))
+                .child(button("↑", Tone::Quiet, move || {
                     store.browse(back.clone(), up.clone())
                 }))
-                .child(view().flex_1().child(mono(p.path).truncate()))
+                .child(
+                    view()
+                        .flex_1()
+                        .child(mono(p.path.clone()).text_color(ink::accent).truncate()),
+                )
                 .child(button("Refresh", Tone::Quiet, move || {
                     store.browse(refresh.clone(), path.clone())
                 }));
@@ -342,7 +420,23 @@ pub(super) fn render(store: Store, key: String) -> View {
                     ),
                 ),
                 PageContent::Directory(entries) => {
-                    let mut list = column();
+                    let mut list = column().gap(px(0.));
+                    if let Some(agent) = store.live_agent(&key, &p.path) {
+                        let k = key.clone();
+                        list = list
+                            .child(inspect_agent(store, key.clone(), agent))
+                            .child(row().px(px(18.)).child(button(
+                                "← Namespace root",
+                                Tone::Quiet,
+                                move || store.browse(k.clone(), "/".into()),
+                            )))
+                            .child(
+                                view()
+                                    .px(px(24.))
+                                    .py(px(12.))
+                                    .child(group_label("Agent files")),
+                            );
+                    }
                     if entries.is_empty() {
                         list = list.p(px(18.)).child(small("Empty directory"));
                     }
@@ -587,6 +681,32 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn namespace_maps_only_observed_agent_directories_within_the_same_boot() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let mut i = crate::agent_bridge::tests::mock_live_instance("a", "/agent/8", "/agent/8");
+            i.snap.processes = vec![crate::model::ProcessNode {
+                pid: 8,
+                agent_path: "/agent/8".into(),
+                status: "running".into(),
+                title: "Root".into(),
+                parent_pid: None,
+            }];
+            store.instances.set(vec![i]);
+            assert_eq!(
+                store.live_agent("a", "/agent/root").as_deref(),
+                Some("/agent/8")
+            );
+            assert!(store.live_agent("b", "/agent/8").is_none());
+            assert!(store.live_agent("a", "/agent/8/machine").is_none());
+            store
+                .instances
+                .update(|v| v[0].snap.processes[0].status = "exited".into());
+            assert!(store.live_agent("a", "/agent/8").is_none());
+        });
+    }
     #[test]
     fn history_focus_matches_one_fresh_root_even_with_duplicate_pids() {
         use crate::agent_bridge::tests::mock_live_instance;
