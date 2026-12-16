@@ -82,7 +82,7 @@ impl Desktop {
 
     // Migrate the identity of an existing view, including drafts parked while
     // the host was starting in the background. Only aliases are rewritten.
-    fn rebind(&self, alias: Target, target: &Target) {
+    pub(crate) fn rebind(&self, alias: Target, target: &Target) {
         if &alias == target {
             return;
         }

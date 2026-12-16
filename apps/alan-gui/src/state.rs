@@ -763,7 +763,7 @@ impl Store {
                     }
                 }
                 let host = if independent {
-                    ManagedHost::independent(&dir, None)?
+                    ManagedHost::independent(&dir, posture, None)?
                 } else {
                     ManagedHost::spawn_with_grants(&dir, mode, posture, &grant_ids)?
                 };
@@ -1411,34 +1411,6 @@ impl Store {
                 self.start_with_input(&project, body, steer, mounts)
             }
         }
-    }
-
-    fn start_with_input(
-        &self,
-        project: &ProjectRecordDto,
-        body: String,
-        steer: bool,
-        mounts: Vec<MountChip>,
-    ) -> Result<(), String> {
-        let dir = &project.canonical_root_path;
-        if self.has_project_boot(dir) {
-            return Err("Select the running instance before sending".into());
-        }
-        if self.is_starting_project(dir)
-            && !self.pending_start_prompts.with(|m| m.contains_key(dir))
-        {
-            return Err("A separate instance is starting. Select it before sending".into());
-        }
-        self.pending_start_prompts
-            .with(|m| enqueue_start_prompt(m, dir, body, steer, mounts.clone()));
-        self.spawn_project_host(
-            dir.clone(),
-            self.default_mode.get_untracked(),
-            self.default_posture.get_untracked(),
-            mounts,
-            None,
-        );
-        Ok(())
     }
 
     pub fn respond(&self, attention: &Attention, answer: &str) {
@@ -2616,6 +2588,9 @@ mod tests {
                     epoch: 0,
                 })
             };
+            store.open_agent("wanted".into(), "/agent/root".into(), false);
+            store.new_unbound_view();
+            let foreground = store.focus_view();
             bind();
             live("another", "/agent/7");
             assert!(rx.try_recv().is_err());
@@ -2624,6 +2599,10 @@ mod tests {
                 matches!(rx.try_recv(),Ok(Intent::Submit{key,agent,mounts,body,..}) if
                 key=="wanted" && agent=="/agent/7" && mounts==vec![chip.clone()] && body=="first")
             );
+            assert_eq!(store.focus_view(), foreground);
+            store.step(-1);
+            assert_eq!(store.focus_view()["path"], "/agent/7");
+            store.new_unbound_view();
             live("wanted", "/agent/7");
             assert!(rx.try_recv().is_err());
             bind();

@@ -2,7 +2,7 @@
 use super::{Target, instance};
 use crate::client::Session;
 use crate::components::*;
-use crate::host_runner::ManagedHost;
+use crate::host_runner::{ManagedHost, Posture};
 use crate::model::{FsEntry, FsPreview};
 use crate::state::{DrawerTab, Link, StageTab, Store, preview};
 use crate::worker::Intent;
@@ -263,8 +263,10 @@ impl Store {
         Owner::detached().run(move || {
             drop(spawn(async move {
                 let path = dir.clone();
-                let result =
-                    blocking(move || ManagedHost::independent(&path, resume.as_deref())).await;
+                let result = blocking(move || {
+                    ManagedHost::independent(&path, Posture::Governed, resume.as_deref())
+                })
+                .await;
                 store.waking_projects.update(|set| {
                     set.remove(&dir);
                 });

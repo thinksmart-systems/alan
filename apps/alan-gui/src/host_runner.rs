@@ -164,8 +164,8 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
-fn independent_args(dir: &Path, resume: Option<&str>) -> Result<Vec<String>> {
-    let mut args = build_host_serve_args(dir, LaunchMode::Fresh, Posture::Governed);
+fn independent_args(dir: &Path, posture: Posture, resume: Option<&str>) -> Result<Vec<String>> {
+    let mut args = build_host_serve_args(dir, LaunchMode::Fresh, posture);
     args.push("--no-resume-update".into());
     if let Some(id) = resume {
         anyhow::ensure!(
@@ -278,8 +278,12 @@ impl ManagedHost {
         Self::launch(project_dir, args)
     }
 
-    pub(crate) fn independent(project_dir: &Path, resume: Option<&str>) -> Result<Self> {
-        let args = independent_args(project_dir, resume)?;
+    pub(crate) fn independent(
+        project_dir: &Path,
+        posture: Posture,
+        resume: Option<&str>,
+    ) -> Result<Self> {
+        let args = independent_args(project_dir, posture, resume)?;
         Self::launch(project_dir, args)
     }
 
@@ -586,12 +590,13 @@ mod tests {
     fn new_instance_keeps_the_chosen_folder_without_resuming_or_replacing_the_pointer() {
         let folder = Path::new("/projects/Selected folder");
         assert_eq!(
-            independent_args(folder, None).expect("fresh instance"),
+            independent_args(folder, Posture::Smart, None).expect("fresh instance"),
             [
                 "host",
                 "serve",
                 "--cwd",
                 "/projects/Selected folder",
+                "--smart",
                 "--no-resume-update"
             ]
         );
@@ -601,7 +606,7 @@ mod tests {
     fn independent_resume_pins_id_and_does_not_forward_grants() {
         let dir = Path::new("/projects/a");
         assert_eq!(
-            independent_args(dir, Some("r-42")).expect("valid id"),
+            independent_args(dir, Posture::Governed, Some("r-42")).expect("valid id"),
             [
                 "host",
                 "serve",
@@ -612,7 +617,7 @@ mod tests {
             ]
         );
         for id in ["", "../other", "--grant x"] {
-            assert!(independent_args(dir, Some(id)).is_err());
+            assert!(independent_args(dir, Posture::Governed, Some(id)).is_err());
         }
     }
 
