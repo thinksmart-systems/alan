@@ -1,17 +1,6 @@
 {
   "id": "self_eval/profile_regression",
-  "description": "Compare baseline vs candidate profile behavior using autonomy/governance harness scenarios and enforce promotion gates.",
-  "baseline_command_local": "bash scripts/harness/run_autonomy_suite.sh --ci-blocking",
-  "candidate_command_local": "bash scripts/harness/run_autonomy_suite.sh --ci-blocking",
-  "baseline_command_ci": "HARNESS_PROFILE=baseline bash scripts/harness/run_autonomy_suite.sh --ci-blocking",
-  "candidate_command_ci": "HARNESS_PROFILE=candidate bash scripts/harness/run_autonomy_suite.sh --ci-blocking",
-  "baseline_command_nightly": "HARNESS_PROFILE=baseline bash scripts/harness/run_autonomy_suite.sh",
-  "candidate_command_nightly": "HARNESS_PROFILE=candidate bash scripts/harness/run_autonomy_suite.sh",
-  "baseline_ref_local": "HEAD",
-  "candidate_ref_local": "HEAD",
-  "baseline_ref_ci": "HEAD",
-  "candidate_ref_ci": "HEAD",
-  "baseline_ref_nightly": "HEAD",
-  "candidate_ref_nightly": "HEAD",
+  "description": "Run identical autonomy checks on the v0.1.12 release source and the candidate commit.",
+  "baseline_commit": "5fa10f20e86fff235dbe15b9551c7e338f267206",
   "report": "target/harness/self_eval/run.*/profile_regression_report.json"
 }

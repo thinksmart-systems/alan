@@ -29,10 +29,11 @@ fi
 require_jq
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+workspace="${ALAN_AUTONOMY_WORKSPACE:-$repo_root}"
 artifact_root="${ALAN_AUTONOMY_ARTIFACT_ROOT:-$repo_root/target/harness/autonomy/latest}"
 harness_profile="${HARNESS_PROFILE:-default}"
 mkdir -p "$artifact_root"
-rm -rf "$artifact_root"/*
+rm -rf "${artifact_root:?}"/*
 tag_file="$artifact_root/.kpi_tags.txt"
 executed_scenarios_file="$artifact_root/.executed_scenarios.txt"
 : >"$tag_file"
@@ -98,7 +99,7 @@ for fixture_rel in "${fixtures[@]}"; do
     started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     scenario_start_epoch="$(date +%s)"
     set +e
-    validate_exact_cargo_filters "$repo_root" "$scenario_id" "$scenario_cmd" \
+    validate_exact_cargo_filters "$workspace" "$scenario_id" "$scenario_cmd" \
         >"$scenario_dir/precheck.log" 2>&1
     precheck_exit=$?
     set -e
@@ -108,7 +109,7 @@ for fixture_rel in "${fixtures[@]}"; do
         exit_code=1
     else
         set +e
-        run_harness_command "$repo_root" "$scenario_cmd" >"$scenario_dir/event_trace.log" 2>&1
+        run_harness_command "$workspace" "$scenario_cmd" >"$scenario_dir/event_trace.log" 2>&1
         exit_code=$?
         set -e
     fi

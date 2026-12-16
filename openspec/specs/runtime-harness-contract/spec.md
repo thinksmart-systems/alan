@@ -14,6 +14,12 @@ Alan SHALL specify reusable harness semantics, pass/fail criteria, KPI meanings,
 - **THEN** the behavior is captured in this or a more specific OpenSpec capability
 - **AND** the harness identifies the native product boundary it exercises
 
+#### Scenario: Self-eval compares a release with a candidate
+
+- **WHEN** the autonomy gate compares release and candidate source
+- **THEN** it requires distinct committed revisions, runs the same exact tests against each and records both identities and outcomes
+- **AND** missing revisions or unmatched tests cannot pass, and elapsed build and test time measures harness cost only
+
 #### Scenario: Harness starts an Agent Process
 
 - **WHEN** a scenario needs live agent execution
