@@ -2,6 +2,7 @@
 //! cleanup outlive the caller if its Tool Process gets cancelled.
 use super::*;
 use alan_agent_engine::tools::ExecResult;
+use alan_agent_protocol::ExecutionIsolation;
 use alan_ap::{
     ErrorCode, InProcessTransport, read_tagged_request_frame, write_tagged_response_frame,
 };
@@ -29,7 +30,11 @@ const APPLE_CLI: &str = r#"-R=anchor apple generic and identifier "com.apple.con
 
 // The native operator provisions a flat set of reviewed distribution archives.
 // Never use a developer's live Cargo, npm or pip directories as a guest mount.
-pub(super) fn dependency_dir(store: &crate::SystemStorePaths, project: &Path) -> Result<PathBuf> {
+pub(super) fn dependency_dir(
+    store: &crate::SystemStorePaths,
+    project: &Path,
+    tier: &str,
+) -> Result<PathBuf> {
     let meta = project.symlink_metadata()?;
     ensure!(meta.is_dir(), "missing project");
     let key = format!(
@@ -46,7 +51,7 @@ pub(super) fn dependency_dir(store: &crate::SystemStorePaths, project: &Path) ->
     let digest = IMAGE.split_once("sha256:").context("unpinned guest")?.1;
     Ok(store
         .service("guest-deps")?
-        .join("microvm")
+        .join(tier)
         .join(digest)
         .join(key))
 }
@@ -55,8 +60,9 @@ pub(super) fn stage_dependencies(
     store: &crate::SystemStorePaths,
     project: &Path,
     output: &Path,
+    tier: &str,
 ) -> Result<()> {
-    let root = dependency_dir(store, project)?;
+    let root = dependency_dir(store, project, tier)?;
     if !root.try_exists()? {
         return Ok(());
     }
@@ -107,6 +113,7 @@ async fn read_output(stream: impl tokio::io::AsyncRead + Unpin) -> std::io::Resu
 
 pub(super) async fn capture(
     child: &mut tokio::process::Child,
+    required: ExecutionIsolation,
     backend: &str,
     services: Vec<String>,
 ) -> Result<ExecResult> {
@@ -119,7 +126,7 @@ pub(super) async fn capture(
         .context("offline guest not established")?;
     Ok::<_, anyhow::Error>(ExecResult {
         isolation: alan_agent_protocol::CommandIsolation {
-            required: Some(alan_agent_protocol::ExecutionIsolation::Microvm),
+            required: Some(required),
             actual: backend.into(),
             workspace: "disposable CoW".into(),
             services,
@@ -167,12 +174,37 @@ pub(super) async fn serve_guest(
     Ok(())
 }
 
+pub(super) async fn connect_guest(
+    socket: &Path,
+    root: &Arc<MountFs>,
+    authorized: impl Fn() -> bool,
+) -> Result<()> {
+    use std::time::Duration;
+    use tokio::io::AsyncBufReadExt;
+    use tokio::net::UnixStream;
+    // The Apple proxy may accept before the Linux listener
+    // is ready. Admit just the first peer to send a frame.
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let Ok(stream) = UnixStream::connect(socket).await else {
+            continue;
+        };
+        let (read, write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        if !matches!(read.fill_buf().await,Ok(b) if !b.is_empty()) {
+            continue;
+        }
+        return serve_guest(read, write, root, authorized).await;
+    }
+}
+
 impl CowWorkspaceIsolationAdapter {
     pub(super) fn stage_guest(
         &self,
         owner: Pid,
         mounts: &HostMountService,
         source: String,
+        tier: &str,
         files: Vec<(PathBuf, Vec<u8>)>,
     ) -> Result<(input::ArenaInput, String)> {
         let manager = &self.manager;
@@ -223,24 +255,26 @@ impl CowWorkspaceIsolationAdapter {
         )?;
         let deps = input.record.workspace_dir.join("deps");
         fs::create_dir(&deps)?;
-        stage_dependencies(&store, &project, &deps)?;
+        stage_dependencies(&store, &project, &deps, tier)?;
         Ok((input, source))
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) async fn run_microvm(
+    pub(super) async fn run_guest(
         &self,
-        owner: Pid,
+        isolation: ExecutionIsolation,
+        (owner, grant): (Pid, String),
         service: Arc<HostMountService>,
-        grant: String,
         command: String,
         files: Vec<(PathBuf, Vec<u8>)>,
         timeout: Duration,
     ) -> anyhow::Result<ExecResult> {
         use std::os::unix::fs::PermissionsExt;
-        use tokio::io::AsyncBufReadExt;
-        use tokio::net::UnixStream;
 
+        ensure!(
+            isolation == ExecutionIsolation::Microvm,
+            "OCI requires Linux"
+        );
         let (guest, services) = guest_scope(&service, owner)?;
         ensure!(
             guest.is_none() || !HELPER.is_empty(),
@@ -267,7 +301,7 @@ impl CowWorkspaceIsolationAdapter {
                 "Apple container signature verification failed"
             );
 
-            let (input, source) = adapter.stage_guest(owner, &mounts, source, files)?;
+            let (input, source) = adapter.stage_guest(owner, &mounts, source, "microvm", files)?;
             Ok::<_, anyhow::Error>((input, cli, source))
         })
         .await??;
@@ -353,21 +387,7 @@ impl CowWorkspaceIsolationAdapter {
                 ensure!(created.status.success(), "Apple VM creation failed");
                 let broker = async {
                     if let (Some(socket), Some(root)) = (&socket, &guest) {
-                        // The Apple proxy may accept before the Linux listener
-                        // is ready. Admit just the first peer to send a frame.
-                        loop {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            let Ok(stream) = UnixStream::connect(socket).await else {
-                                continue;
-                            };
-                            let (read, write) = stream.into_split();
-                            let mut read = BufReader::new(read);
-                            if !matches!(read.fill_buf().await,Ok(b) if !b.is_empty()) {
-                                continue;
-                            }
-                            serve_guest(read, write, root, authorized).await?;
-                            break;
-                        }
+                        connect_guest(socket, root, authorized).await?;
                     }
                     std::future::pending::<Result<ExecResult>>().await
                 };
@@ -378,7 +398,7 @@ impl CowWorkspaceIsolationAdapter {
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
                         .spawn()?;
-                    capture(&mut child, "apple-microvm", services).await
+                    capture(&mut child, isolation, "apple-microvm", services).await
                 };
                 let result = tokio::select! {
                     biased;

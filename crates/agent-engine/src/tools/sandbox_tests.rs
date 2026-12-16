@@ -73,11 +73,12 @@ async fn sandbox_preserves_a_namespace_path_written_as_printf_data() {
 #[test]
 fn isolation_minimum_rejects_degraded_and_unconfined_execution() {
     use crate::tools::SandboxBackendKind::{HostMountPathGuard, Seatbelt};
-    use alan_agent_protocol::ExecutionIsolation::{Microvm, Sandbox as Os};
+    use alan_agent_protocol::ExecutionIsolation::{Microvm, Oci, Sandbox as Os};
     let temp = TempDir::new().unwrap();
     let sandbox = |backend| Sandbox::with_backend(temp.path().into(), backend);
     assert!(sandbox(HostMountPathGuard).verify_native(Some(Os)).is_err());
     sandbox(Seatbelt).verify_native(Some(Os)).unwrap();
+    assert!(sandbox(Seatbelt).verify_native(Some(Oci)).is_err());
     assert!(sandbox(Seatbelt).verify_native(Some(Microvm)).is_err());
     assert!(
         sandbox(Seatbelt)

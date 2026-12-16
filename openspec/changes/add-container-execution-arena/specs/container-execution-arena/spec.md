@@ -49,12 +49,17 @@ The Host SHALL verify the effective isolation minimum before launch and on resta
 - **THEN** attach only that scoped aP projection through one private vsock mapping without Internet or ambient Unix socket forwarding
 - **AND** serve only the VMM for that invocation. Reject reads through open descriptors after revocation, and remove the socket and workspace after cancellation.
 
+#### Scenario: Explicit shared-kernel shell on Linux
+- **WHEN** a Linux Workstream requests `oci` with explicit inputs and policy permits a shared kernel
+- **THEN** run the command with rootless crun in private user, mount, PID and network namespaces under seccomp, with no capabilities or direct networking, or refuse
+- **AND** report `rootless-oci` only after verified startup. Project delegated services through a private socket only for that run. Enforce the same revocation, private cache, cleanup and promotion rules as for KVM.
+
 #### Scenario: Required virtualization is absent
 - **WHEN** an untrusted build, third-party Agent binary or explicit policy requires a microVM and no qualified backend exists
 - **THEN** refuse launch with a reason even if a native sandbox, CoW workspace or rootless OCI runtime is available
 
 #### Scenario: A weaker request cannot downgrade a Workstream
-- **WHEN** the Host launch context, parent Workstream, persistent record or explicit command asks for `sandbox` or `microvm`
+- **WHEN** the Host launch context, parent Workstream, persistent record or explicit command asks for `sandbox`, `oci` or `microvm`
 - **THEN** use the strongest minimum, recheck the actual backend at command dispatch and preserve a Workstream minimum across resume
 - **AND** a scheduled resume refuses a restricted Workstream before changing its record or checkpoint if the scheduler cannot enforce that minimum
 - **AND** a path guard or Host-account execution cannot satisfy `sandbox`

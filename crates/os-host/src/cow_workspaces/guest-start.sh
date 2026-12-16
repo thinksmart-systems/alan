@@ -2,7 +2,7 @@ set -e
 cd /workspace
 test -d /deps
 test "$(uname -s)" = Linux
-test "$(ls /sys/class/net)" = lo
+test "$(awk 'NR>2 {print $1}' /proc/net/dev)" = lo:
 grep -q '^CapEff:[[:space:]]*0*$' /proc/self/status
 if touch /deps/.probe 2>/dev/null; then exit 1; fi
 export CARGO_HOME=/workspace/.cache/cargo

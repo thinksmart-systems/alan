@@ -1,9 +1,11 @@
-//! A single libkrun process per command. The guest root contains only trusted
+//! One rootless guest per command. The guest root contains only trusted
 //! boot files, the staged project and the private dependency snapshot.
-use super::guest::{HELPER, capture, guest_scope, serve_guest};
+use super::guest::{HELPER, capture, connect_guest, guest_scope, serve_guest};
 use super::*;
 use alan_agent_engine::tools::ExecResult;
+use alan_agent_protocol::ExecutionIsolation;
 use anyhow::ensure;
+use serde_json::json;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::Stdio;
 use std::time::Duration;
@@ -21,11 +23,11 @@ const START: &str = concat!(
 );
 
 impl CowWorkspaceIsolationAdapter {
-    pub(super) async fn run_microvm(
+    pub(super) async fn run_guest(
         &self,
-        owner: Pid,
+        isolation: ExecutionIsolation,
+        (owner, grant): (Pid, String),
         service: Arc<HostMountService>,
-        grant: String,
         command: String,
         files: Vec<(PathBuf, Vec<u8>)>,
         timeout: Duration,
@@ -33,22 +35,30 @@ impl CowWorkspaceIsolationAdapter {
         let (guest, services) = guest_scope(&service, owner)?;
         ensure!(
             !BUSYBOX.is_empty() && !HELPER.is_empty(),
-            "microVM requires a Host built with static Linux BusyBox and alan-guest-mount"
+            "guest requires a Host built with static Linux BusyBox and alan-guest-mount"
         );
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/kvm")
-            .context("microVM requires accessible KVM")?;
+        let (tier, backend) = match isolation {
+            ExecutionIsolation::Microvm => {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/kvm")
+                    .context("microVM requires accessible KVM")?;
+                ("microvm", "linux-kvm")
+            }
+            ExecutionIsolation::Oci => ("oci", "rootless-oci"),
+            ExecutionIsolation::Sandbox => anyhow::bail!("expected guest isolation"),
+        };
+        let oci = isolation == ExecutionIsolation::Oci;
         ensure!(
             fs::metadata("/proc/self")?.uid() != 0,
-            "microVM requires an unprivileged Host user"
+            "guest requires an unprivileged Host user"
         );
         let adapter = self.clone();
         let mounts = service.clone();
         let source = grant.clone();
         let (input, root, source) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let (input, source) = adapter.stage_guest(owner, &mounts, source, files)?;
+            let (input, source) = adapter.stage_guest(owner, &mounts, source, tier, files)?;
             let dir = &input.record.workspace_dir;
             let root = dir.join("rootfs");
             fs::create_dir(&root)?;
@@ -56,13 +66,17 @@ impl CowWorkspaceIsolationAdapter {
                 fs::create_dir(root.join(sub))?;
             }
             fs::rename(&input.record.tree_path, root.join("workspace"))?;
-            fs::rename(dir.join("deps"), root.join("deps"))?;
+            if oci {
+                fs::create_dir(root.join("deps"))?;
+            } else {
+                fs::rename(dir.join("deps"), root.join("deps"))?;
+            }
             for (name, bytes) in [("bin/busybox", BUSYBOX), ("mount", HELPER)] {
                 let target = root.join(name);
                 fs::write(&target, bytes)?;
                 fs::set_permissions(target, fs::Permissions::from_mode(0o555))?;
             }
-            fs::write(root.join("boot.sh"), include_str!("krun-boot.sh"))?;
+            fs::write(root.join("boot.sh"), include_str!("linux-boot.sh"))?;
             fs::write(root.join("start"), START)?;
             fs::write(root.join("task"), command)?;
             Ok((input, root, source))
@@ -77,31 +91,43 @@ impl CowWorkspaceIsolationAdapter {
                         && (guest.is_none() || service.guest_services_live(owner))
                 };
                 ensure!(!tx.is_closed() && authorized(), "guest authority revoked");
-                // No shell, no fork after unshare, no user data on the kernel
-                // command line. Kill and reap the VMM before removing its root.
                 let mut launch = Command::new("/usr/bin/unshare");
-                launch
-                    .args([
-                        "--user",
-                        "--map-root-user",
-                        "--net",
-                        "--mount",
-                        "/usr/bin/python3",
-                        "-IS",
-                        "-c",
-                        include_str!("krun.py"),
-                    ])
-                    .arg(&root);
-                let bridge;
-                let listener = if guest.is_some() {
-                    bridge = tempfile::tempdir_in("/tmp")?;
-                    fs::set_permissions(bridge.path(), fs::Permissions::from_mode(0o700))?;
-                    let socket = bridge.path().join("ap");
-                    launch.arg(&socket);
-                    Some(tokio::net::UnixListener::bind(socket)?)
+                launch.args(["--user", "--map-root-user", "--net", "--mount"]);
+                let bridge = if guest.is_some() {
+                    let dir = tempfile::tempdir_in("/tmp")?;
+                    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+                    Some(dir)
                 } else {
                     None
                 };
+                let mut listener = None;
+                if oci {
+                    let dir = &input.record.workspace_dir;
+                    let mut config: serde_json::Value =
+                        serde_json::from_str(include_str!("oci.json"))?;
+                    let mounts = config["mounts"].as_array_mut().context("invalid OCI mounts")?;
+                    mounts.push(json!({"destination":"/deps","type":"bind","source":dir.join("deps"),
+                        "options":["bind","ro","nosuid","nodev","noexec"]}));
+                    if let Some(dir) = &bridge {
+                        mounts.push(json!({"destination":"/dev/fuse","type":"bind","source":"/dev/fuse","options":["bind"]}));
+                        mounts.push(json!({"destination":"/run/alan","type":"bind","source":dir.path(),
+                            "options":["bind","nosuid","nodev","noexec"]}));
+                    }
+                    fs::write(dir.join("config.json"), serde_json::to_vec(&config)?)?;
+                    // If the parent dies, kill the outer PID namespace's init
+                    // (crun) and with it all members, including the inner init.
+                    launch.args(["--pid", "--fork", "--kill-child=KILL", "--mount-proc"])
+                        .args(["/usr/bin/crun", "--root"]).arg(dir.join("runtime"))
+                        .args(["--cgroup-manager=disabled", "run", "--no-new-keyring", "--bundle"])
+                        .arg(dir).arg("check");
+                } else {
+                    launch.args(["/usr/bin/python3", "-IS", "-c", include_str!("krun.py")]).arg(&root);
+                    if let Some(dir) = &bridge {
+                        let socket = dir.path().join("ap");
+                        launch.arg(&socket);
+                        listener = Some(tokio::net::UnixListener::bind(socket)?);
+                    }
+                }
                 let mut child = launch
                     .current_dir("/")
                     .env_clear()
@@ -110,8 +136,8 @@ impl CowWorkspaceIsolationAdapter {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
-                    .context("cannot launch rootless libkrun")?;
-                let vmm = child.id().context("missing VMM process")?;
+                    .context("cannot launch rootless guest")?;
+                let vmm = child.id().context("missing guest process")?;
                 let broker = async {
                     if let (Some(listener), Some(tree)) = (listener, &guest) {
                         let (peer, _) = listener.accept().await?;
@@ -123,6 +149,8 @@ impl CowWorkspaceIsolationAdapter {
                         let (read, write) = peer.into_split();
                         serve_guest(tokio::io::BufReader::new(read), write, tree, authorized)
                             .await?;
+                    } else if let (Some(dir), Some(tree)) = (&bridge, &guest) {
+                        connect_guest(&dir.path().join("ap.sock"), tree, authorized).await?;
                     }
                     std::future::pending::<Result<ExecResult>>().await
                 };
@@ -130,7 +158,7 @@ impl CowWorkspaceIsolationAdapter {
                     biased;
                     () = tx.closed() => Err(anyhow::anyhow!("guest cancelled")),
                     () = tokio::time::sleep(timeout) => Err(anyhow::anyhow!("guest timed out")),
-                    result = capture(&mut child, "linux-kvm", services) => result,
+                    result = capture(&mut child, isolation, backend, services) => result,
                     error = broker => error,
                 };
                 if child.try_wait()?.is_none() {

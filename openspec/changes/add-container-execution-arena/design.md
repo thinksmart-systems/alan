@@ -29,7 +29,7 @@ The Host owns preparation, execution and teardown. Report the effective isolatio
 3. **Linux (`LibkrunBackend` / `RootlessOciBackend`)**: exposes `<scoped_ap.sock>` over `AF_VSOCK` or rootless bind-mount at `/run/alan/ap.sock` with `--network none`.
 4. **Guest FUSE (`alan-guest-mount`)**: runs inside Linux. Project only authorized `/mnt/*` services and the scoped `/agent/self` view. The macOS Host does not require macFUSE. The Linux-only helper depends on `alan-ap` alone among Alan crates. It accepts a single connection before running the workload, mounts the two views, drops capabilities and sets no-new-privileges. Refuse the workload if setup fails. Limit the initial POSIX projection to directories and regular files. Never open a clone or stream as a side effect of listing files.
 
-The Apple and Linux KVM paths export only a child's explicitly delegated `/mnt/metrics` and `/mnt/github`, narrowed to read-only, and `/agent/self/pid`. The Host checks the source grant and the child's pinned namespace generation on each request. A mount change invalidates the attachment, including open files. Start a fresh Workstream to change scope. Root commands and children without these grants keep the socket-free offline path.
+The Apple, KVM and OCI paths export only a child's explicitly delegated `/mnt/metrics` and `/mnt/github`, narrowed to read-only, and `/agent/self/pid`. The Host checks the source grant and the child's pinned namespace generation on each request. A mount change invalidates the attachment, including open files. Start a fresh Workstream to change scope. Root commands and children without these grants keep the socket-free offline path.
 
 To qualify the scoped path, build `alan-guest-mount` for `aarch64-unknown-linux-musl`, then set `ALAN_GUEST_MOUNT` to the absolute path of that trusted binary **when compiling the Host**. The Host embeds it. A scoped run without the embedded entrypoint is refused. Run the ignored `apple_guest_runs_alan_ap_tests_offline_in_a_private_clone` test both with and without that build input. The independent `guest_mount` hardware test takes the same binary via `ALAN_TEST_GUEST_MOUNT` at test time.
 
@@ -41,6 +41,12 @@ For delegated services, the Host binds a private Unix socket outside the guest r
 
 Build the Host with absolute paths to the trusted static `ALAN_GUEST_BUSYBOX` and `ALAN_GUEST_MOUNT` for the guest architecture. This minimal guest runs shell tasks. Its toolchain key is the BusyBox SHA-256. The Host needs Python 3 with ctypes, unshare, libkrun 1.19.8 and libkrunfw 5.6.4, access to KVM as an unprivileged user, and a reflink-capable System Store. The Linux Guest workflow exercises a real Workstream and operator promotion on Btrfs. Cross-compilation alone never qualifies a backend.
 
+## Linux rootless OCI
+
+Request `isolation: "oci"` explicitly for an offline Linux shell when sharing the kernel is acceptable. This tier sits between `sandbox` and `microvm`. A stronger inherited minimum wins, even without KVM. No automatic fallback. The same embedded static binaries, unprivileged user, CoW storage and input rules apply. Install `/usr/bin/crun` with seccomp support and util-linux `unshare`. Scoped checks also require access to `/dev/fuse` and user-namespace FUSE mounts.
+
+The outer user namespace maps just the caller. A private PID namespace ties crun and all descendants to the launcher. crun isolates mounts, processes, networking, IPC and hostname. The seccomp allowlist admits Unix sockets only (domain 1), excludes namespace flags on clone (mask 0x7e020000), and returns ENOSYS for clone3. The trusted entrypoint checks enforcement and drops capabilities before the workload. Only scoped calls bind a fresh socket directory and FUSE device. The Host connects once as on Apple. No Host login socket, live cache or network interface is delegated.
+
 ## Explicit promotion
 
 Use a Workstream with `write_mode: "cow_workspace"` and a delegated writable project. A command may print a candidate text file on stdout. Review it and use the existing `edit_file` on the Workstream clone to stage the intended edit. Neither stdout nor the disposable guest tree is executable Host input. Completion prepares the usual Workstream handoff.
@@ -49,7 +55,7 @@ For native review, inspect the patch and its referenced delivery manifest (inclu
 
 ## Per-Project Dependency Cache Volumes
 
-The native operator may provision a flat directory at `System Store/services/guest-deps/microvm/<image-digest>/<device>-<inode>-<path-hash>/`. Use the pinned image SHA-256 without its prefix, decimal device and inode from the approved project directory, and lowercase SHA-256 of the canonical path bytes without a trailing newline. CoW Workstreams use the live source project. Neither a command nor a package can select a Host path. An absent directory gives an empty `/deps`.
+The native operator may provision a flat directory at `System Store/services/guest-deps/<tier>/<image-digest>/<device>-<inode>-<path-hash>/`. Use the effective tier (microvm or oci) and the pinned image SHA-256 without its prefix, decimal device and inode from the approved project directory, and lowercase SHA-256 of the canonical path bytes without a trailing newline. CoW Workstreams use the live source project. Neither a command nor a package can select a Host path. An absent directory gives an empty `/deps`.
 
 Place only reviewed, credential-free `.crate`, `.tgz` and `.whl` files there. Finish provisioning before launch. The operator reviews archive contents. The Host checks file types, rejects links, hidden files and unrelated entries, and copies regular file bytes into a private snapshot. It never unpacks an archive or mounts the original directory. Only the guest sees the snapshot at read-only `/deps`. No credentials, registry configuration or ambient caches are imported.
 
