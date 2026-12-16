@@ -18,3 +18,23 @@ Without an explicit launch destination or remembered project the desktop SHALL o
 
 - **WHEN** the user launches against a specific runtime or project
 - **THEN** the requested view opens without a second onboarding window
+
+### Requirement: Quick Open groups destinations before commands
+
+Quick Open SHALL group pending decisions, running work and other windows, projects and session history ahead of creation, file, terminal, view and system commands. Empty headings SHALL be omitted. Section labels SHALL be presentation only. Quick Open and the SDK SHALL retain the same ordering for shared choices, including the existing restrictions on guarded commands.
+
+#### Scenario: Switch from the keyboard
+
+- **WHEN** a user opens Quick Open with an empty query
+- **THEN** the active tile is omitted from window switches, hidden windows remain reachable, and Down moves from the final choice of one group to the first choice of the next
+- **AND** typing a query keeps matching groups in order and Enter invokes the highlighted result
+
+## MODIFIED Requirements
+
+### Requirement: Alan OS Spatial Shell SHALL unify chrome, adaptive tiling, pure visual Dock minimap, Settings tile, and 4-group Slash Commands
+`Alan.app` SHALL present a 3-part OS shell (System Bar, horizontal Tile + Scroll workspace with single-row `36px` Acme Tag Bars, and `44px` Spatial Dock with zero-text micro-wireframe thumbnails), open Settings as a desktop tile, restrict the top Yield Bar to non-focused/background projects, and provide a 4-group `AutocompleteParts` slash command palette (Core, Workspace, Memory & Extensions, dynamic Skills) with in-place two-stage pickers.
+
+#### Scenario: Closing a live Agent tile preserves background execution
+- **WHEN** the user clicks `Close` on a live Agent tile's Acme Tag Bar
+- **THEN** the tile projection unmounts immediately without confirmation and without stopping the Agent
+- **AND** the running Agent remains discoverable via Quick Open, Overview, and the System Bar counter
