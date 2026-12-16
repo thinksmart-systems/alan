@@ -5,7 +5,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 use nsh_ui_sdk::AgentChoice;
 
@@ -27,6 +26,7 @@ pub enum ConfirmedSubmitTarget {
 }
 
 mod choices;
+mod scratchpad;
 pub use choices::{DrawerTab, SettingsTab, StageTab, TapeFilter, ThemeMode, parse_theme_mode};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,6 +240,7 @@ impl Attention {
 pub(crate) enum ProjectAction {
     Select,
     NewInstance,
+    Draft(u64),
 }
 
 static NEXT_CONFIRM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -291,7 +292,7 @@ impl Instance {
     }
 }
 
-fn spawn_detached(fut: impl std::future::Future<Output = ()> + 'static) {
+pub(crate) fn spawn_detached(fut: impl std::future::Future<Output = ()> + 'static) {
     Owner::detached().run(move || {
         drop(spawn(fut));
     });
@@ -483,6 +484,14 @@ impl Store {
         self.scan_with_feedback(false);
         self.refresh_projects();
         self.refresh_host_grants();
+        self.refresh_routing();
+        if crate::LAUNCH_OPEN.get().is_none()
+            && crate::LAUNCH_ATTACH.get().is_none()
+            && crate::LAUNCH_SETTINGS.get().is_none()
+            && self.last_saved_project.get_untracked().is_none()
+        {
+            self.new_view();
+        }
     }
 
     pub fn persist_prefs(&self) {
@@ -578,30 +587,6 @@ impl Store {
         }
     }
 
-    /// Pick a project directory via the native macOS folder sheet, then bind
-    /// and enter its workspace immediately (launching the host lazily on first prompt).
-    pub fn pick_project(&self) {
-        self.pick_project_for(ProjectAction::Select);
-    }
-
-    pub(crate) fn pick_project_for(&self, action: ProjectAction) {
-        let store = *self;
-        spawn_detached(async move {
-            let mut dialog = OpenDialog::folders();
-            let (title, label) = match action {
-                ProjectAction::Select => ("Open project in Alan", "Select"),
-                ProjectAction::NewInstance => ("Start an independent Alan instance", "Start"),
-            };
-            dialog.title = Some(title.into());
-            dialog.button_label = Some(label.into());
-            if let Ok(Some(mut paths)) = pick_paths(dialog).await
-                && let Some(dir) = paths.pop()
-            {
-                store.bind_project_for(dir, action);
-            }
-        });
-    }
-
     /// Explicitly bind `project_dir` and enter its focused launchpad without a blocking modal.
     ///
     /// Always restores the explicit System Store binding first, then reuses any existing live
@@ -610,7 +595,7 @@ impl Store {
         self.bind_project_for(project_dir, ProjectAction::Select);
     }
 
-    fn bind_project_for(&self, project_dir: PathBuf, action: ProjectAction) {
+    pub(crate) fn bind_project_for(&self, project_dir: PathBuf, action: ProjectAction) {
         let store = *self;
         self.settings_open.set(false);
         self.stage_tab.set(StageTab::Conversation);
@@ -625,6 +610,10 @@ impl Store {
                     store.projects.update(|list| {
                         upsert_bound_project_in(list, record.clone());
                     });
+                    if let ProjectAction::Draft(id) = action {
+                        store.set_draft_project(id, pk);
+                        return;
+                    }
                     if matches!(action, ProjectAction::NewInstance) {
                         store.launch_independent_in(root, None);
                         store.refresh_projects();
@@ -837,31 +826,6 @@ impl Store {
         });
     }
 
-    /// Launch an ephemeral (`--ephemeral`) Scratchpad instance.
-    pub fn open_scratchpad(&self) {
-        if let Some(existing) = self
-            .instances
-            .with_untracked(|list| list.iter().find(|i| i.is_scratchpad()).cloned())
-        {
-            self.select_instance(existing.key());
-            return;
-        }
-        let scratch_dir = std::env::temp_dir().join(format!("alan-scratch-{}", std::process::id()));
-        if let Err(err) = std::fs::create_dir_all(&scratch_dir) {
-            self.toast
-                .set(Some((format!("Quick Chat failed: {err}"), false)));
-            return;
-        }
-        let posture = self.default_posture.get_untracked();
-        self.spawn_project_host(
-            scratch_dir,
-            LaunchMode::Ephemeral,
-            posture,
-            Vec::new(),
-            true,
-        );
-    }
-
     fn handle_open_failure(&self, dir: &Path, project: Option<String>, err: String) {
         let inputs = self
             .pending_start_prompts
@@ -872,13 +836,15 @@ impl Store {
     }
 
     fn restore_launch(&self, project: Option<String>, inputs: Vec<PendingStartPrompt>) {
-        if let Some(project) = project {
-            for (body, _, mounts) in inputs {
+        for (body, _, mounts) in inputs {
+            if let Some(project) = &project {
                 self.restore_draft(
                     crate::desktop::Target::Project(project.clone()),
                     body,
                     mounts,
                 );
+            } else {
+                self.recover_blank(body);
             }
         }
     }

@@ -1,5 +1,5 @@
 //! Connections, Routing Accounts, Pools, and Runtime Role Bindings tab
-//! backed read-only by `alan connection|account|pool|role list` (zero secrets shown).
+//! backed by `alan connection|account|pool|role list` (zero secrets shown).
 
 use nsh_core::prelude::*;
 
@@ -29,6 +29,32 @@ pub fn render(store: Store) -> View {
             .collect::<Vec<_>>()
     };
 
+    let login = move |name: &'static str, provider: &'static str| {
+        button(name, Tone::Plain, move || {
+            store.request_confirm(
+                format!("Connect {name}?"),
+                "Alan will open your browser and set this provider as the default. Your draft will not be sent.",
+                "Open browser",
+                move || {
+                    if store.cli_busy.get_untracked() {
+                        store.toast.set(Some(("Alan is busy. Try again shortly.".into(), false)));
+                        return;
+                    }
+                    store.cli_busy.set(true);
+                    crate::state::spawn_detached(async move {
+                        let login = blocking(move || crate::cli_bridge::run_alan_sync(&["login", provider])).await;
+                        store.cli_busy.set(false);
+                        if matches!(login, Ok(Ok(_))) {
+                            store.refresh_routing();
+                            store.toast.set(Some(("Connected. Return to your draft to send.".into(), true)));
+                        } else {
+                            store.toast.set(Some(("Sign-in unfinished. Retry here. Draft preserved.".into(), false)));
+                        }
+                    });
+                },
+            );
+        })
+    };
     let connections_group = column()
         .gap(px(0.0))
         .child(section_head("Connections", Some("alan connection list")))
@@ -103,10 +129,20 @@ pub fn render(store: Store) -> View {
         column()
             .child(page_header(
                 "Connections & Routing",
-                "Read-only view from alan CLI. API credentials stay sealed in macOS Keychain.",
+                "Sign in through the Alan CLI. Your task stays in its draft.",
                 button_sized("Refresh", Tone::Plain, BtnSize::Xs, move || {
                     store.refresh_routing()
                 }),
+            ))
+            .child(
+                row()
+                    .child(login("ChatGPT", "chatgpt"))
+                    .child(login("OpenRouter", "openrouter"))
+                    .child(login("Vertex AI", "vertex")),
+            )
+            .child(when(
+                move || store.cli_busy.get(),
+                || small("Waiting for Alan…"),
             ))
             .child(connections_group)
             .child(accounts_group)
