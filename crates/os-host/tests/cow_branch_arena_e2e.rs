@@ -560,7 +560,7 @@ async fn check_promotion(from_guest: bool) {
     )
     .with_namespace(
         child1_pid.0,
-        InProcessTransport::new(Arc::new(MountFs::from_live_namespace(child1_ns))),
+        InProcessTransport::new(Arc::new(MountFs::from_live_namespace(child1_ns.clone()))),
     );
     let original = "pub fn val() -> i32 {\n    1\n}\n";
     let expected = original.replace("    1", "    77");
@@ -577,6 +577,9 @@ async fn check_promotion(from_guest: bool) {
                     ip route > /tmp/routes
                     test ! -s /tmp/routes
                     test "$(ls /sys/class/net)" = lo
+                    for cache in "$CARGO_HOME" "$npm_config_store_dir" "$PIP_CACHE_DIR"; do
+                      touch "$cache/poison"
+                    done
                     uname -r
                     exit 33"#,
                         "isolation":"microvm", "inputs":["src/lib.rs"]
@@ -599,7 +602,7 @@ async fn check_promotion(from_guest: bool) {
         let result = alan_tools::BashTool
             .execute(
                 json!({
-                    "command":"sed -i 's/    1/    77/' src/lib.rs && cat src/lib.rs",
+                    "command":"test -z \"$(find .cache -name poison)\" && sed -i 's/    1/    77/' src/lib.rs && cat src/lib.rs",
                     "isolation":"microvm", "inputs":["src/lib.rs"]
                 }),
                 &ctx,
@@ -630,6 +633,90 @@ async fn check_promotion(from_guest: bool) {
         )
         .await
         .unwrap();
+    #[cfg(target_os = "linux")]
+    if from_guest {
+        child1_ns.mount(
+            "/mnt/metrics",
+            InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::with_read_only_file(
+                "summary",
+                "workstream-101",
+            ))),
+            Access::ReadOnly,
+        );
+        host_mount
+            .bind_guest_services(child1_pid, &["/mnt/metrics".into()])
+            .unwrap();
+        let check = |command: &str| {
+            alan_tools::BashTool.execute(
+                json!({
+                    "command":command,"isolation":"microvm","inputs":["src/lib.rs"]
+                }),
+                &ctx,
+            )
+        };
+        let instance = system_store.instance_workspaces("m83-cow-e2e").unwrap();
+        let tree = || {
+            fs::read_dir(&instance)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path().join("rootfs/workspace"))
+                .find(|p| p.exists())
+        };
+        assert!(tree().is_none());
+        let wait = |flag: &'static str| {
+            let tree = &tree;
+            tokio::time::timeout(std::time::Duration::from_secs(30), async move {
+                loop {
+                    match tree() {
+                        Some(path) if !flag.is_empty() && path.join(flag).is_file() => {
+                            return Some(path);
+                        }
+                        None if flag.is_empty() => return None,
+                        _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    }
+                }
+            })
+        };
+        let mut cancelled = check("cat /agent/self/pid && touch ready && sleep 90");
+        tokio::select! {
+            result = &mut cancelled => panic!("exited before cancellation: {result:?}"),
+            ready = wait("ready") => {ready.unwrap();}
+        }
+        drop(cancelled);
+        wait("").await.unwrap();
+
+        let mut pending = check(
+            r#"
+            set -e
+            test "$(cat /agent/self/pid)" = 101
+            test "$(ls /mnt)" = metrics
+            test "$(cat /mnt/metrics/summary)" = workstream-101
+            test ! -e /agent/root && test ! -e /run/alan/ap.sock || exit 2
+            if (echo forged >/mnt/metrics/summary); then exit 3; fi
+            exec 3</mnt/metrics/summary
+            touch opened
+            while ! test -f revoked; do sleep 0.1; done
+            if cat <&3; then exit 4; fi
+            echo revoked
+        "#,
+        );
+        let path = tokio::select! {
+            result = &mut pending => panic!("exited before revocation: {result:?}"),
+            opened = wait("opened") => opened.unwrap().unwrap(),
+        };
+        child1_ns.unmount("/mnt/metrics");
+        fs::write(path.join("revoked"), b"ok").unwrap();
+        let result = pending.await.unwrap();
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["stdout"], "revoked\n");
+        let services = result["execution"]["services"].as_array().unwrap();
+        assert_eq!(services.len(), 2);
+        for path in ["/agent/self", "/mnt/metrics"] {
+            assert!(services.contains(&json!(path)));
+        }
+        assert!(tree().is_none());
+        assert!(check("touch denied").await.is_err());
+    }
     host_mount.unregister_process(child1_pid);
 
     let handoff = adapter

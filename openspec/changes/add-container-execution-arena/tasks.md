@@ -18,7 +18,7 @@
 - [x] 3.3 Verify sanitized read-only project dependency snapshots and private writable caches for Cargo, pnpm and pip under System Store.
 
 ## 4. Linux Container Backends (`LibkrunBackend` & `RootlessOciBackend`)
-- [ ] 4.1 Implement `LibkrunBackend` (`crun --krun` / `libkrun` inside rootless userns) for KVM-capable Linux hosts.
+- [x] 4.1 Implement `LibkrunBackend` (`crun --krun` / `libkrun` inside rootless userns) for KVM-capable Linux hosts.
 - [ ] 4.2 Implement `RootlessOciBackend` (`crun` / `youki` + user/mount/pid/net namespaces + seccomp) for non-KVM Linux hosts.
 - [ ] 4.3 Add Linux CI/integration tests verifying CoW workspace isolation, `--network none`, and `alan-guest-mount` `aP` round-trips.
 - [ ] 4.4 Test revoked handles, cache poisoning isolation, sanitized inputs, teardown after failure and explicit output promotion.

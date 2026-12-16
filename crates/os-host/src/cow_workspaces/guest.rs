@@ -2,8 +2,13 @@
 //! cleanup outlive the caller if its Tool Process gets cancelled.
 use super::*;
 use alan_agent_engine::tools::ExecResult;
+use alan_ap::{
+    ErrorCode, InProcessTransport, read_tagged_request_frame, write_tagged_response_frame,
+};
+use alan_kernel::MountFs;
 use anyhow::ensure;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use tokio::io::BufReader;
 #[cfg(embedded_guest_mount)]
 pub(super) const HELPER: &[u8] = include_bytes!(env!("ALAN_GUEST_MOUNT"));
 #[cfg(not(embedded_guest_mount))]
@@ -124,6 +129,44 @@ pub(super) async fn capture(
         exit_code: status.code().unwrap_or(-1),
     })
 }
+
+pub(super) fn guest_scope(
+    service: &HostMountService,
+    owner: Pid,
+) -> Result<(Option<Arc<MountFs>>, Vec<String>)> {
+    let guest = service.guest_namespace(owner)?;
+    let services = guest
+        .iter()
+        .flat_map(|ns| ns.describe())
+        .map(|(path, _)| path)
+        .collect();
+    let guest = guest.map(|ns| Arc::new(MountFs::new(ns)));
+    Ok((guest, services))
+}
+
+pub(super) async fn serve_guest(
+    mut read: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write: tokio::net::unix::OwnedWriteHalf,
+    root: &Arc<MountFs>,
+    authorized: impl Fn() -> bool,
+) -> Result<()> {
+    let tree = InProcessTransport::new(root.clone());
+    while let Some((tag, request)) = read_tagged_request_frame(&mut read).await? {
+        let response = if authorized() {
+            let result = tree.call(request).await;
+            if authorized() {
+                result
+            } else {
+                Err(ErrorCode::NoAccess)
+            }
+        } else {
+            Err(ErrorCode::NoAccess)
+        };
+        write_tagged_response_frame(&mut write, tag, &response).await?;
+    }
+    Ok(())
+}
+
 impl CowWorkspaceIsolationAdapter {
     pub(super) fn stage_guest(
         &self,
@@ -194,21 +237,11 @@ impl CowWorkspaceIsolationAdapter {
         files: Vec<(PathBuf, Vec<u8>)>,
         timeout: Duration,
     ) -> anyhow::Result<ExecResult> {
-        use alan_ap::{
-            ErrorCode, InProcessTransport, read_tagged_request_frame, write_tagged_response_frame,
-        };
-        use alan_kernel::MountFs;
         use std::os::unix::fs::PermissionsExt;
-        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::io::AsyncBufReadExt;
         use tokio::net::UnixStream;
 
-        let guest = service.guest_namespace(owner)?;
-        let services = guest
-            .iter()
-            .flat_map(|ns| ns.describe())
-            .map(|(path, _)| path)
-            .collect();
-        let guest = guest.map(|ns| Arc::new(MountFs::new(ns)));
+        let (guest, services) = guest_scope(&service, owner)?;
         ensure!(
             guest.is_none() || !HELPER.is_empty(),
             "scoped microVM requires a Host built with ALAN_GUEST_MOUNT"
@@ -327,27 +360,12 @@ impl CowWorkspaceIsolationAdapter {
                             let Ok(stream) = UnixStream::connect(socket).await else {
                                 continue;
                             };
-                            let (read, mut write) = stream.into_split();
+                            let (read, write) = stream.into_split();
                             let mut read = BufReader::new(read);
                             if !matches!(read.fill_buf().await,Ok(b) if !b.is_empty()) {
                                 continue;
                             }
-                            let tree = InProcessTransport::new(root.clone());
-                            while let Some((tag, request)) =
-                                read_tagged_request_frame(&mut read).await?
-                            {
-                                let response = if authorized() {
-                                    let result = tree.call(request).await;
-                                    if authorized() {
-                                        result
-                                    } else {
-                                        Err(ErrorCode::NoAccess)
-                                    }
-                                } else {
-                                    Err(ErrorCode::NoAccess)
-                                };
-                                write_tagged_response_frame(&mut write, tag, &response).await?;
-                            }
+                            serve_guest(read, write, root, authorized).await?;
                             break;
                         }
                     }

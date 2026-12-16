@@ -55,11 +55,27 @@ pub(super) fn run() -> anyhow::Result<ExitCode> {
         drop_capabilities()?;
         return Err(Command::new("/bin/sh").arg("/start").exec().into());
     }
-    std::fs::create_dir_all("/run/alan")?;
-    let listener = std::os::unix::net::UnixListener::bind(SOCKET)?;
-    let (socket, _) = listener.accept()?;
-    drop(listener);
-    std::fs::remove_file(SOCKET)?;
+    let socket = if command == "--vsock" {
+        use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, VsockAddr};
+        use std::os::fd::AsRawFd;
+        let fd = socket::socket(
+            AddressFamily::Vsock,
+            SockType::Stream,
+            SockFlag::SOCK_CLOEXEC,
+            None,
+        )?;
+        socket::connect(
+            fd.as_raw_fd(),
+            &VsockAddr::new(nix::libc::VMADDR_CID_HOST, 9100),
+        )?;
+        std::os::unix::net::UnixStream::from(fd)
+    } else {
+        std::fs::create_dir_all("/run/alan")?;
+        let listener = std::os::unix::net::UnixListener::bind(SOCKET)?;
+        let (socket, _) = listener.accept()?;
+        std::fs::remove_file(SOCKET)?;
+        socket
+    };
     socket.set_nonblocking(true)?;
     let runtime = Arc::new(
         tokio::runtime::Builder::new_current_thread()
@@ -97,11 +113,13 @@ pub(super) fn run() -> anyhow::Result<ExitCode> {
         .into_iter()
         .map(Session::spawn)
         .collect::<std::io::Result<Vec<_>>>()?;
-    let status = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(command)
-        .args(args)
-        .status()?;
+    let mut shell = Command::new("/bin/sh");
+    if command == "--vsock" {
+        shell.arg("/start");
+    } else {
+        shell.arg("-c").arg(command).args(args);
+    }
+    let status = shell.status()?;
     // Linux can deliver the final release after the shell exits. Keep both
     // mounts alive until the Host acknowledges all writable clunks.
     let (active, drained) = &*writers;
