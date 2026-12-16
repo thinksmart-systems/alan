@@ -86,6 +86,6 @@ their own evidence. They do not establish Fusion or guest support.
 
 ## Owning Changes
 
-- [`add-mcp2fs-and-metrics-fileserver`](../../openspec/changes/add-mcp2fs-and-metrics-fileserver/proposal.md)
-- [`add-container-execution-arena`](../../openspec/changes/add-container-execution-arena/proposal.md)
+- [mcp2fs and Metrics contract](../../openspec/specs/mcp2fs-and-metrics-fileserver/spec.md)
+- [Execution arena contract](../../openspec/specs/container-execution-arena/spec.md)
 - [`add-nsh-live-apps-runtime`](../../openspec/changes/add-nsh-live-apps-runtime/proposal.md)
