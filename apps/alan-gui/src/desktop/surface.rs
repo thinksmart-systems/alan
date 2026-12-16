@@ -55,6 +55,12 @@ fn project(store: Store, target: &Target) -> String {
 }
 fn tag_project(store: Store, id: Id) -> String {
     let t = target(store, id);
+    if t.boot()
+        .and_then(|key| instance(store, key))
+        .is_some_and(|i| i.is_scratchpad())
+    {
+        return "Alan Agent".into();
+    }
     let label = project(store, &t);
     if let Some(key) = t.boot()
         && store

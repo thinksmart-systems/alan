@@ -279,21 +279,10 @@ pub(super) fn render(store: Store, id: Id) -> View {
     use crate::state::SettingsTab;
 
     let d = store.desktop;
-    if d.board
-        .with_untracked(|b| b.tile(id).is_some_and(|t| t.starting))
-    {
-        return crate::canvas::reading(
-            column()
-                .pt(px(24.))
-                .child(small("You"))
-                .child(body(
-                    d.blank_text
-                        .with_untracked(|m| m.get(&id).cloned().unwrap_or_default()),
-                ))
-                .child(small("Starting Alan…")),
-        );
-    }
-    let active = move || d.board.with(|b| b.active == Some(id) && !b.overview);
+    let starting = d
+        .board
+        .with_untracked(|b| b.tile(id).is_some_and(|t| t.starting));
+    let active = move || !starting && d.board.with(|b| b.active == Some(id) && !b.overview);
     let draft = move || {
         d.blank_text
             .with(|m| m.get(&id).cloned().unwrap_or_default())
@@ -424,8 +413,12 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 height.set(h);
             }
         })
-        .child(view().flex_1())
-        .child(
+        .child(if starting {
+            column().flex_1().min_h(px(0.)).overflow_hidden().child(crate::canvas::reading(
+                column().p(px(18.)).child(small("You").font_weight(FontWeight::SEMIBOLD))
+                    .child(body(draft()).font_family(draft_font(&draft())))))
+        } else {
+            column().flex_1().gap(px(0.)).child(view().flex_1()).child(
             column()
                 .items_center()
                 .gap(px(0.))
@@ -453,6 +446,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 .child(actions),
         )
         .child(view().h(move || px((window_height()*0.057).min(62.))))
+        })
         .child(crate::canvas::reading(
             column()
                 .gap(px(0.))
@@ -496,7 +490,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             .on_press(move || store.activate(id))
                             .child(
                                 body(move || {
-                                    if draft().is_empty() {
+                                    if starting { "Starting Alan…".into() } else if draft().is_empty() {
                                         "Continue draft".into()
                                     } else {
                                         draft()
@@ -518,7 +512,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             row()
                                 .min_w(px(0.))
                                 .cursor_pointer()
-                                .on_press(move || store.pick_project_for(ProjectAction::Draft(id)))
+                                .on_press(move || if !starting {store.pick_project_for(ProjectAction::Draft(id))})
                                 .child(glyph("M2 19V5h7l2 2h11v12z"))
                                 .child(
                                     body(move || match env() {
@@ -536,7 +530,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                     "M9 14l6-6M10 6l2-2a5 5 0 0 1 7 7l-3 3M14 18l-2 2a5 5 0 0 1-7-7l3-3",
                                 ))
                                 .cursor_pointer()
-                                .on_press(move || store.open_settings_tab(SettingsTab::Routing))
+                                .on_press(move || if !starting {store.open_settings_tab(SettingsTab::Routing)})
                                 .child(
                                     body(move || {
                                         format!("{}  ⌄", profile().unwrap_or_else(|| "No model".into()))
@@ -549,7 +543,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         .child(
                             button_sized_view(
                                 move || {
-                                    if connect() {
+                                    if starting { "Sending…" } else if connect() {
                                         "Connect  ↑"
                                     } else if draft().trim_start().starts_with('!') {
                                         "Run  ↑"
