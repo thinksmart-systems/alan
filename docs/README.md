@@ -39,6 +39,7 @@ These are accepted plans, not claims of shipped trust modes or daily-use qualifi
 ## Personal computing and desktop direction
 
 - [ADR-0068 · Personal computing, composable intelligence and delivery map](adr/0068-personal-computing-and-composable-intelligence.md)
+- [ADR-0070 · Proactive personal computing](adr/0070-proactive-personal-computing.md)
 - [ADR-0062 · Project workstreams](adr/0062-project-workstreams-ledger-and-stateful-cron-streams.md) and [archived change](../openspec/changes/archive/2026-11-25-add-project-workstreams/proposal.md)
 - [ADR-0064 · File-native desktop](adr/0064-file-tree-native-alan-gui-direction.md)
 - [ADR-0066 · External control](adr/0066-file-native-external-control-plane.md)

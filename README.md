@@ -61,6 +61,15 @@ Installing changes the catalog only. A Process sees immutable package content
 at `/lib/pkg/<package-id>` only when its launch context carries an explicit
 package reference.
 
+## Where Alan is heading
+
+The goal is [proactive personal computing](docs/adr/0070-proactive-personal-computing.md).
+Once you delegate a recurring concern, Alan should notice relevant changes,
+check the evidence and bring you only the decisions that need your judgment.
+For example, a fix in one project could reveal the same mistake in another
+authorized project before you ask. This is a design goal. Today's workflows
+still require explicit setup.
+
 ## Execution model
 
 An agent is an ordinary Process whose file layout follows the Agent Process

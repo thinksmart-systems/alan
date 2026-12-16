@@ -84,6 +84,13 @@ access independent of the removed sidebar, Activity home and Inspector Files.
 The existing continuous desktop precedes Phase 8. Fusion and guest
 execution have separate acceptance gates.
 
+### Proactive personal computing
+
+[ADR-0070](0070-proactive-personal-computing.md) sets the direction beyond
+the current map. Offline replay of a known repair can inform design during
+Phases 7–8. Production delivery follows the gates above and requires its own
+OpenSpec approval. No deferred phase is reactivated by this decision.
+
 ### Deferred work
 
 These proposals describe possible future scope. None is a prerequisite for
