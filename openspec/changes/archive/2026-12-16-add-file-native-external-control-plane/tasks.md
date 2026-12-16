@@ -24,5 +24,5 @@
 ## 5. Slice 4: Verification, PR Review & Archive Readiness
 - [x] 5.1 Run targeted unit and integration tests across `alan-agent-protocol`, `alan-agentfs`, `alan-agent-engine`, `alan-os-host`, `alan-terminal-ui`, and `alan`, plus `scripts/external-control/test_alan_rpc_client.py`.
 - [x] 5.2 Run `just openspec-check`, `./scripts/check-rust-source-size.sh`, `just quality`, and `cargo test --workspace`.
-- [ ] 5.3 Complete PR review on `feat/external-control-plane` confirming File-Tree-Native, foreground lifetime, fail-closed trust, and LF-only framing invariants.
-- [ ] 5.4 Archive readiness: after PR merge, sync `openspec/changes/add-file-native-external-control-plane/specs/external-control-plane/spec.md` into `openspec/specs/external-control-plane/spec.md` and move the change to `openspec/changes/archive/YYYY-MM-DD-add-file-native-external-control-plane/`.
+- [x] 5.3 [#1222](https://github.com/thinksmart-systems/alan/pull/1222) merged as `fee7da07`. Review covered foreground shutdown, aP client bounds, LF framing and trust. All threads resolved.
+- [x] 5.4 Sync external-control-plane and archive the delivered surface. MCP wait observes one target stream, not independently retrievable results per submission.

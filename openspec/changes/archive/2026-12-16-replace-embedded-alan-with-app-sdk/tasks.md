@@ -21,3 +21,4 @@
 
 ## 4. Verification
 - [x] Run `just openspec-check`, `just fmt`, targeted `cargo test`, `scripts/check-rust-architecture.sh`, `scripts/check-rust-source-size.sh`, and `just quality`.
+- [x] Verify [#1333](https://github.com/thinksmart-systems/alan/pull/1333) merged as `bb877e99`, with review threads resolved. Sync app-sdk and embed-alan-runtime, then archive. This covers the SDK and Host boundary, not downstream application migrations.

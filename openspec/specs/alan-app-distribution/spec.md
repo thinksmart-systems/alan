@@ -1,32 +1,26 @@
 # alan-app-distribution Specification
 
-> Lifecycle: retired product and removed source (ADR-0054; source retirement is
-> recorded in the archive). These requirements prohibit current Alan.app
-> distribution. Historical app artifacts create no maintenance obligation;
-> platform security and user-data obligations remain with their current owners.
-
 ## Purpose
-Defines the lifecycle boundary for the retired Alan for macOS distribution
-surface and the supported standalone CLI/Host replacement. Apple App source is
-removed; Git and OpenSpec archives preserve its history.
+Distinguish the NSH workbench and its bundled CLI (ADR-0064) from the
+retired terminal-host desktop (ADR-0054).
 
 ## Requirements
 
-### Requirement: Retired app distribution is not a supported surface
-Alan SHALL NOT advertise or require an Alan.app bundle, embedded CLI, Sparkle
-feed, appcast, or Homebrew cask as part of current product delivery. The
-standalone CLI/Host distribution owns current installation and release behavior.
+### Requirement: The release manifest selects the optional NSH companion
+On a macOS target with a published app archive, the remote installer SHALL
+support the verified Alan.app bundle and its CLI. Standalone CLI use SHALL
+remain independent of the GUI. Installation SHALL NOT start a Host or grant
+project access. This does not revive Sparkle, appcasts or the legacy shell.
 
-#### Scenario: Current release entry points are inspected
-- **WHEN** a developer or operator inspects current `just`, CI, packaging, or
-  release documentation
-- **THEN** those entry points select the standalone CLI/Host contract
-- **AND** they do not invoke app-bundle assembly, Sparkle, appcast, notarization,
-  or cask publication
+#### Scenario: A published macOS app is selected
+- **WHEN** the user installs the default app-enabled release on a supported target
+- **THEN** the app includes the NSH executable and `Contents/Resources/bin/alan`
+- **AND** the installer links the CLI entry point to that bundled binary
 
-#### Scenario: Historical app artifacts are encountered
-- **WHEN** Git history or an archived change mentions Alan.app or its update
-  pipeline
-- **THEN** it is treated as historical context, not an active maintenance
-  obligation
-- **AND** it does not authorize a current release or installation path
+#### Scenario: CLI-only installation
+- **WHEN** the user selects `--no-app` or the release has no matching app and no app is required
+- **THEN** the standalone CLI archive can be installed without Alan.app
+
+#### Scenario: The requested package is unavailable
+- **WHEN** the user requires `--app` and the manifest has no matching app archive
+- **THEN** installation refuses instead of silently selecting a CLI-only package

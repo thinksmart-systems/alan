@@ -1,6 +1,6 @@
 # App-as-FileServer and Thin `aP` Client (`alan-app-sdk`) Replacing In-Process `EmbeddedAlan`
 
-Status: accepted 2026-12-14 (active implementation in `replace-embedded-alan-with-app-sdk`).
+Implemented in #1333. See the [SDK contract](../../openspec/specs/app-sdk/spec.md).
 Refines [ADR-0024](0024-plan9-kernel-model.md),
 [ADR-0045](0045-local-hosts-attach-over-ap-unix-sockets.md),
 [ADR-0047](0047-closing-an-agent-view-only-detaches.md),
@@ -74,4 +74,4 @@ In-process `EmbeddedAlan` (`crates/os-host/src/embed`) is **officially deprecate
 - [ADR-0063: Actor-Isolated FileServers, Multi-Writer Boundaries, and Event-Driven Process Supervision](0063-actor-fileserver-multi-writer-and-event-supervision.md)
 - [ADR-0064: File-Tree-Native Alan GUI Direction](0064-file-tree-native-alan-gui-direction.md)
 - [ADR-0066: File-Native External Control Plane](0066-file-native-external-control-plane.md)
-- [OpenSpec change `replace-embedded-alan-with-app-sdk`](../../openspec/changes/replace-embedded-alan-with-app-sdk/proposal.md)
+- [OpenSpec change `replace-embedded-alan-with-app-sdk`](../../openspec/changes/archive/2026-12-16-replace-embedded-alan-with-app-sdk/proposal.md)

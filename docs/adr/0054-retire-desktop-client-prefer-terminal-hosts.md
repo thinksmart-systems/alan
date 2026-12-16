@@ -1,5 +1,9 @@
 # Retire the desktop client and prefer existing terminal hosts
 
+Scope amendment — [ADR-0064](0064-file-tree-native-alan-gui-direction.md)
+allows the optional file-native NSH companion. The retirement below applies
+to the former terminal-host desktop. Standard terminals remain independent.
+
 Lifetime direction revised 2026-09-27: the user selected independent foreground
 Alan invocations and explicitly selected recovery. The older background lifetime
 assumptions below are superseded as target direction by

@@ -1,6 +1,6 @@
 # File-Native External Control Plane (Layered aP, Host Serve, RPC, and MCP)
 
-Status: external control design. See the owning change for closure status.
+Implemented in #1222. See the [external control contract](../../openspec/specs/external-control-plane/spec.md).
 ADR-0068 preserves this boundary. The desktop and Live Apps cannot use
 presentation controls as a privileged route to this command plane.
 Refines [ADR-0024](0024-plan9-kernel-model.md),
@@ -106,4 +106,4 @@ What is missing is a coherent, layered external control plane built **strictly o
 - [ADR-0061: Terminal-Native Alan, OS-Boundary Security, Quartermaster and First-Party Providers](0061-terminal-native-os-boundary-quartermaster-and-first-party-providers.md)
 - [ADR-0063: Actor-Isolated FileServers, Multi-Writer Boundaries, and Event-Driven Process Supervision](0063-actor-fileserver-multi-writer-and-event-supervision.md)
 - [ADR-0064: File-Tree-Native Alan GUI Direction](0064-file-tree-native-alan-gui-direction.md)
-- [OpenSpec change `add-file-native-external-control-plane`](../../openspec/changes/add-file-native-external-control-plane/proposal.md)
+- [OpenSpec change `add-file-native-external-control-plane`](../../openspec/changes/archive/2026-12-16-add-file-native-external-control-plane/proposal.md)

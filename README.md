@@ -36,9 +36,10 @@ early development. Its retained implementation contains:
   Agent Process state through AgentFS;
 - a terminal Shell entry, an Agent renderer and direct management commands.
 
-Alan for macOS is retired; its App, helper and shell-core/FFI source has been
-removed, together with the Ghostty dependency and `alan shell` desktop-control
-command. The file-native Alan Shell remains supported. Alan is standard-terminal-native: it
+On supported macOS targets the [installer](docs/standalone_cli_distribution.md)
+includes the optional NSH desktop and links `alan` to the CLI inside Alan.app.
+Use `--no-app` for CLI only. The former Ghostty-based desktop remains retired.
+The file-native Alan Shell
 runs in any ordinary POSIX/VT terminal (Ghostty, iTerm2, Kitty, WezTerm,
 Terminal.app, tmux, SSH) and depends on no particular terminal host.
 See [ADR-0054](docs/adr/0054-retire-desktop-client-prefer-terminal-hosts.md) and
