@@ -2,10 +2,10 @@
 
 ## Purpose
 
-Defines Alan's cross-platform `ExecutionArena` isolation contract: Host-trusted control plane with
-per-workstream credential-free microVM/container execution on macOS (`apple/container`) and Linux
-(`libkrun`/`crun`), `VirtioFS` CoW workspaces, optional vetted dependency snapshots, and `aP over vsock` Guest
-FUSE namespace projection.
+Keep Alan's control plane on the Host. Run a Workstream's offline command in a disposable
+Apple microVM, Linux KVM microVM or rootless Linux OCI container when permitted. Copy explicit
+inputs into a private CoW workspace and expose only vetted dependencies and delegated services.
+Refuse commands whose minimum isolation cannot be enforced.
 
 ## ADDED Requirements
 
@@ -19,16 +19,21 @@ evidence, and `Connection Service` credentials on the Host. Container execution 
 - **AND** direct outbound TCP/UDP connections fail because the arena defaults to `--network none`
 
 ### Requirement: Scoped `aP` namespace projects into the container via socket and Guest FUSE
-`AlanOsHost` SHALL expose a per-workstream capability-scoped `aP` socket into `/run/alan/ap.sock`
-(via a verified bidirectional stream on Apple Containers or `AF_VSOCK` / bind-mount on Linux), and
-`alan-guest-mount` SHALL mount it via Linux Guest FUSE so containerized processes access allowed
-`/mnt/*` services as ordinary POSIX files.
+For explicitly delegated guest services, `AlanOsHost` SHALL serve only the narrowed Workstream namespace
+over a private `aP` stream. Use `/run/alan/ap.sock` through Apple socket publishing or an OCI bind
+mount, or a dedicated Linux KVM `AF_VSOCK` mapping. The static `alan-guest-mount` helper SHALL project
+the authorized files via Linux Guest FUSE. Without a delegation the guest SHALL have no service bridge.
+
+#### Scenario: An offline check has no service grants
+- **WHEN** a root command or child runs without a guest service delegation
+- **THEN** provide only the offline workspace, scratch, trusted boot files and scoped dependency snapshot. Do not expose an aP socket or the Host login endpoint.
 
 #### Scenario: Container process accesses Host-authenticated `fileserver` without holding secrets
 - **WHEN** a containerized process reads `/mnt/metrics/summary.json` or `/mnt/github/...` granted in
   its workstream allowlist
 - **THEN** the request traverses `Guest FUSE -> aP socket -> Host alan-kernel -> Host fileserver`
 - **AND** all OAuth credentials and `network_domains` egress remain strictly on the Host
+- **AND** the guest sees only read-only delegated Metrics and GitHub files and `/agent/self/pid`. Reject a stale namespace generation even for a previously opened file.
 
 ### Requirement: Isolation is independently enforced and reported
 

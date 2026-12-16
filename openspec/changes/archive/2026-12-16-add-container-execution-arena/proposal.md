@@ -20,7 +20,7 @@ Alan's current OS sandboxes (macOS Seatbelt and Linux Landlock/bwrap) share the 
 
 ## Impact
 
-Phase 7 in [ADR-0068](../../../docs/adr/0068-personal-computing-and-composable-intelligence.md).
+Phase 7 in [ADR-0068](../../../../docs/adr/0068-personal-computing-and-composable-intelligence.md).
 
 - Affected crates: `crates/os-host`, `crates/agent-engine`, `crates/ap`, new helper binary `alan-guest-mount` (Linux static guest FUSE bridge), and `apps/alan-gui` (Inspector isolation tier display).
-- Architectural authority: [ADR-0067](../../../docs/adr/0067-plan9-fileserver-containers-and-nsh-live-apps.md).
+- Architectural authority: [ADR-0067](../../../../docs/adr/0067-plan9-fileserver-containers-and-nsh-live-apps.md).

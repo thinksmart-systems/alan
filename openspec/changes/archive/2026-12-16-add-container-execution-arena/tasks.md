@@ -26,5 +26,5 @@
 
 ## 5. Delivery
 
-- [ ] 5.1 Run applicable platform tests, record unsupported environments, validate OpenSpec and quality, pass CI and resolve review on the final implementation commit.
-- [ ] 5.2 After implementation merges, sync verified requirements to canonical specs and archive only once all obligations are met.
+- [x] 5.1 Run applicable platform tests, record unsupported environments, validate OpenSpec and quality, pass CI and resolve review on the final implementation commit.
+- [x] 5.2 After implementation merges, sync verified requirements to canonical specs and archive only once all obligations are met.
