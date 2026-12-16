@@ -5,5 +5,5 @@
 - [x] 1.4 Match native typography and group Quick Open. Verify that Down crosses a heading and Up from the first option scrolls to the last option.
 
 ## 2. Qualification
-- [ ] 2.1 Verify install and upgrade executable identity and CLI-only use (A1).
+- [ ] 2.1 Verify install and upgrade executable identity and CLI-only use (A1). Local macOS arm64 debug qualification passed. Installed two GUI builds successively in an isolated app directory, compared both executables with the staged bundle and ran the linked CLI. Installed the standalone CLI twice in a separate bin directory and verified the executable and version. Release upgrade remains unverified.
 - [ ] 2.2 Run a real first task through cancellation, retry, project consent, one submission and independent answer verification (A3a).

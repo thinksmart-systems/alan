@@ -106,7 +106,7 @@ pub(super) fn topic(store: Store, t: &Target) -> String {
             .unwrap_or_else(|| "Alan Agent".into()),
         Target::Namespace(_) => "Namespace".into(),
         Target::Project(_) => "Project".into(),
-        Target::Blank(_) => "New".into(),
+        Target::Blank(_) => "Draft".into(),
         Target::Settings => "Settings".into(),
         Target::Home => "Desktop".into(),
     }

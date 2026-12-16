@@ -214,7 +214,8 @@ fn quick_open_starts_with_other_work_and_keeps_headers_out_of_keyboard_order() {
             Some(start)
         );
         assert!(matches!(found[start].command, Command::NewView));
-        let filtered = filter(found, "new agent");
+        store.palette_query.set("new".into());
+        let filtered = filter(items(store), "new");
         assert_eq!(filtered.len(), 1);
         assert!(matches!(filtered[0].command, Command::NewView));
     });
