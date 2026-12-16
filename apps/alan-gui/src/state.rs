@@ -309,7 +309,7 @@ pub struct Store {
     pub drawer_open: Signal<bool>,
     pub drawer_pinned: Signal<bool>,
     pub palette_open: Signal<bool>,
-    pub(crate) choosing_boot: Signal<Option<PathBuf>>,
+    pub(crate) choosing_boot: Signal<Option<(PathBuf, Option<u64>)>>,
     pub palette_query: Signal<String>,
     pub mount_chips: Signal<Vec<MountChip>>,
     pub mount_picker_open: Signal<bool>,
@@ -595,12 +595,11 @@ impl Store {
         self.bind_project_for(project_dir, ProjectAction::Select);
     }
 
-    pub(crate) fn bind_project_for(&self, project_dir: PathBuf, action: ProjectAction) {
+    pub(crate) fn bind_project_for(&self, dir: PathBuf, action: ProjectAction) {
         let store = *self;
         self.settings_open.set(false);
         self.stage_tab.set(StageTab::Conversation);
         spawn_detached(async move {
-            let dir = project_dir.clone();
             let res = blocking(move || crate::cli_bridge::bind_project_sync(&dir, None)).await;
             match res {
                 Ok(Ok(record)) => {
@@ -608,10 +607,10 @@ impl Store {
                     let pk = record.project_key.clone();
                     let root = record.canonical_root_path.clone();
                     store.projects.update(|list| {
-                        upsert_bound_project_in(list, record.clone());
+                        upsert_bound_project_in(list, record);
                     });
                     if let ProjectAction::Draft(id) = action {
-                        store.set_draft_project(id, pk);
+                        store.set_draft_project(id, pk, root);
                         return;
                     }
                     if matches!(action, ProjectAction::NewInstance) {
@@ -1080,7 +1079,7 @@ impl Store {
         if let Some(inst) = self.project_boot(dir) {
             self.select_instance(inst.key());
         } else {
-            self.choosing_boot.set(Some(dir.to_owned()));
+            self.choosing_boot.set(Some((dir.to_owned(), None)));
             self.quick("");
         }
     }

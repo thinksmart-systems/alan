@@ -97,7 +97,7 @@ impl Store {
             {
                 if let ProjectAction::Draft(_) = action {
                     let access = format!(
-                        "{} will be saved as a project. Sending starts Alan with read and write access to this folder. Nothing is sent now.",
+                        "{} will be saved as a project. Sending uses an attached instance or starts Alan with read and write access to this folder. Nothing is sent now.",
                         dir.display()
                     );
                     store.request_confirm("Use this project?", access, "Use project", move || {
@@ -110,8 +110,21 @@ impl Store {
         });
     }
 
-    pub(crate) fn set_draft_project(&self, id: Id, key: String) {
-        let env = Environment::Project(key);
+    pub(crate) fn set_draft_project(&self, id: Id, key: String, dir: std::path::PathBuf) {
+        let boot = self.instances.with_untracked(|list| {
+            crate::state::primary_instance_for_dir(list, &dir).map(|i| i.key().to_owned())
+        });
+        if let Some(boot) = boot {
+            self.set_draft_environment(id, Environment::Boot(boot));
+        } else if self.has_project_boot(&dir) {
+            self.choosing_boot.set(Some((dir, Some(id))));
+            self.quick("");
+        } else {
+            self.set_draft_environment(id, Environment::Project(key));
+        }
+    }
+
+    pub(crate) fn set_draft_environment(&self, id: Id, env: Environment) {
         self.desktop.board.update(|b| {
             if let Some(tile) = b
                 .tiles
@@ -550,7 +563,7 @@ mod tests {
             let settings = d.board.get().active.expect("connection settings");
             store.dismiss(settings, true);
             assert_eq!(d.board.get().active, Some(id));
-            store.set_draft_project(id, "project".into());
+            store.set_draft_project(id, "project".into(), "/project".into());
             assert_eq!(store.focus_view()["environment"]["project_key"], "project");
             assert_eq!(d.blank_text.get()[&id], "!pwd");
             assert!(store.instances.get().is_empty() && store.waking_projects.get().is_empty());
@@ -559,6 +572,38 @@ mod tests {
             assert_ne!(restored, id);
             assert_eq!(d.blank_text.get()[&restored], "retry");
             assert_eq!(d.blank_text.get()[&id], "!pwd");
+        });
+    }
+
+    #[test]
+    fn choosing_an_open_project_binds_the_existing_root_without_sending() {
+        use crate::agent_bridge::tests::mock_live_instance;
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            store.new_view();
+            let d = store.desktop;
+            let id = d.board.get().active.unwrap();
+            d.blank_text.update(|m| {
+                m.insert(id, "!pwd".into());
+            });
+            let a = mock_live_instance("a", "/agent/7", "/agent/1");
+            let dir = a.project_dir.clone().unwrap();
+            store.instances.set(vec![a.clone()]);
+            store.set_draft_project(id, "project".into(), dir.clone());
+            assert_eq!(store.focus_view()["environment"]["boot_id"], "a");
+            let mut b = mock_live_instance("b", "/agent/8", "/agent/2");
+            b.project_dir = Some(dir.clone());
+            store.instances.set(vec![a, b]);
+            store.set_draft_project(id, "project".into(), dir);
+            assert!(store.palette_open.get());
+            let choices = crate::palette::items(store);
+            assert_eq!(choices.len(), 2);
+            crate::palette::run(store, &choices[1].command);
+            assert_eq!(store.focus_view()["environment"]["boot_id"], "b");
+            assert_eq!(d.board.get().active, Some(id));
+            assert_eq!(d.blank_text.get()[&id], "!pwd");
+            assert!(store.waking_projects.get().is_empty());
         });
     }
 

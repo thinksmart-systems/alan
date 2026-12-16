@@ -239,7 +239,7 @@ pub struct Item {
 }
 
 pub fn items(store: Store) -> Vec<Item> {
-    if let Some(dir) = store.choosing_boot.get() {
+    if let Some((dir, _)) = store.choosing_boot.get() {
         return store.instances.with(|list| {
             list.iter()
                 .filter(|i| i.belongs_to(&dir))
@@ -542,7 +542,7 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
         .collect()
 }
 
-fn run(store: Store, command: &Command) {
+pub(crate) fn run(store: Store, command: &Command) {
     match command {
         Command::Window(id) => crate::desktop::restore(store, *id),
         Command::Decision(key, path, id) => {
@@ -576,10 +576,7 @@ fn run(store: Store, command: &Command) {
         }
         Command::OpenMountPicker => {
             store.settings_open.set(false);
-            store.palette_open.set(false);
-            store.palette_query.set(String::new());
             store.open_mount_picker();
-            return;
         }
         Command::OpenSettings => store.open_settings(),
         Command::SelectProject(project_key) => {
@@ -589,20 +586,22 @@ fn run(store: Store, command: &Command) {
             }
         }
         Command::Focus(key) => {
-            let dir = store.choosing_boot.get_untracked();
-            if store.instances.with_untracked(|list| {
-                list.iter()
-                    .any(|i| i.key() == key && dir.as_ref().is_none_or(|d| i.belongs_to(d)))
+            let choice = store.choosing_boot.get_untracked();
+            if !store.instances.with_untracked(|list| {
+                list.iter().any(|i| {
+                    i.key() == key && choice.as_ref().is_none_or(|(dir, _)| i.belongs_to(dir))
+                })
             }) {
+                store.toast.set(Some(("Session unavailable".into(), false)));
+                return;
+            }
+            if let Some((_, Some(id))) = choice {
+                store.set_draft_environment(id, crate::desktop::Environment::Boot(key.clone()));
+            } else {
                 store.select_instance(key);
-                if dir.is_some() {
+                if choice.is_some() {
                     store.persist_prefs();
                 }
-            } else {
-                store
-                    .toast
-                    .set(Some(("Session no longer available".into(), false)));
-                return;
             }
         }
         Command::Attach(boot) => {
