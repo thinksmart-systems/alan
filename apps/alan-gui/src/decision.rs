@@ -64,7 +64,16 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
     );
 
     let decision_card = card()
-        .border_color(ink::wait)
+        .rounded(px(0.0))
+        .child(
+            view()
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .w(px(3.))
+                .h_full()
+                .bg(ink::wait),
+        )
         .p(px(16.0))
         .gap(px(12.0))
         .child(row().items_start().child(head.flex_1()).child(button(
@@ -94,7 +103,7 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
 
 pub(crate) fn answers(store: Store, attention: &Attention) -> View {
     let request = &attention.request;
-    let mut choices = row().gap(px(8.0));
+    let mut choices = row().gap(px(12.0));
     if !request.answerable_here() {
         let target = attention.clone();
         let focused = move || {

@@ -142,20 +142,7 @@ pub(crate) fn bar(store: Store) -> View {
             .instances
             .with(|list| crate::activity::Work::total(list))
     };
-    let item = move |name: &'static str, label: &'static str| {
-        view()
-            .cursor_pointer()
-            .px(px(4.))
-            .py(px(6.))
-            .hover(|s| s.bg(hexa(0xffffff20)))
-            .on_press(move || d.menu.update(|m| *m = (*m != Some(name)).then_some(name)))
-            .child(
-                text(label)
-                    .text_size(px(ts::BODY))
-                    .text_color(hex(0xffffff))
-                    .font_weight(FontWeight::MEDIUM),
-            )
-    };
+    let item = move |name| super::menu::bar_item(store, name);
     let now = || chrono::Local::now().format("%H:%M").to_string();
     let clock = signal(now());
     drop(spawn(async move {
@@ -174,6 +161,7 @@ pub(crate) fn bar(store: Store) -> View {
         .bg(|| hex(if is_dark() { 0x08216a } else { 0x002fa7 }))
         .child(
             row()
+                .gap(px(6.))
                 .cursor_pointer()
                 .on_press(move || {
                     d.menu
@@ -190,21 +178,16 @@ pub(crate) fn bar(store: Store) -> View {
                     .w(px(43.))
                     .h(px(22.)),
                 )
-                .child(text("⌄").text_color(hex(0xffffff))),
+                .child(super::menu::chevron()),
         )
-        .child(view().w(px(1.)).h(px(17.)).bg(hexa(0xffffff55)))
-        .child(item("New", "＋ New"))
+        .child(view().w(px(1.)).h(px(16.)).bg(hexa(0xffffff55)))
         .child(
-            view()
-                .cursor_pointer()
-                .on_press(move || store.browse_active("/"))
-                .child(
-                    text("Namespace")
-                        .text_size(px(ts::BODY))
-                        .text_color(hex(0xffffff)),
-                ),
+            row()
+                .gap(px(4.))
+                .child(item("New"))
+                .child(item("Namespace"))
+                .child(item("Window")),
         )
-        .child(item("Window", "Window  ⌄"))
         .child(view().flex_1().h_full().window_drag(true))
         .child(when(
             move || store.toast.get().is_some() || store.viewport_notice.get().is_some(),
@@ -237,7 +220,12 @@ pub(crate) fn bar(store: Store) -> View {
                 view()
                     .cursor_pointer()
                     .on_press(move || store.quick("running"))
-                    .child(text(move || work().summary()).text_color(hex(0xffffff)))
+                    .child(styled(
+                        move || work().summary(),
+                        ts::BODY,
+                        19.,
+                        hex(0xffffff),
+                    ))
             },
         ))
         .child(when(
@@ -246,14 +234,16 @@ pub(crate) fn bar(store: Store) -> View {
                 view()
                     .cursor_pointer()
                     .on_press(move || store.quick("needs you"))
-                    .child(
-                        text(move || format!("◆  {} needs you", store.attention().len()))
-                            .text_color(hex(0xfff1ac)),
-                    )
+                    .child(styled(
+                        move || format!("◆  {} needs you", store.attention().len()),
+                        ts::BODY,
+                        19.,
+                        hex(0xfff1ac),
+                    ))
             },
         ))
-        .child(item("Help", "Help"))
-        .child(view().w(px(1.)).h(px(17.)).bg(hexa(0xffffff55)))
+        .child(item("Help"))
+        .child(view().w(px(1.)).h(px(16.)).bg(hexa(0xffffff55)))
         .child(
             text(move || clock.get())
                 .text_size(px(ts::BODY))
@@ -269,6 +259,7 @@ fn tag(store: Store, id: Id) -> View {
     let ns = matches!(initial, Target::Namespace(_));
     let is_settings = matches!(initial, Target::Settings);
     let is_agent_like = !blank && !ns && !is_settings;
+    let address = matches!(initial, Target::Agent(..));
     let is_running = move || {
         active(store, id)
             && store
@@ -290,7 +281,7 @@ fn tag(store: Store, id: Id) -> View {
         .overflow_hidden()
         .child(
             row()
-                .w(px(21.))
+                .w(px(24.))
                 .h_full()
                 .justify_center()
                 .flex_shrink_0()
@@ -315,8 +306,8 @@ fn tag(store: Store, id: Id) -> View {
                 })
                 .child(
                     column()
-                        .gap(px(2.))
-                        .children((0..5).map(|_| view().w(px(7.)).h(px(1.)).bg(hex(0x395475)))),
+                        .gap(px(3.))
+                        .children((0..4).map(|_| view().w(px(9.)).h(px(1.)).bg(hex(0x365c70)))),
                 ),
         )
         .child(
@@ -333,17 +324,22 @@ fn tag(store: Store, id: Id) -> View {
                     _ => store.activate(id),
                 })
                 .child(
-                    mono(move || match target(store, id) {
+                    body(move || match target(store, id) {
                         Target::Agent(_, p) => format!("{}  {p}", tag_project(store, id)),
                         Target::Blank(_) => "New Agent".to_string(),
                         Target::Project(_) => tag_project(store, id),
                         t => topic(store, &t),
                     })
-                    .text_size(px(ts::PATH))
-                    .font_weight(FontWeight::MEDIUM)
-                    .letter_spacing(px(-0.15))
+                    .font_family(if address { MONO } else { "system-ui" })
+                    .text_size(px(if address { ts::PATH } else { ts::BODY }))
+                    .font_weight(if address {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::SEMIBOLD
+                    })
+                    .letter_spacing(px(-0.13))
                     .text_color(move || {
-                        if active(store, id) {
+                        if address && active(store, id) {
                             ink::accent()
                         } else {
                             ink::text()
@@ -352,9 +348,12 @@ fn tag(store: Store, id: Id) -> View {
                     .truncate(),
                 ),
         )
-        .child(view().w(px(1.)).h(px(15.)).bg(ink::line_strong));
+        .child(when(
+            move || !is_settings,
+            || view().w(px(1.)).h(px(14.)).bg(ink::line_strong),
+        ));
     if blank {
-        bar = bar.child(body("Draft").ml(px(4.)).text_color(ink::muted));
+        bar = bar.child(small("Draft").ml(px(5.)).text_color(ink::muted));
     }
     if ns {
         for (label, p) in [("Files", "/"), ("History", namespace::HISTORY)] {
@@ -391,17 +390,21 @@ fn tag(store: Store, id: Id) -> View {
             bar = bar.child(
                 column()
                     .h_full()
-                    .px(px(4.))
+                    .px(px(6.))
                     .justify_center()
                     .cursor_pointer()
                     .on_press(move || store.activate_tab(id, tab))
-                    .child(small(label).text_color(move || {
-                        if selected() {
-                            ink::accent()
-                        } else {
-                            ink::muted()
-                        }
-                    }))
+                    .child(
+                        body(label)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if selected() {
+                                    ink::accent()
+                                } else {
+                                    ink::muted()
+                                }
+                            }),
+                    )
                     .child(
                         view()
                             .absolute()

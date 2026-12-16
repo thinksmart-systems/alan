@@ -4,6 +4,12 @@
 
 Without an explicit launch destination or remembered project the desktop SHALL open an editable draft without starting a Host. Choosing a project or opening provider setup SHALL preserve the text and SHALL NOT send it. Explicit commands SHALL use the command typography and existing command override without a model prerequisite.
 
+#### Scenario: Start daily work without a sample task
+
+- **WHEN** the desktop presents a new draft
+- **THEN** actions above the composer offer project selection, local command entry and setup instructions for external agents without submitting text or granting access
+- **AND** a draft attached to a live instance offers its session history in place of project selection in that list
+
 #### Scenario: Cancel setup
 
 - **WHEN** a person enters a task and cancels connection or project selection

@@ -102,3 +102,43 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
         )
         .child(list.absolute())
 }
+
+fn icon(path: &'static str) -> impl IntoElement {
+    canvas(move || {
+        Painter::new()
+            .stroke_color(hex(0xffffff))
+            .line_width(1.4)
+            .stroke_svg(path)
+    })
+    .w(px(14.))
+    .h(px(14.))
+}
+pub(super) fn chevron() -> impl IntoElement {
+    icon("M3 5l4 4 4-4")
+}
+
+pub(super) fn bar_item(store: Store, name: &'static str) -> View {
+    let d = store.desktop;
+    let mut control = row()
+        .gap(px(6.))
+        .cursor_pointer()
+        .px(px(6.))
+        .h(px(30.))
+        .hover(|s| s.bg(hexa(0xffffff20)))
+        .on_press(move || {
+            if name == "Namespace" {
+                store.browse_active("/");
+            } else {
+                d.menu.update(|m| *m = (*m != Some(name)).then_some(name));
+            }
+        });
+    if name == "New" {
+        control = control.child(icon("M7 1v12M1 7h12"));
+    }
+    control =
+        control.child(styled(name, ts::BODY, 19., hex(0xffffff)).font_weight(FontWeight::MEDIUM));
+    if name == "Window" {
+        control = control.child(chevron());
+    }
+    control
+}
