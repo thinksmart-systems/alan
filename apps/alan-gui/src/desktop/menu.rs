@@ -31,14 +31,13 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
             .left(px(320.))
             .child(item("Previous window", "⌥[", |s| s.step(-1)))
             .child(item("Next window", "⌥]", |s| s.step(1)))
-            .child(item("One column", "Full width", |s| {
-                s.desktop.board.update(|b| b.retile(1))
+            .child(item("Fit windows", "Reset custom widths", |s| {
+                s.desktop.board.update(|b| b.retile())
             }))
-            .child(item("Two columns", "Side by side", |s| {
-                s.desktop.board.update(|b| b.retile(2))
-            }))
-            .child(item("Three columns", "Compact", |s| {
-                s.desktop.board.update(|b| b.retile(3))
+            .child(item("Hide window", "Keep in Dock", |s| {
+                if let Some(id) = s.desktop.board.with_untracked(|b| b.active) {
+                    s.dismiss(id, false)
+                }
             }))
             .child(item("Show or restore desktop", "⌘0", |s| {
                 s.toggle_desktop()
@@ -139,4 +138,62 @@ pub(super) fn bar_item(store: Store, name: &'static str) -> View {
         control = control.child(chevron());
     }
     control
+}
+
+pub(super) fn activity(store: Store) -> View {
+    let work = move || {
+        store
+            .instances
+            .with(|list| crate::activity::Work::total(list))
+    };
+    view().child(when(
+        move || {
+            let w = work();
+            !store.background_attention().is_empty()
+                || w.running > 0
+                || w.partial
+                || (w.waiting > 0 && store.attention().is_empty())
+        },
+        move || {
+            let pending = move || store.background_attention().len();
+            view()
+                .cursor_pointer()
+                .h(px(30.))
+                .px(px(8.))
+                .justify_center()
+                .hover(|s| s.bg(hexa(0xffffff20)))
+                .tooltip(super::hint(move || {
+                    format!("Pending requests: {} · {}", pending(), work().summary())
+                }))
+                .on_press(move || {
+                    let requests = store.background_attention();
+                    match requests.as_slice() {
+                        [one] => store.jump_to_yield(one),
+                        [] => store.quick(if work().running > 0 { "running" } else { "" }),
+                        _ => store.quick("needs you"),
+                    }
+                })
+                .child(
+                    styled(
+                        move || {
+                            let n = pending();
+                            let w = work();
+                            if n > 0 {
+                                format!("◆  {n}")
+                            } else if w.running > 0 {
+                                format!("●  {}", w.running)
+                            } else if w.partial {
+                                "…".into()
+                            } else {
+                                format!("Ⅱ  {}", w.waiting)
+                            }
+                        },
+                        ts::BODY,
+                        19.,
+                        move || hex(if pending() > 0 { 0xfff1ac } else { 0xffffff }),
+                    )
+                    .tabular_nums(),
+                )
+        },
+    ))
 }

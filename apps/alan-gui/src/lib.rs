@@ -1255,18 +1255,7 @@ fn yield_bar(store: Store) -> View {
     let yield_jump_parts = use_part::<ButtonParts>(ids::YIELD_JUMP);
 
     view().child(when(
-        move || {
-            let inline = (!store.stage_obscured()
-                && store.stage_tab.get() == state::StageTab::Conversation)
-                .then(|| store.focused())
-                .flatten();
-            !store.settings_open.get()
-                && store.attention().iter().any(|a| {
-                    inline
-                        .as_ref()
-                        .is_none_or(|i| a.key != i.key() || a.agent != i.agent_path())
-                })
-        },
+        move || !store.settings_open.get() && !store.background_attention().is_empty(),
         move || {
             let bound_btn = |parts: &Option<ButtonParts>,
                              label: &'static str,

@@ -1,6 +1,7 @@
 //! A single scrollable surface. Only the selected tile owns the SDK composer
 //! and keyboard controls. Other tiles are read-only projections of owner files.
 mod blank;
+pub(crate) use blank::empty_conversation;
 pub(crate) mod delegation;
 mod layout;
 mod menu;

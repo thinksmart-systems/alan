@@ -564,9 +564,107 @@ pub fn kbd(value: impl IntoReactive<SharedString>) -> View {
         )
 }
 
-/// A labelled shortcut hint: `label ⌘K`.
-pub fn shortcut_hint(label: &'static str, keys: &'static str) -> View {
-    row().gap(px(4.0)).child(caption(label)).child(kbd(keys))
+/// Drafts and live chats use the same reading column and toolbar geometry.
+pub fn composer_frame() -> View {
+    column()
+        .gap(px(0.))
+        .border_1()
+        .border_color(ink::line)
+        .bg(ink::card)
+}
+
+pub fn composer_tools() -> View {
+    row()
+        .h(px(43.))
+        .pl(px(8.))
+        .pr(px(9.))
+        .pb(px(7.))
+        .gap(px(8.))
+}
+
+pub fn project_tool(
+    name: impl Fn() -> String + Copy + 'static,
+    tip: &'static str,
+    open: impl Fn() + 'static,
+) -> View {
+    row()
+        .min_w(px(0.))
+        .h(px(30.))
+        .px(px(6.))
+        .gap(px(8.))
+        .hover(|s| s.bg(ink::hover()))
+        .cursor_pointer()
+        .tooltip(crate::desktop::hint(move || format!("{} · {tip}", name())))
+        .on_press(open)
+        .child(view().flex_shrink_0().child(glyph("M12 2v20M2 12h20")))
+        .child(body(name).min_w(px(0.)).truncate())
+}
+
+pub fn model_tool(store: crate::state::Store, command: impl Fn() -> bool + Copy + 'static) -> View {
+    let profile = move || store.default_profile().unwrap_or_else(|| "Connect".into());
+    row()
+        .gap(px(0.))
+        .child(when(command, || {
+            row()
+                .gap(px(5.))
+                .tooltip(crate::desktop::hint("Local command · no model call"))
+                .child(accent_glyph("M4 5l7 7-7 7M13 19h8"))
+                .child(body("Shell"))
+        }))
+        .child(when(
+            move || !command(),
+            move || {
+                row()
+                    .min_w(px(0.))
+                    .max_w(px(140.))
+                    .gap(px(4.))
+                    .h(px(30.))
+                    .px(px(5.))
+                    .hover(|s| s.bg(ink::hover()))
+                    .cursor_pointer()
+                    .tooltip(crate::desktop::hint(move || {
+                        format!("{} · Model settings", profile())
+                    }))
+                    .on_press(move || store.open_settings_tab(crate::state::SettingsTab::Routing))
+                    .child(
+                        body(profile)
+                            .text_color(move || {
+                                if store.default_profile().is_none() {
+                                    ink::accent()
+                                } else {
+                                    ink::text()
+                                }
+                            })
+                            .truncate(),
+                    )
+                    .child(view().flex_shrink_0().child(glyph("M6 9l6 6 6-6")))
+            },
+        ))
+}
+
+pub fn send_control(
+    empty: impl Fn() -> bool + Copy + 'static,
+    tip: impl IntoReactive<SharedString>,
+) -> View {
+    row()
+        .w(px(32.))
+        .h(px(32.))
+        .justify_center()
+        .flex_shrink_0()
+        .bg(move || if empty() { ink::well() } else { ink::action() })
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.86))
+        .tooltip(crate::desktop::hint(tip))
+        .child(
+            canvas(move || {
+                Painter::new()
+                    .stroke_color(if empty() { ink::muted() } else { hex(0xffffff) })
+                    .line_width(1.8)
+                    .stroke_svg("M9 16V2M2.5 8.5L9 2l6.5 6.5")
+            })
+            .w(px(18.))
+            .h(px(18.)),
+        )
 }
 
 /// Count badge for needs-you decisions (attention color).

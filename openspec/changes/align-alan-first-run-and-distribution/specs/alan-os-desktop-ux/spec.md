@@ -23,6 +23,13 @@ Without an explicit launch destination or remembered project the desktop SHALL o
 - **THEN** the same draft SHALL open without a project, disclose temporary scope and start no Host until submission
 - **AND** the first submission SHALL stay in the same tile
 
+#### Scenario: Type a command or follow up during a run
+
+- **WHEN** the user types a leading `!` in a draft or a live conversation
+- **THEN** monospace input and a Shell label identify local execution and the square submit control stays in place
+- **WHEN** a turn is running
+- **THEN** Stop remains available and typing a follow-up exposes Queue and Steer with their keyboard shortcuts
+
 #### Scenario: Cancel setup
 
 - **WHEN** a person enters a task and cancels connection or project selection
@@ -57,3 +64,11 @@ Quick Open SHALL group pending decisions, running work and other windows, projec
 - **WHEN** the user clicks `Close` on a live Agent tile's Acme Tag Bar
 - **THEN** the tile projection unmounts immediately without confirmation and without stopping the Agent
 - **AND** the running Agent remains discoverable via Quick Open, Overview, and the System Bar counter
+
+#### Scenario: Focus a conversation on a scrolling desktop
+
+- **WHEN** the first, second and third windows open at default widths
+- **THEN** the first fills the workspace, two share it equally, and the third scrolls into view without squeezing the others
+- **AND** Fill and Fit preserve the window order and restore the previous width
+- **AND** background conversations retain their own text and draft previews without a second editable composer
+- **AND** the system bar prioritizes background requests without counting the same foreground Chat decision twice

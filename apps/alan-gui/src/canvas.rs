@@ -324,12 +324,6 @@ fn is_empty_live_session(i: &Instance) -> bool {
         && i.snap.requests.is_empty()
 }
 
-fn empty_live_session() -> View {
-    column()
-        .pt(px(48.))
-        .child(small("Send a message to start this conversation."))
-}
-
 fn stage_conversation(store: Store) -> View {
     let end = element_ref();
     let at_bottom = signal(true);
@@ -392,7 +386,7 @@ fn stage_conversation(store: Store) -> View {
                             .gap(px(0.))
                             .child(lost_banner(store))
                             .child(notice_banner(store))
-                            .child(when(is_empty, empty_live_session))
+                            .child(when(is_empty, crate::desktop::empty_conversation))
                             .child(when(
                                 move || !is_empty(),
                                 move || {
@@ -2069,9 +2063,9 @@ fn composer(store: Store) -> View {
                     .focused()
                     .is_some_and(|i| i.snap.activity == Activity::Running)
                 {
-                    "Queue a follow-up, or ⌘↩ to steer the current run"
+                    "Queue a message, or ⌘↩ to steer…"
                 } else {
-                    "Ask a follow-up, or type / for actions…"
+                    "Ask Alan, or type / for actions…"
                 }
             })
             .caret_color(ink::accent())
@@ -2103,46 +2097,59 @@ fn composer(store: Store) -> View {
         let submit_parts = submit_parts.clone();
         let steer_parts = steer_parts.clone();
         let interrupt_parts = interrupt_parts.clone();
-        move |(is_running, command): (bool, bool)| {
-            let bound = |parts: &Option<ButtonParts>,
-                         label: &'static str,
-                         tone: Tone,
-                         fallback: fn(Store)| {
-                let size = if is_running { BtnSize::Xs } else { BtnSize::Sm };
+        move |(is_running, has_text): (bool, bool)| {
+            let bound = |parts: &Option<ButtonParts>, control: View, fallback: fn(Store)| {
                 if let Some(p) = parts {
-                    p.bind_trigger(button_sized_view(label, tone, size))
+                    p.bind_trigger(control)
                 } else {
-                    button_sized(label, tone, size, move || fallback(store))
+                    control.on_press(move || fallback(store))
                 }
             };
             if is_running {
-                row()
-                    .gap(px(10.0))
-                    .child(shortcut_hint("queue", "↩"))
-                    .child(shortcut_hint("steer", "⌘↩"))
-                    .child(shortcut_hint("stop", "Esc"))
-                    .child(bound(
-                        &submit_parts,
-                        "Queue",
-                        Tone::Plain,
-                        submit_composer_or_slash,
-                    ))
-                    .child(bound(&steer_parts, "Steer", Tone::Plain, |s| {
-                        s.submit(true)
-                    }))
-                    .child(view().pl(px(12.0)).child(bound(
-                        &interrupt_parts,
-                        "Stop",
-                        Tone::Danger,
-                        |s| s.interrupt(),
-                    )))
-            } else {
-                row().gap(px(10.0)).child(bound(
-                    &submit_parts,
-                    if command { "Run  ↑" } else { "Send  ↑" },
-                    Tone::Primary,
-                    submit_composer_or_slash,
+                let mut controls = row().gap(px(4.));
+                if has_text {
+                    controls = controls
+                        .child(bound(
+                            &submit_parts,
+                            button_sized_view("Queue", Tone::Quiet, BtnSize::Xs)
+                                .tooltip(crate::desktop::hint("Queue for the next turn  ↩")),
+                            submit_composer_or_slash,
+                        ))
+                        .child(bound(
+                            &steer_parts,
+                            button_sized_view("Steer", Tone::Quiet, BtnSize::Xs)
+                                .tooltip(crate::desktop::hint("Steer this turn  ⌘↩")),
+                            |s| s.submit(true),
+                        ));
+                }
+                controls.child(bound(
+                    &interrupt_parts,
+                    row()
+                        .w(px(32.))
+                        .h(px(32.))
+                        .bg(ink::text)
+                        .justify_center()
+                        .cursor_pointer()
+                        .tooltip(crate::desktop::hint("Stop  Esc"))
+                        .child(view().w(px(10.)).h(px(10.)).bg(ink::card)),
+                    |s| s.interrupt(),
                 ))
+            } else {
+                let send = send_control(
+                    move || !has_text,
+                    move || {
+                        if is_cmd() {
+                            "Run command  ↩"
+                        } else {
+                            "Send  ↩"
+                        }
+                    },
+                );
+                if has_text {
+                    bound(&submit_parts, send, submit_composer_or_slash)
+                } else {
+                    send
+                }
             }
         }
     };
@@ -2170,61 +2177,31 @@ fn composer(store: Store) -> View {
             },
         ))
         .child(
-            column()
-                .gap(px(0.))
-                .border_1()
-                .border_color(ink::line_strong)
-                .bg(ink::card)
+            composer_frame()
                 .on_file_drop(move |ev: &FileDropEvent| {
                     handle_dropped_files(store, &ev.uris);
                 })
                 .child(chips_row)
-                .child(view().px(px(14.)).py(px(11.)).child(draft_input))
-                .child(divider_h())
+                .child(view().px(px(16.)).pt(px(13.)).pb(px(9.)).child(draft_input))
                 .child(
-                    row()
-                        .h(px(42.))
-                        .px(px(7.))
-                        .gap(px(8.))
-                        .child(
-                            row()
-                                .px(px(7.))
-                                .gap(px(6.))
-                                .cursor_pointer()
-                                .tooltip(crate::desktop::hint("Mount a folder"))
-                                .on_press(move || store.open_mount_picker())
-                                .child(glyph("M2 19V5h7l2 2h11v12z"))
-                                .child(
-                                    body(move || {
-                                        store
-                                            .focused()
-                                            .and_then(|i| i.project_name)
-                                            .unwrap_or_else(|| "Mount".into())
-                                    })
-                                    .text_size(px(ts::PATH))
-                                    .truncate(),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .cursor_pointer()
-                                .on_press(move || store.open_settings_tab(SettingsTab::Routing))
-                                .child(
-                                    body(move || {
-                                        format!(
-                                            "{}  ⌄",
-                                            store
-                                                .default_profile()
-                                                .unwrap_or_else(|| "No model".into())
-                                        )
-                                    })
-                                    .text_size(px(ts::PATH))
-                                    .truncate(),
-                                ),
-                        )
+                    composer_tools()
+                        .child(project_tool(
+                            move || {
+                                store
+                                    .focused()
+                                    .and_then(|i| i.project_name)
+                                    .unwrap_or_else(|| "Mount".into())
+                            },
+                            "Mount a folder  ⇧⌘M",
+                            move || store.open_mount_picker(),
+                        ))
                         .child(view().flex_1())
-                        .child(view().child(each(
-                            move || vec![(running(), is_cmd())],
+                        .child(when(
+                            move || !running() || store.draft.with(|s| s.trim().is_empty()),
+                            move || model_tool(store, is_cmd),
+                        ))
+                        .child(view().flex_shrink_0().child(each(
+                            move || vec![(running(), store.draft.with(|s| !s.trim().is_empty()))],
                             |r: &(bool, bool)| *r,
                             move |r, _| run_controls(r.get()),
                         ))),

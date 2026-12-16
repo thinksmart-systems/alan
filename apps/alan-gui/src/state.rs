@@ -734,13 +734,11 @@ impl Store {
                 .map(|p| p.project_key.clone())
         });
         let store = *self;
-        let label = if scratchpad {
-            "No project · Temporary".to_string()
-        } else {
-            crate::host_runner::project_label(&project_dir)
-        };
         self.settings_open.set(false);
-        self.toast.set(Some((format!("Starting {label}…"), true)));
+        if draft.is_none() {
+            let label = crate::host_runner::project_label(&project_dir);
+            self.toast.set(Some((format!("Starting {label}…"), true)));
+        }
         spawn_detached(async move {
             let dir = project_dir.clone();
             let booted = blocking(move || -> anyhow::Result<(ManagedHost, Vec<MountChip>)> {
@@ -887,7 +885,6 @@ impl Store {
         if let Some(epoch) = attach_epoch {
             self.send(Intent::Attach { candidate, epoch });
         }
-        self.toast.set(Some((format!("{name} ready"), true)));
         if let Some(agent) = already_live {
             self.release_start_prompts(&key, Some(&agent));
         }

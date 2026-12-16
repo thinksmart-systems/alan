@@ -145,6 +145,21 @@ impl Instance {
 }
 
 impl Store {
+    pub(crate) fn background_attention(&self) -> Vec<crate::state::Attention> {
+        let inline = (!self.stage_obscured()
+            && self.stage_tab.get() == crate::state::StageTab::Conversation)
+            .then(|| self.focused())
+            .flatten();
+        self.attention()
+            .into_iter()
+            .filter(|a| {
+                inline
+                    .as_ref()
+                    .is_none_or(|i| a.key != i.key() || a.agent != i.agent_path())
+            })
+            .collect()
+    }
+
     pub(crate) fn request_stop(&self, key: &str) {
         if self.quitting.get_untracked() {
             return;
