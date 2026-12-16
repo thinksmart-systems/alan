@@ -461,24 +461,31 @@ async fn alan_os_host_boots_mounts_branchfs_and_flushes_cow_on_shutdown() {
 
 #[tokio::test]
 async fn m83_cow_workspace_isolation_port_handles_clean_sync_and_fail_closed_conflict() {
-    check_promotion(false).await;
+    check_promotion(None).await;
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[tokio::test]
 #[ignore = "requires Apple container with kernel and pinned Rust guest"]
 async fn apple_guest_text_requires_reviewed_host_promotion() {
-    check_promotion(true).await;
+    check_promotion(Some("microvm")).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires KVM, libkrun, embedded guest binaries and a CoW volume"]
 async fn linux_kvm_requires_reviewed_host_promotion() {
-    check_promotion(true).await;
+    check_promotion(Some("microvm")).await;
 }
 
-async fn check_promotion(from_guest: bool) {
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires rootless crun, FUSE, inaccessible KVM and a CoW volume"]
+async fn linux_oci_requires_reviewed_host_promotion() {
+    check_promotion(Some("oci")).await;
+}
+
+async fn check_promotion(guest: Option<&str>) {
     use alan_agent_engine::{
         Config,
         tools::{Tool, ToolContext, ToolExecutionAuthority, ToolExecutionBinding},
@@ -564,55 +571,78 @@ async fn check_promotion(from_guest: bool) {
     );
     let original = "pub fn val() -> i32 {\n    1\n}\n";
     let expected = original.replace("    1", "    77");
-    let proposal = if from_guest {
+    let proposal = if let Some(isolation) = guest {
         #[cfg(target_os = "linux")]
         {
+            if isolation == "oci" {
+                let mut restricted = ctx.clone();
+                restricted.isolation = Some(alan_agent_protocol::ExecutionIsolation::Microvm);
+                let denied = alan_tools::BashTool
+                    .execute(
+                        json!({"command":"exit 0","isolation":"oci","inputs":[]}),
+                        &restricted,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(denied.to_string().contains("accessible KVM"), "{denied}");
+            }
             let check = alan_tools::BashTool
                 .execute(
                     json!({
                         "command":r#"set -e
                     test -z "$ALAN_HOST_ONLY"
                     test ! -e .git
-                    grep -q virtiofs /proc/mounts
-                    ip route > /tmp/routes
-                    test ! -s /tmp/routes
-                    test "$(ls /sys/class/net)" = lo
+                    test ! -e /run/alan/ap.sock
+                    test "$(wc -l < /proc/net/route)" -eq 1
+                    if test -d /sys/class/net; then
+                        grep -q virtiofs /proc/mounts
+                    else
+                        grep -q '^Seccomp:[[:space:]]*2$' /proc/self/status
+                        for ns in user mnt pid net; do readlink /proc/self/ns/$ns; done
+                    fi
                     for cache in "$CARGO_HOME" "$npm_config_store_dir" "$PIP_CACHE_DIR"; do
                       touch "$cache/poison"
                     done
                     uname -r
                     exit 33"#,
-                        "isolation":"microvm", "inputs":["src/lib.rs"]
+                        "isolation":isolation, "inputs":["src/lib.rs"]
                     }),
                     &ctx,
                 )
                 .await
                 .unwrap();
             assert_eq!(check["exit_code"], 33, "{check}");
-            let release = check["stdout"].as_str().unwrap().trim();
-            assert!(!release.is_empty());
-            assert_ne!(
-                release,
-                fs::read_to_string("/proc/sys/kernel/osrelease")
-                    .unwrap()
-                    .trim()
-            );
-            eprintln!("guest kernel {release}");
+            let mut report = check["stdout"].as_str().unwrap().lines();
+            if isolation == "oci" {
+                for ns in ["user", "mnt", "pid", "net"] {
+                    let host = fs::read_link(format!("/proc/self/ns/{ns}")).unwrap();
+                    let child = report.next().unwrap();
+                    assert!(child.starts_with(ns));
+                    assert_ne!(child, host.to_str().unwrap());
+                }
+            }
+            let release = report.next().unwrap();
+            let host = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+            assert_eq!(release == host.trim(), isolation == "oci");
+            eprintln!("{isolation} guest kernel {release}");
         }
         let result = alan_tools::BashTool
             .execute(
                 json!({
                     "command":"test -z \"$(find .cache -name poison)\" && sed -i 's/    1/    77/' src/lib.rs && cat src/lib.rs",
-                    "isolation":"microvm", "inputs":["src/lib.rs"]
+                    "isolation":isolation, "inputs":["src/lib.rs"]
                 }),
                 &ctx,
             )
             .await
             .unwrap();
         assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["execution"]["required"], isolation);
         assert_eq!(
             result["execution"]["actual"],
-            if cfg!(target_os = "linux") {
+            if isolation == "oci" {
+                "rootless-oci"
+            } else if cfg!(target_os = "linux") {
                 "linux-kvm"
             } else {
                 "apple-microvm"
@@ -634,7 +664,7 @@ async fn check_promotion(from_guest: bool) {
         .await
         .unwrap();
     #[cfg(target_os = "linux")]
-    if from_guest {
+    if let Some(isolation) = guest {
         child1_ns.mount(
             "/mnt/metrics",
             InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::with_read_only_file(
@@ -649,7 +679,7 @@ async fn check_promotion(from_guest: bool) {
         let check = |command: &str| {
             alan_tools::BashTool.execute(
                 json!({
-                    "command":command,"isolation":"microvm","inputs":["src/lib.rs"]
+                    "command":command,"isolation":isolation,"inputs":["src/lib.rs"]
                 }),
                 &ctx,
             )
@@ -769,7 +799,7 @@ async fn check_promotion(from_guest: bool) {
     )
     .unwrap();
     assert!(patch.contains("+    77"), "{patch}");
-    if from_guest {
+    if guest.is_some() {
         promote(&fresh).await.unwrap();
     } else {
         let synced = adapter.sync_back(&alloc1, &fresh).await.unwrap();

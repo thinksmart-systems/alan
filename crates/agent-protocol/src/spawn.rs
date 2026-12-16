@@ -178,6 +178,7 @@ impl SpawnToolProfileOverride {
 #[serde(rename_all = "lowercase")]
 pub enum ExecutionIsolation {
     Sandbox,
+    Oci,
     Microvm,
 }
 
@@ -202,6 +203,7 @@ impl CommandIsolation {
         let required = match self.required {
             None => "default",
             Some(ExecutionIsolation::Sandbox) => "sandbox",
+            Some(ExecutionIsolation::Oci) => "oci",
             Some(ExecutionIsolation::Microvm) => "microvm",
         };
         [

@@ -22,7 +22,7 @@ fn test_spec(project_key: &str) -> CronStreamExecutionSpec {
 
 #[tokio::test]
 async fn cron_stream_refuses_isolated_resumes_before_mutating_the_record() {
-    use crate::ExecutionIsolation::{Microvm, Sandbox};
+    use crate::ExecutionIsolation::{Microvm, Oci, Sandbox};
 
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("projects");
@@ -30,7 +30,7 @@ async fn cron_stream_refuses_isolated_resumes_before_mutating_the_record() {
     fs::create_dir(&repo).unwrap();
     let binding = bind_project_dir(&root, &repo, Some("repo-rw".into())).unwrap();
     let spec = test_spec(&binding.project_key);
-    for minimum in [Sandbox, Microvm] {
+    for minimum in [Sandbox, Oci, Microvm] {
         let mut record = WorkstreamRecord::new(
             &spec.stream_name,
             "triage",

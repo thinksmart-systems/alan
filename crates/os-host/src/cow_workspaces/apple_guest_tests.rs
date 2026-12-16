@@ -23,11 +23,11 @@ fn guest_packages_exclude_other_projects_credentials_and_links() -> anyhow::Resu
     for dir in [&project, &other, &out] {
         fs::create_dir(dir)?;
     }
-    let root = dependency_dir(&store, &project)?;
+    let root = dependency_dir(&store, &project, "microvm")?;
     fs::create_dir_all(&root)?;
     let secret = tmp.path().join("secret");
     fs::write(&secret, "host-only")?;
-    let stage = || stage_dependencies(&store, &project, &out);
+    let stage = || stage_dependencies(&store, &project, &out, "microvm");
     for name in [".npmrc", "credentials.toml", "pip.conf", ".secret.whl"] {
         fs::write(root.join(name), "do not copy")?;
         assert!(stage().is_err());
@@ -41,7 +41,8 @@ fn guest_packages_exclude_other_projects_credentials_and_links() -> anyhow::Resu
     assert!(stage().is_err());
     fs::remove_file(&package)?;
     fs::write(&package, "reviewed")?;
-    stage_dependencies(&store, &other, &out)?;
+    stage_dependencies(&store, &other, &out, "microvm")?;
+    stage_dependencies(&store, &project, &out, "oci")?;
     assert_eq!(fs::read_dir(&out)?.count(), 0);
     stage()?;
     fs::write(&package, "next version")?;
@@ -78,7 +79,7 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
     fs::write(source.join(".env"), "must not be copied")?;
     fs::write(source.join("omitted.rs"), "outside the grant")?;
     let store = SystemStorePaths::from_root(&tmp.path().join("System Store"))?;
-    let deps = dependency_dir(&store, &source.canonicalize()?)?;
+    let deps = dependency_dir(&store, &source.canonicalize()?, "microvm")?;
     fs::create_dir_all(&deps)?;
     for name in ["test.crate", "test.tgz", "test.whl"] {
         fs::write(deps.join(name), "reviewed")?;

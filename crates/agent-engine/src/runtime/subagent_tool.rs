@@ -201,8 +201,8 @@ pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
                 },
                 "isolation": {
                     "type": "string",
-                    "enum": ["sandbox", "microvm"],
-                    "description": "Minimum command isolation. Use microvm for untrusted builds. Children and resumed Workstreams cannot lower it. Guest bash requires explicit inputs."
+                    "enum": ["sandbox", "oci", "microvm"],
+                    "description": "Minimum command isolation. Use oci for shared-kernel offline Linux checks. Use microvm for untrusted builds. Children and resumed Workstreams cannot lower it. Guest bash requires explicit inputs."
                 },
                 "allowed_mounts": {
                     "type": "array",

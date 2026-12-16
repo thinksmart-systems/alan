@@ -19,10 +19,10 @@
 
 ## 4. Linux Container Backends (`LibkrunBackend` & `RootlessOciBackend`)
 - [x] 4.1 Implement `LibkrunBackend` (`crun --krun` / `libkrun` inside rootless userns) for KVM-capable Linux hosts.
-- [ ] 4.2 Implement `RootlessOciBackend` (`crun` / `youki` + user/mount/pid/net namespaces + seccomp) for non-KVM Linux hosts.
-- [ ] 4.3 Add Linux CI/integration tests verifying CoW workspace isolation, `--network none`, and `alan-guest-mount` `aP` round-trips.
-- [ ] 4.4 Test revoked handles, cache poisoning isolation, sanitized inputs, teardown after failure and explicit output promotion.
-- [ ] 4.5 Review duplication across working production paths. Cite two callers before extracting shared backend behavior, otherwise keep it local.
+- [x] 4.2 Implement `RootlessOciBackend` (`crun` / `youki` + user/mount/pid/net namespaces + seccomp) for non-KVM Linux hosts.
+- [x] 4.3 Add Linux CI/integration tests verifying CoW workspace isolation, `--network none`, and `alan-guest-mount` `aP` round-trips.
+- [x] 4.4 Test revoked handles, cache poisoning isolation, sanitized inputs, teardown after failure and explicit output promotion.
+- [x] 4.5 Review duplication across working production paths. Cite two callers before extracting shared backend behavior, otherwise keep it local.
 
 ## 5. Delivery
 

@@ -78,8 +78,8 @@ impl Tool for BashTool {
                     "description": "Optional alan9 working directory (e.g. `/mnt/grants/<id>` or a path relative to Process cwd). Defaults to Process cwd."
                 },
                 "isolation": {
-                    "type":"string", "enum":["sandbox","microvm"],
-                    "description":"Minimum isolation. sandbox requires OS enforcement. Use microvm for untrusted builds in a disposable offline Linux VM. Only inputs are copied to /workspace. Edits are discarded. Failure never retries on the Host."
+                    "type":"string", "enum":["sandbox","oci","microvm"],
+                    "description":"Minimum isolation. sandbox requires OS enforcement. Use oci for shared-kernel offline Linux checks. Use microvm for untrusted builds in a disposable offline Linux VM. Only inputs are copied to /workspace. Edits are discarded. Failure never retries on the Host."
                 },
                 "inputs": {
                     "type":"array", "items":{"type":"string"},
@@ -122,12 +122,12 @@ impl Tool for BashTool {
         };
         let command = args["command"].as_str().unwrap_or("").to_string();
         let timeout_secs = parse_bash_timeout_secs(&args["timeout"]);
-        if minimum == Some(ExecutionIsolation::Microvm) {
+        if let Some(isolation @ (ExecutionIsolation::Oci | ExecutionIsolation::Microvm)) = minimum {
             let ctx = ctx.clone();
             return Box::pin(async move {
                 anyhow::ensure!(
                     args.get("cwd").is_none(),
-                    "microVM uses the current Process cwd only"
+                    "guest uses the current Process cwd only"
                 );
                 let directory = &ctx.namespace_cwd;
                 let ns = namespace_fs::NamespaceFs::new(
@@ -139,7 +139,7 @@ impl Tool for BashTool {
                 let mut remaining = namespace_fs::MAX_NAMESPACE_READ_BYTES;
                 let inputs = args["inputs"]
                     .as_array()
-                    .ok_or_else(|| anyhow::anyhow!("provide explicit microVM inputs"))?;
+                    .ok_or_else(|| anyhow::anyhow!("provide explicit guest inputs"))?;
                 anyhow::ensure!(inputs.len() <= 256, "too many guest inputs");
                 for input in inputs {
                     let path = input
@@ -161,14 +161,19 @@ impl Tool for BashTool {
                     files.push((path.into(), bytes));
                 }
                 let result = ctx
-                    .check_in_microvm(command, files, std::time::Duration::from_secs(timeout_secs))
+                    .check_in_guest(
+                        isolation,
+                        command,
+                        files,
+                        std::time::Duration::from_secs(timeout_secs),
+                    )
                     .await?;
                 Ok(json!({
                     "stdout": adapter.project_text(&result.stdout),
                     "stderr": adapter.project_text(&result.stderr),
                     "exit_code":result.exit_code,
                     "success":result.exit_code==0,
-                    "isolation":"microvm",
+                    "isolation":isolation,
                     "execution":result.isolation
                 }))
             });
@@ -448,7 +453,7 @@ mod tests {
             assert!(BashTool.execute(args, &inherited).await.is_err());
             assert!(!temp.path().join("native").exists());
         }
-        for isolation in ["microvm", "unsupported"] {
+        for isolation in ["oci", "microvm", "unsupported"] {
             let args = json!({"command":"touch native","isolation":isolation,"inputs":[]});
             assert!(BashTool.execute(args, &ctx).await.is_err());
             assert!(!temp.path().join("native").exists());

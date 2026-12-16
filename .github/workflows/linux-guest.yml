@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   guest:
-    name: Workstream on Linux KVM
+    name: Workstream on rootless OCI and Linux KVM
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -32,7 +32,7 @@ jobs:
         run: |
           test -c /dev/kvm
           sudo apt-get update
-          sudo apt-get install -y btrfs-progs busybox-static
+          sudo apt-get install -y btrfs-progs busybox-static crun
           # Ubuntu restricts user namespaces. Opt in only the namespace launcher
           # on this disposable VM, keeping the runner's global policy in place.
           sudo apparmor_parser -a <<'PROFILE'
@@ -68,6 +68,12 @@ jobs:
           sudo mount -o loop "$RUNNER_TEMP/cow.img" "$RUNNER_TEMP/cow"
           trap 'sudo umount "$RUNNER_TEMP/cow"' EXIT
           sudo chown "$(id -u)" "$RUNNER_TEMP/cow"
+          # Exercise the shared-kernel path before granting the job KVM access.
+          test -c /dev/fuse
+          sudo chown root:root /dev/kvm
+          sudo chmod 0600 /dev/kvm
+          test ! -w /dev/kvm
+          TMPDIR="$RUNNER_TEMP/cow" ALAN_HOST_ONLY=private cargo test --locked -p alan-os-host --test cow_branch_arena_e2e linux_oci -- --ignored --nocapture
           # One-off ACLs are lost between successive VM launches on this runner.
           # Keep the device private to this job's user across udev events.
           printf 'KERNEL=="kvm", OWNER:="%s", MODE:="0600"\n' "$(id -u)" | sudo tee /etc/udev/rules.d/99-alan-kvm.rules

@@ -200,6 +200,9 @@ impl Sandbox {
         use alan_agent_protocol::ExecutionIsolation;
         match minimum {
             None => {}
+            Some(ExecutionIsolation::Oci) => {
+                return Err(anyhow!("rootless OCI required, native execution denied"));
+            }
             Some(ExecutionIsolation::Microvm) => {
                 return Err(anyhow!("microVM required, native execution denied"));
             }

@@ -1,0 +1,49 @@
+{
+  "ociVersion": "1.0.2",
+  "root": {"path": "rootfs"},
+  "process": {
+    "user": {"uid": 0, "gid": 0},
+    "cwd": "/",
+    "args": ["/bin/busybox", "sh", "/boot.sh", "--oci"],
+    "env": ["PATH=/bin"],
+    "noNewPrivileges": true,
+    "capabilities": {
+      "bounding": ["CAP_SETPCAP", "CAP_SYS_ADMIN"],
+      "effective": ["CAP_SETPCAP", "CAP_SYS_ADMIN"],
+      "permitted": ["CAP_SETPCAP", "CAP_SYS_ADMIN"]
+    }
+  },
+  "mounts": [
+    {"destination":"/proc","type":"proc","source":"proc","options":["ro","nosuid","noexec","nodev"]},
+    {"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid","noexec","mode=755"]}
+  ],
+  "linux": {
+    "namespaces": [{"type":"pid"},{"type":"mount"},{"type":"network"},{"type":"ipc"},{"type":"uts"}],
+    "maskedPaths": ["/proc/kcore","/proc/keys","/proc/timer_list","/proc/interrupts","/proc/sysrq-trigger"],
+    "seccomp": {
+      "defaultAction":"SCMP_ACT_ERRNO",
+      "syscalls":[
+        {"action":"SCMP_ACT_ALLOW","names":[
+          "read","write","readv","writev","pread64","pwrite64","close","close_range","fcntl","ioctl",
+          "open","openat","creat","lseek","getdents","getdents64","stat","statx","lstat","fstat","newfstatat",
+          "statfs","fstatfs","readlink","readlinkat","symlink","symlinkat","link","linkat","rename","renameat",
+          "renameat2","unlink","unlinkat","mkdir","mkdirat","rmdir","access","faccessat","faccessat2","getcwd",
+          "chdir","fchdir","umask","chmod","fchmod","fchmodat","chown","fchown","fchownat","utime","utimes",
+          "utimensat","truncate","ftruncate","fsync","fdatasync","sendfile","copy_file_range","mount","umount2",
+          "prctl","capget","capset","getuid","geteuid","getgid","getegid","getgroups","getpid","getppid","gettid",
+          "getpgrp","getpgid","setpgid","getsid","setsid","prlimit64","getrlimit","getrusage","uname","sysinfo",
+          "pipe","pipe2","dup","dup2","dup3","poll","ppoll","select","pselect6","epoll_create1","epoll_ctl",
+          "epoll_wait","epoll_pwait","eventfd2","bind","listen","accept","accept4","getsockname","getsockopt",
+          "recvfrom","sendto","recvmsg","sendmsg","shutdown","brk","mmap","munmap","mprotect","mremap","madvise",
+          "arch_prctl","set_tid_address","set_robust_list","rseq","futex","sched_yield","sched_getaffinity",
+          "rt_sigaction","rt_sigprocmask","rt_sigreturn","rt_sigsuspend","rt_sigtimedwait","sigaltstack","kill",
+          "tgkill","clock_gettime","gettimeofday","time","clock_nanosleep","nanosleep","getrandom","restart_syscall",
+          "fork","vfork","execve","wait4","waitid","exit","exit_group"
+        ]},
+        {"action":"SCMP_ACT_ALLOW","names":["socket","socketpair"],"args":[{"index":0,"op":"SCMP_CMP_EQ","value":1}]},
+        {"action":"SCMP_ACT_ALLOW","names":["clone"],"args":[{"index":0,"op":"SCMP_CMP_MASKED_EQ","value":2114060288,"valueTwo":0}]},
+        {"action":"SCMP_ACT_ERRNO","errnoRet":38,"names":["clone3"]}
+      ]
+    }
+  }
+}

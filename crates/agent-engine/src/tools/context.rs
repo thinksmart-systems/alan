@@ -310,8 +310,9 @@ impl ToolContext {
     }
 
     /// Run an explicitly isolated command. No native fallback or workspace promotion.
-    pub async fn check_in_microvm(
+    pub async fn check_in_guest(
         &self,
+        isolation: alan_agent_protocol::ExecutionIsolation,
         command: String,
         files: Vec<(PathBuf, Vec<u8>)>,
         timeout: std::time::Duration,
@@ -319,16 +320,16 @@ impl ToolContext {
         let grant = self
             .cwd_grant_id
             .as_deref()
-            .context("microVM requires a Host Mount")?;
+            .context("guest requires a Host Mount")?;
         let owner = self
             .namespace
             .as_ref()
-            .context("microVM requires an attached process")?
+            .context("guest requires an attached process")?
             .0;
         self.workspace_isolation
             .as_ref()
-            .context("microVM isolation unavailable")?
-            .check_in_microvm(owner, grant, command, files, timeout)
+            .context("guest isolation unavailable")?
+            .check_in_guest(isolation, owner, grant, command, files, timeout)
             .await
     }
 
