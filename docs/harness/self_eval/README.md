@@ -11,24 +11,33 @@ Self-eval compares `baseline` vs `candidate` profile behavior and emits a promot
    - Command:
      - `bash scripts/harness/run_self_eval_suite.sh --mode local`
    - Uses deterministic blocking autonomy scenarios.
-   - Always emits report; does not fail on gate mismatch.
+   - Reports a gate mismatch without failing. Missing inputs still fail.
 2. `ci`
    - Command:
      - `bash scripts/harness/run_self_eval_suite.sh --mode ci`
    - Uses deterministic blocking autonomy scenarios.
-   - Baseline and candidate both run against current `HEAD` by default.
    - Fails with non-zero exit code when promotion gate checks fail.
 3. `nightly`
    - Command:
      - `bash scripts/harness/run_self_eval_suite.sh --mode nightly`
    - Uses full autonomy scenario set (`run_autonomy_suite.sh` without `--ci-blocking`).
-   - Baseline and candidate both run against current `HEAD` by default.
    - Intended for broader trend monitoring.
 
-## Execution Isolation
+## Reproduce a comparison
 
-To avoid cache-order bias in duration comparisons, baseline and candidate runs use isolated
-`CARGO_TARGET_DIR` directories under each profile artifact directory.
+Use a checkout with release history. Commit the candidate before running.
+All modes compare the release commit pinned in
+[`profile_regression.json`](../scenarios/self_eval/profile_regression.json)
+with the local `HEAD` (the merge commit on pull request CI). A shallow clone
+may need `git fetch --unshallow origin`. Missing or equal commits fail early.
+To advance the baseline, review the release tag and its full commit ID together.
+
+Both legs use the current evaluator and default fixtures against separate
+committed source snapshots and cold Cargo targets. Uncommitted product edits
+are excluded. The two checks exercise effect deduplication and escalation for
+an unknown effect. Durations include compilation and cleanup. Use these
+numbers only for harness cost. Product latency and model quality need
+separate observations.
 
 ## Profile Fixtures
 
@@ -39,6 +48,13 @@ selectors and requires per-profile fixture overrides under:
 - `docs/harness/scenarios/profiles/{profile}/governance/*.json`
 
 If an override is missing, the suite fails instead of silently falling back to default fixtures.
+
+## Offline product probe
+
+Run `python3 scripts/harness/probe_cli_mcp.py /absolute/path/to/alan` and
+repeat with `--per-turn` for each trusted binary. Compare the JSON records.
+The probe uses disposable homes and a loopback provider. An exit of zero
+means observations were collected, including possible product failures.
 
 ## Artifacts
 

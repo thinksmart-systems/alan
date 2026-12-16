@@ -139,3 +139,47 @@ This is preflight live-binary dogfooding on the installed beta release (`alan 0.
 2. **Gemini `partialArgs` empty-object / valueless markers (`crates/llm/src/google_gemini_generate_content/streaming.rs`)**:
    - **Root cause:** When Vertex AI streams `streamFunctionCallArguments` (`partialArgs`), object-container markers such as `$.host_mounts[0]{}` or `$.host_mounts[0].{}` and value-less termination markers were parsed by `parse_json_path` as `PathSegment::Key("{}")` and materialized as `"{}": null`, which `SpawnHostMount` (`#[serde(deny_unknown_fields)]`) rejected with `Invalid spawn_subagent payload.`.
    - **Fix & verification:** Updated `parse_json_path` and `apply_partial_arg` to treat unquoted `{}` / `[]` as `ObjectMarker` / `ArrayMarker` and avoid inserting spurious `null` entries for value-less `PartialArg` markers, preserving strict `deny_unknown_fields` on `SpawnHostMount`. Added unit regression `partial_args_ignore_empty_object_and_valueless_markers` in `streaming.rs`.
+
+## Step 0 preflight — 2026-12-16
+
+On macOS 27.3 arm64 both CLIs report 0.1.12. The stable archive passed
+SHA-256 and the extracted CLI passed strict code signature verification.
+
+| CLI | Source commit | Executable SHA-256 |
+| --- | --- | --- |
+| v0.1.12 arm64 | `5fa10f20e86fff235dbe15b9551c7e338f267206` | `a002210be199492c313560219db75a2d21e153eda5b2d3f5491b2f3d10db874a` |
+| Main debug | `0ba15bed80d83821a23419ce7c4a246715120ef4` | `602c84c2ff139bb3c6f5e1cb8b57241230a44914bed20e51066cc27ade5f3bcf` |
+
+The [source gate and offline probe](../../../docs/harness/self_eval/README.md)
+exercise separate boundaries. Both revisions passed both exact Rust tests.
+On each binary a clean home reported healthy, but model work exited 1 and
+an accepted MCP prompt settled with a failed turn. With loopback responses,
+a single answer succeeded and detaching a second client left /proc readable.
+Two submissions produced distinct IDs. Default wait combined both answers
+and the next wait timed out. Waiting for turn_finished twice separated
+answers but returned no submission IDs. These observations establish
+neither client integration nor a speed comparison.
+
+### Reduced live checks
+
+The original private fixtures were unavailable. Both CLIs received the same
+public excerpts from the October snapshots via `--no-auto-mount --ephemeral
+--json -p` with memory off, 90 seconds, one tool allowance and at most two
+model calls per invocation. A missing strict_store setting initially blocked
+setup. After correcting the temporary file, main failed both first attempts
+with zero reported tokens (Guardian authentication error, website Namespace
+cleanup unconfirmed). Neither failure identified its active connection.
+
+The configured default for the repeat and release checks was OpenRouter
+`openai/gpt-6.3-astra`. The answers matched the source independently.
+
+| Excerpt and expected facts | CLI | Seconds | Input/output tokens | Reported USD |
+| --- | --- | ---: | ---: | ---: |
+| Guardian allow, empty denial fallback and both unavailable reasons | Main repeat | 7.96 | 5544/103 | 0.05895846 |
+| Same Guardian question | Stable | 5.42 | 5391/109 | 0.05768136 |
+| Website generation before Astro, exit 7 stops build, no upload | Main repeat | 4.41 | 5647/87 | 0.05934456 |
+| Same website question | Stable | 4.05 | 5494/88 | 0.05786946 |
+
+Main first attempts 0/2, repeats 2/2. Stable 2/2. These smaller questions
+cannot establish recovery on the full October tasks. Formal progress remains
+0/50 tasks and 0/14 days. No GUI or external client was qualified.

@@ -87,5 +87,5 @@ validate_exact_cargo_filters() {
                 return 1
             fi
         fi
-    done < <(printf "%s" "$scenario_cmd" | sed 's/&&/\n/g')
+    done <<< "${scenario_cmd//&&/$'\n'}"
 }

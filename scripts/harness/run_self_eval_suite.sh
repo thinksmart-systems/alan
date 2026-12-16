@@ -7,7 +7,7 @@ Usage:
   scripts/harness/run_self_eval_suite.sh [--mode local|ci|nightly]
 
 Modes:
-  local    Run deterministic blocking subset and always emit report (default).
+  local    Report deterministic subset without enforcing thresholds (default).
   ci       Run deterministic blocking subset and fail when promotion gate fails.
   nightly  Run full autonomy suite and emit promotion report for trend tracking.
 USAGE
@@ -73,39 +73,20 @@ extract_json_number_field() {
 }
 
 scenario_id="$(extract_json_string_field "$scenario_fixture" "id" || true)"
-baseline_cmd="$(extract_json_string_field "$scenario_fixture" "baseline_command_${mode}" || true)"
-candidate_cmd="$(extract_json_string_field "$scenario_fixture" "candidate_command_${mode}" || true)"
-baseline_ref="$(extract_json_string_field "$scenario_fixture" "baseline_ref_${mode}" || true)"
-candidate_ref="$(extract_json_string_field "$scenario_fixture" "candidate_ref_${mode}" || true)"
-
-if [[ -z "$scenario_id" || -z "$baseline_cmd" || -z "$candidate_cmd" ]]; then
-    echo "Invalid self-eval fixture values in $scenario_fixture" >&2
+baseline_ref="$(extract_json_string_field "$scenario_fixture" baseline_commit)"
+candidate_ref="$(git -C "$repo_root" rev-parse HEAD)"
+if [[ -z "$scenario_id" || ! "$baseline_ref" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Expected an identified scenario and a pinned release commit" >&2
     exit 1
 fi
-
-if [[ -z "$baseline_ref" ]]; then baseline_ref="HEAD"; fi
-if [[ -z "$candidate_ref" ]]; then candidate_ref="HEAD"; fi
-
-ensure_git_ref_exists() {
-    local ref="$1"
-    if [[ "$ref" == "HEAD" || "$ref" == "CURRENT" ]]; then
-        return 0
-    fi
-    if git -C "$repo_root" rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
-        return 0
-    fi
-    if [[ "$ref" == origin/* ]]; then
-        local branch="${ref#origin/}"
-        git -C "$repo_root" fetch --depth=1 origin "$branch" >/dev/null 2>&1 || true
-    fi
-    if ! git -C "$repo_root" rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
-        echo "Unable to resolve self-eval git ref: $ref" >&2
-        exit 1
-    fi
-}
-
-ensure_git_ref_exists "$baseline_ref"
-ensure_git_ref_exists "$candidate_ref"
+if [[ "$(git -C "$repo_root" cat-file -t "$baseline_ref" 2>/dev/null)" != commit ]]; then
+    echo "Missing baseline commit $baseline_ref. Fetch the release history first." >&2
+    exit 1
+fi
+if [[ "$baseline_ref" == "$candidate_ref" ]]; then
+    echo "Baseline and candidate must be distinct commits" >&2
+    exit 1
+fi
 
 cp "$scenario_fixture" "$artifact_root/input_script.json"
 cp "$threshold_file" "$artifact_root/promotion_thresholds.env"
@@ -150,55 +131,21 @@ compute_recovery_success_rate() {
     awk "BEGIN { printf \"%.2f\", ($passed_count / $total_count) * 100 }"
 }
 
-sync_evaluator_assets() {
-    local target_root="$1"
-    if [[ "$target_root" == "$repo_root" ]]; then
-        return 0
-    fi
-
-    # Keep baseline/candidate comparison fair by pinning evaluator script and fixtures
-    # to the current checkout instead of each profile ref's historical copy.
-    mkdir -p "$target_root/scripts/harness"
-    cp "$repo_root/scripts/build_artifacts.py" "$target_root/scripts/build_artifacts.py"
-    cp "$repo_root/scripts/harness/lib.sh" \
-        "$target_root/scripts/harness/lib.sh"
-    cp "$repo_root/scripts/harness/run_autonomy_suite.sh" \
-        "$target_root/scripts/harness/run_autonomy_suite.sh"
-    chmod +x "$target_root/scripts/harness/run_autonomy_suite.sh"
-
-    mkdir -p "$target_root/docs/harness/scenarios"
-    rm -rf "$target_root/docs/harness/scenarios/autonomy" \
-        "$target_root/docs/harness/scenarios/governance" \
-        "$target_root/docs/harness/scenarios/profiles"
-    cp -R "$repo_root/docs/harness/scenarios/autonomy" \
-        "$target_root/docs/harness/scenarios/autonomy"
-    cp -R "$repo_root/docs/harness/scenarios/governance" \
-        "$target_root/docs/harness/scenarios/governance"
-    cp -R "$repo_root/docs/harness/scenarios/profiles" \
-        "$target_root/docs/harness/scenarios/profiles"
-}
-
 run_profile() {
     local profile_name="$1"
     local profile_ref="$2"
-    local command="$3"
     local profile_dir="$artifact_root/$profile_name"
     local autonomy_artifacts="$profile_dir/autonomy"
-    local workspace_root="$repo_root"
-    local worktree_dir=""
-    local worktree_added=false
+    local workspace_root="$profile_dir/source"
     local cargo_target_dir="$profile_dir/cargo-target"
+    local command=(bash "$repo_root/scripts/harness/run_autonomy_suite.sh")
+    if [[ "$mode" != nightly ]]; then command+=(--ci-blocking); fi
 
+    # Use committed sources for both legs. Run this checkout's evaluator without
+    # overlaying scripts onto either snapshot or registering dirty worktrees.
     mkdir -p "$profile_dir"
-
-    if [[ "$profile_ref" != "HEAD" && "$profile_ref" != "CURRENT" ]]; then
-        worktree_dir="$artifact_root/worktrees/$profile_name"
-        git -C "$repo_root" worktree add --detach "$worktree_dir" "$profile_ref" >/dev/null
-        workspace_root="$worktree_dir"
-        worktree_added=true
-    fi
-
-    sync_evaluator_assets "$workspace_root"
+    git clone --quiet --shared --no-checkout "$repo_root" "$workspace_root"
+    git -C "$workspace_root" checkout --quiet --detach "$profile_ref"
 
     local started_at
     started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -209,7 +156,8 @@ run_profile() {
     python3 "$repo_root/scripts/build_artifacts.py" --owner "$repo_root" run \
         --workspace "$workspace_root" --target-dir "$cargo_target_dir" --purpose task \
         --evidence-dir "$profile_dir/build-evidence" -- \
-        env ALAN_AUTONOMY_ARTIFACT_ROOT="$autonomy_artifacts" bash -lc "$command" >"$profile_dir/runner.log" 2>&1
+        env HARNESS_PROFILE=default ALAN_AUTONOMY_ARTIFACT_ROOT="$autonomy_artifacts" \
+        ALAN_AUTONOMY_WORKSPACE="$workspace_root" "${command[@]}" >"$profile_dir/runner.log" 2>&1
     local exit_code=$?
     set -e
 
@@ -217,22 +165,9 @@ run_profile() {
     finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     local duration_secs=$(( $(date +%s) - start_epoch ))
 
-    if [[ ! -d "$autonomy_artifacts" ]]; then
-        if [[ "$worktree_added" == "true" ]]; then
-            git -C "$repo_root" worktree remove "$worktree_dir" >/dev/null 2>&1 \
-                || echo "Retained worktree with changes: $worktree_dir" >&2
-        fi
-        echo "Missing autonomy output directory for profile: $profile_name" >&2
-        exit 1
-    fi
-
     local kpi_file="$autonomy_artifacts/kpi.json"
     if [[ ! -f "$kpi_file" ]]; then
-        if [[ "$worktree_added" == "true" ]]; then
-            git -C "$repo_root" worktree remove "$worktree_dir" >/dev/null 2>&1 \
-                || echo "Retained worktree with changes: $worktree_dir" >&2
-        fi
-        echo "Missing autonomy KPI output for profile: $profile_name" >&2
+        echo "Missing $profile_name KPI. Inspect $profile_dir/runner.log and build-evidence." >&2
         exit 1
     fi
 
@@ -249,7 +184,7 @@ run_profile() {
     jq -cn \
         --arg profile "$profile_name" \
         --arg ref "$profile_ref" \
-        --arg command "$command" \
+        --arg command "${command[*]}" \
         --arg started_at "$started_at" \
         --arg finished_at "$finished_at" \
         --argjson exit_code "$exit_code" \
@@ -262,15 +197,11 @@ run_profile() {
         --argjson recovery_success_rate_percent "$recovery_success_rate" \
         '{profile:$profile,ref:$ref,command:$command,exit_code:$exit_code,started_at:$started_at,finished_at:$finished_at,duration_secs:$duration_secs,total:$total,passed:$passed,failed:$failed,success_rate_percent:$success_rate_percent,boundary_violations:$boundary_violations,recovery_success_rate_percent:$recovery_success_rate_percent}' \
         >"$profile_dir/profile_metrics.json"
-
-    if [[ "$worktree_added" == "true" ]]; then
-        git -C "$repo_root" worktree remove "$worktree_dir" >/dev/null 2>&1 \
-                || echo "Retained worktree with changes: $worktree_dir" >&2
-    fi
+    echo "$profile_name $profile_ref passed $passed/$total, exit $exit_code, ${duration_secs}s"
 }
 
-run_profile "baseline" "$baseline_ref" "$baseline_cmd"
-run_profile "candidate" "$candidate_ref" "$candidate_cmd"
+run_profile baseline "$baseline_ref"
+run_profile candidate "$candidate_ref"
 
 baseline_metrics="$artifact_root/baseline/profile_metrics.json"
 candidate_metrics="$artifact_root/candidate/profile_metrics.json"
@@ -324,6 +255,8 @@ cat >"$artifact_root/profile_regression_report.json" <<EOF
   "scenario": "$scenario_id",
   "mode": "$mode",
   "threshold_version": "$THRESHOLD_VERSION",
+  "baseline_commit": "$baseline_ref",
+  "candidate_commit": "$candidate_ref",
   "baseline_metrics_path": "baseline/profile_metrics.json",
   "candidate_metrics_path": "candidate/profile_metrics.json",
   "comparison": {
