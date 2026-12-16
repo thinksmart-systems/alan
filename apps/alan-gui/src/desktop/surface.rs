@@ -26,9 +26,9 @@ pub(crate) fn hint(label: impl IntoReactive<SharedString>) -> View {
         .bg(ink::text)
         .px(px(10.))
         .py(px(6.))
-        .child(small(label).text_color(ink::card))
+        .child(styled(label, ts::SMALL, 17., ink::card))
 }
-fn action(label: &'static str, f: impl Fn() + 'static) -> View {
+fn action(label: impl IntoReactive<SharedString>, f: impl Fn() + 'static) -> View {
     view()
         .cursor_pointer()
         .hover(|s| s.bg(ink::select()))
@@ -139,11 +139,6 @@ fn active(store: Store, id: Id) -> bool {
 
 pub(crate) fn bar(store: Store) -> View {
     let d = store.desktop;
-    let work = move || {
-        store
-            .instances
-            .with(|list| crate::activity::Work::total(list))
-    };
     let item = move |name| super::menu::bar_item(store, name);
     let now = || chrono::Local::now().format("%H:%M").to_string();
     let clock = signal(now());
@@ -191,59 +186,7 @@ pub(crate) fn bar(store: Store) -> View {
                 .child(item("Window")),
         )
         .child(view().flex_1().h_full().window_drag(true))
-        .child(when(
-            move || store.toast.get().is_some() || store.viewport_notice.get().is_some(),
-            move || {
-                view().max_w(px(292.)).child(
-                    text(move || {
-                        store
-                            .toast
-                            .get()
-                            .map(|(m, _)| m)
-                            .or_else(|| {
-                                store
-                                    .viewport_notice
-                                    .get()
-                                    .map(|hint| format!("Viewport hint · {hint}"))
-                            })
-                            .unwrap_or_default()
-                    })
-                    .text_color(hex(0xfff1ac))
-                    .truncate(),
-                )
-            },
-        ))
-        .child(when(
-            move || {
-                let w = work();
-                w.partial || w.running + w.waiting > 0
-            },
-            move || {
-                view()
-                    .cursor_pointer()
-                    .on_press(move || store.quick("running"))
-                    .child(styled(
-                        move || work().summary(),
-                        ts::BODY,
-                        19.,
-                        hex(0xffffff),
-                    ))
-            },
-        ))
-        .child(when(
-            move || !store.attention().is_empty(),
-            move || {
-                view()
-                    .cursor_pointer()
-                    .on_press(move || store.quick("needs you"))
-                    .child(styled(
-                        move || format!("◆  {} needs you", store.attention().len()),
-                        ts::BODY,
-                        19.,
-                        hex(0xfff1ac),
-                    ))
-            },
-        ))
+        .child(super::menu::activity(store))
         .child(item("Help"))
         .child(view().w(px(1.)).h(px(16.)).bg(hexa(0xffffff55)))
         .child(
@@ -277,7 +220,15 @@ fn tag(store: Store, id: Id) -> View {
     let mut bar = row()
         .h(px(35.))
         .flex_shrink_0()
-        .gap(px(6.))
+        .gap(move || {
+            px(d.board.with(|b| {
+                if b.tile(id).is_some_and(|t| b.width(t) < 550.) {
+                    2.
+                } else {
+                    6.
+                }
+            }))
+        })
         .pr(px(7.))
         .bg(move || tag_color(active(store, id)))
         .overflow_hidden()
@@ -295,11 +246,8 @@ fn tag(store: Store, id: Id) -> View {
                     }
                 })
                 .cursor_pointer()
-                .tooltip(hint("Click to zoom · Drag to reorder"))
-                .on_press(move || {
-                    d.board.update(|b| b.zoom(id));
-                    store.activate(id);
-                })
+                .tooltip(hint("Drag to reorder"))
+                .on_press(move || store.activate(id))
                 .on_pan_end(move |ev: &PanEvent| {
                     if !ev.cancelled {
                         d.board.update(|b| b.move_by(id, ev.translation.x.0));
@@ -316,7 +264,13 @@ fn tag(store: Store, id: Id) -> View {
             view()
                 .ml(px(5.))
                 .mr(px(7.))
-                .max_w(px(224.))
+                .max_w(move || {
+                    px(d.board.with(|b| {
+                        b.tile(id).map_or(224., |t| {
+                            (b.width(t) - if is_agent_like { 340. } else { 240. }).clamp(42., 224.)
+                        })
+                    }))
+                })
                 .min_w(px(0.))
                 .cursor_pointer()
                 .tooltip(hint(move || description(store, &target(store, id))))
@@ -371,7 +325,6 @@ fn tag(store: Store, id: Id) -> View {
                 row()
                     .gap(px(6.))
                     .child(status_dot(7.0, ink::run))
-                    .child(caption("running").text_color(ink::run))
                     .child(action("Stop", move || store.interrupt()))
             }))
             .child(when(is_paused, move || {
@@ -438,34 +391,67 @@ fn tag(store: Store, id: Id) -> View {
                 .child(glyph("M2 4h20v16H2zM14 4v16")),
         );
     }
-    bar.child(action("Hide", move || store.dismiss(id, false)))
-        .child(
-            action("Close", move || {
-                let has_blank_draft = blank
-                    && store
-                        .desktop
-                        .blank_text
-                        .with_untracked(|m| m.get(&id).is_some_and(|s| !s.trim().is_empty()));
-                if has_blank_draft {
-                    store.request_confirm(
+    bar.child(when(
+        move || d.board.with(|b| b.visible().nth(1).is_some()),
+        move || {
+            action(
+                move || {
+                    d.board.with(|b| {
+                        if b.tile(id).is_some_and(|t| t.zoom) {
+                            "Fit"
+                        } else {
+                            "Fill"
+                        }
+                    })
+                },
+                move || {
+                    d.board.update(|b| b.zoom(id));
+                    store.activate(id)
+                },
+            )
+            .tooltip(hint("Toggle full width and tiled width"))
+        },
+    ))
+    .child(
+        action("Close", move || {
+            let has_blank_draft = blank
+                && store
+                    .desktop
+                    .blank_text
+                    .with_untracked(|m| m.get(&id).is_some_and(|s| !s.trim().is_empty()));
+            if has_blank_draft {
+                store.request_confirm(
                     "Discard unsent draft?",
                     "This view has an unsent draft that has not been submitted to any Alan host.",
                     "Discard & Close",
                     move || store.dismiss(id, true),
                 );
-                } else {
-                    store.dismiss(id, true);
-                }
-            })
-            .tooltip(hint(if blank {
-                "Discard blank view and draft"
             } else {
-                "Close view · Agent keeps running"
-            })),
-        )
+                store.dismiss(id, true);
+            }
+        })
+        .tooltip(hint(if blank {
+            "Discard blank view and draft"
+        } else {
+            "Close view · Agent keeps running"
+        })),
+    )
 }
 fn passive(store: Store, id: Id) -> View {
     let messages = move || agent_messages(store, &target(store, id));
+    let status = move || {
+        target(store, id)
+            .boot()
+            .and_then(|k| instance(store, k))
+            .map_or_else(|| "Open project".into(), |i| i.state_text())
+    };
+    let draft = move || {
+        store.desktop.drafts.with(|m| {
+            m.get(&target(store, id))
+                .map(|d| preview(&d.text, 80))
+                .unwrap_or_default()
+        })
+    };
     column()
         .flex_1()
         .min_h(px(0.))
@@ -477,15 +463,12 @@ fn passive(store: Store, id: Id) -> View {
                     .p(px(22.))
                     .gap(px(18.))
                     .child(when(
-                        move || messages().is_empty(),
-                        move || {
-                            text(move || {
-                                target(store, id)
-                                    .boot()
-                                    .and_then(|k| instance(store, k))
-                                    .map_or_else(|| "Open project".into(), |i| i.state_text())
-                            })
-                        },
+                        move || messages().is_empty() && status() == "idle",
+                        move || super::blank::resting(move || project(store, &target(store, id))),
+                    ))
+                    .child(when(
+                        move || messages().is_empty() && status() != "idle",
+                        move || small(status),
                     ))
                     .child(each(
                         move || {
@@ -509,23 +492,7 @@ fn passive(store: Store, id: Id) -> View {
                     })),
             ),
         )
-        .child(
-            view()
-                .m(px(18.))
-                .p(px(14.))
-                .h(px(72.))
-                .bg(ink::well)
-                .border_1()
-                .border_color(ink::line)
-                .child(small(move || {
-                    store.desktop.drafts.with(|m| {
-                        m.get(&target(store, id))
-                            .map(|d| preview(&d.text, 80))
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "Click to focus…".into())
-                    })
-                })),
-        )
+        .child(super::blank::draft_preview(draft))
 }
 
 fn tile(store: Store, id: Id) -> View {
@@ -537,7 +504,15 @@ fn tile(store: Store, id: Id) -> View {
         .min_h(px(0.))
         .overflow_hidden();
     if let Target::Blank(_) = target(store, id) {
-        content = content.child(super::blank::render(store, id));
+        content = content
+            .child(when(
+                move || active(store, id),
+                move || super::blank::render(store, id),
+            ))
+            .child(when(
+                move || !active(store, id),
+                move || super::blank::background(store, id),
+            ));
     } else if let Target::Namespace(key) = target(store, id) {
         content = content.child(namespace::render(store, key));
     } else if target(store, id) == Target::Settings {
@@ -864,8 +839,26 @@ pub(crate) fn render(store: Store) -> View {
         .flex_1()
         .min_w(px(0.))
         .gap(px(0.))
+        .relative()
         .child(workspace)
         .child(dock)
+        .child(when(
+            move || store.toast.get().is_some() || store.viewport_notice.get().is_some(),
+            move || {
+                hint(move || {
+                    store
+                        .toast
+                        .get()
+                        .map(|(m, _)| m)
+                        .or_else(|| store.viewport_notice.get())
+                        .unwrap_or_default()
+                })
+                .absolute()
+                .bottom(px(49.))
+                .right(px(16.))
+                .max_w(px(420.))
+            },
+        ))
 }
 
 // The thumbnail contains only geometry. Its text lives in the native hover overlay.

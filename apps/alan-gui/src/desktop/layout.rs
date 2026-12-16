@@ -35,7 +35,7 @@ pub(super) struct Tile {
     pub hidden: bool,
     pub starting: bool,
     width: Option<f32>,
-    zoom: bool,
+    pub zoom: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -43,7 +43,6 @@ pub(super) struct Board {
     pub tiles: Vec<Tile>,
     pub active: Option<Id>,
     pub overview: bool,
-    pub columns: usize,
     pub viewport: f32,
     serial: Id,
 }
@@ -54,7 +53,6 @@ impl Default for Board {
             tiles: vec![],
             active: None,
             overview: false,
-            columns: 2,
             viewport: 1280.,
             serial: 0,
         }
@@ -127,19 +125,13 @@ impl Board {
     }
     pub fn width(&self, t: &Tile) -> f32 {
         let max = (self.viewport - 2. * self.gap()).max(1.);
-        let count = self.visible().count();
-        if self.viewport < 960. || t.zoom || (count <= 1 && t.width.is_none()) {
+        if t.zoom || self.visible().nth(1).is_none() {
             return max;
         }
-        if count == 2 && t.width.is_none() && self.columns == 2 {
-            return ((max - self.gap()) / 2.).max(374.).min(max);
-        }
-        let ratio = match self.columns {
-            1 => 1.,
-            2 => 0.475,
-            _ => 0.316,
-        };
-        t.width.unwrap_or(max * ratio).max(374.).min(max)
+        t.width
+            .unwrap_or((max - self.gap()) / 2.)
+            .max(374.)
+            .min(max)
     }
     pub fn resize(&mut self, id: Id, delta: f32) {
         if let Some(t) = self.tile(id) {
@@ -157,8 +149,7 @@ impl Board {
             t.zoom = !t.zoom;
         }
     }
-    pub fn retile(&mut self, n: usize) {
-        self.columns = n;
+    pub fn retile(&mut self) {
         for t in &mut self.tiles {
             t.zoom = false;
             t.width = None;
@@ -213,20 +204,29 @@ mod tests {
         Target::Agent(key.into(), "/agent/42".into())
     }
     #[test]
-    fn compact_viewport_tracks_one_window_and_recovers_the_split() {
-        let mut board = Board {
-            viewport: 931.,
-            ..Default::default()
-        };
-        let left = board.open(agent("one"), false);
-        let right = board.open(agent("two"), false);
-        assert_eq!(board.reveal(right, 0.), board.extent() - board.viewport);
-        assert_eq!(board.width(board.tile(left).expect("first window")), 919.);
-        board.viewport = 820.;
-        assert_eq!(board.width(board.tile(left).expect("first window")), 812.);
-        assert_eq!(board.reveal(right, 0.), board.extent() - board.viewport);
-        board.viewport = 1440.;
-        assert_eq!(board.extent(), board.viewport);
+    fn compact_windows_scroll_only_to_expose_the_focused_tile() {
+        let mut b = Board::default();
+        let a = b.open(agent("one"), false);
+        let c = b.open(agent("two"), false);
+        let d = b.open(agent("three"), false);
+        for width in [820., 931., 1440.] {
+            b.viewport = width;
+            let half = (width - 3. * b.gap()) / 2.;
+            assert_eq!(b.width(b.tile(a).unwrap()), half);
+            assert_eq!(b.reveal(c, 0.), 0.);
+            let end = b.reveal(d, 0.);
+            assert_eq!(end, half + b.gap());
+            assert_eq!(b.reveal(c, end), end);
+            b.zoom(c);
+            assert_eq!(b.width(b.tile(c).unwrap()), width - 2. * b.gap());
+            assert_eq!(b.width(b.tile(d).unwrap()), half);
+            b.zoom(c);
+            assert_eq!(b.width(b.tile(c).unwrap()), half);
+        }
+        b.dismiss(d, true);
+        assert_eq!(b.extent(), b.viewport);
+        b.dismiss(c, true);
+        assert_eq!(b.width(b.tile(a).unwrap()), b.viewport - 2. * b.gap());
     }
     #[test]
     fn identical_pids_on_distinct_boots_survive_hide_and_close() {
@@ -258,8 +258,8 @@ mod tests {
         assert_eq!(b.reveal(d, end), 0.);
         b.zoom(a);
         assert_eq!(b.reveal(a, 0.), b.start(a) - b.gap());
-        b.retile(3);
-        assert_eq!(b.extent(), b.viewport);
+        b.retile();
+        assert_eq!(b.extent(), b.viewport + end);
     }
 
     #[test]
