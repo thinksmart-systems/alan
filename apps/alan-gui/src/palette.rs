@@ -702,6 +702,21 @@ fn picker_input(
     })
 }
 
+fn picker_list(empty: impl Fn() -> bool + 'static, message: &'static str) -> View {
+    column().gap(px(0.)).child(when(empty, move || {
+        view().px(px(10.)).py(px(8.)).child(small(message))
+    }))
+}
+
+fn picker_panel() -> View {
+    card()
+        .w(px(650.))
+        .gap(px(0.))
+        .rounded(px(0.))
+        .border_color(ink::accent)
+        .shadow(floating())
+}
+
 pub fn render(store: Store) -> View {
     let dialog = use_part::<DialogParts>(ids::PALETTE_OPEN);
     let combo = use_part::<ComboboxParts>(ids::PALETTE_QUERY);
@@ -719,28 +734,19 @@ pub fn render(store: Store) -> View {
         }
     };
 
+    let close = move || {
+        store.palette_open.set(false);
+        store.palette_query.set(String::new());
+    };
     let esc_btn = if let Some(d) = &dialog {
         d.bind_close(kbd("Esc").cursor_pointer(), "Close Command Palette")
     } else {
-        kbd("Esc").cursor_pointer().on_press(move || {
-            store.palette_open.set(false);
-            store.palette_query.set(String::new());
-        })
+        kbd("Esc").cursor_pointer().on_press(close)
     };
 
-    let mut list_box = view()
-        .flex()
-        .flex_col()
-        .p(px(5.0))
-        .child(when(
-            move || visible().is_empty(),
-            || {
-                view()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .child(small("No matching commands"))
-            },
-        ))
+    let mut list_box = picker_list(move || visible().is_empty(), "No matching commands")
+        .px(px(10.))
+        .py(px(5.))
         .child(each(
             visible,
             |item: &Item| format!("{:?}", item.command),
@@ -760,15 +766,22 @@ pub fn render(store: Store) -> View {
                         list_row(is_selected, move || run(store, &command))
                     };
                     row_view
+                        .px(px(10.))
+                        .py(px(9.))
                         .flex_row()
                         .items_center()
                         .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(body(move || item.get().label).truncate()),
+                            view().flex_1().min_w(px(0.)).child(
+                                body(move || item.get().label)
+                                    .text_size(px(ts::CODE))
+                                    .truncate(),
+                            ),
                         )
-                        .child(caption(move || item.get().hint))
+                        .child(
+                            small(move || item.get().hint)
+                                .text_size(px(ts::BODY))
+                                .truncate(),
+                        )
                 }
             },
         ));
@@ -776,18 +789,18 @@ pub fn render(store: Store) -> View {
         list_box = cb.bind_list(list_box);
     }
 
-    let mut panel = card()
-        .w(px(560.0))
-        .rounded(px(R_MD))
-        .border_color(ink::line_strong)
-        .shadow(crate::components::floating())
+    let mut panel = picker_panel()
         .child(
             row()
-                .px(px(12.0))
-                .py(px(8.0))
-                .child(view().flex_1().py(px(4.0)).child({
+                .px(px(18.))
+                .gap(px(14.))
+                .h(px(53.))
+                .child(glyph(
+                    "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l6 6",
+                ))
+                .child(view().flex_1().child({
                     let inp = input()
-                        .text_size(px(crate::components::ts::TITLE))
+                        .text_size(px(ts::PROMPT))
                         .placeholder("Open windows, Agents, paths and commands")
                         .auto_focus(true)
                         .caret_color(ink::accent())
@@ -800,10 +813,7 @@ pub fn render(store: Store) -> View {
                         store.palette_query,
                         selected_idx,
                         move || visible().len(),
-                        move || {
-                            store.palette_open.set(false);
-                            store.palette_query.set(String::new());
-                        },
+                        close,
                     )
                 }))
                 .child(esc_btn),
@@ -1040,65 +1050,54 @@ pub fn render_mount_picker(store: Store) -> View {
     let esc_btn = if let Some(d) = &dialog {
         d.bind_close(kbd("Esc").cursor_pointer(), "Close Mount Picker")
     } else {
-        kbd("Esc").cursor_pointer().on_press(move || {
-            store.close_mount_picker();
-        })
+        kbd("Esc")
+            .cursor_pointer()
+            .on_press(move || store.close_mount_picker())
     };
 
-    let mut list_box = view()
-        .flex()
-        .flex_col()
-        .p(px(5.0))
-        .child(when(
-            move || visible().is_empty(),
-            || {
-                view()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .child(small("No matching directories or saved grants"))
-            },
-        ))
-        .child(each(
-            visible,
-            |c: &MountCandidate| (c.path.clone(), c.source.clone()),
-            {
-                let combo = combo.clone();
-                move |item, index| {
-                    let cand = item.get();
-                    let click_cand = cand.clone();
-                    let key = cand.path.display().to_string();
-                    let is_selected = move || {
-                        let len = visible().len();
-                        len > 0 && index.get() == selected_idx.get().min(len - 1)
-                    };
-                    let row_view = if let Some(cb) = &combo {
-                        cb.bind_option(list_row_view(is_selected), key, cand.label.clone())
-                    } else {
-                        list_row(is_selected, move || {
-                            store.add_mount_chip(click_cand.path.clone(), false);
-                            store.close_mount_picker();
-                        })
-                    };
-                    row_view
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(body(cand.label).text_size(px(13.0)))
-                        .child(path(cand.path.display().to_string()))
-                        .child(view().flex_1())
-                        .child(caption(cand.source))
-                }
-            },
-        ));
+    let mut list_box = picker_list(
+        move || visible().is_empty(),
+        "No matching directories or saved grants",
+    )
+    .px(px(10.))
+    .py(px(5.))
+    .child(each(
+        visible,
+        |c: &MountCandidate| (c.path.clone(), c.source.clone()),
+        {
+            let combo = combo.clone();
+            move |item, index| {
+                let cand = item.get();
+                let click_cand = cand.clone();
+                let key = cand.path.display().to_string();
+                let is_selected = move || {
+                    let len = visible().len();
+                    len > 0 && index.get() == selected_idx.get().min(len - 1)
+                };
+                let row_view = if let Some(cb) = &combo {
+                    cb.bind_option(list_row_view(is_selected), key, cand.label.clone())
+                } else {
+                    list_row(is_selected, move || {
+                        store.add_mount_chip(click_cand.path.clone(), false);
+                        store.close_mount_picker();
+                    })
+                };
+                row_view
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(body(cand.label).text_size(px(13.0)))
+                    .child(path(cand.path.display().to_string()))
+                    .child(view().flex_1())
+                    .child(caption(cand.source))
+            }
+        },
+    ));
     if let Some(cb) = &combo {
         list_box = cb.bind_list(list_box);
     }
 
-    let mut panel = card()
-        .w(px(540.0))
-        .rounded(px(R_MD))
-        .border_color(ink::line_strong)
-        .shadow(crate::components::floating())
+    let mut panel = picker_panel()
         .child(
             row()
                 .px(px(12.0))

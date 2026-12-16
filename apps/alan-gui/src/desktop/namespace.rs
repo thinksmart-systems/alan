@@ -397,9 +397,12 @@ pub(super) fn render(store: Store, key: String) -> View {
                     store.browse(back.clone(), up.clone())
                 }))
                 .child(
-                    view()
-                        .flex_1()
-                        .child(mono(p.path.clone()).text_color(ink::accent).truncate()),
+                    view().flex_1().child(
+                        mono(p.path.clone())
+                            .text_size(px(ts::PATH))
+                            .text_color(ink::accent)
+                            .truncate(),
+                    ),
                 )
                 .child(button("Refresh", Tone::Quiet, move || {
                     store.browse(refresh.clone(), path.clone())
@@ -411,7 +414,12 @@ pub(super) fn render(store: Store, key: String) -> View {
                     scroll().flex_1().child(
                         column()
                             .p(px(16.))
-                            .child(mono(f.content).selectable(true))
+                            .child(
+                                mono(f.content)
+                                    .text_size(px(ts::BODY))
+                                    .line_height(px(21.06))
+                                    .selectable(true),
+                            )
                             .child(caption(if f.truncated {
                                 "Preview limited to 16 KiB"
                             } else {
@@ -450,6 +458,7 @@ pub(super) fn render(store: Store, key: String) -> View {
                                 .hover(|s| s.bg(ink::accent_wash()))
                                 .child(
                                     mono(format!("{}{}", e.name, if e.is_dir { "/" } else { "" }))
+                                        .text_size(px(ts::BODY))
                                         .text_color(if e.is_dir {
                                             ink::accent()
                                         } else {

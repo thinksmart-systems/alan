@@ -187,6 +187,8 @@ pub enum Role {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Message {
+    pub command_id: Option<String>,
+    pub output: Option<(i32, String)>,
     pub role: Role,
     pub text: String,
 }
@@ -892,16 +894,14 @@ pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<St
     let mut messages: Vec<Message> = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|v| v.get("kind").and_then(Value::as_str) == Some("message"))
+        .filter(|v| v["kind"] == "message")
         .filter_map(|v| {
             let content = v.get("content")?.as_str()?.to_string();
             if content.trim().is_empty() {
                 return None;
             }
             let role = match v.get("role")?.as_str()? {
-                "user" if v.get("input_intent").and_then(Value::as_str) == Some("command") => {
-                    Role::Command
-                }
+                "user" if v["input_intent"] == "command" => Role::Command,
                 "user" => Role::User,
                 "assistant" => Role::Assistant,
                 _ => return None,
@@ -912,6 +912,11 @@ pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<St
                 ids.push(id.to_owned());
             }
             Some(Message {
+                command_id: v["submission_id"]
+                    .as_str()
+                    .filter(|s| role == Role::Command && !s.is_empty())
+                    .map(str::to_owned),
+                output: None,
                 role,
                 text: content,
             })
@@ -1383,14 +1388,7 @@ not json
         let all = parse_tape(tape, 10);
         assert_eq!(all.len(), 3);
         assert_eq!(all[1].role, Role::Command);
-        let tail = parse_tape(tape, 1);
-        assert_eq!(
-            tail,
-            vec![Message {
-                role: Role::Assistant,
-                text: "done".into()
-            }]
-        );
+        assert_eq!(parse_tape(tape, 1), all[2..]);
     }
 
     #[test]

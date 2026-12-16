@@ -28,6 +28,8 @@ use crate::model::{
     parse_tape_frames, parse_usage, tag_current_turn_actions,
 };
 
+mod actions;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ROOT_PID_PATH: &str = "/mnt/service-manager/units/root-agent/pid";
 const MAX_REQUESTS: usize = 32;
@@ -189,9 +191,9 @@ impl Session {
         let routes = self.routes().await;
         let branches = self.branches().await;
         let llm_summary = self.llm_summary().await;
-        let (messages, tape_inputs) = crate::model::tape_with_ids(&tape, MAX_MESSAGES);
+        let (mut messages, tape_inputs) = crate::model::tape_with_ids(&tape, MAX_MESSAGES);
         let tape_frames = parse_tape_frames(&tape, MAX_MESSAGES);
-        let mut actions = self.actions(agent, &mut completed).await;
+        let mut actions = self.actions(agent, &mut completed, &mut messages).await;
         tag_current_turn_actions(&mut actions, &tape, &events);
         let (requests, requests_complete) = self.pending_requests(agent).await;
         let plan = parse_plan(&sh.cat(&ui("plan")).await.unwrap_or_default());
@@ -549,45 +551,6 @@ impl Session {
             content: String::from_utf8_lossy(slice).into_owned(),
             truncated,
         })
-    }
-
-    async fn actions(
-        &self,
-        agent: &str,
-        completed: &mut Vec<crate::work::Completion>,
-    ) -> Vec<ActionReceipt> {
-        let candidates = std::mem::take(completed);
-        let mut ids = self
-            .numbered(&format!("{agent}/actions"), 'a')
-            .await
-            .unwrap_or_default();
-        if ids.len() > MAX_ACTIONS {
-            ids.drain(..ids.len() - MAX_ACTIONS);
-        }
-        let mut out = Vec::with_capacity(ids.len());
-        for (id, _) in ids {
-            let base = format!("{agent}/actions/{id}");
-            let sh = &self.shell;
-            let status = lossy(sh.cat(&format!("{base}/status")).await);
-            if status.is_empty() {
-                continue;
-            }
-            let result = lossy(sh.cat(&format!("{base}/result")).await);
-            if status.trim() == "completed"
-                && let Some(item) = candidates
-                    .iter()
-                    .find(|c| c.action_id == id && c.matches_action(&result))
-            {
-                completed.push(item.clone());
-            }
-            out.push(ActionReceipt::from_files(
-                &id,
-                &lossy(sh.cat(&format!("{base}/name")).await),
-                &status,
-                &result,
-            ));
-        }
-        out
     }
 
     async fn pending_requests(&self, agent: &str) -> (Vec<PendingRequest>, bool) {

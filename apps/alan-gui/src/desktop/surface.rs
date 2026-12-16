@@ -180,11 +180,15 @@ pub(crate) fn bar(store: Store) -> View {
                         .update(|m| *m = (*m != Some("Alan")).then_some("Alan"))
                 })
                 .child(
-                    text("Alan")
-                        .text_size(px(ts::DISPLAY))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hex(0xffffff))
-                        .letter_spacing(px(-0.6)),
+                    // Go Medium, 22 pt, tracking -1.1 pt. Outline the four glyphs
+                    // from website/public/fonts/Go-Medium.woff2 for a stable wordmark.
+                    canvas(|| {
+                        Painter::new()
+                            .fill_color(hex(0xffffff))
+                            .fill_svg(include_str!("alan.path"))
+                    })
+                    .w(px(43.))
+                    .h(px(22.)),
                 )
                 .child(text("⌄").text_color(hex(0xffffff))),
         )
@@ -278,7 +282,7 @@ fn tag(store: Store, id: Id) -> View {
             })
     };
     let mut bar = row()
-        .h(px(38.))
+        .h(px(35.))
         .flex_shrink_0()
         .gap(px(6.))
         .pr(px(7.))
@@ -309,10 +313,16 @@ fn tag(store: Store, id: Id) -> View {
                         store.activate(id);
                     }
                 })
-                .child(mono("≡").text_color(hex(0x243d59))),
+                .child(
+                    column()
+                        .gap(px(2.))
+                        .children((0..5).map(|_| view().w(px(7.)).h(px(1.)).bg(hex(0x395475)))),
+                ),
         )
         .child(
             view()
+                .ml(px(5.))
+                .mr(px(7.))
                 .max_w(px(224.))
                 .min_w(px(0.))
                 .cursor_pointer()
@@ -329,6 +339,9 @@ fn tag(store: Store, id: Id) -> View {
                         Target::Project(_) => tag_project(store, id),
                         t => topic(store, &t),
                     })
+                    .text_size(px(ts::PATH))
+                    .font_weight(FontWeight::MEDIUM)
+                    .letter_spacing(px(-0.15))
                     .text_color(move || {
                         if active(store, id) {
                             ink::accent()
@@ -341,7 +354,7 @@ fn tag(store: Store, id: Id) -> View {
         )
         .child(view().w(px(1.)).h(px(15.)).bg(ink::line_strong));
     if blank {
-        bar = bar.child(small("Draft"));
+        bar = bar.child(body("Draft").ml(px(4.)).text_color(ink::muted));
     }
     if ns {
         for (label, p) in [("Files", "/"), ("History", namespace::HISTORY)] {
@@ -478,7 +491,7 @@ fn passive(store: Store, id: Id) -> View {
                         |(n, m): &(usize, crate::model::Message)| {
                             (*n, crate::model::content_hash(m))
                         },
-                        |m, _| canvas::message_row(m.get().1),
+                        |m, _| canvas::message_row(m.get().1, None),
                     ))
                     .child(body(move || {
                         if let Target::Agent(k, p) = target(store, id)
@@ -785,7 +798,9 @@ pub(crate) fn render(store: Store) -> View {
                 .w(move || px(d.board.with(|b| map.get() * b.viewport / b.extent())))
                 .border_2()
                 .border_color(move || {
-                    if d.board.with(|b| b.active.is_some() && !b.overview) {
+                    if d.board
+                        .with(|b| b.extent() > b.viewport && b.active.is_some() && !b.overview)
+                    {
                         ink::accent()
                     } else {
                         ink::clear()
@@ -794,7 +809,7 @@ pub(crate) fn render(store: Store) -> View {
                 .pointer_events(PointerEvents::None),
         );
     let dock = row()
-        .h(px(48.))
+        .h(px(44.))
         .flex_shrink_0()
         .px(px(4.))
         .gap(px(6.))
@@ -848,11 +863,13 @@ pub(crate) fn render(store: Store) -> View {
 fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
     let d = store.desktop;
     let ns = matches!(target(store, id), Target::Namespace(_));
+    let blank = matches!(target(store, id), Target::Blank(_));
+    let selected = move || active(store, id) && d.board.with(|b| b.visible().count() > 1);
     let mut panel = column()
         .h(px(24.))
         .gap(px(0.))
         .bg(move || {
-            if active(store, id) {
+            if selected() {
                 ink::accent_wash()
             } else {
                 ink::card()
@@ -861,7 +878,7 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
         .cursor_pointer()
         .border_1()
         .border_color(move || {
-            if active(store, id) {
+            if selected() {
                 ink::accent()
             } else {
                 ink::line_strong()
@@ -879,28 +896,55 @@ fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View {
                 .bg(move || if ns { ink::run() } else { ink::accent() })
                 .opacity(0.55),
         )
-        .child(
-            view()
-                .mt(px(4.))
-                .ml(px(12.))
-                .w(relative(0.46))
-                .h(px(1.))
-                .bg(ink::line_strong),
-        )
-        .child(
-            view()
-                .mt(px(3.))
-                .ml(px(12.))
-                .w(relative(0.7))
-                .h(if ns { px(4.) } else { px(1.) })
-                .bg(move || {
-                    if ns {
-                        hex(0xfcf1ac)
-                    } else {
-                        ink::line_strong()
-                    }
-                }),
-        )
+        .child(if blank {
+            row().justify_center().mt(px(3.)).child(
+                view()
+                    .h(px(10.))
+                    .w(relative(0.28))
+                    .max_w(px(125.))
+                    .border_1()
+                    .border_color(ink::line_strong),
+            )
+        } else {
+            let mut sketch = column().gap(px(2.)).mt(px(2.)).ml(px(11.));
+            for (line, width) in [65., 103., 48.].into_iter().enumerate() {
+                sketch = sketch.child(
+                    view()
+                        .w(relative(if ns { 0.6 } else { 0.48 }))
+                        .max_w(px(if ns { 500. } else { width }))
+                        .h(px(1.5))
+                        .bg(ink::muted)
+                        .opacity(0.38)
+                        .ml(relative(if ns {
+                            if line == 1 { 0.12 } else { 0.07 }
+                        } else {
+                            0.
+                        })),
+                );
+            }
+            if ns {
+                sketch.child(
+                    view()
+                        .absolute()
+                        .bottom(px(1.))
+                        .w_full()
+                        .h(px(4.))
+                        .bg(hex(0xfcf1ac)),
+                )
+            } else {
+                sketch.child(
+                    view()
+                        .absolute()
+                        .right(px(14.))
+                        .bottom(px(1.))
+                        .w(relative(0.35))
+                        .max_w(px(96.))
+                        .h(px(7.))
+                        .border_1()
+                        .border_color(ink::line),
+                )
+            }
+        })
         .child(
             view()
                 .absolute()

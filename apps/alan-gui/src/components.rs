@@ -16,6 +16,8 @@ pub const MONO: &str = "ui-monospace, SFMono-Regular, SF Mono, Menlo, monospace"
 pub mod ts {
     pub const CAPTION: f32 = 11.0;
     pub const SMALL: f32 = 12.0;
+    pub const PATH: f32 = 12.5;
+    pub const READING: f32 = 15.5;
     pub const BODY: f32 = 13.0;
     pub const TITLE: f32 = 15.0;
     pub const CODE: f32 = 14.;
@@ -25,7 +27,9 @@ pub mod ts {
 
     /// Every size a view may pass to `text_size`.
     #[cfg(test)]
-    pub const ALL: [f32; 8] = [CAPTION, SMALL, BODY, CODE, TITLE, PROMPT, DISPLAY, HERO];
+    pub const ALL: [f32; 10] = [
+        CAPTION, SMALL, PATH, BODY, CODE, TITLE, READING, PROMPT, DISPLAY, HERO,
+    ];
 }
 
 /// Corner radius for controls (buttons, segments, chips, inputs).
@@ -176,15 +180,6 @@ pub fn floating() -> Vec<BoxShadow> {
         vec![layer(0.0, 8.0, 24.0, -4.0, 0x00000080)]
     } else {
         vec![layer(0.0, 8.0, 24.0, -4.0, 0x0000001f)]
-    }
-}
-
-/// Composer: barely lifted from the stage.
-pub fn lifted() -> Vec<BoxShadow> {
-    if is_dark() {
-        vec![layer(0.0, 1.0, 3.0, 0.0, 0x00000040)]
-    } else {
-        vec![layer(0.0, 1.0, 3.0, 0.0, 0x0000000d)]
     }
 }
 
@@ -465,7 +460,11 @@ pub fn list_row_view(selected: impl Fn() -> bool + 'static) -> View {
         .rounded(px(R_SM))
         .bg(move || {
             if selected() {
-                ink::select()
+                if is_dark() {
+                    hex(0x233b63)
+                } else {
+                    hex(0xe0e9fb)
+                }
             } else {
                 ink::clear()
             }

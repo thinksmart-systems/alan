@@ -332,16 +332,15 @@ fn mount_picker_overlay(store: Store) -> View {
 
 fn workbench_root(store: Store) -> View {
     let workspace = move || {
-        view()
-            .flex()
-            .flex_row()
+        row()
+            .gap(px(0.))
+            .items_stretch()
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
             .child(
-                view()
-                    .flex()
-                    .flex_col()
+                column()
+                    .gap(px(0.))
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
@@ -361,12 +360,12 @@ fn workbench_root(store: Store) -> View {
             ))
     };
 
-    view()
-        .flex()
-        .flex_col()
+    column()
+        .gap(px(0.))
         .flex_1()
         .bg(ink::window)
         .text_color(ink::text)
+        .font_smoothing(nsh_core::FontSmoothing::Antialiased)
         .on_layout(move |b: &Bounds<Points>| {
             let w = b.size.width.0;
             if w > 0.0 && (store.window_width.get_untracked() - w).abs() > 1.0 {
