@@ -44,7 +44,7 @@ pub(crate) fn message_row(message: Message, owner: Option<Store>) -> View {
                     .line_height(px(22.4))
                     .selectable(true),
             );
-            if let Some((code, output)) = message.output {
+            if let Some((_, code, output)) = message.output {
                 turn = turn
                     .child(view().mt(px(13.)).child(by("Shell", false)))
                     .child(

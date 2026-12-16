@@ -188,7 +188,7 @@ pub enum Role {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Message {
     pub command_id: Option<String>,
-    pub output: Option<(i32, String)>,
+    pub output: Option<(String, i32, String)>,
     pub role: Role,
     pub text: String,
 }
@@ -906,14 +906,14 @@ pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<St
                 "assistant" => Role::Assistant,
                 _ => return None,
             };
+            let submission = v["submission_id"].as_str();
             if matches!(role, Role::User | Role::Command)
-                && let Some(id) = v.get("submission_id").and_then(Value::as_str)
+                && let Some(id) = submission
             {
                 ids.push(id.to_owned());
             }
             Some(Message {
-                command_id: v["submission_id"]
-                    .as_str()
+                command_id: submission
                     .filter(|s| role == Role::Command && !s.is_empty())
                     .map(str::to_owned),
                 output: None,
@@ -922,9 +922,7 @@ pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<St
             })
         })
         .collect();
-    if messages.len() > limit {
-        messages.drain(..messages.len() - limit);
-    }
+    messages.drain(..messages.len().saturating_sub(limit));
     (messages, ids)
 }
 

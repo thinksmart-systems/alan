@@ -43,7 +43,7 @@ impl Session {
                     .as_i64()
                     .and_then(|n| i32::try_from(n).ok())
             {
-                outputs.push((index, format!("{base}/output"), code));
+                outputs.push((index, id.clone(), code));
             }
             out.push(ActionReceipt::from_files(
                 &id,
@@ -54,11 +54,13 @@ impl Session {
         }
         // A command's submission ID is its call ID. Never infer a pairing from
         // command text, action order or the current PID.
-        for (index, path, code) in &outputs {
+        for (index, id, code) in &outputs {
             if outputs.iter().filter(|(i, _, _)| i == index).count() != 1 {
                 continue;
             }
-            if let Ok(file) = self.read_preview(path).await
+            if let Ok(file) = self
+                .read_preview(&format!("{agent}/actions/{id}/output"))
+                .await
                 && !file.truncated
                 && let Ok(streams) = serde_json::from_str::<Value>(&file.content)
             {
@@ -72,7 +74,8 @@ impl Session {
                 } else {
                     "\n"
                 };
-                messages[*index].output = Some((*code, format!("{stdout}{join}{stderr}")));
+                messages[*index].output =
+                    Some((id.clone(), *code, format!("{stdout}{join}{stderr}")));
             }
         }
         out
@@ -125,6 +128,9 @@ mod tests {
             .actions("/agent", &mut Vec::new(), &mut messages)
             .await;
         assert_eq!(messages[0].output, None);
-        assert_eq!(messages[1].output, Some((2, "before\nfailed".into())));
+        assert_eq!(
+            messages[1].output,
+            Some(("a1".into(), 2, "before\nfailed".into()))
+        );
     }
 }

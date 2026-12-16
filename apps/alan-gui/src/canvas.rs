@@ -914,20 +914,12 @@ fn actions(store: Store) -> View {
             .focused()
             .map(|i| {
                 let scope = format!("{}|{}", i.key(), i.agent_path());
-                if i.snap.messages.last().is_some_and(|m| m.output.is_some())
-                    && i.snap.activity == Activity::Idle
-                {
-                    return Vec::new();
-                }
-                let n = i.snap.actions.len();
-                let raw = i.snap.actions[n.saturating_sub(16)..]
+                let snap = &i.snap;
+                let inline = snap.messages.iter().filter_map(|m| m.output.as_ref());
+                let raw = snap.actions[snap.actions.len().saturating_sub(16)..]
                     .iter()
-                    .filter(|action| {
-                        !i.snap
-                            .completed
-                            .iter()
-                            .any(|item| item.action_id == action.id)
-                    })
+                    .filter(|a| !inline.clone().any(|(id, _, _)| id == &a.id))
+                    .filter(|a| !snap.completed.iter().any(|item| item.action_id == a.id))
                     .cloned()
                     .collect();
                 group_actions(raw)
