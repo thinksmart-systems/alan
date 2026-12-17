@@ -6,7 +6,7 @@ Alan can complete bounded coding tasks, but historical qualification does not es
 
 ## What Changes
 
-- Verify Alan as the primary Agent without external clients. Score external
+- Verify Alan as the primary Agent without using external clients. Score external
   use of OS operations and delegation to Alan separately. Keep the standard
   terminal cohort and add native GUI and MCP regression evidence.
 - Compare an identified baseline with a distinct candidate using identical

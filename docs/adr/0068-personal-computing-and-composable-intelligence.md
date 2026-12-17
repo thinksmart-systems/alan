@@ -83,7 +83,8 @@ separately. Keep a single desktop and no permanent mode choice.
 
 0. Reconcile shipped contracts, capture a distinct baseline and begin bounded pilots.
 1. `align-alan-first-run-and-distribution` — verify clean install, first task,
-   model connection and project consent with no external agent installed.
+   model connection and project consent without relying on an external agent.
+   Existing clients may remain installed. Record which login path was exercised.
 2. Verify direct commands, waiting and result evidence on existing interfaces.
 3. `scope-agent-delegation-and-handoff` — prove revocation and queue behavior
    before exposing guidance, takeover and hand-back in the native desktop.

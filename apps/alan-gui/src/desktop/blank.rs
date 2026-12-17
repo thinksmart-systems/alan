@@ -588,9 +588,11 @@ pub(super) fn render(store: Store, id: Id) -> View {
                             },
                         ))
                         .child(view().flex_1())
-                        .child(model_tool(store, move || {
-                            draft().trim_start().starts_with('!')
-                        }))
+                        .child(model_tool(
+                            store,
+                            move || draft().trim_start().starts_with('!'),
+                            false,
+                        ))
                         .child(
                             send_control(
                                 move || starting || draft().trim().is_empty(),

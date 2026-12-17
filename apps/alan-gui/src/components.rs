@@ -600,8 +600,57 @@ pub fn project_tool(
         .child(body(name).min_w(px(0.)).truncate())
 }
 
-pub fn model_tool(store: crate::state::Store, command: impl Fn() -> bool + Copy + 'static) -> View {
-    let profile = move || store.default_profile().unwrap_or_else(|| "Connect".into());
+fn draft_model(roles: &[String]) -> Option<(String, Option<alan_agent_protocol::ReasoningEffort>)> {
+    let role = roles
+        .iter()
+        .find_map(|line| line.strip_prefix("default: accounts/"))?;
+    let (_, call) = role.split_once("/call/")?;
+    let (model, effort) = call
+        .split_once(" (effort=")
+        .map_or((call, None), |(name, raw)| {
+            (name, raw.strip_suffix(')').and_then(|e| e.parse().ok()))
+        });
+    Some((model.replace("%2F", "/").replace("%25", "%"), effort))
+}
+
+fn model_name(model: &str) -> String {
+    let slug = model.rsplit('/').next().unwrap_or_default();
+    if let Some(version) = slug.strip_prefix("gpt-") {
+        let (number, variant) = version.split_once('-').unwrap_or((version, ""));
+        let mut label = format!("GPT-{number}");
+        if let Some(first) = variant.chars().next() {
+            label.push(' ');
+            label.push(first.to_ascii_uppercase());
+            label.push_str(&variant[first.len_utf8()..]);
+        }
+        return label;
+    }
+    slug.to_owned()
+}
+
+pub fn model_tool(
+    store: crate::state::Store,
+    command: impl Fn() -> bool + Copy + 'static,
+    live: bool,
+) -> View {
+    let selection = computed(move || {
+        if live {
+            let i = store.focused()?;
+            if i.link != crate::state::Link::Live || !i.snap_current() {
+                return None;
+            }
+            let m = i.snap.next_model?;
+            Some((m.model, m.reasoning.effort))
+        } else {
+            store.routing.with(|r| draft_model(&r.as_ref()?.roles))
+        }
+    });
+    let label = move || match selection.get() {
+        Some((model, _)) if !model.is_empty() => model_name(&model),
+        _ if !live && store.default_profile().is_none() => "Connect".into(),
+        _ => "Model".into(),
+    };
+    let effort = move || selection.get().and_then(|(_, effort)| effort);
     row()
         .gap(px(0.))
         .child(when(command, || {
@@ -616,27 +665,24 @@ pub fn model_tool(store: crate::state::Store, command: impl Fn() -> bool + Copy 
             move || {
                 row()
                     .min_w(px(0.))
-                    .max_w(px(140.))
+                    .max_w(px(178.))
                     .gap(px(4.))
                     .h(px(30.))
                     .px(px(5.))
                     .hover(|s| s.bg(ink::hover()))
                     .cursor_pointer()
                     .tooltip(crate::desktop::hint(move || {
-                        format!("{} · Model settings", profile())
+                        format!("{} · Model settings", label())
                     }))
                     .on_press(move || store.open_settings_tab(crate::state::SettingsTab::Routing))
-                    .child(
-                        body(profile)
-                            .text_color(move || {
-                                if store.default_profile().is_none() {
-                                    ink::accent()
-                                } else {
-                                    ink::text()
-                                }
-                            })
-                            .truncate(),
-                    )
+                    .child(body(label).min_w(px(0.)).truncate())
+                    .child(when(
+                        move || effort().is_some(),
+                        move || {
+                            small(move || effort().map(|e| e.to_string()).unwrap_or_default())
+                                .text_color(ink::muted)
+                        },
+                    ))
                     .child(view().flex_shrink_0().child(glyph("M6 9l6 6 6-6")))
             },
         ))
@@ -895,4 +941,20 @@ mod tests {
             assert_eq!(ink::window(), light_win);
         });
     }
+}
+
+#[test]
+fn composer_identifies_the_default_model_without_inventing_pool_or_effort() {
+    let roles = [
+        "system1: accounts/other/call/unused".into(),
+        "default: accounts/private/call/openai%2Fgpt-6.3-astra (effort=high)".into(),
+    ];
+    let (model, effort) = draft_model(&roles).expect("configured model");
+    assert_eq!(model_name(&model), "GPT-6.3 Astra");
+    assert_eq!(effort, Some(alan_agent_protocol::ReasoningEffort::High));
+    assert_eq!(
+        draft_model(&["default: accounts/a/call/model-v1".into()]),
+        Some(("model-v1".into(), None))
+    );
+    assert_eq!(draft_model(&["default: pools/auto".into()]), None);
 }

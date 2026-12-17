@@ -1809,10 +1809,7 @@ fn composer(store: Store) -> View {
             if run_local_slash_command(store, &draft) {
                 return;
             }
-            let is_running = store
-                .focused()
-                .is_some_and(|i| i.snap.activity == Activity::Running);
-            store.submit(is_running);
+            store.submit(running());
         },
     );
 
@@ -2059,10 +2056,7 @@ fn composer(store: Store) -> View {
             .font_family(move || draft_font(&store.draft.get()))
             .text_size(move || px(if is_cmd() { ts::CODE } else { ts::READING }))
             .placeholder(move || {
-                if store
-                    .focused()
-                    .is_some_and(|i| i.snap.activity == Activity::Running)
-                {
+                if running() {
                     "Queue a message, or ⌘↩ to steer…"
                 } else {
                     "Ask Alan, or type / for actions…"
@@ -2198,7 +2192,7 @@ fn composer(store: Store) -> View {
                         .child(view().flex_1())
                         .child(when(
                             move || !running() || store.draft.with(|s| s.trim().is_empty()),
-                            move || model_tool(store, is_cmd),
+                            move || model_tool(store, is_cmd, true),
                         ))
                         .child(view().flex_shrink_0().child(each(
                             move || vec![(running(), store.draft.with(|s| !s.trim().is_empty()))],
