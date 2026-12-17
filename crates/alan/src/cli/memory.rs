@@ -12,8 +12,11 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use alan_agent_engine::{
-    DomainRecallScope, MemoryDomain, MemorySearchHit, list_existing_memory_domains,
-    redact_secret_tokens, resolve_domain_store_dir, search_memory_domains,
+    Config, DEFAULT_DREAM_BRIEF_TIME, DomainRecallScope, DreamBudget, MemoryDomain,
+    MemorySearchHit, PendingMorningBrief, consume_morning_brief_for_local_now,
+    discover_unconsolidated_rollouts, dismiss_morning_brief_for_local_today,
+    evaluate_morning_brief_for_local_now, list_existing_memory_domains, load_dream_state,
+    redact_secret_tokens, resolve_domain_store_dir, search_memory_domains, validate_brief_time,
 };
 use alan_os_host::SystemStorePaths;
 use anyhow::{Context, Result, bail, ensure};
@@ -98,6 +101,33 @@ pub enum MemoryAction {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Inspect or dismiss the timezone-aware daily morning alignment brief for a domain.
+    Brief {
+        /// Target Memory Domain (defaults to `default`).
+        #[arg(long, value_name = "DOMAIN")]
+        domain: Option<String>,
+        /// Override local brief time (`HH:MM` or `off`, defaults to `09:00`).
+        #[arg(long, value_name = "HH:MM|off")]
+        brief_time: Option<String>,
+        /// Mark today's morning brief as dismissed so it will not repeat today.
+        #[arg(long, default_value_t = false)]
+        dismiss: bool,
+        /// Emit structured JSON instead of plain text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Inspect offline memory dreaming status (troubleshooting escape hatch).
+    Dream {
+        /// Target Memory Domain (defaults to `default`).
+        #[arg(long, value_name = "DOMAIN")]
+        domain: Option<String>,
+        /// Preview eligible rollouts and pending inbox count without mutating memory.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Emit structured JSON instead of plain text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 /// Entry returned when listing files without `--query`.
@@ -152,14 +182,46 @@ pub struct MemoryRevertReport {
     pub pre_revert_snapshot: Option<MemoryRevisionEntry>,
 }
 
+/// Structured view returned by `alan memory brief --json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryBriefReport {
+    pub domain: String,
+    pub due: bool,
+    pub dismissed: bool,
+    pub brief_time: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_brief_local_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_commit_revisions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief: Option<PendingMorningBrief>,
+}
+
+/// Structured view returned by `alan memory dream --dry-run --json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryDreamInspectReport {
+    pub domain: String,
+    pub dry_run: bool,
+    pub should_trigger: bool,
+    pub unconsolidated_rollouts: usize,
+    pub pending_inbox_items: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_dream_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_commit_revisions: Vec<String>,
+}
+
 /// Execute `alan memory ...` against the current installation's System Store.
 pub async fn run(args: MemoryArgs) -> Result<()> {
     alan_os_host::installation::validate_current_invocation()?;
     let _installation_access = alan_os_host::installation::InstallationPaths::detect()?.access()?;
     let system = SystemStorePaths::detect()?;
     let stores_root = system.memory_stores()?;
+    let rollouts_dir = system.agent_runtime()?.rollouts;
     let stdin_content = read_piped_stdin_if_needed(&args.action)?;
-    let output = run_with_stores_root(&stores_root, args, stdin_content)?;
+    let output =
+        run_with_stores_and_rollouts(&stores_root, Some(&rollouts_dir), args, stdin_content)
+            .await?;
     print!("{output}");
     Ok(())
 }
@@ -209,6 +271,38 @@ pub fn run_with_stores_root(
             revision.as_deref(),
             json,
         ),
+        MemoryAction::Brief {
+            domain,
+            brief_time,
+            dismiss,
+            json,
+        } => run_brief(
+            stores_root,
+            domain.as_deref(),
+            brief_time.as_deref(),
+            dismiss,
+            json,
+        ),
+        MemoryAction::Dream { .. } => {
+            bail!("`alan memory dream` requires async execution via `run_with_stores_and_rollouts`")
+        }
+    }
+}
+
+/// Execute `MemoryArgs` against explicit `stores_root` and optional `rollouts_dir`.
+pub async fn run_with_stores_and_rollouts(
+    stores_root: &Path,
+    rollouts_dir: Option<&Path>,
+    args: MemoryArgs,
+    stdin_content: Option<String>,
+) -> Result<String> {
+    match args.action {
+        MemoryAction::Dream {
+            domain,
+            dry_run,
+            json,
+        } => run_dream_inspect(stores_root, rollouts_dir, domain.as_deref(), dry_run, json).await,
+        _ => run_with_stores_root(stores_root, args, stdin_content),
     }
 }
 
@@ -584,6 +678,228 @@ fn run_revert(
         report.restored_revision.revision_id,
         report.restored_revision.bytes
     ))
+}
+
+fn resolve_configured_brief_time() -> String {
+    Config::load()
+        .ok()
+        .map(|cfg| cfg.memory.brief_time)
+        .unwrap_or_else(|| DEFAULT_DREAM_BRIEF_TIME.to_string())
+}
+
+/// Evaluate and consume any due daily Morning Brief for interactive TUI startup.
+///
+/// Honors `memory.brief_time` from the loaded Alan configuration, stays completely silent on
+/// `--ephemeral` runs or when nothing substantive changed, and marks today's local date as
+/// presented so subsequent sessions on the same day do not repeat the brief.
+pub fn prepare_startup_morning_brief(
+    store: &SystemStorePaths,
+    domain: &MemoryDomain,
+    ephemeral: bool,
+) -> Option<Vec<String>> {
+    if ephemeral {
+        return None;
+    }
+    let stores_root = store.memory_stores().ok()?;
+    let brief_time = resolve_configured_brief_time();
+    prepare_startup_morning_brief_in(&stores_root, domain, &brief_time, ephemeral)
+}
+
+fn prepare_startup_morning_brief_in(
+    stores_root: &Path,
+    domain: &MemoryDomain,
+    brief_time: &str,
+    ephemeral: bool,
+) -> Option<Vec<String>> {
+    if ephemeral {
+        return None;
+    }
+    let domain_dir = resolve_domain_store_dir(stores_root, domain).ok()?;
+    if !domain_dir.exists() || ensure_domain_dir_is_real(&domain_dir).is_err() {
+        return None;
+    }
+    let brief = consume_morning_brief_for_local_now(&domain_dir, brief_time).ok()??;
+
+    let mut lines = vec![format!(
+        "Morning Brief [{}] · updated from {} recent session(s)",
+        domain.label(),
+        brief.rollouts_consolidated
+    )];
+    for item in brief.highlights.iter().take(5) {
+        lines.push(format!("· {item}"));
+    }
+    for conflict in &brief.conflicts {
+        lines.push(format!(
+            "! CONFLICT: {} ({})",
+            conflict.summary, conflict.target_path
+        ));
+    }
+    Some(lines)
+}
+
+fn run_brief(
+    stores_root: &Path,
+    domain_arg: Option<&str>,
+    brief_time_arg: Option<&str>,
+    dismiss: bool,
+    json: bool,
+) -> Result<String> {
+    let domain = parse_single_domain(domain_arg)?;
+    let domain_dir = resolve_domain_store_dir(stores_root, &domain)?;
+    let configured = resolve_configured_brief_time();
+    let brief_time = validate_brief_time(brief_time_arg.unwrap_or(&configured))?;
+
+    if !domain_dir.exists() {
+        let report = MemoryBriefReport {
+            domain: domain.label(),
+            due: false,
+            dismissed: false,
+            brief_time,
+            last_brief_local_date: None,
+            last_commit_revisions: Vec::new(),
+            brief: None,
+        };
+        return if json {
+            Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+        } else {
+            Ok(String::new())
+        };
+    }
+
+    ensure_domain_dir_is_real(&domain_dir)?;
+    let dismissed = if dismiss {
+        dismiss_morning_brief_for_local_today(&domain_dir)?
+    } else {
+        false
+    };
+    let state = load_dream_state(&domain_dir)?;
+    let due_brief = if dismiss {
+        None
+    } else {
+        evaluate_morning_brief_for_local_now(&domain_dir, &brief_time)?
+    };
+    let report = MemoryBriefReport {
+        domain: domain.label(),
+        due: due_brief.is_some(),
+        dismissed,
+        brief_time,
+        last_brief_local_date: state.last_brief_local_date,
+        last_commit_revisions: state.last_commit_revisions,
+        brief: due_brief,
+    };
+
+    if json {
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&report)?));
+    }
+    if dismiss {
+        return Ok(if dismissed {
+            format!("dismissed morning brief for [{}]\n", report.domain)
+        } else {
+            String::new()
+        });
+    }
+    let Some(brief) = report.brief else {
+        return Ok(String::new());
+    };
+    let mut out = format!("Morning Brief [{}]\n", report.domain);
+    if !brief.highlights.is_empty() {
+        out.push_str(&format!(
+            "Updated from {} recent session(s):\n",
+            brief.rollouts_consolidated
+        ));
+        for item in &brief.highlights {
+            out.push_str(&format!("  • {item}\n"));
+        }
+    }
+    if !brief.conflicts.is_empty() {
+        out.push_str("Needs a quick check:\n");
+        for conflict in &brief.conflicts {
+            out.push_str(&format!(
+                "  ! {} ({})\n",
+                conflict.summary, conflict.target_path
+            ));
+        }
+    }
+    Ok(out)
+}
+
+async fn run_dream_inspect(
+    stores_root: &Path,
+    rollouts_dir: Option<&Path>,
+    domain_arg: Option<&str>,
+    dry_run: bool,
+    json: bool,
+) -> Result<String> {
+    let domain = parse_single_domain(domain_arg)?;
+    let domain_dir = resolve_domain_store_dir(stores_root, &domain)?;
+    if domain_dir.exists() {
+        ensure_domain_dir_is_real(&domain_dir)?;
+    }
+    let state = load_dream_state(&domain_dir)?;
+    let budget = DreamBudget::default();
+    let since = Some(chrono::Utc::now() - chrono::Duration::days(14));
+    let unconsolidated = match rollouts_dir {
+        Some(dir) if dir.is_dir() => {
+            discover_unconsolidated_rollouts(dir, &state, since, budget.max_rollouts_per_pass)
+                .await?
+                .len()
+        }
+        _ => 0,
+    };
+    let pending_inbox = count_observed_inbox_files(&domain_dir);
+    let should_trigger =
+        state.should_trigger_dream(unconsolidated, pending_inbox, chrono::Utc::now());
+
+    let report = MemoryDreamInspectReport {
+        domain: domain.label(),
+        dry_run,
+        should_trigger,
+        unconsolidated_rollouts: unconsolidated,
+        pending_inbox_items: pending_inbox,
+        last_dream_at: state.last_dream_at,
+        last_commit_revisions: state.last_commit_revisions,
+    };
+
+    if json {
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&report)?));
+    }
+
+    let mode = if dry_run { "dry-run" } else { "status" };
+    Ok(format!(
+        "memory dream ({mode}) [{}]: unconsolidated_rollouts={} pending_inbox={} should_trigger={}\n",
+        report.domain,
+        report.unconsolidated_rollouts,
+        report.pending_inbox_items,
+        report.should_trigger
+    ))
+}
+
+fn count_observed_inbox_files(domain_dir: &Path) -> usize {
+    let inbox_dir = domain_dir.join("inbox");
+    if !inbox_dir.is_dir() {
+        return 0;
+    }
+    let mut stack = vec![inbox_dir];
+    let mut count = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file()
+                && path.extension().is_some_and(|e| e == "md")
+                && fs::read_to_string(&path)
+                    .map(|c| c.contains("status: observed"))
+                    .unwrap_or(false)
+            {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 #[cfg(test)]

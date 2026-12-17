@@ -19,6 +19,13 @@ pub struct MemoryConfig {
     pub enabled: bool,
     pub store_dir: Option<PathBuf>,
     pub strict_store: bool,
+    /// Local-timezone morning alignment brief time (`"HH:MM"`, default `"09:00"`, or `"off"`).
+    #[serde(default = "default_memory_brief_time")]
+    pub brief_time: String,
+}
+
+fn default_memory_brief_time() -> String {
+    crate::runtime::DEFAULT_DREAM_BRIEF_TIME.to_string()
 }
 
 impl Default for MemoryConfig {
@@ -27,6 +34,7 @@ impl Default for MemoryConfig {
             enabled: true,
             store_dir: None,
             strict_store: true,
+            brief_time: default_memory_brief_time(),
         }
     }
 }

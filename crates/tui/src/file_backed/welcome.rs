@@ -218,6 +218,31 @@ pub(crate) fn render_banner_lines(
     lines
 }
 
+/// Render sanitized startup Morning Brief lines as a standalone transcript cell so the brief
+/// appears regardless of whether the empty-session welcome header is shown or suppressed.
+pub(in crate::file_backed) fn render_morning_brief_lines(
+    items: &[String],
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (idx, raw) in items.iter().enumerate() {
+        let safe = super::model::safe(raw);
+        let trimmed = safe.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let style = if idx == 0 {
+            theme.accent_bold()
+        } else if trimmed.contains("CONFLICT:") {
+            theme.wait_style()
+        } else {
+            theme.muted_style()
+        };
+        lines.push(Line::styled(trimmed.to_string(), style));
+    }
+    lines
+}
+
 fn clamp_width(text: &str, max_width: usize) -> String {
     if text.width() <= max_width {
         return text.to_string();
@@ -290,5 +315,34 @@ mod tests {
         assert_eq!(narrow_lines.len(), 3);
         assert!(narrow_lines[2].to_string().width() <= 48);
         assert!(narrow_lines[2].to_string().contains("Update available:"));
+    }
+
+    #[test]
+    fn morning_brief_renders_independently_of_welcome_header_and_resumed_history() {
+        let mut app = FileBackedApp::new("/agent/root".into());
+        app.effective_model = Some("gpt-5.4".into());
+        app.transcript
+            .push(crate::history::HistoryCell::User("resumed prompt".into()));
+        app.morning_brief = vec![
+            "Morning Brief · updated from 3 recent session(s)\x1b".into(),
+            "· Updated release checklist".into(),
+            "! CONFLICT: Conflicting rollout path (topics/release.md)".into(),
+        ];
+
+        app.maybe_insert_welcome_header();
+        assert!(app.morning_brief.is_empty());
+        assert_eq!(app.transcript.len(), 2);
+        let crate::history::HistoryCell::Styled(lines) = &app.transcript[1] else {
+            panic!("expected standalone styled morning brief cell");
+        };
+        assert_eq!(lines.len(), 3);
+        assert!(!lines[0].to_string().contains('\x1b'));
+        assert!(lines[0].to_string().contains("Morning Brief"));
+        assert!(lines[1].to_string().contains("Updated release checklist"));
+        assert!(lines[2].to_string().contains("CONFLICT:"));
+
+        // Calling again is a no-op once inserted.
+        app.maybe_insert_welcome_header();
+        assert_eq!(app.transcript.len(), 2);
     }
 }

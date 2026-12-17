@@ -2,7 +2,7 @@
 //! validation, bounded batch selection, and opportunistic deferred job builder.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
@@ -194,7 +194,7 @@ where
         )
     })?;
 
-    let mut state = load_dream_state(memory_dir)?;
+    let (mut state, initial_state_digest) = load_dream_state_with_digest(memory_dir)?;
     // Use a rolling lookback window rather than `last_dream_at` so rollouts
     // deferred past `max_rollouts_per_pass` or writer-locked during an earlier
     // pass remain eligible until their IDs are recorded in `processed_rollout_ids`.
@@ -228,7 +228,7 @@ where
         });
     }
 
-    let existing_snapshot = render_existing_memory_snapshot(memory_dir);
+    let existing_snapshot = render_existing_memory_snapshot(memory_dir, initial_state_digest);
     let mut llm_calls = 0usize;
     let mut patches = Vec::new();
 
@@ -523,7 +523,6 @@ fn ensure_not_cancelled(cancel: &CancellationToken) -> Result<()> {
 
 const MAX_EXISTING_CONTEXT_CHARS: usize = 24_000;
 const REVISIONS_DIR: &str = ".revisions";
-const DREAM_LOCK_FILENAME: &str = ".dream.lock";
 
 #[derive(Debug, Clone)]
 struct PendingInboxItem {
@@ -562,15 +561,26 @@ struct StagedWrite {
     temp: NamedTempFile,
 }
 
-fn render_existing_memory_snapshot(memory_dir: &Path) -> MemorySnapshot {
+fn load_dream_state_with_digest(memory_dir: &Path) -> Result<(DreamState, Option<[u8; 32]>)> {
+    let path = dream_state_path(memory_dir);
+    if !path.exists() {
+        return Ok((DreamState::default(), None));
+    }
+    let bytes = fs::read(&path).with_context(|| format!("read dream state {}", path.display()))?;
+    let digest = sha256_bytes(&bytes);
+    let state: DreamState = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse dream state {}", path.display()))?;
+    Ok((state, Some(digest)))
+}
+
+fn render_existing_memory_snapshot(
+    memory_dir: &Path,
+    dream_state_digest: Option<[u8; 32]>,
+) -> MemorySnapshot {
     let mut parts = Vec::new();
     let mut complete_paths = BTreeSet::new();
     let mut file_digests = BTreeMap::new();
     let mut remaining = MAX_EXISTING_CONTEXT_CHARS;
-
-    let dream_state_digest = fs::read(dream_state_path(memory_dir))
-        .ok()
-        .map(|bytes| sha256_bytes(&bytes));
 
     let mut targets: Vec<(String, PathBuf)> = [
         MEMORY_USER_FILENAME,
@@ -643,7 +653,7 @@ fn commit_dream_transaction(
     highlights: Vec<String>,
     conflicts: Vec<DreamBriefConflict>,
 ) -> Result<(Vec<String>, Vec<String>, usize)> {
-    let _dream_lock = acquire_dream_commit_lock(memory_dir)?;
+    let _dream_lock = super::acquire_dream_store_lock(memory_dir, false)?;
 
     // Optimistic concurrency check: abort cleanly if `.dream-state.json` or any
     // target file was modified or created concurrently since snapshot time.
@@ -818,28 +828,6 @@ fn collect_pending_inbox_items(memory_dir: &Path) -> Vec<PendingInboxItem> {
         }
     }
     pending
-}
-
-fn acquire_dream_commit_lock(memory_dir: &Path) -> Result<File> {
-    let lock_path = memory_dir.join(DREAM_LOCK_FILENAME);
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| format!("open dream lock {}", lock_path.display()))?;
-    #[cfg(unix)]
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => {
-            bail!("another dreaming commit is already in progress")
-        }
-        Err(fs::TryLockError::Error(err)) => {
-            return Err(err).with_context(|| format!("lock {}", lock_path.display()));
-        }
-    }
-    Ok(file)
 }
 
 fn ensure_no_symlink_target(memory_dir: &Path, target_path: &Path) -> Result<()> {

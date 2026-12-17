@@ -153,6 +153,7 @@ mod tests {
                 enabled: false,
                 store_dir: Some(temp.path().to_path_buf()),
                 strict_store: true,
+                ..crate::config::MemoryConfig::default()
             },
             ..Config::default()
         };

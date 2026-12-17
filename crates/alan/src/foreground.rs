@@ -171,6 +171,10 @@ pub(super) async fn run_bare_in_foreground_instance(
             ephemeral,
         )?
     };
+    let active_memory_domain = config
+        .project_startup_context()
+        .and_then(|ctx| alan_agent_engine::MemoryDomain::project(&ctx.store.project_key).ok())
+        .unwrap_or(alan_agent_engine::MemoryDomain::Default);
     let host = match AlanOsHost::boot(config, paths.clone()).await {
         Ok(host) => host,
         Err(error) => {
@@ -252,6 +256,12 @@ pub(super) async fn run_bare_in_foreground_instance(
                     ));
                     config.update_notice =
                         cli::update::prepare_passive_tui_update_notice(&store, ephemeral);
+                    config.morning_brief = cli::memory::prepare_startup_morning_brief(
+                        &store,
+                        &active_memory_domain,
+                        ephemeral,
+                    )
+                    .unwrap_or_default();
                     config.login_control = Some(login::build_login_control_handler(paths.clone()));
                     config.issue_control = Some(issue_submit::build_issue_control_handler());
                     config.auto_setup_on_unconfigured =

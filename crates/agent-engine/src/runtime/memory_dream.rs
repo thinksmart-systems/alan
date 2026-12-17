@@ -7,11 +7,11 @@
 //! preserving `TOOL CALL` and `TOOL RESULT` ground truth.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -354,6 +354,126 @@ impl DreamState {
 /// Resolve the `.dream-state.json` path inside a Memory Store directory.
 pub fn dream_state_path(memory_dir: &Path) -> PathBuf {
     memory_dir.join(DREAM_STATE_FILENAME)
+}
+
+/// Validate a configured `memory.brief_time` value (`"HH:MM"` 24-hour clock or `"off"`).
+pub fn validate_brief_time(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return Ok("off".to_string());
+    }
+    let Some((hh, mm)) = trimmed.split_once(':') else {
+        anyhow::bail!("invalid memory.brief_time `{raw}`: expected `HH:MM` or `off`");
+    };
+    if hh.len() != 2 || mm.len() != 2 {
+        anyhow::bail!("invalid memory.brief_time `{raw}`: expected `HH:MM` or `off`");
+    }
+    let hour: u8 = hh
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid hour in memory.brief_time `{raw}`"))?;
+    let minute: u8 = mm
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid minute in memory.brief_time `{raw}`"))?;
+    if hour > 23 || minute > 59 {
+        anyhow::bail!("out-of-range memory.brief_time `{raw}`: expected 00:00..=23:59 or `off`");
+    }
+    Ok(format!("{hour:02}:{minute:02}"))
+}
+
+/// Evaluate whether a daily morning brief is due right now in the user's local timezone.
+///
+/// Returns `Ok(Some(brief))` only when `brief_time` is enabled, local wall-clock time has
+/// reached `brief_time`, today has not yet been briefed, and substantive updates or conflicts
+/// exist. Returns `Ok(None)` when Alan should stay silent.
+pub fn evaluate_morning_brief_for_local_now(
+    memory_dir: &Path,
+    brief_time: &str,
+) -> Result<Option<PendingMorningBrief>> {
+    let normalized = validate_brief_time(brief_time)?;
+    let state = load_dream_state(memory_dir)?;
+    let local_now = chrono::Local::now();
+    let local_date = local_now.format("%Y-%m-%d").to_string();
+    let local_hhmm = local_now.format("%H:%M").to_string();
+    if !state.brief_due_for_local_time(&local_date, &local_hhmm, &normalized) {
+        return Ok(None);
+    }
+    Ok(state.pending_brief)
+}
+
+/// Store-local lock file serializing `.dream-state.json` mutations (dream commits & brief dismissals).
+pub(crate) const DREAM_LOCK_FILENAME: &str = ".dream.lock";
+
+/// Acquire the store-local `.dream.lock` file lock.
+///
+/// When `blocking` is `false`, returns an error immediately if another writer holds the lock.
+/// When `blocking` is `true`, waits until the current lock holder releases it.
+pub(crate) fn acquire_dream_store_lock(memory_dir: &Path, blocking: bool) -> Result<File> {
+    fs::create_dir_all(memory_dir)
+        .with_context(|| format!("create memory directory {}", memory_dir.display()))?;
+    let lock_path = memory_dir.join(DREAM_LOCK_FILENAME);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open dream lock {}", lock_path.display()))?;
+    #[cfg(unix)]
+    if blocking {
+        file.lock()
+            .with_context(|| format!("lock {}", lock_path.display()))?;
+    } else {
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("another dreaming commit is already in progress")
+            }
+            Err(fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("lock {}", lock_path.display()));
+            }
+        }
+    }
+    Ok(file)
+}
+
+/// Evaluate whether a daily morning brief is due right now and atomically consume it under
+/// `.dream.lock` so concurrent dream commits or simultaneous startups cannot lose updates or
+/// display the same brief twice.
+pub fn consume_morning_brief_for_local_now(
+    memory_dir: &Path,
+    brief_time: &str,
+) -> Result<Option<PendingMorningBrief>> {
+    let normalized = validate_brief_time(brief_time)?;
+    let _dream_lock = acquire_dream_store_lock(memory_dir, true)?;
+    let mut state = load_dream_state(memory_dir)?;
+    let local_now = chrono::Local::now();
+    let local_date = local_now.format("%Y-%m-%d").to_string();
+    let local_hhmm = local_now.format("%H:%M").to_string();
+    if !state.brief_due_for_local_time(&local_date, &local_hhmm, &normalized) {
+        return Ok(None);
+    }
+    let brief = state.pending_brief.clone();
+    state.mark_brief_presented(local_date);
+    save_dream_state_atomic(memory_dir, &state)?;
+    Ok(brief)
+}
+
+/// Mark today's daily morning brief as presented or dismissed in `.dream-state.json`.
+///
+/// Serializes against concurrent dream commits via the store-local `.dream.lock` so neither
+/// committed rollout watermarks nor brief acknowledgments can be clobbered.
+/// Returns `Ok(true)` if a pending brief was cleared, or `Ok(false)` if none was pending.
+pub fn dismiss_morning_brief_for_local_today(memory_dir: &Path) -> Result<bool> {
+    let _dream_lock = acquire_dream_store_lock(memory_dir, true)?;
+    let mut state = load_dream_state(memory_dir)?;
+    let had_pending = state
+        .pending_brief
+        .as_ref()
+        .is_some_and(PendingMorningBrief::has_substantive_content);
+    let local_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    state.mark_brief_presented(local_date);
+    save_dream_state_atomic(memory_dir, &state)?;
+    Ok(had_pending)
 }
 
 /// Load `.dream-state.json` from `memory_dir`, returning [`DreamState::default`] when absent.
