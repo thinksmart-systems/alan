@@ -1,0 +1,78 @@
+id: rust-no-prod-unwrap-expect
+valid:
+  - |
+    fn parse(input: &str) -> Result<i32, std::num::ParseIntError> {
+        let value = input.parse::<i32>()?;
+        Ok(value)
+    }
+  - |
+    fn fallback(opt: Option<i32>) -> i32 {
+        opt.unwrap_or(0)
+    }
+  - |
+    fn fallback_else(opt: Option<i32>) -> i32 {
+        opt.unwrap_or_else(|| 42)
+    }
+  - |
+    // .unwrap() and .expect("boom") inside comments/strings are ignored
+    const MSG: &str = "never call .unwrap() or .expect(\"x\")";
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn parses_ok() {
+            let v = "42".parse::<i32>().unwrap();
+            let w = Some(v).expect("present");
+            assert_eq!(w, 42);
+        }
+    }
+  - |
+    #[test]
+    fn standalone_test() {
+        let _ = Some(1).unwrap();
+    }
+  - |
+    #[tokio::test]
+    async fn async_test() {
+        let _ = Ok::<_, &str>(1).expect("ok");
+    }
+  - |
+    #[test]
+    #[ignore]
+    fn ignored_test() {
+        let _ = Some(1).unwrap();
+    }
+  - |
+    #[cfg(test)]
+    #[allow(dead_code)]
+    mod test_helpers {
+        fn helper() -> i32 {
+            Some(1).expect("test helper")
+        }
+    }
+invalid:
+  - |
+    fn bad_unwrap(opt: Option<i32>) -> i32 {
+        opt.unwrap()
+    }
+  - |
+    fn bad_expect(res: Result<i32, &str>) -> i32 {
+        res.expect("must exist")
+    }
+  - |
+    fn chained(input: &str) -> i32 {
+        input.trim().parse::<i32>().unwrap()
+    }
+  - |
+    #[cfg(not(test))]
+    fn prod_only(opt: Option<i32>) -> i32 {
+        opt.unwrap()
+    }
+  - |
+    #[test]
+    fn a_test() {
+        let _ = Some(1).unwrap();
+    }
+    fn prod_after_test(opt: Option<i32>) -> i32 {
+        opt.unwrap()
+    }

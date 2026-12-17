@@ -1,0 +1,82 @@
+id: rust-no-println-in-lib
+snapshots:
+  "#[cfg(not(test))]\npub fn prod_only_print() {\n    println!(\"must be flagged\");\n}\n":
+    labels:
+    - source: println!("must be flagged")
+      style: primary
+      start: 49
+      end: 76
+    - source: println
+      style: secondary
+      start: 49
+      end: 56
+  "#[test]\nfn a_test() {\n    println!(\"allowed\");\n}\npub fn prod_after_test() {\n    println!(\"must be flagged\");\n}\n":
+    labels:
+    - source: println!("must be flagged")
+      style: primary
+      start: 80
+      end: 107
+    - source: println
+      style: secondary
+      start: 80
+      end: 87
+  "pub fn empty_line() {\n    println!();\n}\n":
+    labels:
+    - source: println!()
+      style: primary
+      start: 26
+      end: 36
+    - source: println
+      style: secondary
+      start: 26
+      end: 33
+  "pub fn log_error(err: &str) {\n    eprintln!(\"error: {err}\");\n}\n":
+    labels:
+    - source: "eprintln!(\"error: {err}\")"
+      style: primary
+      start: 34
+      end: 59
+    - source: eprintln
+      style: secondary
+      start: 34
+      end: 42
+  "pub fn log_status(msg: &str) {\n    println!(\"status: {msg}\");\n}\n":
+    labels:
+    - source: "println!(\"status: {msg}\")"
+      style: primary
+      start: 35
+      end: 60
+    - source: println
+      style: secondary
+      start: 35
+      end: 42
+  "pub fn qualified_eprint(err: &str) {\n    std::eprintln!(\"error: {err}\");\n}\n":
+    labels:
+    - source: "std::eprintln!(\"error: {err}\")"
+      style: primary
+      start: 41
+      end: 71
+    - source: std::eprintln
+      style: secondary
+      start: 41
+      end: 54
+  "pub fn qualified_print(msg: &str) {\n    std::println!(\"status: {msg}\");\n}\n":
+    labels:
+    - source: "std::println!(\"status: {msg}\")"
+      style: primary
+      start: 40
+      end: 70
+    - source: std::println
+      style: secondary
+      start: 40
+      end: 52
+  "pub fn root_qualified_print() {\n    ::std::println!(\"root\");\n}\n":
+    labels:
+    - source: "::std::println!(\"root\")"
+      style: primary
+      start: 36
+      end: 59
+    - source: "::std::println"
+      style: secondary
+      start: 36
+      end: 50

@@ -59,7 +59,7 @@ deny:
     cargo deny check
     cargo deny --manifest-path apps/alan-gui/Cargo.toml check
 
-# Run Quint formal specification typecheck and bounded invariant simulation
+# Run Quint formal specification typecheck, trace tests, and bounded invariant simulation
 formal-check:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -69,10 +69,29 @@ formal-check:
     fi
     quint typecheck formal/mountfs_lifecycle.qnt
     quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/mountfs_lifecycle.qnt
+    quint typecheck formal/agent_transition.qnt
+    quint test formal/agent_transition.qnt
+    quint run --backend=typescript --invariant=safetyInv --max-samples=1000 --max-steps=50 formal/agent_transition.qnt
 
 # Symbolically check reachable lifecycle states through four transitions (Java 21).
 formal-verify:
     quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/mountfs_lifecycle.qnt
+    quint verify --backend=apalache --apalache-version=0.62.4 --invariant=safetyInv --max-steps=4 formal/agent_transition.qnt
+
+# Run structural Rust AST checks via ast-grep
+ast-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v ast-grep >/dev/null 2>&1; then
+        AST_GREP=ast-grep
+    elif command -v sg >/dev/null 2>&1; then
+        AST_GREP=sg
+    else
+        printf 'error: ast-grep is not installed (install via: brew install ast-grep or cargo install ast-grep)\n' >&2
+        exit 1
+    fi
+    "$AST_GREP" test -c ast-grep/sgconfig.yml
+    "$AST_GREP" scan -c ast-grep/sgconfig.yml crates apps/alan-gui/src
 
 # Check standalone fuzz targets compile
 fuzz-check:
