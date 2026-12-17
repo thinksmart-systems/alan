@@ -943,9 +943,9 @@ fn actions(store: Store) -> View {
                             }
                         )
                     };
-                    let items_for_list = g.items.clone();
+                    let items_for_list = g.items;
                     let check_gid = gid.clone();
-                    let check_gid_arrow = gid.clone();
+                    let check_gid_arrow = gid;
                     let is_open = move || {
                         expanded_group.get().as_deref() == Some(check_gid.as_str())
                             || (!is_ro && store.actions_open.get())
@@ -1294,7 +1294,7 @@ fn handoff_receipt(store: Store) -> View {
             }
 
             if !commands.is_empty() {
-                let cmd_list = commands.clone();
+                let cmd_list = commands;
                 receipt = receipt.child(when(
                     move || commands_open.get(),
                     move || {
@@ -1321,8 +1321,8 @@ fn handoff_receipt(store: Store) -> View {
                 },
             ));
             if can_rollback {
-                let boot = source_key.clone();
-                let agent = agent_path.clone();
+                let boot = source_key;
+                let agent = agent_path;
                 actions_row = actions_row.child(button_sized(
                     "Rewind context",
                     Tone::Quiet,
@@ -1856,8 +1856,6 @@ fn composer(store: Store) -> View {
         None::<(String, Option<PathBuf>, Vec<String>, Vec<(PathBuf, bool)>)>,
     ));
     {
-        let mention_scan_gen = mention_scan_gen.clone();
-        let last_mention_key = last_mention_key.clone();
         effect(move || {
             let draft = store.draft.get();
             let dismissed = mention_dismissed_for.with(|d| d.as_deref() == Some(draft.as_str()));
@@ -1993,9 +1991,6 @@ fn composer(store: Store) -> View {
     };
 
     let run_controls = {
-        let submit_parts = submit_parts.clone();
-        let steer_parts = steer_parts.clone();
-        let interrupt_parts = interrupt_parts.clone();
         move |(is_running, has_text): (bool, bool)| {
             let bound = |parts: &Option<ButtonParts>, control: View, fallback: fn(Store)| {
                 if let Some(p) = parts {

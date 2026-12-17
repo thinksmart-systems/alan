@@ -43,4 +43,6 @@ jobs:
         uses: taiki-e/install-action@cargo-deny
 
       - name: Run cargo deny
-        run: cargo deny check
+        run: |
+          cargo deny check
+          cargo deny --manifest-path apps/alan-gui/Cargo.toml check

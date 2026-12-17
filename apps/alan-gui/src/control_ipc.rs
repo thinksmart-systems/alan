@@ -262,6 +262,11 @@ pub fn start_control_servers_with_agent(_store: Store, registry: Option<AgentReg
 
     match start_control_servers_for_paths(&paths, registry, tx) {
         Ok(handle) => {
+            tracing::info!(
+                control_socket = %paths.control_socket.display(),
+                viewport_socket = %paths.viewport_socket.display(),
+                "alan-gui control IPC listening"
+            );
             register_app_json_exit_cleanup(&paths.app_json, std::process::id());
             let lock = ACTIVE_CONTROL_SERVERS.get_or_init(|| Mutex::new(None));
             if let Ok(mut guard) = lock.lock() {
@@ -269,7 +274,7 @@ pub fn start_control_servers_with_agent(_store: Store, registry: Option<AgentReg
             }
             register_signal_exit_cleanup();
         }
-        Err(err) => eprintln!("alan-gui control IPC disabled: {err:#}"),
+        Err(err) => tracing::warn!(error = %format!("{err:#}"), "alan-gui control IPC disabled"),
     }
 }
 
@@ -282,6 +287,7 @@ pub fn shutdown_control_servers() {
         && let Ok(mut guard) = lock.lock()
         && let Some(mut handle) = guard.take()
     {
+        tracing::info!("shutting down alan-gui control IPC servers");
         handle.shutdown();
     }
 }
@@ -352,6 +358,13 @@ pub(crate) fn dispatch_for_channel(
     channel: ControlChannel,
     req: &IpcRequest,
 ) -> IpcResponse {
+    let _span = tracing::debug_span!(
+        "control_ipc.dispatch",
+        channel = ?channel,
+        method = %req.method,
+        id = ?req.id
+    )
+    .entered();
     match channel {
         ControlChannel::Control => dispatch_external_ipc_request(registry, req),
         ControlChannel::Viewport => dispatch_viewport_ipc_request(registry, req),

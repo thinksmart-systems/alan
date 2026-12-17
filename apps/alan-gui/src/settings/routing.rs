@@ -204,7 +204,7 @@ fn editorial_list(
 ) -> View {
     let rows_rc = std::rc::Rc::new(rows);
     let r_empty = rows_rc.clone();
-    let r_each = rows_rc.clone();
+    let r_each = rows_rc;
     column()
         .gap(px(0.0))
         .child(section_head(title, Some(cli_hint)))

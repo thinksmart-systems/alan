@@ -643,13 +643,7 @@ fn yield_confirm_token_rejects_stale_or_missing_request_identity() {
             &IpcRequest::new(
                 "yc-1",
                 "act",
-                json!({
-                    "steps": [{
-                        "ref": ids::YIELD_APPROVE,
-                        "action": "press",
-                        "args": [r1_target.clone()]
-                    }]
-                }),
+                json!({ "steps": [{ "ref": ids::YIELD_APPROVE, "action": "press", "args": [r1_target] }] }),
             ),
         );
         let token_r1 = challenge.result.unwrap()["results"][0]["confirmToken"]
@@ -699,7 +693,7 @@ fn yield_confirm_token_rejects_stale_or_missing_request_identity() {
                 &IpcRequest::new(
                     "ym-1",
                     "act",
-                    json!({ "steps": [{ "ref": id, "action": action, "args": args.clone() }] }),
+                    json!({ "steps": [{ "ref": id, "action": action, "args": args }] }),
                 ),
             );
             let tok = chal.result.unwrap()["results"][0]["confirmToken"]
@@ -861,7 +855,7 @@ fn confirm_after(
         &IpcRequest::new(
             "conf-chal",
             "act",
-            json!({ "steps": [{ "ref": id, "action": action, "args": args.clone() }] }),
+            json!({ "steps": [{ "ref": id, "action": action, "args": args }] }),
         ),
     );
     let tok = challenge.result.unwrap()["results"][0]["confirmToken"]
@@ -961,7 +955,7 @@ fn composer_confirm_token_binds_prompt_destination_and_mounts() {
                     "steps": [{
                         "ref": ids::COMPOSER_SUBMIT,
                         "action": "press",
-                        "args": [confirmed_payload.clone()]
+                        "args": [confirmed_payload]
                     }]
                 }),
             ),

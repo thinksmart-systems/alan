@@ -369,7 +369,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "explicit loop state")]
 async fn follow(
     key: &str,
     session: &Session,
@@ -461,7 +461,7 @@ async fn rollback_hint(session: &Session, agent: &str, cursor: &mut Option<u64>)
         .then_some(end)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "explicit loop state")]
 async fn refresh_loop(
     key: &str,
     session: &Session,

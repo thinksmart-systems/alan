@@ -3,8 +3,21 @@
 //! `alan-gui --probe [runtime-dir]` prints one read-only projection without a
 //! window, for verifying the aP path against a live terminal instance.
 
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("alan_gui=info,warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(true)
+        .try_init();
+}
+
 fn probe(dir: Option<String>) -> std::process::ExitCode {
     use alan_gui::{client, discovery};
+    let _span = tracing::debug_span!("alan_gui.probe", dir = ?dir).entered();
     let candidates = match dir {
         Some(dir) => match discovery::inspect_live(std::path::Path::new(&dir)) {
             Ok(c) => vec![c],
@@ -60,6 +73,8 @@ fn probe(dir: Option<String>) -> std::process::ExitCode {
 fn main() -> std::process::ExitCode {
     use nsh_platform_macos as platform;
 
+    init_tracing();
+
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -101,6 +116,8 @@ fn main() -> std::process::ExitCode {
             _ => {}
         }
     }
+    let background = std::env::var("ALAN_GUI_BACKGROUND").as_deref() == Ok("1");
+    tracing::info!(app_id = alan_gui::APP_ID, background, "launching alan-gui");
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<alan_gui::App>().app_id(alan_gui::APP_ID)),
         platform::AppOptions {
@@ -108,7 +125,7 @@ fn main() -> std::process::ExitCode {
             app_id: alan_gui::APP_ID.to_owned(),
             size: (1280, 820),
             keep_alive_on_close: true,
-            background: std::env::var("ALAN_GUI_BACKGROUND").as_deref() == Ok("1"),
+            background,
             ..Default::default()
         },
     )
@@ -116,6 +133,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_os = "macos"))]
 fn main() -> std::process::ExitCode {
+    init_tracing();
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("--probe") {
         return probe(args.next());

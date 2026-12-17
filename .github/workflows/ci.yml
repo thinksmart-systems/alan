@@ -178,7 +178,12 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
         with:
-          components: clippy
+          components: clippy, rustfmt
+
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -188,8 +193,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: apps/alan-gui
 
-      - name: Clippy and test apps/alan-gui
+      - name: Format, boundary, unused deps, clippy and test apps/alan-gui
         run: |
+          cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all -- --check
+          cargo machete apps/alan-gui
+          ./scripts/check-rust-architecture.sh --gui-only
           cargo clippy --manifest-path apps/alan-gui/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path apps/alan-gui/Cargo.toml --locked
 
@@ -424,7 +432,7 @@ jobs:
   required-quality:
     name: Repository Quality Gate
     if: always()
-    needs: [changes, quality, build]
+    needs: [changes, quality, test, alan-gui-macos, formal-check, openspec, build]
     runs-on: ubuntu-slim
     steps:
       - name: Require verification and the applicable release builds
@@ -432,9 +440,13 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           jq -e '
+            def gate(active; job):
+              if active then job.result == "success" else job.result == "skipped" end;
             .changes.result == "success" and
-            ((.changes.outputs.rust == "true" and .quality.result == "success" and .build.result == "success") or
-             (.changes.outputs.rust == "false" and .build.result == "skipped" and
-              ((.changes.outputs.gui == "true" and .quality.result == "success") or
-               (.changes.outputs.gui == "false" and .quality.result == "skipped"))))
+            gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true"; .quality) and
+            .test.result == "success" and
+            gate(.changes.outputs.gui == "true"; ."alan-gui-macos") and
+            gate(.changes.outputs.formal == "true"; ."formal-check") and
+            gate(.changes.outputs.openspec == "true" or .changes.outputs.rust == "true"; .openspec) and
+            gate(.changes.outputs.rust == "true"; .build)
           ' <<< "$RESULTS"

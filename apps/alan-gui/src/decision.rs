@@ -40,7 +40,7 @@ pub(crate) fn render(store: Store, attention: Attention) -> View {
     let reason = request.reason.clone();
     let capability = request.capability.clone();
     let source = attention.source.clone();
-    let raw_kind = request.raw_kind.clone();
+    let raw_kind = request.raw_kind;
     let details = when(
         move || store.details_open.get().as_deref() == Some(details_id.as_str()),
         move || {

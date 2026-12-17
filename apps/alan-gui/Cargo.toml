@@ -25,11 +25,16 @@ nsh-ui-sdk = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", tag = "v
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.52", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos = { version = "=0.10.0", default-features = false }
 
 [lints.clippy]
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
+redundant_clone = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"

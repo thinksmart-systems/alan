@@ -901,7 +901,6 @@ pub fn render_mount_picker(store: Store) -> View {
     let scan_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let selected_idx = signal(0usize);
     {
-        let scan_gen = scan_gen.clone();
         effect(move || {
             let query = store.mount_picker_query.get();
             selected_idx.set(0);
