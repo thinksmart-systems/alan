@@ -265,7 +265,7 @@ pub(crate) fn register_canvas_controls(store: Store) {
 }
 
 pub fn render(store: Store) -> View {
-    let has_target = move || store.focused().is_some() || store.focused_project().is_some();
+    let has_target = move || store.has_focused() || store.focused_project().is_some();
     let show_dock = move || has_target() && store.stage_tab.get() == StageTab::Conversation;
 
     view()
@@ -314,12 +314,12 @@ fn user_messages(i: &Instance) -> usize {
 }
 
 /// A live session nobody has talked to yet: boot-time actions do not count.
-fn is_empty_live_session(i: &Instance) -> bool {
+fn is_empty_live_session(i: &Instance, has_live: bool) -> bool {
     i.link == Link::Live
         && i.snap.activity != Activity::Running
         && user_messages(i) == 0
         && !i.snap.messages.iter().any(|m| m.role == Role::Assistant)
-        && i.live.is_empty()
+        && !has_live
         && i.writes.is_empty()
         && i.snap.requests.is_empty()
 }
@@ -331,11 +331,12 @@ fn stage_conversation(store: Store) -> View {
         None::<(String, usize, usize, usize)>,
     ));
     effect(move || {
-        let cur = store.focused().map(|i| {
+        let live_len = store.focused_live_len();
+        let cur = store.with_focused(|i| {
             (
                 i.key().to_string(),
                 i.snap.messages.len(),
-                i.live.len(),
+                live_len,
                 i.snap.actions.len(),
             )
         });
@@ -358,9 +359,14 @@ fn stage_conversation(store: Store) -> View {
         }
     });
 
-    let has_focus = move || store.focused().is_some();
+    let has_focus = move || store.has_focused();
     let has_project = move || store.focused_project().is_some();
-    let is_empty = move || store.focused().is_some_and(|i| is_empty_live_session(&i));
+    let is_empty = computed(move || {
+        let has_live = store.focused_has_live();
+        store
+            .with_focused(|i| is_empty_live_session(i, has_live))
+            .unwrap_or(false)
+    });
 
     view().flex().flex_col().flex_1().min_h(px(0.0)).child(
         scroll()
@@ -385,9 +391,12 @@ fn stage_conversation(store: Store) -> View {
                             .gap(px(0.))
                             .child(lost_banner(store))
                             .child(notice_banner(store))
-                            .child(when(is_empty, crate::desktop::empty_conversation))
                             .child(when(
-                                move || !is_empty(),
+                                move || is_empty.get(),
+                                crate::desktop::empty_conversation,
+                            ))
+                            .child(when(
+                                move || !is_empty.get(),
                                 move || {
                                     column()
                                         .gap(px(0.))
@@ -567,10 +576,9 @@ fn project_launchpad(store: Store) -> View {
 
 /// Live child Agent Processes, one row each; click to focus.
 fn process_receipts(store: Store) -> View {
-    let children = move || {
+    let children = computed(move || {
         store
-            .focused()
-            .map(|i| {
+            .with_focused(|i| {
                 let fk = i.key().to_string();
                 let active_agent = i.agent_path();
                 i.snap
@@ -585,15 +593,15 @@ fn process_receipts(store: Store) -> View {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
-    };
+    });
     view().child(when(
-        move || !children().is_empty(),
+        move || !children.with(Vec::is_empty),
         move || {
             column()
                 .gap(px(8.0))
                 .child(section("Subagents"))
                 .child(card().overflow_hidden().child(each(
-                    children,
+                    move || children.get(),
                     |(fk, cur, p)| {
                         (
                             fk.clone(),
@@ -655,16 +663,24 @@ fn process_receipts(store: Store) -> View {
 
 fn lost_banner(store: Store) -> View {
     view().child(when(
-        move || matches!(store.focused().map(|i| i.link), Some(Link::Lost(_))),
+        move || {
+            store
+                .with_focused(|i| matches!(i.link, Link::Lost(_)))
+                .unwrap_or(false)
+        },
         move || {
             card()
                 .flex_row()
                 .items_center()
                 .gap(px(12.0))
                 .p(px(12.0))
-                .child(body(move || match store.focused().map(|i| i.link) {
-                    Some(Link::Lost(reason)) => format!("Disconnected — {reason}"),
-                    _ => String::new(),
+                .child(body(move || {
+                    store
+                        .with_focused(|i| match &i.link {
+                            Link::Lost(reason) => format!("Disconnected — {reason}"),
+                            _ => String::new(),
+                        })
+                        .unwrap_or_default()
                 }))
                 .child(view().flex_1())
                 .child(button("Reattach", Tone::Plain, move || {
@@ -677,8 +693,8 @@ fn lost_banner(store: Store) -> View {
 }
 
 fn notice_banner(store: Store) -> View {
-    let notice = move || store.focused().and_then(|i| i.snap.notice);
-    let is_error = move || notice().is_some_and(|n| n.is_error);
+    let notice = computed(move || store.with_focused(|i| i.snap.notice.clone()).flatten());
+    let is_error = move || notice.with(|n| n.as_ref().is_some_and(|n| n.is_error));
     let accent = move || {
         if is_error() {
             ink::danger()
@@ -687,7 +703,7 @@ fn notice_banner(store: Store) -> View {
         }
     };
     view().child(when(
-        move || notice().is_some(),
+        move || notice.with(Option::is_some),
         move || {
             card()
                 .border_color(accent)
@@ -701,27 +717,33 @@ fn notice_banner(store: Store) -> View {
                 .gap(px(4.0))
                 .p(px(12.0))
                 .child(
-                    section(move || notice().map(|n| n.kind).unwrap_or_default())
-                        .text_color(accent),
+                    section(move || {
+                        notice.with(|n| n.as_ref().map(|n| n.kind).unwrap_or_default())
+                    })
+                    .text_color(accent),
                 )
                 .child(body(move || {
-                    notice().map(|n| n.message).unwrap_or_default()
+                    notice.with(|n| n.as_ref().map(|n| n.message.clone()).unwrap_or_default())
                 }))
         },
     ))
 }
 
 fn plan(store: Store) -> View {
-    let steps = move || store.focused().map(|i| i.snap.plan).unwrap_or_default();
+    let steps = computed(move || {
+        store
+            .with_focused(|i| i.snap.plan.clone())
+            .unwrap_or_default()
+    });
     view().child(when(
-        move || !steps().is_empty(),
+        move || !steps.with(Vec::is_empty),
         move || {
             card()
                 .p(px(16.0))
                 .gap(px(6.0))
                 .child(section("Plan"))
                 .child(each(
-                    steps,
+                    move || steps.get(),
                     |s: &PlanStep| s.content.clone(),
                     |step, _| {
                         body(move || {
@@ -735,24 +757,22 @@ fn plan(store: Store) -> View {
 }
 
 fn transcript(store: Store) -> View {
-    let messages = move || {
+    let messages = computed(move || {
         store
-            .focused()
-            .map(|i| {
+            .with_focused(|i| {
                 let scope = format!("{}|{}", i.key(), i.snap.agent);
                 i.snap
                     .messages
-                    .into_iter()
+                    .iter()
                     .enumerate()
-                    .map(|(idx, m)| (scope.clone(), idx, m))
+                    .map(|(idx, m)| (scope.clone(), idx, m.clone()))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
-    };
-    let pending_messages = move || {
+    });
+    let pending_messages = computed(move || {
         store
-            .focused()
-            .map(|i| {
+            .with_focused(|i| {
                 i.writes
                     .iter()
                     .filter(|w| {
@@ -765,25 +785,26 @@ fn transcript(store: Store) -> View {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
-    };
+    });
     column()
         .gap(px(18.0))
         .px(px(17.))
         .child(when(
             move || {
-                messages().is_empty()
-                    && pending_messages().is_empty()
-                    && store.focused().is_some_and(|i| i.live.is_empty())
+                messages.with(Vec::is_empty)
+                    && pending_messages.with(Vec::is_empty)
+                    && store.has_focused()
+                    && !store.focused_has_live()
             },
             || small("No messages yet."),
         ))
         .child(each(
-            messages,
+            move || messages.get(),
             |(scope, idx, m): &(String, usize, Message)| (scope.clone(), *idx, content_hash(m)),
             move |m, _| message_row(m.get().2, Some(store)),
         ))
         .child(each(
-            pending_messages,
+            move || pending_messages.get(),
             |(id, _): &(String, String)| id.clone(),
             |item, _| {
                 let (_, preview_text) = item.get();
@@ -807,11 +828,11 @@ fn transcript(store: Store) -> View {
             },
         ))
         .child(when(
-            move || store.focused().is_some_and(|i| !i.live.is_empty()),
+            move || store.focused_has_live(),
             move || {
                 text_view()
                     .markdown(move || {
-                        let live = store.focused().map(|i| i.live).unwrap_or_default();
+                        let live = store.focused_live();
                         Some(SharedString::from(format!("{live} ▍")))
                     })
                     .text_size(px(ts::READING))
@@ -891,10 +912,9 @@ fn group_actions(actions: Vec<ActionReceipt>) -> Vec<ActionGroup> {
 /// Adjacent read-only tool actions collapse into concise `Action Summary` disclosures.
 fn actions(store: Store) -> View {
     let expanded_group = signal::<Option<String>>(None);
-    let groups = move || {
+    let groups = computed(move || {
         store
-            .focused()
-            .map(|i| {
+            .with_focused(|i| {
                 let scope = format!("{}|{}", i.key(), i.agent_path());
                 let snap = &i.snap;
                 let inline = snap.messages.iter().filter_map(|m| m.output.as_ref());
@@ -910,14 +930,15 @@ fn actions(store: Store) -> View {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
-    };
+    });
 
     view().child(when(
-        move || !groups().is_empty(),
+        move || !groups.with(Vec::is_empty),
         move || {
-            column()
-                .gap(px(6.0))
-                .child(each(groups, action_group_key, move |item, _| {
+            column().gap(px(6.0)).child(each(
+                move || groups.get(),
+                action_group_key,
+                move |item, _| {
                     let (scope, g) = item.get();
                     let gid = format!("{scope}|{}", g.id);
                     let toggle_gid = gid.clone();
@@ -996,7 +1017,8 @@ fn actions(store: Store) -> View {
                                 .child(tactile::stagger_content(inner, 60.0, 120.0));
                             tactile::reveal(box_view, 0.0, -6.0, None, tactile::EXPAND_MS, true)
                         }))
-                }))
+                },
+            ))
         },
     ))
 }
@@ -1117,12 +1139,12 @@ struct HandoffReceiptData {
     can_rollback: bool,
 }
 
-fn build_handoff_receipt(i: &Instance) -> Option<HandoffReceiptData> {
+fn build_handoff_receipt(i: &Instance, has_live: bool) -> Option<HandoffReceiptData> {
     if i.link != Link::Live
         || !i.snap_current()
         || i.snap.child_issue.is_some()
         || !matches!(i.snap.activity, Activity::Idle | Activity::Paused)
-        || !i.live.is_empty()
+        || has_live
         || user_messages(i) == 0
         || !has_completed_work(i)
     {
@@ -1179,10 +1201,10 @@ fn handoff_receipt_key(data: &HandoffReceiptData) -> (String, String, u64) {
 fn handoff_receipt(store: Store) -> View {
     view().child(each(
         move || {
+            let has_live = store.focused_has_live();
             store
-                .focused()
-                .as_ref()
-                .and_then(build_handoff_receipt)
+                .with_focused(|i| build_handoff_receipt(i, has_live))
+                .flatten()
                 .into_iter()
                 .collect::<Vec<_>>()
         },
@@ -1361,13 +1383,13 @@ fn handoff_receipt(store: Store) -> View {
 }
 
 fn focused_attention(store: Store) -> Vec<Attention> {
-    let Some(i) = store.focused() else {
+    let Some((key, agent)) = store.with_focused(|i| (i.key().to_string(), i.agent_path())) else {
         return Vec::new();
     };
     store
         .attention()
         .into_iter()
-        .filter(|a| a.key == i.key() && a.agent == i.agent_path())
+        .filter(|a| a.key == key && a.agent == agent)
         .collect()
 }
 
@@ -1727,8 +1749,7 @@ fn composer(store: Store) -> View {
     let last_target_key = signal::<Option<String>>(None);
     effect(move || {
         let cur_key = store
-            .focused()
-            .map(|i| i.key().to_string())
+            .with_focused(|i| i.key().to_string())
             .or_else(|| store.focused_project().map(|p| p.project_key));
         let changed = last_target_key.with_untracked(|prev| *prev != cur_key);
         if changed {
@@ -1739,11 +1760,11 @@ fn composer(store: Store) -> View {
         }
     });
 
-    let running = move || {
+    let running = computed(move || {
         store
-            .focused()
-            .is_some_and(|i| i.snap.activity == Activity::Running)
-    };
+            .with_focused(|i| i.snap.activity == Activity::Running)
+            .unwrap_or(false)
+    });
     let is_cmd = move || store.draft.get().trim_start().starts_with('!');
 
     on_key_with(
@@ -1761,7 +1782,10 @@ fn composer(store: Store) -> View {
             if run_local_slash_command(store, &draft) {
                 return;
             }
-            store.submit(running());
+            let is_running = store
+                .with_focused_untracked(|i| i.snap.activity == Activity::Running)
+                .unwrap_or(false);
+            store.submit(is_running);
         },
     );
 
@@ -1866,8 +1890,8 @@ fn composer(store: Store) -> View {
                 return;
             };
             let root = store
-                .focused()
-                .and_then(|i| i.project_dir)
+                .with_focused(|i| i.project_dir.clone())
+                .flatten()
                 .or_else(|| store.focused_project().map(|p| p.canonical_root_path));
             let streams = store
                 .focused_project()
@@ -1971,7 +1995,7 @@ fn composer(store: Store) -> View {
             .font_family(move || draft_font(&store.draft.get()))
             .text_size(move || px(if is_cmd() { ts::CODE } else { ts::READING }))
             .placeholder(move || {
-                if running() {
+                if running.get() {
                     "Queue a message, or ⌘↩ to steer…"
                 } else {
                     "Ask Alan, or type / for actions…"
@@ -2082,8 +2106,8 @@ fn composer(store: Store) -> View {
                         .child(project_tool(
                             move || {
                                 store
-                                    .focused()
-                                    .and_then(|i| i.project_name)
+                                    .with_focused(|i| i.project_name.clone())
+                                    .flatten()
                                     .unwrap_or_else(|| "Mount".into())
                             },
                             "Mount a folder  ⇧⌘M",
@@ -2091,11 +2115,13 @@ fn composer(store: Store) -> View {
                         ))
                         .child(view().flex_1())
                         .child(when(
-                            move || !running() || store.draft.with(|s| s.trim().is_empty()),
+                            move || !running.get() || store.draft.with(|s| s.trim().is_empty()),
                             move || model_tool(store, is_cmd, true),
                         ))
                         .child(view().flex_shrink_0().child(each(
-                            move || vec![(running(), store.draft.with(|s| !s.trim().is_empty()))],
+                            move || {
+                                vec![(running.get(), store.draft.with(|s| !s.trim().is_empty()))]
+                            },
                             |r: &(bool, bool)| *r,
                             move |r, _| run_controls(r.get()),
                         ))),
@@ -2108,12 +2134,14 @@ fn composer(store: Store) -> View {
                 .child(approval_control(store, true))
                 .child(small(move || {
                     if is_cmd()
-                        || store.focused().is_some_and(|i| {
-                            i.snap
-                                .messages
-                                .last()
-                                .is_some_and(|m| m.role == Role::Command)
-                        })
+                        || store
+                            .with_focused(|i| {
+                                i.snap
+                                    .messages
+                                    .last()
+                                    .is_some_and(|m| m.role == Role::Command)
+                            })
+                            .unwrap_or(false)
                     {
                         "·   Local command"
                     } else {
@@ -2125,419 +2153,4 @@ fn composer(store: Store) -> View {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decode_file_url_handles_spaces_utf8_and_localhost() {
-        assert_eq!(
-            decode_file_url("file:///tmp/my%20folder/"),
-            Some(PathBuf::from("/tmp/my folder"))
-        );
-        assert_eq!(
-            decode_file_url("file://localhost/Users/dev/%E4%B8%AD%E6%96%87"),
-            Some(PathBuf::from("/Users/dev/中文"))
-        );
-        assert_eq!(decode_file_url("https://example.com"), None);
-    }
-
-    #[test]
-    fn groups_adjacent_read_only_actions_into_action_summary() {
-        let mk = |id: &str, name: &str, status: &str| ActionReceipt {
-            id: id.into(),
-            name: name.into(),
-            status: status.into(),
-            title: name.into(),
-            command: None,
-            in_current_turn: true,
-        };
-        let grouped = group_actions(vec![
-            mk("a1", "read_file", "ok"),
-            mk("a2", "grep", "ok"),
-            mk("a3", "bash", "running"),
-            mk("a4", "cat", "ok"),
-        ]);
-        assert_eq!(grouped.len(), 3);
-        assert!(grouped[0].read_only);
-        assert_eq!(grouped[0].items.len(), 2);
-        assert!(!grouped[1].read_only);
-        assert_eq!(grouped[1].items.len(), 1);
-        assert!(grouped[2].read_only);
-        assert_eq!(grouped[2].items.len(), 1);
-    }
-
-    #[test]
-    fn slash_and_at_mention_helpers_match_expected_tokens() {
-        let (mut harness, store) =
-            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-        harness.with_agent(move |_| {
-            assert_eq!(slash_popover_items(store, "/mo").len(), 2);
-            assert_eq!(slash_popover_items(store, "/mou")[0].0, "/mount");
-            assert!(slash_popover_items(store, "/mount foo").is_empty());
-            assert_eq!(slash_popover_items(store, "/posture ").len(), 3);
-            assert_eq!(slash_popover_items(store, "/posture tr").len(), 1);
-        });
-
-        assert_eq!(active_at_mention("check @src/main"), Some("src/main"));
-        assert_eq!(active_at_mention("plain text"), None);
-        assert_eq!(active_at_mention("hello\u{3000}world"), None);
-        assert_eq!(active_at_mention("hello\u{00a0}world"), None);
-        assert_eq!(
-            active_at_mention("hello\u{3000}@src/main"),
-            Some("src/main")
-        );
-        assert_eq!(
-            replace_active_at_mention("check @src", "src/lib.rs"),
-            "check @src/lib.rs "
-        );
-        assert_eq!(
-            replace_active_at_mention("hello\u{3000}@src", "src/lib.rs"),
-            "hello\u{3000}@src/lib.rs "
-        );
-    }
-
-    fn bash_action(id: &str, status: &str, raw: &str) -> ActionReceipt {
-        ActionReceipt::from_files(id, "bash", status, raw)
-    }
-
-    fn mk_msg(role: Role, text: &str) -> Message {
-        Message {
-            command_id: None,
-            output: None,
-            role,
-            text: text.into(),
-        }
-    }
-
-    #[test]
-    fn only_observed_local_commands_survive_until_the_next_possible_edit() {
-        let passing = bash_action(
-            "a0",
-            "completed",
-            r#"{"title":"Bash cargo test","exit_code":0,"presentation":{"form":"command","cmdline":"cargo test","exit_code":0}}"#,
-        );
-        assert_eq!(
-            collect_proof_chips(&[], std::slice::from_ref(&passing)),
-            ["cargo test"]
-        );
-        for raw in [
-            r#"{"title":"Bash cargo test"}"#,
-            r#"{"title":"Bash cargo test","presentation":{"form":"command","cmdline":"cargo test\ntrue","exit_code":0}}"#,
-            r#"{"command":"echo 'cargo test ok'"}"#,
-            r#"{"command":"cargo test || true"}"#,
-            r#"{"command":"cargo test","exit_code":101}"#,
-            r#"{"command":"cargo test","success":false}"#,
-        ] {
-            assert!(
-                collect_proof_chips(&[], &[bash_action("a0", "completed", raw)]).is_empty(),
-                "{raw}"
-            );
-        }
-        let edit = ActionReceipt::from_files("a1", "write_file", "completed", "{}");
-        assert!(collect_proof_chips(&[], &[passing, edit]).is_empty());
-    }
-
-    #[test]
-    fn proof_chips_scope_to_current_turn_and_invalidate_superseded_checks() {
-        use crate::model::tag_current_turn_actions;
-
-        let u1 = br#"{"version":1,"kind":"message","role":"user","submission_id":"s1","content":"run tests"}
-"#;
-        let a1 = br#"{"version":1,"kind":"message","role":"assistant","content":"all green"}
-"#;
-        let u2 = br#"{"version":1,"kind":"message","role":"user","submission_id":"s2","content":"update code"}
-"#;
-        let a2 = br#"{"version":1,"kind":"message","role":"assistant","content":"updated"}
-"#;
-        let bash = |id, status| bash_action(id, status, r#"{"command":"cargo test"}"#);
-        let tape: Vec<u8> = [u1.as_slice(), a1, u2, a2].concat();
-        let events = format!(
-            "tape:{}\naction:a0\ntape:{}\ntape:{}\naction:a1\ntape:{}\n",
-            u1.len(),
-            a1.len(),
-            u2.len(),
-            a2.len()
-        );
-        let single_tape: Vec<u8> = [u1.as_slice(), a1].concat();
-        let run = |mut actions: Vec<ActionReceipt>, t: &[u8], ev: &str| {
-            tag_current_turn_actions(&mut actions, t, ev.as_bytes());
-            collect_proof_chips(&[], &actions)
-        };
-        assert!(
-            run(
-                vec![bash("a0", "completed"), bash("a1", "failed")],
-                &tape,
-                &events
-            )
-            .is_empty()
-        );
-        let edit = ActionReceipt::from_files(
-            "a1",
-            "edit_file",
-            "completed",
-            r#"{"title":"Edit src/lib.rs"}"#,
-        );
-        assert!(run(vec![bash("a0", "completed"), edit], &tape, &events).is_empty());
-        assert_eq!(
-            run(
-                vec![
-                    bash("a0", "failed"),
-                    ActionReceipt::from_files("a1", "edit_file", "completed", "{}"),
-                    bash("a2", "completed")
-                ],
-                &single_tape,
-                &format!(
-                    "tape:{}\naction:a0\naction:a1\naction:a2\ntape:{}\n",
-                    u1.len(),
-                    a1.len()
-                ),
-            ),
-            vec!["cargo test".to_string()]
-        );
-        let ev2 = format!(
-            "tape:{}\naction:a0\naction:a1\ntape:{}\n",
-            u1.len(),
-            a1.len()
-        );
-        for later_status in ["failed", "error", "running", "cancelled"] {
-            assert!(
-                run(
-                    vec![bash("a0", "completed"), bash("a1", later_status)],
-                    &single_tape,
-                    &ev2
-                )
-                .is_empty(),
-                "status {later_status} must invalidate earlier pass"
-            );
-        }
-        let mk_branch = |checks: &str| {
-            let row = serde_json::json!({
-                "id": "cand", "version": 1, "base": "base", "status": "selected",
-                "workspace_ref": "work-cand", "root": format!("sha256:{}", "a".repeat(64)),
-                "checks_summary": checks, "delivery": "prepared",
-            });
-            crate::model::parse_branch_record("cand", &serde_json::to_vec(&row).unwrap())
-        };
-        assert!(collect_proof_chips(&[mk_branch("cargo test: 2 failed")], &[]).is_empty());
-        assert!(
-            collect_proof_chips(&[mk_branch("cargo test: 1 passed, 2 failed")], &[]).is_empty()
-        );
-        assert_eq!(
-            collect_proof_chips(
-                &[mk_branch(
-                    "cargo test ok · cargo clippy: 0 failed, 3 passed"
-                )],
-                &[]
-            ),
-            vec![
-                "cargo test ok".to_string(),
-                "cargo clippy: 0 failed, 3 passed".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn selected_conflict_never_borrows_a_siblings_proof() {
-        let record = |id: &str, status: &str, checks: &str, delivery: &str| {
-            let row = serde_json::json!({"id":id,"version":1,"base":"base","status":status,
-                "workspace_ref":format!("work-{id}"),"root":format!("sha256:{}","a".repeat(64)),
-                "checks_summary":checks,"delivery":delivery});
-            crate::model::parse_branch_record(id, &serde_json::to_vec(&row).unwrap())
-        };
-        let a = record("a", "selected", "cargo check failed", "conflict");
-        let b = record("b", "active", "cargo test ok", "applied");
-        let mut actions = vec![bash_action(
-            "a1",
-            "completed",
-            r#"{"command":"cargo test"}"#,
-        )];
-        actions[0].in_current_turn = true;
-        assert_eq!(a.delivery.label(), "Conflict");
-        assert_eq!(b.delivery.label(), "Applied");
-        assert!(collect_proof_chips(&[b.clone(), a.clone()], &actions).is_empty());
-        assert!(crate::model::selected_candidate(std::slice::from_ref(&b)).is_none());
-        for (state, label) in [
-            ("prepared", "Prepared"),
-            ("applying", "Applying"),
-            ("recovery_required", "Recovery required"),
-            ("done", "Delivery unknown"),
-        ] {
-            let selected = record("s", "selected", "cargo check ok", state);
-            assert_eq!(selected.delivery.label(), label);
-            assert_eq!(
-                collect_proof_chips(&[selected.clone(), b.clone()], &actions),
-                ["cargo check ok"]
-            );
-            assert!(collect_proof_chips(&[selected, a.clone()], &actions).is_empty());
-        }
-    }
-
-    #[test]
-    fn handoff_receipt_key_invalidates_across_sources_and_updates() {
-        let mk_instance = |boot: &str, agent: &str, verdict: &str| {
-            let mut inst = crate::agent_bridge::tests::mock_live_instance(boot, agent, agent);
-            inst.snap.activity = Activity::Idle;
-            inst.snap
-                .messages
-                .extend([mk_msg(Role::User, "go"), mk_msg(Role::Assistant, verdict)]);
-            inst
-        };
-
-        let (a, b) = (
-            mk_instance("boot-a", "/agent/1", "Done A"),
-            mk_instance("boot-b", "/agent/1", "Done A"),
-        );
-        let ra = build_handoff_receipt(&a).expect("receipt A");
-        let rb = build_handoff_receipt(&b).expect("receipt B");
-        assert_ne!(handoff_receipt_key(&ra), handoff_receipt_key(&rb));
-
-        let mut changed = mk_instance("boot-a", "/agent/1", "Done A");
-        changed.snap.tape_hash = 42;
-        assert_ne!(
-            handoff_receipt_key(&ra),
-            handoff_receipt_key(&build_handoff_receipt(&changed).unwrap())
-        );
-        changed.snap.child_issue = Some(crate::client::ChildIssue::Exited);
-        assert!(build_handoff_receipt(&changed).is_none());
-
-        let mut other = mk_instance("boot-a", "/agent/2", "Done A");
-        let r_other = build_handoff_receipt(&other).expect("receipt other agent");
-        assert_ne!(handoff_receipt_key(&ra), handoff_receipt_key(&r_other));
-
-        other.snap.actions.push(bash_action(
-            "a0",
-            "completed",
-            r#"{"command":"cargo test"}"#,
-        ));
-        let r_proof = build_handoff_receipt(&other).expect("receipt with proof");
-        assert_ne!(handoff_receipt_key(&r_other), handoff_receipt_key(&r_proof));
-    }
-
-    #[test]
-    fn action_group_key_invalidates_across_sources_and_action_contents() {
-        let mk_group = |raw| ActionGroup {
-            id: "a0".into(),
-            read_only: true,
-            items: vec![ActionReceipt::from_files(
-                "a0",
-                "read_file",
-                "completed",
-                raw,
-            )],
-        };
-        let g1 = mk_group(r#"{"title":"Read src/a.rs"}"#);
-        let g2 = mk_group(r#"{"title":"Read src/b.rs"}"#);
-        assert_ne!(
-            action_group_key(&("boot-a|/agent/1".into(), g1.clone())),
-            action_group_key(&("boot-b|/agent/1".into(), g1.clone())),
-        );
-        assert_ne!(
-            action_group_key(&("boot-a|/agent/1".into(), g1)),
-            action_group_key(&("boot-a|/agent/1".into(), g2)),
-        );
-    }
-
-    #[test]
-    fn fresh_idle_session_with_static_metadata_does_not_emit_handoff_receipt() {
-        let mut inst = crate::agent_bridge::tests::mock_live_instance(
-            "boot-quick",
-            "/agent/root",
-            "/agent/root",
-        );
-        inst.snap.activity = Activity::Idle;
-        inst.managed = true;
-        inst.ephemeral = true;
-        inst.project_name = Some("No project".into());
-        inst.posture = "governed".into();
-        inst.snap.telemetry = TurnTelemetry {
-            elapsed_ms: Some(1000),
-            cost_usd: Some(0.0),
-            isolation: Some(crate::model::IsolationBacking::Shared),
-            ..Default::default()
-        };
-        assert!(is_empty_live_session(&inst));
-        assert_eq!(build_handoff_receipt(&inst), None);
-
-        inst.snap.telemetry.turns = Some(1);
-        inst.snap.actions.push(ActionReceipt::from_files(
-            "a0",
-            "read_file",
-            "ok",
-            r#"{"title":"read AGENTS.md"}"#,
-        ));
-        assert!(is_empty_live_session(&inst));
-        assert_eq!(build_handoff_receipt(&inst), None);
-
-        inst.snap.messages.push(mk_msg(Role::User, "Say hello"));
-        assert!(!is_empty_live_session(&inst));
-        assert!(build_handoff_receipt(&inst).is_some());
-
-        inst.snap.telemetry.turns = None;
-        inst.snap.actions.clear();
-        inst.snap.messages.push(mk_msg(Role::Assistant, "Hello!"));
-        assert!(build_handoff_receipt(&inst).is_some());
-    }
-
-    #[test]
-    fn composer_posture_popover_uses_popover_parts_toggle_and_close() {
-        use nsh_ui_sdk::nsh_ui_agent::{ActOptions, AgentStep};
-        use nsh_ui_sdk::{AgentCoreHarness, PopoverParts};
-
-        let (mut harness, _store) = AgentCoreHarness::mount_with(|| {
-            let store = Store::new();
-            let v = dock(store);
-            (v, store)
-        });
-
-        harness.with_agent(|registry| {
-            let popover = use_part::<PopoverParts>(ids::COMPOSER_POSTURE_POPOVER)
-                .expect("composer dock should register posture PopoverParts");
-            assert!(!popover.is_open());
-
-            let res = registry.act_batch(
-                &[AgentStep::new(ids::COMPOSER_POSTURE_POPOVER, "open")],
-                ActOptions::default(),
-            );
-            assert!(res.ok, "popover open failed: {:?}", res.results);
-            assert!(popover.is_open());
-
-            popover.close().expect("popover close");
-            assert!(!popover.is_open());
-        });
-    }
-
-    #[test]
-    fn composer_slash_popover_escape_dismisses_without_interrupting_and_optimistic_message_renders()
-    {
-        use nsh_ui_sdk::{AgentCoreHarness, LayerDismissReason};
-
-        let (mut harness, store) = AgentCoreHarness::mount_with(|| {
-            let store = Store::new();
-            let v = dock(store);
-            (v, store)
-        });
-
-        harness.with_agent(move |_| {
-            store.draft.set("/dis".into());
-            let stack = use_layer_stack().expect("layer stack mounted");
-            let dismissed = stack.dismiss_top(LayerDismissReason::EscapeKey);
-            assert_eq!(
-                dismissed.as_ref().map(|d| d.id.as_str()),
-                Some("composer.slash_popover")
-            );
-            // Dismissing again returns None once slash popover is suppressed for this draft.
-            assert!(stack.dismiss_top(LayerDismissReason::EscapeKey).is_none());
-
-            // ConfirmAction modal integrates with AgentLayerStack Escape and accept/cancel.
-            let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let called_cb = called.clone();
-            store.request_confirm("Delete?", "Permanent.", "Delete", move || {
-                called_cb.store(true, std::sync::atomic::Ordering::SeqCst);
-            });
-            assert!(store.confirm_action.with_untracked(|o| o.is_some()));
-            store.accept_confirm();
-            assert!(called.load(std::sync::atomic::Ordering::SeqCst));
-            assert!(store.confirm_action.with_untracked(|o| o.is_none()));
-        });
-    }
-}
+mod tests;

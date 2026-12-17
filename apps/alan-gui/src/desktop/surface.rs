@@ -483,10 +483,11 @@ fn passive(store: Store, id: Id) -> View {
                     ))
                     .child(body(move || {
                         if let Target::Agent(k, p) = target(store, id)
-                            && let Some(i) = instance(store, &k)
-                            && i.agent_path() == p
+                            && store.instances.with(|list| {
+                                list.iter().any(|i| i.key() == k && i.agent_path() == p)
+                            })
                         {
-                            return i.live;
+                            return store.live_for(&k);
                         }
                         String::new()
                     })),

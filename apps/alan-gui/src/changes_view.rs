@@ -108,12 +108,11 @@ fn filter_diff_lines_for_file(lines: &[String], selected: Option<&str>) -> (Vec<
 pub fn render(store: Store) -> View {
     let stage_tabs = use_part::<TabsParts>(ids::STAGE_TAB);
     let open_editor = use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR);
-    let branches = move || {
+    let branches = computed(move || {
         store
-            .focused()
-            .map(|i| sorted_branches(i.snap.branches))
+            .with_focused(|i| sorted_branches(i.snap.branches.clone()))
             .unwrap_or_default()
-    };
+    });
 
     let back_btn = if let Some(tabs) = &stage_tabs {
         tabs.bind_trigger(
@@ -146,8 +145,10 @@ pub fn render(store: Store) -> View {
                 .gap(px(1.5))
                 .child(section("Changes · Full-Width Diff"))
                 .child(path(move || {
-                    if let Some(i) = store.focused() {
-                        format!("{} · /mnt/branch", i.label())
+                    if let Some(label) =
+                        store.with_focused(|i| format!("{} · /mnt/branch", i.label()))
+                    {
+                        label
                     } else if let Some(p) = store.focused_project() {
                         format!("{} · /mnt/branch (idle)", p.display_name())
                     } else {
@@ -166,12 +167,14 @@ pub fn render(store: Store) -> View {
         .child(header)
         .child(divider_h())
         .child(when(
-            move || branches().is_empty(),
+            move || branches.with(Vec::is_empty),
             move || empty_changes_card(store),
         ))
-        .child(each(branches, branch_card_key, move |item, _| {
-            branch_card(store, item.get())
-        }));
+        .child(each(
+            move || branches.get(),
+            branch_card_key,
+            move |item, _| branch_card(store, item.get()),
+        ));
 
     view()
         .flex()
@@ -337,14 +340,12 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
 
     if !branch.diff_lines.is_empty() {
         let all_diff_lines = branch.diff_lines;
+        let filtered_diff = computed(move || {
+            let sel = store.viewport_diff_file.get();
+            filter_diff_lines_for_file(&all_diff_lines, sel.as_deref())
+        });
         let filter_banner = when(
-            {
-                let lines = all_diff_lines.clone();
-                move || {
-                    let sel = store.viewport_diff_file.get();
-                    filter_diff_lines_for_file(&lines, sel.as_deref()).1
-                }
-            },
+            move || filtered_diff.with(|(_, filtered)| *filtered),
             move || {
                 row()
                     .gap(px(8.0))
@@ -368,12 +369,8 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
         );
         let diff_col = column().gap(px(0.0)).child(filter_banner).child(each(
             move || {
-                let sel = store.viewport_diff_file.get();
-                filter_diff_lines_for_file(&all_diff_lines, sel.as_deref())
-                    .0
-                    .into_iter()
-                    .enumerate()
-                    .collect::<Vec<_>>()
+                filtered_diff
+                    .with(|(lines, _)| lines.iter().cloned().enumerate().collect::<Vec<_>>())
             },
             |(idx, line): &(usize, String)| (*idx, line.clone()),
             move |item, _| diff_line_row(item.get().1),
