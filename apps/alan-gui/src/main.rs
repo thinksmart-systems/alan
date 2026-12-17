@@ -72,11 +72,6 @@ fn probe(dir: Option<String>) -> std::process::ExitCode {
 #[cfg(any(target_os = "macos", test))]
 const APP_BACKGROUND_ENV: &str = "ALAN_GUI_BACKGROUND";
 
-#[cfg(any(target_os = "macos", test))]
-fn background_launch_requested() -> bool {
-    nsh_ui_sdk::is_background_launch_requested(Some(APP_BACKGROUND_ENV))
-}
-
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     use nsh_platform_macos as platform;
@@ -124,7 +119,7 @@ fn main() -> std::process::ExitCode {
             _ => {}
         }
     }
-    let background = background_launch_requested();
+    let background = nsh_ui_sdk::is_background_launch_requested(Some(APP_BACKGROUND_ENV));
     tracing::info!(app_id = alan_gui::APP_ID, background, "launching alan-gui");
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<alan_gui::App>().app_id(alan_gui::APP_ID)),
@@ -155,7 +150,7 @@ mod tests {
     use std::ffi::OsString;
     use std::sync::Mutex;
 
-    use super::{APP_BACKGROUND_ENV, background_launch_requested};
+    use super::APP_BACKGROUND_ENV;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -197,22 +192,30 @@ mod tests {
         {
             let _g = EnvGuard::set(nsh_ui_sdk::ENV_AGENT_BACKGROUND, None);
             let _a = EnvGuard::set(APP_BACKGROUND_ENV, None);
-            assert!(!background_launch_requested());
+            assert!(!nsh_ui_sdk::is_background_launch_requested(Some(
+                APP_BACKGROUND_ENV
+            )));
         }
         {
             let _g = EnvGuard::set(nsh_ui_sdk::ENV_AGENT_BACKGROUND, Some("0"));
             let _a = EnvGuard::set(APP_BACKGROUND_ENV, Some("false"));
-            assert!(!background_launch_requested());
+            assert!(!nsh_ui_sdk::is_background_launch_requested(Some(
+                APP_BACKGROUND_ENV
+            )));
         }
         {
             let _g = EnvGuard::set(nsh_ui_sdk::ENV_AGENT_BACKGROUND, Some("1"));
             let _a = EnvGuard::set(APP_BACKGROUND_ENV, None);
-            assert!(background_launch_requested());
+            assert!(nsh_ui_sdk::is_background_launch_requested(Some(
+                APP_BACKGROUND_ENV
+            )));
         }
         {
             let _g = EnvGuard::set(nsh_ui_sdk::ENV_AGENT_BACKGROUND, None);
             let _a = EnvGuard::set(APP_BACKGROUND_ENV, Some("1"));
-            assert!(background_launch_requested());
+            assert!(nsh_ui_sdk::is_background_launch_requested(Some(
+                APP_BACKGROUND_ENV
+            )));
         }
     }
 }
