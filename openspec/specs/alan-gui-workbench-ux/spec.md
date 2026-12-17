@@ -12,7 +12,7 @@ A project selection SHALL make the project Root accessible without a Wake step. 
 #### Scenario: More than one instance is available
 - **WHEN** the user selects a project with multiple live instances
 - **THEN** preserve explicit binding or disambiguate by boot, never silently choose the first directory match
-- **AND** keep ephemeral Quick Chat separate from the persistent project Ledger
+- **AND** keep temporary chats without a project separate from the persistent project Ledger
 
 ### Requirement: Global Needs You Yield bar separates blocking decisions from Inbox
 `Alan.app` SHALL render a global blocking `Needs You` Yield bar in system chrome for cross-project human approvals and escalations, keeping non-blocking Cron Inbox digests out of the blocking bar.
