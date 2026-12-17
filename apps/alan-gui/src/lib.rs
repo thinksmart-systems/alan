@@ -25,6 +25,8 @@ mod inspector;
 pub mod model;
 mod palette;
 mod prefs;
+pub mod session_restore;
+pub mod session_snapshot;
 mod settings;
 pub mod state;
 mod store_cli;
@@ -123,6 +125,7 @@ pub fn App() -> impl IntoElement {
     let store = Store::new();
     let saved_prefs = prefs::load();
     store.last_saved_project.set(saved_prefs.last_project_key);
+    store.reopen_on_launch.set(saved_prefs.reopen_on_launch);
     let initial_theme = LAUNCH_THEME
         .get()
         .copied()
@@ -414,7 +417,7 @@ fn workbench_root(store: Store) -> View {
                 .child(overlay(
                     store,
                     move || store.confirm_quit.get(),
-                    confirm_quit_modal,
+                    session_restore::confirm_quit_modal,
                 ))
                 .child(overlay(
                     store,
@@ -634,14 +637,14 @@ fn shutdown_status(store: Store) -> View {
     centered_layer(backdrop_view(), content)
 }
 
-fn confirm_sheet_modal(
+pub(crate) fn confirm_sheet_modal(
     store: Store,
     dialog_id: &str,
     title_text: impl IntoReactive<SharedString>,
     body_text: impl IntoReactive<SharedString>,
+    extra: Option<View>,
     cancel: (&'static str, impl Fn() + 'static),
-    confirm_label: impl IntoReactive<SharedString>,
-    on_confirm: impl Fn() + 'static,
+    confirm: (impl IntoReactive<SharedString>, impl Fn() + 'static),
 ) -> View {
     let dialog = use_part::<DialogParts>(dialog_id);
     let mut sheet = card()
@@ -652,20 +655,22 @@ fn confirm_sheet_modal(
         .border_color(ink::line_strong)
         .shadow(components::floating())
         .child(components::title(title_text))
-        .child(body(body_text))
-        .child(divider_h())
-        .child(
-            row()
-                .gap(px(12.0))
-                .child(view().flex_1())
-                .child(button(cancel.0, Tone::Quiet, cancel.1))
-                .child(button_sized(
-                    confirm_label,
-                    Tone::Danger,
-                    BtnSize::Md,
-                    on_confirm,
-                )),
-        );
+        .child(body(body_text));
+    if let Some(extra_view) = extra {
+        sheet = sheet.child(extra_view);
+    }
+    sheet = sheet.child(divider_h()).child(
+        row()
+            .gap(px(12.0))
+            .child(view().flex_1())
+            .child(button(cancel.0, Tone::Quiet, cancel.1))
+            .child(button_sized(
+                confirm.0,
+                Tone::Danger,
+                BtnSize::Md,
+                confirm.1,
+            )),
+    );
     if let Some(d) = &dialog {
         (sheet, _) = d.bind_content(sheet);
     }
@@ -676,30 +681,6 @@ fn confirm_sheet_modal(
     )
 }
 
-fn confirm_quit_modal(store: Store) -> View {
-    confirm_sheet_modal(
-        store,
-        ids::CONFIRM_QUIT,
-        move || {
-            if store.stop_target.get().is_some() {
-                "Stop this host?"
-            } else {
-                "Quit Alan?"
-            }
-        },
-        move || store.stop_summary(),
-        ("Keep Running", move || store.cancel_shutdown()),
-        move || {
-            if store.stop_target.get().is_some() {
-                "Stop host"
-            } else {
-                "Stop & Quit"
-            }
-        },
-        move || store.confirm_shutdown(),
-    )
-}
-
 fn confirm_action_modal(store: Store) -> View {
     confirm_sheet_modal(
         store,
@@ -707,22 +688,25 @@ fn confirm_action_modal(store: Store) -> View {
         move || {
             store
                 .confirm_action
-                .with(|opt| opt.as_ref().map(|a| a.title.clone()).unwrap_or_default())
+                .with(|o| o.as_ref().map(|a| a.title.clone()).unwrap_or_default())
         },
         move || {
             store
                 .confirm_action
-                .with(|opt| opt.as_ref().map(|a| a.message.clone()).unwrap_or_default())
+                .with(|o| o.as_ref().map(|a| a.message.clone()).unwrap_or_default())
         },
+        None,
         ("Cancel", move || store.cancel_confirm()),
-        move || {
-            store.confirm_action.with(|opt| {
-                opt.as_ref()
-                    .map(|a| a.confirm_label.clone())
-                    .unwrap_or_else(|| "Confirm".into())
-            })
-        },
-        move || store.accept_confirm(),
+        (
+            move || {
+                store.confirm_action.with(|o| {
+                    o.as_ref()
+                        .map(|a| a.confirm_label.clone())
+                        .unwrap_or_else(|| "Confirm".into())
+                })
+            },
+            move || store.accept_confirm(),
+        ),
     )
 }
 

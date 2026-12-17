@@ -9,13 +9,26 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiPrefs {
     pub last_project_key: Option<String>,
     pub theme: Option<String>,
     pub default_mode: Option<String>,
     pub default_posture: Option<String>,
+    pub reopen_on_launch: bool,
+}
+
+impl Default for GuiPrefs {
+    fn default() -> Self {
+        Self {
+            last_project_key: None,
+            theme: None,
+            default_mode: None,
+            default_posture: None,
+            reopen_on_launch: true,
+        }
+    }
 }
 
 pub fn prefs_path() -> Option<PathBuf> {
@@ -91,11 +104,13 @@ mod tests {
             theme: Some("dark".into()),
             default_mode: Some("ephemeral".into()),
             default_posture: Some("smart".into()),
+            reopen_on_launch: false,
         };
         save_to_path(&path, &expected);
         assert_eq!(load_from_path(&path), expected);
 
-        // Keys written by earlier builds (`rack_layout`, `style`) are ignored.
+        // Keys written by earlier builds (`rack_layout`, `style`) are ignored,
+        // and missing `reopen_on_launch` defaults to true.
         fs::write(
             &path,
             r#"{"last_project_key":"p","rack_layout":"top","style":"field","theme":"light"}"#,
@@ -104,6 +119,7 @@ mod tests {
         let legacy = load_from_path(&path);
         assert_eq!(legacy.last_project_key.as_deref(), Some("p"));
         assert_eq!(legacy.theme.as_deref(), Some("light"));
+        assert!(legacy.reopen_on_launch);
 
         let _ = fs::remove_dir_all(&dir);
     }

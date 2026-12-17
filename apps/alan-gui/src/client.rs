@@ -226,14 +226,10 @@ impl Session {
             &grants,
         );
         Ok(Snapshot {
-            peers: Vec::new(),
             project_root,
             completed,
             work,
-            child_issue: None,
             census_complete: root_known && census_complete,
-            observed: None,
-            peers_observed: None,
             queue,
             requests_complete,
             root_agent,
@@ -253,12 +249,13 @@ impl Session {
             telemetry,
             command,
             notice,
-            rollback_event: None,
+            history: crate::session_snapshot::read_history_continuity(sh).await,
             grants,
             processes,
             routes,
             branches,
             llm_summary,
+            ..Default::default()
         })
     }
 
@@ -885,6 +882,7 @@ pub struct Snapshot {
     pub telemetry: TurnTelemetry,
     pub command: Option<alan_agent_protocol::CommandIsolation>,
     pub notice: Option<RuntimeNotice>,
+    pub(crate) history: Option<crate::session_snapshot::HistoryContinuity>,
     pub(crate) rollback_event: Option<u64>,
     pub grants: Vec<String>,
     pub processes: Vec<ProcessNode>,

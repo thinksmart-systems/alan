@@ -13,6 +13,7 @@ pub(crate) use layout::Target;
 use layout::{Board, Id};
 pub(crate) use menu::menu;
 use nsh_core::prelude::*;
+use nsh_ui_sdk::AgentChoice;
 use std::collections::{HashMap, VecDeque};
 pub(crate) use surface::{bar, render};
 
@@ -235,6 +236,9 @@ impl Store {
             let id = tile.id;
             match &tile.target {
                 Target::Blank(env) => blank::identity(id, env),
+                Target::RestoringSlot(slot) => {
+                    json!({"kind":"restoring","tile_id":id,"slot_id":slot})
+                }
                 Target::Home => json!({"kind":"home","tile_id":id}),
                 Target::Project(project) => {
                     json!({"kind":"project","tile_id":id,"project_key":project})
@@ -251,6 +255,84 @@ impl Store {
                 }
             }
         })
+    }
+
+    pub(crate) fn desktop_boot_order(&self) -> (Vec<String>, Option<String>) {
+        self.desktop.board.with_untracked(|b| {
+            let mut order = Vec::new();
+            for tile in &b.tiles {
+                if let Some(boot) = tile.target.boot()
+                    && !order.iter().any(|k: &String| k == boot)
+                {
+                    order.push(boot.to_string());
+                }
+            }
+            let focused = b
+                .active
+                .and_then(|id| b.tile(id))
+                .and_then(|t| t.target.boot())
+                .map(str::to_string);
+            (order, focused)
+        })
+    }
+
+    pub(crate) fn draft_and_stage_for_root(
+        &self,
+        boot: &str,
+        root_agent: &str,
+        active_stage: &str,
+    ) -> (String, String) {
+        let is_root =
+            |path: &str| path == "/agent/root" || (!root_agent.is_empty() && path == root_agent);
+        if let Target::Agent(owner_boot, owner_path) = self.desktop.owner.get_untracked()
+            && owner_boot == boot
+            && is_root(&owner_path)
+        {
+            return (self.draft.get_untracked(), active_stage.to_string());
+        }
+        if self.focus.get_untracked().as_deref() == Some(boot)
+            && self.instances.with_untracked(|list| {
+                list.iter()
+                    .find(|i| i.key() == boot)
+                    .is_some_and(|i| is_root(&i.agent_path()))
+            })
+        {
+            return (self.draft.get_untracked(), active_stage.to_string());
+        }
+        self.desktop.drafts.with_untracked(|map| {
+            for (target, draft) in map {
+                if let Target::Agent(t_boot, t_path) = target
+                    && t_boot == boot
+                    && is_root(t_path)
+                {
+                    return (draft.text.clone(), draft.stage.to_wire().to_string());
+                }
+            }
+            (String::new(), "conversation".to_string())
+        })
+    }
+
+    pub(crate) fn set_target_stage(&self, target: Target, stage: StageTab) {
+        if current(*self) == target {
+            self.stage_tab.set(stage);
+        } else {
+            self.desktop.drafts.update(|m| {
+                m.entry(target).or_default().stage = stage;
+            });
+        }
+    }
+
+    pub(crate) fn dismiss_target(&self, target: &Target) {
+        let ids: Vec<Id> = self.desktop.board.with_untracked(|b| {
+            b.tiles
+                .iter()
+                .filter(|t| &t.target == target)
+                .map(|t| t.id)
+                .collect()
+        });
+        for id in ids {
+            self.desktop.board.update(|b| b.dismiss(id, true));
+        }
     }
 
     pub(crate) fn visible_agent(&self) -> Option<Instance> {

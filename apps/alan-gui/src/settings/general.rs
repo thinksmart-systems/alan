@@ -147,6 +147,12 @@ pub fn render(store: Store) -> View {
             "Approvals for new chats",
             move || store.default_posture.get().description(),
             posture_bar,
+        ))
+        .child(hairline())
+        .child(setting_row(
+            "Reopen workspaces",
+            "Restore managed non-ephemeral tiles and drafts to their latest checkpoint on launch without replaying interrupted work.",
+            crate::session_restore::reopen_toggle_row(store, false),
         ));
 
     let cli_group = column()

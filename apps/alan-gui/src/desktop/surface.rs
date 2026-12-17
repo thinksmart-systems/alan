@@ -109,6 +109,7 @@ pub(super) fn topic(store: Store, t: &Target) -> String {
         Target::Namespace(_) => "Namespace".into(),
         Target::Project(_) => "Project".into(),
         Target::Blank(_) => "Draft".into(),
+        Target::RestoringSlot(_) => "Restoring".into(),
         Target::Settings => "Settings".into(),
         Target::Home => "Desktop".into(),
     }
@@ -514,6 +515,10 @@ fn tile(store: Store, id: Id) -> View {
                 move || !active(store, id),
                 move || super::blank::background(store, id),
             ));
+    } else if let Target::RestoringSlot(slot_id) = target(store, id) {
+        content = content.child(crate::session_restore::render_restoring_tile(
+            store, slot_id,
+        ));
     } else if let Target::Namespace(key) = target(store, id) {
         content = content.child(namespace::render(store, key));
     } else if target(store, id) == Target::Settings {
@@ -537,6 +542,9 @@ fn tile(store: Store, id: Id) -> View {
                 ),
         );
     } else {
+        if let Target::Agent(boot, _) = target(store, id) {
+            content = content.child(crate::session_restore::render_restore_notice(store, boot));
+        }
         let switching = move || {
             active(store, id)
                 && store
