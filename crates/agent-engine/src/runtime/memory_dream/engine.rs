@@ -219,6 +219,7 @@ where
         discovered_rollouts,
         discovered_inbox,
         budget.max_total_input_chars,
+        budget.max_llm_calls,
     );
     if rollouts.is_empty() && pending_inbox.is_empty() {
         return Ok(DreamRunOutcome {
@@ -333,22 +334,34 @@ fn select_bounded_batch(
     rollouts: Vec<ExportedRollout>,
     inbox: Vec<PendingInboxItem>,
     max_chars: usize,
+    max_llm_calls: usize,
 ) -> (Vec<ExportedRollout>, Vec<PendingInboxItem>) {
+    // Reserve 1 call for Organize so any non-empty selected batch can finish and commit.
+    let mut analyze_calls_left = max_llm_calls.saturating_sub(1);
+    if analyze_calls_left == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let mut used = 0usize;
     let mut selected_rollouts = Vec::new();
     for rollout in rollouts {
+        if analyze_calls_left == 0 {
+            break;
+        }
         let chars = rollout.rendered_text.chars().count();
         if used + chars <= max_chars {
             used += chars;
+            analyze_calls_left -= 1;
             selected_rollouts.push(rollout);
         }
     }
     let mut selected_inbox = Vec::new();
-    for item in inbox {
-        let chars = item.content.chars().count();
-        if used + chars <= max_chars {
-            used += chars;
-            selected_inbox.push(item);
+    if analyze_calls_left > 0 {
+        for item in inbox {
+            let chars = item.content.chars().count();
+            if used + chars <= max_chars {
+                used += chars;
+                selected_inbox.push(item);
+            }
         }
     }
     (selected_rollouts, selected_inbox)
