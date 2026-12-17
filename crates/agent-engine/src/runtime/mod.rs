@@ -105,10 +105,10 @@ pub use memory_dream::{
     DREAM_STATE_FILENAME, DreamAnalysisPatch, DreamAnalyzedConflict, DreamAnalyzedFact,
     DreamBriefConflict, DreamBudget, DreamInboxDisposition, DreamOrganizeFile, DreamOrganizePlan,
     DreamRunOutcome, DreamState, ExportedRollout, MEMORY_INDEX_FILENAME, PendingMorningBrief,
-    discover_unconsolidated_rollouts, dismiss_morning_brief_for_local_today, dream_state_path,
-    evaluate_morning_brief_for_local_now, export_finished_rollout, load_dream_state,
-    run_memory_dream_with_client, save_dream_state_atomic, validate_brief_time,
-    validate_organize_plan,
+    consume_morning_brief_for_local_now, discover_unconsolidated_rollouts,
+    dismiss_morning_brief_for_local_today, dream_state_path, evaluate_morning_brief_for_local_now,
+    export_finished_rollout, load_dream_state, run_memory_dream_with_client,
+    save_dream_state_atomic, validate_brief_time, validate_organize_plan,
 };
 pub use memory_proposals::{
     CommittedMemoryProposal, MEMORY_PROPOSALS_JSON_FILE, MEMORY_PROPOSALS_MARKDOWN_FILE,

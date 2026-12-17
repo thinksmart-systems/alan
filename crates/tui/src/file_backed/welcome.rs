@@ -15,7 +15,7 @@ const RABBIT_LEFT: [&str; 4] = [
 ];
 
 /// Return `true` when `ALAN_NO_WELCOME` disables the empty-session welcome header.
-pub(in crate::file_backed) fn is_disabled() -> bool {
+pub(crate) fn is_disabled() -> bool {
     std::env::var_os("ALAN_NO_WELCOME").is_some_and(|value| {
         let raw = value.to_string_lossy();
         let trimmed = raw.trim();

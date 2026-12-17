@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 
 use alan_agent_engine::{
     Config, DEFAULT_DREAM_BRIEF_TIME, DomainRecallScope, DreamBudget, MemoryDomain,
-    MemorySearchHit, PendingMorningBrief, discover_unconsolidated_rollouts,
-    dismiss_morning_brief_for_local_today, evaluate_morning_brief_for_local_now,
-    list_existing_memory_domains, load_dream_state, redact_secret_tokens, resolve_domain_store_dir,
-    search_memory_domains, validate_brief_time,
+    MemorySearchHit, PendingMorningBrief, consume_morning_brief_for_local_now,
+    discover_unconsolidated_rollouts, dismiss_morning_brief_for_local_today,
+    evaluate_morning_brief_for_local_now, list_existing_memory_domains, load_dream_state,
+    redact_secret_tokens, resolve_domain_store_dir, search_memory_domains, validate_brief_time,
 };
 use alan_os_host::SystemStorePaths;
 use anyhow::{Context, Result, bail, ensure};
@@ -696,7 +696,7 @@ pub fn prepare_startup_morning_brief(
     store: &SystemStorePaths,
     ephemeral: bool,
 ) -> Option<Vec<String>> {
-    if ephemeral {
+    if ephemeral || alan_tui::welcome_header_disabled() {
         return None;
     }
     let stores_root = store.memory_stores().ok()?;
@@ -716,8 +716,7 @@ fn prepare_startup_morning_brief_in(
     if !domain_dir.exists() || ensure_domain_dir_is_real(&domain_dir).is_err() {
         return None;
     }
-    let brief = evaluate_morning_brief_for_local_now(&domain_dir, brief_time).ok()??;
-    let _ = dismiss_morning_brief_for_local_today(&domain_dir);
+    let brief = consume_morning_brief_for_local_now(&domain_dir, brief_time).ok()??;
 
     let mut lines = vec![format!(
         "Morning Brief · updated from {} recent session(s)",

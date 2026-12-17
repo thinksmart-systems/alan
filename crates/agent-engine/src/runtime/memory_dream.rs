@@ -436,6 +436,28 @@ pub(crate) fn acquire_dream_store_lock(memory_dir: &Path, blocking: bool) -> Res
     Ok(file)
 }
 
+/// Evaluate whether a daily morning brief is due right now and atomically consume it under
+/// `.dream.lock` so concurrent dream commits or simultaneous startups cannot lose updates or
+/// display the same brief twice.
+pub fn consume_morning_brief_for_local_now(
+    memory_dir: &Path,
+    brief_time: &str,
+) -> Result<Option<PendingMorningBrief>> {
+    let normalized = validate_brief_time(brief_time)?;
+    let _dream_lock = acquire_dream_store_lock(memory_dir, true)?;
+    let mut state = load_dream_state(memory_dir)?;
+    let local_now = chrono::Local::now();
+    let local_date = local_now.format("%Y-%m-%d").to_string();
+    let local_hhmm = local_now.format("%H:%M").to_string();
+    if !state.brief_due_for_local_time(&local_date, &local_hhmm, &normalized) {
+        return Ok(None);
+    }
+    let brief = state.pending_brief.clone();
+    state.mark_brief_presented(local_date);
+    save_dream_state_atomic(memory_dir, &state)?;
+    Ok(brief)
+}
+
 /// Mark today's daily morning brief as presented or dismissed in `.dream-state.json`.
 ///
 /// Serializes against concurrent dream commits via the store-local `.dream.lock` so neither
