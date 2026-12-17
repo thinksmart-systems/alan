@@ -21,15 +21,110 @@ use crate::rollout::{
     MessageRecord, RolloutItem, RolloutMessageRole, RolloutRecorder, ToolCallRecord,
 };
 
-mod commit;
 mod engine;
 pub(super) use engine::run_deferred_dream_action;
-pub use engine::{
-    DreamAnalysisPatch, DreamAnalyzedConflict, DreamAnalyzedFact, DreamBudget,
-    DreamInboxDisposition, DreamOrganizeFile, DreamOrganizePlan, DreamRunOutcome,
-    MEMORY_INDEX_FILENAME, run_memory_dream_with_client, validate_organize_plan,
-};
+pub use engine::{MEMORY_INDEX_FILENAME, run_memory_dream_with_client, validate_organize_plan};
 pub(crate) use engine::{MemoryDreamJob, build_opportunistic_memory_dream_job};
+
+/// Built-in safety budget for one opportunistic or on-demand dreaming pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DreamBudget {
+    /// Maximum finished rollouts processed in one pass.
+    pub max_rollouts_per_pass: usize,
+    /// Maximum aggregate input characters across rollouts and inbox items.
+    pub max_total_input_chars: usize,
+    /// Maximum total LLM calls (Analyze + Organize) allowed in one pass.
+    pub max_llm_calls: usize,
+}
+
+impl Default for DreamBudget {
+    fn default() -> Self {
+        Self {
+            max_rollouts_per_pass: 5,
+            max_total_input_chars: 120_000,
+            max_llm_calls: 8,
+        }
+    }
+}
+
+/// Structured output emitted by one read-only Analyze worker.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamAnalysisPatch {
+    #[serde(default)]
+    pub facts: Vec<DreamAnalyzedFact>,
+    #[serde(default)]
+    pub conflicts: Vec<DreamAnalyzedConflict>,
+    #[serde(default)]
+    pub inbox_dispositions: Vec<DreamInboxDisposition>,
+}
+
+/// One candidate durable fact extracted during Analyze.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamAnalyzedFact {
+    #[serde(default)]
+    pub topic_slug: String,
+    #[serde(default)]
+    pub statement: String,
+    #[serde(default)]
+    pub evidence_rollout: String,
+    #[serde(default)]
+    pub supersedes: Option<String>,
+}
+
+/// One unresolved contradiction identified during Analyze.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamAnalyzedConflict {
+    #[serde(default)]
+    pub target_path: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub existing_claim: String,
+    #[serde(default)]
+    pub observed_claim: String,
+    #[serde(default)]
+    pub evidence_rollout: String,
+}
+
+/// Disposition for one staged `inbox/` candidate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamInboxDisposition {
+    #[serde(default)]
+    pub inbox_path: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Structured output emitted by the single-writer Organize pass.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamOrganizePlan {
+    #[serde(default)]
+    pub files: Vec<DreamOrganizeFile>,
+    #[serde(default)]
+    pub highlights: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<DreamBriefConflict>,
+}
+
+/// One validated file update produced by Organize.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamOrganizeFile {
+    pub path: String,
+    pub content: String,
+}
+
+/// Outcome of one offline dreaming run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DreamRunOutcome {
+    pub rollouts_processed: usize,
+    pub inbox_processed: usize,
+    pub files_committed: Vec<String>,
+    pub revision_ids: Vec<String>,
+    pub budget_halted: bool,
+    pub skipped_no_work: bool,
+}
 
 /// Store-local hidden state file tracking dreaming watermarks and morning brief delivery.
 pub const DREAM_STATE_FILENAME: &str = ".dream-state.json";
