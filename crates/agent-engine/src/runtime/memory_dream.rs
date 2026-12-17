@@ -256,7 +256,7 @@ impl DreamState {
             Some(last) => {
                 now.signed_duration_since(last) >= Duration::hours(DEFAULT_QUIET_HOURS_THRESHOLD)
             }
-            None => true,
+            None => false,
         }
     }
 

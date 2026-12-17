@@ -198,7 +198,8 @@ fn dream_state_round_trip_thresholds_brief_gating_and_recall_exclusion() {
 
     let mut state = load_dream_state(temp.path()).expect("default dream state");
     assert!(!state.should_trigger_dream(0, 0, now));
-    assert!(state.should_trigger_dream(1, 0, now));
+    assert!(!state.should_trigger_dream(1, 0, now));
+    assert!(state.should_trigger_dream(3, 0, now));
 
     state.record_committed_dream(
         now,
