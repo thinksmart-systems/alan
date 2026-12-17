@@ -25,12 +25,10 @@ pub enum StageTab {
     #[default]
     Conversation,
     Tape,
-    Changes,
 }
 impl_agent_choice!(StageTab {
     Conversation => "conversation", "Chat" | "chat";
     Tape => "tape", "Tape";
-    Changes => "changes", "Changes" | "diff";
 });
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

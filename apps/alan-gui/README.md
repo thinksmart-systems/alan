@@ -12,9 +12,18 @@ The Rust NSH 0.9 desktop displays multiple Alan instances on one horizontally sc
 | **New** | New chat (⌘N) keeps the current project and starts a fresh conversation on first send. ⇧⌘N opens the same draft without a project. Unbound conversations use a temporary workspace. Delegate asks the current bound project for a read-only background child via `/mnt/work/new`. Open it from the live receipt or Quick Open. New instance starts an independent governed Root. Open project chooses a folder. With a project selected, use Quick Open → New workstream for a named scope, persistence and isolation. Unbind via ⌘I → Context → Remove Project without deleting files. |
 | **Namespace** | Browse the file tree and preview bounded file contents. An attached Agent directory offers Open Agent chat, Tape and Context for that exact boot and process. Session history filters the current project's catalog by goal, date, status or ID. Select a result and confirm to continue in a new instance. |
 | **Needs You bar** (`⌘J`) | Appears only while a decision is blocking: cycle, `Approve` / `Deny`, `Inspect`, `Jump ↗`. |
-| **Stage** | `Chat` (narrative, collapsed read summaries, subagent rows, Handoff Receipts after user-initiated work), `Tape` (`⌘T`, checkpoints and rollback), `Changes` (`⌘D`). |
-| **Composer** | `↩` send, `⇧↩` newline; while running `↩` queues, `⌘↩` steers, `Esc` stops. The square arrow sends. During a run it becomes Stop. Type to expose Queue and Steer. The plus selects a project in a draft or mounts a folder in a live chat (`⌘⇧M`, RO by default). The connection opens model settings. A leading `!` switches to Shell and monospace input. Posture and available usage appear below. |
+| **Stage** | `Chat` (narrative, collapsed read summaries, subagent rows, Handoff Receipts after user-initiated work), `Tape` (`⌘T`, checkpoints and rollback). |
+| **Diff** | `⌘D`, `/diff`, Quick Open and receipt actions open one tile per Host for `/mnt/branch`. Esc returns to the Agent. |
+| **Composer** | `↩` send, `⇧↩` newline; while running `↩` queues, `⌘↩` steers, `Esc` stops. The square arrow sends. During a run it becomes Stop. Type to expose Queue next and Add to turn. The plus selects a project in a draft or mounts a folder in a live chat (`⌘⇧M`, RO by default). The connection opens model settings. A leading `!` switches to Shell and monospace input. Posture and available usage appear below. |
 | **Inspector** (`⌘I`) | `Context` (host mounts, explicit Finder mount, memory, inbox), `Usage` (tokens, cost, context window, budget limits, model connections). Browse files in Namespace. |
+
+Use Quick Open to attach a Host by boot. A new automation attachment needs
+**Allow control** before it can write. During work, **Add to turn** adds the draft
+at the next available turn boundary. **Take over** blocks further delegated
+writes and pauses queued work while the active turn can finish. Use **Stop**
+to interrupt it. **Hand back** restores only the original live connection.
+After the turn ends, use **Resume queue** or **Discard all…** separately. Closing a tile leaves the Host
+running. After a disconnect, verify the boot before attaching again.
 
 Confirmations answer `{"choice":"<option>"}`; single-question forms answer `{"<id>": <value>}`; free-text yields answer plain text.
 
@@ -22,9 +31,8 @@ Confirmations answer `{"choice":"<option>"}`; single-question forms answer `{"<i
 
 `Alan.app` embeds a single `nsh-ui-sdk` `AgentRegistry` (`use_agent_root()`, Headless Parts, `AgentLayerStack`) and binds two isolated `0o600` Unix domain sockets inside a `0o700` per-user runtime directory (`~/Library/Application Support/alan/` on macOS):
 
-- **Channel A (`control.sock` + `app.json`)** — Host-trusted `nsh-agent/0.3` automation surface (`ping`, `snapshot`, `query`, `act`, `observe`/`unobserve`), same-UID peer verification, `alan.session.focus` (`ADR-0066` `runtime_dir` / `agent_path` / `boot_id` / `link_state` discovery), two-phase HMAC `confirmToken` (`fail_closed_confirm_policy()`) on kernel/privilege mutations (`alan.yield.*`, `alan.stage.rollback`, `alan.composer.submit`, `alan.mount.*`, `alan.settings.posture`, `alan.settings.mcp`), and `REDACTED` secret masking.
-  - Read `alan.session.focus.view` for the active tile, view kind and scoped path. Two tiles may share one Process. A Namespace tile retains the separately selected Agent.
-  - For `alan.stage.rollback`, include `instance_key` (the boot ID), concrete `agent`, `tape_revision` from the focus snapshot and exactly one of `frame` or `turns`. Echo the same arguments with the confirmation token. A changed Tape requires a new preview and confirmation.
+- **Channel A (`control.sock` + `app.json`)** — Same-UID inspection and presentation actions with secret masking. Read `alan.session.focus` for the runtime directory, boot, Agent path and link state. Its `view` identifies the tile and scoped path. Multiple tiles can show the same Process.
+  - Navigate or edit a draft here. Use the scoped aP adapter to submit work. A GUI `confirmToken` cannot authorize execution, approval, rollback, mounting or permission changes.
 - **Channel B (`viewport.sock`)** — Presentation-only choke point (`dispatch_viewport_ipc_request`) strictly allowlisted to read-only `alan.session.focus` and `alan.viewport.*` controls (`AllowDecision::Deny` for all privileged actions; never mounts `control.sock` inside agent sandboxes).
   - Press `alan.viewport.namespace_location` with the previously observed Namespace `view` from `alan.session.focus`. The open tile, boot and loaded path must still match. This only scrolls to the existing tile and selects it. It cannot open another path or switch the selected Process.
 - **Environment overrides**:
@@ -75,7 +83,7 @@ Recovery requires a running managed project and an attributed rollout. Legacy en
 - `⌘O` — open a project folder
 - `⌘⇧M` — mount a host folder (`RO` by default)
 - `⌘I` or `⌘\` — toggle the Inspector
-- `⌘T` / `⌘D` — toggle `Tape` / `Changes`
+- `⌘T` / `⌘D` — toggle `Tape` / open `Diff`
 - `⌘.` — stop the focused run
 - `⌘J` — next decision waiting for you
 - `⌘⇧C` — copy the `alan attach` command for the live focused Agent, pinned to its concrete PID and Host boot (requires a CLI with `--boot-id` support)

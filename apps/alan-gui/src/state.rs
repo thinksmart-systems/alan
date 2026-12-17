@@ -344,12 +344,10 @@ pub struct Store {
     pub(crate) stopping: Signal<usize>,
     pub(crate) stop_failures: Signal<Vec<String>>,
     pub(crate) mounting: Signal<HashSet<Key>>,
-    /// Center stage view tab: Conversation | Tape | Changes.
+    /// Center stage view tab: Conversation | Tape.
     pub stage_tab: Signal<StageTab>,
     /// Turing Tape filter (`All | Tools | Checkpoints`).
     pub tape_filter: Signal<TapeFilter>,
-    /// Focused diff file path selected for the Changes viewport.
-    pub viewport_diff_file: Signal<Option<String>>,
     /// Highlighted tape frame index selected for the Tape viewport.
     pub viewport_tape_frame: Signal<Option<usize>>,
     /// Right workbench panel tab: Mounts & Inbox (`Mnt`) | Usage.
@@ -448,7 +446,6 @@ impl Store {
             mounting: signal(HashSet::new()),
             stage_tab: signal(StageTab::Conversation),
             tape_filter: signal(TapeFilter::All),
-            viewport_diff_file: signal(None),
             viewport_tape_frame: signal(None),
             drawer_tab: signal(DrawerTab::Mnt),
             projects: signal(Vec::new()),

@@ -1,16 +1,13 @@
-//! Low-frequency full-width `Changes` (Diff) view (`⌘D`, `Esc` returns to Chat).
+//! One Diff tile per Host, independent of the foreground conversation.
 //! Projects `/mnt/branch` CoW / git-worktree diff summaries, changed files,
 //! and patch lines without any manual `Apply Back` affordance.
 
-use nsh_core::prelude::*;
-use nsh_ui_sdk::{ButtonParts, TabsParts, use_part};
-
-use crate::agent_bridge::ids;
 use crate::components::*;
 use crate::model::{
     BranchInfo, ChangedFile, IsolationBacking, content_hash, is_passing_branch_check,
 };
-use crate::state::{StageTab, Store};
+use crate::state::{Link, Store};
+use nsh_core::prelude::*;
 
 pub fn backing_display(backing: Option<IsolationBacking>) -> (&'static str, bool) {
     match backing {
@@ -105,130 +102,45 @@ fn filter_diff_lines_for_file(lines: &[String], selected: Option<&str>) -> (Vec<
     }
 }
 
-pub fn render(store: Store) -> View {
-    let stage_tabs = use_part::<TabsParts>(ids::STAGE_TAB);
-    let open_editor = use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR);
+pub fn render(store: Store, id: u64, boot: String) -> View {
     let branches = computed(move || {
-        store
-            .with_focused(|i| sorted_branches(i.snap.branches.clone()))
-            .unwrap_or_default()
+        store.instances.with(|list| {
+            list.iter()
+                .find(|i| i.key() == boot && i.link == Link::Live)
+                .map(|i| sorted_branches(i.snap.branches.clone()))
+        })
     });
-
-    let back_btn = if let Some(tabs) = &stage_tabs {
-        tabs.bind_trigger(
-            button_sized_view("← Back to Chat", Tone::Plain, BtnSize::Sm),
-            "conversation",
-            "Chat",
-        )
-    } else {
-        button_sized("← Back to Chat", Tone::Plain, BtnSize::Sm, move || {
-            store.stage_tab.set(StageTab::Conversation);
-        })
-    };
-    let editor_btn = if let Some(ed) = &open_editor {
-        ed.bind_trigger(button_sized_view(
-            "Open in Editor ↗",
-            Tone::Plain,
-            BtnSize::Sm,
-        ))
-    } else {
-        button_sized("Open in Editor ↗", Tone::Plain, BtnSize::Sm, move || {
-            store.open_in_editor()
-        })
-    };
-
-    let header = row()
-        .gap(px(10.0))
-        .child(back_btn.gap(px(6.0)).child(kbd("Esc")))
-        .child(
-            column()
-                .gap(px(1.5))
-                .child(section("Changes · Full-Width Diff"))
-                .child(path(move || {
-                    if let Some(label) =
-                        store.with_focused(|i| format!("{} · /mnt/branch", i.label()))
-                    {
-                        label
-                    } else if let Some(p) = store.focused_project() {
-                        format!("{} · /mnt/branch (idle)", p.display_name())
-                    } else {
-                        "/mnt/branch".into()
-                    }
-                })),
-        )
-        .child(view().flex_1())
-        .child(editor_btn);
-
-    let body_col = column()
+    let body = column()
         .w_full()
-        .gap(px(14.0))
-        .px(px(24.0))
-        .py(px(18.0))
-        .child(header)
+        .gap(px(14.))
+        .px(px(24.))
+        .py(px(18.))
+        .child(path("/mnt/branch"))
         .child(divider_h())
         .child(when(
-            move || branches.with(Vec::is_empty),
-            move || empty_changes_card(store),
+            move || branches.with(|v| v.as_ref().is_none_or(Vec::is_empty)),
+            move || {
+                small(move || {
+                    if branches.with(Option::is_none) {
+                        "Host disconnected"
+                    } else {
+                        "No branch changes to show."
+                    }
+                })
+            },
         ))
         .child(each(
-            move || branches.get(),
+            move || branches.get().unwrap_or_default(),
             branch_card_key,
-            move |item, _| branch_card(store, item.get()),
+            move |item, _| branch_card(store, id, item.get()),
         ));
-
     view()
         .flex()
         .flex_col()
         .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .child(scroll().flex_1().min_h(px(0.0)).child(body_col))
-}
-
-fn empty_changes_card(store: Store) -> View {
-    let stage_tabs = use_part::<TabsParts>(ids::STAGE_TAB);
-    let open_editor = use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR);
-    let tape_btn = if let Some(tabs) = &stage_tabs {
-        tabs.bind_trigger(
-            button_sized_view("Inspect Tape (⌘T)", Tone::Plain, BtnSize::Sm),
-            "tape",
-            "Tape",
-        )
-    } else {
-        button_sized("Inspect Tape (⌘T)", Tone::Plain, BtnSize::Sm, move || {
-            store.stage_tab.set(StageTab::Tape);
-        })
-    };
-    let editor_btn = if let Some(ed) = &open_editor {
-        ed.bind_trigger(button_sized_view(
-            "Open in Editor ↗",
-            Tone::Quiet,
-            BtnSize::Sm,
-        ))
-    } else {
-        button_sized("Open in Editor ↗", Tone::Quiet, BtnSize::Sm, move || {
-            store.open_in_editor()
-        })
-    };
-    card()
-        .p(px(18.0))
-        .gap(px(10.0))
-        .child(
-            row()
-                .gap(px(8.0))
-                .child(view().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(ink::run))
-                .child(body("No branch diff to display").font_weight(FontWeight::SEMIBOLD)),
-        )
-        .child(small(
-            "No branch evidence is available. Check Tape for actions on this Agent.",
-        ))
-        .child(
-            row()
-                .pt(px(4.0))
-                .gap(px(8.0))
-                .child(tape_btn)
-                .child(editor_btn),
-        )
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .child(scroll().flex_1().min_h(px(0.)).child(body))
 }
 
 fn pill(label: String, fg: Hsla, bg: Hsla, border: Hsla) -> View {
@@ -249,7 +161,7 @@ fn pill(label: String, fg: Hsla, bg: Hsla, border: Hsla) -> View {
         )
 }
 
-fn branch_card(store: Store, branch: BranchInfo) -> View {
+fn branch_card(store: Store, id: u64, branch: BranchInfo) -> View {
     let (backing_text, is_fallback) = backing_display(branch.backing_kind);
     let backing_pill = if is_fallback {
         pill(
@@ -283,6 +195,7 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
     );
 
     let mut head_row = row()
+        .flex_wrap()
         .gap(px(8.0))
         .child(body(branch.name.clone()).font_weight(FontWeight::SEMIBOLD))
         .child(backing_pill)
@@ -297,6 +210,12 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
     head_row = head_row.child(view().flex_1());
 
     let mut out = card().p(px(14.0)).gap(px(10.0)).child(head_row);
+    if branch.diff_lines.is_empty()
+        && branch.changed_files.is_empty()
+        && branch.diff_summary.is_none()
+    {
+        out = out.child(small("No changes reported.").text_color(ink::muted));
+    }
     if branch.workspace_ref.is_some() || branch.base.is_some() {
         let revision = branch.root.as_deref().unwrap_or("revision unavailable");
         out = out.child(mono_small(format!(
@@ -333,7 +252,7 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
     if !branch.changed_files.is_empty() {
         let mut files_col = column().gap(px(4.0)).child(section("Changed Files"));
         for file in branch.changed_files {
-            files_col = files_col.child(changed_file_row(store, file));
+            files_col = files_col.child(changed_file_row(store, id, file));
         }
         out = out.child(hairline()).child(files_col);
     }
@@ -341,7 +260,7 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
     if !branch.diff_lines.is_empty() {
         let all_diff_lines = branch.diff_lines;
         let filtered_diff = computed(move || {
-            let sel = store.viewport_diff_file.get();
+            let sel = store.diff_file(id);
             filter_diff_lines_for_file(&all_diff_lines, sel.as_deref())
         });
         let filter_banner = when(
@@ -351,10 +270,7 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
                     .gap(px(8.0))
                     .pb(px(4.0))
                     .child(caption(move || {
-                        format!(
-                            "Focused file: {}",
-                            store.viewport_diff_file.get().unwrap_or_default()
-                        )
+                        format!("Focused file: {}", store.diff_file(id).unwrap_or_default())
                     }))
                     .child(view().flex_1())
                     .child(button_sized(
@@ -362,7 +278,7 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
                         Tone::Quiet,
                         BtnSize::Xs,
                         move || {
-                            store.viewport_diff_file.set(None);
+                            store.select_diff_file(id, None);
                         },
                     ))
             },
@@ -390,7 +306,7 @@ fn branch_card(store: Store, branch: BranchInfo) -> View {
     out
 }
 
-fn changed_file_row(store: Store, file: ChangedFile) -> View {
+fn changed_file_row(store: Store, id: u64, file: ChangedFile) -> View {
     let badge_color = match file.kind.as_str() {
         "A" => ink::run(),
         "D" => ink::danger(),
@@ -407,14 +323,14 @@ fn changed_file_row(store: Store, file: ChangedFile) -> View {
         .rounded(px(crate::components::R_MD))
         .border_1()
         .border_color(move || {
-            if diff_file_matches(store.viewport_diff_file.get().as_deref(), &match_path) {
+            if diff_file_matches(store.diff_file(id).as_deref(), &match_path) {
                 ink::accent_border()
             } else {
                 ink::clear()
             }
         })
         .bg(move || {
-            if diff_file_matches(store.viewport_diff_file.get().as_deref(), &file_path) {
+            if diff_file_matches(store.diff_file(id).as_deref(), &file_path) {
                 ink::accent_wash()
             } else {
                 ink::well()
@@ -423,13 +339,8 @@ fn changed_file_row(store: Store, file: ChangedFile) -> View {
         .cursor_pointer()
         .hover(|s| s.bg(ink::hover()))
         .on_press(move || {
-            store.viewport_diff_file.update(|cur| {
-                if diff_file_matches(cur.as_deref(), &click_path) {
-                    *cur = None;
-                } else {
-                    *cur = Some(click_path.clone());
-                }
-            });
+            let clear = diff_file_matches(store.diff_file(id).as_deref(), &click_path);
+            store.select_diff_file(id, (!clear).then(|| click_path.clone()));
         })
         .child(
             text(file.kind)

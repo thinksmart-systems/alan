@@ -62,7 +62,7 @@ const BAR: f32 = 40.0;
 
 static LAUNCH_ATTACH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static LAUNCH_OPEN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-static LAUNCH_STAGE: std::sync::OnceLock<state::StageTab> = std::sync::OnceLock::new();
+static LAUNCH_STAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static LAUNCH_DRAWER: std::sync::OnceLock<state::DrawerTab> = std::sync::OnceLock::new();
 static LAUNCH_DRAWER_CLOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static LAUNCH_SETTINGS: std::sync::OnceLock<state::SettingsTab> = std::sync::OnceLock::new();
@@ -91,8 +91,7 @@ pub fn open_on_launch(project_dir: std::path::PathBuf) {
 
 /// Explicit launch-time stage view (`--stage conversation|tape|changes`).
 pub fn stage_on_launch(stage: &str) {
-    let parsed = state::StageTab::from_wire(stage).unwrap_or_default();
-    let _ = LAUNCH_STAGE.set(parsed);
+    let _ = LAUNCH_STAGE.set(stage.into());
 }
 
 /// Explicit launch-time Inspector tab (`--drawer context|usage|closed`).
@@ -178,12 +177,14 @@ pub fn App() -> impl IntoElement {
     if let Some(dir) = LAUNCH_OPEN.get() {
         store.open_project(dir.clone(), LaunchMode::Fresh, Posture::Governed);
     }
-    if let Some(stage) = LAUNCH_STAGE.get().copied().or_else(|| {
-        std::env::var("ALAN_GUI_STAGE")
-            .ok()
-            .map(|value| state::StageTab::from_wire(&value).unwrap_or_default())
-    }) {
-        store.stage_tab.set(stage);
+    let env = std::env::var("ALAN_GUI_STAGE").ok();
+    if let Some(stage) = LAUNCH_STAGE.get().or(env.as_ref()) {
+        match stage.trim().to_ascii_lowercase().as_str() {
+            "changes" | "diff" => store.show_diff(),
+            name => store
+                .stage_tab
+                .set(state::StageTab::from_wire(name).unwrap_or_default()),
+        }
     }
     if let Ok(drawer_env) = std::env::var("ALAN_GUI_DRAWER") {
         match <state::DrawerTab as AgentChoice>::from_wire(&drawer_env) {
@@ -765,6 +766,9 @@ pub(crate) fn handle_escape(store: Store) {
         return;
     }
     if store.stage_obscured() {
+        if store.active_diff().is_some() {
+            store.reveal_bound_agent();
+        }
         return;
     }
     if store.stage_tab.get_untracked() != state::StageTab::Conversation {
@@ -1169,20 +1173,16 @@ fn shortcuts(store: Store) {
     });
     on_key("mod+\\", move |_| store.toggle_drawer());
     on_key("mod+i", move |_| store.toggle_drawer());
-    for (key, target) in [
-        ("mod+t", state::StageTab::Tape),
-        ("mod+d", state::StageTab::Changes),
-    ] {
-        on_key(key, move |_| {
-            store.stage_tab.update(|tab| {
-                *tab = if *tab == target {
-                    state::StageTab::Conversation
-                } else {
-                    target
-                };
-            });
+    on_key("mod+d", move |_| store.show_diff());
+    on_key("mod+t", move |_| {
+        store.reveal_bound_agent();
+        store.stage_tab.update(|tab| {
+            *tab = match tab {
+                state::StageTab::Tape => state::StageTab::Conversation,
+                state::StageTab::Conversation => state::StageTab::Tape,
+            }
         });
-    }
+    });
     on_key("mod+.", move |_| {
         if !store.stage_obscured() {
             store.interrupt();
