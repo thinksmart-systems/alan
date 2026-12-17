@@ -36,8 +36,8 @@ use nsh_ui_sdk::nsh_ui_agent::ipc::{
 };
 use nsh_ui_sdk::nsh_ui_agent::{AgentRegistry, ObserveGuard, ObserveOptions, UnobserveParams};
 use nsh_ui_sdk::{
-    ChannelPolicy, LiveAgentBridge, LiveBridgeError, dispatch_ipc_request_with_policy,
-    use_agent_registry, use_live_agent_bridge,
+    ChannelPolicy, LiveBridgeError, dispatch_ipc_request_with_policy, use_agent_registry,
+    use_live_agent_bridge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -233,23 +233,9 @@ pub fn resolve_control_ipc_paths() -> ControlIpcPaths {
 
 /// Starts both Channel A (`control.sock` + `app.json`) and Channel B (`viewport.sock`) IPC
 /// servers once per process on the NSH engine thread, attaching the ambient [`AgentRegistry`]
-/// and an unmount-aware [`LiveAgentBridge`] via [`use_live_agent_bridge`].
-pub fn start_control_servers(store: Store) {
-    let bridge = use_live_agent_bridge();
-    start_control_servers_with_bridge(store, use_agent_registry(), Some(bridge));
-}
-
-/// Starts both Channel A and Channel B IPC servers with an explicit optional [`AgentRegistry`].
-pub fn start_control_servers_with_agent(store: Store, registry: Option<AgentRegistry>) {
-    start_control_servers_with_bridge(store, registry, None);
-}
-
+/// and an unmount-aware live bridge via [`use_live_agent_bridge`].
 #[cfg(unix)]
-fn start_control_servers_with_bridge(
-    _store: Store,
-    registry: Option<AgentRegistry>,
-    bridge: Option<LiveAgentBridge>,
-) {
+pub fn start_control_servers(_store: Store) {
     if !is_control_ipc_enabled() {
         return;
     }
@@ -257,9 +243,10 @@ fn start_control_servers_with_bridge(
     if STARTED.set(()).is_err() {
         return;
     }
-    let Some(registry) = registry else {
+    let Some(registry) = use_agent_registry() else {
         return;
     };
+    let bridge = use_live_agent_bridge();
 
     let paths = resolve_control_ipc_paths();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ControlEnvelope>();
@@ -267,7 +254,7 @@ fn start_control_servers_with_bridge(
     Owner::detached().run(move || {
         drop(spawn(async move {
             while let Some(env) = rx.recv().await {
-                let response = if bridge.as_ref().is_some_and(|b| !b.is_attached()) {
+                let response = if !bridge.is_attached() {
                     IpcResponse::err(
                         env.request.id.clone(),
                         "detached",
@@ -300,12 +287,7 @@ fn start_control_servers_with_bridge(
 }
 
 #[cfg(not(unix))]
-fn start_control_servers_with_bridge(
-    _store: Store,
-    _registry: Option<AgentRegistry>,
-    _bridge: Option<LiveAgentBridge>,
-) {
-}
+pub fn start_control_servers(_store: Store) {}
 
 /// Gracefully shuts down active IPC servers and removes owned socket/`app.json` files.
 pub fn shutdown_control_servers() {
