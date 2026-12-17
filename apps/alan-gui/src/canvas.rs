@@ -657,13 +657,9 @@ fn process_receipts(store: Store) -> View {
 }
 
 fn lost_banner(store: Store) -> View {
-    let reason = move || {
-        store
-            .with_focused(|i| match &i.link {
-                Link::Lost(reason) => Some(reason.clone()),
-                _ => None,
-            })
-            .flatten()
+    let reason = move || match store.with_focused(|i| i.link.clone())? {
+        Link::Lost(reason) => Some(reason),
+        _ => None,
     };
     view().child(when(
         move || reason().is_some(),
@@ -1993,7 +1989,7 @@ fn composer(store: Store) -> View {
             .text_size(move || px(if is_cmd() { ts::CODE } else { ts::READING }))
             .placeholder(move || {
                 if running.get() {
-                    "Queue a message, or ⌘↩ to guide…"
+                    "↩ to queue for later, ⌘↩ to add to this turn…"
                 } else {
                     "Ask Alan, or type / for actions…"
                 }
@@ -2027,13 +2023,13 @@ fn composer(store: Store) -> View {
                     controls = controls
                         .child(bound(
                             &submit_parts,
-                            button_sized_view("Queue", Tone::Quiet, BtnSize::Xs)
+                            button_sized_view("Queue next", Tone::Quiet, BtnSize::Xs)
                                 .tooltip(crate::desktop::hint("Queue for the next turn  ↩")),
                             submit_composer_or_slash,
                         ))
                         .child(bound(
                             &steer_parts,
-                            button_sized_view("Guide", Tone::Quiet, BtnSize::Xs)
+                            button_sized_view("Add to turn", Tone::Quiet, BtnSize::Xs)
                                 .tooltip(crate::desktop::hint("Guide this turn  ⌘↩")),
                             |s| s.submit(true),
                         ));

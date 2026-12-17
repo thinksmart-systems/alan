@@ -305,17 +305,12 @@ fn tag(store: Store, id: Id) -> View {
             }));
         }
     } else if is_agent_like {
-        bar = bar
-            .child(when(is_running, move || {
-                row()
-                    .gap(px(6.))
-                    .child(status_dot(7.0, ink::run))
-                    .child(action("Stop", move || store.interrupt()))
-            }))
-            .child(when(
-                move || active(store, id),
-                move || super::delegation::control_button(store, true),
-            ));
+        bar = bar.child(when(is_running, move || {
+            row()
+                .gap(px(6.))
+                .child(status_dot(7.0, ink::run))
+                .child(action("Stop", move || store.interrupt()))
+        }));
         for (label, tab) in [
             ("Chat", StageTab::Conversation),
             ("Tape", StageTab::Tape),

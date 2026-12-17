@@ -26,7 +26,10 @@ pub(crate) fn control_item(store: Store) -> Option<crate::palette::Item> {
     let i = store.visible_agent()?;
     let (action, rev) = i.snap.delegation?;
     let (label, hint) = match action {
-        "takeover" => ("Take over", "Finish the current turn and pause the queue"),
+        "takeover" => (
+            "Take over",
+            "Block external input and pause the queue. The current turn can finish.",
+        ),
         "handback" => ("Hand back", "Return control without resuming the queue"),
         "grant" => (
             "Allow control",
@@ -54,7 +57,7 @@ pub(crate) fn guide_item(store: Store) -> Option<crate::palette::Item> {
         return None;
     };
     item.command = crate::palette::Command::Guide(key, path, revision);
-    item.label = "Guide".into();
+    item.label = "Add to current turn".into();
     item.hint = "Send this draft to the current turn  ⌘↩".into();
     Some(item)
 }
@@ -79,14 +82,9 @@ pub(crate) fn apply(store: Store, command: &crate::palette::Command) {
     }
 }
 
-pub(super) fn control_button(store: Store, tag: bool) -> impl IntoElement {
+fn control_button(store: Store) -> impl IntoElement {
     each(
-        move || {
-            control_item(store)
-                .into_iter()
-                .chain(if tag { guide_item(store) } else { None })
-                .collect::<Vec<_>>()
-        },
+        move || control_item(store).into_iter().collect::<Vec<_>>(),
         |item: &crate::palette::Item| format!("{:?}", item.command),
         move |item, _| {
             let item = item.get();
@@ -108,16 +106,16 @@ pub(crate) fn control_row(store: Store) -> impl IntoElement {
                 .child(
                     small(
                         move || match store.focused().and_then(|i| i.snap.delegation) {
-                            Some(("takeover", _)) => "External agent has control",
-                            Some(("handback", _)) => "You have control",
-                            _ => "External agent waiting",
+                            Some(("takeover", _)) => "An external agent can send messages",
+                            Some(("handback", _)) => "You have control · External input paused",
+                            _ => "An external agent wants control",
                         },
                     )
                     .text_color(ink::muted)
                     .truncate(),
                 )
                 .child(view().flex_1())
-                .child(control_button(store, false))
+                .child(control_button(store))
         },
     )
 }
