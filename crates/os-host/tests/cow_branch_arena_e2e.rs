@@ -1,4 +1,11 @@
-#![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::print_stderr,
+        reason = "test fixtures fail fast and log Linux guest kernel diagnostics"
+    )
+)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
