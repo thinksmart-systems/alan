@@ -347,7 +347,7 @@ pub async fn discover_unconsolidated_rollouts(
     Ok(exported)
 }
 
-fn is_rollout_writer_locked(path: &Path) -> Result<bool> {
+pub(super) fn is_rollout_writer_locked(path: &Path) -> Result<bool> {
     #[cfg(unix)]
     {
         let file = File::open(path)

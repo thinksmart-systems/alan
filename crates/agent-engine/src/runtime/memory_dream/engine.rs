@@ -182,10 +182,12 @@ pub(crate) fn build_opportunistic_memory_dream_job(
     warning_context: &'static str,
 ) -> Option<MemoryDreamJob> {
     let memory_dir = memory_dir?;
-    let rollouts_dir = machine.rollout_path()?.parent()?.to_path_buf();
+    let current_rollout = machine.rollout_path()?;
+    let rollouts_dir = current_rollout.parent()?.to_path_buf();
     let state = load_dream_state(&memory_dir).ok()?;
     let pending_inbox = count_pending_inbox_items(&memory_dir);
-    let unconsolidated = count_candidate_rollout_files(&rollouts_dir, &state);
+    let unconsolidated =
+        count_candidate_rollout_files(&rollouts_dir, Some(current_rollout.as_path()), &state);
     if !state.should_trigger_dream(unconsolidated, pending_inbox, Utc::now()) {
         return None;
     }
@@ -675,14 +677,24 @@ fn count_pending_inbox_items(memory_dir: &Path) -> usize {
     collect_pending_inbox_items(memory_dir).len()
 }
 
-fn count_candidate_rollout_files(rollouts_dir: &Path, state: &DreamState) -> usize {
+fn count_candidate_rollout_files(
+    rollouts_dir: &Path,
+    current_rollout: Option<&Path>,
+    state: &DreamState,
+) -> usize {
     let Ok(entries) = fs::read_dir(rollouts_dir) else {
         return 0;
     };
     let mut count = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
+        if current_rollout.is_some_and(|active| active == path) {
+            continue;
+        }
         if path.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
+            if super::is_rollout_writer_locked(&path).unwrap_or(true) {
+                continue;
+            }
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
