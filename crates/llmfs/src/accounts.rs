@@ -85,7 +85,10 @@ impl Account {
     /// Register (or replace) the callable Connection for `model`.
     pub(crate) fn insert_call(&self, model: impl Into<String>, connection: Arc<Connection>) {
         let model = model.into();
-        let mut calls = self.calls.lock().expect("account calls poisoned");
+        let mut calls = self
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         calls.insert(model, connection);
         self.models_version.fetch_add(1, Ordering::Relaxed);
         self.info_version.fetch_add(1, Ordering::Relaxed);
@@ -94,7 +97,7 @@ impl Account {
     pub(crate) fn call(&self, model: &str) -> Option<Arc<Connection>> {
         self.calls
             .lock()
-            .expect("account calls poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(model)
             .cloned()
     }
@@ -102,7 +105,7 @@ impl Account {
     pub(crate) fn models(&self) -> Vec<String> {
         self.calls
             .lock()
-            .expect("account calls poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .keys()
             .cloned()
             .collect()
@@ -118,7 +121,10 @@ impl Account {
     }
 
     pub(crate) fn set_quota(&self, snapshot: Option<AccountQuotaSnapshot>) {
-        let mut quota = self.quota.lock().expect("account quota poisoned");
+        let mut quota = self
+            .quota
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         quota.snapshot = snapshot;
         quota.version = quota.version.wrapping_add(1);
         self.info_version.fetch_add(1, Ordering::Relaxed);
@@ -127,13 +133,16 @@ impl Account {
     pub(crate) fn quota(&self) -> Option<AccountQuotaSnapshot> {
         self.quota
             .lock()
-            .expect("account quota poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .snapshot
             .clone()
     }
 
     pub(crate) fn quota_version(&self) -> u32 {
-        self.quota.lock().expect("account quota poisoned").version
+        self.quota
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .version
     }
 
     pub(crate) fn models_version(&self) -> u32 {
@@ -164,7 +173,7 @@ impl Account {
         let models: Vec<serde_json::Value> = self
             .calls
             .lock()
-            .expect("account calls poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .map(|(model, connection)| {
                 let live = connection.live_models();

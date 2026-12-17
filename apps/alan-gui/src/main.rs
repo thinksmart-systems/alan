@@ -15,6 +15,11 @@ fn init_tracing() {
         .try_init();
 }
 
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI --probe subcommand writes human-readable output"
+)]
 fn probe(dir: Option<String>) -> std::process::ExitCode {
     use alan_gui::{client, discovery};
     let _span = tracing::debug_span!("alan_gui.probe", dir = ?dir).entered();
@@ -29,7 +34,13 @@ fn probe(dir: Option<String>) -> std::process::ExitCode {
         None => discovery::discover(&discovery::search_roots()),
     };
     println!("{} candidate(s)", candidates.len());
-    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("failed to start tokio runtime: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     for candidate in candidates {
         println!(
             "— {} · {}",
@@ -70,6 +81,7 @@ fn probe(dir: Option<String>) -> std::process::ExitCode {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::print_stderr, reason = "CLI usage error output")]
 fn main() -> std::process::ExitCode {
     use nsh_platform_macos as platform;
 
@@ -132,6 +144,7 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(clippy::print_stderr, reason = "CLI platform error output")]
 fn main() -> std::process::ExitCode {
     init_tracing();
     let mut args = std::env::args().skip(1);

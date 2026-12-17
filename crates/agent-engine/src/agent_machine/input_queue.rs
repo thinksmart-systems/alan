@@ -26,7 +26,7 @@ pub(crate) async fn admit_input(
     }
     if queue
         .lock()
-        .expect("input queue poisoned")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .admitted_ids
         .contains(&input.id)
     {
@@ -35,7 +35,7 @@ pub(crate) async fn admit_input(
     let mut payload = serde_json::to_value(input)?;
     if let Some(binding) = queue
         .lock()
-        .expect("input queue poisoned")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .bindings
         .get(&input.id)
     {
@@ -44,7 +44,9 @@ pub(crate) async fn admit_input(
     }
     persist_input_event(recorder, "machine_input_admitted_v1", payload).await?;
     {
-        let mut state = queue.lock().expect("input queue poisoned");
+        let mut state = queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.admitted_ids.insert(input.id.clone());
         state.queue_evidence_known |= recorder.is_some();
     }
@@ -133,14 +135,16 @@ pub(crate) async fn remove_input_bindings(
     if let Err(error) = persist_input_removals(recorder, submission_ids).await {
         queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .queue_uncertain_ids
             .extend(submission_ids.iter().cloned());
         crate::runtime::queue_publication::observe(queue).await;
         return Err(error);
     }
     {
-        let mut state = queue.lock().expect("input queue poisoned");
+        let mut state = queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for id in submission_ids {
             state.bindings.remove(id);
             state.settled_ids.insert(id.clone());
@@ -218,7 +222,9 @@ impl super::AgentMachine {
         let disposition = self.persist_input_event(kind, payload).await;
         let queue = self.input_queue();
         {
-            let mut state = queue.lock().expect("input queue poisoned");
+            let mut state = queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for id in ids {
                 if disposition.is_ok() {
                     state.bindings.remove(id);
@@ -264,7 +270,9 @@ impl super::AgentMachine {
         let mut inputs = Vec::new();
         let mut excluded = std::collections::HashSet::new();
         let queue = self.input_queue();
-        let mut queue = queue.lock().expect("input queue poisoned");
+        let mut queue = queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for event in events {
             match event.event_type.as_str() {
                 "machine_model_selected_v1" => {

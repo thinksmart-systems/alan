@@ -28,6 +28,10 @@ struct ProcessGuard {
 }
 
 impl ProcessGuard {
+    #[allow(
+        unsafe_code,
+        reason = "POSIX libc::kill(SIGKILL) on child-owned process group"
+    )]
     async fn kill_group(&self) {
         #[cfg(unix)]
         {
@@ -47,6 +51,10 @@ impl ProcessGuard {
 }
 
 impl Drop for ProcessGuard {
+    #[allow(
+        unsafe_code,
+        reason = "POSIX libc::kill(SIGKILL) on child-owned process group during Drop"
+    )]
     fn drop(&mut self) {
         #[cfg(unix)]
         if let Ok(mut guard) = self.pgid.try_lock()

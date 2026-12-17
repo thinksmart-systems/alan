@@ -303,7 +303,7 @@ impl ArenaExitFlushRegistry {
     ) {
         self.pending
             .lock()
-            .expect("arena exit registry poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(
                 request.workspace_ref.clone(),
                 PendingWinnerEntry {
@@ -318,7 +318,10 @@ impl ArenaExitFlushRegistry {
     ///
     /// On exit its physical clone is still purged, without emitting a duplicate unapplied patch.
     pub fn mark_winner_applied(&self, workspace_ref: &str) -> bool {
-        let mut guard = self.pending.lock().expect("arena exit registry poisoned");
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = guard.get_mut(workspace_ref) {
             entry.applied_to_host = true;
             true
@@ -331,7 +334,7 @@ impl ArenaExitFlushRegistry {
     pub fn pending_count(&self) -> usize {
         self.pending
             .lock()
-            .expect("arena exit registry poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
     }
 
@@ -340,7 +343,10 @@ impl ArenaExitFlushRegistry {
         &self,
     ) -> Result<Vec<ArenaExitFlushReport>, ExecutableArenaError> {
         let entries = {
-            let mut guard = self.pending.lock().expect("arena exit registry poisoned");
+            let mut guard = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.drain().map(|(_, entry)| entry).collect::<Vec<_>>()
         };
 

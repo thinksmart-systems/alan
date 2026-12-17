@@ -1,3 +1,8 @@
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI smoke example writes progress to stdout/stderr"
+)]
 //! Manual write smoke. Use an explicitly selected runtime and boot.
 //! Prompt submission may incur provider costs. Answer requests separately.
 use std::path::Path;

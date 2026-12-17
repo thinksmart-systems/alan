@@ -1,3 +1,4 @@
+#![allow(unsafe_code, reason = "test helpers invoke POSIX or env syscalls")]
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;

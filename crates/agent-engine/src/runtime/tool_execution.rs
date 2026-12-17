@@ -98,10 +98,9 @@ where
         .as_ref()
         .map(|effect| effect.plan(runtime.machine, allow_approved_unknown_effect_execution));
 
-    if matches!(effect_plan.as_ref(), Some(ToolEffectPlan::ConfirmUnknown)) {
-        let effect = effect_lifecycle
-            .as_ref()
-            .expect("effect plan requires a lifecycle");
+    if matches!(effect_plan.as_ref(), Some(ToolEffectPlan::ConfirmUnknown))
+        && let Some(effect) = effect_lifecycle.as_ref()
+    {
         let escalation_reason =
             "Previous side effect attempt has unknown status; explicit confirmation required";
         effect.record_unknown_confirmation(runtime.machine, escalation_reason);
@@ -190,10 +189,9 @@ where
         runtime
             .machine
             .add_tool_message(&tool_call.id, &tool_call.name, replay_payload.clone());
-        effect_lifecycle
-            .as_ref()
-            .expect("replay plan requires a lifecycle")
-            .commit_replay(runtime.machine, &replay_payload, dedupe_reason);
+        if let Some(effect) = effect_lifecycle.as_ref() {
+            effect.commit_replay(runtime.machine, &replay_payload, dedupe_reason);
+        }
         return Ok(ToolExecutionOutcome::Completed);
     }
 

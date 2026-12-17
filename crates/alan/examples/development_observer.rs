@@ -1,3 +1,8 @@
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI example writes observer output to stdout/stderr"
+)]
 //! Qualification-only attachment to an existing product instance; never boots an Agent.
 
 use alan_os_host::{HostCommandPlane, HostEndpointPaths, LocalAttachment};

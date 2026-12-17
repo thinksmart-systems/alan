@@ -39,7 +39,7 @@ impl RuntimeSubmissionQueues {
             .environment
             .active_binding
             .read()
-            .expect("active binding snapshot");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if active
             .as_ref()
             .is_some_and(|(current, _)| current == &binding)
@@ -54,7 +54,7 @@ impl RuntimeSubmissionQueues {
             environment
                 .active_binding
                 .read()
-                .expect("active binding snapshot")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .as_ref()
                 .map(|(binding, _)| {
                     let mut binding = safe(binding);
@@ -143,7 +143,10 @@ impl RuntimeSubmissionQueues {
             })
             .transpose()?;
         let (active, admitted) = {
-            let queue = self.outer_queue.lock().expect("input queue");
+            let queue = self
+                .outer_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let active = if let Some(binding) = &self.deferred_model {
                 Some(binding.clone())
             } else if queue.active_submission_ids.is_empty() {
@@ -152,7 +155,7 @@ impl RuntimeSubmissionQueues {
                 environment
                     .active_binding
                     .read()
-                    .expect("active binding snapshot")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .as_ref()
                     .map(|(binding, _)| safe(binding))
             };
@@ -182,7 +185,7 @@ impl RuntimeSubmissionQueues {
             last_generation: environment
                 .generation_provenance
                 .lock()
-                .expect("generation provenance")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone(),
             publication_version: last.publication_version,
             ..Default::default()

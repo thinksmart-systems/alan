@@ -140,10 +140,12 @@ pub(super) fn project_folder_entries(children: &[DriveFileMeta]) -> Vec<Projecte
 
     let mut out = Vec::with_capacity(children.len());
     for (name, mut group) in by_name {
-        if group.len() == 1 {
+        if group.len() == 1
+            && let Some(meta) = group.pop()
+        {
             out.push(ProjectedEntry {
                 projected_name: name,
-                meta: group.pop().expect("single item").clone(),
+                meta: meta.clone(),
             });
             continue;
         }

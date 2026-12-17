@@ -173,7 +173,8 @@ where
     }
 
     if admitted_calls.is_empty() {
-        let msg = guard_trip_message.expect("empty admitted list implies guard tripped");
+        let msg = guard_trip_message
+            .ok_or_else(|| anyhow::anyhow!("empty admitted subagent list without guard message"))?;
         crate::runtime::ui_surfaces::error_notice(&state.agent_files(), &msg).await?;
         emit(Event::Error {
             message: msg.clone(),

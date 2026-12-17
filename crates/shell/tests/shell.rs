@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! Alan Shell builtins over aP (introduce-alan-shell §3, §5.1). The shell is an
 //! aP-only client: every builtin is generic file IO (walk/open/read/write/clunk
 //! and clone-via-open for spawn) with no agent-specific command. These tests run

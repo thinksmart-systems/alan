@@ -134,12 +134,28 @@ async fn hydrate_pinned_agent(
         }
     };
     let mut opened = opened.into_iter();
-    let queue_events = opened.next().expect("Agent events tail was opened");
-    let requests = opened.next().expect("request tail was opened");
-    let actions = opened.next().expect("action tail was opened");
-    let ui = opened.next().expect("UI tail was opened");
-    let tape = opened.next().expect("tape tail was opened");
-    let output = opened.next().expect("output tail was opened");
+    let (
+        Some(queue_events),
+        Some(requests),
+        Some(actions),
+        Some(ui),
+        Some(tape),
+        Some(output),
+        Some(recovery_ui),
+        Some(recovery_tape),
+    ) = (
+        opened.next(),
+        opened.next(),
+        opened.next(),
+        opened.next(),
+        opened.next(),
+        opened.next(),
+        opened.next(),
+        opened.next(),
+    )
+    else {
+        anyhow::bail!("missing opened watch tails");
+    };
     let mut tails = WatchTails {
         queue_events,
         root_agent_pid: None,
@@ -148,8 +164,8 @@ async fn hydrate_pinned_agent(
         actions,
         ui,
         tape,
-        recovery_ui: opened.next().expect("recovery UI was opened"),
-        recovery_tape: opened.next().expect("recovery Tape was opened"),
+        recovery_ui,
+        recovery_tape,
         ui_history: Vec::new(),
         tape_history: Vec::new(),
     };
@@ -368,10 +384,9 @@ pub(in crate::file_backed) async fn reattach_to_current_agent(
         if index >= reattached.transcript.len() {
             continue;
         }
-        let input = reattached
-            .local_inputs
-            .get_mut(&id)
-            .expect("retained receipt");
+        let Some(input) = reattached.local_inputs.get_mut(&id) else {
+            continue;
+        };
         // A cloned receipt's owner/tape_seen flag is retained evidence, not
         // authority over this Process's hydrated source. Old-owner turns stay
         // visible and unknown; they are neither transferred nor resubmitted.
@@ -529,7 +544,9 @@ pub(in crate::file_backed) async fn reattach_to_current_agent(
                     continue;
                 }
                 let index = reattached.transcript.len();
-                let input = reattached.local_inputs.get_mut(&id).expect("safe receipt");
+                let Some(input) = reattached.local_inputs.get_mut(&id) else {
+                    continue;
+                };
                 input.cell = Some(index);
                 reattached.transcript.insert(index, cell);
             }
@@ -547,10 +564,10 @@ pub(in crate::file_backed) async fn reattach_to_current_agent(
                         .filter(|task| submission_ids.contains(&task.submission_id))
                         .map(|task| task.submission_id.clone()),
                 );
-                if *status != alan_agent_protocol::UiInputStatus::Completed {
-                    let message =
+                if *status != alan_agent_protocol::UiInputStatus::Completed
+                    && let Some(message) =
                         super::super::interrupt::render_input_completion(event, &mut reattached)
-                            .expect("non-completed status has a completion message");
+                {
                     reattached.notice = Some(super::super::app::Notice::warning(message));
                 }
             }

@@ -1,3 +1,4 @@
+#![allow(unsafe_code, reason = "test helpers invoke POSIX or env syscalls")]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;

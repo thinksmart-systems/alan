@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, unsafe_code, reason = "PTY/process test helpers")]
 #![cfg(unix)]
 
 use std::fmt::Write as _;

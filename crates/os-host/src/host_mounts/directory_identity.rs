@@ -1,3 +1,7 @@
+#![allow(
+    unsafe_code,
+    reason = "OS directory handle syscalls (name_to_handle_at / fgetattrlist) for standing grants"
+)]
 //! Filesystem-issued identifiers for standing grants. All queries use the pinned directory.
 use std::fs::File;
 use std::io;

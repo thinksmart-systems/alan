@@ -27,12 +27,12 @@ pub(super) fn build_shell_sandbox_for_mount(
     selected: &NativeToolMount,
 ) -> Sandbox {
     let sandbox_mounts = sandbox_host_mounts(mounts);
-    let shell_mount = sandbox_mounts
-        .iter()
-        .find(|mount| mount.namespace_path == selected.namespace_path)
-        .expect("selected grant is in the native projection");
     // Keep the cwd grant first for command/runtime inspection.
-    let mut shell_mounts = vec![shell_mount.clone()];
+    let mut shell_mounts: Vec<_> = sandbox_mounts
+        .iter()
+        .filter(|mount| mount.namespace_path == selected.namespace_path)
+        .cloned()
+        .collect();
     shell_mounts.extend(
         sandbox_mounts
             .iter()
@@ -72,7 +72,7 @@ pub(super) fn resolve_shell_execution_for_directory(
     })?;
     let suffix = resolved_namespace_dir
         .strip_prefix(&selected.namespace_path)
-        .expect("selected Host Mount is a namespace prefix");
+        .context("selected Host Mount is a namespace prefix")?;
     let host_dir = selected.host_path.join(suffix);
     anyhow::ensure!(
         host_dir.is_dir(),

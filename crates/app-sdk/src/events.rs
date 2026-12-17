@@ -370,8 +370,7 @@ impl AppEventStream {
             Err(err) => err.valid_up_to(),
         };
         if valid_len > 0 {
-            let text = String::from_utf8(self.output_utf8_carry[..valid_len].to_vec())
-                .expect("validated UTF-8 prefix");
+            let text = String::from_utf8_lossy(&self.output_utf8_carry[..valid_len]).into_owned();
             self.output_utf8_carry.drain(..valid_len);
             if !text.is_empty() {
                 self.queued.push_back(AppEvent::TextDelta {

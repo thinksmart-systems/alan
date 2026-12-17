@@ -30,7 +30,7 @@ impl AgentRuntimeService {
         let mut roots: Vec<_> = self
             .process_templates
             .lock()
-            .expect("process templates mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|(_, t)| {
                 !t.ephemeral_rollout
@@ -46,7 +46,7 @@ impl AgentRuntimeService {
         let handles = self
             .root_runtime_handles
             .lock()
-            .expect("Root runtime handles mutex poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         roots
             .into_iter()
             .filter_map(|pid| Some((pid, handles.get(&pid)?.dispatch_observations())))

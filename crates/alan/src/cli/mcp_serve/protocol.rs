@@ -293,7 +293,11 @@ pub(crate) struct ControlWaitGuard {
 
 impl Drop for ControlWaitGuard {
     fn drop(&mut self) {
-        let mut guard = self.collector.buffer.lock().expect("event buffer poisoned");
+        let mut guard = self
+            .collector
+            .buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.control_wait_floors.retain(|(id, _)| *id != self.id);
         guard.reclaim_consumed();
     }
@@ -333,7 +337,7 @@ impl EventCollector {
                                 target
                                     .buffer
                                     .lock()
-                                    .expect("event buffer poisoned")
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                                     .events
                                     .push_back(event);
                                 target.notify.notify_waiters();
@@ -350,21 +354,24 @@ impl EventCollector {
         *collector
             .task
             .lock()
-            .expect("collector task mutex poisoned") = Some(handle);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
         collector
     }
 
     pub(crate) fn record_submission(&self, submission_id: String) {
         self.buffer
             .lock()
-            .expect("event buffer poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pending_submissions
             .push(submission_id);
     }
 
     pub(crate) fn register_control_wait(self: &Arc<Self>) -> ControlWaitGuard {
         let (id, start_seq) = {
-            let mut guard = self.buffer.lock().expect("event buffer poisoned");
+            let mut guard = self
+                .buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.next_control_wait_id += 1;
             let id = guard.next_control_wait_id;
             let start_seq = guard.end_seq();
@@ -379,19 +386,26 @@ impl EventCollector {
     }
 
     pub(crate) fn mark_closed(&self) {
-        self.buffer.lock().expect("event buffer poisoned").closed = true;
+        self.buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed = true;
         self.notify.notify_waiters();
     }
 
     pub(crate) async fn stop(&self) {
-        let tx = self.stop_tx.lock().expect("stop_tx poisoned").take();
+        let tx = self
+            .stop_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Some(tx) = tx {
             let _ = tx.send(());
         }
         let handle = self
             .task
             .lock()
-            .expect("collector task mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(handle) = handle {
             let _ = handle.await;

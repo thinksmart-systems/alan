@@ -172,7 +172,7 @@ impl StreamLeaseGuard {
         {
             let mut active = in_process_leases()
                 .lock()
-                .expect("in-process stream leases mutex poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(existing) = active.get(&canonical_lock_path).cloned() {
                 return Ok(StreamLeaseAcquireResult::Contention {
                     holder: Some(existing),
@@ -187,7 +187,7 @@ impl StreamLeaseGuard {
             Err(fs::TryLockError::WouldBlock) => {
                 in_process_leases()
                     .lock()
-                    .expect("in-process stream leases mutex poisoned")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&canonical_lock_path);
                 let holder = read_lock_metadata_best_effort(&mut file);
                 return Ok(StreamLeaseAcquireResult::Contention { holder });
@@ -195,7 +195,7 @@ impl StreamLeaseGuard {
             Err(fs::TryLockError::Error(err)) => {
                 in_process_leases()
                     .lock()
-                    .expect("in-process stream leases mutex poisoned")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&canonical_lock_path);
                 return Err(err)
                     .with_context(|| format!("acquire stream lease lock {}", lock_path.display()));
@@ -214,7 +214,7 @@ impl StreamLeaseGuard {
             let _ = file.unlock();
             in_process_leases()
                 .lock()
-                .expect("in-process stream leases mutex poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&canonical_lock_path);
             return Err(err)
                 .with_context(|| format!("write stream lease metadata {}", lock_path.display()));
@@ -240,7 +240,7 @@ impl Drop for StreamLeaseGuard {
         }
         in_process_leases()
             .lock()
-            .expect("in-process stream leases mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.canonical_lock_path);
     }
 }

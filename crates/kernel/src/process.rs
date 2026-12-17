@@ -224,8 +224,8 @@ impl ProcessWaitRecord {
 
     /// Encode this record as a single newline-delimited JSON line.
     pub fn to_json_line(&self) -> Vec<u8> {
-        let mut bytes =
-            serde_json::to_vec(self).expect("ProcessWaitRecord serialization is infallible");
+        let mut bytes = serde_json::to_vec(self)
+            .unwrap_or_else(|err| panic!("ProcessWaitRecord serialization is infallible: {err}"));
         bytes.push(b'\n');
         bytes
     }

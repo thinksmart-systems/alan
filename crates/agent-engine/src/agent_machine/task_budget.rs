@@ -34,9 +34,9 @@ pub struct TaskBudgetLimits {
 impl Default for TaskBudgetLimits {
     fn default() -> Self {
         Self {
-            execution_seconds: NonZeroU64::new(1800).expect("positive default"),
-            tool_calls: NonZeroU64::new(256).expect("positive default"),
-            model_calls: NonZeroU64::new(128).expect("positive default"),
+            execution_seconds: NonZeroU64::MIN.saturating_add(1800 - 1),
+            tool_calls: NonZeroU64::MIN.saturating_add(256 - 1),
+            model_calls: NonZeroU64::MIN.saturating_add(128 - 1),
         }
     }
 }

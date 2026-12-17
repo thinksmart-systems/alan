@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! Isolated qualification host: real Shell clients and evaluator, no Host tools.
 //! Run via the harness; baseline facades are not shipped provider capabilities.
 use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};

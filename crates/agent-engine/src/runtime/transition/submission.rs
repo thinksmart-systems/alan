@@ -130,51 +130,42 @@ where
         {
             Err(error)
         }
-        Err(error) if error.is::<crate::agent_machine::task_budget::InheritedExhaustion>() => {
-            if cancel.is_cancelled() {
-                return Err(error);
-            }
-            crate::runtime::task_budget::pause_inherited(
-                state,
-                error
-                    .downcast_ref::<crate::agent_machine::task_budget::InheritedExhaustion>()
-                    .expect("typed inherited exhaustion"),
-                None,
-                emit,
-            )
-            .await?;
-            Ok(())
-        }
-        Err(error) if error.is::<crate::agent_machine::task_budget::Exhausted>() => {
-            if cancel.is_cancelled() {
-                crate::runtime::turn_support::cancel_current_task(
-                    &mut state.machine,
-                    &state.environment.agent_files(),
-                    &state.environment.host_mount_requests(),
-                    emit,
-                )
-                .await?;
-                if let Some(budget) = &state.machine.task_budget {
-                    budget.settle(true).await?;
+        Err(error) => {
+            if let Some(inherited) =
+                error.downcast_ref::<crate::agent_machine::task_budget::InheritedExhaustion>()
+            {
+                if cancel.is_cancelled() {
+                    return Err(error);
                 }
-                state.machine.task_budget_wait = None;
-                return Ok(());
+                crate::runtime::task_budget::pause_inherited(state, inherited, None, emit).await?;
+                Ok(())
+            } else if let Some(exhausted) =
+                error.downcast_ref::<crate::agent_machine::task_budget::Exhausted>()
+            {
+                if cancel.is_cancelled() {
+                    crate::runtime::turn_support::cancel_current_task(
+                        &mut state.machine,
+                        &state.environment.agent_files(),
+                        &state.environment.host_mount_requests(),
+                        emit,
+                    )
+                    .await?;
+                    if let Some(budget) = &state.machine.task_budget {
+                        budget.settle(true).await?;
+                    }
+                    state.machine.task_budget_wait = None;
+                    return Ok(());
+                }
+                if state.machine.has_pending_interaction() {
+                    crate::runtime::task_budget::settle_foreground(state).await?;
+                    return Ok(());
+                }
+                crate::runtime::task_budget::pause(state, exhausted, None, emit).await
+            } else {
+                Err(error)
             }
-            if state.machine.has_pending_interaction() {
-                crate::runtime::task_budget::settle_foreground(state).await?;
-                return Ok(());
-            }
-            crate::runtime::task_budget::pause(
-                state,
-                error
-                    .downcast_ref::<crate::agent_machine::task_budget::Exhausted>()
-                    .expect("typed exhaustion"),
-                None,
-                emit,
-            )
-            .await
         }
-        result => result,
+        Ok(()) => Ok(()),
     };
     if result.is_ok() && (explicit_interrupt || state.machine.submission_was_cancelled()) {
         if let Some(budget) = &state.machine.task_budget {
@@ -272,7 +263,7 @@ where
             } => {
                 let writer = tape_writer
                     .as_ref()
-                    .expect("generation owns the Tape lease");
+                    .ok_or_else(|| anyhow::anyhow!("generation missing Tape lease"))?;
                 state.machine.set_turn_activity(TurnActivityState::Running);
                 let turn_outcome = match Box::pin(run_turn_with_writer(
                     state,
@@ -339,7 +330,9 @@ where
                 } else {
                     cancel
                 };
-                let writer = tape_writer.as_ref().expect("replay owns the Tape lease");
+                let writer = tape_writer
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("replay missing Tape lease"))?;
                 if !resume_with_generation {
                     return explicit_command::replay_command(
                         state,

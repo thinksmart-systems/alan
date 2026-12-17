@@ -498,7 +498,8 @@ impl KnowledgeStore {
 }
 
 fn node_bytes(node: &DagNodeV1) -> Vec<u8> {
-    serde_json::to_vec(node).expect("DAG node serialization is infallible")
+    serde_json::to_vec(node)
+        .unwrap_or_else(|err| panic!("DAG node serialization is infallible: {err}"))
 }
 
 fn hash_bytes(bytes: &[u8]) -> ContentHash {

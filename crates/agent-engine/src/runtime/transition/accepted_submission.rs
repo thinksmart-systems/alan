@@ -80,7 +80,7 @@ pub(crate) fn advance_accepted_submission<'a>(
                 .machine
                 .input_queue()
                 .lock()
-                .expect("input queue poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .active_submission_ids
                 .clear();
         }
@@ -214,7 +214,9 @@ pub(crate) fn advance_accepted_submission<'a>(
             .await;
         let (disposition_uncertain, next_turn_retained) = {
             let queue = state.machine.input_queue();
-            let queue = queue.lock().expect("input queue poisoned");
+            let queue = queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let id = state.machine.current_submission_id();
             (
                 id.is_some_and(|id| queue.queue_uncertain_ids.contains(id)),
@@ -449,7 +451,9 @@ pub(super) async fn begin_turn_dispatch(
 ) -> Result<NamespaceTapeWriter> {
     let queue = state.machine.input_queue();
     let (compatible, mut ids) = {
-        let queue = queue.lock().expect("input queue poisoned");
+        let queue = queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let binding = queue.bindings.get(&submission.id);
         let compatible = queue.queued_next_turn_inputs.iter().all(|(id, _)| {
             id.as_ref()

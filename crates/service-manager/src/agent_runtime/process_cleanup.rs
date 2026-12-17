@@ -43,7 +43,7 @@ impl Drop for ProcessCleanup {
                     let managed_root = service
                         .root_runtime_handles
                         .lock()
-                        .expect("Root runtime handles mutex poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .contains_key(&pid.0);
                     if managed_root {
                         return;

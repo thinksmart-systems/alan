@@ -1,3 +1,4 @@
+#![allow(unsafe_code, reason = "test helpers invoke POSIX or env syscalls")]
 use super::*;
 use crate::{
     FileserverMountAccess, PackageCommand, PackageSnapshot, PackageSnapshotEntry, RootBindingMode,

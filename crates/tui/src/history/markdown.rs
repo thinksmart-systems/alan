@@ -144,8 +144,9 @@ pub(super) fn project(
         let (body_start, style) =
             if (1..=6).contains(&heading) && trimmed.as_bytes().get(heading) == Some(&b' ') {
                 (leading + heading + 1, theme.heading_style(heading))
-            } else if trimmed.starts_with('>') && parse_blockquote(trimmed).is_some() {
-                let (depth, consumed_trimmed) = parse_blockquote(trimmed).expect("checked");
+            } else if trimmed.starts_with('>')
+                && let Some((depth, consumed_trimmed)) = parse_blockquote(trimmed)
+            {
                 let bar_style = theme.rule_style();
                 let quote_bar = if theme.is_dumb {
                     "| ".repeat(depth)
@@ -158,10 +159,12 @@ pub(super) fn project(
                 let quote_atoms = &atoms[lead_chars..lead_chars + consumed_chars];
                 let mut quote_key_idx = 0usize;
                 for ch in quote_bar.chars() {
-                    let atom = quote_atoms
+                    let Some(atom) = quote_atoms
                         .get(quote_key_idx)
                         .or_else(|| quote_atoms.last())
-                        .expect("blockquote has > atom");
+                    else {
+                        break;
+                    };
                     prefix.push(Atom {
                         ch,
                         key: atom.key,

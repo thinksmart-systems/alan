@@ -204,8 +204,7 @@ fn flush_tool_responses(
                 _ => tr.name == expected_name,
             }
         });
-        if let Some(idx) = matched_idx {
-            let tr = remaining[idx].take().expect("checked Some");
+        if let Some(tr) = matched_idx.and_then(|idx| remaining[idx].take()) {
             response_parts.push(Part {
                 function_response: Some(FunctionResponse {
                     id: tr.id,

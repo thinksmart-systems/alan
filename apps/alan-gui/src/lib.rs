@@ -154,9 +154,9 @@ pub fn App() -> impl IntoElement {
     let initial_dark = initial_theme.resolve(dark());
     components::bind_dark_signal(signal(initial_dark));
     components::set_dark(initial_dark);
-    set_tokens(
-        nsh_base::tokens_of(Some(&components::theme_json(initial_dark))).expect("valid theme"),
-    );
+    if let Ok(tokens) = nsh_base::tokens_of(Some(&components::theme_json(initial_dark))) {
+        set_tokens(tokens);
+    }
     effect(move || {
         set_color_scheme(match store.theme.get() {
             ThemeMode::System => Appearance::System,
@@ -270,10 +270,9 @@ pub fn App() -> impl IntoElement {
             effect(move || {
                 let dark_mode = store.theme.get().resolve(dark());
                 components::set_dark(dark_mode);
-                set_tokens(
-                    nsh_base::tokens_of(Some(&components::theme_json(dark_mode)))
-                        .expect("valid theme"),
-                );
+                if let Ok(tokens) = nsh_base::tokens_of(Some(&components::theme_json(dark_mode))) {
+                    set_tokens(tokens);
+                }
             });
             workbench_root(store)
         })

@@ -459,14 +459,17 @@ impl ExecutableArenaCoordinator {
         let verifier_candidates = provisioned
             .iter()
             .map(|item| {
-                let inspection = inspections
-                    .get(&item.candidate_id)
-                    .expect("inspection recorded per contender");
+                let inspection = inspections.get(&item.candidate_id).ok_or_else(|| {
+                    ExecutableArenaError::ExecutionFailed(format!(
+                        "missing inspection for contender `{}`",
+                        item.candidate_id
+                    ))
+                })?;
                 let contender_output = output_by_id
                     .get(item.candidate_id.as_str())
                     .map(|entry| entry.output_text.as_str())
                     .unwrap_or("");
-                VerifierCandidateSummary {
+                Ok(VerifierCandidateSummary {
                     neutral_label: &item.neutral_label,
                     branch_id: &item.candidate_id,
                     workspace_ref: Some(&item.workspace_ref),
@@ -474,9 +477,9 @@ impl ExecutableArenaCoordinator {
                     diff_summary: Some(&inspection.diff_summary),
                     checks_summary: inspection.checks_summary.as_deref(),
                     contender_output,
-                }
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, ExecutableArenaError>>()?;
 
         let verifier_spec =
             match build_verifier_spawn_spec(request, &verifier_mounts, &verifier_candidates) {
@@ -546,7 +549,12 @@ impl ExecutableArenaCoordinator {
             let winner = provisioned
                 .iter()
                 .find(|item| item.candidate_id == scorecard.winner_id)
-                .expect("winner validated against provisioned contenders");
+                .ok_or_else(|| {
+                    ExecutableArenaError::ExecutionFailed(format!(
+                        "winner `{}` not found among provisioned contenders",
+                        scorecard.winner_id
+                    ))
+                })?;
             let winner_inspection = inspections.get(&winner.candidate_id);
             let winner_score = scorecard.scores.get(&winner.candidate_id);
             self.exit_registry.register_winner(

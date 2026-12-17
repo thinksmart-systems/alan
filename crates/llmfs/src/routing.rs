@@ -187,7 +187,10 @@ impl CooldownTable {
         reason: String,
         persist: bool,
     ) -> CooldownEntry {
-        let mut state = self.state.lock().expect("cooldown table poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = CooldownEntry {
             kind,
             until: Instant::now() + duration,
@@ -215,7 +218,10 @@ impl CooldownTable {
     /// The active cooldown for `account`, pruning an expired entry.
     pub(crate) fn active(&self, account: &str) -> Option<CooldownEntry> {
         let now = Instant::now();
-        let mut state = self.state.lock().expect("cooldown table poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         match state.entries.get(account) {
             Some(entry) if entry.until > now => Some(entry.clone()),
             Some(_) => {
@@ -257,7 +263,10 @@ impl CooldownTable {
     /// Snapshot of active cooldowns, sorted by account.
     pub(crate) fn snapshot(&self) -> BTreeMap<String, CooldownEntry> {
         let now = Instant::now();
-        let mut state = self.state.lock().expect("cooldown table poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = state.entries.len();
         state.entries.retain(|_, entry| entry.until > now);
         if state.entries.len() != before {
@@ -286,7 +295,7 @@ impl AffinityTable {
     pub(crate) fn sticky(&self, pool: &str) -> Option<String> {
         self.sticky
             .lock()
-            .expect("affinity table poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(pool)
             .cloned()
     }
@@ -294,14 +303,14 @@ impl AffinityTable {
     pub(crate) fn set_sticky(&self, pool: &str, account: &str) {
         self.sticky
             .lock()
-            .expect("affinity table poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(pool.to_string(), account.to_string());
     }
 
     pub(crate) fn pin_of(&self, pool: &str) -> Option<String> {
         self.pins
             .lock()
-            .expect("affinity table poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(pool)
             .cloned()
     }
@@ -309,7 +318,7 @@ impl AffinityTable {
     pub(crate) fn pin(&self, pool: &str, account: &str) {
         self.pins
             .lock()
-            .expect("affinity table poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(pool.to_string(), account.to_string());
     }
 
@@ -317,7 +326,7 @@ impl AffinityTable {
     pub(crate) fn unpin(&self, pool: &str) -> Option<String> {
         self.pins
             .lock()
-            .expect("affinity table poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(pool)
     }
 
@@ -330,11 +339,11 @@ impl AffinityTable {
     pub(crate) fn clear(&self, pool: &str) {
         self.sticky
             .lock()
-            .expect("affinity table poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(pool);
         self.pins
             .lock()
-            .expect("affinity table poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(pool);
     }
 }

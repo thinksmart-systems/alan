@@ -392,7 +392,11 @@ impl ReifiedMountManager {
     ) -> Result<PathBuf> {
         validate_store_segment("reified mount name", name)?;
         {
-            let guard = self.inner.mounts.lock().expect("reified mounts poisoned");
+            let guard = self
+                .inner
+                .mounts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.contains_key(name) {
                 bail!("reified mount `{name}` is already active");
             }
@@ -403,7 +407,11 @@ impl ReifiedMountManager {
                 .await?;
 
         let raced_handle = {
-            let mut guard = self.inner.mounts.lock().expect("reified mounts poisoned");
+            let mut guard = self
+                .inner
+                .mounts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.contains_key(name) {
                 Some(handle)
             } else {
@@ -421,7 +429,11 @@ impl ReifiedMountManager {
     /// Unmount a single named reified mount owned by this instance.
     pub async fn unmount(&self, name: &str) -> Result<bool> {
         let handle = {
-            let mut guard = self.inner.mounts.lock().expect("reified mounts poisoned");
+            let mut guard = self
+                .inner
+                .mounts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.remove(name)
         };
         let Some(handle) = handle else {
@@ -434,7 +446,11 @@ impl ReifiedMountManager {
     /// Unmount every active reified mount owned by this instance and clean up its instance dir.
     pub async fn unmount_all(&self) -> Result<()> {
         let handles: Vec<(String, ReifiedMountHandle)> = {
-            let mut guard = self.inner.mounts.lock().expect("reified mounts poisoned");
+            let mut guard = self
+                .inner
+                .mounts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *guard).into_iter().collect()
         };
         let mut first_error: Option<anyhow::Error> = None;
@@ -458,7 +474,11 @@ impl ReifiedMountManager {
 
     /// List currently active `(name, mount_point)` pairs owned by this instance.
     pub fn active_mount_points(&self) -> Vec<(String, PathBuf)> {
-        let guard = self.inner.mounts.lock().expect("reified mounts poisoned");
+        let guard = self
+            .inner
+            .mounts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .iter()
             .map(|(name, handle)| (name.clone(), handle.mount_point().to_path_buf()))
@@ -616,6 +636,7 @@ fn set_private_dir_mode(path: &Path) {
 fn set_private_dir_mode(_path: &Path) {}
 
 #[cfg(unix)]
+#[allow(unsafe_code, reason = "POSIX kill(pid, 0) liveness probe")]
 fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;

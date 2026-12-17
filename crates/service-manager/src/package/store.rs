@@ -183,6 +183,10 @@ pub(super) struct PackageStoreLock {
 }
 
 impl PackageStoreLock {
+    #[allow(
+        unsafe_code,
+        reason = "POSIX flock advisory locking on an owned store lock file descriptor"
+    )]
     fn acquire(root: &Path, bootstrap: Option<&super::bootstrap::BootstrapWait>) -> Result<Self> {
         let path = root.join("store.lock");
         let mut options = OpenOptions::new();
@@ -251,6 +255,10 @@ impl PackageStoreLock {
 }
 
 impl Drop for PackageStoreLock {
+    #[allow(
+        unsafe_code,
+        reason = "POSIX flock unlock on an owned store lock file descriptor during Drop"
+    )]
     fn drop(&mut self) {
         #[cfg(unix)]
         {

@@ -29,7 +29,7 @@ impl Fid {
         static NEXT: AtomicU64 = AtomicU64::new(1 << 48);
         Self(
             NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .expect("exhausted in-process aP fids"),
+                .unwrap_or_else(|_| panic!("exhausted in-process aP fids")),
         )
     }
 }

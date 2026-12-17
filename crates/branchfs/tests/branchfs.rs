@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 use std::sync::Arc;
 use std::time::Duration;
 

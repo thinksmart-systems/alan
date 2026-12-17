@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! Pool routing contracts: pre-stream failover, explicit cross-model fallback,
 //! and fail-closed boundaries (ADR-0065 §7).
 

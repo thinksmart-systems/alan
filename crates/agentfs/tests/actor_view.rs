@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! Integration tests for mount-time `AgentActorView` enforcement (`Client`,
 //! `Engine { self_pid }`, `Child { self_pid }`) across `AgentRootFs` and `AgentFs`.
 

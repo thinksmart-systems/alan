@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! End-to-end multi-writer regression suite exercising real `AgentRootFs` +
 //! `ProcFs` + `MountFs` together (ADR-0063 / Task 5.1).
 //!

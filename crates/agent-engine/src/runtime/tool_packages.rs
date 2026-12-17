@@ -729,19 +729,17 @@ fn resolve_tool_secrets(
     resolver: Option<&dyn ToolSecretResolver>,
     scratch_dir: &Path,
 ) -> Result<ResolvedToolSecrets> {
-    if manifest.required_secrets.is_empty() && manifest.required_adc.is_none() {
+    let Some(first_ref) = manifest
+        .required_secrets
+        .first()
+        .or(manifest.required_adc.as_ref())
+    else {
         return Ok(ResolvedToolSecrets {
             env_pairs: Vec::new(),
             scrub_needles: Vec::new(),
             _adc_file: None,
         });
-    }
-
-    let first_ref = manifest
-        .required_secrets
-        .first()
-        .or(manifest.required_adc.as_ref())
-        .expect("checked non-empty secrets");
+    };
     let resolver = resolver.with_context(|| {
         format!(
             "packaged Tool `{}` requires Host Store credential `{}` ({}), but no Host secret store is attached. Configure it with `alan q set-secret {}`.",

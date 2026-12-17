@@ -22,7 +22,7 @@ impl ProcessConnection {
     fn selected_profile_override(&self) -> Option<(u64, String)> {
         self.selected_profile
             .lock()
-            .expect("selected profile mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -61,7 +61,7 @@ impl ConnectionAuthority for ProcessConnection {
             self.sync_root_roles_if_reloaded().await?;
             let default_role = roles
                 .lock()
-                .expect("Process role mounts")
+                .unwrap_or_else(|e| e.into_inner())
                 .default_role()
                 .map(|(target, effort)| (target.to_owned(), effort));
             return match default_role {
@@ -93,7 +93,7 @@ impl ConnectionAuthority for ProcessConnection {
             *self
                 .selected_profile
                 .lock()
-                .expect("selected profile mutex poisoned") = None;
+                .unwrap_or_else(|e| e.into_inner()) = None;
             // Existing unavailable-provider boot mode grants no capture/restore authority.
             return Ok(None);
         }
@@ -142,7 +142,7 @@ impl ConnectionAuthority for ProcessConnection {
                 *self
                     .selected_profile
                     .lock()
-                    .expect("selected profile mutex poisoned") =
+                    .unwrap_or_else(|e| e.into_inner()) =
                     Some((epoch, explicit_profile.to_string()));
                 Ok(captured)
             }
@@ -294,8 +294,7 @@ impl ConnectionAuthority for ProcessConnection {
             *self
                 .selected_profile
                 .lock()
-                .expect("selected profile mutex poisoned") =
-                Some((epoch, identity.profile.clone()));
+                .unwrap_or_else(|e| e.into_inner()) = Some((epoch, identity.profile.clone()));
         }
         Ok(captured)
     }

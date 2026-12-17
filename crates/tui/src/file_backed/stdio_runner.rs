@@ -206,7 +206,12 @@ pub(super) async fn wait_for_stdio_answer_after_submit(
                             _ = root_agent_pid_tick.tick() => {
                                 probe = Some(Box::pin(probe_root_agent_attachment(shell, attachment)));
                             }
-                            result = async { probe.as_mut().expect("probe future").await }, if probe.is_some() => {
+                            result = async {
+                                match probe.as_mut() {
+                                    Some(fut) => fut.await,
+                                    None => std::future::pending().await,
+                                }
+                            }, if probe.is_some() => {
                                 probe = None;
                                 result?;
                             }

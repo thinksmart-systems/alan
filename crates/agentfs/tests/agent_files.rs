@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! agentfs as the read-write file backing of the agent process's state
 //! (`refactor-engine-namespace-native` §4): the agent writes io/output, the
 //! tape, requests and actions as files; the shell writes io/input; consumers

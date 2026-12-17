@@ -59,10 +59,9 @@ impl Sha256 {
                 self.buffer_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let block: &[u8; 64] = data[..64].try_into().expect("64-byte slice");
+        while let Some((block, rest)) = data.split_first_chunk::<64>() {
             compress(&mut self.state, block);
-            data = &data[64..];
+            data = rest;
         }
         if !data.is_empty() {
             self.buffer[..data.len()].copy_from_slice(data);

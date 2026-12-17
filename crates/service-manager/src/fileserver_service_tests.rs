@@ -1,3 +1,4 @@
+#![allow(unsafe_code, reason = "test helpers invoke POSIX or env syscalls")]
 use alan_ap::{ErrorCode, FileKind, Offset, OpenMode, Qid, Stat};
 use async_trait::async_trait;
 

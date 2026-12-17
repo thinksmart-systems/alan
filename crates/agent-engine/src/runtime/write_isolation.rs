@@ -174,7 +174,7 @@ impl SingleGrantWritePermit {
         let mut queues = self
             .queues
             .lock()
-            .expect("shared write queue mutex poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(state) = queues.get_mut(&self.grant_id) else {
             return;
         };
@@ -223,7 +223,7 @@ impl SharedWriteQueueRegistry {
         let queues = self
             .queues
             .lock()
-            .expect("shared write queue mutex poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         queues
             .get(grant_id)
             .is_some_and(|state| state.active_owner.is_some())
@@ -234,7 +234,7 @@ impl SharedWriteQueueRegistry {
         let queues = self
             .queues
             .lock()
-            .expect("shared write queue mutex poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         queues
             .get(grant_id)
             .and_then(|state| state.active_owner.clone())
@@ -269,7 +269,7 @@ impl SharedWriteQueueRegistry {
             let mut queues = self
                 .queues
                 .lock()
-                .expect("shared write queue mutex poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let state = queues.entry(grant_id.to_string()).or_default();
             if state.active_owner.is_none() && state.waiters.is_empty() {
                 state.active_owner = Some(owner_label.to_string());
@@ -429,7 +429,7 @@ impl GitWorktreeIsolationPort {
         let rec = self
             .active
             .lock()
-            .expect("git worktree active mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&allocation.workspace_ref)
             .cloned()
             .with_context(|| format!("unknown workspace_ref `{}`", allocation.workspace_ref))?;
@@ -498,7 +498,7 @@ impl GitWorktreeIsolationPort {
     ) {
         self.grants
             .lock()
-            .expect("git worktree grants mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(
                 grant_id.into(),
                 RegisteredGitGrant {
@@ -512,7 +512,7 @@ impl GitWorktreeIsolationPort {
     pub fn host_worktree_path(&self, workspace_ref: &str) -> Option<PathBuf> {
         self.active
             .lock()
-            .expect("git worktree active mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(workspace_ref)
             .map(|rec| rec.worktree_path.clone())
     }
@@ -528,7 +528,7 @@ impl WorkspaceIsolationPort for GitWorktreeIsolationPort {
             let grants = self
                 .grants
                 .lock()
-                .expect("git worktree grants mutex poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             grants.get(&request.source_grant_id).cloned()
         }
         .with_context(|| {
@@ -578,7 +578,7 @@ impl WorkspaceIsolationPort for GitWorktreeIsolationPort {
 
         self.active
             .lock()
-            .expect("git worktree active mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(
                 workspace_ref.clone(),
                 GitWorktreeRecord {
@@ -684,7 +684,7 @@ impl WorkspaceIsolationPort for GitWorktreeIsolationPort {
         let rec = self
             .active
             .lock()
-            .expect("git worktree active mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(workspace_ref);
         let Some(rec) = rec else {
             return Ok(());

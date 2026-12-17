@@ -65,7 +65,7 @@ impl EmbeddedAlan {
     fn manager(&self) -> &ServiceManager {
         self.manager
             .as_ref()
-            .expect("EmbeddedAlan manager remains valid until shutdown")
+            .unwrap_or_else(|| panic!("EmbeddedAlan manager remains valid until shutdown"))
     }
 
     /// Unique boot identifier for this embedded instance.

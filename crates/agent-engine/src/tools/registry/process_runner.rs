@@ -89,7 +89,7 @@ impl ToolProcessRunner {
         self.inner
             .progress_sinks
             .lock()
-            .expect("progress sink mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(pid, sink);
     }
 
@@ -98,7 +98,7 @@ impl ToolProcessRunner {
         self.inner
             .progress_sinks
             .lock()
-            .expect("progress sink mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&pid);
     }
 
@@ -107,7 +107,7 @@ impl ToolProcessRunner {
         self.inner
             .process_bindings
             .lock()
-            .expect("process binding mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(pid, binding);
     }
 
@@ -116,7 +116,7 @@ impl ToolProcessRunner {
             .inner
             .process_bindings
             .lock()
-            .expect("process binding mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&pid)
             .cloned()
             .context("Process has no Tool execution binding")?;
@@ -124,7 +124,7 @@ impl ToolProcessRunner {
             .inner
             .process_authorities
             .lock()
-            .expect("process authority mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&pid)
             .cloned()
             .context("Process has no live Host Mount authority")?;
@@ -160,7 +160,7 @@ impl ToolProcessRunner {
         self.inner
             .process_bindings
             .lock()
-            .expect("process binding mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&pid)
             .cloned()
     }
@@ -220,7 +220,7 @@ impl ToolProcessRunner {
         self.inner
             .process_authorities
             .lock()
-            .expect("process authority mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(pid, authority);
     }
 
@@ -233,7 +233,7 @@ impl ToolProcessRunner {
         self.inner
             .process_trust_postures
             .lock()
-            .expect("process trust posture mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(pid, trust_posture);
     }
 
@@ -242,7 +242,7 @@ impl ToolProcessRunner {
         self.inner
             .process_trust_postures
             .lock()
-            .expect("process trust posture mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&pid)
             .copied()
     }
@@ -253,22 +253,22 @@ impl ToolProcessRunner {
         inner
             .process_bindings
             .lock()
-            .expect("binding mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&pid);
         inner
             .process_authorities
             .lock()
-            .expect("authority mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&pid);
         inner
             .process_trust_postures
             .lock()
-            .expect("process trust posture mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&pid);
         inner
             .process_tools
             .lock()
-            .expect("process tools mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&pid);
     }
 
@@ -290,7 +290,7 @@ impl ToolProcessRunner {
         self.inner
             .process_tools
             .lock()
-            .expect("process tools mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(pid, per_process);
         Ok(())
     }
@@ -353,7 +353,7 @@ impl ToolProcessRunner {
             .inner
             .process_authorities
             .lock()
-            .expect("process authority mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&pid)
             .cloned();
         let Some(authority) = authority else {
@@ -443,7 +443,7 @@ impl ToolProcessRunner {
             .inner
             .process_tools
             .lock()
-            .expect("process tools mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&authority_pid)
             .and_then(|map| map.get(name))
             .cloned();
@@ -482,14 +482,14 @@ impl ToolProcessRunner {
             .inner
             .process_bindings
             .lock()
-            .expect("process binding mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&authority_pid)
             .cloned();
         let binding = process_binding.or_else(|| {
             self.inner
                 .default_binding
                 .lock()
-                .expect("default binding mutex poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         });
         let Some(mut binding) = binding else {
@@ -502,7 +502,7 @@ impl ToolProcessRunner {
             .inner
             .process_authorities
             .lock()
-            .expect("process authority mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&authority_pid)
             .cloned();
         if let Some(authority) = authority {
@@ -524,7 +524,7 @@ impl ToolProcessRunner {
             .inner
             .process_trust_postures
             .lock()
-            .expect("process trust posture mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&authority_pid)
             .copied()
             .unwrap_or_default();
@@ -538,7 +538,7 @@ impl ToolProcessRunner {
                 .inner
                 .progress_sinks
                 .lock()
-                .expect("progress sink mutex poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&authority_pid)
                 .cloned()
         {
@@ -586,7 +586,7 @@ impl ToolProcessRunner {
                         .inner
                         .read_only_receipts
                         .lock()
-                        .expect("receipt mutex poisoned");
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     receipts.insert(invocation.pid, (authority_pid, name.into(), scope));
                     // shortcut: retain 128 late presentation receipts; expand if routine bursts lose grouping.
                     while receipts.len() > 128 {

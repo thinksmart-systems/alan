@@ -1,3 +1,8 @@
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI example writes baseline output to stdout/stderr"
+)]
 //! Advice-only generation baseline through the existing dev Connection.
 //! Does not submit corpus input to a Machine or dispatch generated Tool calls.
 use std::{path::PathBuf, sync::Arc, time::Duration};

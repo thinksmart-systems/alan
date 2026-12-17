@@ -187,7 +187,11 @@ impl ReifiedNamespacePlan {
                     .iter()
                     .all(|mount| !paths_overlap(candidate, &mount.namespace_path))
             })
-            .expect("more private environment candidates than declared mounts")
+            .unwrap_or_else(|| {
+                self.scratch_tmp
+                    .namespace_path
+                    .join(format!(".alan-env-{}", self.declared_host_mounts.len()))
+            })
     }
 
     /// Derive a plan from namespace mount authority and a projected host cwd.
@@ -349,7 +353,12 @@ impl ReifiedNamespacePlanInput {
                         .filter(|path| path.as_path() != Path::new("/"))
                         .all(|path| !paths_overlap(path, candidate))
                 })
-                .expect("more scratch candidates than reserved mount roots");
+                .unwrap_or_else(|| {
+                    PathBuf::from(format!(
+                        "/.alan-tmp-{}",
+                        declarations.len() + execution_substrate.len()
+                    ))
+                });
         }
         Self {
             declarations,

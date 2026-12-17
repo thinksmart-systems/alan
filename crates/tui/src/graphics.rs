@@ -189,6 +189,10 @@ fn probe_terminal_graphics_unix() -> GraphicsCapability {
 }
 
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX poll/read on stdin for terminal graphics probe"
+)]
 fn read_stdin_bounded(budget: Duration, idle_drain: Duration) -> Vec<u8> {
     let deadline = Instant::now() + budget;
     let mut collected = Vec::new();

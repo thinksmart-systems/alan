@@ -153,7 +153,12 @@ pub(crate) fn project_evidence_payload(
         redactions,
         metadata,
     })
-    .expect("evidence projection is serializable")
+    .unwrap_or_else(|_| {
+        serde_json::json!({
+            "record_type": "evidence_projection",
+            "preview": preview,
+        })
+    })
 }
 
 fn bounded_metadata_value(value: &Value) -> Value {

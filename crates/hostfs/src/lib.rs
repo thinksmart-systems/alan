@@ -5,6 +5,7 @@
 //! owned by `alan-kernel`, while this crate only maps a declared host root to aP
 //! fid operations and rejects any path that escapes that root.
 
+#![allow(unsafe_code, reason = "POSIX dirfd syscalls for hostfs")]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 mod policy;
 
@@ -814,13 +815,12 @@ fn open_root_dir(path: &Path) -> Result<std::fs::File, ErrorCode> {
 }
 
 fn reopen_root_dir(root_dir: &std::fs::File) -> Result<std::fs::File, ErrorCode> {
-    let dot = CString::new(".").expect("a literal dot has no NUL byte");
-    // SAFETY: root_dir owns an open directory descriptor, dot is a valid C string, and the returned
-    // descriptor is checked before ownership is transferred.
+    // SAFETY: root_dir owns an open directory descriptor, `c"."` is a valid C string, and the
+    // returned descriptor is checked before ownership is transferred.
     let fd = unsafe {
         libc::openat(
             root_dir.as_raw_fd(),
-            dot.as_ptr(),
+            c".".as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             0,
         )

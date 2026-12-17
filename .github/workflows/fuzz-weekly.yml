@@ -1,0 +1,64 @@
+name: Fuzz Testing (Weekly)
+
+on:
+  schedule:
+    - cron: "30 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      max_total_time:
+        description: "Bounded seconds per fuzz target"
+        required: false
+        default: "60"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Bounded LibFuzzer (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ap_wire, hostfs_path]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install nightly Rust toolchain (libFuzzer requires -Z sanitizer)
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@cargo-fuzz
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: fuzz
+
+      - name: Run bounded fuzz campaign
+        env:
+          MAX_TOTAL_TIME: ${{ inputs.max_total_time || '60' }}
+        run: |
+          set -euo pipefail
+          cargo +nightly fuzz run "${{ matrix.target }}" -- \
+            -max_total_time="${MAX_TOTAL_TIME}" \
+            -rss_limit_mb=2048
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          retention-days: 14
+          if-no-files-found: ignore

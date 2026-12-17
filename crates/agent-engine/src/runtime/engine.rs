@@ -117,7 +117,10 @@ impl RuntimeSubmissionQueues {
     }
 
     fn pop_outer(&mut self) -> Option<QueuedRuntimeItem> {
-        let mut queue = self.outer_queue.lock().expect("input queue poisoned");
+        let mut queue = self
+            .outer_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if queue.paused || !self.pending_directory_actions.is_empty() {
             None
         } else {
@@ -126,7 +129,10 @@ impl RuntimeSubmissionQueues {
     }
 
     fn pop_outer_deferred(&mut self) -> Option<QueuedRuntimeItem> {
-        let mut queue = self.outer_queue.lock().expect("input queue poisoned");
+        let mut queue = self
+            .outer_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let deferred_index = queue
             .pending
             .iter()
@@ -139,7 +145,7 @@ impl RuntimeSubmissionQueues {
             &mut self
                 .outer_queue
                 .lock()
-                .expect("input queue poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .pending,
             submission,
         );
@@ -353,7 +359,7 @@ fn spawn_with_prepared_runtime_environment(
             .machine
             .input_queue()
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .paused
             || state.machine.has_pending_interaction();
         match super::ui_surfaces::initialize(
@@ -580,7 +586,7 @@ fn spawn_with_prepared_runtime_environment(
                     if queues
                         .outer_queue
                         .lock()
-                        .expect("input queue poisoned")
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .settled_ids
                         .contains(&submission.id)
                     {
@@ -843,7 +849,7 @@ fn spawn_with_prepared_runtime_environment(
                     queues
                         .outer_queue
                         .lock()
-                        .expect("input queue poisoned")
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .pending
                         .extend(
                             outcome

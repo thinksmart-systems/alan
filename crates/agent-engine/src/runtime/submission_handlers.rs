@@ -96,11 +96,10 @@ where
                 );
             }
             if preview.removed_turns > 0 {
-                tape_writer
+                let writer = tape_writer
                     .as_ref()
-                    .expect("rollback owns the Tape lease")
-                    .append_rollback(preview.removed_turns)
-                    .await?;
+                    .ok_or_else(|| anyhow::anyhow!("rollback missing Tape lease"))?;
+                writer.append_rollback(preview.removed_turns).await?;
             }
             // The machine is exclusively borrowed. No suspension between publication and mutation.
             let rollback = runtime.machine.apply_rollback(turns, preview);

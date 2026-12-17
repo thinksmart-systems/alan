@@ -1,3 +1,8 @@
+#![allow(
+    clippy::expect_used,
+    unsafe_code,
+    reason = "PTY integration test helpers"
+)]
 #![cfg(unix)]
 #![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
 

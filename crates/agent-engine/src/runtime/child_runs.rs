@@ -152,14 +152,17 @@ pub struct ChildRunRegistry {
 
 impl ChildRunRegistry {
     pub fn register(&self, record: ChildRunRecord) {
-        let mut records = self.inner.write().expect("child run registry poisoned");
+        let mut records = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         records.insert(record.id.clone(), record);
     }
 
     pub fn get(&self, child_run_id: &str) -> Option<ChildRunRecord> {
         self.inner
             .read()
-            .expect("child run registry poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(child_run_id)
             .cloned()
     }
@@ -173,7 +176,7 @@ impl ChildRunRegistry {
         let mut records = self
             .inner
             .read()
-            .expect("child run registry poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
             .cloned()
             .collect::<Vec<_>>();
@@ -198,7 +201,10 @@ impl ChildRunRegistry {
     /// Delegation metadata remains record-owned; process state never flows in
     /// the opposite direction.
     pub fn reconcile_process_exit(&self, child_run_id: &str, exit_code: i32) {
-        let mut records = self.inner.write().expect("child run registry poisoned");
+        let mut records = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(record) = records.get_mut(child_run_id) else {
             return;
         };
@@ -232,7 +238,10 @@ impl ChildRunRegistry {
         child_run_id: &str,
         state_ref: crate::skills::DelegatedSkillOutputRef,
     ) {
-        let mut records = self.inner.write().expect("child run registry poisoned");
+        let mut records = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(record) = records.get_mut(child_run_id) {
             record.state_ref = Some(state_ref);
             record.updated_at_ms = now_ms();
@@ -266,7 +275,10 @@ impl ChildRunRegistry {
         status: ChildRunStatus,
         error_message: Option<String>,
     ) {
-        let mut records = self.inner.write().expect("child run registry poisoned");
+        let mut records = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = now_ms();
         if let Some(record) = records.get_mut(child_run_id) {
             if !record.status.is_terminal() {
@@ -289,7 +301,10 @@ impl ChildRunRegistry {
         mode: ChildRunTerminationMode,
         reason: impl Into<String>,
     ) -> Result<ChildRunRecord, ChildRunRegistryError> {
-        let mut records = self.inner.write().expect("child run registry poisoned");
+        let mut records = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(record) = records.get_mut(child_run_id) else {
             return Err(ChildRunRegistryError::NotFound);
         };
@@ -326,7 +341,7 @@ impl ChildRunRegistry {
     pub fn termination_request(&self, child_run_id: &str) -> Option<ChildRunTerminationRequest> {
         self.inner
             .read()
-            .expect("child run registry poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(child_run_id)
             .and_then(|record| record.termination.clone())
     }
@@ -337,7 +352,10 @@ impl ChildRunRegistry {
     }
 
     fn update(&self, child_run_id: &str, update: impl FnOnce(&mut ChildRunRecord, u64)) {
-        let mut records = self.inner.write().expect("child run registry poisoned");
+        let mut records = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(record) = records.get_mut(child_run_id) {
             let now = now_ms();
             update(record, now);

@@ -294,7 +294,7 @@ impl PackageService {
 
     /// Reads the current shared catalog under its cross-process transaction lock.
     pub fn catalog(&self) -> Result<PackageCatalog> {
-        let _operation = self.operation.lock().expect("package operation poisoned");
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _transaction = self.refresh()?;
         Ok(self.cached_catalog())
     }
@@ -363,7 +363,7 @@ impl PackageService {
     fn refresh(&self) -> Result<Option<store::PackageStoreLock>> {
         let transaction = self.store.transaction()?;
         if let Some(catalog) = self.store.load()? {
-            self.state.lock().expect("package state poisoned").catalog = catalog;
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = catalog;
         }
         Ok(transaction)
     }
@@ -371,7 +371,7 @@ impl PackageService {
     fn cached_catalog(&self) -> PackageCatalog {
         self.state
             .lock()
-            .expect("package state poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .catalog
             .clone()
     }
@@ -381,7 +381,7 @@ impl PackageService {
         package_id: &str,
         snapshot: PackageSnapshot,
     ) -> Result<()> {
-        let _operation = self.operation.lock().expect("package operation poisoned");
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _transaction = self.refresh()?;
         validate_package_id(package_id)?;
         validate_snapshot(&snapshot)?;
@@ -389,7 +389,7 @@ impl PackageService {
         let existing = self
             .state
             .lock()
-            .expect("package state poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .catalog
             .packages
             .get(package_id)
@@ -425,9 +425,9 @@ impl PackageService {
 
     /// Resolves and verifies one currently active installed/preinstalled package record.
     pub fn resolve(&self, package_id: &str) -> Result<PackageRecord> {
-        let _operation = self.operation.lock().expect("package operation poisoned");
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _transaction = self.refresh()?;
-        let state = self.state.lock().expect("package state poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let record = state
             .catalog
             .packages
@@ -441,9 +441,9 @@ impl PackageService {
 
     /// Acquires an immutable revision reference lease for `package_id`.
     pub fn acquire(self: &Arc<Self>, package_id: &str) -> Result<Arc<PackageReferenceLease>> {
-        let _operation = self.operation.lock().expect("package operation poisoned");
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _transaction = self.refresh()?;
-        let mut state = self.state.lock().expect("package state poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut record = state
             .catalog
             .packages
@@ -478,11 +478,11 @@ impl PackageService {
 
     /// Executes a validated Quartermaster command synchronously inside the operation lock.
     pub fn execute(&self, command: PackageCommand) -> Result<PackageCommandResult> {
-        let _operation = self.operation.lock().expect("package operation poisoned");
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         validate_command(&command)?;
         let request_id = command.request_id().to_string();
         {
-            let state = self.state.lock().expect("package state poisoned");
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(
                 !state.results.contains_key(&request_id),
                 "duplicate package request id"
@@ -533,7 +533,7 @@ impl PackageService {
 
     fn record_result(&self, result: PackageCommandResult) {
         let request_id = result.request_id.clone();
-        let mut state = self.state.lock().expect("package state poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.status = format!("{}:{}", result.action, result.message);
         state.result_order.push(request_id.clone());
         state.results.insert(request_id, result);
@@ -553,7 +553,7 @@ impl PackageService {
         if let Some(existing) = self
             .state
             .lock()
-            .expect("package state poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .catalog
             .packages
             .get(&package_id)
@@ -610,7 +610,7 @@ impl PackageService {
         let existing = self
             .state
             .lock()
-            .expect("package state poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .catalog
             .packages
             .get(&package_id)
@@ -659,7 +659,7 @@ impl PackageService {
 
     /// Retires an obsolete product-owned package without touching operator packages.
     pub(crate) fn retire_preinstalled(&self, package_id: &str) -> Result<()> {
-        let _operation = self.operation.lock().expect("package operation poisoned");
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _transaction = self.refresh()?;
         if self
             .cached_catalog()
@@ -714,7 +714,7 @@ impl PackageService {
             self.store
                 .rollback_staged_package_revisions(staged_revisions.as_ref(), error)?;
         }
-        self.state.lock().expect("package state poisoned").catalog = next;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = next;
         self.store
             .discard_staged_package_revisions(staged_revisions);
         if !retained {
@@ -738,9 +738,9 @@ impl PackageService {
     }
 
     fn release(&self, token: u64, lease: &mut Option<store::PackageLease>) -> Result<()> {
-        let _operation = self.operation.lock().expect("package operation poisoned");
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _transaction = self.refresh()?;
-        let mut state = self.state.lock().expect("package state poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some((package_id, _revision)) = state.leases.get(&token).cloned() else {
             return Ok(());
         };
@@ -781,7 +781,7 @@ impl PackageService {
     }
 
     fn gc_package_revisions(&self, package_id: &str) -> Result<()> {
-        let state = self.state.lock().expect("package state poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let catalog = state.catalog.clone();
         drop(state);
         self.store.gc_package_revisions(package_id, &catalog)
@@ -807,7 +807,7 @@ impl PackageService {
         next.generation = next.generation.saturating_add(1);
         next.packages.insert(record.id.clone(), record);
         self.store.persist_catalog(&next)?;
-        self.state.lock().expect("package state poisoned").catalog = next;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = next;
         Ok(())
     }
 }

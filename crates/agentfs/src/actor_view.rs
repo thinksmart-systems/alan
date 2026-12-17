@@ -150,7 +150,7 @@ impl AgentRootView {
         }
         self.fids
             .lock()
-            .expect("agent root view fids mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&fid)
             .cloned()
             .ok_or(ErrorCode::NotFound)
@@ -171,7 +171,7 @@ impl FileServer for AgentRootView {
             let fids = self
                 .fids
                 .lock()
-                .expect("agent root view fids mutex poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if newfid == Fid::ROOT || fids.contains_key(&newfid) {
                 return Err(ErrorCode::BadRequest);
             }
@@ -198,7 +198,7 @@ impl FileServer for AgentRootView {
             let mut fids = self
                 .fids
                 .lock()
-                .expect("agent root view fids mutex poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let std::collections::hash_map::Entry::Vacant(entry) = fids.entry(newfid) {
                 entry.insert(ViewFid {
                     revision,
@@ -259,7 +259,7 @@ impl FileServer for AgentRootView {
             let mut fids = self
                 .fids
                 .lock()
-                .expect("agent root view fids mutex poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let slot = fids
                 .get_mut(&fid)
                 .filter(|slot| slot.inner_fid == entry.inner_fid)
@@ -295,7 +295,7 @@ impl FileServer for AgentRootView {
             let fids = self
                 .fids
                 .lock()
-                .expect("agent root view fids mutex poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if newfid == Fid::ROOT || fids.contains_key(&newfid) {
                 return Err(ErrorCode::BadRequest);
             }
@@ -331,7 +331,7 @@ impl FileServer for AgentRootView {
             let mut fids = self
                 .fids
                 .lock()
-                .expect("agent root view fids mutex poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let std::collections::hash_map::Entry::Vacant(entry) = fids.entry(newfid) {
                 entry.insert(ViewFid {
                     revision: 0,
@@ -361,7 +361,7 @@ impl FileServer for AgentRootView {
         self.root.remove(entry.inner_fid).await?;
         self.fids
             .lock()
-            .expect("agent root view fids mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&fid);
         Ok(())
     }
@@ -373,7 +373,7 @@ impl FileServer for AgentRootView {
         let entry = self
             .fids
             .lock()
-            .expect("agent root view fids mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
         if let Some((_, agent, _)) = &self.delegate
@@ -431,7 +431,7 @@ impl AgentFsView {
         }
         self.fids
             .lock()
-            .expect("agent fs view fids mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&fid)
             .cloned()
             .ok_or(ErrorCode::NotFound)
@@ -466,7 +466,10 @@ impl AgentFs {
 impl FileServer for AgentFsView {
     async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
         let base = {
-            let fids = self.fids.lock().expect("agent fs view fids mutex poisoned");
+            let fids = self
+                .fids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if newfid == Fid::ROOT || fids.contains_key(&newfid) {
                 return Err(ErrorCode::BadRequest);
             }
@@ -484,7 +487,10 @@ impl FileServer for AgentFsView {
         let mut full_names = base.names;
         full_names.extend_from_slice(names);
         let inserted = {
-            let mut fids = self.fids.lock().expect("agent fs view fids mutex poisoned");
+            let mut fids = self
+                .fids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let std::collections::hash_map::Entry::Vacant(entry) = fids.entry(newfid) {
                 entry.insert(AgentFsViewFid {
                     inner_fid: inner_newfid,
@@ -566,7 +572,7 @@ impl FileServer for AgentFsView {
         let entry = self
             .fids
             .lock()
-            .expect("agent fs view fids mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
         self.fs.clunk(entry.inner_fid).await

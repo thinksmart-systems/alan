@@ -74,7 +74,7 @@ pub(super) fn build_content_exports(
                 max_source_file_bytes,
             )?;
             let mut tools = parsed_manifest
-                .expect("tool kind requires parsed manifest")
+                .context("tool kind requires parsed manifest")?
                 .tools;
             for tool in &mut tools {
                 let source_rel = tool
@@ -136,7 +136,7 @@ pub(super) fn build_content_exports(
                 max_source_file_bytes,
             )?;
             let mut mcps = parsed_manifest
-                .expect("mcp kind requires parsed manifest")
+                .context("mcp kind requires parsed manifest")?
                 .mcps;
             for mcp in &mut mcps {
                 if let McpTransportSpec::Stdio { command, .. } = &mut mcp.transport {
@@ -181,7 +181,7 @@ pub(super) fn build_content_exports(
                 max_source_file_bytes,
             )?;
             let provider = parsed_manifest
-                .expect("provider kind requires parsed manifest")
+                .context("provider kind requires parsed manifest")?
                 .provider
                 .context("provider manifest missing `[provider]` export")?;
             let encoded = serde_json::to_vec_pretty(&provider)?;
@@ -210,7 +210,7 @@ pub(super) fn build_content_exports(
                 max_source_file_bytes,
             )?;
             let mut fileserver = parsed_manifest
-                .expect("fileserver kind requires parsed manifest")
+                .context("fileserver kind requires parsed manifest")?
                 .fileserver
                 .context("fileserver manifest missing `[fileserver]` export")?;
             let source_rel = fileserver
@@ -564,7 +564,7 @@ fn materialize_skill_roots_and_commands(
             let dependencies = detect_availability_dependencies(&entry.bytes);
             let placeholder_mappings = detect_foreign_placeholder_mappings(&entry.bytes);
             let document =
-                command_skill_document(&skill_id, body, &dependencies, &placeholder_mappings);
+                command_skill_document(&skill_id, body, &dependencies, &placeholder_mappings)?;
             ensure!(
                 document.len() <= max_source_file_bytes,
                 "generated command-style Skill exceeds descriptor file size limit"
@@ -671,9 +671,9 @@ fn command_skill_document(
     body: &str,
     dependencies: &[SkillTypedDependency],
     placeholder_mappings: &[(&'static str, &'static str)],
-) -> String {
+) -> Result<String> {
     let yaml_skill_id = serde_yaml::to_string(skill_id)
-        .expect("validated Skill id serialization must succeed")
+        .context("serialize validated Skill id")?
         .trim_start_matches("---\n")
         .trim_end()
         .to_string();
@@ -683,8 +683,7 @@ fn command_skill_document(
     if !dependencies.is_empty() {
         document.push_str("compatibility:\n  dependencies:\n");
         for dependency in dependencies {
-            let yaml = serde_yaml::to_string(dependency)
-                .expect("typed dependency serialization must succeed");
+            let yaml = serde_yaml::to_string(dependency).context("serialize typed dependency")?;
             let yaml = yaml.trim_start_matches("---\n");
             let mut lines = yaml.lines();
             if let Some(first) = lines.next() {
@@ -708,7 +707,7 @@ fn command_skill_document(
     }
     document.push_str("\n\n");
     document.push_str(body);
-    document
+    Ok(document)
 }
 
 fn collect_nested_skill_roots<'a>(
@@ -716,12 +715,7 @@ fn collect_nested_skill_roots<'a>(
 ) -> Result<Vec<PathBuf>> {
     let mut roots = entries
         .filter(|entry| entry.path.ends_with("/SKILL.md"))
-        .map(|entry| {
-            Path::new(&entry.path)
-                .parent()
-                .expect("nested SKILL.md has a parent")
-                .to_path_buf()
-        })
+        .filter_map(|entry| Path::new(&entry.path).parent().map(Path::to_path_buf))
         .filter(|root| !has_non_export_component(root))
         .collect::<Vec<_>>();
     roots.sort();

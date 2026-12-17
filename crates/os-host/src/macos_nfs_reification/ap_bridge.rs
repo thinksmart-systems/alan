@@ -494,6 +494,7 @@ pub(crate) fn map_ap_error(err: ErrorCode) -> u32 {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code, reason = "POSIX geteuid/getegid queries for NFS uid/gid")]
 pub(crate) fn current_uid_gid() -> (u32, u32) {
     // SAFETY: `geteuid` and `getegid` are thread-safe POSIX queries with no pointer arguments.
     unsafe { (libc::geteuid(), libc::getegid()) }

@@ -387,12 +387,14 @@ impl RoutingFlowState {
         match key.code {
             KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
                 let last = entries.len().saturating_sub(1);
-                self.pages.last_mut().expect("routing page").1 = match key.code {
-                    KeyCode::Up => index.saturating_sub(1),
-                    KeyCode::Down => (index + 1).min(last),
-                    KeyCode::Home => 0,
-                    _ => last,
-                };
+                if let Some(current) = self.pages.last_mut() {
+                    current.1 = match key.code {
+                        KeyCode::Up => index.saturating_sub(1),
+                        KeyCode::Down => (index + 1).min(last),
+                        KeyCode::Home => 0,
+                        _ => last,
+                    };
+                }
             }
             KeyCode::Enter => {
                 if let Some(entry) = entries.into_iter().nth(index) {

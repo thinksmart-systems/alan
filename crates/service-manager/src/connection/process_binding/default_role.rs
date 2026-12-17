@@ -66,7 +66,7 @@ impl ProcessConnection {
                 registry.live_default_redirect
                     && roles
                         .lock()
-                        .expect("Process role mounts")
+                        .unwrap_or_else(|e| e.into_inner())
                         .needs_root_reload_sync(registry.reload_epoch)
             }) {
                 return Ok(());
@@ -80,7 +80,7 @@ impl ProcessConnection {
         {
             roles
                 .lock()
-                .expect("Process role mounts")
+                .unwrap_or_else(|e| e.into_inner())
                 .sync_root_after_reload(
                     &self.namespace,
                     registry.llmfs.clone(),
@@ -484,10 +484,9 @@ impl ConnectionService {
                 return;
             }
             let mut next_connections = committed.connections.clone();
-            let updated_profile = next_connections
-                .profiles
-                .get_mut(profile_id)
-                .expect("profile exists");
+            let Some(updated_profile) = next_connections.profiles.get_mut(profile_id) else {
+                return;
+            };
             updated_profile
                 .settings
                 .insert("model".into(), model.to_string());

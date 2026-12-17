@@ -45,7 +45,7 @@ impl crate::agent_runtime::AgentRuntimeService {
                         let template = service_for_mem
                             .last_root_template
                             .lock()
-                            .expect("last root template mutex poisoned");
+                            .unwrap_or_else(|e| e.into_inner());
                         template
                             .as_ref()
                             .and_then(|t| t.process.memory_store_backing.clone())
@@ -90,7 +90,7 @@ impl crate::agent_runtime::AgentRuntimeService {
             let template = self
                 .last_root_template
                 .lock()
-                .expect("last root template mutex poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             match template.as_ref() {
                 Some(t) => (
                     t.process.store_bindings.clone(),
@@ -107,13 +107,13 @@ impl crate::agent_runtime::AgentRuntimeService {
         let root_pid = *self
             .active_root_pid
             .lock()
-            .expect("active root pid mutex poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let scope = self.resolve_active_project_scope(root_pid, &cwd, binding.as_deref());
         let current_id = {
             let state = self
                 .current_root_rollout
                 .lock()
-                .expect("current Root rollout mutex poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             current_rollout_id_from_state(&state)
         };
         (stores, scope, current_id, ephemeral)
@@ -126,16 +126,16 @@ impl crate::agent_runtime::AgentRuntimeService {
         *self
             .last_root_template
             .lock()
-            .expect("last root template mutex poisoned") = Some(template.clone());
+            .unwrap_or_else(|e| e.into_inner()) = Some(template.clone());
         let pending_switch = self
             .next_root_rollout
             .lock()
-            .expect("next root rollout mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take();
         let active_pid = *self
             .active_root_pid
             .lock()
-            .expect("active root pid mutex poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let scope = self.resolve_active_project_scope(
             active_pid,
             &template.process.namespace_cwd,
@@ -149,7 +149,7 @@ impl crate::agent_runtime::AgentRuntimeService {
         let mut current = self
             .current_root_rollout
             .lock()
-            .expect("current Root rollout mutex poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let mut resume_previous = template.resume_persisted_rollout && !template.ephemeral_rollout;
         let mut resume_id = if !template.ephemeral_rollout {
             template.resume_rollout_id.as_deref()
@@ -189,7 +189,7 @@ impl crate::agent_runtime::AgentRuntimeService {
             let mut next = self
                 .next_root_rollout
                 .lock()
-                .expect("next root rollout mutex poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             *next = Some(match target_path {
                 Some(path) => PendingRootRolloutSwitch::Resume(path),
                 None => PendingRootRolloutSwitch::Fresh,
@@ -199,11 +199,11 @@ impl crate::agent_runtime::AgentRuntimeService {
             let pid = *self
                 .active_root_pid
                 .lock()
-                .expect("active root pid mutex poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             pid.and_then(|pid| {
                 self.root_runtime_handles
                     .lock()
-                    .expect("Root runtime handles mutex poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .get(&pid)
                     .cloned()
             })

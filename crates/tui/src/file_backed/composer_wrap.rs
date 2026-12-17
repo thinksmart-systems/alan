@@ -65,7 +65,9 @@ fn wrap_segment(segment: &str, avail: usize) -> Vec<(usize, String)> {
     for (start, token) in tokens(segment) {
         let token_width = str_width(token);
         if used + token_width <= avail {
-            rows.last_mut().expect("row").1.push_str(token);
+            if let Some(last) = rows.last_mut() {
+                last.1.push_str(token);
+            }
             used += token_width;
             continue;
         }
@@ -82,7 +84,9 @@ fn wrap_segment(segment: &str, avail: usize) -> Vec<(usize, String)> {
                 rows.push((start + grapheme_offset, String::new()));
                 used = 0;
             }
-            rows.last_mut().expect("row").1.push_str(grapheme);
+            if let Some(last) = rows.last_mut() {
+                last.1.push_str(grapheme);
+            }
             used += g_width;
         }
     }

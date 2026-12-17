@@ -1,3 +1,9 @@
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI binary writes progress and reports to stdout/stderr"
+)]
+
 use alan_swebench_tooling::{
     MaterializeSwebenchLiteSubsetOptions, materialize_swebench_lite_subset,
 };

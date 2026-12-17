@@ -138,6 +138,10 @@ impl LinuxReifiedNamespaceRunner {
     }
 }
 
+#[allow(
+    unsafe_code,
+    reason = "POSIX libc::mkfifo and libc::fcntl for Linux reified capture pipes"
+)]
 fn capture_pipe(path: &Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
     use std::os::fd::AsRawFd;
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};

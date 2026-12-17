@@ -7,8 +7,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ALAN_BUILD_CHANNEL");
     println!("cargo:rerun-if-env-changed=ALAN_BUILD_COMMIT");
 
-    let pkg_version =
-        env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION must be set by Cargo");
+    let pkg_version = env::var("CARGO_PKG_VERSION")
+        .unwrap_or_else(|err| panic!("CARGO_PKG_VERSION must be set by Cargo: {err}"));
 
     let version = match env::var("ALAN_BUILD_VERSION") {
         Ok(raw) => {

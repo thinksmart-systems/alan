@@ -598,7 +598,7 @@ impl FileServer for AgentFs {
             .ok_or(ErrorCode::NotFound)?
             .read_snapshot
             .as_ref()
-            .expect("finite read snapshot initialized");
+            .ok_or(ErrorCode::Io)?;
         Ok(slice(bytes, offset, count))
     }
 
@@ -619,7 +619,7 @@ impl FileServer for AgentFs {
             // The agent appends assistant output and tape records directly. Output
             // also goes to the IO-scoped io/events stream; both go to the aggregate.
             Node::Output | Node::Tape | Node::UiEvents => {
-                let stream = state.stream_for(&node).expect("stream node");
+                let stream = state.stream_for(&node).ok_or(ErrorCode::Io)?;
                 let is_output = matches!(node, Node::Output);
                 let record = if is_output {
                     format!("output:{}\n", data.len())
@@ -711,7 +711,7 @@ impl FileServer for AgentFs {
             | Node::IoEvents
             | Node::UiEvents
             | Node::RequestsEvents
-            | Node::ActionsEvents => state.stream_for(&node).expect("stream").len().await,
+            | Node::ActionsEvents => state.stream_for(&node).ok_or(ErrorCode::Io)?.len().await,
             Node::Tape => state.materialized_tape()?.len() as u64,
             other => state
                 .computed_bytes(other)
@@ -925,10 +925,10 @@ fn initial_tape_knowledge() -> (KnowledgeStore, ContentHash) {
     let mut knowledge = KnowledgeStore::new();
     let root = knowledge
         .checkpoint_from_blocks(Vec::<ContentHash>::new())
-        .expect("empty tape checkpoint can be created");
+        .unwrap_or_else(|err| panic!("empty tape checkpoint can be created: {err}"));
     knowledge
         .bind_root(TAPE_ROOT_NAME, root.clone(), RootAccess::ReadWrite)
-        .expect("empty tape checkpoint can be bound");
+        .unwrap_or_else(|err| panic!("empty tape checkpoint can be bound: {err}"));
     (knowledge, root)
 }
 

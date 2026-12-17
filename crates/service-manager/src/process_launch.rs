@@ -63,8 +63,20 @@ impl ProcessLaunchContext {
     }
 
     pub fn root() -> Self {
-        Self::new(Namespace::new(), Credentials::user("root-agent"), "/")
-            .expect("root Process launch context is valid")
+        Self {
+            namespace: Namespace::new(),
+            isolation: None,
+            descriptors: BTreeMap::new(),
+            package_references: Vec::new(),
+            packaged_tools: Vec::new(),
+            mcp_mounts: Default::default(),
+            packaged_tool_manifests: Vec::new(),
+            tool_secret_resolver: None,
+            credentials: Credentials::user("root-agent"),
+            cwd: "/".to_string(),
+            live_namespace: None,
+            retained_authorities: Vec::new(),
+        }
     }
 
     pub fn with_descriptor(

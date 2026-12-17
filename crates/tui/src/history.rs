@@ -451,7 +451,9 @@ impl HistoryCell {
                 )
             }
             Self::User(_) | Self::Command(_) | Self::InputTail { .. } => {
-                let (text, command, committed) = self.input_source().expect("input cell");
+                let Some((text, command, committed)) = self.input_source() else {
+                    return Vec::new();
+                };
                 literal::project(
                     text,
                     width,

@@ -84,14 +84,26 @@ struct ModelInfoToml {
 }
 
 static BASE_MODEL_CATALOG: LazyLock<ModelCatalog> = LazyLock::new(|| {
-    let catalog: ModelCatalogToml = toml::from_str(include_str!("../models/catalog.toml"))
-        .expect("runtime model catalog TOML should parse");
+    let empty_provider = || ProviderCatalog {
+        default_model: String::new(),
+        entries: Vec::new(),
+    };
+    let catalog: ModelCatalogToml = match toml::from_str(include_str!("../models/catalog.toml")) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            tracing::error!(%error, "runtime model catalog TOML failed to parse");
+            return ModelCatalog {
+                chatgpt: empty_provider(),
+                openai_responses: empty_provider(),
+                openai_chat_completions: empty_provider(),
+                openai_chat_completions_compatible: empty_provider(),
+                google_gemini_generate_content: empty_provider(),
+            };
+        }
+    };
 
     ModelCatalog {
-        chatgpt: ProviderCatalog {
-            default_model: String::new(),
-            entries: Vec::new(),
-        },
+        chatgpt: empty_provider(),
         openai_responses: ProviderCatalog::from_toml(
             ModelCatalogProvider::OpenAiResponses,
             catalog.openai_responses,
@@ -107,7 +119,10 @@ static BASE_MODEL_CATALOG: LazyLock<ModelCatalog> = LazyLock::new(|| {
         google_gemini_generate_content: ProviderCatalog::from_google_gemini_models(
             alan_llm::gemini_catalog::vertex_baseline_catalog(),
         )
-        .expect("baseline Gemini model catalog is valid"),
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "baseline Gemini model catalog is invalid");
+            empty_provider()
+        }),
     }
 });
 
@@ -271,9 +286,9 @@ impl ProviderCatalog {
             default_model: raw.defaults.model,
             entries,
         };
-        catalog
-            .validate()
-            .expect("bundled runtime model catalog is valid");
+        if let Err(error) = catalog.validate() {
+            tracing::error!(%error, "bundled runtime model catalog is invalid");
+        }
         catalog
     }
 

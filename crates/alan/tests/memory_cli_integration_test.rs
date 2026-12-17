@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 use std::fs;
 use std::path::Path;
 use std::process::Command;

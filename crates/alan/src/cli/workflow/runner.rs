@@ -640,6 +640,10 @@ async fn wait_for_cancel(cancel: &mut Option<&mut tokio::sync::watch::Receiver<b
     }
 }
 
+#[allow(
+    unsafe_code,
+    reason = "POSIX kill(-pgid, SIGKILL) to reap child process group"
+)]
 async fn terminate_and_reap(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id()

@@ -158,10 +158,11 @@ impl ChildEventWatchers {
             tokio::select! {
                 biased;
                 res = async {
-                    self.wait_rx
-                        .as_mut()
-                        .expect("guarded by is_some")
-                        .await
+                    if let Some(wait_rx) = self.wait_rx.as_mut() {
+                        wait_rx.await
+                    } else {
+                        std::future::pending().await
+                    }
                 }, if self.wait_rx.is_some() => {
                     self.wait_rx = None;
                     if let Ok(exit_res) = res {

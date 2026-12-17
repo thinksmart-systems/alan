@@ -69,7 +69,7 @@ impl NamespaceAgentFiles {
     ) -> Option<alan_agent_protocol::ReasoningEffort> {
         self.submission_reasoning_efforts
             .lock()
-            .expect("submission reasoning effort mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(submission_id)
     }
     fn client(&self) -> NamespaceClient {
@@ -105,13 +105,13 @@ impl NamespaceAgentFiles {
             if let Some(schema) = record.response_schema {
                 self.submission_response_schemas
                     .lock()
-                    .expect("submission response schema mutex poisoned")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(record.submission_id.clone(), schema);
             }
             if let Some(effort) = record.reasoning_effort {
                 self.submission_reasoning_efforts
                     .lock()
-                    .expect("submission reasoning effort mutex poisoned")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(record.submission_id.clone(), effort);
             }
             let text_part = (!record.body.trim().is_empty() || record.parts.is_empty())

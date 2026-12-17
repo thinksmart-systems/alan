@@ -48,7 +48,7 @@ impl PackageStoreBackend {
         match self {
             Self::Disk(store) => store.verify_revision(record),
             Self::InMemory(revisions) => {
-                let guard = revisions.lock().expect("in-memory revisions poisoned");
+                let guard = revisions.lock().unwrap_or_else(|e| e.into_inner());
                 ensure!(
                     guard.contains_key(&(record.id.clone(), record.revision.clone())),
                     "in-memory package revision missing for `{}`",
@@ -82,13 +82,10 @@ impl PackageStoreBackend {
             }
             Self::InMemory(revisions) => {
                 let (files, manifest) = materializer::materialize_in_memory(snapshot)?;
-                revisions
-                    .lock()
-                    .expect("in-memory revisions poisoned")
-                    .insert(
-                        (package_id.to_string(), revision.to_string()),
-                        Arc::new(files),
-                    );
+                revisions.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    (package_id.to_string(), revision.to_string()),
+                    Arc::new(files),
+                );
                 Ok(manifest)
             }
         }
@@ -106,7 +103,7 @@ impl PackageStoreBackend {
             Self::InMemory(revisions) => {
                 let files = revisions
                     .lock()
-                    .expect("in-memory revisions poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .get(&(package_id.to_string(), revision.to_string()))
                     .cloned()
                     .with_context(|| format!("in-memory package `{package_id}` missing"))?;
@@ -149,7 +146,7 @@ impl PackageStoreBackend {
         if let Self::InMemory(revisions) = self {
             revisions
                 .lock()
-                .expect("in-memory revisions poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .retain(|(id, _), _| id != package_id);
         }
     }
@@ -165,7 +162,7 @@ impl PackageStoreBackend {
                     .collect();
                 revisions
                     .lock()
-                    .expect("in-memory revisions poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .retain(|key, _| referenced.contains(key));
                 Ok(())
             }
@@ -186,7 +183,7 @@ impl PackageStoreBackend {
                     .map(|record| record.revision.clone());
                 revisions
                     .lock()
-                    .expect("in-memory revisions poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .retain(|(id, rev), _| {
                         id != package_id || active.as_deref() == Some(rev.as_str())
                     });

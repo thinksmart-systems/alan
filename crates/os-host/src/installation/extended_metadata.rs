@@ -1,3 +1,7 @@
+#![allow(
+    unsafe_code,
+    reason = "POSIX/macOS xattr, ACL, and fchown FFI for host file adoption"
+)]
 //! Descriptor-bound permission metadata used when adopting Host-owned files.
 
 use std::{

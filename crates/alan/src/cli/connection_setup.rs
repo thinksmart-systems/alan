@@ -158,7 +158,7 @@ pub(crate) fn fresh_login_profile_id(connections: &ConnectionsFile, prefix: &str
         .find(|id| {
             !connections.profiles.contains_key(id) && !connections.credentials.contains_key(id)
         })
-        .expect("a finite Connection store cannot exhaust profile names")
+        .unwrap_or_else(|| format!("{prefix}-main"))
 }
 
 /// Persist a preset login through the Connection Service and Host credential store.

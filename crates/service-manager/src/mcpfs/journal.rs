@@ -23,18 +23,22 @@ impl Journal {
     // Allocate stream paths downwards, apart from the bounded catalog's
     // ascending entry numbers. Keep the catalog version in Qid.version.
     pub fn segment(&self) -> (u64, Arc<Stream>) {
-        let state = self.0.lock().expect("MCP journal poisoned");
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         (u64::MAX - state.epoch, state.events.clone())
     }
 
     pub fn events(&self) -> Arc<Stream> {
-        self.0.lock().expect("MCP journal poisoned").events.clone()
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .events
+            .clone()
     }
 
     pub fn results_len(&self) -> usize {
         self.0
             .lock()
-            .expect("MCP journal poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .results
             .iter()
             .map(Vec::len)
@@ -44,7 +48,7 @@ impl Journal {
     pub fn results(&self) -> Vec<u8> {
         self.0
             .lock()
-            .expect("MCP journal poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .results
             .iter()
             .flatten()
@@ -53,7 +57,7 @@ impl Journal {
     }
 
     pub fn publish(&self, effect: Uuid, status: &str, result: Option<Value>) {
-        let mut state = self.0.lock().expect("MCP journal poisoned");
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.seq += 1;
         let seq = state.seq;
         let mut row = json!({"seq":seq,"effect_id":effect,"status":status});

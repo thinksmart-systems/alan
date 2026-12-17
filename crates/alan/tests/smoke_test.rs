@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! File-native runtime smoke tests through an explicit ephemeral Alan OS Host.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]

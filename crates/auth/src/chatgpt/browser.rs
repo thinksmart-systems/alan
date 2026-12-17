@@ -13,7 +13,7 @@ pub(super) use crate::browser::{parse_http_request_target, read_http_request_hea
 use crate::pkce::generate_pkce;
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
-use std::io::{self, BufRead, IsTerminal};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::time::Duration;
 use tracing::{debug, warn};
 use url::Url;
@@ -73,12 +73,21 @@ impl ChatgptAuthManager {
                     ?error,
                     "Failed to open browser automatically for ChatGPT login"
                 );
-                eprintln!("Open this URL in your browser:\n{}", pending.auth_url);
+                let _ = writeln!(
+                    io::stderr(),
+                    "Open this URL in your browser:\n{}",
+                    pending.auth_url
+                );
             }
         } else {
-            println!("Open this URL in your browser:\n{}", pending.auth_url);
+            let _ = writeln!(
+                io::stdout(),
+                "Open this URL in your browser:\n{}",
+                pending.auth_url
+            );
         }
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "Waiting for browser callback on {} (if running remotely or over SSH, paste the final redirect URL here and press Enter):",
             pending.redirect_uri
         );
@@ -145,7 +154,11 @@ impl ChatgptAuthManager {
                                 return Ok((completion, None));
                             }
                             Err(err) => {
-                                eprintln!("{err}. Paste the full redirect URL starting with {}:", pending.redirect_uri);
+                                let _ = writeln!(
+                                    io::stderr(),
+                                    "{err}. Paste the full redirect URL starting with {}:",
+                                    pending.redirect_uri
+                                );
                             }
                         },
                         None => {

@@ -670,7 +670,7 @@ pub async fn run_connection_login(profile_id: &str, open_browser: bool) -> Resul
             let profile = connections
                 .profiles
                 .get_mut(profile_id)
-                .expect("validated profile");
+                .context("validated profile")?;
             let normalized = normalize_profile_settings(profile.provider, &profile.settings);
             validate_profile_settings(profile.provider, &normalized)?;
             if profile.credential_id.as_deref() != Some(&credential_id)

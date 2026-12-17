@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! Property-based tests for kernel namespace path normalization, mount
 //! precedence, union ordering, and capability confinement.
 

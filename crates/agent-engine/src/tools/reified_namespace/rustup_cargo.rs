@@ -205,9 +205,8 @@ fn validate_config(bytes: &str, args: &[String]) -> Result<(), String> {
             })
         || cargo_subcommand(args).is_some_and(|command| {
             let target = if command == "help" {
-                let index = crate::tools::sandbox::command_options::cargo_subcommand_index(args)
-                    .expect("a selected Cargo subcommand has an index");
-                help_target(&args[index + 1..])
+                crate::tools::sandbox::command_options::cargo_subcommand_index(args)
+                    .and_then(|index| help_target(&args[index + 1..]))
             } else {
                 Some(command)
             };
@@ -421,14 +420,13 @@ pub(super) fn inspect(
             let mut files = snapshots
                 .iter()
                 .map(|input| {
-                    input.namespace_root.join(
-                        input
-                            .path
-                            .strip_prefix(&input.root)
-                            .expect("inspected root contains config"),
-                    )
+                    input
+                        .path
+                        .strip_prefix(&input.root)
+                        .map(|relative| input.namespace_root.join(relative))
+                        .map_err(|_| "inspected Cargo config path escaped root".to_string())
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>, _>>()?;
             files.extend(native_config_files);
             if writes_cargo_configuration(&script, &files, &inspected_directories)
                 .map_err(|error| error.to_string())?

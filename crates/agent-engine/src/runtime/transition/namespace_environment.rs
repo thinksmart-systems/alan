@@ -410,7 +410,7 @@ impl NamespaceRuntimeEnvironment {
         queue: &Arc<std::sync::Mutex<crate::agent_machine::input_queue::MachineInputQueue>>,
     ) {
         let mut bindings = self.model_bindings.lock().await;
-        let queue = queue.lock().expect("input queue poisoned");
+        let queue = queue.lock().unwrap_or_else(|p| p.into_inner());
         bindings
             .captured
             .retain(|id, _| queue.bindings.contains_key(id));
@@ -495,10 +495,11 @@ impl NamespaceRuntimeEnvironment {
         self,
         authority: Arc<dyn super::super::model_binding::ConnectionAuthority>,
     ) -> Self {
-        self.model_bindings
-            .try_lock()
-            .expect("new environment")
-            .authority = Some(authority);
+        if let Ok(mut bindings) = self.model_bindings.try_lock() {
+            bindings.authority = Some(authority);
+        } else {
+            tracing::error!("model_bindings unexpectedly contended in with_connection_authority");
+        }
         self
     }
 
@@ -529,7 +530,10 @@ impl NamespaceRuntimeEnvironment {
 
     pub(crate) fn generation(&self) -> NamespaceGeneration {
         use super::super::model_binding::DEFAULT_GENERATION_ROLE;
-        if let Some((_, callable)) = &*self.active_binding.read().expect("active binding snapshot")
+        if let Some((_, callable)) = &*self
+            .active_binding
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
         {
             return NamespaceGeneration {
                 root: callable.root.clone(),
@@ -568,7 +572,7 @@ impl NamespaceRuntimeEnvironment {
     ) -> Option<serde_json::Value> {
         self.submission_response_schemas
             .lock()
-            .expect("submission response schema mutex poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .remove(submission_id)
     }
 
@@ -578,7 +582,7 @@ impl NamespaceRuntimeEnvironment {
     ) -> Option<alan_agent_protocol::ReasoningEffort> {
         self.submission_reasoning_efforts
             .lock()
-            .expect("submission reasoning effort mutex poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .get(submission_id)
             .copied()
     }
@@ -589,7 +593,7 @@ impl NamespaceRuntimeEnvironment {
     ) -> Option<alan_agent_protocol::ReasoningEffort> {
         self.submission_reasoning_efforts
             .lock()
-            .expect("submission reasoning effort mutex poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .remove(submission_id)
     }
 

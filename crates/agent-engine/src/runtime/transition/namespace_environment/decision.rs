@@ -200,7 +200,10 @@ impl NamespaceRuntimeEnvironment {
     }
 
     fn active_decision_target(&self) -> (InProcessTransport, String) {
-        if let Some((_, callable)) = &*self.active_binding.read().expect("active binding snapshot")
+        if let Some((_, callable)) = &*self
+            .active_binding
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
         {
             return (
                 callable.root.clone(),

@@ -315,13 +315,7 @@ impl Default for AgentProcessConfig {
         Self {
             agent_config: AgentConfig::default(),
             core_config_source: crate::ConfigSourceKind::Default,
-            agent_definition: crate::ResolvedAgentDefinition::from_process_inputs(
-                None,
-                &[],
-                &[],
-                crate::ConfigSourceKind::Default,
-            )
-            .expect("empty Agent Definition is valid"),
+            agent_definition: crate::ResolvedAgentDefinition::default(),
             namespace_cwd: PathBuf::from("/"),
             memory_store_bound: false,
             store_bindings: None,
@@ -342,13 +336,7 @@ impl From<crate::config::Config> for AgentProcessConfig {
         Self {
             agent_config: AgentConfig::from(config),
             core_config_source: crate::ConfigSourceKind::Default,
-            agent_definition: crate::ResolvedAgentDefinition::from_process_inputs(
-                None,
-                &[],
-                &[],
-                crate::ConfigSourceKind::Default,
-            )
-            .expect("empty Agent Definition is valid"),
+            agent_definition: crate::ResolvedAgentDefinition::default(),
             namespace_cwd: PathBuf::from("/"),
             memory_store_bound: false,
             store_bindings: None,
@@ -369,13 +357,7 @@ impl From<crate::LoadedConfig> for AgentProcessConfig {
         Self {
             agent_config: AgentConfig::from(loaded.config),
             core_config_source: loaded.source,
-            agent_definition: crate::ResolvedAgentDefinition::from_process_inputs(
-                None,
-                &[],
-                &[],
-                crate::ConfigSourceKind::Default,
-            )
-            .expect("empty Agent Definition is valid"),
+            agent_definition: crate::ResolvedAgentDefinition::default(),
             namespace_cwd: PathBuf::from("/"),
             memory_store_bound: false,
             store_bindings: None,

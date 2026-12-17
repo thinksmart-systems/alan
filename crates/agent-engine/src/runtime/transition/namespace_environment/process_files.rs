@@ -197,8 +197,9 @@ impl NamespaceProcessFiles {
                 }
             }
         }
-        Err(last_stale_error.expect("a retry requires a stale launch error"))
-            .with_context(|| format!("spawn {executable} after namespace changes"))
+        Err(last_stale_error
+            .unwrap_or_else(|| anyhow::anyhow!("stale namespace launch retry budget exhausted")))
+        .with_context(|| format!("spawn {executable} after namespace changes"))
     }
 
     #[cfg(test)]
@@ -280,7 +281,9 @@ impl NamespaceProcessFiles {
             .clone_with_document_retained("/proc/clone", &exec_spec, retained)
             .await
             .with_context(|| format!("spawn {executable} through /proc/clone"))?;
-        Ok(retained.clone().expect("successful spawn retained its PID"))
+        retained
+            .clone()
+            .context("successful spawn did not retain its PID")
     }
 
     pub(super) async fn read_process_result(

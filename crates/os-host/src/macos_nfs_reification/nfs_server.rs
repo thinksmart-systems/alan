@@ -84,7 +84,7 @@ impl NfsService {
     pub fn root_fh(&self) -> [u8; NFS_FH_LEN] {
         self.inodes
             .read()
-            .expect("inode table lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .encode_fh(ROOT_FILE_ID)
     }
 
@@ -503,7 +503,7 @@ impl NfsService {
             let entry_fh = self
                 .inodes
                 .read()
-                .expect("inode table lock poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .encode_fh(*entry_id);
 
             used_max += entry_max;
@@ -622,14 +622,20 @@ impl NfsService {
     }
 
     fn resolve_fh(&self, raw_fh: &[u8]) -> Result<(u64, Vec<String>), u32> {
-        let table = self.inodes.read().expect("inode table lock poisoned");
+        let table = self
+            .inodes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let fileid = table.decode_fh(raw_fh)?;
         let path = table.path_of(fileid).ok_or(NFS3ERR_STALE)?;
         Ok((fileid, path))
     }
 
     fn intern_and_encode_fh(&self, path: Vec<String>) -> Result<(u64, [u8; NFS_FH_LEN]), u32> {
-        let mut table = self.inodes.write().expect("inode table lock poisoned");
+        let mut table = self
+            .inodes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let id = table.intern(path)?;
         let fh = table.encode_fh(id);
         Ok((id, fh))
@@ -641,7 +647,10 @@ impl NfsService {
         dir_path: &[String],
         children: &[String],
     ) -> Vec<(u64, String)> {
-        let mut table = self.inodes.write().expect("inode table lock poisoned");
+        let mut table = self
+            .inodes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let parent_id = if dir_path.is_empty() {
             ROOT_FILE_ID
         } else {

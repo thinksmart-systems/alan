@@ -114,6 +114,10 @@ pub(crate) async fn connect_external_mount(
     Ok((spec.namespace_path.clone(), imported, spec.access))
 }
 
+#[allow(
+    unsafe_code,
+    reason = "POSIX geteuid for same-UID Unix socket peer check"
+)]
 fn verify_same_uid(stream: &UnixStream, socket_path: &Path) -> Result<()> {
     let cred = stream
         .peer_cred()

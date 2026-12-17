@@ -83,12 +83,31 @@ impl Snapshot {
             .request
             .candidates
             .iter()
-            .map(|c| serde_json::json!({"value":c.id,"label":c.id}))
+            .map(|c| alan_agent_protocol::StructuredInputOption {
+                value: c.id.clone(),
+                label: c.id.clone(),
+                description: None,
+            })
             .collect::<Vec<_>>();
         crate::approval::PendingStructuredInputRequest {
-            request_id:format!("work:{}", self.work_id), title:"Choose source owner".into(), prompt:self.request.question.clone(),
-            questions:serde_json::from_value(serde_json::json!([{"id":"owner","label":"Owner",
-                "prompt":"Choose a captured owner candidate", "kind":"single_select","required":true,"options":options}])).expect("validated owner candidates form one question"),
+            request_id: format!("work:{}", self.work_id),
+            title: "Choose source owner".into(),
+            prompt: self.request.question.clone(),
+            questions: vec![alan_agent_protocol::StructuredInputQuestion {
+                id: "owner".into(),
+                label: "Owner".into(),
+                prompt: "Choose a captured owner candidate".into(),
+                kind: alan_agent_protocol::StructuredInputKind::SingleSelect,
+                required: true,
+                placeholder: None,
+                help_text: None,
+                default_value: None,
+                default_values: Vec::new(),
+                min_selected: None,
+                max_selected: None,
+                options,
+                presentation_hints: Vec::new(),
+            }],
         }
     }
 

@@ -319,10 +319,12 @@ impl SupervisorRuntime {
     ) {
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
         let (commands_tx, commands_rx) = tokio::sync::mpsc::unbounded_channel();
-        let exits = self
-            .exit_rx
-            .take()
-            .expect("SupervisorRuntime started more than once");
+        let Some(exits) = self.exit_rx.take() else {
+            let task = tokio::spawn(async {
+                anyhow::bail!("SupervisorRuntime started more than once");
+            });
+            return (shutdown, commands_tx, task);
+        };
         let task = tokio::spawn(run_supervisor(self, shutdown_rx, commands_rx, exits));
         (shutdown, commands_tx, task)
     }
