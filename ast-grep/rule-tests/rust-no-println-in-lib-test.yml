@@ -1,0 +1,76 @@
+id: rust-no-println-in-lib
+valid:
+  - |
+    fn run() {
+        tracing::info!("started");
+        tracing::warn!("retrying");
+    }
+  - |
+    // println!("ignored in comment");
+    const S: &str = "eprintln!(\"ignored in string\")";
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn debug_output() {
+            println!("test output");
+            eprintln!("test stderr");
+        }
+    }
+  - |
+    #[test]
+    fn standalone_test() {
+        println!("ok");
+    }
+  - |
+    #[test]
+    #[ignore]
+    fn ignored_test() {
+        println!("ignored test output");
+    }
+  - |
+    #[cfg(test)]
+    #[allow(dead_code)]
+    mod test_helpers {
+        fn dump() {
+            eprintln!("helper debug");
+        }
+    }
+invalid:
+  - |
+    pub fn log_status(msg: &str) {
+        println!("status: {msg}");
+    }
+  - |
+    pub fn log_error(err: &str) {
+        eprintln!("error: {err}");
+    }
+  - |
+    pub fn empty_line() {
+        println!();
+    }
+  - |
+    pub fn qualified_print(msg: &str) {
+        std::println!("status: {msg}");
+    }
+  - |
+    pub fn qualified_eprint(err: &str) {
+        std::eprintln!("error: {err}");
+    }
+  - |
+    pub fn root_qualified_print() {
+        ::std::println!("root");
+    }
+  - |
+    #[cfg(not(test))]
+    pub fn prod_only_print() {
+        println!("must be flagged");
+    }
+  - |
+    #[test]
+    fn a_test() {
+        println!("allowed");
+    }
+    pub fn prod_after_test() {
+        println!("must be flagged");
+    }

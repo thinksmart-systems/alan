@@ -1,0 +1,32 @@
+id: rust-no-prod-unwrap-expect
+snapshots:
+  "#[cfg(not(test))]\nfn prod_only(opt: Option<i32>) -> i32 {\n    opt.unwrap()\n}\n":
+    labels:
+    - source: opt.unwrap()
+      style: primary
+      start: 62
+      end: 74
+  "#[test]\nfn a_test() {\n    let _ = Some(1).unwrap();\n}\nfn prod_after_test(opt: Option<i32>) -> i32 {\n    opt.unwrap()\n}\n":
+    labels:
+    - source: opt.unwrap()
+      style: primary
+      start: 104
+      end: 116
+  "fn bad_expect(res: Result<i32, &str>) -> i32 {\n    res.expect(\"must exist\")\n}\n":
+    labels:
+    - source: res.expect("must exist")
+      style: primary
+      start: 51
+      end: 75
+  "fn bad_unwrap(opt: Option<i32>) -> i32 {\n    opt.unwrap()\n}\n":
+    labels:
+    - source: opt.unwrap()
+      style: primary
+      start: 45
+      end: 57
+  "fn chained(input: &str) -> i32 {\n    input.trim().parse::<i32>().unwrap()\n}\n":
+    labels:
+    - source: input.trim().parse::<i32>().unwrap()
+      style: primary
+      start: 37
+      end: 73
