@@ -341,12 +341,21 @@ fn startup_morning_brief_presents_once_per_day_and_respects_ephemeral_and_off() 
     save_dream_state_atomic(&default_store, &state).unwrap();
 
     // Ephemeral and `"off"` stay silent without consuming the brief.
-    assert!(prepare_startup_morning_brief_in(&stores, "00:00", true).is_none());
-    assert!(prepare_startup_morning_brief_in(&stores, "off", false).is_none());
+    assert!(
+        prepare_startup_morning_brief_in(&stores, &MemoryDomain::Default, "00:00", true).is_none()
+    );
+    assert!(
+        prepare_startup_morning_brief_in(&stores, &MemoryDomain::Default, "off", false).is_none()
+    );
+
+    // A bound project domain does not surface or consume the default domain's brief.
+    let project_domain = MemoryDomain::project("proj-alpha").unwrap();
+    assert!(prepare_startup_morning_brief_in(&stores, &project_domain, "00:00", false).is_none());
 
     // First non-ephemeral startup on/after brief_time surfaces bullets + conflicts and marks today presented.
-    let lines = prepare_startup_morning_brief_in(&stores, "00:00", false).expect("due brief");
-    assert!(lines[0].contains("Morning Brief"));
+    let lines = prepare_startup_morning_brief_in(&stores, &MemoryDomain::Default, "00:00", false)
+        .expect("due brief");
+    assert!(lines[0].contains("Morning Brief [default]"));
     assert!(
         lines
             .iter()
@@ -355,5 +364,7 @@ fn startup_morning_brief_presents_once_per_day_and_respects_ephemeral_and_off() 
     assert!(lines.iter().any(|l| l.contains("CONFLICT:")));
 
     // Subsequent startup on the same local day stays silent.
-    assert!(prepare_startup_morning_brief_in(&stores, "00:00", false).is_none());
+    assert!(
+        prepare_startup_morning_brief_in(&stores, &MemoryDomain::Default, "00:00", false).is_none()
+    );
 }

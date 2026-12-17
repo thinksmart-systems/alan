@@ -694,6 +694,7 @@ fn resolve_configured_brief_time() -> String {
 /// presented so subsequent sessions on the same day do not repeat the brief.
 pub fn prepare_startup_morning_brief(
     store: &SystemStorePaths,
+    domain: &MemoryDomain,
     ephemeral: bool,
 ) -> Option<Vec<String>> {
     if ephemeral {
@@ -701,25 +702,27 @@ pub fn prepare_startup_morning_brief(
     }
     let stores_root = store.memory_stores().ok()?;
     let brief_time = resolve_configured_brief_time();
-    prepare_startup_morning_brief_in(&stores_root, &brief_time, ephemeral)
+    prepare_startup_morning_brief_in(&stores_root, domain, &brief_time, ephemeral)
 }
 
 fn prepare_startup_morning_brief_in(
     stores_root: &Path,
+    domain: &MemoryDomain,
     brief_time: &str,
     ephemeral: bool,
 ) -> Option<Vec<String>> {
     if ephemeral {
         return None;
     }
-    let domain_dir = resolve_domain_store_dir(stores_root, &MemoryDomain::Default).ok()?;
+    let domain_dir = resolve_domain_store_dir(stores_root, domain).ok()?;
     if !domain_dir.exists() || ensure_domain_dir_is_real(&domain_dir).is_err() {
         return None;
     }
     let brief = consume_morning_brief_for_local_now(&domain_dir, brief_time).ok()??;
 
     let mut lines = vec![format!(
-        "Morning Brief · updated from {} recent session(s)",
+        "Morning Brief [{}] · updated from {} recent session(s)",
+        domain.label(),
         brief.rollouts_consolidated
     )];
     for item in brief.highlights.iter().take(5) {
