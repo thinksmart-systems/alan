@@ -90,7 +90,7 @@ struct Scope(Arc<Mutex<State>>);
 
 impl Scope {
     fn open(&self) -> Result<std::sync::MutexGuard<'_, State>, alan_ap::ErrorCode> {
-        let state = self.0.lock().expect("metrics state");
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return Err(alan_ap::ErrorCode::NoAccess);
         }
@@ -98,7 +98,7 @@ impl Scope {
     }
 
     fn close(&self) {
-        let mut state = self.0.lock().expect("metrics state");
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
         state.events.append_sync(b"{\"closed\":true}\n");
     }
@@ -133,7 +133,7 @@ impl Hub {
             && self
                 .members
                 .lock()
-                .expect("metrics members")
+                .unwrap_or_else(|e| e.into_inner())
                 .get(&parent)
                 .and_then(|m| m.mount.as_ref())
                 .is_some_and(|t| mount.is_backed_by(t))
@@ -150,7 +150,7 @@ impl Hub {
             .and_then(|pid| {
                 self.members
                     .lock()
-                    .expect("metrics members")
+                    .unwrap_or_else(|e| e.into_inner())
                     .get(&pid)
                     .map(|m| m.family.clone())
             })
@@ -170,7 +170,7 @@ impl Hub {
         }
         self.members
             .lock()
-            .expect("metrics members")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(pid, Member { family, mount });
         let process = Process {
             pid,
@@ -202,7 +202,7 @@ impl Process {
             scope
                 .0
                 .lock()
-                .expect("metrics state")
+                .unwrap_or_else(|e| e.into_inner())
                 .record(self.pid, update.clone());
         }
     }
@@ -215,7 +215,7 @@ impl Process {
                 scope
                     .0
                     .lock()
-                    .expect("metrics state")
+                    .unwrap_or_else(|e| e.into_inner())
                     .record(pid, Update::Observe(observation.clone()));
             }
         }
@@ -226,7 +226,7 @@ impl Drop for Process {
     fn drop(&mut self) {
         self.members
             .lock()
-            .expect("metrics members")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&self.pid);
         if let Some(owned) = &self.owned {
             owned.close();

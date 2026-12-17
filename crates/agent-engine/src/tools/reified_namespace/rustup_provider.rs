@@ -18,6 +18,10 @@ pub(super) fn resolve_projected(
     resolve_lookup(executable, path, mounts, true)
 }
 
+#[allow(
+    unsafe_code,
+    reason = "POSIX libc::access(X_OK) check on owned CString executable path"
+)]
 fn resolve_lookup(
     executable: &str,
     path: &str,

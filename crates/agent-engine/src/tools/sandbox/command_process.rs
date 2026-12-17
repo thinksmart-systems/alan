@@ -19,6 +19,10 @@ struct ProcessGroup(u32);
 
 #[cfg(unix)]
 impl Drop for ProcessGroup {
+    #[allow(
+        unsafe_code,
+        reason = "POSIX libc::kill(SIGKILL) on child-owned process group"
+    )]
     fn drop(&mut self) {
         // The command owns this fresh process group; cancellation must also stop
         // descendants that inherited its IO or could still write project files.
@@ -82,7 +86,11 @@ pub(in crate::tools) async fn output_with_progress(
     command.process_group(0);
     let mut child = command.spawn().context("Failed to execute command")?;
     #[cfg(unix)]
-    let _group = ProcessGroup(child.id().expect("spawned child has a PID"));
+    let _group = ProcessGroup(
+        child
+            .id()
+            .ok_or_else(|| anyhow::anyhow!("spawned child missing PID"))?,
+    );
     if let Some((stdout, stderr)) = capture {
         child.stdout = Some(tokio::process::ChildStdout::from_std(
             std::os::fd::OwnedFd::from(stdout).into(),
@@ -201,6 +209,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[allow(
+        unsafe_code,
+        reason = "POSIX libc::kill(-pid, 0) probes test-owned process group"
+    )]
     async fn dropped_execution_kills_shell_and_descendant() {
         let dir = tempfile::tempdir().unwrap();
         let mut command = Command::new("sh");

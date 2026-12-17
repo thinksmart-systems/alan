@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, unsafe_code, reason = "PTY test helpers")]
 #![cfg(unix)]
 
 use std::ffi::OsStr;

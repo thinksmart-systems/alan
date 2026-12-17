@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! In-process end-to-end regression coverage for event-driven process supervision.
 //!
 //! Every test here boots a real in-process runtime and drives only the public aP

@@ -156,26 +156,26 @@ where
             state.machine.set_turn_activity(TurnActivityState::Paused);
             Ok(())
         }
-        Err(error) if error.is::<crate::agent_machine::task_budget::Exhausted>() => {
-            let paused = crate::runtime::task_budget::pause_tool_batch(
-                state,
-                error
-                    .downcast_ref::<crate::agent_machine::task_budget::Exhausted>()
-                    .expect("typed exhaustion"),
-                std::slice::from_ref(&tool_call),
-                false,
-                emit,
-            )
-            .await?;
-            if paused {
-                state.machine.set_turn_activity(TurnActivityState::Paused);
-            } else {
-                record_missing_command_action(state, &tool_call, None, None).await?;
-                state.machine.set_turn_activity(TurnActivityState::Idle);
-            }
-            Ok(())
-        }
         Err(error) => {
+            if let Some(exhausted) =
+                error.downcast_ref::<crate::agent_machine::task_budget::Exhausted>()
+            {
+                let paused = crate::runtime::task_budget::pause_tool_batch(
+                    state,
+                    exhausted,
+                    std::slice::from_ref(&tool_call),
+                    false,
+                    emit,
+                )
+                .await?;
+                if paused {
+                    state.machine.set_turn_activity(TurnActivityState::Paused);
+                } else {
+                    record_missing_command_action(state, &tool_call, None, None).await?;
+                    state.machine.set_turn_activity(TurnActivityState::Idle);
+                }
+                return Ok(());
+            }
             state.machine.set_turn_activity(TurnActivityState::Idle);
             record_missing_command_action(state, &tool_call, Some(&error.to_string()), None)
                 .await?;

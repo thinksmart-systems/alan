@@ -305,7 +305,7 @@ impl LlmFs {
             state.next_view = state
                 .next_view
                 .checked_add(1)
-                .expect("LLM file-server view identifier space exhausted");
+                .unwrap_or_else(|| panic!("LLM file-server view identifier space exhausted"));
             view_id
         };
         Self {

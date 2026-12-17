@@ -71,7 +71,7 @@ impl McpInbox {
             .try_reserve()
             .map_err(|_| anyhow::anyhow!("MCP queue unavailable"))?;
         let id = format!("{PREFIX}{}", uuid::Uuid::new_v4().simple());
-        let mut q = self.0.lock().expect("MCP inbox poisoned");
+        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
         q.retain(|_, v| v.valid());
         ensure!(q.len() < 16 && !q.contains_key(&id), "MCP queue full");
         q.insert(
@@ -97,13 +97,13 @@ impl McpInbox {
     pub(crate) fn contains(&self, id: &str) -> bool {
         self.0
             .lock()
-            .expect("MCP inbox poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .get(id)
             .is_some_and(|p| !p.started && p.valid())
     }
 
     pub(crate) fn start(&self, id: &str) -> Result<(String, Value)> {
-        let mut q = self.0.lock().expect("MCP inbox poisoned");
+        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let p = q
             .get_mut(id)
             .filter(|p| !p.started && p.valid())
@@ -113,7 +113,7 @@ impl McpInbox {
     }
 
     pub(crate) fn take(&self, id: &str, name: &str, args: &Value) -> Result<Pending> {
-        let mut q = self.0.lock().expect("MCP inbox poisoned");
+        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
         ensure!(
             q.get(id).is_some_and(|p| p.started
                 && p.valid()
@@ -121,11 +121,11 @@ impl McpInbox {
                 && p.effect.arguments() == args),
             "stale or mismatched MCP request"
         );
-        Ok(q.remove(id).expect("checked while locked"))
+        q.remove(id).context("stale or mismatched MCP request")
     }
 
     pub(crate) fn pause(&self, id: &str, p: Pending) -> Result<()> {
-        let mut q = self.0.lock().expect("MCP inbox poisoned");
+        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
         ensure!(
             p.valid() && q.len() < 16 && !q.contains_key(id),
             "cannot retain MCP request"
@@ -135,6 +135,6 @@ impl McpInbox {
     }
 
     pub(crate) fn discard(&self, id: &str) {
-        self.0.lock().expect("MCP inbox poisoned").remove(id);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
     }
 }

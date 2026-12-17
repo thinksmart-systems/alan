@@ -212,7 +212,7 @@ impl LiveSecretProvider {
         Ok(&mut self
             .cached
             .as_mut()
-            .expect("cached LLM client initialized")
+            .context("cached LLM client initialized")?
             .client)
     }
 }
@@ -829,7 +829,7 @@ fn snapshot_agent_definition(root: &Path) -> Result<ProcessFileTree> {
             );
             let relative = path
                 .strip_prefix(root)
-                .expect("Agent Definition traversal stays below its root")
+                .context("Agent Definition traversal stays below its root")?
                 .to_str()
                 .context("Agent Definition path is not UTF-8")?
                 .to_string();

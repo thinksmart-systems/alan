@@ -443,7 +443,7 @@ where
         .environment
         .active_binding
         .read()
-        .expect("active binding snapshot")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
         .map(|(binding, _)| binding.clone());
     let pending = PendingConfirmation {
@@ -491,7 +491,7 @@ where
         .machine
         .task_budget_wait
         .as_ref()
-        .expect("owned wait")
+        .context("missing owned task budget wait")?
         .checkpoint;
     let payload = crate::approval::runtime_confirmation_yield_payload(pending);
     emit(Event::Yield {
@@ -542,7 +542,7 @@ pub(crate) async fn publish_wait(state: &mut RuntimeLoopState) -> Result<Option<
             .environment
             .active_binding
             .read()
-            .expect("active binding snapshot")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map(|(binding, _)| binding.clone());
         if active.as_ref() != Some(&binding) {
@@ -557,7 +557,7 @@ pub(crate) async fn publish_wait(state: &mut RuntimeLoopState) -> Result<Option<
                 .environment
                 .active_binding
                 .write()
-                .expect("active binding snapshot") = Some((binding, callable));
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((binding, callable));
         }
     }
     if wait.budget()? != actual {
@@ -658,7 +658,7 @@ pub(crate) async fn resolve(
         if !machine
             .task_budget_wait
             .as_ref()
-            .expect("owned wait")
+            .context("missing owned task budget wait")?
             .resume_only
         {
             budget.extend(&additional).await?;

@@ -78,7 +78,7 @@ impl McpInstance {
         if let Some(existing) = self
             .collectors
             .lock()
-            .expect("collectors poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(target)
             .cloned()
         {
@@ -86,7 +86,10 @@ impl McpInstance {
         }
         let stream = EmbedEventStream::open(self.shell.clone(), target.to_string()).await?;
         let created = EventCollector::start(stream);
-        let mut guard = self.collectors.lock().expect("collectors poisoned");
+        let mut guard = self
+            .collectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(Arc::clone(
             guard.entry(target.to_string()).or_insert(created),
         ))
@@ -108,7 +111,7 @@ impl McpRegistry {
         let mut entries: Vec<(String, String)> = self
             .instances
             .lock()
-            .expect("registry poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .map(|(id, inst)| (id.clone(), inst.default_target.clone()))
             .collect();
@@ -119,7 +122,7 @@ impl McpRegistry {
     pub(crate) fn get(&self, instance_id: &str) -> Result<Arc<McpInstance>> {
         self.instances
             .lock()
-            .expect("registry poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(instance_id)
             .cloned()
             .with_context(|| format!("unknown `instance_id`: `{instance_id}`"))
@@ -130,7 +133,10 @@ impl McpRegistry {
         host: &str,
         rest: &str,
     ) -> Result<(Arc<McpInstance>, String)> {
-        let guard = self.instances.lock().expect("registry poisoned");
+        let guard = self
+            .instances
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(inst) = guard.get(host) {
             let path = if rest.is_empty() {
                 "/".to_string()
@@ -142,8 +148,10 @@ impl McpRegistry {
         if matches!(host, "agent" | "proc" | "mnt" | "srv") {
             let inst = if let Some(def) = guard.get("default") {
                 Arc::clone(def)
-            } else if guard.len() == 1 {
-                Arc::clone(guard.values().next().expect("len == 1"))
+            } else if guard.len() == 1
+                && let Some(only) = guard.values().next()
+            {
+                Arc::clone(only)
             } else {
                 bail!("ambiguous or missing instance for `alan://{host}/{rest}`");
             };
@@ -160,12 +168,15 @@ impl McpRegistry {
     pub(crate) fn insert(&self, id: String, inst: Arc<McpInstance>) {
         self.instances
             .lock()
-            .expect("registry poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(id, inst);
     }
 
     pub(crate) fn remove(&self, id: &str) -> Option<Arc<McpInstance>> {
-        self.instances.lock().expect("registry poisoned").remove(id)
+        self.instances
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id)
     }
 
     pub(crate) async fn attach_instance(
@@ -229,7 +240,7 @@ impl McpRegistry {
         let drained: Vec<Arc<McpInstance>> = self
             .instances
             .lock()
-            .expect("registry poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .drain()
             .map(|(_, v)| v)
             .collect();
@@ -316,7 +327,10 @@ async fn resolve_root_agent_pid(shell: &Shell) -> Result<u64> {
 
 pub(crate) async fn stop_instance_arc(inst: Arc<McpInstance>) -> Result<()> {
     let collectors: Vec<Arc<EventCollector>> = {
-        let mut guard = inst.collectors.lock().expect("collectors poisoned");
+        let mut guard = inst
+            .collectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.drain().map(|(_, c)| c).collect()
     };
     for c in collectors {
@@ -325,7 +339,7 @@ pub(crate) async fn stop_instance_arc(inst: Arc<McpInstance>) -> Result<()> {
     let reified = inst
         .reified_mount
         .lock()
-        .expect("reified_mount poisoned")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
     if let Some(handle) = reified {
         handle.unmount().await?;
@@ -334,19 +348,23 @@ pub(crate) async fn stop_instance_arc(inst: Arc<McpInstance>) -> Result<()> {
         let tx = inst
             .host_shutdown
             .lock()
-            .expect("host_shutdown poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(tx) = tx {
             let _ = tx.send(());
         }
-        let task = inst.host_task.lock().expect("host_task poisoned").take();
+        let task = inst
+            .host_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Some(task) = task {
             task.await.context("Alan OS host task failed")??;
         }
         let dir = inst
             .temp_runtime_dir
             .lock()
-            .expect("temp_runtime_dir poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(dir) = dir {
             let _ = std::fs::remove_dir_all(dir);

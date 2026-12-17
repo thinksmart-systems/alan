@@ -41,7 +41,7 @@ impl TaskBudgetBinding {
         let parent = self
             .current
             .lock()
-            .expect("task budget binding poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .context("parent Agent Process has no admitted task budget")?;
         Ok(Self {
@@ -63,7 +63,7 @@ impl TaskBudgetBinding {
         let current = self
             .current
             .lock()
-            .expect("task budget binding poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let Some(budget) = current else {
             return Ok(None);
@@ -76,7 +76,7 @@ impl TaskBudgetBinding {
         let lease_id = uuid::Uuid::new_v4().to_string();
         self.authorized_workstreams
             .lock()
-            .expect("authorized workstreams mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(lease_id.clone());
         Ok(Some(lease_id))
     }
@@ -90,7 +90,7 @@ impl TaskBudgetBinding {
         let removed = self
             .authorized_workstreams
             .lock()
-            .expect("authorized workstreams mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(lease_id);
         ensure!(
             removed,
@@ -116,7 +116,7 @@ impl TaskBudgetBinding {
     pub(crate) fn current(&self) -> Option<TaskBudget> {
         self.current
             .lock()
-            .expect("task budget binding poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
@@ -127,7 +127,10 @@ impl TaskBudgetBinding {
         );
         budget.attach_ancestors(parent_chain(self.parent())).await?;
         budget.process_stop = self.process_stop.clone();
-        *self.current.lock().expect("task budget binding poisoned") = Some(budget.clone());
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(budget.clone());
         Ok(())
     }
 }

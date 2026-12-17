@@ -880,7 +880,7 @@ impl FlatFileService for HistoryDiscoveryService {
         let query = self
             .query_filter
             .lock()
-            .expect("history query lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
         let catalog = discover_rollout_history(
             &stores,
@@ -935,10 +935,7 @@ impl FlatFileService for HistoryDiscoveryService {
         let (stores, scope, _, ephemeral) = (self.context_provider)().await;
         match cmd {
             HistoryCtlJson::Filter { query } => {
-                *self
-                    .query_filter
-                    .lock()
-                    .expect("history query lock poisoned") = query;
+                *self.query_filter.lock().unwrap_or_else(|e| e.into_inner()) = query;
                 Ok(())
             }
             HistoryCtlJson::Fresh => {

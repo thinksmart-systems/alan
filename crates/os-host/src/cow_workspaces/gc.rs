@@ -151,6 +151,7 @@ pub(crate) fn gc_orphaned_instances(
     Ok(report)
 }
 
+#[allow(unsafe_code, reason = "POSIX kill(pid, 0) liveness probe")]
 pub(crate) fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;

@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! aP wire-shape conformance (substrate §5.7).
 //!
 //! Proves a dumb byte transport could carry every value type and every

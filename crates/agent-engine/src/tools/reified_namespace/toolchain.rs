@@ -57,7 +57,7 @@ fn configure_input(
                     .filter(|path| path.as_path() != std::path::Path::new("/"))
                     .all(|path| !super::plan::paths_overlap(path, candidate))
             })
-            .expect("more scratch candidates than reserved mount roots");
+            .ok_or_else(|| "no free scratch mount root available".to_string())?;
     }
     input.rustup = rustup;
     Ok(input)
@@ -146,7 +146,7 @@ pub(super) fn validate_linux_command_path(
         let root = canonicalize_existing_host_path(&mount.host_path);
         let relative = entry
             .strip_prefix(&mount.namespace_path)
-            .expect("matched namespace prefix");
+            .map_err(|_| format!("PATH entry outside mount prefix: {}", entry.display()))?;
         let candidate = root.join(relative);
         validate_directory_aliases(&candidate, &root, &mount.namespace_path)?;
         let source = canonicalize_existing_host_path(&candidate);
@@ -221,13 +221,13 @@ pub(super) fn validate_directory_aliases(
         } else {
             alias
                 .parent()
-                .expect("alias below substrate root")
+                .ok_or_else(|| format!("PATH alias has no parent: {}", alias.display()))?
                 .join(target)
         };
-        path = target
-            .join(path.strip_prefix(alias).expect("alias ancestor"))
-            .components()
-            .collect();
+        let suffix = path
+            .strip_prefix(alias)
+            .map_err(|_| format!("PATH alias is not an ancestor: {}", alias.display()))?;
+        path = target.join(suffix).components().collect();
     }
     Err(format!(
         "PATH alias resolution limit exceeded: {}",

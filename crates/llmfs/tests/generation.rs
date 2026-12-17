@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! Generation as a clone-via-open connection directory (add-llm-file-server §4,
 //! the minimal callable slice brought into the Plan 9 core). A caller opens
 //! `connections/<conn>/clone` (allocating a Generation directory), writes one

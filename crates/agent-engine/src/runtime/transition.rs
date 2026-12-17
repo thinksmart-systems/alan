@@ -135,7 +135,7 @@ impl RuntimeLoopState {
     pub(crate) fn process_path(&self) -> String {
         self.process_files()
             .process_path()
-            .expect("runtime namespace was created with a valid /agent/<pid> path")
+            .unwrap_or_else(|_| self.agent_path().replacen("/agent/", "/proc/", 1))
     }
 
     /// AgentFS projection path for the owning Process.
@@ -773,51 +773,50 @@ where
         ))
         .await;
         let outcome = match result {
-            Err(error) if error.is::<crate::agent_machine::task_budget::InheritedExhaustion>() => {
-                let remaining = tool_calls[idx..]
-                    .iter()
-                    .filter(|call| state.machine.tool_payload_by_call_id(&call.id).is_none())
-                    .cloned()
-                    .collect();
-                let paused = super::task_budget::pause_inherited(
-                    state,
-                    error
-                        .downcast_ref::<crate::agent_machine::task_budget::InheritedExhaustion>()
-                        .expect("typed inherited exhaustion"),
-                    Some(crate::agent_machine::PendingToolReplayBatch {
-                        tool_calls: remaining,
-                        resume_with_generation: !inputs.explicit_command,
-                    }),
-                    emit,
-                )
-                .await?;
-                return Ok(if paused {
-                    ToolBatchOrchestratorOutcome::PauseTurn
-                } else {
-                    ToolBatchOrchestratorOutcome::EndTurn {
-                        surfaces_refreshed: false,
-                    }
-                });
-            }
-            Err(error) if error.is::<crate::agent_machine::task_budget::Exhausted>() => {
-                let exhausted = error
-                    .downcast_ref::<crate::agent_machine::task_budget::Exhausted>()
-                    .expect("typed exhaustion");
-                if let Some(outcome) = super::task_budget::handle_tool_batch_exhaustion(
-                    state,
-                    exhausted,
-                    &tool_calls[idx..],
-                    !inputs.explicit_command,
-                    inputs.cancel,
-                    emit,
-                )
-                .await?
-                {
-                    return Ok(outcome);
+            Ok(outcome) => outcome,
+            Err(error) => {
+                use crate::agent_machine::task_budget::{Exhausted, InheritedExhaustion};
+                if let Some(inherited) = error.downcast_ref::<InheritedExhaustion>() {
+                    let remaining = tool_calls[idx..]
+                        .iter()
+                        .filter(|call| state.machine.tool_payload_by_call_id(&call.id).is_none())
+                        .cloned()
+                        .collect();
+                    let paused = super::task_budget::pause_inherited(
+                        state,
+                        inherited,
+                        Some(crate::agent_machine::PendingToolReplayBatch {
+                            tool_calls: remaining,
+                            resume_with_generation: !inputs.explicit_command,
+                        }),
+                        emit,
+                    )
+                    .await?;
+                    return Ok(if paused {
+                        ToolBatchOrchestratorOutcome::PauseTurn
+                    } else {
+                        ToolBatchOrchestratorOutcome::EndTurn {
+                            surfaces_refreshed: false,
+                        }
+                    });
                 }
-                continue;
+                if let Some(exhausted) = error.downcast_ref::<Exhausted>() {
+                    if let Some(outcome) = super::task_budget::handle_tool_batch_exhaustion(
+                        state,
+                        exhausted,
+                        &tool_calls[idx..],
+                        !inputs.explicit_command,
+                        inputs.cancel,
+                        emit,
+                    )
+                    .await?
+                    {
+                        return Ok(outcome);
+                    }
+                    continue;
+                }
+                return Err(error);
             }
-            result => result?,
         };
         match outcome {
             ToolOrchestratorOutcome::ContinueToolBatch {

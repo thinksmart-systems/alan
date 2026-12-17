@@ -178,7 +178,7 @@ pub fn prepare_swebench_lite_workspaces(
         let row = normalize_preparation_row(
             row_index
                 .get(instance_id)
-                .expect("missing row already checked above"),
+                .with_context(|| format!("missing row for {instance_id}"))?,
             instance_id,
         )?;
         *repo_counts.entry(row.repo.clone()).or_insert(0) += 1;
@@ -227,7 +227,7 @@ pub fn prepare_swebench_lite_workspaces(
     for instance_id in &instance_ids {
         let row = rows_by_instance
             .get(instance_id)
-            .expect("instance row already normalized");
+            .with_context(|| format!("missing normalized row for {instance_id}"))?;
         let workspace_dir_candidate = workspace_root.join(instance_id);
 
         let workspace_dir = match resolve_owned_workspace_dir(
@@ -404,10 +404,10 @@ pub fn materialize_swebench_lite_subset(
     for instance_id in &instance_ids {
         let row = row_index
             .get(instance_id)
-            .expect("missing row already checked above");
+            .with_context(|| format!("missing row for {instance_id}"))?;
         let workspace_dir = workspace_map
             .get(instance_id)
-            .expect("missing workspace already checked above");
+            .with_context(|| format!("missing workspace for {instance_id}"))?;
         if !workspace_dir.exists() {
             missing_workspace_dirs.push(instance_id.clone());
             if !options.allow_missing_workspaces {

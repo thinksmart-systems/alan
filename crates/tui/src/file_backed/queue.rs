@@ -157,7 +157,9 @@ impl FileBackedApp {
                         .map(|(id, _)| id.clone())
                         .collect();
                     for id in matches {
-                        let input = self.local_inputs.get_mut(&id).expect("matched local input");
+                        let Some(input) = self.local_inputs.get_mut(&id) else {
+                            continue;
+                        };
                         input.tape_seen = true;
                         input.cell = Some(index);
                         if let Some(cell) = self.transcript.get_mut(index) {

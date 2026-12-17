@@ -393,6 +393,10 @@ pub struct StdinEchoGuard {
 
 impl StdinEchoGuard {
     /// Disable terminal `ECHO` if stdin is a TTY; returns `Ok(None)` when stdin is piped/non-TTY.
+    #[allow(
+        unsafe_code,
+        reason = "POSIX isatty/tcgetattr/tcsetattr for TTY echo guard"
+    )]
     pub fn disable_if_tty() -> Result<Option<Self>> {
         let fd = libc::STDIN_FILENO;
         // SAFETY: `isatty` is safe to invoke on any file descriptor.
@@ -417,6 +421,10 @@ impl StdinEchoGuard {
 }
 
 impl Drop for StdinEchoGuard {
+    #[allow(
+        unsafe_code,
+        reason = "POSIX tcsetattr to restore TTY echo mode on drop"
+    )]
     fn drop(&mut self) {
         // SAFETY: `original` was obtained from `tcgetattr` on `self.fd`.
         unsafe {
@@ -858,6 +866,10 @@ pub(crate) fn prepare_inline_height_transition<W: Write>(
 
 /// Restore terminal modes, write `\r\n`, and suspend the current foreground process via `SIGTSTP`.
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX raise(SIGTSTP) for foreground job suspend"
+)]
 pub(crate) fn suspend_current_process() -> Result<()> {
     restore_terminal_modes();
     let mut out = stdout();

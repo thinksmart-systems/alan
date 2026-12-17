@@ -392,7 +392,16 @@ impl ConnectionsFile {
     }
 
     pub fn profile_descriptor(provider: LlmProvider) -> &'static ProviderDescriptor {
-        provider_descriptor(provider).expect("provider descriptor missing")
+        match provider {
+            LlmProvider::OpenAiResponses => &PROVIDER_CATALOG[0],
+            LlmProvider::Chatgpt => &PROVIDER_CATALOG[1],
+            LlmProvider::GoogleGeminiGenerateContent => &PROVIDER_CATALOG[2],
+            LlmProvider::OpenRouter => &PROVIDER_CATALOG[3],
+            LlmProvider::TypesafeEvaluation => &PROVIDER_CATALOG[4],
+            LlmProvider::OpenAiChatCompletions => &PROVIDER_CATALOG[5],
+            LlmProvider::OpenAiChatCompletionsCompatible => &PROVIDER_CATALOG[6],
+            LlmProvider::AnthropicMessages => &PROVIDER_CATALOG[7],
+        }
     }
 
     pub fn resolve_profile(
@@ -524,177 +533,174 @@ pub fn first_party_provider_catalog() -> &'static [ProviderDescriptor] {
         .as_slice()
 }
 
+const CHATGPT_REQUIRED: &[&str] = &["base_url", "model"];
+const CHATGPT_OPTIONAL: &[&str] = &["account_id"];
+const CHATGPT_DEFAULTS: &[(&str, &str)] = &[
+    ("base_url", "https://api.openai.com/v1"),
+    ("model", "gpt-5.4"),
+    ("account_id", ""),
+];
+
+const OPENAI_REQUIRED: &[&str] = &["base_url", "model"];
+const OPENAI_DEFAULTS: &[(&str, &str)] = &[
+    ("base_url", "https://api.openai.com/v1"),
+    ("model", "gpt-5.4"),
+];
+
+const OPENAI_COMPAT_DEFAULTS: &[(&str, &str)] = &[
+    ("base_url", "https://api.openai.com/v1"),
+    ("model", "qwen3.5-plus"),
+];
+
+const OPENROUTER_REQUIRED: &[&str] = &["model"];
+const OPENROUTER_OPTIONAL: &[&str] = &["base_url", "http_referer", "x_title", "app_categories"];
+const OPENROUTER_DEFAULTS: &[(&str, &str)] = &[
+    ("base_url", "https://openrouter.ai/api/v1"),
+    ("model", "moonshotai/kimi-k2.6"),
+];
+
+const ANTHROPIC_REQUIRED: &[&str] = &["base_url", "model"];
+const ANTHROPIC_OPTIONAL: &[&str] = &["client_name", "user_agent"];
+const ANTHROPIC_DEFAULTS: &[(&str, &str)] = &[
+    ("base_url", "https://api.anthropic.com/v1"),
+    ("model", "claude-sonnet-4-5"),
+    ("client_name", ""),
+    ("user_agent", ""),
+];
+
+const GEMINI_REQUIRED: &[&str] = &["location", "model"];
+const GEMINI_OPTIONAL: &[&str] = &["project_id"];
+const GEMINI_DEFAULTS: &[(&str, &str)] = &[
+    ("project_id", ""),
+    ("location", "global"),
+    ("model", alan_llm::gemini_catalog::GEMINI_DEFAULT_MODEL),
+];
+
+const PROVIDER_CATALOG: [ProviderDescriptor; 8] = [
+    ProviderDescriptor {
+        provider_id: LlmProvider::OpenAiResponses,
+        display_name: "OpenAI Responses API",
+        first_party: true,
+        credential_kind: CredentialKind::SecretString,
+        credential_optional: false,
+        supports_browser_login: false,
+        supports_device_login: false,
+        supports_secret_entry: true,
+        supports_logout: false,
+        supports_test: true,
+        required_settings: OPENAI_REQUIRED,
+        optional_settings: &[],
+        default_settings: OPENAI_DEFAULTS,
+    },
+    ProviderDescriptor {
+        provider_id: LlmProvider::Chatgpt,
+        display_name: "ChatGPT (Sign in with ChatGPT)",
+        first_party: true,
+        credential_kind: CredentialKind::ManagedOauth,
+        credential_optional: false,
+        supports_browser_login: true,
+        supports_device_login: false,
+        supports_secret_entry: false,
+        supports_logout: true,
+        supports_test: true,
+        required_settings: CHATGPT_REQUIRED,
+        optional_settings: CHATGPT_OPTIONAL,
+        default_settings: CHATGPT_DEFAULTS,
+    },
+    ProviderDescriptor {
+        provider_id: LlmProvider::GoogleGeminiGenerateContent,
+        display_name: "Google Cloud Vertex AI",
+        first_party: true,
+        credential_kind: CredentialKind::AmbientCloudAuth,
+        credential_optional: true,
+        supports_browser_login: true,
+        supports_device_login: false,
+        supports_secret_entry: true,
+        supports_logout: true,
+        supports_test: true,
+        required_settings: GEMINI_REQUIRED,
+        optional_settings: GEMINI_OPTIONAL,
+        default_settings: GEMINI_DEFAULTS,
+    },
+    ProviderDescriptor {
+        provider_id: LlmProvider::OpenRouter,
+        display_name: "OpenRouter",
+        first_party: true,
+        credential_kind: CredentialKind::SecretString,
+        credential_optional: false,
+        supports_browser_login: true,
+        supports_device_login: false,
+        supports_secret_entry: true,
+        supports_logout: false,
+        supports_test: true,
+        required_settings: OPENROUTER_REQUIRED,
+        optional_settings: OPENROUTER_OPTIONAL,
+        default_settings: OPENROUTER_DEFAULTS,
+    },
+    ProviderDescriptor {
+        provider_id: LlmProvider::TypesafeEvaluation,
+        display_name: "TypeSafe Choice",
+        first_party: false,
+        credential_kind: CredentialKind::SecretString,
+        credential_optional: false,
+        supports_browser_login: false,
+        supports_device_login: false,
+        supports_secret_entry: true,
+        supports_logout: true,
+        supports_test: true,
+        required_settings: &["model"],
+        optional_settings: &[],
+        default_settings: &[("model", "jev-1.13.0")],
+    },
+    ProviderDescriptor {
+        provider_id: LlmProvider::OpenAiChatCompletions,
+        display_name: "OpenAI Chat Completions API",
+        first_party: false,
+        credential_kind: CredentialKind::SecretString,
+        credential_optional: false,
+        supports_browser_login: false,
+        supports_device_login: false,
+        supports_secret_entry: true,
+        supports_logout: false,
+        supports_test: true,
+        required_settings: OPENAI_REQUIRED,
+        optional_settings: &[],
+        default_settings: OPENAI_DEFAULTS,
+    },
+    ProviderDescriptor {
+        provider_id: LlmProvider::OpenAiChatCompletionsCompatible,
+        display_name: "OpenAI Chat Completions API-compatible",
+        first_party: false,
+        credential_kind: CredentialKind::SecretString,
+        credential_optional: false,
+        supports_browser_login: false,
+        supports_device_login: false,
+        supports_secret_entry: true,
+        supports_logout: false,
+        supports_test: true,
+        required_settings: OPENAI_REQUIRED,
+        optional_settings: &[],
+        default_settings: OPENAI_COMPAT_DEFAULTS,
+    },
+    ProviderDescriptor {
+        provider_id: LlmProvider::AnthropicMessages,
+        display_name: "Anthropic Messages API (protocol)",
+        first_party: false,
+        credential_kind: CredentialKind::SecretString,
+        credential_optional: false,
+        supports_browser_login: false,
+        supports_device_login: false,
+        supports_secret_entry: true,
+        supports_logout: false,
+        supports_test: true,
+        required_settings: ANTHROPIC_REQUIRED,
+        optional_settings: ANTHROPIC_OPTIONAL,
+        default_settings: ANTHROPIC_DEFAULTS,
+    },
+];
+
 pub fn provider_catalog() -> &'static [ProviderDescriptor] {
-    const CHATGPT_REQUIRED: &[&str] = &["base_url", "model"];
-    const CHATGPT_OPTIONAL: &[&str] = &["account_id"];
-    const CHATGPT_DEFAULTS: &[(&str, &str)] = &[
-        ("base_url", "https://api.openai.com/v1"),
-        ("model", "gpt-5.4"),
-        ("account_id", ""),
-    ];
-
-    const OPENAI_REQUIRED: &[&str] = &["base_url", "model"];
-    const OPENAI_DEFAULTS: &[(&str, &str)] = &[
-        ("base_url", "https://api.openai.com/v1"),
-        ("model", "gpt-5.4"),
-    ];
-
-    const OPENAI_COMPAT_DEFAULTS: &[(&str, &str)] = &[
-        ("base_url", "https://api.openai.com/v1"),
-        ("model", "qwen3.5-plus"),
-    ];
-
-    const OPENROUTER_REQUIRED: &[&str] = &["model"];
-    const OPENROUTER_OPTIONAL: &[&str] = &["base_url", "http_referer", "x_title", "app_categories"];
-    const OPENROUTER_DEFAULTS: &[(&str, &str)] = &[
-        ("base_url", "https://openrouter.ai/api/v1"),
-        ("model", "moonshotai/kimi-k2.6"),
-    ];
-
-    const ANTHROPIC_REQUIRED: &[&str] = &["base_url", "model"];
-    const ANTHROPIC_OPTIONAL: &[&str] = &["client_name", "user_agent"];
-    const ANTHROPIC_DEFAULTS: &[(&str, &str)] = &[
-        ("base_url", "https://api.anthropic.com/v1"),
-        ("model", "claude-sonnet-4-5"),
-        ("client_name", ""),
-        ("user_agent", ""),
-    ];
-
-    const GEMINI_REQUIRED: &[&str] = &["location", "model"];
-    const GEMINI_OPTIONAL: &[&str] = &["project_id"];
-    const GEMINI_DEFAULTS: &[(&str, &str)] = &[
-        ("project_id", ""),
-        ("location", "global"),
-        ("model", alan_llm::gemini_catalog::GEMINI_DEFAULT_MODEL),
-    ];
-
-    static CATALOG: std::sync::OnceLock<Vec<ProviderDescriptor>> = std::sync::OnceLock::new();
-    CATALOG
-        .get_or_init(|| {
-            vec![
-                ProviderDescriptor {
-                    provider_id: LlmProvider::OpenAiResponses,
-                    display_name: "OpenAI Responses API",
-                    first_party: true,
-                    credential_kind: CredentialKind::SecretString,
-                    credential_optional: false,
-                    supports_browser_login: false,
-                    supports_device_login: false,
-                    supports_secret_entry: true,
-                    supports_logout: false,
-                    supports_test: true,
-                    required_settings: OPENAI_REQUIRED,
-                    optional_settings: &[],
-                    default_settings: OPENAI_DEFAULTS,
-                },
-                ProviderDescriptor {
-                    provider_id: LlmProvider::Chatgpt,
-                    display_name: "ChatGPT (Sign in with ChatGPT)",
-                    first_party: true,
-                    credential_kind: CredentialKind::ManagedOauth,
-                    credential_optional: false,
-                    supports_browser_login: true,
-                    supports_device_login: false,
-                    supports_secret_entry: false,
-                    supports_logout: true,
-                    supports_test: true,
-                    required_settings: CHATGPT_REQUIRED,
-                    optional_settings: CHATGPT_OPTIONAL,
-                    default_settings: CHATGPT_DEFAULTS,
-                },
-                ProviderDescriptor {
-                    provider_id: LlmProvider::GoogleGeminiGenerateContent,
-                    display_name: "Google Cloud Vertex AI",
-                    first_party: true,
-                    credential_kind: CredentialKind::AmbientCloudAuth,
-                    credential_optional: true,
-                    supports_browser_login: true,
-                    supports_device_login: false,
-                    supports_secret_entry: true,
-                    supports_logout: true,
-                    supports_test: true,
-                    required_settings: GEMINI_REQUIRED,
-                    optional_settings: GEMINI_OPTIONAL,
-                    default_settings: GEMINI_DEFAULTS,
-                },
-                ProviderDescriptor {
-                    provider_id: LlmProvider::OpenRouter,
-                    display_name: "OpenRouter",
-                    first_party: true,
-                    credential_kind: CredentialKind::SecretString,
-                    credential_optional: false,
-                    supports_browser_login: true,
-                    supports_device_login: false,
-                    supports_secret_entry: true,
-                    supports_logout: false,
-                    supports_test: true,
-                    required_settings: OPENROUTER_REQUIRED,
-                    optional_settings: OPENROUTER_OPTIONAL,
-                    default_settings: OPENROUTER_DEFAULTS,
-                },
-                ProviderDescriptor {
-                    provider_id: LlmProvider::TypesafeEvaluation,
-                    display_name: "TypeSafe Choice",
-                    first_party: false,
-                    credential_kind: CredentialKind::SecretString,
-                    credential_optional: false,
-                    supports_browser_login: false,
-                    supports_device_login: false,
-                    supports_secret_entry: true,
-                    supports_logout: true,
-                    supports_test: true,
-                    required_settings: &["model"],
-                    optional_settings: &[],
-                    default_settings: &[("model", "jev-1.13.0")],
-                },
-                ProviderDescriptor {
-                    provider_id: LlmProvider::OpenAiChatCompletions,
-                    display_name: "OpenAI Chat Completions API",
-                    first_party: false,
-                    credential_kind: CredentialKind::SecretString,
-                    credential_optional: false,
-                    supports_browser_login: false,
-                    supports_device_login: false,
-                    supports_secret_entry: true,
-                    supports_logout: false,
-                    supports_test: true,
-                    required_settings: OPENAI_REQUIRED,
-                    optional_settings: &[],
-                    default_settings: OPENAI_DEFAULTS,
-                },
-                ProviderDescriptor {
-                    provider_id: LlmProvider::OpenAiChatCompletionsCompatible,
-                    display_name: "OpenAI Chat Completions API-compatible",
-                    first_party: false,
-                    credential_kind: CredentialKind::SecretString,
-                    credential_optional: false,
-                    supports_browser_login: false,
-                    supports_device_login: false,
-                    supports_secret_entry: true,
-                    supports_logout: false,
-                    supports_test: true,
-                    required_settings: OPENAI_REQUIRED,
-                    optional_settings: &[],
-                    default_settings: OPENAI_COMPAT_DEFAULTS,
-                },
-                ProviderDescriptor {
-                    provider_id: LlmProvider::AnthropicMessages,
-                    display_name: "Anthropic Messages API (protocol)",
-                    first_party: false,
-                    credential_kind: CredentialKind::SecretString,
-                    credential_optional: false,
-                    supports_browser_login: false,
-                    supports_device_login: false,
-                    supports_secret_entry: true,
-                    supports_logout: false,
-                    supports_test: true,
-                    required_settings: ANTHROPIC_REQUIRED,
-                    optional_settings: ANTHROPIC_OPTIONAL,
-                    default_settings: ANTHROPIC_DEFAULTS,
-                },
-            ]
-        })
-        .as_slice()
+    &PROVIDER_CATALOG
 }
 
 pub fn default_profile_source() -> String {

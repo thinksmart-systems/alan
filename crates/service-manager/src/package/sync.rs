@@ -149,7 +149,7 @@ impl PackageService {
                 let _ = self.store.gc_unreferenced_revisions(&current);
                 return Err(error);
             }
-            self.state.lock().expect("package state poisoned").catalog = next.clone();
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = next.clone();
             for (removed_id, staged) in staged_removals {
                 self.store.discard_staged_package_revisions(Some(staged));
                 self.store.remove_in_memory_revisions(&removed_id);

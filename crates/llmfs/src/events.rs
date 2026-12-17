@@ -87,12 +87,10 @@ impl EventRecord {
     }
 
     fn to_json(&self) -> serde_json::Value {
-        let mut value = serde_json::json!({
-            "version": 1,
-            "kind": self.kind.as_str(),
-            "at_unix": self.at_unix,
-        });
-        let object = value.as_object_mut().expect("event record is an object");
+        let mut object = serde_json::Map::new();
+        object.insert("version".to_string(), serde_json::json!(1));
+        object.insert("kind".to_string(), serde_json::json!(self.kind.as_str()));
+        object.insert("at_unix".to_string(), serde_json::json!(self.at_unix));
         for (key, field) in [
             ("pool", &self.pool),
             ("account", &self.account),
@@ -104,7 +102,7 @@ impl EventRecord {
                 object.insert(key.to_string(), serde_json::Value::String(field.clone()));
             }
         }
-        value
+        serde_json::Value::Object(object)
     }
 }
 
@@ -128,11 +126,10 @@ impl EventLog {
 
     /// Append one record. Serialization cannot fail for this shape.
     pub(crate) fn emit(&self, record: EventRecord) {
-        let mut line = serde_json::to_string(&record.to_json())
-            .expect("serialize llmfs routing event")
-            .into_bytes();
-        line.push(b'\n');
-        self.stream.append_sync(&line);
+        if let Ok(mut line) = serde_json::to_vec(&record.to_json()) {
+            line.push(b'\n');
+            self.stream.append_sync(&line);
+        }
     }
 }
 

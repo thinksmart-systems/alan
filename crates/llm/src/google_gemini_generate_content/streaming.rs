@@ -544,7 +544,9 @@ fn apply_partial_arg(root: &mut Value, arg: &PartialArg) {
                 if next.is_none() && !has_value {
                     return;
                 }
-                let map = cursor.as_object_mut().expect("object");
+                let Some(map) = cursor.as_object_mut() else {
+                    return;
+                };
                 cursor = map.entry(key.clone()).or_insert_with(|| match next {
                     Some(PathSegment::Index(_) | PathSegment::ArrayMarker) => {
                         Value::Array(Vec::new())
@@ -559,7 +561,9 @@ fn apply_partial_arg(root: &mut Value, arg: &PartialArg) {
                 if !cursor.is_array() {
                     *cursor = Value::Array(Vec::new());
                 }
-                let arr = cursor.as_array_mut().expect("array");
+                let Some(arr) = cursor.as_array_mut() else {
+                    return;
+                };
                 if arr.len() <= *index {
                     arr.resize(*index + 1, Value::Null);
                 }

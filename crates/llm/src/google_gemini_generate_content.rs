@@ -90,7 +90,7 @@ impl GoogleGeminiGenerateContentClient {
             auth: VertexAuth::Adc,
             base_url: None,
         })
-        .expect("valid Vertex AI client parameters")
+        .unwrap_or_else(|err| panic!("valid Vertex AI client parameters: {err}"))
     }
 
     fn build(

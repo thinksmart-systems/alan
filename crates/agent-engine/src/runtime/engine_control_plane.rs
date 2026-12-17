@@ -109,7 +109,7 @@ impl RuntimeSubmissionQueues {
         if self
             .outer_queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .settled_ids
             .contains(&incoming.id)
         {
@@ -282,7 +282,10 @@ pub(super) fn is_runtime_quiescent(
     {
         return false;
     }
-    let queue = queues.outer_queue.lock().expect("input queue poisoned");
+    let queue = queues
+        .outer_queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     !queue.paused
         && queue.pending.is_empty()
         && queue.active_submission_ids.is_empty()

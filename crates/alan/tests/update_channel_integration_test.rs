@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;

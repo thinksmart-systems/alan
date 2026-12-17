@@ -50,7 +50,7 @@ impl Shared {
     pub(crate) fn legacy(&self, name: &str) -> Option<Arc<Connection>> {
         self.legacy
             .lock()
-            .expect("legacy connections poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(name)
             .cloned()
     }
@@ -58,14 +58,14 @@ impl Shared {
     pub(crate) fn insert_legacy(&self, name: impl Into<String>, connection: Arc<Connection>) {
         self.legacy
             .lock()
-            .expect("legacy connections poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(name.into(), connection);
     }
 
     pub(crate) fn remove_legacy(&self, name: &str) -> bool {
         self.legacy
             .lock()
-            .expect("legacy connections poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(name)
             .is_some()
     }
@@ -73,7 +73,7 @@ impl Shared {
     pub(crate) fn legacy_names(&self) -> Vec<String> {
         self.legacy
             .lock()
-            .expect("legacy connections poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .keys()
             .cloned()
             .collect()
@@ -82,7 +82,7 @@ impl Shared {
     pub(crate) fn account(&self, name: &str) -> Option<Arc<Account>> {
         self.accounts
             .lock()
-            .expect("accounts poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(name)
             .cloned()
     }
@@ -90,7 +90,7 @@ impl Shared {
     pub(crate) fn pool(&self, name: &str) -> Option<Arc<Pool>> {
         self.pools
             .lock()
-            .expect("pools poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(name)
             .cloned()
     }
@@ -98,14 +98,14 @@ impl Shared {
     pub(crate) fn insert_account(&self, account: Arc<Account>) {
         self.accounts
             .lock()
-            .expect("accounts poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(account.name.clone(), account);
     }
 
     pub(crate) fn insert_pool(&self, pool: Arc<Pool>) {
         self.pools
             .lock()
-            .expect("pools poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(pool.name.clone(), pool);
     }
 
@@ -179,7 +179,7 @@ impl Shared {
     pub(crate) fn account_names(&self) -> Vec<String> {
         self.accounts
             .lock()
-            .expect("accounts poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .keys()
             .cloned()
             .collect()
@@ -188,7 +188,7 @@ impl Shared {
     pub(crate) fn pool_names(&self) -> Vec<String> {
         self.pools
             .lock()
-            .expect("pools poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .keys()
             .cloned()
             .collect()

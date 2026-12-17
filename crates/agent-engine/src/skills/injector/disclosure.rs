@@ -414,11 +414,18 @@ fn sanitize_relative_path(entry: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn extract_resource_references(content: &str) -> Vec<String> {
-    static RESOURCE_REF_RE: OnceLock<Regex> = OnceLock::new();
-    let regex = RESOURCE_REF_RE.get_or_init(|| {
-        Regex::new(r"(references|scripts|assets)/[A-Za-z0-9](?:[A-Za-z0-9._/\-]*[A-Za-z0-9_-])?")
-            .expect("static resource reference regex must compile")
-    });
+    static RESOURCE_REF_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(regex) = RESOURCE_REF_RE
+        .get_or_init(|| {
+            Regex::new(
+                r"(references|scripts|assets)/[A-Za-z0-9](?:[A-Za-z0-9._/\-]*[A-Za-z0-9_-])?",
+            )
+            .ok()
+        })
+        .as_ref()
+    else {
+        return Vec::new();
+    };
 
     let mut references = BTreeSet::new();
     for capture in regex.find_iter(content) {

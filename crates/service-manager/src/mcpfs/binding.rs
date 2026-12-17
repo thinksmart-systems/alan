@@ -164,6 +164,6 @@ pub(crate) fn attach(
         tx: handle.submission_tx.downgrade(),
     });
     for slot in context.mcp_mounts.values().filter_map(|b| b.slot.as_ref()) {
-        *slot.0.lock().expect("MCP Root slot poisoned") = Some(owner.clone());
+        *slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner.clone());
     }
 }

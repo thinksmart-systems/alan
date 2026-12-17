@@ -87,7 +87,7 @@ impl NativeToolExecutionAdapter {
     ) -> Result<PathBuf> {
         let suffix = namespace_path
             .strip_prefix(&mount.namespace_path)
-            .expect("selected Host Mount is a namespace prefix");
+            .context("selected Host Mount is a namespace prefix")?;
         let host_path = dunce::canonicalize(mount.host_path.join(suffix))
             .with_context(|| format!("cannot resolve directory {}", namespace_path.display()))?;
         anyhow::ensure!(
@@ -102,7 +102,7 @@ impl NativeToolExecutionAdapter {
         );
         let suffix = host_path
             .strip_prefix(&mount.host_path)
-            .expect("checked Host Mount containment");
+            .context("checked Host Mount containment")?;
         Ok(mount.namespace_path.join(suffix))
     }
 }
@@ -140,7 +140,7 @@ impl ToolExecutionAdapter for NativeToolExecutionAdapter {
         })?;
         let suffix = namespace_path
             .strip_prefix(&mount.namespace_path)
-            .expect("selected Host Mount is a namespace prefix");
+            .context("selected Host Mount is a namespace prefix")?;
         Ok(mount.host_path.join(suffix))
     }
 
@@ -176,7 +176,7 @@ impl ToolExecutionAdapter for NativeToolExecutionAdapter {
             .context("directory is outside delegated Host Mounts")?;
         let suffix = host_path
             .strip_prefix(&mount.host_path)
-            .expect("selected Host Mount contains canonical directory");
+            .context("selected Host Mount contains canonical directory")?;
         Ok(mount.namespace_path.join(suffix))
     }
 
@@ -259,7 +259,7 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
             requested_namespace_cwd = mount.namespace_path.join(
                 host_path
                     .strip_prefix(&mount.host_path)
-                    .expect("selected Host Mount owns native cwd"),
+                    .context("selected Host Mount owns native cwd")?,
             );
         }
         let at_namespace_root = requested_namespace_cwd == Path::new("/");

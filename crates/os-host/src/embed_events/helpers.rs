@@ -140,7 +140,7 @@ pub(super) fn take_valid_utf8_prefix(buf: &mut Vec<u8>, max_bytes: usize) -> Str
     if take_len == 0 {
         return String::new();
     }
-    let out = String::from_utf8(buf[..take_len].to_vec()).expect("validated utf8 prefix");
+    let out = String::from_utf8_lossy(&buf[..take_len]).into_owned();
     buf.drain(..take_len);
     out
 }

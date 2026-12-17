@@ -277,7 +277,7 @@ impl NamespaceGeneration {
         operation.settled();
         if let Some(sink) = &self.provenance_sink {
             let provenance = generation_provenance(&client, &base, &generation_id).await;
-            *sink.lock().expect("generation provenance") =
+            *sink.lock().unwrap_or_else(|p| p.into_inner()) =
                 match (provenance.actual_account, provenance.actual_model) {
                     (Some(actual_account), Some(actual_model))
                         if !actual_account.is_empty() && !actual_model.is_empty() =>
@@ -633,7 +633,7 @@ pub(super) async fn start_generation_controlled(
         operation.capture(format!("{base}/{id}/ctl"))?;
     }
     operation.retire_on_error(allocation).await?;
-    let generation_id = retained.expect("successful allocation retained its ID");
+    let generation_id = retained.context("successful allocation did not retain its ID")?;
     let commit = cause::commit_generation(client, base, &generation_id, request);
     let result =
         run_generation_step_with_controls(commit, timeout_secs, cancel, &mut operation).await;

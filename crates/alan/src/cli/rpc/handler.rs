@@ -167,7 +167,7 @@ fn resolve_cwd_against_grants(
     {
         let suffix = normalized
             .strip_prefix(&grant.namespace_path)
-            .expect("prefix");
+            .context("prefix")?;
         let canonical =
             std::fs::canonicalize(grant.canonical_path.join(suffix)).with_context(|| {
                 format!(
@@ -189,7 +189,7 @@ fn resolve_cwd_against_grants(
         );
         let vsuf = canonical
             .strip_prefix(&grant.canonical_path)
-            .expect("prefix");
+            .context("prefix")?;
         return Ok(Some(ResolvedGrantCwd {
             namespace_path: join_ns_suffix(&grant.namespace_path, vsuf),
             host_path: canonical,
@@ -209,9 +209,7 @@ fn resolve_host_against_grants(
         .iter()
         .filter(|g| canonical.starts_with(&g.canonical_path))
         .max_by_key(|g| g.canonical_path.components().count())?;
-    let suffix = canonical
-        .strip_prefix(&matched.canonical_path)
-        .expect("matched prefix");
+    let suffix = canonical.strip_prefix(&matched.canonical_path).ok()?;
     Some(ResolvedGrantCwd {
         namespace_path: join_ns_suffix(&matched.namespace_path, suffix),
         host_path: canonical,

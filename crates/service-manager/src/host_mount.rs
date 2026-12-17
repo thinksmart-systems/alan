@@ -301,7 +301,7 @@ impl HostMountService {
             state
                 .grants
                 .get_mut(&projection.grant_id)
-                .expect("validated delegated grant remains retained")
+                .context("validated delegated grant missing")?
                 .projections
                 .push(Projection {
                     pid,
@@ -428,7 +428,7 @@ impl HostMountService {
         let request_state = state
             .requests
             .get_mut(&record.id)
-            .expect("approved request remains retained");
+            .context("approved request missing")?;
         request_state.status = HostMountStatus::Approved;
         request_state.grant = Some(record.id.clone());
         audit(&mut state, "approve", &record.id, actor, Vec::new());
@@ -576,7 +576,7 @@ impl HostMountService {
         let grant = state
             .grants
             .get_mut(grant_id)
-            .expect("validated Host Mount grant remains retained");
+            .context("validated Host Mount grant missing")?;
         if grant
             .projections
             .iter()
@@ -877,23 +877,28 @@ impl HostMountService {
             "grant": grant,
             "error": error,
         });
-        let mut bytes = serde_json::to_vec(&event).expect("Host Mount event serializes");
+        let Ok(mut bytes) = serde_json::to_vec(&event) else {
+            return;
+        };
         bytes.push(b'\n');
-        let requesting_pid = self
+        let Some(requesting_pid) = self
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .requests
             .get(request_id)
-            .expect("Host Mount request remains retained")
-            .request
-            .requesting_pid;
+            .map(|entry| entry.request.requesting_pid)
+        else {
+            return;
+        };
         self.request_events.append_for(requesting_pid, &bytes);
         self.events.append_for(requesting_pid, &bytes);
     }
 
     fn append_service_event(&self, event: serde_json::Value, affected_processes: &[u64]) {
-        let mut bytes = serde_json::to_vec(&event).expect("Host Mount event serializes");
+        let Ok(mut bytes) = serde_json::to_vec(&event) else {
+            return;
+        };
         bytes.push(b'\n');
         self.events.append_for_many(affected_processes, &bytes);
     }

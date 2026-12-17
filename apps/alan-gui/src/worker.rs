@@ -169,20 +169,20 @@ impl Bridge {
     pub fn start() -> (Self, mpsc::UnboundedReceiver<Update>) {
         let (intent_tx, intent_rx) = mpsc::unbounded_channel();
         let (update_tx, update_rx) = mpsc::unbounded_channel();
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("alan-ap-worker".into())
             .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                    .expect("tokio runtime");
-                runtime.block_on(run(intent_rx, update_tx));
+                let mut builder = tokio::runtime::Builder::new_multi_thread();
+                match builder.worker_threads(2).enable_all().build() {
+                    Ok(rt) => rt.block_on(run(intent_rx, update_tx)),
+                    Err(err) => tracing::error!(error = %err, "failed to build tokio runtime"),
+                }
             })
-            .expect("spawn worker thread");
+        {
+            tracing::error!(error = %err, "failed to spawn worker thread");
+        }
         (Self { intents: intent_tx }, update_rx)
     }
-
     pub fn send(&self, intent: Intent) {
         let _ = self.try_send(intent);
     }

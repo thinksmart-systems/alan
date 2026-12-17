@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       mutate_file:
-        description: "Optional single Rust file to mutate (defaults to crates/hostfs/src/policy.rs and crates/kernel/src/namespace.rs)"
+        description: "Optional single Rust file to mutate (defaults to crates/hostfs/src/policy.rs, crates/kernel/src/namespace.rs, and crates/agent-engine/src/runtime/transition.rs)"
         required: false
         default: ""
         type: string
@@ -56,18 +56,24 @@ jobs:
             cargo mutants \
               --file crates/hostfs/src/policy.rs \
               --file crates/kernel/src/namespace.rs \
+              --file crates/agent-engine/src/runtime/transition.rs \
               --timeout 120 \
               --no-shuffle \
               --output mutants.out \
               -- --locked
           fi
           # cargo-mutants exits successfully when a file filter selects no mutants.
+          # Gate strictly on complete execution with zero missed mutants and zero timeouts.
           report=mutants.out/mutants.out
           if ! jq -e --slurpfile mutants "$report/mutants.json" '
             .outcomes[0].scenario == "Baseline" and .outcomes[0].summary == "Success"
-            and .caught > 0 and .total_mutants == ($mutants[0] | length)
+            and .caught > 0
+            and .missed == 0
+            and .timeout == 0
+            and .total_mutants == ($mutants[0] | length)
           ' "$report/outcomes.json" >/dev/null; then
-            echo '::error::No complete, nonempty mutation result'
+            echo '::error::Mutation gate failed (expected complete run with caught > 0, missed == 0, timeout == 0)'
+            jq '{total_mutants, caught, missed, timeout, unviable}' "$report/outcomes.json" || true
             exit 1
           fi
 

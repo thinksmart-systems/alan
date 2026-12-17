@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! `/proc` synthetic device (substrate §7.1) and spawn via clone-via-open
 //! (§7.1a). `/proc` renders the process table as files: a `clone` file plus a
 //! directory per pid (`status`, `parent`, `credentials`, `exit`, `ctl`, `io/`).

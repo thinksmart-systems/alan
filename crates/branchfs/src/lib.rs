@@ -331,10 +331,9 @@ impl BranchFs {
         let Some(record) = selected_record else {
             return Ok(Vec::new());
         };
-        let workspace_ref = record
-            .workspace_ref
-            .clone()
-            .expect("checked workspace_ref presence");
+        let Some(workspace_ref) = record.workspace_ref.clone() else {
+            return Ok(Vec::new());
+        };
 
         let outcome = if let Some(port) = &self.workspace_port {
             let outcome = port

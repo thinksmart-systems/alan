@@ -1,3 +1,8 @@
+#![allow(
+    clippy::expect_used,
+    unsafe_code,
+    reason = "PTY integration test helpers"
+)]
 #![cfg(unix)]
 
 use std::io::{Read, Write};

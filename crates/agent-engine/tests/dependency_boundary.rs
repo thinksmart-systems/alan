@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! Absence guards for the namespace-native Agent Execution Engine boundary.
 
 #[path = "dependency_boundary/submission_runtime.rs"]
@@ -8,7 +9,6 @@ mod turn_input;
 mod turn_memory;
 #[path = "dependency_boundary/turn_transition.rs"]
 mod turn_transition;
-
 fn read_runtime_source(path: &str) -> String {
     std::fs::read_to_string(format!("{}/src/runtime/{path}", env!("CARGO_MANIFEST_DIR")))
         .unwrap_or_else(|error| panic!("read src/runtime/{path}: {error}"))

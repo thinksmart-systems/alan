@@ -72,6 +72,10 @@ impl Sandbox {
         self.build_confined_argv_with_network(program, args, cwd, network_mode, backend)
     }
 
+    #[allow(
+        unsafe_code,
+        reason = "Linux Landlock pre_exec hook applies ruleset in forked child before exec"
+    )]
     fn build_confined_argv_with_network(
         &self,
         program: &Path,

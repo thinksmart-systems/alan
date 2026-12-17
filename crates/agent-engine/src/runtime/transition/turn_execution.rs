@@ -364,7 +364,7 @@ where
         .environment
         .active_binding
         .read()
-        .expect("active binding snapshot")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let turn_request_controls = if let Some((binding, callable)) = &captured {
         let turn_intent = state.machine.active_turn_request_control_intent();

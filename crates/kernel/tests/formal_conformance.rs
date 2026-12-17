@@ -1,18 +1,29 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! Model-based conformance tests binding `formal/mountfs_lifecycle.qnt` to the
-//! real Rust `ProcessTable` implementation (`crates/kernel/src/process.rs`).
+//! real Rust `ProcessTable` (`crates/kernel/src/process.rs`) and `MountFs`
+//! (`crates/kernel/src/mountfs.rs`, `crates/kernel/src/mountfs/walk_owner.rs`).
 //!
-//! Every transition mirrors a Quint action (`cloneBegin`, `cloneDiscard`,
-//! `cloneCommit`, `processExit`), and after every single step we assert all
-//! Quint safety invariants (`noRunningLinkedChildAfterParentExit`,
-//! `monotonicProcessState`, and terminal exit-reason immutability) directly on
-//! the Rust `ProcessTable`.
+//! Every transition mirrors a Quint action:
+//! - Process lifecycle: `cloneBegin`, `cloneDiscard`, `cloneCommit`, `processExit`
+//! - MountFs lifecycle: `walkBegin`, `walkCommit`, `walkCancel`, `clunkBound`
+//!
+//! After every single step we assert the Quint safety invariants
+//! (`noRunningLinkedChildAfterParentExit`, `monotonicProcessState`, and
+//! `noLeakedFids`) directly against the Rust implementations.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
-use alan_kernel::{
-    Credentials, ExecNamespaceManifest, ExecSpec, ExitReason, Namespace, Pid, ProcessTable, Status,
+use alan_ap::{
+    ErrorCode, Fid, FileKind, FileServer, InProcessTransport, Offset, OpenMode, Qid, Stat,
 };
+use alan_kernel::{
+    Access, Credentials, ExecNamespaceManifest, ExecSpec, ExitReason, MountFs, Namespace, Pid,
+    ProcessTable, Status,
+};
+use async_trait::async_trait;
 use proptest::prelude::*;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone)]
 enum Action {
@@ -190,5 +201,306 @@ proptest! {
 
             assert_quint_invariants(&table, &mut ever_exited, &mut recorded_exit_reason);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MountFs walk / clunk / cancel conformance (mirrors `noLeakedFids` in Quint)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum MountAction {
+    WalkBegin { ofid_idx: usize },
+    WalkCommit { ofid_idx: usize },
+    WalkCancel { ofid_idx: usize, via_drop: bool },
+    ClunkBound { ofid_idx: usize },
+}
+
+fn mount_action_strategy() -> impl Strategy<Value = MountAction> {
+    prop_oneof![
+        (0usize..3).prop_map(|ofid_idx| MountAction::WalkBegin { ofid_idx }),
+        (0usize..3).prop_map(|ofid_idx| MountAction::WalkCommit { ofid_idx }),
+        (0usize..3, any::<bool>())
+            .prop_map(|(ofid_idx, via_drop)| MountAction::WalkCancel { ofid_idx, via_drop }),
+        (0usize..3).prop_map(|ofid_idx| MountAction::ClunkBound { ofid_idx }),
+    ]
+}
+
+struct MockBackingState {
+    live_fids: BTreeSet<Fid>,
+    pending_gates: BTreeMap<Fid, oneshot::Sender<()>>,
+    last_started: Option<Fid>,
+    started_notify: Option<oneshot::Sender<Fid>>,
+}
+
+struct GatedBackingServer {
+    state: Arc<Mutex<MockBackingState>>,
+}
+
+impl GatedBackingServer {
+    fn new() -> (Self, Arc<Mutex<MockBackingState>>) {
+        let state = Arc::new(Mutex::new(MockBackingState {
+            live_fids: BTreeSet::new(),
+            pending_gates: BTreeMap::new(),
+            last_started: None,
+            started_notify: None,
+        }));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+}
+
+#[async_trait]
+impl FileServer for GatedBackingServer {
+    async fn walk(&self, _fid: Fid, newfid: Fid, _names: &[String]) -> Result<Qid, ErrorCode> {
+        let (gate_tx, gate_rx) = oneshot::channel();
+        {
+            let mut st = self.state.lock().expect("mock backing lock");
+            assert!(
+                st.live_fids.insert(newfid),
+                "noLeakedFids violated: duplicate backing fid {newfid:?} allocated"
+            );
+            st.pending_gates.insert(newfid, gate_tx);
+            st.last_started = Some(newfid);
+            if let Some(notify) = st.started_notify.take() {
+                let _ = notify.send(newfid);
+            }
+        }
+        let _ = gate_rx.await;
+        Ok(Qid {
+            kind: FileKind::File,
+            version: 0,
+            path: 1,
+        })
+    }
+
+    async fn open(&self, _fid: Fid, _mode: OpenMode) -> Result<Qid, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    async fn read(&self, _fid: Fid, _offset: Offset, _count: u32) -> Result<Vec<u8>, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    async fn write(&self, _fid: Fid, _offset: Offset, _data: &[u8]) -> Result<u32, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    async fn stat(&self, _fid: Fid) -> Result<Stat, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    async fn create(
+        &self,
+        _dir_fid: Fid,
+        _newfid: Fid,
+        _name: &str,
+        _kind: FileKind,
+    ) -> Result<Qid, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    async fn remove(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        let mut st = self.state.lock().expect("mock backing lock");
+        st.live_fids.remove(&fid);
+        st.pending_gates.remove(&fid);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OuterFidState {
+    Free,
+    Reserved(Fid),
+    Bound(Fid),
+}
+
+fn assert_mountfs_invariants(
+    outer_fids: &BTreeMap<Fid, OuterFidState>,
+    backing_state: &Arc<Mutex<MockBackingState>>,
+) {
+    let live = backing_state
+        .lock()
+        .expect("mock backing lock")
+        .live_fids
+        .clone();
+
+    let mut owned_backing = BTreeSet::new();
+    for (&ofid, &state) in outer_fids {
+        match state {
+            OuterFidState::Free => {}
+            OuterFidState::Reserved(bfid) | OuterFidState::Bound(bfid) => {
+                assert!(
+                    live.contains(&bfid),
+                    "noLeakedFids violated: outer fid {ofid:?} references non-live backing fid {bfid:?}"
+                );
+                assert!(
+                    owned_backing.insert(bfid),
+                    "noLeakedFids violated: backing fid {bfid:?} owned by multiple outer fids"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        live, owned_backing,
+        "noLeakedFids violated: leaked or unowned backing fids (live={live:?}, owned={owned_backing:?})"
+    );
+}
+
+async fn wait_until_backing_clunked(backing_state: &Arc<Mutex<MockBackingState>>, bfid: Fid) {
+    for _ in 0..200 {
+        if !backing_state
+            .lock()
+            .expect("mock backing lock")
+            .live_fids
+            .contains(&bfid)
+        {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn mountfs_conforms_to_mountfs_lifecycle_quint_invariants(
+        actions in prop::collection::vec(mount_action_strategy(), 1..30)
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio current_thread runtime");
+
+        rt.block_on(async move {
+            let (server, backing_state) = GatedBackingServer::new();
+            let mut ns = Namespace::new();
+            ns.mount(
+                "/mnt",
+                InProcessTransport::new(Arc::new(server)),
+                Access::ReadWrite,
+            );
+            let mountfs = Arc::new(MountFs::new(ns));
+
+            let pool = [Fid(1), Fid(2), Fid(3)];
+            let mut outer_fids: BTreeMap<Fid, OuterFidState> =
+                pool.into_iter().map(|f| (f, OuterFidState::Free)).collect();
+            let mut in_flight: BTreeMap<
+                Fid,
+                tokio::task::JoinHandle<Result<Qid, ErrorCode>>,
+            > = BTreeMap::new();
+
+            assert_mountfs_invariants(&outer_fids, &backing_state);
+
+            for action in actions {
+                match action {
+                    MountAction::WalkBegin { ofid_idx } => {
+                        let ofid = pool[ofid_idx % pool.len()];
+                        if outer_fids[&ofid] != OuterFidState::Free {
+                            continue;
+                        }
+                        let (started_tx, started_rx) = oneshot::channel();
+                        backing_state
+                            .lock()
+                            .expect("mock backing lock")
+                            .started_notify = Some(started_tx);
+                        let fs = Arc::clone(&mountfs);
+                        let handle = tokio::spawn(async move {
+                            fs.walk(Fid::ROOT, ofid, &["mnt".into(), "file".into()])
+                                .await
+                        });
+                        let bfid = started_rx.await.expect("backing walk started");
+                        outer_fids.insert(ofid, OuterFidState::Reserved(bfid));
+                        in_flight.insert(ofid, handle);
+                    }
+                    MountAction::WalkCommit { ofid_idx } => {
+                        let ofid = pool[ofid_idx % pool.len()];
+                        let OuterFidState::Reserved(bfid) = outer_fids[&ofid] else {
+                            continue;
+                        };
+                        if let Some(gate) = backing_state
+                            .lock()
+                            .expect("mock backing lock")
+                            .pending_gates
+                            .remove(&bfid)
+                        {
+                            let _ = gate.send(());
+                        }
+                        let handle = in_flight.remove(&ofid).expect("in-flight walk handle");
+                        let resp = handle.await.expect("walk task join");
+                        assert!(resp.is_ok(), "walk commit failed: {resp:?}");
+                        outer_fids.insert(ofid, OuterFidState::Bound(bfid));
+                    }
+                    MountAction::WalkCancel { ofid_idx, via_drop } => {
+                        let ofid = pool[ofid_idx % pool.len()];
+                        let OuterFidState::Reserved(bfid) = outer_fids[&ofid] else {
+                            continue;
+                        };
+                        let handle = in_flight.remove(&ofid).expect("in-flight walk handle");
+                        if via_drop {
+                            handle.abort();
+                            let _ = handle.await;
+                        } else {
+                            let clunk = mountfs.clunk(ofid).await;
+                            assert!(clunk.is_ok(), "cancel clunk failed: {clunk:?}");
+                            let _ = handle.await;
+                        }
+                        wait_until_backing_clunked(&backing_state, bfid).await;
+                        outer_fids.insert(ofid, OuterFidState::Free);
+                    }
+                    MountAction::ClunkBound { ofid_idx } => {
+                        let ofid = pool[ofid_idx % pool.len()];
+                        let OuterFidState::Bound(bfid) = outer_fids[&ofid] else {
+                            continue;
+                        };
+                        let clunk = mountfs.clunk(ofid).await;
+                        assert!(clunk.is_ok(), "bound clunk failed: {clunk:?}");
+                        wait_until_backing_clunked(&backing_state, bfid).await;
+                        outer_fids.insert(ofid, OuterFidState::Free);
+                    }
+                }
+
+                assert_mountfs_invariants(&outer_fids, &backing_state);
+            }
+
+            // Teardown: cancel all remaining pending walks, clunk all bound fids,
+            // and verify zero backing fids leaked.
+            for ofid in pool {
+                match outer_fids[&ofid] {
+                    OuterFidState::Free => {}
+                    OuterFidState::Reserved(bfid) => {
+                        let handle = in_flight.remove(&ofid).expect("in-flight walk handle");
+                        let _ = mountfs.clunk(ofid).await;
+                        let _ = handle.await;
+                        wait_until_backing_clunked(&backing_state, bfid).await;
+                        outer_fids.insert(ofid, OuterFidState::Free);
+                    }
+                    OuterFidState::Bound(bfid) => {
+                        let _ = mountfs.clunk(ofid).await;
+                        wait_until_backing_clunked(&backing_state, bfid).await;
+                        outer_fids.insert(ofid, OuterFidState::Free);
+                    }
+                }
+            }
+            assert_mountfs_invariants(&outer_fids, &backing_state);
+            assert!(
+                backing_state
+                    .lock()
+                    .expect("mock backing lock")
+                    .live_fids
+                    .is_empty(),
+                "noLeakedFids violated at teardown"
+            );
+        });
     }
 }

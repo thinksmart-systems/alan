@@ -159,6 +159,10 @@ pub async fn serve_fileserver_unix(
     })
 }
 
+#[allow(
+    unsafe_code,
+    reason = "POSIX geteuid for same-UID Unix socket peer check"
+)]
 pub(crate) fn current_uid() -> u32 {
     // SAFETY: `geteuid` is a thread-safe POSIX syscall taking no pointers.
     unsafe { libc::geteuid() }

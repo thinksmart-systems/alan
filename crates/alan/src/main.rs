@@ -1,3 +1,8 @@
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI binary crate writes user-facing output to stdout/stderr"
+)]
 //! Alan — a programmable personal computing environment.
 
 #[cfg_attr(

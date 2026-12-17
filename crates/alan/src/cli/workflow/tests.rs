@@ -1,3 +1,4 @@
+#![allow(unsafe_code, reason = "test helpers invoke POSIX or env syscalls")]
 use super::*;
 use crate::cli::workflow::logs::{
     MAX_LOG_ENTRIES_PER_WORKFLOW, WorkflowRunLogEntry, append_run_log, read_run_logs,

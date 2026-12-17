@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! Wire-format tests proving subscription presets reuse pure drivers instead
 //! of duplicating vendor framing (task 2.5).
 //!

@@ -144,7 +144,7 @@ pub(crate) fn hash_path(key: &str) -> u64 {
 }
 
 pub(crate) fn render_json_doc(value: serde_json::Value) -> String {
-    let mut rendered = serde_json::to_string(&value).expect("serialize llmfs introspection doc");
+    let mut rendered = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string());
     rendered.push('\n');
     rendered
 }

@@ -33,12 +33,19 @@ impl Default for TurnInputBroker {
 
 impl TurnInputBroker {
     pub(super) fn from_queue(queue: Arc<Mutex<MachineInputQueue>>) -> Self {
-        let notify = queue.lock().expect("input queue poisoned").notify.clone();
+        let notify = queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .notify
+            .clone();
         Self { queue, notify }
     }
 
     pub(super) async fn push(&self, submission: Submission) -> bool {
-        let mut state = self.queue.lock().expect("input queue poisoned");
+        let mut state = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let guard = &mut state.inband;
         if is_brokered_input(&submission.op)
             && guard
@@ -69,7 +76,13 @@ impl TurnInputBroker {
     }
 
     pub(super) async fn drain(&self) -> VecDeque<Submission> {
-        std::mem::take(&mut self.queue.lock().expect("input queue poisoned").inband)
+        std::mem::take(
+            &mut self
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .inband,
+        )
     }
 
     pub(super) async fn try_recv(&self) -> Option<Submission> {
@@ -79,7 +92,7 @@ impl TurnInputBroker {
     async fn try_pop(&self) -> Option<Submission> {
         self.queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .inband
             .pop_front()
     }

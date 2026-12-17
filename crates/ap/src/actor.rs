@@ -360,10 +360,10 @@ async fn run_actor<A>(
     let mut actor = Some(actor);
 
     while let Some(Envelope { op, reply }) = rx.recv().await {
-        let call_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let actor_ref = actor.as_mut().expect("actor present while loop runs");
-            dispatch(actor_ref, op)
-        }));
+        let Some(actor_ref) = actor.as_mut() else {
+            break;
+        };
+        let call_result = std::panic::catch_unwind(AssertUnwindSafe(|| dispatch(actor_ref, op)));
         match call_result {
             Ok(output) => {
                 let _ = reply.send(output);

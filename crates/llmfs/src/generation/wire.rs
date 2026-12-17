@@ -161,9 +161,7 @@ impl WireStreamEventV1 {
 }
 
 pub(crate) fn event_line(event: WireStreamEventV1) -> Vec<u8> {
-    let mut line = serde_json::to_string(&event)
-        .expect("serialize llmfs stream event")
-        .into_bytes();
+    let mut line = serde_json::to_vec(&event).unwrap_or_else(|_| b"{}".to_vec());
     line.push(b'\n');
     line
 }
@@ -192,6 +190,6 @@ pub(crate) fn chunk_record(chunk: &StreamChunk) -> Option<String> {
     if !event.has_payload() {
         None
     } else {
-        Some(serde_json::to_string(&event).expect("serialize llmfs stream event"))
+        serde_json::to_string(&event).ok()
     }
 }

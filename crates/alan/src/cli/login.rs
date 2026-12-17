@@ -438,7 +438,7 @@ pub(super) async fn login_vertex_into_profile(
         let profile = connections
             .profiles
             .get_mut(profile_id)
-            .expect("validated profile");
+            .context("validated profile")?;
         profile
             .settings
             .insert("project_id".to_string(), selected_project);
@@ -553,7 +553,7 @@ async fn record_google_credential(
     let profile = connections
         .profiles
         .get_mut(profile_id)
-        .expect("validated profile");
+        .context("validated profile")?;
     profile.credential_id = Some(credential_id.into());
     profile.updated_at = Utc::now();
     save_connections(stores, connections).await

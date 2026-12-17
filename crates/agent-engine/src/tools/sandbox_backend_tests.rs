@@ -57,6 +57,10 @@ fn os_backend_active_matches_detection() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[allow(
+    unsafe_code,
+    reason = "Landlock test installs pre_exec hook in forked child"
+)]
 fn landlock_enforces_host_mount_write_boundary_on_linux() {
     if !super::landlock_available() {
         return; // kernel without Landlock; nothing to enforce
@@ -102,6 +106,10 @@ fn landlock_enforces_host_mount_write_boundary_on_linux() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[allow(
+    unsafe_code,
+    reason = "Landlock network test installs pre_exec hook in forked child"
+)]
 fn landlock_confines_network_on_linux() {
     if !super::landlock_available() || !super::landlock_supports_network() {
         return; // kernel without Landlock network support; nothing to enforce

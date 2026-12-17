@@ -474,7 +474,7 @@ impl GhCliGithubBackend {
         let seen = self
             .seen_event_ids
             .lock()
-            .expect("seen events lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         page.iter()
             .any(|item| item["id"].as_str().is_some_and(|id| seen.contains(id)))
     }
@@ -694,7 +694,7 @@ impl GithubBackend for GhCliGithubBackend {
             let seen = self
                 .seen_event_ids
                 .lock()
-                .expect("seen events lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             let mut batch_seen = std::collections::HashSet::new();
             parse_gh_events(repo, &raw_events)
                 .into_iter()
@@ -748,7 +748,7 @@ impl GithubBackend for GhCliGithubBackend {
             let mut seen = self
                 .seen_event_ids
                 .lock()
-                .expect("seen events lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             candidate_events
                 .into_iter()
                 .filter(|event| seen.insert(event.event_id.clone()))

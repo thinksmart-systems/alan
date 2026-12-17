@@ -52,11 +52,12 @@ impl PendingWalk {
         &self,
         cancelled: &mut tokio::sync::oneshot::Receiver<()>,
     ) -> Option<Result<Response, ErrorCode>> {
+        let newfid = self.fid?;
         tokio::select! {
             biased;
             _ = cancelled => None,
             result = self.resolved.call(Request::Walk {
-                fid: Fid::ROOT, newfid: self.fid.expect("pending backing fid"),
+                fid: Fid::ROOT, newfid,
                 names: self.resolved.rel.clone(),
             }) => Some(result),
         }

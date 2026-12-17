@@ -492,7 +492,7 @@ impl MemoryGdriveBackend {
 
     /// Configure the OAuth scopes advertised by this mock backend.
     pub fn set_scopes(&self, scopes: Vec<String>) {
-        let mut state = self.state.lock().expect("memory gdrive lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.auth.has_file_write_scope = scopes.iter().any(|s| s == GOOGLE_DRIVE_FILE_SCOPE);
         state.auth.authenticated = !scopes.is_empty();
         state.auth.scopes = scopes;
@@ -507,7 +507,7 @@ impl MemoryGdriveBackend {
         if !meta.is_folder && !meta.is_workspace_doc && meta.size.is_none() {
             meta.size = Some(content.len() as u64);
         }
-        let mut state = self.state.lock().expect("memory gdrive lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.start_page_token = state.start_page_token.saturating_add(1);
         state
             .files
@@ -516,7 +516,7 @@ impl MemoryGdriveBackend {
 
     /// Mutate the ETag / head_revision_id of an existing file (to simulate mid-read revision drift).
     pub fn bump_file_revision(&self, file_id: &str, new_etag: &str, new_rev: &str) {
-        let mut state = self.state.lock().expect("memory gdrive lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = state.files.get_mut(file_id) {
             entry.meta.etag = Some(new_etag.to_string());
             entry.meta.head_revision_id = Some(new_rev.to_string());
@@ -527,7 +527,7 @@ impl MemoryGdriveBackend {
     pub fn recorded_range_reads(&self) -> Vec<(String, u64, u32)> {
         self.state
             .lock()
-            .expect("memory gdrive lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .recorded_range_reads
             .clone()
     }
@@ -536,7 +536,7 @@ impl MemoryGdriveBackend {
     pub fn set_next_rate_limit(&self, retry_after_secs: Option<u64>) {
         self.state
             .lock()
-            .expect("memory gdrive lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .forced_rate_limit_secs = retry_after_secs;
     }
 
@@ -544,7 +544,7 @@ impl MemoryGdriveBackend {
     pub fn file_count(&self) -> usize {
         self.state
             .lock()
-            .expect("memory gdrive lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .files
             .len()
     }
@@ -555,7 +555,7 @@ impl GdriveBackend for MemoryGdriveBackend {
     fn auth_summary(&self) -> DriveAuthSummary {
         self.state
             .lock()
-            .expect("memory gdrive lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .auth
             .clone()
     }
@@ -563,13 +563,13 @@ impl GdriveBackend for MemoryGdriveBackend {
     async fn has_file_write_scope(&self) -> bool {
         self.state
             .lock()
-            .expect("memory gdrive lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .auth
             .has_file_write_scope
     }
 
     async fn get_file_meta(&self, file_id: &str) -> Result<DriveFileMeta, GdriveBackendError> {
-        let mut state = self.state.lock().expect("memory gdrive lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(secs) = state.forced_rate_limit_secs.take() {
             return Err(GdriveBackendError::rate_limited(
                 "Drive API rate limit exceeded",
@@ -586,7 +586,7 @@ impl GdriveBackend for MemoryGdriveBackend {
     }
 
     async fn list_folder(&self, folder_id: &str) -> Result<Vec<DriveFileMeta>, GdriveBackendError> {
-        let state = self.state.lock().expect("memory gdrive lock poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut items: Vec<DriveFileMeta> = state
             .files
             .values()
@@ -607,7 +607,7 @@ impl GdriveBackend for MemoryGdriveBackend {
         expected_etag: Option<&str>,
         expected_revision: Option<&str>,
     ) -> Result<DriveRangeData, GdriveBackendError> {
-        let mut state = self.state.lock().expect("memory gdrive lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .recorded_range_reads
             .push((meta.id.clone(), offset, count));
@@ -652,7 +652,7 @@ impl GdriveBackend for MemoryGdriveBackend {
         meta: &DriveFileMeta,
         export_mime: &str,
     ) -> Result<Vec<u8>, GdriveBackendError> {
-        let state = self.state.lock().expect("memory gdrive lock poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state
             .files
             .get(&meta.id)
@@ -685,7 +685,7 @@ impl GdriveBackend for MemoryGdriveBackend {
     ) -> Result<DriveSearchResponse, GdriveBackendError> {
         let needle = query.trim().to_ascii_lowercase();
         let bounded = limit.clamp(1, DEFAULT_SEARCH_LIMIT);
-        let state = self.state.lock().expect("memory gdrive lock poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut hits = Vec::new();
         for entry in state.files.values() {
             if entry.meta.trashed {
@@ -721,7 +721,7 @@ impl GdriveBackend for MemoryGdriveBackend {
         _start_page_token: Option<&str>,
         pinned_folders: &[String],
     ) -> Result<DriveSyncOutcome, GdriveBackendError> {
-        let state = self.state.lock().expect("memory gdrive lock poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut pinned_children = BTreeMap::new();
         for folder in pinned_folders {
             let children: Vec<DriveFileMeta> = state
@@ -754,7 +754,7 @@ impl GdriveBackend for MemoryGdriveBackend {
         req: &NewDriveUploadRequest,
         bytes: &[u8],
     ) -> Result<DriveFileMeta, GdriveBackendError> {
-        let mut state = self.state.lock().expect("memory gdrive lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.auth.has_file_write_scope {
             return Err(GdriveBackendError::new(
                 ErrorCode::NoAccess,

@@ -36,7 +36,7 @@ impl Drop for PendingResponseGuard {
     fn drop(&mut self) {
         self.pending
             .lock()
-            .expect("pending response mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.tag);
     }
 }
@@ -59,7 +59,7 @@ fn close_imported_connection(closed: &AtomicBool, pending: &PendingResponses) {
     closed.store(true, Ordering::Release);
     for (_, waiter) in pending
         .lock()
-        .expect("pending response mutex poisoned")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .drain()
     {
         let _ = waiter.send(Err(ErrorCode::Io));
@@ -310,8 +310,10 @@ where
                     }
                 }
                 result = calls.join_next(), if !calls.is_empty() => {
-                    let (tag, result) = result
-                        .expect("aP export call set was non-empty")
+                    let Some(join_result) = result else {
+                        continue;
+                    };
+                    let (tag, result) = join_result
                         .map_err(|error| WireError::Io(std::io::Error::other(error)))?;
                     write_tagged_response_frame(&mut writer, tag, &result).await?;
                 }
@@ -490,7 +492,7 @@ where
         let (result_tx, result_rx) = oneshot::channel();
         self.pending
             .lock()
-            .expect("pending response mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(tag, result_tx);
         let _pending_guard = PendingResponseGuard {
             pending: Arc::clone(&self.pending),
@@ -535,7 +537,7 @@ async fn route_imported_responses<R>(
     while let Ok(Some((tag, result))) = read_tagged_response_frame(&mut reader).await {
         if let Some(waiter) = pending
             .lock()
-            .expect("pending response mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&tag)
         {
             let _ = waiter.send(result);

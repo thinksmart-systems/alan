@@ -13,7 +13,7 @@ pub(super) async fn requeue_leftover_inband_submissions(
         push_submission_ahead_of_deferred(
             &mut queued_submissions
                 .lock()
-                .expect("input queue poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .pending,
             submission,
         );
@@ -22,7 +22,7 @@ pub(super) async fn requeue_leftover_inband_submissions(
         push_submission_ahead_of_deferred(
             &mut queued_submissions
                 .lock()
-                .expect("input queue poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .pending,
             submission,
         );
@@ -56,7 +56,7 @@ impl RuntimeSubmissionQueues {
     ) {
         self.outer_queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pending
             .push_back(QueuedRuntimeItem::Deferred(action));
     }
@@ -149,7 +149,10 @@ impl RuntimeSubmissionQueues {
             return false;
         }
         {
-            let mut queue = self.outer_queue.lock().expect("input queue poisoned");
+            let mut queue = self
+                .outer_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             queue.pending.retain(
                 |item| !matches!(item, QueuedRuntimeItem::Submission(s) if s.id == input.id),
             );
@@ -194,7 +197,10 @@ impl RuntimeSubmissionQueues {
     ) {
         warn!(%error, submission_id=%input.id, "Accepted input retained pending durable removal");
         {
-            let mut queue = self.outer_queue.lock().expect("input queue poisoned");
+            let mut queue = self
+                .outer_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             queue.paused = true;
             queue.pending_binding_rejections.insert(input.id.clone());
             if !queue
@@ -241,7 +247,7 @@ impl RuntimeSubmissionQueues {
             if self
                 .outer_queue
                 .lock()
-                .expect("input queue poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .settled_ids
                 .contains(&input.id)
             {
@@ -265,14 +271,14 @@ impl RuntimeSubmissionQueues {
     pub(super) fn pause(&self) {
         self.outer_queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .paused = true;
     }
 
     pub(super) fn is_paused(&self) -> bool {
         self.outer_queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .paused
     }
 
@@ -346,7 +352,10 @@ impl RuntimeSubmissionQueues {
                 self.pause();
                 cancel.cancel();
             } else {
-                let mut queue = self.outer_queue.lock().expect("input queue poisoned");
+                let mut queue = self
+                    .outer_queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if !queue.queued_next_turn_inputs.is_empty() || queue.pending.iter().any(|item| matches!(item,
                     QueuedRuntimeItem::Submission(input) if matches!(input.op, Op::Turn { .. } | Op::Input { .. }))) {
                     queue.paused = true;
@@ -364,7 +373,7 @@ impl RuntimeSubmissionQueues {
         }
         let preflight = async {
             let (recovered, removed, anonymous_count) = {
-                let queue = self.outer_queue.lock().expect("input queue poisoned");
+                let queue = self.outer_queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let removed = if matches!(submission.op, Op::DiscardQueue) {
                     queue
                         .pending
@@ -438,7 +447,10 @@ impl RuntimeSubmissionQueues {
         let result = preflight.and_then(|(discarded, anonymous_count)| {
             (|| -> Result<(Vec<String>, usize)> {
                 anyhow::ensure!(cancel.is_none(), "active input has not settled yet");
-                let mut queue = self.outer_queue.lock().expect("input queue poisoned");
+                let mut queue = self
+                    .outer_queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 anyhow::ensure!(queue.paused, "input queue is not paused");
                 if matches!(submission.op, Op::DiscardQueue) {
                     queue.pending.retain(|item| {
@@ -518,7 +530,10 @@ impl RuntimeSubmissionQueues {
     ) -> bool {
         // A cancellation must be acknowledged durably before removing pending work.
         let queued = {
-            let queue = self.outer_queue.lock().expect("input queue poisoned");
+            let queue = self
+                .outer_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             queue.pending.iter().any(|item| {
                 matches!(item,
                 QueuedRuntimeItem::Submission(input) if input.id == submission_id)
@@ -552,7 +567,10 @@ impl RuntimeSubmissionQueues {
                 .await;
         }
         let (removed, active) = {
-            let mut queue = self.outer_queue.lock().expect("input queue poisoned");
+            let mut queue = self
+                .outer_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut removed = false;
             queue.pending.retain(|item| {
                 let matches = matches!(item, QueuedRuntimeItem::Submission(input)

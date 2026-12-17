@@ -142,7 +142,7 @@ impl RuntimeSubmissionQueues {
             if cleared {
                 self.outer_queue
                     .lock()
-                    .expect("input queue poisoned")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .confirmed_binding = None;
             }
         }
@@ -150,7 +150,7 @@ impl RuntimeSubmissionQueues {
         let effective_model = self
             .outer_queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .confirmed_binding
             .as_ref()
             .map(|binding| binding.callable_binding.model.clone())
@@ -222,7 +222,10 @@ impl RuntimeSubmissionQueues {
     ) {
         let mut discarded_ids = Vec::new();
         {
-            let mut queue = self.outer_queue.lock().expect("input queue poisoned");
+            let mut queue = self
+                .outer_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut kept_deferred = std::collections::VecDeque::new();
             while let Some(item) = queue.pending.pop_front() {
                 match item {

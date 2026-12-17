@@ -212,7 +212,7 @@ pub(super) struct Slot(pub Arc<Mutex<Option<Arc<Owner>>>>);
 
 impl Slot {
     pub fn bound(&self) -> bool {
-        let owner = self.0.lock().expect("MCP Root slot poisoned").clone();
+        let owner = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(owner) = owner else {
             return true;
         };
@@ -241,7 +241,7 @@ pub(super) struct Port {
 
 impl Port {
     pub fn owner(&self) -> Result<Weak<Owner>, ErrorCode> {
-        let slot = self.owner.0.lock().expect("MCP Root slot poisoned");
+        let slot = self.owner.0.lock().unwrap_or_else(|e| e.into_inner());
         slot.as_ref().map(Arc::downgrade).ok_or(ErrorCode::NoAccess)
     }
     pub fn submit(
@@ -256,7 +256,7 @@ impl Port {
             .owner
             .0
             .lock()
-            .expect("MCP Root slot poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or(ErrorCode::NoAccess)?;
         if !pinned.ptr_eq(&Arc::downgrade(&owner)) {
@@ -316,7 +316,7 @@ impl Operation {
                     .owner
                     .0
                     .lock()
-                    .expect("MCP Root slot poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .is_some_and(|o| Arc::ptr_eq(o, &owner)),
             "MCP grant changed"

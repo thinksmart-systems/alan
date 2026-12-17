@@ -139,10 +139,9 @@ impl ToolEffectLifecycle {
     }
 
     pub(super) fn commit_replay(&self, machine: &mut AgentMachine, payload: &Value, reason: &str) {
-        let existing = self
-            .existing
-            .as_ref()
-            .expect("replay plan requires an applied effect record");
+        let Some(existing) = self.existing.as_ref() else {
+            return;
+        };
         self.record_decision(machine, "skip", Some(reason), true, true);
 
         let now = chrono::Utc::now().to_rfc3339();

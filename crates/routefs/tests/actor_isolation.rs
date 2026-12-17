@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test helpers")]
 //! Crash-isolation, backpressure, and concurrent reader/writer tests for
 //! [`RouteFs`] and [`RouteFsActor`] (ADR-0063, Task 4.2).
 

@@ -31,7 +31,7 @@ impl RuntimeSubmissionQueues {
         let recovered = self
             .outer_queue
             .lock()
-            .expect("input queue")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .confirmed_binding
             .clone();
         if recovered.is_none()
@@ -89,7 +89,7 @@ impl RuntimeSubmissionQueues {
         if self
             .outer_queue
             .lock()
-            .expect("input queue")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .admitted_ids
             .contains(&input.id)
         {
@@ -117,7 +117,7 @@ impl RuntimeSubmissionQueues {
         bindings.captured.insert(input.id.clone(), callable);
         self.outer_queue
             .lock()
-            .expect("input queue")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .bindings
             .insert(input.id.clone(), binding);
         Ok(())
@@ -131,7 +131,7 @@ impl RuntimeSubmissionQueues {
         let previous = self
             .outer_queue
             .lock()
-            .expect("input queue")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .model_selection_outcomes
             .get(&input.id)
             .copied();
@@ -159,7 +159,7 @@ impl RuntimeSubmissionQueues {
             };
             self.outer_queue
                 .lock()
-                .expect("input queue")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .model_selection_outcomes
                 .insert(input.id.clone(), status);
             status
@@ -225,7 +225,7 @@ impl RuntimeSubmissionQueues {
         authority.persist_selection(&mut callable).await;
         self.outer_queue
             .lock()
-            .expect("input queue")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .confirmed_binding = Some(crate::runtime::model_binding::InputBinding {
             callable_binding: callable.identity.clone(),
             request_controls: controls,
@@ -251,13 +251,13 @@ impl RuntimeSubmissionQueues {
             *environment
                 .active_binding
                 .write()
-                .expect("active binding snapshot") = None;
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             return Ok(());
         }
         let binding = self
             .outer_queue
             .lock()
-            .expect("input queue")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .bindings
             .get(&input.id)
             .cloned();
@@ -270,14 +270,14 @@ impl RuntimeSubmissionQueues {
             *environment
                 .active_binding
                 .write()
-                .expect("active binding snapshot") = None;
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             return Ok(());
         };
         let callable = bindings.restore(&input.id, &binding).await?;
         *environment
             .active_binding
             .write()
-            .expect("active binding snapshot") = Some((binding, callable));
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((binding, callable));
         Ok(())
     }
 
@@ -297,14 +297,14 @@ impl RuntimeSubmissionQueues {
         let admitted = self
             .outer_queue
             .lock()
-            .expect("input queue")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .bindings
             .get(&input.id)
             .cloned();
         let active = environment
             .active_binding
             .read()
-            .expect("active binding snapshot")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map(|(binding, _)| binding.clone());
         if admitted.is_none() || admitted == active {

@@ -55,7 +55,11 @@ impl Stream {
     /// handlers where awaiting is not needed.
     pub fn append_sync(&self, bytes: &[u8]) {
         let new_len = {
-            let mut buf = self.inner.buf.lock().expect("stream buffer poisoned");
+            let mut buf = self
+                .inner
+                .buf
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             buf.extend_from_slice(bytes);
             buf.len() as u64
         };
@@ -70,7 +74,11 @@ impl Stream {
 
     /// Synchronously return the number of bytes retained so far.
     pub fn len_sync(&self) -> u64 {
-        self.inner.buf.lock().expect("stream buffer poisoned").len() as u64
+        self.inner
+            .buf
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len() as u64
     }
 
     /// The number of bytes retained so far.
@@ -83,7 +91,7 @@ impl Stream {
         self.inner
             .buf
             .lock()
-            .expect("stream buffer poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_empty()
     }
 
@@ -100,7 +108,11 @@ impl Stream {
         let mut len_rx = self.inner.len_tx.subscribe();
         loop {
             {
-                let buf = self.inner.buf.lock().expect("stream buffer poisoned");
+                let buf = self
+                    .inner
+                    .buf
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let start = offset as usize;
                 if start < buf.len() {
                     let end = buf.len().min(start + count as usize);

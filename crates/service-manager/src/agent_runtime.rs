@@ -173,7 +173,7 @@ impl AgentRuntimeService {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         self.pending_roots
             .lock()
-            .expect("pending roots mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(
                 pid.0,
                 PendingRootLaunch {
@@ -204,7 +204,7 @@ impl AgentRuntimeService {
         if let Err(error) = commit_clone(&spawner, fid, &exec).await {
             self.pending_roots
                 .lock()
-                .expect("pending roots mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&pid.0);
             return Err(error);
         }
@@ -267,7 +267,7 @@ impl AgentRuntimeService {
             let pending = self
                 .pending_roots
                 .lock()
-                .expect("pending roots mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&invocation.pid.0)
                 .context("Root Agent Process has no pending launch template")?;
             return Ok(AgentLaunch {
@@ -292,7 +292,7 @@ impl AgentRuntimeService {
         let parent = self
             .process_templates
             .lock()
-            .expect("process templates mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(&parent_pid.0)
             .cloned()
             .context("parent Agent Process has no runtime template")?;
@@ -391,7 +391,7 @@ impl AgentRuntimeService {
                     parent
                         .llm_roles
                         .lock()
-                        .expect("Process role mounts")
+                        .unwrap_or_else(|e| e.into_inner())
                         .narrow(&invocation.namespace),
                 ));
             } else if let Some(llmfs) = self.connection.shared_llmfs().await {
@@ -407,7 +407,7 @@ impl AgentRuntimeService {
             .template
             .llm_roles
             .lock()
-            .expect("Process role mounts")
+            .unwrap_or_else(|e| e.into_inner())
             .mount(&launch.namespace);
         if let Some(parent) = launch.parent_for_host_mounts {
             let requested_mounts = launch
@@ -608,12 +608,12 @@ impl AgentRuntimeService {
             *self
                 .active_root_pid
                 .lock()
-                .expect("active root pid mutex poisoned") = Some(pid.0);
+                .unwrap_or_else(|e| e.into_inner()) = Some(pid.0);
         }
         if launch.request.is_none() {
             self.root_runtime_handles
                 .lock()
-                .expect("Root runtime handles mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(pid.0, controller.handle.clone());
         }
         let startup = controller
@@ -659,7 +659,7 @@ impl AgentRuntimeService {
             *self
                 .current_root_rollout
                 .lock()
-                .expect("current Root rollout mutex poisoned") = rollout
+                .unwrap_or_else(|e| e.into_inner()) = rollout
                 .map(root_recovery::RootRolloutState::Durable)
                 .unwrap_or(root_recovery::RootRolloutState::NoDurableRollout);
         }
@@ -677,7 +677,7 @@ impl AgentRuntimeService {
             .await;
         self.process_templates
             .lock()
-            .expect("process templates mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(pid.0, launch.template.clone());
         if let Some(ready) = launch.ready.take() {
             let _ = ready.send(Ok(()));
@@ -745,7 +745,7 @@ impl AgentRuntimeService {
         let runtime_handle = self
             .root_runtime_handles
             .lock()
-            .expect("Root runtime handles mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .get(&pid.0)
             .cloned();
         let recorder_result = if let Some(runtime_handle) = runtime_handle {
@@ -760,7 +760,7 @@ impl AgentRuntimeService {
             if result.is_ok() {
                 self.root_runtime_handles
                     .lock()
-                    .expect("Root runtime handles mutex poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .remove(&pid.0);
             }
             result
@@ -769,15 +769,15 @@ impl AgentRuntimeService {
         };
         self.process_templates
             .lock()
-            .expect("process templates mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&pid.0);
         self.pending_roots
             .lock()
-            .expect("pending roots mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&pid.0);
         self.session_stops
             .lock()
-            .expect("session stops mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&pid.0);
         self.agent_root.unbind_process(&pid.0.to_string()).await;
         self.host_mount.unregister_process(pid);

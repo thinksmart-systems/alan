@@ -112,12 +112,11 @@ impl McpServerSession {
             guard.scope_key = Some(scope_key.to_string());
             return Ok(client);
         }
-        Ok(Arc::clone(
-            guard
-                .client
-                .as_ref()
-                .expect("checked existing MCP client above"),
-        ))
+        guard
+            .client
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| anyhow::anyhow!("MCP client missing after connection check"))
     }
 
     /// Terminates any live MCP transport associated with this session.

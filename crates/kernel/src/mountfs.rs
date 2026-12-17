@@ -193,11 +193,15 @@ impl LiveNamespace {
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Namespace> {
-        self.ns.read().expect("live namespace lock poisoned")
+        self.ns
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, Namespace> {
-        self.ns.write().expect("live namespace lock poisoned")
+        self.ns
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -470,7 +474,7 @@ impl FileServer for MountFs {
         // the same outer reservation/cancellation signal between contributors.
         for (index, resolved) in candidates.into_iter().enumerate() {
             let backing_fid = if index == 0 {
-                previous_fid.expect("initial walk reservation")
+                previous_fid.ok_or(ErrorCode::Io)?
             } else {
                 let backing_fid = Fid::fresh();
                 let mut state = self.state.lock().await;
@@ -488,7 +492,9 @@ impl FileServer for MountFs {
                     backing_fid,
                     is_dir: false,
                 });
-                pending.as_mut().expect("previous walk owner").transfer();
+                if let Some(prev) = pending.as_mut() {
+                    prev.transfer();
+                }
                 pending = Some(PendingWalk::new(
                     self.state.clone(),
                     newfid,
@@ -500,11 +506,13 @@ impl FileServer for MountFs {
             };
             let Some(walked) = pending
                 .as_ref()
-                .expect("walk owner")
+                .ok_or(ErrorCode::Io)?
                 .wait(&mut cancelled)
                 .await
             else {
-                pending.as_mut().expect("walk owner").close().await;
+                if let Some(owner) = pending.as_mut() {
+                    owner.close().await;
+                }
                 return Err(ErrorCode::BadRequest);
             };
             if let Ok(Response::Walk { qid }) = walked {
@@ -519,7 +527,9 @@ impl FileServer for MountFs {
                             .is_some_and(|backing| backing.backing_fid == backing_fid)
                 }) {
                     drop(state);
-                    pending.as_mut().expect("walk owner").close().await;
+                    if let Some(owner) = pending.as_mut() {
+                        owner.close().await;
+                    }
                     return Err(ErrorCode::BadRequest);
                 }
                 state.fids.insert(
@@ -536,10 +546,14 @@ impl FileServer for MountFs {
                         walk_cancel: None,
                     },
                 );
-                pending.as_mut().expect("walk owner").transfer();
+                if let Some(owner) = pending.as_mut() {
+                    owner.transfer();
+                }
                 return Ok(qid);
             }
-            pending.as_ref().expect("walk owner").close_backing().await;
+            if let Some(owner) = pending.as_ref() {
+                owner.close_backing().await;
+            }
         }
 
         // No backing tree resolved this path. Fall through to the synthetic check:

@@ -186,7 +186,9 @@ where
     }
 
     if admitted.is_empty() {
-        let msg = guard_trip_message.expect("empty admitted list implies guard tripped");
+        let msg = guard_trip_message.ok_or_else(|| {
+            anyhow::anyhow!("empty admitted read-tool list without guard message")
+        })?;
         crate::runtime::ui_surfaces::error_notice(&state.agent_files(), &msg).await?;
         emit(Event::Error {
             message: msg.clone(),
@@ -266,7 +268,8 @@ where
     let mut published: Vec<(AdmittedReadCall, Duration, Result<Value>)> =
         Vec::with_capacity(admitted.len());
     for (call, slot_result) in admitted.into_iter().zip(ordered_results) {
-        let (elapsed, raw_result) = slot_result.expect("every spawned slot produced a result");
+        let (elapsed, raw_result) = slot_result
+            .ok_or_else(|| anyhow::anyhow!("parallel read-only tool slot missing result"))?;
         let tool_result = match raw_result {
             Ok(prepared) => tool_execution
                 .publish_prepared_action(prepared)

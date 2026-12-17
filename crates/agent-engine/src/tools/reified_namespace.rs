@@ -497,6 +497,10 @@ fn join_finished_child_pipe(handle: Option<JoinHandle<std::io::Result<Vec<u8>>>>
 }
 
 #[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    reason = "POSIX libc::kill(SIGKILL) on child-owned process group"
+)]
 fn kill_child_process_group(child: &mut std::process::Child) -> std::io::Result<()> {
     let pgid = -(child.id() as libc::pid_t);
     // SAFETY: kill takes no pointers; this child was spawned as the leader of

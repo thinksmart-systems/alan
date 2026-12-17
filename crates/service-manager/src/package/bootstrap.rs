@@ -27,12 +27,12 @@ impl BootstrapWait {
             "Package bootstrap cancelled"
         );
         Ok(Some(
-            *self.remaining.lock().expect("bootstrap wait poisoned"),
+            *self.remaining.lock().unwrap_or_else(|e| e.into_inner()),
         ))
     }
 
     pub(super) fn charge_wait(&self, elapsed: Duration) {
-        let mut remaining = self.remaining.lock().expect("bootstrap wait poisoned");
+        let mut remaining = self.remaining.lock().unwrap_or_else(|e| e.into_inner());
         *remaining = remaining.saturating_sub(elapsed);
     }
 }

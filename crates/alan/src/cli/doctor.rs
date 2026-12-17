@@ -251,6 +251,7 @@ fn inspect_store_path(path: &Path) -> StorePathStatus {
 
 /// Strictly read-only writability check: inspects `path` (or its nearest existing ancestor)
 /// without creating or modifying any files.
+#[allow(unsafe_code, reason = "POSIX access(W_OK) read-only writability probe")]
 fn is_path_writable_readonly(path: &Path) -> bool {
     let target = if path.exists() {
         Some(path)

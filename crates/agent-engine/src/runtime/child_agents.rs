@@ -313,8 +313,9 @@ impl ChildProcessLaunch<'_> {
                 }
             }
         }
-        Err(last_stale_error.expect("a retry requires a stale launch error"))
-            .context("Failed to spawn child Agent Process after namespace changes")
+        Err(last_stale_error
+            .unwrap_or_else(|| anyhow::anyhow!("stale namespace launch retry budget exhausted")))
+        .context("Failed to spawn child Agent Process after namespace changes")
     }
 }
 

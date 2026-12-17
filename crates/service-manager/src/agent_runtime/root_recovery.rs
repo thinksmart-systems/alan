@@ -47,30 +47,31 @@ pub(super) fn select_with_rollout_id(
     let path = match current_rollout {
         RootRolloutState::Durable(path) => path.clone(),
         RootRolloutState::NoDurableRollout => return Ok(()),
-        RootRolloutState::NotStarted if resume_rollout_id.is_some() => {
-            let requested = resume_rollout_id.expect("checked is_some");
-            let fallback_scope = super::history_discovery::HistoryProjectScope::from_cwd(Some(
-                &config.namespace_cwd.to_string_lossy(),
-            ));
-            let active_scope = scope.unwrap_or(&fallback_scope);
-            let (resolved_path, _) = super::history_discovery::resolve_authorized_rollout_file(
-                stores,
-                active_scope,
-                requested,
-            )?;
-            resolved_path
-        }
-        RootRolloutState::NotStarted if !resume_previous => return Ok(()),
         RootRolloutState::NotStarted => {
-            let name = match fs::read_to_string(stores.metadata.join(CURRENT)) {
-                Ok(name) => name,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    bail!("no selected Root Agent rollout is available to resume")
-                }
-                Err(error) => return Err(error).context("read Root Agent recovery selection"),
-            };
-            validate_filename(Path::new(&name))?;
-            stores.rollouts.join(name)
+            if let Some(requested) = resume_rollout_id {
+                let fallback_scope = super::history_discovery::HistoryProjectScope::from_cwd(Some(
+                    &config.namespace_cwd.to_string_lossy(),
+                ));
+                let active_scope = scope.unwrap_or(&fallback_scope);
+                let (resolved_path, _) = super::history_discovery::resolve_authorized_rollout_file(
+                    stores,
+                    active_scope,
+                    requested,
+                )?;
+                resolved_path
+            } else if !resume_previous {
+                return Ok(());
+            } else {
+                let name = match fs::read_to_string(stores.metadata.join(CURRENT)) {
+                    Ok(name) => name,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        bail!("no selected Root Agent rollout is available to resume")
+                    }
+                    Err(error) => return Err(error).context("read Root Agent recovery selection"),
+                };
+                validate_filename(Path::new(&name))?;
+                stores.rollouts.join(name)
+            }
         }
     };
     let name = path

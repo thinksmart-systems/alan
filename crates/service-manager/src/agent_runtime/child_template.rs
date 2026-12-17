@@ -215,7 +215,7 @@ pub(super) fn child_template(
             parent
                 .llm_roles
                 .lock()
-                .expect("Process role mounts")
+                .unwrap_or_else(|e| e.into_inner())
                 .narrow(&invocation.namespace),
         )),
         allow_profile_switch: false,

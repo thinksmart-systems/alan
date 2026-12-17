@@ -1,5 +1,5 @@
+#![allow(clippy::expect_used, unsafe_code, reason = "PTY test helpers")]
 #![cfg(unix)]
-
 mod pty_support;
 
 use std::io::Write;

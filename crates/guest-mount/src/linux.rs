@@ -124,8 +124,13 @@ pub(super) fn run() -> anyhow::Result<ExitCode> {
     // mounts alive until the Host acknowledges all writable clunks.
     let (active, drained) = &*writers;
     let _guard = drained
-        .wait_while(active.lock().expect("guest writers"), |map| !map.is_empty())
-        .expect("guest writers");
+        .wait_while(
+            active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            |map| !map.is_empty(),
+        )
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
@@ -364,7 +369,9 @@ impl Filesystem for View {
                 std::process::exit(1);
             }
             let (active, drained) = &*self.writers;
-            let mut writers = active.lock().expect("guest writers");
+            let mut writers = active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             writers.retain(|_, fid| fid.0 != fh.0);
             if writers.is_empty() {
                 drained.notify_one();

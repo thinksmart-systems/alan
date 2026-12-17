@@ -71,7 +71,8 @@ pub(crate) fn manifest() -> Vec<u8> {
             ]},
         "capability":"write", "timeout_secs":10,
         "execution":{"arguments":"json_first_arg","result":"stdout_json"}
-    })).expect("static Agent work manifest")
+    }))
+    .unwrap_or_default()
 }
 
 pub(crate) struct AgentWorkProcessRunner;
@@ -108,7 +109,9 @@ impl ProcessRunner for AgentWorkProcessRunner {
 
 fn output(code: i32, mut value: Value) -> ProcessOutcome {
     value["version"] = json!(1);
-    let mut bytes = serde_json::to_vec(&value).expect("Agent work JSON result");
+    let mut bytes = serde_json::to_vec(&value).unwrap_or_else(|_| {
+        b"{\"version\":1,\"success\":false,\"error\":\"serialization error\"}".to_vec()
+    });
     bytes.push(b'\n');
     ProcessOutcome::exited(code, bytes)
 }

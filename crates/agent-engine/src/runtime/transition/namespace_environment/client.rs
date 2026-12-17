@@ -34,7 +34,7 @@ impl InputFrame {
         let start = raw
             .iter()
             .position(|&b| b == b'\n')
-            .expect("total_len requires a length header")
+            .context("input frame is missing length header")?
             + 1;
         let message = String::from_utf8(raw[start..end].to_vec())
             .context("input frame payload is not utf8")?;
@@ -57,34 +57,39 @@ pub(super) struct NamespaceClient {
 
 pub(super) struct NamespaceFidGuard {
     client: NamespaceClient,
-    fid: Option<Fid>,
+    fid: Fid,
+    closed: bool,
 }
 
 impl NamespaceFidGuard {
     pub(super) fn new(client: NamespaceClient, fid: Fid) -> Self {
         Self {
             client,
-            fid: Some(fid),
+            fid,
+            closed: false,
         }
     }
 
     pub(super) fn fid(&self) -> Fid {
-        self.fid.expect("namespace fid guard is closed")
+        self.fid
     }
 
     pub(super) async fn close(mut self) -> Result<()> {
-        let Some(fid) = self.fid.take() else {
+        if self.closed {
             return Ok(());
-        };
-        self.client.clunk(fid).await
+        }
+        self.closed = true;
+        self.client.clunk(self.fid).await
     }
 }
 
 impl Drop for NamespaceFidGuard {
     fn drop(&mut self) {
-        let Some(fid) = self.fid.take() else {
+        if self.closed {
             return;
-        };
+        }
+        self.closed = true;
+        let fid = self.fid;
         let client = self.client.clone();
         drop(tokio::spawn(async move {
             let _ = client.clunk(fid).await;
@@ -431,7 +436,7 @@ impl NamespaceClient {
     pub(super) async fn clone_via_open(&self, path: &str) -> Result<String> {
         let mut id = None;
         self.clone_via_open_retained(path, &mut id).await?;
-        Ok(id.expect("successful clone read retained its ID"))
+        id.context("clone read did not retain an ID")
     }
 
     pub(super) async fn clone_via_open_retained(
@@ -459,7 +464,7 @@ impl NamespaceClient {
         let mut id = None;
         self.clone_with_document_retained(path, data, &mut id)
             .await?;
-        Ok(id.expect("successful clone read retained its ID"))
+        id.context("clone read did not retain an ID")
     }
 
     pub(super) async fn clone_with_document_retained(

@@ -182,7 +182,7 @@ impl LiveTurnStream {
     pub(super) fn thinking_published(&self) -> bool {
         self.state
             .lock()
-            .expect("live stream state")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .thinking
             .published
     }
@@ -191,7 +191,10 @@ impl LiveTurnStream {
     pub(super) fn plan_event(&self, event: Event) -> Plan {
         let mut plan = Plan::default();
         let now = Instant::now();
-        let mut state = self.state.lock().expect("live stream state");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         match event {
             Event::ThinkingDelta { chunk, is_final } => {
                 if !is_final && !chunk.is_empty() {
@@ -254,7 +257,10 @@ impl LiveTurnStream {
     /// The generation settled and the draft was accepted: finish reasoning, release held text.
     pub(super) fn plan_accept(&self) -> Plan {
         let mut plan = Plan::default();
-        let mut state = self.state.lock().expect("live stream state");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.thinking.complete(&mut plan, Instant::now());
         let held = std::mem::take(&mut state.buffer);
         state.hold = Hold::Released;
@@ -265,7 +271,10 @@ impl LiveTurnStream {
     /// The generation settled and the draft was rejected before any text was released.
     pub(super) fn plan_discard(&self) -> Plan {
         let mut plan = Plan::default();
-        let mut state = self.state.lock().expect("live stream state");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.thinking.complete(&mut plan, Instant::now());
         state.buffer.clear();
         plan
@@ -274,7 +283,10 @@ impl LiveTurnStream {
     /// A failed attempt is about to be retried: forget partial reasoning and held text.
     pub(super) fn plan_retry(&self) -> Plan {
         let mut plan = Plan::default();
-        let mut state = self.state.lock().expect("live stream state");
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let had_reasoning = state.thinking.published;
         state.thinking = Thinking::default();
         state.buffer.clear();
@@ -294,7 +306,10 @@ impl LiveTurnStream {
     /// `io/output` equal to the recorded assistant message. Nothing streamed yields `None`: the
     /// caller then publishes the whole message itself.
     pub(super) fn unstreamed_remainder(&self, content: &str) -> Option<String> {
-        let state = self.state.lock().expect("live stream state");
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.written.is_empty() {
             return None;
         }
@@ -326,12 +341,20 @@ impl LiveTurnStream {
     /// skipped so a broken surface is reported once, by [`Self::check`].
     pub(super) async fn apply(&self, plan: Plan) {
         for op in plan.ops {
-            if self.failure.lock().expect("live stream failure").is_some() {
+            if self
+                .failure
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some()
+            {
                 return;
             }
             if let Err(error) = self.apply_op(op).await {
                 warn!(error = %error, "Failed to publish live generation output");
-                *self.failure.lock().expect("live stream failure") = Some(error);
+                *self
+                    .failure
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
                 return;
             }
         }
@@ -359,7 +382,12 @@ impl LiveTurnStream {
 
     /// Surface the first publication failure, if any.
     pub(super) fn check(&self) -> Result<()> {
-        match self.failure.lock().expect("live stream failure").take() {
+        match self
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
             Some(error) => Err(error),
             None => Ok(()),
         }

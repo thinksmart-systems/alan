@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-static CHATGPT_BASELINE: LazyLock<PublishedCatalog> = LazyLock::new(|| {
+static CHATGPT_BASELINE: LazyLock<Option<PublishedCatalog>> = LazyLock::new(|| {
     let config = Config::default();
     build_published_catalog(
         LlmProvider::Chatgpt,
@@ -28,21 +28,23 @@ static CHATGPT_BASELINE: LazyLock<PublishedCatalog> = LazyLock::new(|| {
             driver: None,
         }],
     )
-    .expect("baseline ChatGPT catalog is valid")
 });
 
 pub(super) fn chatgpt_baseline_contains(model: &str) -> bool {
     CHATGPT_BASELINE
-        .models
-        .iter()
-        .any(|entry| entry.slug == model)
+        .as_ref()
+        .is_some_and(|baseline| baseline.models.iter().any(|entry| entry.slug == model))
 }
 
 pub(super) fn with_catalog_fallback(
     provider: LlmProvider,
     published: Option<&PublishedCatalog>,
 ) -> Option<&PublishedCatalog> {
-    published.or_else(|| (provider == LlmProvider::Chatgpt).then(|| &*CHATGPT_BASELINE))
+    published.or_else(|| {
+        (provider == LlmProvider::Chatgpt)
+            .then(|| CHATGPT_BASELINE.as_ref())
+            .flatten()
+    })
 }
 
 /// Published catalog payload cached per Connection profile revision.
@@ -308,7 +310,7 @@ pub(super) async fn discover_catalog_with_timeout(
             let packages = ctx
                 .package_service
                 .lock()
-                .expect("package service mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let hydrated = provider_packages::hydrate_connections_with_package_defaults(
                 packages.as_deref(),

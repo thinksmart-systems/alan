@@ -192,10 +192,7 @@ impl FileserverManager {
 
         let launch_id = self.next_launch_id.fetch_add(1, Ordering::Relaxed);
         {
-            let mut guard = self
-                .instances
-                .lock()
-                .expect("fileserver instances lock poisoned");
+            let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(
                 !guard.contains_key(&sid),
                 "fileserver `{sid}` is already running or starting"
@@ -218,10 +215,7 @@ impl FileserverManager {
         let (meta, child) = running.snapshot_parts();
         let status = complete_status(meta, &child).await;
         let still_reserved = {
-            let guard = self
-                .instances
-                .lock()
-                .expect("fileserver instances lock poisoned");
+            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             matches!(
                 guard.get(&sid),
                 Some(ServiceSlot::Starting(id)) if *id == launch_id
@@ -237,10 +231,7 @@ impl FileserverManager {
             .await;
 
         let err_running = {
-            let mut guard = self
-                .instances
-                .lock()
-                .expect("fileserver instances lock poisoned");
+            let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(
                 guard.get(&sid),
                 Some(ServiceSlot::Starting(id)) if *id == launch_id
@@ -318,10 +309,7 @@ impl FileserverManager {
         service_id: &str,
     ) -> Result<WireTransportClient<BufReader<OwnedReadHalf>, OwnedWriteHalf>> {
         let sock = {
-            let guard = self
-                .instances
-                .lock()
-                .expect("fileserver instances lock poisoned");
+            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             let ServiceSlot::Running(inst) = guard
                 .get(service_id)
                 .with_context(|| format!("fileserver `{service_id}` is not running"))?
@@ -345,10 +333,7 @@ impl FileserverManager {
     /// Stop one running `fileserver`, unpost `/srv/<service_id>`, and kill its process group.
     pub async fn stop(&self, service_id: &str) -> Result<()> {
         let running = {
-            let mut guard = self
-                .instances
-                .lock()
-                .expect("fileserver instances lock poisoned");
+            let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             match guard.get(service_id) {
                 Some(ServiceSlot::Running(_)) => match guard.remove(service_id) {
                     Some(ServiceSlot::Running(running)) => *running,
@@ -368,10 +353,7 @@ impl FileserverManager {
     /// Stop all running `fileserver` instances cleanly.
     pub async fn stop_all(&self) -> Result<()> {
         let drained = {
-            let mut guard = self
-                .instances
-                .lock()
-                .expect("fileserver instances lock poisoned");
+            let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
         for (service_id, slot) in drained {
@@ -386,10 +368,7 @@ impl FileserverManager {
     /// Return current runtime status for `service_id`, if started.
     pub async fn status(&self, service_id: &str) -> Option<FileserverStatus> {
         let (meta, child) = {
-            let guard = self
-                .instances
-                .lock()
-                .expect("fileserver instances lock poisoned");
+            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             match guard.get(service_id)? {
                 ServiceSlot::Running(inst) => inst.snapshot_parts(),
                 ServiceSlot::Starting(_) => return None,
@@ -401,10 +380,7 @@ impl FileserverManager {
     /// Synchronously snapshot runtime status for `service_id`, if started.
     pub fn status_snapshot(&self, service_id: &str) -> Option<FileserverStatus> {
         let (mut meta, child) = {
-            let guard = self
-                .instances
-                .lock()
-                .expect("fileserver instances lock poisoned");
+            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             match guard.get(service_id)? {
                 ServiceSlot::Running(inst) => inst.snapshot_parts(),
                 ServiceSlot::Starting(_) => return None,
@@ -423,10 +399,7 @@ impl FileserverManager {
         let Some(id) = path.strip_prefix("/mnt/") else {
             return false;
         };
-        let instances = self
-            .instances
-            .lock()
-            .expect("fileserver instances lock poisoned");
+        let instances = self.instances.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ServiceSlot::Running(service)) = instances.get(id) else {
             return false;
         };
@@ -446,10 +419,7 @@ impl FileserverManager {
     /// List all supervised `fileserver` instances.
     pub async fn list(&self) -> Vec<FileserverStatus> {
         let items: Vec<_> = {
-            let guard = self
-                .instances
-                .lock()
-                .expect("fileserver instances lock poisoned");
+            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .values()
                 .filter_map(|slot| match slot {
@@ -468,10 +438,7 @@ impl FileserverManager {
     /// Return recent bounded stderr lines captured from `service_id`.
     pub async fn recent_stderr(&self, service_id: &str) -> Option<String> {
         let sink = {
-            let guard = self
-                .instances
-                .lock()
-                .expect("fileserver instances lock poisoned");
+            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             match guard.get(service_id)? {
                 ServiceSlot::Running(inst) => Arc::clone(&inst.stderr_lines),
                 ServiceSlot::Starting(_) => return None,
@@ -902,6 +869,10 @@ async fn connect_unix_until_ready(
     }
 }
 
+#[allow(
+    unsafe_code,
+    reason = "POSIX kill(-pgid, SIGKILL) terminates the spawned fileserver process group"
+)]
 fn kill_child_process_group(child: &mut Child, process_group_id: Option<i32>) {
     let _ = process_group_id;
     #[cfg(unix)]

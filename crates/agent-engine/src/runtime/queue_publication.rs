@@ -31,7 +31,9 @@ impl QueuePublisher {
         // acquire a newer revision and overwrite a later durable disposition.
         let mut last = self.last.lock().await;
         let mut next = {
-            let queue = queue.lock().expect("input queue poisoned");
+            let queue = queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !queue.queue_evidence_known {
                 UiQueueSnapshot::default()
             } else {
@@ -118,15 +120,17 @@ pub(crate) async fn initialize(
     queue: &Arc<Mutex<MachineInputQueue>>,
     files: NamespaceAgentFiles,
 ) -> Result<()> {
-    queue.lock().expect("input queue poisoned").queue_publisher =
-        Some(Arc::new(QueuePublisher::new(files)));
+    queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .queue_publisher = Some(Arc::new(QueuePublisher::new(files)));
     publish(queue).await
 }
 
 pub(crate) async fn publish(queue: &Arc<Mutex<MachineInputQueue>>) -> Result<()> {
     let publisher = queue
         .lock()
-        .expect("input queue poisoned")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .queue_publisher
         .clone();
     if let Some(publisher) = publisher {

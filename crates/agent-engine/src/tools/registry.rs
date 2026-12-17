@@ -103,7 +103,7 @@ impl ToolRegistry {
         let mut default_binding = self
             .default_binding
             .lock()
-            .expect("default binding mutex poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *default_binding = Some(binding);
     }
 
@@ -125,7 +125,7 @@ impl ToolRegistry {
         debug!(%name, "Registering tool");
         self.schema_cache
             .lock()
-            .expect("schema cache mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&name);
         self.tools.insert(name, Arc::new(tool));
     }
@@ -136,7 +136,7 @@ impl ToolRegistry {
         debug!(%name, "Registering boxed tool");
         self.schema_cache
             .lock()
-            .expect("schema cache mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&name);
         self.tools.insert(name, Arc::from(tool));
     }
@@ -147,7 +147,7 @@ impl ToolRegistry {
         debug!(%name, "Registering shared tool");
         self.schema_cache
             .lock()
-            .expect("schema cache mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&name);
         self.tools.insert(name, tool);
     }
@@ -395,7 +395,7 @@ impl ToolRegistry {
             let mut cache = self
                 .schema_cache
                 .lock()
-                .expect("schema cache mutex poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(schema) = cache.get(&tool_name) {
                 Arc::clone(schema)
             } else {
@@ -445,7 +445,7 @@ impl ToolRegistry {
     fn default_binding_snapshot(&self) -> Option<ToolExecutionBinding> {
         self.default_binding
             .lock()
-            .expect("default binding mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 

@@ -240,7 +240,7 @@ impl std::fmt::Debug for AsyncWorkstreamRegistry {
         let state = self
             .inner
             .lock()
-            .expect("async workstream registry poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         f.debug_struct("AsyncWorkstreamRegistry")
             .field("closed", &state.closed)
             .field("active_count", &state.active.len())
@@ -259,7 +259,7 @@ impl AsyncWorkstreamRegistry {
         let state = self
             .inner
             .lock()
-            .expect("async workstream registry poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut items = state
             .active
             .values()
@@ -273,7 +273,7 @@ impl AsyncWorkstreamRegistry {
         let state = self
             .inner
             .lock()
-            .expect("async workstream registry poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut items: Vec<_> = state
             .active
             .values()
@@ -307,7 +307,7 @@ impl AsyncWorkstreamRegistry {
         let state = self
             .inner
             .lock()
-            .expect("async workstream registry poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut items = state
             .active
             .values()
@@ -323,7 +323,7 @@ impl AsyncWorkstreamRegistry {
         let state = self
             .inner
             .lock()
-            .expect("async workstream registry poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state
             .active
             .values()
@@ -340,7 +340,7 @@ impl AsyncWorkstreamRegistry {
     pub fn active_count(&self) -> usize {
         self.inner
             .lock()
-            .expect("async workstream registry poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .active
             .len()
     }
@@ -362,7 +362,7 @@ impl AsyncWorkstreamRegistry {
     pub fn is_closed(&self) -> bool {
         self.inner
             .lock()
-            .expect("async workstream registry poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .closed
     }
 
@@ -371,7 +371,7 @@ impl AsyncWorkstreamRegistry {
         let state = self
             .inner
             .lock()
-            .expect("async workstream registry poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(entry) = state
             .active
             .values()
@@ -388,7 +388,7 @@ impl AsyncWorkstreamRegistry {
         let state = self
             .inner
             .lock()
-            .expect("async workstream registry poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for entry in state.active.values() {
             entry.cancel.cancel();
         }
@@ -454,7 +454,7 @@ impl AsyncWorkstreamRegistry {
             let mut state = self
                 .inner
                 .lock()
-                .expect("async workstream registry poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.closed {
                 child_cancel.cancel();
                 bail!("Foreground instance is shutting down; cannot dispatch async workstream.");
@@ -571,7 +571,7 @@ impl AsyncWorkstreamRegistry {
         let mut state = self
             .inner
             .lock()
-            .expect("async workstream registry poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = state.active.get_mut(&entry_id) {
             entry.join_handle = Some(handle);
         }
@@ -589,7 +589,7 @@ impl AsyncWorkstreamRegistry {
         let mut state = self
             .inner
             .lock()
-            .expect("async workstream registry poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(mut entry) = state.active.remove(entry_id) else {
             return;
         };
@@ -629,7 +629,7 @@ impl AsyncWorkstreamRegistry {
             let mut state = self
                 .inner
                 .lock()
-                .expect("async workstream registry poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if close_permanently {
                 state.closed = true;
             }

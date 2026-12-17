@@ -14,6 +14,10 @@ use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
 use std::time::Duration;
 
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX libc::flock(LOCK_EX | LOCK_NB) on owned lock file descriptor"
+)]
 pub(super) async fn acquire_promotion_lock(
     lock_path: &Path,
     cancel: &CancellationToken,

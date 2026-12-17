@@ -333,7 +333,10 @@ async fn tool_wait(
         }
         let notified = collector.notify.notified();
         let matched = {
-            let mut guard = collector.buffer.lock().expect("event buffer poisoned");
+            let mut guard = collector
+                .buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             scan_wait_events(&mut guard, until, &mut acc)
         };
         if matched {
@@ -381,7 +384,10 @@ async fn tool_wait(
     // Leave later command calls with this target's cursor for the next wait.
     let mut next = WaitAccumulator::default();
     if acc.submission_id.is_some() && acc.stop_reason == Some("turn_finished") {
-        let buffer = collector.buffer.lock().expect("event buffer poisoned");
+        let buffer = collector
+            .buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         next.actions.extend(acc.actions.extract_if(.., |_, action| {
             let owner = action["submission_id"]
                 .as_str()
@@ -536,7 +542,10 @@ async fn tool_control(registry: &McpRegistry, raw_args: Value) -> Result<Value> 
     loop {
         let notified = collector.notify.notified();
         {
-            let guard = collector.buffer.lock().expect("event buffer poisoned");
+            let guard = collector
+                .buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let skip = wait_guard.start_seq.saturating_sub(guard.base_seq);
             if let Some((ok, detail)) = guard.events.iter().skip(skip).find_map(|ev| match ev {
                 EmbedEvent::ControlResult { id, ok, detail, .. } if id == &ctl_id => {

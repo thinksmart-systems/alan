@@ -204,7 +204,8 @@ impl MemFs {
 
     /// Create a read-only directory tree from `/`-separated relative paths.
     pub fn with_read_only_tree(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
-        Self::try_with_read_only_tree(files).expect("invalid read-only tree")
+        Self::try_with_read_only_tree(files)
+            .unwrap_or_else(|err| panic!("invalid read-only tree: {err:?}"))
     }
 
     /// Fallibly create a read-only directory tree from `/`-separated relative paths.

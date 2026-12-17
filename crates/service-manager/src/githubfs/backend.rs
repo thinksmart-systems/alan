@@ -515,7 +515,7 @@ impl MemoryGithubBackend {
 
     /// Ensure `repo` exists in the in-memory store.
     pub fn ensure_repo(&self, repo: &RepoSlug) {
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .repos
             .entry(repo.clone())
@@ -529,7 +529,7 @@ impl MemoryGithubBackend {
 
     /// Insert or update an issue fixture in `repo`.
     pub fn seed_issue(&self, repo: &RepoSlug, issue: IssueRecord) {
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state
             .repos
             .entry(repo.clone())
@@ -548,7 +548,7 @@ impl MemoryGithubBackend {
 
     /// Insert or update a pull request fixture in `repo`.
     pub fn seed_pull(&self, repo: &RepoSlug, pull: PullRecord) {
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state
             .repos
             .entry(repo.clone())
@@ -567,7 +567,7 @@ impl MemoryGithubBackend {
 
     /// Queue an external event to be emitted on the next `sync` of `repo`.
     pub fn push_event(&self, repo: &RepoSlug, mut event: GithubEvent) {
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state
             .repos
             .entry(repo.clone())
@@ -585,7 +585,7 @@ impl MemoryGithubBackend {
 
     /// Override the current ETag value returned for `repo`.
     pub fn set_repo_etag(&self, repo: &RepoSlug, etag: impl Into<String>) {
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = state.repos.get_mut(repo) {
             entry.etag = Some(etag.into());
         }
@@ -595,7 +595,7 @@ impl MemoryGithubBackend {
     pub fn set_rate_limit(&self, rate_limit: Option<RateLimitUpdate>) {
         self.state
             .lock()
-            .expect("memory github lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .rate_limit = rate_limit;
     }
 
@@ -603,7 +603,7 @@ impl MemoryGithubBackend {
     pub fn last_if_none_match(&self, repo: &RepoSlug) -> Option<String> {
         self.state
             .lock()
-            .expect("memory github lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .repos
             .get(repo)
             .and_then(|entry| entry.last_if_none_match.clone())
@@ -627,12 +627,12 @@ fn bump_mem_etag(entry: &mut MemoryRepoState) {
 #[async_trait]
 impl GithubBackend for MemoryGithubBackend {
     async fn list_repos(&self) -> Result<Vec<RepoSlug>, GithubBackendError> {
-        let state = self.state.lock().expect("memory github lock poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(state.repos.keys().cloned().collect())
     }
 
     async fn has_repo(&self, repo: &RepoSlug) -> Result<bool, GithubBackendError> {
-        let state = self.state.lock().expect("memory github lock poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(state.repos.contains_key(repo))
     }
 
@@ -641,7 +641,7 @@ impl GithubBackend for MemoryGithubBackend {
         repo: &RepoSlug,
         if_none_match: Option<&str>,
     ) -> Result<SyncRepoOutcome, GithubBackendError> {
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let rate_limit = state.rate_limit.clone();
         let entry = state
             .repos
@@ -671,7 +671,7 @@ impl GithubBackend for MemoryGithubBackend {
     }
 
     async fn list_issue_numbers(&self, repo: &RepoSlug) -> Result<Vec<u64>, GithubBackendError> {
-        let state = self.state.lock().expect("memory github lock poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(state
             .repos
             .get(repo)
@@ -684,7 +684,7 @@ impl GithubBackend for MemoryGithubBackend {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<IssueRecord, GithubBackendError> {
-        let state = self.state.lock().expect("memory github lock poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .repos
             .get(repo)
@@ -700,7 +700,7 @@ impl GithubBackend for MemoryGithubBackend {
     ) -> Result<IssueRecord, GithubBackendError> {
         req.validate()
             .map_err(|code| GithubBackendError::new(code, "invalid new issue payload"))?;
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let actor = state.actor.clone();
         let entry = state
             .repos
@@ -740,7 +740,7 @@ impl GithubBackend for MemoryGithubBackend {
         number: u64,
         body: String,
     ) -> Result<GithubComment, GithubBackendError> {
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let actor = state.actor.clone();
         let entry = state
             .repos
@@ -771,7 +771,7 @@ impl GithubBackend for MemoryGithubBackend {
         number: u64,
         label: String,
     ) -> Result<GithubIssueMeta, GithubBackendError> {
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state
             .repos
             .get_mut(repo)
@@ -796,7 +796,7 @@ impl GithubBackend for MemoryGithubBackend {
         number: u64,
         label: String,
     ) -> Result<GithubIssueMeta, GithubBackendError> {
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state
             .repos
             .get_mut(repo)
@@ -817,7 +817,7 @@ impl GithubBackend for MemoryGithubBackend {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<GithubIssueMeta, GithubBackendError> {
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = state
             .repos
             .get_mut(repo)
@@ -834,7 +834,7 @@ impl GithubBackend for MemoryGithubBackend {
     }
 
     async fn list_pull_numbers(&self, repo: &RepoSlug) -> Result<Vec<u64>, GithubBackendError> {
-        let state = self.state.lock().expect("memory github lock poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(state
             .repos
             .get(repo)
@@ -847,7 +847,7 @@ impl GithubBackend for MemoryGithubBackend {
         repo: &RepoSlug,
         number: u64,
     ) -> Result<PullRecord, GithubBackendError> {
-        let state = self.state.lock().expect("memory github lock poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .repos
             .get(repo)
@@ -862,7 +862,7 @@ impl GithubBackend for MemoryGithubBackend {
         number: u64,
         _head_sha: &str,
     ) -> Result<GithubPullChecks, GithubBackendError> {
-        let state = self.state.lock().expect("memory github lock poisoned");
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .repos
             .get(repo)
@@ -877,7 +877,7 @@ impl GithubBackend for MemoryGithubBackend {
         number: u64,
         body: String,
     ) -> Result<GithubComment, GithubBackendError> {
-        let mut state = self.state.lock().expect("memory github lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let actor = state.actor.clone();
         let entry = state
             .repos

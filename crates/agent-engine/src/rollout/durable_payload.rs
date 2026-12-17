@@ -128,13 +128,14 @@ fn sanitize_payload_for_rollout(
 ) -> Value {
     match payload {
         Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(key, _)| *key);
 
-            let omitted = keys.len().saturating_sub(DURABLE_PAYLOAD_MAX_OBJECT_FIELDS);
+            let omitted = entries
+                .len()
+                .saturating_sub(DURABLE_PAYLOAD_MAX_OBJECT_FIELDS);
             let mut sanitized = Map::new();
-            for key in keys.into_iter().take(DURABLE_PAYLOAD_MAX_OBJECT_FIELDS) {
-                let value = map.get(key).expect("key from map iteration must exist");
+            for (key, value) in entries.into_iter().take(DURABLE_PAYLOAD_MAX_OBJECT_FIELDS) {
                 if is_sensitive_key(key) {
                     summary.redacted_fields += 1;
                     sanitized.insert(

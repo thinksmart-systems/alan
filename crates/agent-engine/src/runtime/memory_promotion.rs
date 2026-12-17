@@ -478,8 +478,11 @@ fn parse_inbox_entry(content: &str) -> Result<InboxEntryDocument> {
 }
 
 fn render_inbox_entry(document: &InboxEntryDocument) -> String {
-    let frontmatter = render_yaml_without_leading_delimiter(&document.frontmatter)
-        .expect("serialize inbox frontmatter");
+    let frontmatter =
+        render_yaml_without_leading_delimiter(&document.frontmatter).unwrap_or_else(|error| {
+            tracing::error!(%error, "failed to serialize inbox frontmatter");
+            String::new()
+        });
     let evidence = if document.evidence.is_empty() {
         format!("- {DEFAULT_EVIDENCE_ITEM}")
     } else {

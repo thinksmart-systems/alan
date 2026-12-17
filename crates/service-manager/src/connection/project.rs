@@ -356,19 +356,29 @@ impl ConnectionService {
                 registry.llmfs.unregister_connection("default").await;
             }
             if let Some(profile_id) = default_profile {
-                registry
+                match registry
                     .llmfs
                     .register_connection_alias("default", &profile_id)
-                    .expect("published default profile is callable");
-                registry.published_default = Some(profile_id);
+                {
+                    Ok(()) => registry.published_default = Some(profile_id),
+                    Err(err) => {
+                        tracing::error!(
+                            profile = %profile_id,
+                            ?err,
+                            "failed to register default connection alias"
+                        );
+                    }
+                }
             }
         }
 
-        if let Some((name, _)) = registry.bootstrap.as_ref()
-            && !connections.profiles.contains_key(name)
+        if registry
+            .bootstrap
+            .as_ref()
+            .is_some_and(|(name, _)| !connections.profiles.contains_key(name))
             && registry.published_default.is_none()
+            && let Some((name, client)) = registry.bootstrap.take()
         {
-            let (name, client) = registry.bootstrap.take().expect("bootstrap exists");
             registry
                 .llmfs
                 .register_connection(&name, Box::new(ConnectionLlmProvider { client }));

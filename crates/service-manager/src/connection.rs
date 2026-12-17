@@ -449,13 +449,13 @@ impl ConnectionService {
         *self
             .package_service
             .lock()
-            .expect("package service mutex poisoned") = Some(packages);
+            .unwrap_or_else(|e| e.into_inner()) = Some(packages);
     }
 
     fn package_service(&self) -> Option<Arc<crate::PackageService>> {
         self.package_service
             .lock()
-            .expect("package service mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 

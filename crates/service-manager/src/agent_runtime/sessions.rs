@@ -194,7 +194,7 @@ impl AgentRuntimeService {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         self.pending_roots
             .lock()
-            .expect("pending roots mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(
                 pid.0,
                 PendingRootLaunch {
@@ -225,7 +225,7 @@ impl AgentRuntimeService {
         if let Err(error) = commit_clone(&spawner, fid, &exec).await {
             self.pending_roots
                 .lock()
-                .expect("pending roots mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&pid.0);
             return Err(error);
         }
@@ -247,7 +247,7 @@ impl AgentRuntimeService {
         if let Some(stop) = handle.stop.take() {
             self.session_stops
                 .lock()
-                .expect("session stops mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(pid.0, stop);
         }
         let client_namespace = LiveNamespace::new(live_namespace.snapshot().child());
@@ -269,7 +269,7 @@ impl AgentRuntimeService {
         if *self
             .active_root_pid
             .lock()
-            .expect("active root pid mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             == Some(pid.0)
         {
             anyhow::bail!("cannot close primary Root Agent via close_session; use reset_session");
@@ -277,7 +277,7 @@ impl AgentRuntimeService {
         let stop = self
             .session_stops
             .lock()
-            .expect("session stops mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&pid.0)
             .with_context(|| format!("unknown or already-closed Agent session {}", pid.0))?;
         let _ = stop.send(());
@@ -287,10 +287,7 @@ impl AgentRuntimeService {
 
     pub(crate) async fn shutdown_sessions(&self) -> Result<()> {
         let drained: Vec<(u64, tokio::sync::oneshot::Sender<()>)> = {
-            let mut map = self
-                .session_stops
-                .lock()
-                .expect("session stops mutex poisoned");
+            let mut map = self.session_stops.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *map).into_iter().collect()
         };
         // Send all shutdown signals first so sessions stop concurrently, then collect cleanup.

@@ -137,7 +137,7 @@ impl AgentMachine {
         self.transition_state.submission_cancelled = false;
         self.input_queue()
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .active_cancel_requested = false;
         self.transition_state.related_submission_ids.clear();
         self.sync_active_submission_ids();
@@ -151,7 +151,7 @@ impl AgentMachine {
         self.transition_state.submission_cancelled = false;
         self.input_queue()
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .active_cancel_requested = false;
         self.transition_state.related_submission_ids.clear();
         self.sync_active_submission_ids();
@@ -162,7 +162,7 @@ impl AgentMachine {
             .transition_state
             .input_queue
             .lock()
-            .expect("input queue poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         queue
             .active_submission_ids
             .clone_from(&self.transition_state.related_submission_ids);
@@ -265,7 +265,7 @@ impl AgentMachine {
         self.transition_state
             .input_queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .buffered_inband_submissions
             .clear();
         self.transition_state.active_turn_message_start = None;
@@ -437,7 +437,7 @@ impl AgentMachine {
             .transition_state
             .input_queue
             .lock()
-            .expect("input queue poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if queue.queued_next_turn_inputs.len() >= MAX_QUEUED_NEXT_TURN_INPUTS {
             return None;
         }
@@ -454,7 +454,7 @@ impl AgentMachine {
                 .transition_state
                 .input_queue
                 .lock()
-                .expect("input queue poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .queued_next_turn_inputs,
         );
         let parts = inputs
@@ -485,7 +485,7 @@ impl AgentMachine {
         self.transition_state
             .input_queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .queued_next_turn_inputs
             .len()
     }
@@ -497,7 +497,7 @@ impl AgentMachine {
                 .transition_state
                 .input_queue
                 .lock()
-                .expect("input queue poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .buffered_inband_submissions,
         )
     }
@@ -507,7 +507,7 @@ impl AgentMachine {
         self.transition_state
             .input_queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .buffered_inband_submissions
             .push_back(submission);
     }
@@ -517,7 +517,7 @@ impl AgentMachine {
         self.transition_state
             .input_queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .buffered_inband_submissions
             .pop_front()
     }
@@ -527,7 +527,7 @@ impl AgentMachine {
         self.transition_state
             .input_queue
             .lock()
-            .expect("input queue poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .buffered_inband_submissions
             .iter()
             .filter(|submission| matches!(submission.op, alan_agent_protocol::Op::Input { .. }))
@@ -540,7 +540,7 @@ impl AgentMachine {
             .transition_state
             .input_queue
             .lock()
-            .expect("input queue poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let count = queue.buffered_inband_submissions.len();
         queue.buffered_inband_submissions.clear();
         count
@@ -564,7 +564,9 @@ impl AgentMachine {
             // The completed work is no longer cancellable while its Tape lease
             // closes. Keep the original identities for completion publication.
             let queue = self.input_queue();
-            let mut queue = queue.lock().expect("input queue poisoned");
+            let mut queue = queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.transition_state.submission_cancelled |=
                 std::mem::take(&mut queue.active_cancel_requested);
             queue.active_submission_ids.clear();

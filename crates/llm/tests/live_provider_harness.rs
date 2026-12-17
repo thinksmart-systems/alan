@@ -1,3 +1,7 @@
+#![allow(
+    clippy::print_stderr,
+    reason = "live provider test harness logs diagnostics"
+)]
 use alan_llm::factory::{self, ProviderConfig};
 use alan_llm::{GenerationRequest, LlmProvider, ReasoningEffort, StreamChunk, ToolDefinition};
 use anyhow::{Context, Result, ensure};

@@ -1,3 +1,7 @@
+#![allow(
+    unsafe_code,
+    reason = "OS CoW clone syscalls (macOS clonefile / Linux FICLONE ioctl)"
+)]
 //! Native OS CoW cloning (`clonefile` on macOS APFS, `FICLONE` on Linux)
 //! and deterministic `git worktree` / sibling-volume fallback.
 

@@ -125,7 +125,7 @@ impl PackageService {
 
     /// Lists all Root package bindings currently saved for this Package Service.
     pub fn list_root_bindings(&self) -> Result<Vec<RootPackageBinding>> {
-        let _operation = self.operation.lock().expect("package operation poisoned");
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _transaction = self.refresh()?;
         let bindings = self.load_bindings_under_lock()?;
         Ok(bindings.into_values().collect())
@@ -134,7 +134,7 @@ impl PackageService {
     /// Returns the active Root binding for `package_id`, if present.
     pub fn root_binding(&self, package_id: &str) -> Result<Option<RootPackageBinding>> {
         validate_package_id(package_id)?;
-        let _operation = self.operation.lock().expect("package operation poisoned");
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _transaction = self.refresh()?;
         let bindings = self.load_bindings_under_lock()?;
         Ok(bindings.get(package_id).cloned())
@@ -148,7 +148,7 @@ impl PackageService {
         fileserver: Option<RootFileserverActivation>,
     ) -> Result<RootPackageBinding> {
         validate_package_id(package_id)?;
-        let _operation = self.operation.lock().expect("package operation poisoned");
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _transaction = self.refresh()?;
         let catalog = self.cached_catalog();
         let record = catalog
@@ -175,7 +175,7 @@ impl PackageService {
     /// Removes any Root binding for `package_id`, returning whether a binding existed.
     pub fn unbind_for_root(&self, package_id: &str) -> Result<bool> {
         validate_package_id(package_id)?;
-        let _operation = self.operation.lock().expect("package operation poisoned");
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _transaction = self.refresh()?;
         self.unbind_after_uninstall_locked(package_id)
     }
@@ -194,14 +194,14 @@ impl PackageService {
             let file = read_root_bindings_file(root)?;
             self.state
                 .lock()
-                .expect("package state poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .root_bindings = file.bindings.clone();
             Ok(file.bindings)
         } else {
             Ok(self
                 .state
                 .lock()
-                .expect("package state poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .root_bindings
                 .clone())
         }
@@ -220,7 +220,7 @@ impl PackageService {
         }
         self.state
             .lock()
-            .expect("package state poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .root_bindings = bindings.clone();
         Ok(())
     }

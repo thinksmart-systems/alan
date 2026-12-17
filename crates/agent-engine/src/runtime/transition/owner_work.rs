@@ -366,7 +366,7 @@ where
                 .environment
                 .active_binding
                 .read()
-                .expect("binding snapshot")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             if let Some((binding, _)) = &binding {
                 fallback.reasoning = binding.request_controls.reasoning;

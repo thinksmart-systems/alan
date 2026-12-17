@@ -6,19 +6,21 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) struct ReadFid {
     shell: Shell,
-    fid: Option<Fid>,
+    fid: Fid,
+    active: bool,
 }
 
 impl ReadFid {
     pub(super) fn new(shell: &Shell) -> Self {
         Self {
             shell: shell.clone(),
-            fid: Some(shell.alloc_fid()),
+            fid: shell.alloc_fid(),
+            active: true,
         }
     }
 
     pub(super) fn target(&self) -> (&Shell, Fid) {
-        (&self.shell, self.fid.expect("read fid owned"))
+        (&self.shell, self.fid)
     }
 
     pub(super) async fn open(&self, path: &str) -> Result<(), ErrorCode> {
@@ -38,14 +40,14 @@ impl ReadFid {
     }
 
     pub(super) async fn close(&mut self) -> Result<(), ErrorCode> {
-        let result = tokio::time::timeout(
-            CLEANUP_TIMEOUT,
-            self.shell.clunk(self.fid.expect("read fid owned")),
-        )
-        .await
-        .map_err(|_| ErrorCode::Io)
-        .and_then(|result| result);
-        self.fid = None;
+        if !self.active {
+            return Ok(());
+        }
+        let result = tokio::time::timeout(CLEANUP_TIMEOUT, self.shell.clunk(self.fid))
+            .await
+            .map_err(|_| ErrorCode::Io)
+            .and_then(|result| result);
+        self.active = false;
         result
     }
 }
@@ -54,10 +56,11 @@ impl Drop for ReadFid {
     fn drop(&mut self) {
         // An aborted caller still owes cleanup for a walk that already bound
         // its fid. The cleanup itself must not retain a stuck server forever.
-        if let Some(fid) = self.fid.take()
+        if std::mem::replace(&mut self.active, false)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let shell = self.shell.clone();
+            let fid = self.fid;
             handle.spawn(async move {
                 let _ = tokio::time::timeout(CLEANUP_TIMEOUT, shell.clunk(fid)).await;
             });

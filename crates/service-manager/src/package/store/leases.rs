@@ -67,6 +67,10 @@ pub(super) fn active(root: &Path) -> Result<BTreeMap<u64, (String, String)>> {
     Ok(active)
 }
 
+#[allow(
+    unsafe_code,
+    reason = "POSIX flock advisory locking on an owned lease file descriptor"
+)]
 fn lock(file: &std::fs::File, probe: bool) -> Result<bool> {
     #[cfg(unix)]
     {

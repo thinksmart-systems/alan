@@ -282,7 +282,9 @@ fn split_shell_tokens(text: &str) -> Option<Vec<String>> {
                     quote = None;
                 } else if ch == '\\' {
                     if matches!(chars.peek(), Some('"' | '\\')) {
-                        cur.push(chars.next().expect("peeked char"));
+                        if let Some(escaped) = chars.next() {
+                            cur.push(escaped);
+                        }
                     } else {
                         cur.push('\\');
                     }
@@ -345,14 +347,14 @@ fn split_prompt_tokens(prompt: &str) -> Vec<(String, bool)> {
             continue;
         }
         let mut token = String::new();
-        while idx < bytes.len() {
-            let c = prompt[idx..].chars().next().expect("valid char");
+        while let Some(c) = prompt[idx..].chars().next() {
             if c.is_whitespace() {
                 break;
             }
             idx += c.len_utf8();
-            if c == '\\' && idx < bytes.len() {
-                let next = prompt[idx..].chars().next().expect("valid escaped char");
+            if c == '\\'
+                && let Some(next) = prompt[idx..].chars().next()
+            {
                 idx += next.len_utf8();
                 token.push(next);
             } else {

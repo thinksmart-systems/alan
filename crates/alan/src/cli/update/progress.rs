@@ -249,6 +249,7 @@ pub(crate) fn render_progress_line_for_width(
     line
 }
 
+#[allow(unsafe_code, reason = "POSIX TIOCGWINSZ ioctl to query stderr width")]
 fn stderr_terminal_width() -> usize {
     #[cfg(unix)]
     {

@@ -556,9 +556,10 @@ impl EmbedEventStream {
                 None => idx == 0 && !matched,
             };
             if matches_submission {
-                let entry = self.tape_assistant_turns.remove(idx).expect("valid index");
-                total += entry.bytes_len;
-                matched = true;
+                if let Some(entry) = self.tape_assistant_turns.remove(idx) {
+                    total += entry.bytes_len;
+                    matched = true;
+                }
             } else {
                 idx += 1;
             }

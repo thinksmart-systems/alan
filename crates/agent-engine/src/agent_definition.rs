@@ -22,6 +22,23 @@ pub struct ResolvedAgentDefinition {
     pub descriptor_tree: Option<crate::ProcessFileTree>,
 }
 
+impl Default for ResolvedAgentDefinition {
+    fn default() -> Self {
+        Self {
+            root_dir: None,
+            namespace_root: None,
+            config_path: None,
+            persona_dirs: Vec::new(),
+            capability_view: capability_view_with_packages(Vec::new(), Vec::new(), Vec::new()),
+            skill_overrides: Vec::new(),
+            policy_path: None,
+            config_content: None,
+            persona_context: None,
+            descriptor_tree: None,
+        }
+    }
+}
+
 impl ResolvedAgentDefinition {
     fn config_overlay_source(&self) -> Option<PathBuf> {
         self.namespace_root

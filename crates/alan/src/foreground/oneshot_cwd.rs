@@ -66,7 +66,7 @@ fn resolve_against_grants(
     {
         let suffix = normalized
             .strip_prefix(&grant.namespace_path)
-            .expect("matched namespace prefix");
+            .context("matched namespace prefix")?;
         let candidate_host = grant.canonical_path.join(suffix);
         let canonical_host = std::fs::canonicalize(&candidate_host).with_context(|| {
             format!(
@@ -88,7 +88,7 @@ fn resolve_against_grants(
         );
         let verified_suffix = canonical_host
             .strip_prefix(&grant.canonical_path)
-            .expect("verified host containment");
+            .context("verified host containment")?;
         return Ok(Some(ResolvedOneShotCwd {
             namespace_path: join_namespace_suffix(&grant.namespace_path, verified_suffix),
             host_path: canonical_host,
@@ -110,9 +110,7 @@ fn resolve_host_against_grants(
         .iter()
         .filter(|grant| canonical.starts_with(&grant.canonical_path))
         .max_by_key(|grant| grant.canonical_path.components().count())?;
-    let suffix = canonical
-        .strip_prefix(&matched.canonical_path)
-        .expect("matched canonical prefix");
+    let suffix = canonical.strip_prefix(&matched.canonical_path).ok()?;
     Some(ResolvedOneShotCwd {
         namespace_path: join_namespace_suffix(&matched.namespace_path, suffix),
         host_path: canonical,
