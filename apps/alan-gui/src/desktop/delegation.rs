@@ -100,22 +100,25 @@ pub(crate) fn control_row(store: Store) -> impl IntoElement {
     when(
         move || control_item(store).is_some(),
         move || {
-            row()
-                .gap(px(8.))
-                .items_center()
-                .child(
-                    small(
-                        move || match store.focused().and_then(|i| i.snap.delegation) {
-                            Some(("takeover", _)) => "An external agent can send messages",
-                            Some(("handback", _)) => "You have control · External input paused",
-                            _ => "An external agent wants control",
-                        },
+            column().child(hairline()).child(
+                row()
+                    .pt(px(4.))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        small(
+                            move || match store.focused().and_then(|i| i.snap.delegation) {
+                                Some(("takeover", _)) => "External agent has control",
+                                Some(("handback", _)) => "You have control",
+                                _ => "An external agent wants control",
+                            },
+                        )
+                        .text_color(ink::muted)
+                        .truncate(),
                     )
-                    .text_color(ink::muted)
-                    .truncate(),
-                )
-                .child(view().flex_1())
-                .child(control_button(store))
+                    .child(view().flex_1())
+                    .child(control_button(store)),
+            )
         },
     )
 }

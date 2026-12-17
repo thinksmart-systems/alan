@@ -774,7 +774,7 @@ fn transcript(store: Store) -> View {
                             && !w.preview.trim().is_empty()
                             && !i.snap.tape_inputs.contains(&w.id)
                     })
-                    .map(|w| (w.id.clone(), w.preview.clone()))
+                    .map(|w| (w.id.clone(), w.label(&i.snap), w.preview.clone()))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
@@ -798,26 +798,13 @@ fn transcript(store: Store) -> View {
         ))
         .child(each(
             move || pending_messages.get(),
-            |(id, _): &(String, String)| id.clone(),
+            |(id, label, _): &(String, &'static str, String)| (id.clone(), *label),
             |item, _| {
-                let (_, preview_text) = item.get();
+                let (_, label, text) = item.get();
                 column()
-                    .gap(px(4.0))
-                    .opacity(0.72)
-                    .child(message_row(
-                        Message {
-                            role: if preview_text.trim_start().starts_with('!') {
-                                Role::Command
-                            } else {
-                                Role::User
-                            },
-                            command_id: None,
-                            output: None,
-                            text: preview_text,
-                        },
-                        None,
-                    ))
-                    .child(caption("sending…"))
+                    .gap(px(4.))
+                    .child(caption(label))
+                    .child(small(text))
             },
         ))
         .child(when(

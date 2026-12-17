@@ -2,7 +2,7 @@ use super::{Target, instance, layout::Id, namespace};
 use crate::{
     canvas,
     components::*,
-    model::{Activity, Role},
+    model::Role,
     state::{Link, StageTab, Store, preview},
 };
 use nsh_core::{
@@ -206,12 +206,6 @@ fn tag(store: Store, id: Id) -> View {
     let is_settings = matches!(initial, Target::Settings);
     let is_agent_like = !blank && !ns && !is_settings;
     let address = matches!(initial, Target::Agent(..));
-    let is_running = move || {
-        active(store, id)
-            && store
-                .focused()
-                .is_some_and(|i| i.snap_current() && i.snap.activity == Activity::Running)
-    };
     // Measure the two intrinsic groups without the flexible space between them.
     // Their size must not depend on the tile width, or reflow can feed back.
     let group = move |side: usize| {
@@ -305,12 +299,6 @@ fn tag(store: Store, id: Id) -> View {
             }));
         }
     } else if is_agent_like {
-        bar = bar.child(when(is_running, move || {
-            row()
-                .gap(px(6.))
-                .child(status_dot(7.0, ink::run))
-                .child(action("Stop", move || store.interrupt()))
-        }));
         for (label, tab) in [
             ("Chat", StageTab::Conversation),
             ("Tape", StageTab::Tape),

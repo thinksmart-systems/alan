@@ -792,40 +792,32 @@ fn palette_query_blocks_guarded_finder_mount_over_agent_ipc() {
             items.iter().any(|item| item.value == "Stage(Tape)"),
             "expected live Stage(Tape) command in palette items"
         );
-        assert!(
-            !items.iter().any(|item| item.value == "ToggleMountFinder"),
-            "guarded ToggleMountFinder must not be advertised in palette items"
-        );
-
-        // Selecting ToggleMountFinder via Agent IPC must fail closed and point to INSPECTOR_FINDER_MOUNT.
-        let blocked = dispatch_external_ipc_request(
-            registry,
-            &IpcRequest::new(
-                "pal-mount",
-                "act",
-                json!({
-                    "steps": [{
-                        "ref": ids::PALETTE_QUERY,
-                        "action": "setValue",
-                        "args": ["ToggleMountFinder"]
-                    }]
-                }),
-            ),
-        );
-        let blocked_res = blocked.result.unwrap();
-        assert_eq!(blocked_res["ok"], json!(false));
-        assert!(
-            blocked_res["results"][0]["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains(ids::INSPECTOR_FINDER_MOUNT),
-            "expected guarded control redirect error, got: {:?}",
-            blocked_res
-        );
-        assert!(
-            store.palette_open.get_untracked(),
-            "palette must stay open when blocked command fails closed"
-        );
+        for command in ["ToggleMountFinder", "Independent", "NewWorkstream", "Stop"] {
+            assert!(!items.iter().any(|item| item.value == command));
+            let blocked = dispatch_external_ipc_request(
+                registry,
+                &IpcRequest::new(
+                    "blocked",
+                    "act",
+                    json!({"steps": [{
+                        "ref": ids::PALETTE_QUERY, "action": "setValue", "args": [command]
+                    }]}),
+                ),
+            )
+            .result
+            .unwrap();
+            assert_eq!(blocked["ok"], false, "{command}");
+            if matches!(command, "Independent" | "ToggleMountFinder") {
+                assert!(
+                    blocked["results"][0]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("requires"),
+                    "{blocked}"
+                );
+            }
+            assert!(store.palette_open.get_untracked());
+        }
 
         // Non-guarded palette commands continue to execute normally over Agent IPC.
         let allowed = dispatch_external_ipc_request(

@@ -727,7 +727,10 @@ impl Session {
             .shell
             .write(&format!("{agent}/io/input"), &payload)
             .await;
-        crate::submissions::InputWrite::from_result(agent, record.submission_id, result)
+        let mut write =
+            crate::submissions::InputWrite::from_result(agent, record.submission_id, result)?;
+        write.steer = mode == InputMode::Steer;
+        Ok(write)
     }
 
     /// Answer a pending request; the owner rejects stale or terminal requests.

@@ -19,10 +19,12 @@ use crate::state::{DrawerTab, StageTab, Store, ThemeMode};
 use crate::tactile;
 
 fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
+    use Command::*;
     match command {
-        Command::Guide(..) | Command::Delegation(..) | Command::Stop => Some("native Agent window"),
-        Command::ToggleMountFinder => Some(ids::INSPECTOR_FINDER_MOUNT),
-        _ => None,
+        Stage(_) | Window(_) | Agent(..) | Decision(..) | ToggleDesktop | OpenSettings
+        | OpenDrawer(_) | ToggleDrawer | NextYield => None,
+        ToggleMountFinder => Some(ids::INSPECTOR_FINDER_MOUNT),
+        _ => Some("native Alan window"),
     }
 }
 
@@ -82,9 +84,7 @@ pub(crate) fn register_palette_controls(store: Store) {
                                 Some(ChangeSource::Pointer | ChangeSource::Keyboard)
                             )
                         {
-                            return Err(format!(
-                                "command `{raw}` requires confirmation; invoke guarded control `{guarded_id}` instead"
-                            ));
+                            return Err(format!("command `{raw}` requires `{guarded_id}`"));
                         }
                         run(store, &item.command);
                         Ok(())

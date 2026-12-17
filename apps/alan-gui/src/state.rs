@@ -1495,7 +1495,7 @@ impl Store {
         self.answer_draft.set(String::new());
     }
 
-    fn focused_control(&self, operation: impl FnOnce(&Snapshot) -> Control) {
+    pub(crate) fn focused_control(&self, operation: impl FnOnce(&Snapshot) -> Control) {
         let Some(instance) = self.focused() else {
             return;
         };
@@ -1517,10 +1517,6 @@ impl Store {
 
     pub fn continue_queue(&self) {
         self.focused_control(|_| Control::ContinueQueue);
-    }
-
-    pub fn discard_queue(&self) {
-        self.focused_control(|_| Control::DiscardQueue);
     }
 
     pub fn request_confirm(
