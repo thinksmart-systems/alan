@@ -79,6 +79,7 @@ pub(crate) struct PendingToolReplayBatch {
 #[derive(Debug, Clone)]
 pub(crate) enum DeferredRuntimeAction {
     TurnMemoryPromotion(crate::runtime::TurnMemoryPromotionJob),
+    OpportunisticMemoryDream(crate::runtime::memory_dream::MemoryDreamJob),
 }
 
 #[derive(Debug, Clone, Default)]

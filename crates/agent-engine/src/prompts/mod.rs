@@ -62,3 +62,10 @@ pub const MEMORY_FLUSH_PROMPT: &str = include_str!("../../prompts/memory_flush.m
 
 /// Memory-promotion prompt for model-assisted turn-end durable write planning.
 pub const MEMORY_PROMOTION_PROMPT: &str = include_str!("../../prompts/memory_promotion.md");
+
+/// Offline dreaming Analyze-phase prompt for read-only rollout & inbox analysis.
+pub const MEMORY_DREAM_ANALYZE_PROMPT: &str = include_str!("../../prompts/memory_dream_analyze.md");
+
+/// Offline dreaming Organize-phase prompt for single-writer consolidation and indexing.
+pub const MEMORY_DREAM_ORGANIZE_PROMPT: &str =
+    include_str!("../../prompts/memory_dream_organize.md");

@@ -21,6 +21,7 @@ mod launch_config;
 mod loop_guard;
 pub mod mcp;
 mod memory_domains;
+pub mod memory_dream;
 mod memory_flush;
 mod memory_promotion;
 pub mod memory_proposals;
@@ -98,6 +99,14 @@ pub use launch_config::{AgentConfig, AgentProcessConfig, effective_core_config_f
 pub use memory_domains::{
     DomainRecallScope, MemoryDomain, list_existing_memory_domains, resolve_domain_store_dir,
     validate_domain_slug,
+};
+pub use memory_dream::{
+    DEFAULT_DREAM_BRIEF_TIME, DEFAULT_QUIET_HOURS_THRESHOLD, DEFAULT_QUIET_ROLLOUT_THRESHOLD,
+    DREAM_STATE_FILENAME, DreamAnalysisPatch, DreamAnalyzedConflict, DreamAnalyzedFact,
+    DreamBriefConflict, DreamBudget, DreamInboxDisposition, DreamOrganizeFile, DreamOrganizePlan,
+    DreamRunOutcome, DreamState, ExportedRollout, MEMORY_INDEX_FILENAME, PendingMorningBrief,
+    discover_unconsolidated_rollouts, dream_state_path, export_finished_rollout, load_dream_state,
+    run_memory_dream_with_client, save_dream_state_atomic, validate_organize_plan,
 };
 pub use memory_proposals::{
     CommittedMemoryProposal, MEMORY_PROPOSALS_JSON_FILE, MEMORY_PROPOSALS_MARKDOWN_FILE,

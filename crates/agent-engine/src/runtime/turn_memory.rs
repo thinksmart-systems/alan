@@ -30,7 +30,7 @@ pub(super) async fn finalize_turn_memory_best_effort(
 
     if let Some(job) = super::memory_promotion::build_turn_memory_promotion_job(
         runtime.machine,
-        runtime.memory_dir,
+        runtime.memory_dir.clone(),
         runtime.process_path,
         runtime.llm_request_timeout_secs,
         request.promotion_context,
@@ -38,5 +38,62 @@ pub(super) async fn finalize_turn_memory_best_effort(
         runtime
             .machine
             .push_deferred_runtime_action(DeferredRuntimeAction::TurnMemoryPromotion(job));
+    }
+
+    if let Some(job) = super::memory_dream::build_opportunistic_memory_dream_job(
+        runtime.machine,
+        runtime.memory_dir,
+        runtime.llm_request_timeout_secs,
+        request.promotion_context,
+    ) {
+        runtime
+            .machine
+            .push_deferred_runtime_action(DeferredRuntimeAction::OpportunisticMemoryDream(job));
+    }
+}
+
+pub(super) async fn run_deferred_runtime_action_with_cancel(
+    generation: super::transition::NamespaceGeneration,
+    action: DeferredRuntimeAction,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> super::transition::DeferredRuntimeActionExit {
+    use super::transition::DeferredRuntimeActionExit;
+    match action {
+        DeferredRuntimeAction::TurnMemoryPromotion(job) => {
+            if let Some(budget) = &job.budget
+                && let Err(error) = budget.resume().await
+            {
+                tracing::warn!(%error, "Deferred memory job's original task budget is closed");
+                return DeferredRuntimeActionExit::Completed;
+            }
+            let generation = generation.with_task_budget(job.budget.clone());
+            let result =
+                super::memory_promotion::run_turn_memory_promotion_job_for_runtime_with_cancel(
+                    &generation,
+                    &job,
+                    cancel,
+                )
+                .await;
+            if let Some(budget) = &job.budget
+                && let Err(error) = budget.settle(!cancel.is_cancelled()).await
+            {
+                tracing::warn!(%error, "Failed to settle deferred memory task budget");
+            }
+            match result {
+                Ok(()) => DeferredRuntimeActionExit::Completed,
+                Err(_) if cancel.is_cancelled() => DeferredRuntimeActionExit::Cancelled,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        context = job.warning_context,
+                        "Failed to capture confirmed turn memory"
+                    );
+                    DeferredRuntimeActionExit::Completed
+                }
+            }
+        }
+        DeferredRuntimeAction::OpportunisticMemoryDream(job) => {
+            super::memory_dream::run_deferred_dream_action(generation, job, cancel).await
+        }
     }
 }

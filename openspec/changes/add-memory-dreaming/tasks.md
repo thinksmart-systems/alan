@@ -1,14 +1,14 @@
 ## 1. Rollout Export and Watermark
 
-- [ ] 1.1 Implement deterministic rollout-to-text exporter in `crates/agent-engine` (`USER:`, `AGENT:`, `TOOL CALL`, `TOOL RESULT`) that skips live writer-locked rollouts, strips thinking/usage noise, and applies `redact_secret_tokens`.
-- [ ] 1.2 Implement per-store `.dream-state.json` watermark and brief-tracking persistence (`last_dream_at`, processed rollout IDs, `last_brief_local_date`, pending brief highlights), excluded from recallable markdown and updated atomically only after commit success.
+- [x] 1.1 Implement deterministic rollout-to-text exporter in `crates/agent-engine` (`USER:`, `AGENT:`, `TOOL CALL`, `TOOL RESULT`) that skips live writer-locked rollouts, strips thinking/usage noise, and applies `redact_secret_tokens`.
+- [x] 1.2 Implement per-store `.dream-state.json` watermark and brief-tracking persistence (`last_dream_at`, processed rollout IDs, `last_brief_local_date`, pending brief highlights), excluded from recallable markdown and updated atomically only after commit success.
 
 ## 2. Two-Phase Dreaming Engine and Opportunistic Trigger
 
-- [ ] 2.1 Add Analyze phase prompt and bounded `DreamAnalysisPatch` schema operating read-only over one rollout (or `inbox/` batch) and read-only Memory Store, automatically selecting a lightweight `Connection Service` profile when configured under a built-in safety budget.
-- [ ] 2.2 Add single-writer Organize phase prompt and validator enforcing frontmatter, 100 KB file cap, `[[slug]]` link integrity, `_index.md` maintenance, dated superseding (`was X until <date>`), `CONFLICT:` preservation, and human-edit/`/summary`-tombstone precedence.
-- [ ] 2.3 Wire atomic commit, `.revisions/` + `alan-memfs` checkpoint snapshots, and `inbox/` drainage so every dream pass is cleanly reversible via `alan memory revert`.
-- [ ] 2.4 Wire non-blocking, cancellable opportunistic triggering into Alan startup / idle-turn boundaries with quiet thresholds (no ambient daemon).
+- [x] 2.1 Add Analyze phase prompt and bounded `DreamAnalysisPatch` schema operating read-only over one rollout (or `inbox/` batch) and read-only Memory Store, automatically selecting a lightweight `Connection Service` profile when configured under a built-in safety budget.
+- [x] 2.2 Add single-writer Organize phase prompt and validator enforcing frontmatter, 100 KB file cap, `[[slug]]` link integrity, `_index.md` maintenance, dated superseding (`was X until <date>`), `CONFLICT:` preservation, and human-edit/`/summary`-tombstone precedence.
+- [x] 2.3 Wire atomic commit, `.revisions/` + `alan-memfs` checkpoint snapshots, and `inbox/` drainage so every dream pass is cleanly reversible via `alan memory revert`.
+- [x] 2.4 Wire non-blocking, cancellable opportunistic triggering into Alan startup / idle-turn boundaries with quiet thresholds (no ambient daemon).
 
 ## 3. Bootstrap Index, Recall, and Morning Alignment Brief
 
