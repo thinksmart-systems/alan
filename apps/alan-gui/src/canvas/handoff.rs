@@ -1,0 +1,530 @@
+use super::*;
+
+pub(super) fn is_read_only_action(name: &str) -> bool {
+    const RO: &[&str] = &[
+        "read",
+        "read_file",
+        "cat",
+        "ls",
+        "list",
+        "list_dir",
+        "glob",
+        "grep",
+        "find",
+        "search",
+        "stat",
+        "inspect",
+        "view",
+        "git_status",
+        "git_diff",
+        "git_log",
+    ];
+    RO.contains(&name.trim().to_ascii_lowercase().as_str())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ActionGroup {
+    pub(super) id: String,
+    pub(super) read_only: bool,
+    pub(super) items: Vec<ActionReceipt>,
+}
+
+pub(super) fn action_group_key(entry: &(String, ActionGroup)) -> (String, String, u64) {
+    let (scope, g) = entry;
+    (scope.clone(), g.id.clone(), content_hash(g))
+}
+
+pub(super) fn group_actions(actions: Vec<ActionReceipt>) -> Vec<ActionGroup> {
+    let mut groups: Vec<ActionGroup> = Vec::new();
+    for action in actions {
+        let ro = !action.running() && is_read_only_action(&action.name);
+        if let Some(last) = groups.last_mut()
+            && last.read_only == ro
+        {
+            last.items.push(action);
+            continue;
+        }
+        groups.push(ActionGroup {
+            id: action.id.clone(),
+            read_only: ro,
+            items: vec![action],
+        });
+    }
+    groups
+}
+
+/// Adjacent read-only tool actions collapse into concise `Action Summary` disclosures.
+pub(super) fn actions(store: Store) -> View {
+    let expanded_group = signal::<Option<String>>(None);
+    let groups = computed(move || {
+        store
+            .with_focused(|i| {
+                let scope = format!("{}|{}", i.key(), i.agent_path());
+                let snap = &i.snap;
+                let inline = snap.messages.iter().filter_map(|m| m.output.as_ref());
+                let raw = snap.actions[snap.actions.len().saturating_sub(16)..]
+                    .iter()
+                    .filter(|a| !inline.clone().any(|(id, _, _)| id == &a.id))
+                    .filter(|a| !snap.completed.iter().any(|item| item.action_id == a.id))
+                    .cloned()
+                    .collect();
+                group_actions(raw)
+                    .into_iter()
+                    .map(|g| (scope.clone(), g))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+
+    view().child(when(
+        move || !groups.with(Vec::is_empty),
+        move || {
+            column().gap(px(6.0)).child(each(
+                move || groups.get(),
+                action_group_key,
+                move |item, _| {
+                    let (scope, g) = item.get();
+                    let gid = format!("{scope}|{}", g.id);
+                    let toggle_gid = gid.clone();
+                    let is_ro = g.read_only;
+                    let running = g.items.iter().filter(|a| a.running()).count();
+                    let label = if is_ro {
+                        format!(
+                            "Read {} {}",
+                            g.items.len(),
+                            if g.items.len() == 1 { "item" } else { "items" }
+                        )
+                    } else if running > 0 {
+                        format!("{} actions · {running} running", g.items.len())
+                    } else {
+                        format!(
+                            "{} {}",
+                            g.items.len(),
+                            if g.items.len() == 1 {
+                                "action"
+                            } else {
+                                "actions"
+                            }
+                        )
+                    };
+                    let items_for_list = g.items;
+                    let check_gid = gid.clone();
+                    let check_gid_arrow = gid;
+                    let is_open = move || {
+                        expanded_group.get().as_deref() == Some(check_gid.as_str())
+                            || (!is_ro && store.actions_open.get())
+                    };
+
+                    column()
+                        .gap(px(4.0))
+                        .child(
+                            row()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    expanded_group.update(|cur| {
+                                        *cur = if cur.as_deref() == Some(toggle_gid.as_str()) {
+                                            None
+                                        } else {
+                                            Some(toggle_gid.clone())
+                                        };
+                                    });
+                                })
+                                .child(caption(move || {
+                                    if expanded_group.get().as_deref()
+                                        == Some(check_gid_arrow.as_str())
+                                        || (!is_ro && store.actions_open.get())
+                                    {
+                                        "▾"
+                                    } else {
+                                        "▸"
+                                    }
+                                }))
+                                .child(small(label)),
+                        )
+                        .child(when(is_open, move || {
+                            let mut inner = column().gap(px(4.0));
+                            for a in &items_for_list {
+                                let glyph = a.glyph();
+                                inner = inner.child(
+                                    row()
+                                        .gap(px(8.0))
+                                        .child(
+                                            mono_small(format!("{glyph} {}", a.title)).truncate(),
+                                        )
+                                        .child(view().flex_1())
+                                        .child(caption(a.status.clone())),
+                                );
+                            }
+                            let box_view = card()
+                                .p(px(10.0))
+                                .child(tactile::stagger_content(inner, 60.0, 120.0));
+                            tactile::reveal(box_view, 0.0, -6.0, None, tactile::EXPAND_MS, true)
+                        }))
+                },
+            ))
+        },
+    ))
+}
+
+pub(super) fn has_completed_work(i: &Instance) -> bool {
+    let t = &i.snap.telemetry;
+    i.snap.messages.iter().any(|m| m.role == Role::Assistant)
+        || !i.snap.branches.is_empty()
+        || !i.snap.actions.is_empty()
+        || t.turns.is_some_and(|n| n > 0)
+        || t.tool_count.is_some_and(|n| n > 0)
+        || !t.executed_commands.is_empty()
+}
+
+pub(super) fn is_check_or_test_command(cmd: &str) -> bool {
+    // Only label simple invocations. A successful compound shell script
+    // says nothing about an individual check it mentioned or recovered from.
+    if !cmd
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" -_./:=".contains(&b))
+    {
+        return false;
+    }
+    let mut args = cmd.split_ascii_whitespace();
+    matches!(
+        (args.next(), args.next()),
+        (Some("cargo"), Some("test" | "check" | "clippy"))
+            | (
+                Some("just" | "make"),
+                Some("test" | "check" | "lint" | "quality")
+            )
+            | (Some("npm" | "pnpm" | "yarn" | "go" | "swift"), Some("test"))
+            | (Some("pytest" | "vitest" | "jest"), _)
+    )
+}
+
+pub(super) fn normalize_check_command(cmd: &str) -> String {
+    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn collect_proof_chips(
+    branches: &[BranchInfo],
+    actions: &[ActionReceipt],
+) -> Vec<String> {
+    let mut proofs = Vec::new();
+    if let Some(b) = crate::model::selected_candidate(branches)
+        && let Some(checks) = &b.checks_summary
+    {
+        for part in checks.split(['·', ';', '\n']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty()
+                && is_passing_branch_check(trimmed)
+                && !proofs.iter().any(|p| p == trimmed)
+            {
+                proofs.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if !branches.is_empty() {
+        proofs.truncate(4);
+        return proofs;
+    }
+
+    // Track current-turn check outcomes chronologically so a newer non-ok result
+    // invalidates any earlier ok result for the same check command.
+    let mut latest_checks: Vec<(String, String)> = Vec::new();
+    for a in actions.iter().filter(|a| a.in_current_turn) {
+        let Some(cmd) = a
+            .command
+            .as_deref()
+            .filter(|cmd| is_check_or_test_command(cmd))
+        else {
+            if !is_read_only_action(&a.name) {
+                latest_checks.clear();
+            }
+            continue;
+        };
+        let key = normalize_check_command(cmd);
+        latest_checks.retain(|(existing, _)| existing != &key);
+        if a.succeeded() {
+            latest_checks.push((key, preview(cmd, 36)));
+        }
+    }
+    for (_, short) in latest_checks {
+        if !proofs.iter().any(|p| p == &short) {
+            proofs.push(short);
+        }
+    }
+    proofs.truncate(4);
+    proofs
+}
+
+pub(super) fn telemetry_cells(t: &TurnTelemetry) -> Vec<(&'static str, String)> {
+    [
+        ("elapsed", t.elapsed_ms.map(compact_ms)),
+        ("turn in", t.input_tokens.map(compact_tokens)),
+        ("turn out", t.output_tokens.map(compact_tokens)),
+        ("turn cache", t.cache_tokens.map(compact_tokens)),
+        ("turn cost", t.cost_usd.map(compact_cost)),
+        ("turns", t.turns.map(|v| v.to_string())),
+        ("tools", t.tool_count.map(|v| v.to_string())),
+        ("backing", t.isolation.map(|iso| iso.label().to_string())),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.map(|val| (k, val)))
+    .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct HandoffReceiptData {
+    pub(super) source_key: String,
+    pub(super) tape_hash: u64,
+    pub(super) agent_path: String,
+    pub(super) verdict: String,
+    pub(super) activity: Activity,
+    pub(super) proofs: Vec<String>,
+    pub(super) branch: Option<BranchInfo>,
+    pub(super) cells: Vec<(&'static str, String)>,
+    pub(super) commands: Vec<String>,
+    pub(super) can_rollback: bool,
+}
+
+pub(super) fn build_handoff_receipt(i: &Instance, has_live: bool) -> Option<HandoffReceiptData> {
+    if i.link != Link::Live
+        || !i.snap_current()
+        || i.snap.child_issue.is_some()
+        || !matches!(i.snap.activity, Activity::Idle | Activity::Paused)
+        || has_live
+        || user_messages(i) == 0
+        || !has_completed_work(i)
+    {
+        return None;
+    }
+    if i.snap.messages.last().is_some_and(|m| m.output.is_some())
+        && crate::model::selected_candidate(&i.snap.branches).is_none()
+    {
+        return None;
+    }
+    let primary_branch = crate::model::selected_candidate(&i.snap.branches).cloned();
+    let verdict = primary_branch
+        .as_ref()
+        .and_then(|b| b.summary.clone())
+        .or_else(|| {
+            i.snap
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant)
+                .map(|m| preview(&m.text, 92))
+        })
+        .unwrap_or_else(|| "Turn activity".into());
+    let proofs = collect_proof_chips(&i.snap.branches, &i.snap.actions);
+    let cells = telemetry_cells(&i.snap.telemetry);
+    let commands = i.snap.telemetry.executed_commands.clone();
+    let can_rollback = i
+        .snap
+        .tape_frames
+        .iter()
+        .any(|f| f.kind == crate::model::TapeKind::Input && f.rollback_turns.is_some());
+    Some(HandoffReceiptData {
+        tape_hash: i.snap.tape_hash,
+        source_key: i.key().to_string(),
+        agent_path: i.agent_path(),
+        verdict,
+        activity: i.snap.activity,
+        proofs,
+        branch: primary_branch,
+        cells,
+        commands,
+        can_rollback,
+    })
+}
+
+pub(super) fn handoff_receipt_key(data: &HandoffReceiptData) -> (String, String, u64) {
+    (
+        data.source_key.clone(),
+        data.agent_path.clone(),
+        content_hash(data),
+    )
+}
+
+pub(super) fn handoff_receipt(store: Store) -> View {
+    view().child(each(
+        move || {
+            let has_live = store.focused_has_live();
+            store
+                .with_focused(|i| build_handoff_receipt(i, has_live))
+                .flatten()
+                .into_iter()
+                .collect::<Vec<_>>()
+        },
+        handoff_receipt_key,
+        move |item, _| {
+            let HandoffReceiptData {
+                source_key,
+                agent_path,
+                tape_hash,
+                verdict,
+                activity,
+                proofs,
+                branch,
+                cells,
+                commands,
+                can_rollback,
+                ..
+            } = item.get();
+            let commands_open = signal(false);
+
+            let (status_led_color, status_label) = match activity {
+                Activity::Paused => (ink::wait(), "Paused"),
+                _ => (ink::run(), "Turn idle"),
+            };
+
+            let mut receipt = card().mt(px(12.)).p(px(16.)).gap(px(10.)).child(
+                row()
+                    .child(body(verdict).min_w(px(0.)).flex_1().truncate().font_weight(FontWeight::MEDIUM))
+                    .child(status_dot(7., move || status_led_color))
+                    .child(caption(status_label)),
+            );
+
+            if !proofs.is_empty() {
+                let mut proof_row = row().gap(px(6.0));
+                for p in proofs {
+                    let label = if branch.is_some() {
+                        format!("✓ {p}")
+                    } else {
+                        format!("Local command · {p} · completed")
+                    };
+                    proof_row = proof_row.child(tag_toned(label, ink::run, ink::run_wash));
+                }
+                receipt = receipt.child(proof_row);
+            }
+
+            // Topology-agnostic Delivery Anchor
+            let anchor = match &branch {
+                Some(b) => {
+                    let mut anchor_row = row()
+                        .gap(px(8.0))
+                        .child(caption(format!("Selected · {}", b.delivery.label())))
+                        .child(mono_small(b.name.clone()).text_color(ink::text));
+                    if let Some(base) = &b.base {
+                        anchor_row = anchor_row.child(caption(format!("from {base}")));
+                    }
+                    if let Some(ws_ref) = &b.workspace_ref {
+                        anchor_row = anchor_row.child(path(ws_ref.clone()));
+                    }
+                    if let Some(diff_sum) = &b.diff_summary {
+                        anchor_row =
+                            anchor_row.child(mono(diff_sum.clone()).text_color(ink::muted));
+                    }
+                    if let Some(bk) = b.backing_kind {
+                        let (label, is_fb) = crate::changes_view::backing_display(Some(bk));
+                        anchor_row = anchor_row.child(if is_fb {
+                            tag_toned(label, ink::wait, ink::warn_wash)
+                        } else {
+                            tag(label)
+                        });
+                    }
+                    anchor_row
+                }
+                None => row().gap(px(8.0)).child(caption("No confirmed delivery")),
+            };
+            receipt = receipt.child(anchor);
+
+            // Tabular Machine Telemetry Footer Strip
+            if !cells.is_empty() || !commands.is_empty() {
+                let mut strip = row()
+                    .gap(px(16.0))
+                    .flex_wrap();
+                for (k, v) in cells {
+                    strip = strip.child(
+                        row()
+                            .gap(px(4.0))
+                            .child(caption(k))
+                            .child(mono_small(v).text_color(ink::text)),
+                    );
+                }
+                strip = strip.child(view().flex_1());
+                if !commands.is_empty() {
+                    let cmd_count = commands.len();
+                    strip = strip.child(button_sized(
+                        move || {
+                            if commands_open.get() {
+                                format!("Commands ({cmd_count}) ▾")
+                            } else {
+                                format!("Commands ({cmd_count}) ▸")
+                            }
+                        },
+                        Tone::Quiet,
+                        BtnSize::Xs,
+                        move || commands_open.update(|v| *v = !*v),
+                    ));
+                }
+                receipt = receipt.child(hairline()).child(strip);
+            }
+
+            if !commands.is_empty() {
+                let cmd_list = commands;
+                receipt = receipt.child(when(
+                    move || commands_open.get(),
+                    move || {
+                        let mut box_col = column()
+                            .p(px(12.0))
+                            .gap(px(4.0))
+                            .rounded(px(R_SM))
+                            .bg(ink::well);
+                        for cmd in &cmd_list {
+                            box_col = box_col.child(mono_small(format!("$ {cmd}")));
+                        }
+                        box_col
+                    },
+                ));
+            }
+
+            // Quiet Secondary Actions: Diff | Rewind context | Open ↗
+            let mut actions_row = row().justify_end().flex_wrap().gap(px(6.)).child(button_sized(
+                "Diff",
+                Tone::Quiet,
+                BtnSize::Xs,
+                move || {
+                    store.stage_tab.set(StageTab::Changes);
+                },
+            ));
+            if can_rollback {
+                let boot = source_key;
+                let agent = agent_path;
+                actions_row = actions_row.child(button_sized(
+                    "Rewind context",
+                    Tone::Quiet,
+                    BtnSize::Xs,
+                    move || {
+                        let boot = boot.clone();
+                        let agent = agent.clone();
+                        store.request_confirm(
+                            "Rewind last turn?",
+                            "Rewinds in-memory conversation context by 1 turn; workspace files are not reverted.",
+                            "Rewind -1 turn",
+                            move || {
+                                let target =
+                                    store.confirm_tape(&boot, &agent, &format!("{tape_hash:016x}"));
+                                if let Err(reason) = target
+                                    .and_then(|_| store.rollback_instance_turns(&boot, &agent, 1))
+                                {
+                                    store.toast.set(Some((reason, false)));
+                                }
+                            },
+                        );
+                    },
+                ));
+            }
+            let open_editor_btn = if let Some(ed) = use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR)
+            {
+                ed.bind_trigger(button_sized_view("Open ↗", Tone::Quiet, BtnSize::Xs))
+            } else {
+                button_sized("Open ↗", Tone::Quiet, BtnSize::Xs, move || {
+                    store.open_in_editor()
+                })
+            };
+            actions_row = actions_row.child(open_editor_btn);
+
+            receipt.child(hairline()).child(actions_row)
+        },
+    ))
+}

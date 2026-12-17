@@ -1,0 +1,744 @@
+use super::*;
+
+impl Store {
+    pub fn start_selected_project(&self) {
+        let Some(p) = self.focused_project() else {
+            return;
+        };
+        if self.has_project_boot(&p.canonical_root_path) {
+            self.choose_project_boot(&p.canonical_root_path);
+            return;
+        }
+        let mode = self.default_mode.get_untracked();
+        let posture = self.default_posture.get_untracked();
+        self.open_project(p.canonical_root_path, mode, posture);
+    }
+
+    pub fn submit(&self, steer: bool) {
+        if self.quitting.get_untracked() {
+            return;
+        }
+        let body = self.draft.get_untracked();
+        match evaluate_draft_submit(&body) {
+            DraftSubmitGate::IgnoreEmpty => return,
+            DraftSubmitGate::Reject(msg) => {
+                self.toast.set(Some((msg, false)));
+                return;
+            }
+            DraftSubmitGate::Proceed => {}
+        }
+        let mounts = self.mount_chips.get_untracked();
+        if let Some(instance) = self.focused() {
+            if instance.snap_current() && instance.snap.child_issue.is_some() {
+                self.toast
+                    .set(Some(("Agent unavailable. Draft preserved.".into(), false)));
+                return;
+            }
+            if instance.link != Link::Live {
+                self.toast.set(Some((
+                    "Cannot send while disconnected; draft preserved".into(),
+                    false,
+                )));
+                return;
+            }
+            if !mounts.is_empty()
+                && instance.snap_current()
+                && let Some(msg) = crate::worker::validate_mount_target(
+                    &instance.agent_path(),
+                    Some(&instance.snap.root_agent),
+                    &mounts,
+                )
+            {
+                self.toast.set(Some((msg, false)));
+                return;
+            }
+            let key = instance.key().to_string();
+            self.send(Intent::Submit {
+                agent: instance.agent_path(),
+                key,
+                body,
+                steer,
+                mounts,
+            });
+            self.draft.set(String::new());
+            self.mount_chips.set(Vec::new());
+            return;
+        }
+        if let Some(project) = self.focused_project() {
+            if let Err(message) = self.start_with_input(&project, body, steer, mounts) {
+                self.toast.set(Some((message, false)));
+                return;
+            }
+            self.draft.set(String::new());
+            self.mount_chips.set(Vec::new());
+            return;
+        }
+        self.toast.set(Some((
+            "Select or open a project before sending".into(),
+            false,
+        )));
+    }
+
+    pub(super) fn live_instance_for_agent(
+        &self,
+        key: &str,
+        agent: &str,
+    ) -> Result<Instance, String> {
+        let inst = self
+            .instances
+            .with_untracked(|list| list.iter().find(|i| i.key() == key).cloned())
+            .ok_or_else(|| format!("instance `{key}` is no longer active"))?;
+        if inst.link != Link::Live {
+            return Err(format!("instance `{key}` is disconnected"));
+        }
+        if inst.snap_current() && inst.snap.child_issue.is_some() {
+            return Err("Agent unavailable".into());
+        }
+        if inst.agent_path() != agent {
+            return Err(format!(
+                "active agent changed for `{key}` (expected `{agent}`, active `{}`)",
+                inst.agent_path()
+            ));
+        }
+        if !inst.snap_current() {
+            return Err(format!(
+                "snapshot for `{agent}` on `{key}` is stale during agent switch; retry once settled"
+            ));
+        }
+        Ok(inst)
+    }
+
+    pub fn submit_confirmed(
+        &self,
+        target: ConfirmedSubmitTarget,
+        body: String,
+        steer: bool,
+        mounts: Vec<MountChip>,
+    ) -> Result<(), String> {
+        if self.quitting.get_untracked() {
+            return Err("Alan is stopping".into());
+        }
+        match evaluate_draft_submit(&body) {
+            DraftSubmitGate::IgnoreEmpty => return Err("composer prompt cannot be empty".into()),
+            DraftSubmitGate::Reject(msg) => return Err(msg),
+            DraftSubmitGate::Proceed => {}
+        }
+        match target {
+            ConfirmedSubmitTarget::Instance {
+                instance_key,
+                agent,
+            } => {
+                let inst = self.live_instance_for_agent(&instance_key, &agent)?;
+                if !mounts.is_empty()
+                    && inst.snap_current()
+                    && let Some(msg) = crate::worker::validate_mount_target(
+                        &inst.agent_path(),
+                        Some(&inst.snap.root_agent),
+                        &mounts,
+                    )
+                {
+                    return Err(msg);
+                }
+                self.send(Intent::Submit {
+                    agent,
+                    key: instance_key,
+                    body,
+                    steer,
+                    mounts,
+                });
+                Ok(())
+            }
+            ConfirmedSubmitTarget::Project { project_key } => {
+                let project = self
+                    .projects
+                    .with_untracked(|list| {
+                        list.iter().find(|p| p.project_key == project_key).cloned()
+                    })
+                    .ok_or_else(|| format!("project `{project_key}` not found"))?;
+                if self.has_project_boot(&project.canonical_root_path) {
+                    return Err(format!(
+                        "project `{project_key}` already has an active instance; specify `instance_key` and `agent`"
+                    ));
+                }
+                self.start_with_input(&project, body, steer, mounts)
+            }
+        }
+    }
+
+    pub fn respond(&self, attention: &Attention, answer: &str) {
+        if self.instances.with_untracked(|list| {
+            list.iter()
+                .any(|i| i.key() == attention.key && i.agent_path() != attention.agent)
+        }) {
+            self.jump_to_yield(attention);
+        }
+        self.send(Intent::Respond {
+            key: attention.key.clone(),
+            agent: attention.agent.clone(),
+            request_id: attention.request.id.clone(),
+            bytes: attention.request.response_bytes(answer),
+        });
+        self.answer_draft.set(String::new());
+    }
+
+    pub(crate) fn focused_control(&self, operation: impl FnOnce(&Snapshot) -> Control) {
+        let Some(instance) = self.focused() else {
+            return;
+        };
+        if !instance.snap_current() || instance.link != Link::Live {
+            self.toast
+                .set(Some(("Waiting for the selected Agent".into(), false)));
+            return;
+        }
+        self.send(Intent::Control {
+            key: instance.key().to_owned(),
+            agent: instance.agent_path(),
+            operation: operation(&instance.snap),
+        });
+    }
+
+    pub fn interrupt(&self) {
+        self.focused_control(|_| Control::Interrupt);
+    }
+
+    pub fn continue_queue(&self) {
+        self.focused_control(|_| Control::ContinueQueue);
+    }
+
+    pub fn request_confirm(
+        &self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        confirm_label: impl Into<String>,
+        on_confirm: impl Fn() + Send + Sync + 'static,
+    ) -> u64 {
+        let id = NEXT_CONFIRM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.confirm_action.set(Some(ConfirmAction {
+            id,
+            title: title.into(),
+            message: message.into(),
+            confirm_label: confirm_label.into(),
+            on_confirm: std::sync::Arc::new(on_confirm),
+        }));
+        id
+    }
+
+    pub fn cancel_confirm(&self) {
+        self.confirm_action.set(None);
+    }
+
+    pub fn cancel_confirm_if(&self, id: u64) {
+        if self
+            .confirm_action
+            .try_get()
+            .flatten()
+            .is_some_and(|a| a.id == id)
+        {
+            let _ = self.confirm_action.try_set(None);
+        }
+    }
+
+    pub fn accept_confirm(&self) {
+        if let Some(action) = self.confirm_action.get_untracked() {
+            self.confirm_action.set(None);
+            (action.on_confirm)();
+        }
+    }
+
+    pub fn focus_agent(&self, key: &str, agent: String) {
+        let expected_project = self
+            .matched_project_for_instance(key)
+            .map(|p| p.project_key);
+        let focus = self.focus.get_untracked();
+        let selected = self.selected_project.get_untracked();
+        if should_sync_instance_for_focus(
+            focus.as_deref(),
+            selected.as_deref(),
+            key,
+            expected_project.as_deref(),
+        ) {
+            self.bind_instance(key);
+        } else {
+            self.settings_open.set(false);
+        }
+        let mut next_epoch = None;
+        self.edit(key, |i| next_epoch = i.select_agent(agent.clone()));
+        self.reveal_bound_agent();
+        if let Some(epoch) = next_epoch {
+            self.clear_live_for(key, Some(0));
+            self.send(Intent::FocusAgent {
+                key: key.to_string(),
+                agent,
+                epoch,
+            });
+        }
+    }
+
+    pub fn rollback(&self, turns: usize) {
+        self.rollback_to_turns(turns);
+    }
+
+    pub fn rollback_to_turns(&self, turns: usize) {
+        if turns == 0 {
+            self.toast
+                .set(Some(("Already at the latest checkpoint".into(), true)));
+            return;
+        }
+        self.focused_control(|snap| Control::Rollback {
+            turns,
+            tape: snap.tape_hash,
+        });
+    }
+
+    pub fn rollback_to_frame(&self, frame_index: usize) {
+        let Some(inst) = self.focused() else {
+            return;
+        };
+        if !inst.snap_current() {
+            self.toast.set(Some((
+                "Waiting for selected agent tape snapshot…".into(),
+                false,
+            )));
+            return;
+        }
+        let Some(turns) = turns_to_rollback_to_frame(&inst.snap.tape_frames, frame_index) else {
+            self.toast.set(Some((
+                "No later turns to roll back from this frame".into(),
+                true,
+            )));
+            return;
+        };
+        self.rollback_to_turns(turns);
+    }
+
+    pub(crate) fn confirm_tape(
+        &self,
+        key: &str,
+        agent: &str,
+        revision: &str,
+    ) -> Result<(), String> {
+        let inst = self.live_instance_for_agent(key, agent)?;
+        if self.focus.get_untracked().as_deref() != Some(key)
+            || self.stage_obscured()
+            || !agent
+                .strip_prefix("/agent/")
+                .is_some_and(|pid| pid.parse::<u64>().is_ok())
+            || revision != format!("{:016x}", inst.snap.tape_hash)
+        {
+            return Err("stale rollback target or Tape revision".into());
+        }
+        Ok(())
+    }
+
+    pub fn rollback_instance_turns(
+        &self,
+        key: &str,
+        agent: &str,
+        turns: usize,
+    ) -> Result<(), String> {
+        if turns == 0 {
+            return Err("rollback turns must be at least 1".into());
+        }
+        let inst = self.live_instance_for_agent(key, agent)?;
+        self.send(Intent::Control {
+            key: key.to_string(),
+            agent: agent.to_string(),
+            operation: Control::Rollback {
+                turns,
+                tape: inst.snap.tape_hash,
+            },
+        });
+        Ok(())
+    }
+
+    pub fn rollback_instance_frame(
+        &self,
+        key: &str,
+        agent: &str,
+        frame_index: usize,
+    ) -> Result<(), String> {
+        let inst = self.live_instance_for_agent(key, agent)?;
+        let turns = turns_to_rollback_to_frame(&inst.snap.tape_frames, frame_index)
+            .ok_or_else(|| format!("no later turns to roll back from frame {frame_index}"))?;
+        self.rollback_instance_turns(key, agent, turns)
+    }
+
+    pub fn open_settings(&self) {
+        self.open_settings_tab(self.settings_tab.get_untracked());
+    }
+
+    pub fn open_settings_tab(&self, tab: SettingsTab) {
+        self.settings_tab.set(tab);
+        self.open_tile(crate::desktop::Target::Settings, false);
+        match tab {
+            SettingsTab::Mcp | SettingsTab::Skills => self.refresh_packages(),
+            SettingsTab::Routing => self.refresh_routing(),
+            SettingsTab::Memory => self.refresh_memory("all".into(), String::new()),
+            SettingsTab::General => {}
+        }
+    }
+
+    pub fn toggle_finder_mount(&self, key: &str) {
+        if self.quitting.get_untracked() || self.mounting.with_untracked(|m| m.contains(key)) {
+            return;
+        }
+        if let Some(mount) = self.reified_mounts.with(|map| map.remove(key)) {
+            self.mounted_paths.update(|m| {
+                m.remove(key);
+            });
+            self.toast
+                .set(Some(("Unmounting Finder view…".into(), true)));
+            self.drain_resources(vec![mount], vec![]);
+            return;
+        }
+        let Some(instance) = self
+            .instances
+            .with_untracked(|l| l.iter().find(|i| i.key() == key).cloned())
+        else {
+            return;
+        };
+        self.mounting.update(|m| {
+            m.insert(key.to_owned());
+        });
+        let mount_dir =
+            std::env::temp_dir().join(format!("alan-finder-{}", instance.candidate.short_id()));
+        let runtime_dir = instance.candidate.runtime_dir;
+        let store = *self;
+        let k = key.to_string();
+        self.toast
+            .set(Some(("Mounting namespace in Finder…".into(), true)));
+        spawn_detached(async move {
+            let target = mount_dir.clone();
+            let mounted = blocking(move || ReifiedMount::spawn(&runtime_dir, &target)).await;
+            store.mounting.update(|m| {
+                m.remove(&k);
+            });
+            match mounted
+                .map_err(|e| format!("{e}"))
+                .and_then(|r| r.map_err(|e| format!("{e:#}")))
+            {
+                Ok(mount)
+                    if store.quitting.get_untracked()
+                        || !store
+                            .instances
+                            .with_untracked(|list| list.iter().any(|i| i.key() == k)) =>
+                {
+                    store.drain_resources(vec![mount], vec![]);
+                }
+                Ok(mount) => {
+                    let shown = mount.mount_dir.clone();
+                    store
+                        .reified_mounts
+                        .with(|m| drop(m.insert(k.clone(), mount)));
+                    store
+                        .mounted_paths
+                        .update(|m| drop(m.insert(k, shown.clone())));
+                    drop(reveal_path(shown.clone()));
+                    store
+                        .toast
+                        .set(Some((format!("Mounted at {}", shown.display()), true)));
+                }
+                Err(msg) => store
+                    .toast
+                    .set(Some((format!("Mount failed: {msg}"), false))),
+            }
+            store.finish_shutdown();
+        });
+    }
+
+    pub fn copy_attach(&self) {
+        if let Some(command) = self
+            .with_focused_untracked(Instance::attach_command)
+            .flatten()
+        {
+            drop(set_clipboard_text(command));
+            self.toast
+                .set(Some(("Copied alan attach command".into(), true)));
+        } else {
+            self.toast.set(Some((
+                "Select a live Agent to copy its attach command.".into(),
+                false,
+            )));
+        }
+    }
+
+    pub fn open_in_editor(&self) {
+        let dir = self
+            .with_focused_untracked(|i| i.project_dir.clone())
+            .flatten()
+            .or_else(|| self.focused_project().map(|p| p.canonical_root_path));
+        let Some(dir) = dir else {
+            self.toast
+                .set(Some(("No project folder selected to open".into(), false)));
+            return;
+        };
+        drop(reveal_path(dir.clone()));
+        self.toast
+            .set(Some((format!("Opened {}", dir.display()), true)));
+    }
+
+    /// Pending decisions across attached instances, grouped by instance.
+    pub fn attention(&self) -> Vec<Attention> {
+        self.instances.with(|list| collect_attention(list))
+    }
+
+    pub(super) fn yield_at_offset(&self, offset: isize) -> Option<(usize, usize, Attention)> {
+        let list = self.attention();
+        let len = list.len();
+        if len == 0 {
+            return None;
+        }
+        let current = self
+            .yield_selection
+            .with(|selected| {
+                selected
+                    .as_ref()
+                    .and_then(|id| list.iter().position(|a| a.identity() == *id))
+            })
+            .unwrap_or(0);
+        let idx = (current as isize + offset).rem_euclid(len as isize) as usize;
+        list.into_iter().nth(idx).map(|att| (idx, len, att))
+    }
+
+    pub fn current_yield(&self) -> Option<(usize, usize, Attention)> {
+        self.yield_at_offset(0)
+    }
+
+    pub(super) fn select_yield(&self, attention: &Attention) {
+        let id = attention.identity();
+        if self.yield_selection.get_untracked().as_ref() != Some(&id) {
+            self.yield_selection.set(Some(id));
+            self.answer_draft.set(String::new());
+        }
+    }
+
+    pub fn next_yield(&self) {
+        if let Some((_, _, att)) = self.yield_at_offset(1) {
+            self.select_yield(&att);
+        }
+    }
+
+    pub fn prev_yield(&self) {
+        if let Some((_, _, att)) = self.yield_at_offset(-1) {
+            self.select_yield(&att);
+        }
+    }
+
+    pub fn jump_to_yield(&self, attention: &Attention) {
+        batch(|| {
+            self.select_yield(attention);
+            self.settings_open.set(false);
+            self.mount_picker_open.set(false);
+            self.palette_open.set(false);
+            self.open_agent(attention.key.clone(), attention.agent.clone(), false);
+        });
+    }
+
+    pub fn cycle_and_jump_yield(&self) {
+        if let Some((_, _, att)) = self.yield_at_offset(1) {
+            self.jump_to_yield(&att);
+        }
+    }
+
+    pub(crate) fn apply_batch(&self, updates: Vec<Update>) {
+        batch(|| {
+            let mut pending: Option<(Key, String, u64, u64, String)> = None;
+            let flush = |pending: &mut Option<(Key, String, u64, u64, String)>| {
+                if let Some((key, agent, epoch, end_offset, text)) = pending.take() {
+                    self.apply_output_chunk(key, &agent, epoch, end_offset, text);
+                }
+            };
+            for update in updates {
+                match update {
+                    Update::Output {
+                        key,
+                        agent,
+                        epoch,
+                        end_offset,
+                        text,
+                    } => {
+                        if let Some((pk, pa, pe, p_end, p_text)) = pending.as_mut()
+                            && *pk == key
+                            && *pa == agent
+                            && *pe == epoch
+                        {
+                            if end_offset > *p_end {
+                                p_text.push_str(&text);
+                                *p_end = end_offset;
+                            }
+                            continue;
+                        }
+                        flush(&mut pending);
+                        if self
+                            .output_watermark_for(&key, &agent, epoch)
+                            .is_some_and(|wm| end_offset > wm)
+                        {
+                            pending = Some((key, agent, epoch, end_offset, text));
+                        }
+                    }
+                    other => {
+                        flush(&mut pending);
+                        self.apply(other);
+                    }
+                }
+            }
+            flush(&mut pending);
+        });
+    }
+
+    pub(super) fn apply(&self, update: Update) {
+        match update {
+            Update::Attaching { key, epoch } => {
+                let mut matched = false;
+                self.edit(&key, |i| {
+                    if epoch == i.focus_epoch {
+                        matched = true;
+                    }
+                    i.apply_attaching(epoch);
+                });
+                if matched {
+                    self.clear_live_for(&key, Some(0));
+                }
+            }
+            Update::Live { key, agent, epoch } => {
+                let mut accepted = false;
+                self.edit(&key, |i| accepted = i.apply_live(agent.clone(), epoch));
+                if accepted {
+                    self.release_start_prompts(&key, Some(&agent));
+                }
+            }
+            Update::Peers {
+                key,
+                epoch,
+                agent,
+                peers,
+                observed,
+            } => self.edit(&key, |i| {
+                if i.focus_epoch == epoch && i.agent_path() == agent && i.link == Link::Live {
+                    i.snap.peers_observed = observed;
+                    if observed.is_some() {
+                        i.snap.peers = peers;
+                    } else {
+                        for peer in peers {
+                            i.snap.peers.retain(|old| old.path != peer.path);
+                            i.snap.peers.push(peer);
+                        }
+                    }
+                }
+            }),
+            Update::Snapshot { key, epoch, snap } => {
+                let prev_wm = self.live_watermarks.with(|m| m.get(&key).copied());
+                let mut cleared = None;
+                self.edit(&key, |i| {
+                    if let Some(wm) = prev_wm {
+                        i.output_watermark = i.output_watermark.max(wm);
+                    }
+                    if i.apply_snapshot(*snap, epoch) {
+                        cleared = Some(i.output_watermark);
+                    }
+                });
+                if let Some(wm) = cleared {
+                    self.clear_live_for(&key, Some(wm));
+                }
+            }
+            Update::Output {
+                key,
+                agent,
+                epoch,
+                end_offset,
+                text,
+            } => self.apply_output_chunk(key, &agent, epoch, end_offset, text),
+            Update::Lost { key, reason } => {
+                self.edit(&key, |i| i.link = Link::Lost(reason));
+                self.release_start_prompts(&key, None);
+            }
+            Update::Detached(_) => {}
+            Update::CreationFailed { request, message } => {
+                self.desktop.failed_creations.update(|list| {
+                    if !list.contains(&request) {
+                        list.push(request);
+                    }
+                });
+                self.toast.set(Some((
+                    format!("New Agent · {message} · Reopen New Agent to edit"),
+                    false,
+                )));
+            }
+            Update::InputEnded {
+                key,
+                agent,
+                id,
+                status,
+            } => {
+                let mut attached = false;
+                self.edit(&key, |i| {
+                    attached = true;
+                    i.writes.retain(|w| w.id != id || w.agent != agent);
+                });
+                if !attached {
+                    return;
+                }
+                let ok = status == alan_agent_protocol::UiInputStatus::Completed;
+                let receipt = crate::submissions::ChildReceipt {
+                    boot: key,
+                    agent,
+                    id,
+                    status,
+                };
+                if self
+                    .with_focused_untracked(|i| {
+                        i.key() == receipt.boot && i.agent_path() == receipt.agent
+                    })
+                    .unwrap_or(false)
+                    && (!ok || self.toast.get_untracked().is_none())
+                {
+                    self.toast.set(Some((receipt.label(), ok)));
+                }
+                // Tape or a queue snapshot may already have retired the write hint.
+                // Retain recent terminal evidence independently of focus and hints.
+                self.receipts.update(|items| {
+                    items.retain(|r| {
+                        r.boot != receipt.boot || r.agent != receipt.agent || r.id != receipt.id
+                    });
+                    items.insert(0, receipt);
+                    items.truncate(128);
+                });
+            }
+            Update::InputWritten { key, write } => {
+                let uncertain = write.uncertain;
+                let id = write.id.clone();
+                self.edit(&key, |i| {
+                    i.writes
+                        .retain(|w| w.agent != write.agent || w.id != write.id);
+                    i.writes.push(write);
+                });
+                if uncertain {
+                    self.toast.set(Some((
+                        format!("Write unconfirmed · {id} · Check before retrying"),
+                        false,
+                    )));
+                }
+            }
+            Update::Receipt { message, ok, .. } => self.toast.set(Some((message, ok))),
+            Update::Namespace { key, seq, page } => self.apply_page(key, seq, page),
+            Update::SubmitFailed {
+                key,
+                agent,
+                body,
+                mounts,
+                message,
+            } => {
+                self.recover_prompt(key, agent, body, mounts);
+                self.toast.set(Some((message, false)));
+            }
+        }
+    }
+
+    pub(super) fn edit(&self, key: &str, f: impl FnOnce(&mut Instance)) {
+        self.instances.update(|list| {
+            if let Some(instance) = list.iter_mut().find(|i| i.key() == key) {
+                f(instance);
+            }
+        });
+    }
+}
