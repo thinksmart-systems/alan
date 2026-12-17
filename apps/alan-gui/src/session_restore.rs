@@ -476,6 +476,8 @@ impl Store {
         let dir = slot.meta.project_dir.clone();
         let posture = Posture::from_wire(&slot.meta.posture).unwrap_or(Posture::Governed);
         let grants = slot.meta.grant_ids.clone();
+        let seed_rollout_id = rollout_id.clone();
+        let seed_grants = grants.clone();
 
         let booted =
             blocking(move || ManagedHost::resume_with_grants(&dir, posture, &grants, &rollout_id))
@@ -514,10 +516,24 @@ impl Store {
                 // Bind through the attaching `/agent/root` alias so the focused
                 // composer receives the restored draft directly and `Desktop::rebind`
                 // migrates it to the concrete root PID when `Update::Live` arrives.
-                let attaching_target = Target::Agent(boot_id, "/agent/root".into());
+                let attaching_target = Target::Agent(boot_id.clone(), "/agent/root".into());
                 self.desktop
                     .rebind(Target::RestoringSlot(slot_id), &attaching_target);
                 self.attach_managed_with_options(host, false, false, is_focused);
+                // Seed continuity on the attaching instance until the first live
+                // `/agent/history/catalog` snapshot arrives so an immediate Quit
+                // never loses the known `rollout_id` or `grant_ids`.
+                self.instances.update(|list| {
+                    if let Some(inst) = list.iter_mut().find(|i| i.key() == boot_id)
+                        && inst.snap.history.is_none()
+                    {
+                        inst.snap.history = Some(crate::session_snapshot::HistoryContinuity {
+                            current_rollout_id: Some(seed_rollout_id),
+                            ephemeral: false,
+                            grant_ids: seed_grants,
+                        });
+                    }
+                });
                 if !draft_text.is_empty() {
                     self.restore_draft(attaching_target.clone(), draft_text, vec![]);
                 }
