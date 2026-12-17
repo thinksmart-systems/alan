@@ -86,7 +86,9 @@ separately. Keep a single desktop and no permanent mode choice.
    — delivered on 2026-12-17. Verified signed installation, upgrade, first
    task and project consent without relying on an external agent. The live
    run reused an existing connection. Fresh OAuth remains unverified.
-2. Verify direct commands, waiting and result evidence on existing interfaces.
+2. [Direct commands and turn evidence](../../openspec/changes/archive/2026-12-17-verify-mcp-turn-evidence/verification.md)
+   — delivered on 2026-12-17. Verified scoped project grants, command exits,
+   paged output and queued results after timeout on the existing MCP tools.
 3. `scope-agent-delegation-and-handoff` — prove revocation and queue behavior
    before exposing guidance, takeover and hand-back in the native desktop.
 4. `connect-external-agents` — verify Codex and Antigravity separately from
