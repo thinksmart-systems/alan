@@ -252,6 +252,9 @@ pub(super) async fn run_bare_in_foreground_instance(
                     ));
                     config.update_notice =
                         cli::update::prepare_passive_tui_update_notice(&store, ephemeral);
+                    config.morning_brief =
+                        cli::memory::prepare_startup_morning_brief(&store, ephemeral)
+                            .unwrap_or_default();
                     config.login_control = Some(login::build_login_control_handler(paths.clone()));
                     config.issue_control = Some(issue_submit::build_issue_control_handler());
                     config.auto_setup_on_unconfigured =

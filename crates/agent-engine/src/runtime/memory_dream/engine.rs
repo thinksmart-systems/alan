@@ -2,7 +2,7 @@
 //! validation, bounded batch selection, and opportunistic deferred job builder.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
@@ -523,7 +523,6 @@ fn ensure_not_cancelled(cancel: &CancellationToken) -> Result<()> {
 
 const MAX_EXISTING_CONTEXT_CHARS: usize = 24_000;
 const REVISIONS_DIR: &str = ".revisions";
-const DREAM_LOCK_FILENAME: &str = ".dream.lock";
 
 #[derive(Debug, Clone)]
 struct PendingInboxItem {
@@ -643,7 +642,7 @@ fn commit_dream_transaction(
     highlights: Vec<String>,
     conflicts: Vec<DreamBriefConflict>,
 ) -> Result<(Vec<String>, Vec<String>, usize)> {
-    let _dream_lock = acquire_dream_commit_lock(memory_dir)?;
+    let _dream_lock = super::acquire_dream_store_lock(memory_dir, false)?;
 
     // Optimistic concurrency check: abort cleanly if `.dream-state.json` or any
     // target file was modified or created concurrently since snapshot time.
@@ -818,28 +817,6 @@ fn collect_pending_inbox_items(memory_dir: &Path) -> Vec<PendingInboxItem> {
         }
     }
     pending
-}
-
-fn acquire_dream_commit_lock(memory_dir: &Path) -> Result<File> {
-    let lock_path = memory_dir.join(DREAM_LOCK_FILENAME);
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| format!("open dream lock {}", lock_path.display()))?;
-    #[cfg(unix)]
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => {
-            bail!("another dreaming commit is already in progress")
-        }
-        Err(fs::TryLockError::Error(err)) => {
-            return Err(err).with_context(|| format!("lock {}", lock_path.display()));
-        }
-    }
-    Ok(file)
 }
 
 fn ensure_no_symlink_target(memory_dir: &Path, target_path: &Path) -> Result<()> {

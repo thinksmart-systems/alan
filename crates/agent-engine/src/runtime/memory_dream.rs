@@ -7,11 +7,11 @@
 //! preserving `TOOL CALL` and `TOOL RESULT` ground truth.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -400,10 +400,49 @@ pub fn evaluate_morning_brief_for_local_now(
     Ok(state.pending_brief)
 }
 
+/// Store-local lock file serializing `.dream-state.json` mutations (dream commits & brief dismissals).
+pub(crate) const DREAM_LOCK_FILENAME: &str = ".dream.lock";
+
+/// Acquire the store-local `.dream.lock` file lock.
+///
+/// When `blocking` is `false`, returns an error immediately if another writer holds the lock.
+/// When `blocking` is `true`, waits until the current lock holder releases it.
+pub(crate) fn acquire_dream_store_lock(memory_dir: &Path, blocking: bool) -> Result<File> {
+    fs::create_dir_all(memory_dir)
+        .with_context(|| format!("create memory directory {}", memory_dir.display()))?;
+    let lock_path = memory_dir.join(DREAM_LOCK_FILENAME);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open dream lock {}", lock_path.display()))?;
+    #[cfg(unix)]
+    if blocking {
+        file.lock()
+            .with_context(|| format!("lock {}", lock_path.display()))?;
+    } else {
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("another dreaming commit is already in progress")
+            }
+            Err(fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("lock {}", lock_path.display()));
+            }
+        }
+    }
+    Ok(file)
+}
+
 /// Mark today's daily morning brief as presented or dismissed in `.dream-state.json`.
 ///
+/// Serializes against concurrent dream commits via the store-local `.dream.lock` so neither
+/// committed rollout watermarks nor brief acknowledgments can be clobbered.
 /// Returns `Ok(true)` if a pending brief was cleared, or `Ok(false)` if none was pending.
 pub fn dismiss_morning_brief_for_local_today(memory_dir: &Path) -> Result<bool> {
+    let _dream_lock = acquire_dream_store_lock(memory_dir, true)?;
     let mut state = load_dream_state(memory_dir)?;
     let had_pending = state
         .pending_brief

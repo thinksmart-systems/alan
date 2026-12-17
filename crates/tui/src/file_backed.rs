@@ -204,6 +204,7 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
     app.issue_available = config.issue_control.is_some();
     app.connection_configured = config.connection_configured;
     app.update_notice = config.update_notice.clone();
+    app.morning_brief = config.morning_brief.clone();
     app.release_channel = config.release_channel.clone();
     app.ephemeral = config.ephemeral;
     app.no_resume_update = config.no_resume_update;

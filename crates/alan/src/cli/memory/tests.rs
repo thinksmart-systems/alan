@@ -317,3 +317,43 @@ async fn brief_and_dream_dry_run_cli_surface_work_hermetically() {
     assert!(dream_report.dry_run);
     assert_eq!(dream_report.unconsolidated_rollouts, 0);
 }
+
+#[test]
+fn startup_morning_brief_presents_once_per_day_and_respects_ephemeral_and_off() {
+    use alan_agent_engine::{DreamBriefConflict, DreamState, save_dream_state_atomic};
+
+    let tmp = TempDir::new().unwrap();
+    let stores = tmp.path().join("memory-stores");
+    let default_store = stores.join("default");
+    std::fs::create_dir_all(&default_store).unwrap();
+
+    let mut state = DreamState::default();
+    state.record_committed_dream(
+        chrono::Utc::now(),
+        &["r-start-1".to_string()],
+        vec!["MEMORY.md:rev-0001".to_string()],
+        vec!["Captured deploy verification note".to_string()],
+        vec![DreamBriefConflict {
+            target_path: "topics/deploy.md".to_string(),
+            summary: "Two staging URLs mentioned".to_string(),
+        }],
+    );
+    save_dream_state_atomic(&default_store, &state).unwrap();
+
+    // Ephemeral and `"off"` stay silent without consuming the brief.
+    assert!(prepare_startup_morning_brief_in(&stores, "00:00", true).is_none());
+    assert!(prepare_startup_morning_brief_in(&stores, "off", false).is_none());
+
+    // First non-ephemeral startup on/after brief_time surfaces bullets + conflicts and marks today presented.
+    let lines = prepare_startup_morning_brief_in(&stores, "00:00", false).expect("due brief");
+    assert!(lines[0].contains("Morning Brief"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Captured deploy verification note"))
+    );
+    assert!(lines.iter().any(|l| l.contains("CONFLICT:")));
+
+    // Subsequent startup on the same local day stays silent.
+    assert!(prepare_startup_morning_brief_in(&stores, "00:00", false).is_none());
+}

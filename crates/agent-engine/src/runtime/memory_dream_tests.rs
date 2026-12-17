@@ -940,3 +940,39 @@ fn recall_preserves_wiki_slug_links_and_brief_time_validates() {
             .is_none()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn dismiss_morning_brief_serializes_with_dream_lock() {
+    let temp = TempDir::new().expect("tempdir");
+    let mem_dir = temp.path().to_path_buf();
+    let lock = acquire_dream_store_lock(&mem_dir, false).expect("acquire lock");
+
+    let worker_dir = mem_dir.clone();
+    let handle = std::thread::spawn(move || dismiss_morning_brief_for_local_today(&worker_dir));
+
+    // Commit a dream while holding `.dream.lock` before releasing it.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let mut committed = DreamState::default();
+    committed.record_committed_dream(
+        Utc::now(),
+        &["r-concurrent".to_string()],
+        vec!["MEMORY.md:rev-0002".to_string()],
+        vec!["Concurrent dream highlight".to_string()],
+        Vec::new(),
+    );
+    save_dream_state_atomic(&mem_dir, &committed).expect("save committed state");
+    drop(lock);
+
+    let had_pending = handle.join().expect("thread join").expect("dismiss");
+    assert!(had_pending);
+    let final_state = load_dream_state(&mem_dir).expect("reload dream state");
+    assert!(
+        final_state
+            .processed_rollout_ids
+            .contains(&"r-concurrent".to_string()),
+        "dismissal must not clobber concurrently committed rollout watermarks"
+    );
+    assert!(final_state.pending_brief.is_none());
+    assert!(final_state.last_brief_local_date.is_some());
+}

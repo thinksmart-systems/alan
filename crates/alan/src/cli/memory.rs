@@ -12,10 +12,11 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use alan_agent_engine::{
-    DEFAULT_DREAM_BRIEF_TIME, DomainRecallScope, DreamBudget, MemoryDomain, MemorySearchHit,
-    PendingMorningBrief, discover_unconsolidated_rollouts, dismiss_morning_brief_for_local_today,
-    evaluate_morning_brief_for_local_now, list_existing_memory_domains, load_dream_state,
-    redact_secret_tokens, resolve_domain_store_dir, search_memory_domains, validate_brief_time,
+    Config, DEFAULT_DREAM_BRIEF_TIME, DomainRecallScope, DreamBudget, MemoryDomain,
+    MemorySearchHit, PendingMorningBrief, discover_unconsolidated_rollouts,
+    dismiss_morning_brief_for_local_today, evaluate_morning_brief_for_local_now,
+    list_existing_memory_domains, load_dream_state, redact_secret_tokens, resolve_domain_store_dir,
+    search_memory_domains, validate_brief_time,
 };
 use alan_os_host::SystemStorePaths;
 use anyhow::{Context, Result, bail, ensure};
@@ -679,6 +680,61 @@ fn run_revert(
     ))
 }
 
+fn resolve_configured_brief_time() -> String {
+    Config::load()
+        .ok()
+        .map(|cfg| cfg.memory.brief_time)
+        .unwrap_or_else(|| DEFAULT_DREAM_BRIEF_TIME.to_string())
+}
+
+/// Evaluate and consume any due daily Morning Brief for interactive TUI startup.
+///
+/// Honors `memory.brief_time` from the loaded Alan configuration, stays completely silent on
+/// `--ephemeral` runs or when nothing substantive changed, and marks today's local date as
+/// presented so subsequent sessions on the same day do not repeat the brief.
+pub fn prepare_startup_morning_brief(
+    store: &SystemStorePaths,
+    ephemeral: bool,
+) -> Option<Vec<String>> {
+    if ephemeral {
+        return None;
+    }
+    let stores_root = store.memory_stores().ok()?;
+    let brief_time = resolve_configured_brief_time();
+    prepare_startup_morning_brief_in(&stores_root, &brief_time, ephemeral)
+}
+
+fn prepare_startup_morning_brief_in(
+    stores_root: &Path,
+    brief_time: &str,
+    ephemeral: bool,
+) -> Option<Vec<String>> {
+    if ephemeral {
+        return None;
+    }
+    let domain_dir = resolve_domain_store_dir(stores_root, &MemoryDomain::Default).ok()?;
+    if !domain_dir.exists() || ensure_domain_dir_is_real(&domain_dir).is_err() {
+        return None;
+    }
+    let brief = evaluate_morning_brief_for_local_now(&domain_dir, brief_time).ok()??;
+    let _ = dismiss_morning_brief_for_local_today(&domain_dir);
+
+    let mut lines = vec![format!(
+        "Morning Brief · updated from {} recent session(s)",
+        brief.rollouts_consolidated
+    )];
+    for item in brief.highlights.iter().take(5) {
+        lines.push(format!("· {item}"));
+    }
+    for conflict in &brief.conflicts {
+        lines.push(format!(
+            "! CONFLICT: {} ({})",
+            conflict.summary, conflict.target_path
+        ));
+    }
+    Some(lines)
+}
+
 fn run_brief(
     stores_root: &Path,
     domain_arg: Option<&str>,
@@ -688,7 +744,8 @@ fn run_brief(
 ) -> Result<String> {
     let domain = parse_single_domain(domain_arg)?;
     let domain_dir = resolve_domain_store_dir(stores_root, &domain)?;
-    let brief_time = validate_brief_time(brief_time_arg.unwrap_or(DEFAULT_DREAM_BRIEF_TIME))?;
+    let configured = resolve_configured_brief_time();
+    let brief_time = validate_brief_time(brief_time_arg.unwrap_or(&configured))?;
 
     if !domain_dir.exists() {
         let report = MemoryBriefReport {

@@ -59,12 +59,20 @@ pub(in crate::file_backed) fn from_app(app: &FileBackedApp) -> WelcomeBanner {
         .map(super::model::safe)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let morning_brief = app
+        .morning_brief
+        .iter()
+        .map(|line| super::model::safe(line))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     WelcomeBanner {
         project,
         model,
         sandbox,
         trust_posture,
         update_notice,
+        morning_brief,
     }
 }
 
@@ -215,6 +223,28 @@ pub(crate) fn render_banner_lines(
         }
     }
 
+    if !banner.morning_brief.is_empty() {
+        let indent = if width >= 64 { "  " } else { "" };
+        for (idx, item) in banner.morning_brief.iter().enumerate() {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let text = clamp_width(&format!("{indent}{trimmed}"), width);
+            if text.is_empty() {
+                continue;
+            }
+            let style = if idx == 0 {
+                theme.accent_bold()
+            } else if trimmed.contains("CONFLICT:") {
+                theme.wait_style()
+            } else {
+                theme.muted_style()
+            };
+            lines.push(Line::styled(text, style));
+        }
+    }
+
     lines
 }
 
@@ -290,5 +320,26 @@ mod tests {
         assert_eq!(narrow_lines.len(), 3);
         assert!(narrow_lines[2].to_string().width() <= 48);
         assert!(narrow_lines[2].to_string().contains("Update available:"));
+    }
+
+    #[test]
+    fn welcome_banner_renders_morning_brief_only_when_present() {
+        let mut app = FileBackedApp::new("/agent/root".into());
+        app.effective_model = Some("gpt-5.4".into());
+        app.morning_brief = vec![
+            "Morning Brief · updated from 3 recent session(s)\x1b".into(),
+            "· Updated release checklist".into(),
+            "! CONFLICT: Conflicting rollout path (topics/release.md)".into(),
+        ];
+
+        let banner = from_app(&app);
+        assert_eq!(banner.morning_brief.len(), 3);
+        assert!(!banner.morning_brief[0].contains('\x1b'));
+
+        let lines = render_banner_lines(&banner, 80, Theme::midnight());
+        assert_eq!(lines.len(), 7);
+        assert!(lines[4].to_string().contains("Morning Brief"));
+        assert!(lines[5].to_string().contains("Updated release checklist"));
+        assert!(lines[6].to_string().contains("CONFLICT:"));
     }
 }

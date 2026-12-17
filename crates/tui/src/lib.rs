@@ -81,6 +81,8 @@ pub struct FileBackedRunConfig {
     pub connection_configured: Option<bool>,
     /// Optional passive update notice shown in the initial welcome header.
     pub update_notice: Option<String>,
+    /// Optional once-per-local-day memory morning brief lines shown in the initial welcome header.
+    pub morning_brief: Vec<String>,
     /// Effective persisted or binary release channel (`"stable"` or `"beta"`).
     pub release_channel: Option<String>,
     /// Host-local workstream ledger and focus control handler (`/streams`, `/focus`, `/root`).
@@ -118,6 +120,7 @@ impl FileBackedRunConfig {
             initial_project_mount: None,
             connection_configured: None,
             update_notice: None,
+            morning_brief: Vec::new(),
             release_channel: None,
             workstream_control: None,
             initial_workstream_overview: None,
