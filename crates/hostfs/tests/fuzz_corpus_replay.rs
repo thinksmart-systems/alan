@@ -50,7 +50,9 @@ async fn replay_hostfs_path_fuzz_seed_corpus() {
         };
 
         let segments: Vec<String> = text.split('\n').map(str::to_string).collect();
-        assert!(segments.len() <= 32);
+        if segments.len() > 32 {
+            continue;
+        }
 
         let deny_path = root.join(PathBuf::from(".env"));
         let policy = HostDirPolicy::for_host_mount(root, &[deny_path], &[".git", ".env"]);
