@@ -335,7 +335,7 @@ pub fn render(store: Store) -> View {
         }));
 
     let preview_banner = when(move || selected_checkpoint.get().is_some(), {
-        let id_cp = rollback_confirm_id.clone();
+        let id_cp = rollback_confirm_id;
         move || {
             let id_cp = id_cp.clone();
             let preview = selected_checkpoint.get();

@@ -408,7 +408,7 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
         let mut handle =
             start_control_servers_for_paths(&paths, registry.clone(), tx).expect("servers bind");
 
-        let vp_path = paths.viewport_socket.clone();
+        let vp_path = paths.viewport_socket;
         let (sub_tx, sub_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let obs_thread = thread::spawn(move || {
             let mut stream = UnixStream::connect(&vp_path).unwrap();

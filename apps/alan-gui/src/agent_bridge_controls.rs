@@ -23,7 +23,10 @@ fn register_bridge_control(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "control registration takes explicit metadata"
+)]
 fn register_bool(
     registry: &AgentRegistry,
     id: &'static str,
@@ -63,7 +66,10 @@ fn register_bool(
     register_bridge_control(registry, section, desc);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "choice registration takes explicit metadata"
+)]
 fn register_choice(
     registry: &AgentRegistry,
     id: &'static str,

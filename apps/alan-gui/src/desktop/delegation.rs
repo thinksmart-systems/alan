@@ -235,7 +235,7 @@ pub(crate) fn render(store: Store) -> View {
             true,
         )));
         store.send(Intent::NewAgent {
-            key: root.boot_id.clone(),
+            key: root.boot_id,
             request,
         });
     };

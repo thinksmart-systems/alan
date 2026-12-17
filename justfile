@@ -25,10 +25,12 @@ check: quality test
 # Format code
 fmt:
     cargo fmt --all
+    cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all
 
 # Check formatting
 fmt-check:
     cargo fmt --all -- --check
+    cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all -- --check
 
 # Reject implicit Host-directory sources and ambient Host cwd in runtime metadata
 guard-host-source-boundaries:
@@ -55,6 +57,7 @@ lint: quality
 # Check dependency licenses, advisories, bans, and sources via cargo-deny
 deny:
     cargo deny check
+    cargo deny --manifest-path apps/alan-gui/Cargo.toml check
 
 # Run Quint formal specification typecheck and bounded invariant simulation
 formal-check:
@@ -84,6 +87,7 @@ unused-deps:
         exit 1
     fi
     cargo machete
+    cargo machete apps/alan-gui
 
 # Install the versioned git hooks (pre-commit and pre-push) for this checkout
 install-hooks:

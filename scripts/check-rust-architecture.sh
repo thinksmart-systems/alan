@@ -96,7 +96,38 @@ check_dependencies() {
     fi
 }
 
+check_alan_gui_dependencies() {
+    if [[ ! -f "$ROOT/apps/alan-gui/Cargo.toml" ]]; then
+        return
+    fi
+    local gui_actual
+    gui_actual="$(
+        cargo tree --manifest-path "$ROOT/apps/alan-gui/Cargo.toml" \
+            --locked --all-features --depth 1 --edges normal --prefix none \
+            --no-dedupe \
+            --target all \
+            | awk 'NR > 1 && ($1 == "alan" || $1 ~ /^alan-/) { print $1 }' \
+            | sort -u \
+            | paste -sd ' ' -
+    )"
+    local gui_expected="alan-agent-protocol alan-ap alan-shell"
+    if [[ "$gui_actual" != "$gui_expected" ]]; then
+        printf 'error: alan-gui normal Alan dependencies\n  expected: %s\n  actual:   %s\n' \
+            "$gui_expected" "${gui_actual:-<none>}" >&2
+        failed=1
+    fi
+}
+
 cd "$ROOT"
+
+if [[ "${1:-}" == "--gui-only" ]]; then
+    check_alan_gui_dependencies
+    if [[ "$failed" -ne 0 ]]; then
+        exit 1
+    fi
+    printf 'Rust architecture dependency gate passed (alan-gui).\n'
+    exit 0
+fi
 
 validate_dependency_baseline "$BASELINE"
 
@@ -188,6 +219,8 @@ then
     printf 'error: alan-kernel source references a forbidden runtime or renderer concept\n' >&2
     failed=1
 fi
+
+check_alan_gui_dependencies
 
 if [[ "$failed" -ne 0 ]]; then
     exit 1

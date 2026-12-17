@@ -1,0 +1,38 @@
+# cargo-deny configuration for standalone apps/alan-gui companion
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+ignore = [
+    # Existing transitive unmaintained crates tracked for upstream migration;
+    # keep all security vulnerabilities and any newly introduced unmaintained deps denied.
+    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 transitive via syntect/nsh-base; no upstream replacement yet" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono shared with workspace; migration to jiff/time tracked separately" },
+]
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/realmorrisliu/nsh-ui-sdk.git"]

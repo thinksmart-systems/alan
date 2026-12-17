@@ -331,7 +331,6 @@ fn streaming_output_coalesces_and_does_not_wake_instances_subscribers() {
     let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(move || {
         let store = Store::new();
         let iw = iw.clone();
-        let lw = lw.clone();
         effect(move || {
             let _ = store.with_focused(|i| i.snap.messages.len());
             iw.set(iw.get() + 1);

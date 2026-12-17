@@ -264,10 +264,7 @@ mod tests {
         let child = json!({"stream_name":"review","root_pid":8,"child_pid":9,"child_run_id":"r","running":true,"role":"reviewer"});
         data["active"] = json!([child]);
         data["streams"][0]["state"] = json!("running");
-        assert_eq!(
-            choices(&data)[1].destination,
-            Destination::Fork(hash.clone())
-        );
+        assert_eq!(choices(&data)[1].destination, Destination::Fork(hash));
         assert_eq!(
             choices(&data)[0].destination,
             Destination::Focus {

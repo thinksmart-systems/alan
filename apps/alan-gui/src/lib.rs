@@ -1287,8 +1287,6 @@ fn yield_bar(store: Store) -> View {
                         .text_color(ink::wait),
                 )
                 .child(when(move || store.attention().len() > 1, {
-                    let prev_btn = prev_btn.clone();
-                    let next_btn = next_btn.clone();
                     move || {
                         row()
                             .gap(px(2.0))
