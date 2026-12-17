@@ -48,6 +48,8 @@ pub enum EmbedEvent {
     },
     /// A tool execution action started under `actions/<id>`.
     ToolStarted {
+        action_path: String,
+        submission_id: Option<String>,
         call_id: String,
         name: String,
         title: String,
@@ -56,10 +58,15 @@ pub enum EmbedEvent {
     ToolProgress { call_id: String, preview: String },
     /// Terminal state for a tool action (`completed`, `failed`, `rejected`, etc.).
     ToolFinished {
+        submission_id: Option<String>,
         call_id: String,
         name: String,
         status: String,
         preview: Option<String>,
+        action_path: String,
+        preview_truncated: Option<bool>,
+        exit_code: Option<i64>,
+        presentation_truncated: Option<bool>,
     },
     /// A pending yield request under `requests/<request_id>` with decoded metadata.
     PendingRequest {
@@ -674,6 +681,10 @@ impl EmbedEventStream {
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
 
+        let submission_id = result_json
+            .as_ref()
+            .and_then(|r| r["submission_id"].as_str())
+            .map(str::to_owned);
         let track = self.actions_state.entry(action_id.to_string()).or_default();
         if track.name.is_empty() && !name.is_empty() {
             track.name = name;
@@ -699,6 +710,8 @@ impl EmbedEventStream {
                 track.last_preview = Some(preview_val.clone());
             }
             self.queued.push_back(EmbedEvent::ToolStarted {
+                submission_id: submission_id.clone(),
+                action_path: format!("{}/actions/{action_id}", self.agent_path),
                 call_id: track.call_id.clone(),
                 name: track.name.clone(),
                 title: track.title.clone(),
@@ -728,11 +741,21 @@ impl EmbedEventStream {
 
         if is_terminal && !track.finished_emitted {
             track.finished_emitted = true;
+            let result = result_json.as_ref();
+            // A refused launch may have a wrapper failure but no process exit.
+            let command = result
+                .and_then(|r| r.get("presentation"))
+                .filter(|p| p["form"] == "command");
             self.queued.push_back(EmbedEvent::ToolFinished {
+                submission_id,
                 call_id: track.call_id.clone(),
                 name: track.name.clone(),
                 status,
                 preview,
+                action_path: format!("{}/actions/{action_id}", self.agent_path),
+                preview_truncated: result.and_then(|r| r["preview_truncated"].as_bool()),
+                exit_code: command.and_then(|p| p["exit_code"].as_i64()),
+                presentation_truncated: command.and_then(|p| p["truncated"].as_bool()),
             });
         }
     }

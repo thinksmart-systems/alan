@@ -326,6 +326,7 @@ pub(crate) fn embed_event_to_rpc_events(
             call_id,
             name,
             title,
+            ..
         } => RpcEvent::ToolStart {
             call_id,
             name,
@@ -339,6 +340,7 @@ pub(crate) fn embed_event_to_rpc_events(
             name,
             status,
             preview,
+            ..
         } => RpcEvent::ToolEnd {
             call_id,
             name,

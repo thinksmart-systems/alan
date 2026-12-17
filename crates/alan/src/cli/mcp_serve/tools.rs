@@ -48,7 +48,8 @@ pub(crate) async fn dispatch_tool_call(
     match outcome {
         Ok(payload) => {
             let is_error = name == "alan_wait"
-                && (payload.get("turn_status").and_then(Value::as_str) == Some("failed")
+                && (payload["command_failed"] == true
+                    || payload["turn_status"] == "failed"
                     || (payload.get("error").is_some()
                         && payload.get("turn_status").and_then(Value::as_str)
                             != Some("completed")));
@@ -320,7 +321,11 @@ async fn tool_wait(
     let collector = inst.ensure_collector(&target).await?;
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(args.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS));
-    let mut acc = WaitAccumulator::default();
+    let mut acc = collector
+        .wait
+        .try_lock()
+        .context("another wait is active for this target")?;
+    acc.stop_reason = None;
     loop {
         if *cancel_rx.borrow() {
             acc.stop_reason = Some("cancelled");
@@ -372,19 +377,41 @@ async fn tool_wait(
             }
         }
     }
+    // Action events can arrive ahead of the preceding turn's completion.
+    // Leave later command calls with this target's cursor for the next wait.
+    let mut next = WaitAccumulator::default();
+    if acc.submission_id.is_some() && acc.stop_reason == Some("turn_finished") {
+        let buffer = collector.buffer.lock().expect("event buffer poisoned");
+        next.actions.extend(acc.actions.extract_if(.., |_, action| {
+            let owner = action["submission_id"]
+                .as_str()
+                .or_else(|| action["call_id"].as_str());
+            owner.is_some_and(|id| buffer.pending_submissions.iter().any(|p| p == id))
+        }));
+    }
     let mut out = json!({
         "status": acc.stop_reason.unwrap_or("timeout"),
         "answer": acc.answer,
-        "actions": acc.actions.into_values().collect::<Vec<_>>(),
-        "pending_yields": acc.pending_yields.into_values().collect::<Vec<_>>(),
+        "actions": acc.actions.values().collect::<Vec<_>>(),
+        "pending_yields": acc.pending_yields.values().collect::<Vec<_>>(),
         "usage": acc.usage,
         "attach_cmd": inst.attach_cmd(),
     });
     if let Some(turn_status) = acc.turn_status {
         out["turn_status"] = serde_json::to_value(turn_status)?;
     }
-    if let Some(error) = acc.error {
-        out["error"] = Value::String(error);
+    if let Some(id) = &acc.submission_id {
+        out["submission_id"] = json!(id);
+        // Explicit commands use their submission ID as the Action call ID.
+        if let Some(action) = acc.actions.values().find(|a| a["call_id"] == id.as_str()) {
+            out["command_failed"] = json!(action["status"] != "completed");
+        }
+    }
+    if let Some(error) = &acc.error {
+        out["error"] = json!(error);
+    }
+    if !matches!(acc.stop_reason, Some("timeout" | "cancelled")) {
+        *acc = next;
     }
     Ok(out)
 }

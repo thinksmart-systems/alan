@@ -95,7 +95,7 @@ for user input.
 1. **`alan mcp-serve`**:
    Pure-Rust JSON-RPC 2.0 stdio MCP server (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `resources/list`, `resources/read`) compiled with existing workspace dependencies over `AlanOsHost` / `RootAgentClient` / `EmbedEventStream` (plus `--attach` support for an existing live instance).
    - **7 coarse-grained tools**: `alan_start`, `alan_submit`, `alan_wait`, `alan_respond_yield`, `alan_control`, `alan_inspect`, `alan_stop`.
-   - **Read-only `alan://` resources**: the selected target’s activity, plan and Tape, plus `alan://<instance_id>/proc`. Use `alan_inspect` for scoped directory and file reads.
+   - **Read-only `alan://` resources**: the selected target’s namespace, activity, plan and Tape, plus `alan://<instance_id>/proc`. Use `alan_inspect` for scoped directory and file reads.
 2. **External orchestrator skill (`.agents/skills/alan-external-control/SKILL.md`)**:
    Documents when and how external orchestrators (such as Antigravity) delegate tasks to Alan—highlighting OS sandboxing + `--grant` + `--smart`, Tier-3 CoW isolation, `response_schema`, `memfs` continuity, HITE `alan attach` handoff, `alan mcp-serve`, `alan rpc` / `scripts/external-control/alan_rpc_client.py`, and `alan host serve --reify-ro` + `alan ns`.
 

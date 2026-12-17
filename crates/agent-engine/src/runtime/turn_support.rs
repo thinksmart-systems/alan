@@ -240,6 +240,10 @@ pub(super) fn normalize_tool_calls(
 }
 
 pub(super) fn tool_result_preview(value: &serde_json::Value) -> Option<String> {
+    bounded_result_preview(value).map(|(preview, _)| preview)
+}
+
+pub(super) fn bounded_result_preview(value: &serde_json::Value) -> Option<(String, bool)> {
     const MAX_PREVIEW_CHARS: usize = 160;
 
     let mut preview = match value {
@@ -265,12 +269,13 @@ pub(super) fn tool_result_preview(value: &serde_json::Value) -> Option<String> {
         return None;
     }
 
-    if preview.chars().count() > MAX_PREVIEW_CHARS {
+    let truncated = preview.chars().nth(MAX_PREVIEW_CHARS).is_some();
+    if truncated {
         preview = preview.chars().take(MAX_PREVIEW_CHARS).collect::<String>();
         preview.push_str("...");
     }
 
-    Some(preview)
+    Some((preview, truncated))
 }
 
 pub(super) fn split_text_for_typing(text: &str) -> Vec<String> {
