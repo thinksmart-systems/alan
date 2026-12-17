@@ -51,7 +51,6 @@ use std::collections::VecDeque;
 use alan_agent_protocol::{Event, Op, Submission};
 use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
 
 use crate::{
     agent_machine::{AgentMachine, DeferredRuntimeAction, NormalizedToolCall, TurnActivityState},
@@ -956,44 +955,8 @@ pub(super) async fn run_deferred_runtime_action_with_cancel(
     action: DeferredRuntimeAction,
     cancel: &CancellationToken,
 ) -> DeferredRuntimeActionExit {
-    match action {
-        DeferredRuntimeAction::TurnMemoryPromotion(job) => {
-            if let Some(budget) = &job.budget
-                && let Err(error) = budget.resume().await
-            {
-                warn!(%error, "Deferred memory job's original task budget is closed");
-                return DeferredRuntimeActionExit::Completed;
-            }
-            let generation = state
-                .environment
-                .generation()
-                .with_task_budget(job.budget.clone());
-            let result =
-                super::memory_promotion::run_turn_memory_promotion_job_for_runtime_with_cancel(
-                    &generation,
-                    &job,
-                    cancel,
-                )
-                .await;
-            if let Some(budget) = &job.budget
-                && let Err(error) = budget.settle(!cancel.is_cancelled()).await
-            {
-                warn!(%error, "Failed to settle deferred memory task budget");
-            }
-            match result {
-                Ok(()) => DeferredRuntimeActionExit::Completed,
-                Err(_) if cancel.is_cancelled() => DeferredRuntimeActionExit::Cancelled,
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        context = job.warning_context,
-                        "Failed to capture confirmed turn memory"
-                    );
-                    DeferredRuntimeActionExit::Completed
-                }
-            }
-        }
-    }
+    let generation = state.environment.generation();
+    super::turn_memory::run_deferred_runtime_action_with_cancel(generation, action, cancel).await
 }
 
 #[cfg(test)]

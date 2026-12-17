@@ -1,0 +1,643 @@
+//! Offline memory dreaming foundation: deterministic rollout export and durable
+//! `.dream-state.json` watermark + morning brief state.
+//!
+//! Rollout export reads finished `.jsonl` rollouts (skipping live writer-locked
+//! files), strips non-factual runtime noise and thinking blocks, scrubs secrets
+//! via [`crate::redact_secret_tokens`], and renders a compact labeled transcript
+//! preserving `TOOL CALL` and `TOOL RESULT` ground truth.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+
+use crate::redact_secret_tokens;
+use crate::rollout::{
+    MessageRecord, RolloutItem, RolloutMessageRole, RolloutRecorder, ToolCallRecord,
+};
+
+mod engine;
+pub(super) use engine::run_deferred_dream_action;
+pub use engine::{MEMORY_INDEX_FILENAME, run_memory_dream_with_client, validate_organize_plan};
+pub(crate) use engine::{MemoryDreamJob, build_opportunistic_memory_dream_job};
+
+/// Built-in safety budget for one opportunistic or on-demand dreaming pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DreamBudget {
+    /// Maximum finished rollouts processed in one pass.
+    pub max_rollouts_per_pass: usize,
+    /// Maximum aggregate input characters across rollouts and inbox items.
+    pub max_total_input_chars: usize,
+    /// Maximum total LLM calls (Analyze + Organize) allowed in one pass.
+    pub max_llm_calls: usize,
+}
+
+impl Default for DreamBudget {
+    fn default() -> Self {
+        Self {
+            max_rollouts_per_pass: 5,
+            max_total_input_chars: 120_000,
+            max_llm_calls: 8,
+        }
+    }
+}
+
+/// Structured output emitted by one read-only Analyze worker.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamAnalysisPatch {
+    #[serde(default)]
+    pub facts: Vec<DreamAnalyzedFact>,
+    #[serde(default)]
+    pub conflicts: Vec<DreamAnalyzedConflict>,
+    #[serde(default)]
+    pub inbox_dispositions: Vec<DreamInboxDisposition>,
+}
+
+/// One candidate durable fact extracted during Analyze.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamAnalyzedFact {
+    #[serde(default)]
+    pub topic_slug: String,
+    #[serde(default)]
+    pub statement: String,
+    #[serde(default)]
+    pub evidence_rollout: String,
+    #[serde(default)]
+    pub supersedes: Option<String>,
+}
+
+/// One unresolved contradiction identified during Analyze.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamAnalyzedConflict {
+    #[serde(default)]
+    pub target_path: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub existing_claim: String,
+    #[serde(default)]
+    pub observed_claim: String,
+    #[serde(default)]
+    pub evidence_rollout: String,
+}
+
+/// Disposition for one staged `inbox/` candidate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamInboxDisposition {
+    #[serde(default)]
+    pub inbox_path: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Structured output emitted by the single-writer Organize pass.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamOrganizePlan {
+    #[serde(default)]
+    pub files: Vec<DreamOrganizeFile>,
+    #[serde(default)]
+    pub highlights: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<DreamBriefConflict>,
+}
+
+/// One validated file update produced by Organize.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DreamOrganizeFile {
+    pub path: String,
+    pub content: String,
+}
+
+/// Outcome of one offline dreaming run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DreamRunOutcome {
+    pub rollouts_processed: usize,
+    pub inbox_processed: usize,
+    pub files_committed: Vec<String>,
+    pub revision_ids: Vec<String>,
+    pub budget_halted: bool,
+    pub skipped_no_work: bool,
+}
+
+/// Store-local hidden state file tracking dreaming watermarks and morning brief delivery.
+pub const DREAM_STATE_FILENAME: &str = ".dream-state.json";
+
+/// Default local morning brief time (`HH:MM`, 24-hour clock) in the user's local timezone.
+pub const DEFAULT_DREAM_BRIEF_TIME: &str = "09:00";
+
+/// Default minimum number of unconsolidated finished rollouts to trigger opportunistic dreaming.
+pub const DEFAULT_QUIET_ROLLOUT_THRESHOLD: usize = 3;
+
+/// Default elapsed hours since last dream before triggering with any new rollout or inbox item.
+pub const DEFAULT_QUIET_HOURS_THRESHOLD: i64 = 24;
+
+/// Rolling lookback window (in days) for discovering unconsolidated rollouts.
+pub(super) const DREAM_DEFAULT_LOOKBACK_DAYS: i64 = 14;
+
+const DREAM_STATE_SCHEMA_VERSION: u32 = 1;
+const MAX_TOOL_PAYLOAD_CHARS: usize = 4_000;
+const MAX_BRIEF_HIGHLIGHTS: usize = 5;
+
+/// One rendered finished rollout ready for read-only dreaming analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedRollout {
+    /// Stable rollout identifier from `AgentMachineMeta` (or filename fallback).
+    pub rollout_id: String,
+    /// AgentFS process path that produced the rollout, if recorded.
+    pub process_path: Option<String>,
+    /// RFC 3339 start timestamp from `AgentMachineMeta`, if recorded.
+    pub started_at: Option<String>,
+    /// Source rollout file path.
+    pub path: PathBuf,
+    /// Secret-scrubbed, noise-stripped labeled transcript text.
+    pub rendered_text: String,
+    /// Number of `ToolCall` records included in `rendered_text`.
+    pub tool_call_count: usize,
+}
+
+/// One unresolved conflict surfaced in the daily morning alignment brief.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DreamBriefConflict {
+    /// Short human-readable summary of the disagreement.
+    pub summary: String,
+    /// Relative memory path where the `CONFLICT:` marker is recorded.
+    pub target_path: String,
+}
+
+/// Pending highlights accumulated since the previous morning alignment brief.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMorningBrief {
+    /// Concise plain-language bullets of substantive memory updates/corrections.
+    #[serde(default)]
+    pub highlights: Vec<String>,
+    /// Unresolved conflicts needing optional user confirmation.
+    #[serde(default)]
+    pub conflicts: Vec<DreamBriefConflict>,
+    /// Number of rollouts consolidated into this pending brief.
+    #[serde(default)]
+    pub rollouts_consolidated: usize,
+    /// RFC 3339 UTC timestamp of the most recent update.
+    pub updated_at: String,
+}
+
+impl PendingMorningBrief {
+    /// Returns `true` when there is at least one highlight or conflict worth surfacing.
+    pub fn has_substantive_content(&self) -> bool {
+        !self.highlights.is_empty() || !self.conflicts.is_empty()
+    }
+}
+
+/// Durable per-Memory-Store dreaming watermark and daily morning brief state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DreamState {
+    /// Format version for forward-compatible migrations.
+    pub schema_version: u32,
+    /// RFC 3339 UTC timestamp of the last atomically committed dream pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dream_at: Option<String>,
+    /// Rollout IDs already consolidated into memory (retained across the lookback window).
+    #[serde(default)]
+    pub processed_rollout_ids: Vec<String>,
+    /// RFC 3339 UTC timestamp when each processed rollout ID was recorded, for window-based pruning.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub processed_rollout_recorded_at: BTreeMap<String, String>,
+    /// Revision IDs recorded by the most recent dream commit (for rollback).
+    #[serde(default)]
+    pub last_commit_revisions: Vec<String>,
+    /// Local calendar date (`YYYY-MM-DD`) on which a morning brief was last shown or suppressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_brief_local_date: Option<String>,
+    /// Accumulated brief payload waiting for the next local morning window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_brief: Option<PendingMorningBrief>,
+}
+
+impl Default for DreamState {
+    fn default() -> Self {
+        Self {
+            schema_version: DREAM_STATE_SCHEMA_VERSION,
+            last_dream_at: None,
+            processed_rollout_ids: Vec::new(),
+            processed_rollout_recorded_at: BTreeMap::new(),
+            last_commit_revisions: Vec::new(),
+            last_brief_local_date: None,
+            pending_brief: None,
+        }
+    }
+}
+
+impl DreamState {
+    /// Returns `true` when unconsolidated rollouts or pending inbox items cross the quiet threshold.
+    pub fn should_trigger_dream(
+        &self,
+        unconsolidated_rollouts: usize,
+        pending_inbox_count: usize,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if unconsolidated_rollouts >= DEFAULT_QUIET_ROLLOUT_THRESHOLD {
+            return true;
+        }
+        if unconsolidated_rollouts == 0 && pending_inbox_count == 0 {
+            return false;
+        }
+        match self
+            .last_dream_at
+            .as_deref()
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+        {
+            Some(last) => {
+                now.signed_duration_since(last) >= Duration::hours(DEFAULT_QUIET_HOURS_THRESHOLD)
+            }
+            None => false,
+        }
+    }
+
+    /// Record a successfully committed dream pass, advancing the watermark and merging brief data.
+    pub fn record_committed_dream(
+        &mut self,
+        now: DateTime<Utc>,
+        rollout_ids: &[String],
+        commit_revisions: Vec<String>,
+        new_highlights: Vec<String>,
+        new_conflicts: Vec<DreamBriefConflict>,
+    ) {
+        let now_rfc3339 = now.to_rfc3339();
+        self.last_dream_at = Some(now_rfc3339.clone());
+        for id in rollout_ids {
+            if !id.is_empty() {
+                if !self.processed_rollout_ids.contains(id) {
+                    self.processed_rollout_ids.push(id.clone());
+                }
+                self.processed_rollout_recorded_at
+                    .insert(id.clone(), now_rfc3339.clone());
+            }
+        }
+        // Prune only IDs whose recorded timestamp has aged safely past the discovery lookback window.
+        let prune_cutoff = now - Duration::days(DREAM_DEFAULT_LOOKBACK_DAYS + 1);
+        self.processed_rollout_recorded_at.retain(|_, recorded| {
+            DateTime::parse_from_rfc3339(recorded)
+                .map(|dt| dt.with_timezone(&Utc) >= prune_cutoff)
+                .unwrap_or(true)
+        });
+        let retained_times = &self.processed_rollout_recorded_at;
+        self.processed_rollout_ids
+            .retain(|id| retained_times.is_empty() || retained_times.contains_key(id));
+        self.last_commit_revisions = commit_revisions;
+
+        if !new_highlights.is_empty() || !new_conflicts.is_empty() {
+            let mut brief = self.pending_brief.take().unwrap_or_default();
+            for item in new_highlights {
+                let scrubbed = redact_secret_tokens(item.trim());
+                if !scrubbed.is_empty()
+                    && !brief.highlights.contains(&scrubbed)
+                    && brief.highlights.len() < MAX_BRIEF_HIGHLIGHTS
+                {
+                    brief.highlights.push(scrubbed);
+                }
+            }
+            for conflict in new_conflicts {
+                let scrubbed = DreamBriefConflict {
+                    summary: redact_secret_tokens(conflict.summary.trim()),
+                    target_path: conflict.target_path.trim().to_string(),
+                };
+                if !scrubbed.summary.is_empty() && !brief.conflicts.contains(&scrubbed) {
+                    brief.conflicts.push(scrubbed);
+                }
+            }
+            brief.rollouts_consolidated = brief
+                .rollouts_consolidated
+                .saturating_add(rollout_ids.len());
+            brief.updated_at = now.to_rfc3339();
+            if brief.has_substantive_content() {
+                self.pending_brief = Some(brief);
+            }
+        }
+    }
+
+    /// Returns `true` when a daily morning brief should be presented at `(local_date, local_hhmm)`.
+    pub fn brief_due_for_local_time(
+        &self,
+        local_date: &str,
+        local_hhmm: &str,
+        brief_time: &str,
+    ) -> bool {
+        let brief_time = brief_time.trim();
+        if brief_time.eq_ignore_ascii_case("off") || brief_time.is_empty() {
+            return false;
+        }
+        if self.last_brief_local_date.as_deref() == Some(local_date) {
+            return false;
+        }
+        if local_hhmm < brief_time {
+            return false;
+        }
+        self.pending_brief
+            .as_ref()
+            .is_some_and(PendingMorningBrief::has_substantive_content)
+    }
+
+    /// Mark the daily morning brief as presented or dismissed for `local_date`.
+    pub fn mark_brief_presented(&mut self, local_date: impl Into<String>) {
+        self.last_brief_local_date = Some(local_date.into());
+        self.pending_brief = None;
+    }
+}
+
+/// Resolve the `.dream-state.json` path inside a Memory Store directory.
+pub fn dream_state_path(memory_dir: &Path) -> PathBuf {
+    memory_dir.join(DREAM_STATE_FILENAME)
+}
+
+/// Load `.dream-state.json` from `memory_dir`, returning [`DreamState::default`] when absent.
+pub fn load_dream_state(memory_dir: &Path) -> Result<DreamState> {
+    let path = dream_state_path(memory_dir);
+    if !path.exists() {
+        return Ok(DreamState::default());
+    }
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("read dream state {}", path.display()))?;
+    let state: DreamState = serde_json::from_str(&raw)
+        .with_context(|| format!("parse dream state {}", path.display()))?;
+    Ok(state)
+}
+
+/// Atomically persist `.dream-state.json` using temp-file write + `sync_all` + rename.
+pub fn save_dream_state_atomic(memory_dir: &Path, state: &DreamState) -> Result<()> {
+    fs::create_dir_all(memory_dir)
+        .with_context(|| format!("create memory directory {}", memory_dir.display()))?;
+    let target = dream_state_path(memory_dir);
+    let mut bytes = serde_json::to_vec_pretty(state).context("serialize dream state")?;
+    bytes.push(b'\n');
+
+    let mut temp = NamedTempFile::new_in(memory_dir)
+        .with_context(|| format!("create temp dream state in {}", memory_dir.display()))?;
+    temp.write_all(&bytes)
+        .with_context(|| format!("write temp dream state for {}", target.display()))?;
+    temp.as_file()
+        .sync_all()
+        .with_context(|| format!("sync temp dream state for {}", target.display()))?;
+    temp.persist(&target)
+        .map_err(|err| err.error)
+        .with_context(|| format!("persist dream state to {}", target.display()))?;
+    Ok(())
+}
+
+/// Export one finished rollout `.jsonl` file into a compact, secret-scrubbed labeled transcript.
+///
+/// Returns `Ok(None)` when the rollout is currently writer-locked by an active Agent Process
+/// or contains no exportable user/assistant/tool records.
+pub async fn export_finished_rollout(path: &Path) -> Result<Option<ExportedRollout>> {
+    if is_rollout_writer_locked(path)? {
+        return Ok(None);
+    }
+    let items = RolloutRecorder::load_history(&path.to_path_buf()).await?;
+    Ok(render_rollout_items(path, &items))
+}
+
+/// Discover and export up to `max_rollouts` unconsolidated finished rollouts in `rollouts_dir`.
+///
+/// Skips live writer-locked rollouts, rollouts already listed in `state.processed_rollout_ids`,
+/// and rollouts older than `since` (when provided).
+pub async fn discover_unconsolidated_rollouts(
+    rollouts_dir: &Path,
+    state: &DreamState,
+    since: Option<DateTime<Utc>>,
+    max_rollouts: usize,
+) -> Result<Vec<ExportedRollout>> {
+    if max_rollouts == 0 || !rollouts_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let processed: HashSet<&str> = state
+        .processed_rollout_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut candidate_paths = Vec::new();
+    for entry in fs::read_dir(rollouts_dir)
+        .with_context(|| format!("read rollouts directory {}", rollouts_dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+            candidate_paths.push(path);
+        }
+    }
+    candidate_paths.sort();
+
+    let mut exported = Vec::new();
+    for path in candidate_paths {
+        if exported.len() >= max_rollouts {
+            break;
+        }
+        let Some(rollout) = export_finished_rollout(&path).await? else {
+            continue;
+        };
+        if processed.contains(rollout.rollout_id.as_str()) {
+            continue;
+        }
+        if let Some(cutoff) = since
+            && let Some(started_at) = rollout
+                .started_at
+                .as_deref()
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+            && started_at < cutoff
+        {
+            continue;
+        }
+        exported.push(rollout);
+    }
+
+    Ok(exported)
+}
+
+pub(super) fn is_rollout_writer_locked(path: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        let file = File::open(path)
+            .with_context(|| format!("open rollout {} for lock probe", path.display()))?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(err)) => {
+                Err(err).with_context(|| format!("probe rollout lock {}", path.display()))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
+
+fn render_rollout_items(path: &Path, items: &[RolloutItem]) -> Option<ExportedRollout> {
+    let mut rollout_id = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("unknown-rollout")
+        .to_string();
+    let mut process_path = None;
+    let mut started_at = None;
+    let mut model = None;
+
+    let mut blocks = Vec::new();
+    let mut tool_call_count = 0usize;
+
+    for item in items {
+        match item {
+            RolloutItem::AgentMachineMeta(meta) => {
+                if !meta.rollout_id.trim().is_empty() {
+                    rollout_id = meta.rollout_id.trim().to_string();
+                }
+                if !meta.process_path.trim().is_empty() {
+                    process_path = Some(meta.process_path.trim().to_string());
+                }
+                if !meta.started_at.trim().is_empty() {
+                    started_at = Some(meta.started_at.trim().to_string());
+                }
+                if !meta.model.trim().is_empty() {
+                    model = Some(meta.model.trim().to_string());
+                }
+            }
+            RolloutItem::Message(record) => {
+                if let Some(block) = render_message_block(record) {
+                    blocks.push(block);
+                }
+            }
+            RolloutItem::ToolCall(record) => {
+                tool_call_count += 1;
+                blocks.push(render_tool_call_block(record));
+            }
+            RolloutItem::TurnContext(_)
+            | RolloutItem::CompactionAttempt(_)
+            | RolloutItem::MemoryFlushAttempt(_)
+            | RolloutItem::Compacted(_)
+            | RolloutItem::Effect(_)
+            | RolloutItem::Checkpoint(_)
+            | RolloutItem::Event(_) => {}
+        }
+    }
+
+    if blocks.is_empty() {
+        return None;
+    }
+
+    let mut header = format!("SESSION {rollout_id}");
+    if let Some(proc_path) = &process_path {
+        header.push_str(&format!(" process={proc_path}"));
+    }
+    if let Some(ts) = &started_at {
+        header.push_str(&format!(" started_at={ts}"));
+    }
+    if let Some(model_name) = &model {
+        header.push_str(&format!(" model={model_name}"));
+    }
+
+    let mut rendered = redact_secret_tokens(&header);
+    rendered.push_str("\n\n");
+    rendered.push_str(&blocks.join("\n\n"));
+    rendered.push('\n');
+
+    Some(ExportedRollout {
+        rollout_id,
+        process_path,
+        started_at,
+        path: path.to_path_buf(),
+        rendered_text: rendered,
+        tool_call_count,
+    })
+}
+
+fn render_message_block(record: &MessageRecord) -> Option<String> {
+    let label = match record.role {
+        RolloutMessageRole::User => "USER:".to_string(),
+        RolloutMessageRole::Assistant => "AGENT:".to_string(),
+        RolloutMessageRole::Tool => {
+            let name = record.tool_name.as_deref().unwrap_or("tool");
+            format!("TOOL RESULT ({name}):")
+        }
+        RolloutMessageRole::System | RolloutMessageRole::Context | RolloutMessageRole::Other(_) => {
+            return None;
+        }
+    };
+
+    let raw_text = if let Some(msg) = &record.message {
+        msg.non_thinking_text_content()
+    } else {
+        record.content.clone().unwrap_or_default()
+    };
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let scrubbed = redact_secret_tokens(trimmed);
+    Some(format!("{label}\n{}", escape_reserved_lines(&scrubbed)))
+}
+
+fn render_tool_call_block(record: &ToolCallRecord) -> String {
+    let args_raw = serde_json::to_string(&record.arguments).unwrap_or_default();
+    let args = truncate_chars(&redact_secret_tokens(&args_raw), MAX_TOOL_PAYLOAD_CHARS);
+
+    let result_raw = record
+        .result_preview
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| serde_json::to_string(&record.result).unwrap_or_default());
+    let result = truncate_chars(&redact_secret_tokens(&result_raw), MAX_TOOL_PAYLOAD_CHARS);
+    let status = if record.success { "ok" } else { "error" };
+
+    format!(
+        "TOOL CALL {}:\n{}\n\nTOOL RESULT ({}) [{}]:\n{}",
+        record.name,
+        escape_reserved_lines(&args),
+        record.name,
+        status,
+        escape_reserved_lines(&result)
+    )
+}
+
+fn escape_reserved_lines(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if is_reserved_prefix(line) {
+                format!(" {line}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_reserved_prefix(line: &str) -> bool {
+    line.starts_with("SESSION ")
+        || line.starts_with("USER:")
+        || line.starts_with("AGENT:")
+        || line.starts_with("TOOL CALL ")
+        || line.starts_with("TOOL RESULT (")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("...[truncated]");
+    out
+}
+
+#[cfg(test)]
+#[path = "memory_dream_tests.rs"]
+mod tests;

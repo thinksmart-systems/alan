@@ -425,7 +425,10 @@ fn no_resume_update_flag_and_env_preserve_resume_pointer_and_personal_memory() {
     let recorded = server.requests.lock().unwrap();
     let turn_requests: Vec<&String> = recorded
         .iter()
-        .filter(|body| !body.contains("TURN-END MEMORY WRITE PLAN"))
+        .filter(|body| {
+            !body.contains("TURN-END MEMORY WRITE PLAN")
+                && !body.contains("offline memory consolidation")
+        })
         .collect();
     assert_eq!(
         turn_requests.len(),
