@@ -29,6 +29,7 @@ pub enum Control {
     Interrupt,
     ContinueQueue,
     DiscardQueue,
+    Delegation(&'static str, u64),
     Rollback { turns: usize, tape: u64 },
 }
 
@@ -801,24 +802,19 @@ async fn apply_control(
                 .is_some_and(|pid| pid.parse::<u64>().is_ok()),
         "Agent changed before control dispatch"
     );
-    let message = match operation {
-        Control::Interrupt => {
-            session.interrupt(target).await?;
-            "Stop requested"
-        }
-        Control::ContinueQueue => {
-            session.continue_queue(target).await?;
-            "Queue resume requested"
-        }
-        Control::DiscardQueue => {
-            session.discard_queue(target).await?;
-            "Queued input discarded"
+    let (command, message) = match operation {
+        Control::Interrupt => ("interrupt".into(), "Stop requested"),
+        Control::ContinueQueue => ("queue-v1 continue".into(), "Queue resume requested"),
+        Control::DiscardQueue => ("queue-v1 discard".into(), "Queue discard requested"),
+        Control::Delegation(verb, revision) => {
+            (format!("{verb} {revision}"), "Agent control updated")
         }
         Control::Rollback { turns, tape } => {
             session.rollback(target, turns, tape).await?;
-            "Rolled back in memory only"
+            return Ok("Rolled back in memory only".into());
         }
     };
+    session.control(target, &command).await?;
     Ok(message.into())
 }
 
@@ -1230,7 +1226,11 @@ mod tests {
             turns: 1,
             tape: crate::model::content_hash(&original),
         };
-        for operation in [Control::Interrupt, Control::ContinueQueue, rollback()] {
+        for operation in [
+            Control::Interrupt,
+            Control::Delegation("takeover", 1),
+            rollback(),
+        ] {
             assert!(
                 apply_control(&session, active, "first", "/agent/8", operation)
                     .await

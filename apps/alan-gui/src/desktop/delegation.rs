@@ -11,6 +11,117 @@ use nsh_core::{
     prelude::*,
 };
 
+pub(crate) fn parse_control(bytes: &[u8]) -> Option<(&'static str, u64)> {
+    let (status, rev) = std::str::from_utf8(bytes).ok()?.split_once(' ')?;
+    let action = match status {
+        "active" => "takeover",
+        "waiting" => "grant",
+        "held" => "handback",
+        _ => return None,
+    };
+    Some((action, rev.parse().ok()?))
+}
+
+pub(crate) fn control_item(store: Store) -> Option<crate::palette::Item> {
+    let i = store.visible_agent()?;
+    let (action, rev) = i.snap.delegation?;
+    let (label, hint) = match action {
+        "takeover" => ("Take over", "Finish the current turn and pause the queue"),
+        "handback" => ("Hand back", "Return control without resuming the queue"),
+        "grant" => (
+            "Allow control",
+            "Let the waiting connection operate this Agent",
+        ),
+        _ => return None,
+    };
+    Some(crate::palette::Item {
+        label: label.into(),
+        hint: hint.into(),
+        command: crate::palette::Command::Delegation(i.key().into(), i.agent_path(), action, rev),
+    })
+}
+
+pub(crate) fn guide_item(store: Store) -> Option<crate::palette::Item> {
+    let mut item = control_item(store)?;
+    if store.with_focused(|i| i.snap.activity) != Some(crate::model::Activity::Running)
+        || store
+            .draft
+            .with(|s| s.trim().is_empty() || s.starts_with(['!', '/']))
+    {
+        return None;
+    }
+    let crate::palette::Command::Delegation(key, path, _, revision) = item.command else {
+        return None;
+    };
+    item.command = crate::palette::Command::Guide(key, path, revision);
+    item.label = "Guide".into();
+    item.hint = "Send this draft to the current turn  ⌘↩".into();
+    Some(item)
+}
+
+pub(crate) fn apply(store: Store, command: &crate::palette::Command) {
+    if matches!(command, crate::palette::Command::Guide(..))
+        && guide_item(store).is_some_and(|item| &item.command == command)
+    {
+        store.submit(true);
+    } else if let crate::palette::Command::Delegation(key, agent, verb, revision) = command
+        && control_item(store).is_some_and(|item| &item.command == command)
+    {
+        store.send(Intent::Control {
+            key: key.clone(),
+            agent: agent.clone(),
+            operation: crate::worker::Control::Delegation(verb, *revision),
+        });
+    } else {
+        store
+            .toast
+            .set(Some(("Agent changed. Check control again.".into(), false)));
+    }
+}
+
+pub(super) fn control_button(store: Store, tag: bool) -> impl IntoElement {
+    each(
+        move || {
+            control_item(store)
+                .into_iter()
+                .chain(if tag { guide_item(store) } else { None })
+                .collect::<Vec<_>>()
+        },
+        |item: &crate::palette::Item| format!("{:?}", item.command),
+        move |item, _| {
+            let item = item.get();
+            button_sized(item.label, Tone::Quiet, BtnSize::Xs, move || {
+                crate::palette::run(store, &item.command)
+            })
+            .tooltip(super::hint(item.hint))
+        },
+    )
+}
+
+pub(crate) fn control_row(store: Store) -> impl IntoElement {
+    when(
+        move || control_item(store).is_some(),
+        move || {
+            row()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    small(
+                        move || match store.focused().and_then(|i| i.snap.delegation) {
+                            Some(("takeover", _)) => "External agent has control",
+                            Some(("handback", _)) => "You have control",
+                            _ => "External agent waiting",
+                        },
+                    )
+                    .text_color(ink::muted)
+                    .truncate(),
+                )
+                .child(view().flex_1())
+                .child(control_button(store, false))
+        },
+    )
+}
+
 fn current(store: Store) -> Option<(crate::work::ProjectRoot, String)> {
     let i = store.focused()?;
     if i.link != Link::Live || !i.snap_current() || i.snap.child_issue.is_some() {
@@ -246,6 +357,35 @@ fn panel(label: &'static str, form: View, close: impl Fn() + Copy + 'static) -> 
 #[cfg(test)]
 mod tests {
     use crate::work::ProjectRoot;
+    #[test]
+    fn stale_handoff_cannot_follow_focus_or_a_new_grant() {
+        use super::*;
+        use crate::agent_bridge::tests::mock_live_instance;
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            let mut a = mock_live_instance("a", "/agent/8", "/agent/8");
+            a.snap.delegation = parse_control(b"held 42");
+            let mut b = a.clone();
+            b.candidate.status.boot_id = "b".into();
+            store.instances.set(vec![a, b]);
+            store.open_agent("a".into(), "/agent/8".into(), false);
+            let old = control_item(store).unwrap();
+            assert_eq!(old.label, "Hand back");
+            store.open_agent("b".into(), "/agent/8".into(), false);
+            apply(store, &old.command);
+            assert!(store.toast.get().unwrap().0.contains("Agent changed"));
+            store.open_agent("a".into(), "/agent/8".into(), false);
+            store
+                .instances
+                .update(|list| list[0].snap.delegation = parse_control(b"waiting 43"));
+            assert_eq!(control_item(store).unwrap().label, "Allow control");
+            store.toast.set(None);
+            apply(store, &old.command);
+            assert!(store.toast.get().unwrap().0.contains("Agent changed"));
+            assert!(parse_control(b"none").is_none());
+        });
+    }
     #[test]
     fn a_slow_start_can_resolve_only_the_boot_that_opened_the_form() {
         use crate::agent_bridge::tests::mock_live_instance;

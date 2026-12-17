@@ -231,6 +231,11 @@ impl Session {
             work,
             census_complete: root_known && census_complete,
             queue,
+            delegation: sh
+                .cat(&format!("{agent}/machine/delegation"))
+                .await
+                .ok()
+                .and_then(|bytes| crate::desktop::delegation::parse_control(&bytes)),
             requests_complete,
             root_agent,
             agent: agent.to_string(),
@@ -735,18 +740,8 @@ impl Session {
             .await
     }
 
-    pub async fn interrupt(&self, agent: &str) -> Result<()> {
-        self.write(&format!("{agent}/machine/ctl"), b"interrupt")
-            .await
-    }
-
-    pub async fn continue_queue(&self, agent: &str) -> Result<()> {
-        self.write(&format!("{agent}/machine/ctl"), b"queue-v1 continue")
-            .await
-    }
-
-    pub async fn discard_queue(&self, agent: &str) -> Result<()> {
-        self.write(&format!("{agent}/machine/ctl"), b"queue-v1 discard")
+    pub async fn control(&self, agent: &str, command: &str) -> Result<()> {
+        self.write(&format!("{agent}/machine/ctl"), command.as_bytes())
             .await
     }
 
@@ -855,6 +850,7 @@ pub enum ChildIssue {
 /// Immutable view handed to the UI thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub delegation: Option<(&'static str, u64)>,
     pub project_root: Option<crate::work::ProjectRoot>,
     pub completed: Vec<crate::work::Completion>,
     pub work: Vec<crate::work::Choice>,

@@ -156,87 +156,39 @@ fn session_focus_publishes_adr_0066_fields_reactively() {
     });
 }
 
+// Exercise the SDK handlers' own stale-target guards independently of socket policy.
+fn dispatch_in_process(registry: &AgentRegistry, req: &IpcRequest) -> IpcResponse {
+    nsh_ui_sdk::dispatch_ipc_request(registry, req, Some(&fail_closed_confirm_policy()))
+}
+
 #[test]
-fn channel_a_enforces_two_phase_confirm_token_on_guarded_controls() {
+fn channel_a_cannot_spend_even_a_valid_sdk_confirmation_for_owner_actions() {
     with_core_bridge(|registry, store| {
-        assert!(!store.settings_open.get_untracked());
-        let confirmed = dispatch_confirmed_step(
+        let before = store.default_posture.get_untracked();
+        let mut step = json!({"ref":ids::SETTINGS_POSTURE,"action":"setValue","args":["trusted"]});
+        let challenge = dispatch_in_process(
             registry,
-            ids::SETTINGS_POSTURE,
-            "setValue",
-            vec![json!("smart")],
-        );
-        assert_eq!(confirmed["ok"], json!(true), "{confirmed}");
-        assert_eq!(store.default_posture.get_untracked(), Posture::Smart);
-
-        let challenge = dispatch_external_ipc_request(
-            registry,
-            &IpcRequest::new(
-                "req-1",
-                "act",
-                json!({
-                    "steps": [{
-                        "ref": ids::SETTINGS_POSTURE,
-                        "action": "setValue",
-                        "args": ["trusted"]
-                    }]
-                }),
-            ),
-        );
-        let result = challenge.result.unwrap();
-        assert_eq!(result["ok"], json!(false));
-        assert_eq!(
-            result["results"][0]["error"],
-            json!("confirmation-required")
-        );
-        let token = result["results"][0]["confirmToken"]
-            .as_str()
-            .expect("confirmToken minted")
-            .to_string();
-        assert_eq!(store.default_posture.get_untracked(), Posture::Smart);
-
-        let confirmed = dispatch_external_ipc_request(
-            registry,
-            &IpcRequest::new(
-                "req-2",
-                "act",
-                json!({
-                    "steps": [{
-                        "ref": ids::SETTINGS_POSTURE,
-                        "action": "setValue",
-                        "args": ["trusted"],
-                        "confirmToken": token
-                    }]
-                }),
-            ),
-        );
-        assert_eq!(confirmed.result.unwrap()["ok"], json!(true));
-        assert_eq!(store.default_posture.get_untracked(), Posture::Trusted);
-
-        for (id, action, args) in [
-            (ids::YIELD_APPROVE, "press", vec![]),
-            (ids::YIELD_DENY, "press", vec![]),
-            (ids::YIELD_ANSWER, "press", vec![json!("yes")]),
-            (ids::STAGE_ROLLBACK, "press", vec![json!(1)]),
-            (ids::COMPOSER_SUBMIT, "press", vec![json!("hello")]),
-            (ids::MOUNT_CHIP_TOGGLE, "press", vec![json!("/tmp/mnt")]),
-            (ids::MOUNT_CHIP_REMOVE, "press", vec![json!("/tmp/mnt")]),
-            (ids::SETTINGS_MCP, "enable", vec![json!("fs-mcp")]),
+            &IpcRequest::new("a", "act", json!({"steps":[step]})),
+        )
+        .result
+        .unwrap();
+        step["confirmToken"] = json!(challenge["results"][0]["confirmToken"].as_str().unwrap());
+        for op in [
+            step,
+            json!({"ref":ids::COMPOSER_SUBMIT,"action":"press"}),
+            json!({"ref":ids::YIELD_APPROVE,"action":"press"}),
+            json!({"ref":ids::COMPOSER_CONTINUE_QUEUE,"action":"press"}),
         ] {
-            let resp = dispatch_external_ipc_request(
+            let result = dispatch_external_ipc_request(
                 registry,
-                &IpcRequest::new(
-                    "chal",
-                    "act",
-                    json!({ "steps": [{ "ref": id, "action": action, "args": args }] }),
-                ),
-            );
-            assert_eq!(
-                resp.result.unwrap()["results"][0]["error"],
-                json!("confirmation-required"),
-                "expected confirm challenge for {id}"
-            );
+                &IpcRequest::new("b", "act", json!({"steps":[op]})),
+            )
+            .result
+            .unwrap();
+            assert_eq!(result["ok"], false, "{result}");
+            assert!(result["results"][0].get("confirmToken").is_none());
         }
+        assert_eq!(store.default_posture.get_untracked(), before);
     });
 }
 
@@ -686,7 +638,7 @@ fn yield_confirm_token_rejects_stale_or_missing_request_identity() {
             "agent": "/agent/root",
             "request_id": "r1"
         });
-        let challenge = dispatch_external_ipc_request(
+        let challenge = dispatch_in_process(
             registry,
             &IpcRequest::new(
                 "yc-1",
@@ -710,7 +662,7 @@ fn yield_confirm_token_rejects_stale_or_missing_request_identity() {
             list[0].snap.requests = vec![mk_req("r2", "Confirm replacement request")];
         });
 
-        let stale_replay = dispatch_external_ipc_request(
+        let stale_replay = dispatch_in_process(
             registry,
             &IpcRequest::new(
                 "yc-3",
@@ -742,7 +694,7 @@ fn yield_confirm_token_rejects_stale_or_missing_request_identity() {
             (ids::YIELD_DENY, "press", vec![]),
             (ids::YIELD_ANSWER, "press", vec![json!("yes")]),
         ] {
-            let chal = dispatch_external_ipc_request(
+            let chal = dispatch_in_process(
                 registry,
                 &IpcRequest::new(
                     "ym-1",
@@ -754,7 +706,7 @@ fn yield_confirm_token_rejects_stale_or_missing_request_identity() {
                 .as_str()
                 .expect("confirmToken")
                 .to_string();
-            let exec = dispatch_external_ipc_request(
+            let exec = dispatch_in_process(
                 registry,
                 &IpcRequest::new(
                     "ym-2",
@@ -912,7 +864,7 @@ fn confirm_after(
     args: Vec<Value>,
     before_confirmation: impl FnOnce(),
 ) -> Value {
-    let challenge = dispatch_external_ipc_request(
+    let challenge = dispatch_in_process(
         registry,
         &IpcRequest::new(
             "conf-chal",
@@ -925,7 +877,7 @@ fn confirm_after(
         .expect("confirmToken minted")
         .to_string();
     before_confirmation();
-    dispatch_external_ipc_request(
+    dispatch_in_process(
         registry,
         &IpcRequest::new(
             "conf-exec",
@@ -1008,7 +960,7 @@ fn composer_confirm_token_binds_prompt_destination_and_mounts() {
             "agent": "/agent/root",
             "mounts": []
         });
-        let challenge = dispatch_external_ipc_request(
+        let challenge = dispatch_in_process(
             registry,
             &IpcRequest::new(
                 "cmp-chal",
@@ -1052,7 +1004,7 @@ fn composer_confirm_token_binds_prompt_destination_and_mounts() {
         });
 
         // Stale agent on boot-a must reject the confirmed execution cleanly.
-        let stale_exec = dispatch_external_ipc_request(
+        let stale_exec = dispatch_in_process(
             registry,
             &IpcRequest::new(
                 "cmp-stale",

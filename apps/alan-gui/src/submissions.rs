@@ -212,7 +212,7 @@ fn rows(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<String> {
     if known {
         if q.paused {
             out.push(format!(
-                "Paused · {} queued · Continue to resume · Terminal /discard removes queued work",
+                "Paused · {} queued",
                 q.pending_submission_ids.len()
             ));
         }
@@ -293,8 +293,23 @@ pub(crate) fn status(store: Store) -> impl IntoElement {
                         .h(move || px((entries().len().min(4) * 21 + 6) as f32))
                         .child(mono_small(move || entries().join("\n"))),
                 )
+                .child(when(
+                    move || {
+                        store.focused().is_some_and(|i| {
+                            i.snap_current()
+                                && i.link == Link::Live
+                                && i.snap.queue.paused
+                                && i.snap.queue.known
+                        })
+                    },
+                    move || {
+                        button_sized("Continue", Tone::Primary, BtnSize::Sm, move || {
+                            store.continue_queue()
+                        })
+                    },
+                ))
                 .child(when(has_pending_queue, move || {
-                    button_sized("✕ Discard", Tone::Quiet, BtnSize::Sm, move || {
+                    button_sized("Discard", Tone::Quiet, BtnSize::Sm, move || {
                         store.discard_queue();
                     })
                 }))

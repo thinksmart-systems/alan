@@ -1,19 +1,41 @@
 use super::*;
 
+pub(super) fn agent_items(store: Store, out: &mut Vec<Item>) {
+    out.extend(crate::desktop::delegation::control_item(store));
+    out.extend(crate::desktop::delegation::guide_item(store));
+    if store.focused().is_some() {
+        out.push(Item {
+            label: "Mount or unmount namespace in Finder".into(),
+            hint: "alan ns reify".into(),
+            command: Command::ToggleMountFinder,
+        });
+        out.push(Item {
+            label: "Copy terminal attach command".into(),
+            hint: "⌘⇧C".into(),
+            command: Command::CopyAttach,
+        });
+        out.push(Item {
+            label: "Stop the focused run".into(),
+            hint: "⌘.".into(),
+            command: Command::Stop,
+        });
+    }
+}
+
 impl Command {
     // Sort once for both SDK and visual results. Headings are never options.
     pub(super) fn section(&self) -> (u8, &'static str) {
         use Command::*;
         match self {
             Decision(..) | NextYield => (0, "Needs you"),
-            Agent(..) | Window(_) | Work(_) => (1, "Agents & windows"),
+            Guide(..) | Delegation(..) | Agent(..) | Window(_) | Work(_) => (1, "Agents & windows"),
             SelectProject(_) | Focus(_) => (2, "Projects & sessions"),
             Namespace(path) if path == crate::desktop::HISTORY => (2, "Projects & sessions"),
             NewView | OpenProject | UnboundView | NewWorkstream | NewAgent | Independent => {
                 (3, "Start")
             }
             Namespace(_) | OpenMountPicker | ToggleMountFinder => (4, "Files & namespace"),
-            Attach(_) | CopyAttach | Scan => (5, "Terminals"),
+            Attach(_) | CopyAttach | Scan => (5, "Hosts & terminals"),
             AnotherView | Stage(_) | ToggleDesktop | OpenDrawer(_) | ToggleDrawer => (6, "View"),
             OpenSettings | SetTheme(_) | Stop => (7, "System"),
         }

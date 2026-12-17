@@ -40,6 +40,22 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
+    fn measure_tag(self, id: Id, side: usize, width: f32) {
+        let width = width.ceil();
+        if width > 0.
+            && self
+                .board
+                .with_untracked(|b| b.tile(id).is_some_and(|t| t.tag_widths[side] != width))
+        {
+            self.board.update(|b| {
+                if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id) {
+                    t.tag_widths[side] = width;
+                }
+            });
+            self.reveal.update(|n| *n += 1);
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             board: signal(Board::default()),

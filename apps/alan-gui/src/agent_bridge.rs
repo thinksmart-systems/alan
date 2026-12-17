@@ -13,8 +13,8 @@ use nsh_ui_sdk::nsh_ui_agent::{
     ActionContext, AgentRegistry, DEFAULT_CONFIRM_TOKEN_TTL, IpcRequest, IpcResponse,
 };
 use nsh_ui_sdk::{
-    StatusPartsConfig, dispatch_ipc_request, fail_closed_confirm_policy, use_agent_root,
-    use_status_parts,
+    ChannelPolicy, StatusPartsConfig, dispatch_ipc_request_with_policy, fail_closed_confirm_policy,
+    use_agent_root, use_status_parts,
 };
 use serde_json::Value;
 
@@ -199,10 +199,37 @@ fn install_notice_hints(registry: &AgentRegistry, store: Store) {
     });
 }
 
-/// Dispatches a Channel A external IPC request with fail-closed two-phase `confirmToken`
-/// enforcement on all `confirm`-guarded controls.
+/// A UI confirmation token authenticates arguments, not owner intent.
+/// Keep discovery and navigation here. Automation writes use its own aP view.
 pub fn dispatch_external_ipc_request(registry: &AgentRegistry, req: &IpcRequest) -> IpcResponse {
-    dispatch_ipc_request(registry, req, Some(&fail_closed_confirm_policy()))
+    let policy = ChannelPolicy::custom(
+        |_| true,
+        |id, _| {
+            crate::control_ipc::is_viewport_mutable_id(id)
+                || matches!(
+                    id,
+                    ids::STAGE_TAB
+                        | ids::STAGE_DIFF_FILE
+                        | ids::STAGE_TAPE_FILTER
+                        | ids::STAGE_TAPE_FRAME
+                        | ids::INSPECTOR_OPEN
+                        | ids::INSPECTOR_TAB
+                        | ids::INSPECTOR_PINNED
+                        | ids::COMPOSER_DRAFT
+                        | ids::PALETTE_OPEN
+                        | ids::PALETTE_QUERY
+                        | ids::SETTINGS_OPEN
+                        | ids::SETTINGS_TAB
+                        | ids::SETTINGS_THEME
+                        | ids::YIELD_NEXT
+                        | ids::YIELD_PREV
+                        | ids::YIELD_INSPECT_OPEN
+                        | ids::YIELD_JUMP
+                )
+        },
+    )
+    .with_channel_name("control");
+    dispatch_ipc_request_with_policy(registry, req, Some(&fail_closed_confirm_policy()), &policy)
 }
 
 // The Host may still serve siblings when the focused Process disappears.
