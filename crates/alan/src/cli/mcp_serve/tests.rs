@@ -313,6 +313,7 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
     assert!(!is_err, "{started}");
     let instance_id = started["instance_id"].as_str().unwrap().to_string();
 
+    super::delegation_tests::grant(runtime.path()).await;
     // Queue two tool-using turns before reading either result.
     let mut expected = Vec::new();
     for (id, call, done, status) in [
@@ -908,6 +909,7 @@ async fn mcp_attach_returns_agent_root_pid_and_honors_default_target() {
         .await
         .unwrap();
     assert_eq!(attached["root_pid"], expected_root_pid);
+    super::delegation_tests::grant(runtime.path()).await;
 
     let (mut writer, mut reader, _sig_tx, server_task) = spawn_mcp_io(&registry);
 

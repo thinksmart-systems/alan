@@ -3,6 +3,7 @@
 //! Write authority over `/agent` carries an actor dimension enforced at mount
 //! time rather than adding actor identity fields to `aP` wire frames (ADR-0063).
 
+mod delegation;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -110,6 +111,8 @@ fn is_client_writable_history_path(names: &[String]) -> bool {
 
 #[derive(Clone)]
 struct ViewFid {
+    revision: u64,
+    pending: Option<Vec<u8>>,
     inner_fid: Fid,
     target: ResolvedTarget,
 }
@@ -117,6 +120,7 @@ struct ViewFid {
 /// Mount-time actor-scoped `/agent` projection wrapping an [`AgentRootFs`].
 pub struct AgentRootView {
     root: Arc<AgentRootFs>,
+    delegate: Option<(String, Arc<AgentFs>, std::sync::Weak<()>)>,
     view: AgentActorView,
     fids: Mutex<HashMap<Fid, ViewFid>>,
 }
@@ -125,6 +129,7 @@ impl AgentRootView {
     pub fn new(root: Arc<AgentRootFs>, view: AgentActorView) -> Self {
         Self {
             root,
+            delegate: None,
             view,
             fids: Mutex::new(HashMap::new()),
         }
@@ -137,6 +142,8 @@ impl AgentRootView {
     fn resolve_fid(&self, fid: Fid) -> Result<ViewFid, ErrorCode> {
         if fid == Fid::ROOT {
             return Ok(ViewFid {
+                revision: 0,
+                pending: None,
                 inner_fid: Fid::ROOT,
                 target: ResolvedTarget::Root,
             });
@@ -183,6 +190,10 @@ impl FileServer for AgentRootView {
                 return Err(err);
             }
         };
+        let revision = match &self.delegate {
+            Some((_, agent, _)) => agent.state.lock().await.revision,
+            None => 0,
+        };
         let inserted = {
             let mut fids = self
                 .fids
@@ -190,6 +201,8 @@ impl FileServer for AgentRootView {
                 .expect("agent root view fids mutex poisoned");
             if let std::collections::hash_map::Entry::Vacant(entry) = fids.entry(newfid) {
                 entry.insert(ViewFid {
+                    revision,
+                    pending: None,
                     inner_fid: inner_newfid,
                     target,
                 });
@@ -207,7 +220,7 @@ impl FileServer for AgentRootView {
 
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
         let entry = self.resolve_fid(fid)?;
-        if is_write_intent(mode) && !self.view.allows_write(&entry.target) {
+        if is_write_intent(mode) && !self.writable(&entry).await {
             return Err(ErrorCode::NoAccess);
         }
         self.root.open(entry.inner_fid, mode).await
@@ -220,8 +233,44 @@ impl FileServer for AgentRootView {
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
         let entry = self.resolve_fid(fid)?;
-        if !self.view.allows_write(&entry.target) {
+        if !self.writable(&entry).await {
             return Err(ErrorCode::NoAccess);
+        }
+        if let ResolvedTarget::AgentSurface { pid, names } = &entry.target
+            && names == &["machine", "ctl"]
+        {
+            let cmd = std::str::from_utf8(data).map_err(|_| ErrorCode::BadRequest)?;
+            if matches!(
+                cmd.split_once(' '),
+                Some(("grant" | "takeover" | "handback", _))
+            ) {
+                self.change_grant(pid, cmd).await?;
+                return Ok(data.len() as u32);
+            }
+            if let Some((_, agent, _)) = &self.delegate {
+                let _commit = agent.commit.lock().await;
+                if !self.writable(&entry).await || !delegation::allowed_command(cmd) {
+                    return Err(ErrorCode::NoAccess);
+                }
+                return self.root.write(entry.inner_fid, offset, data).await;
+            }
+        } else if self.delegate.is_some() {
+            // Never dirty the underlying commit-on-clunk fid before the final check.
+            let mut fids = self
+                .fids
+                .lock()
+                .expect("agent root view fids mutex poisoned");
+            let slot = fids
+                .get_mut(&fid)
+                .filter(|slot| slot.inner_fid == entry.inner_fid)
+                .ok_or(ErrorCode::NotFound)?;
+            let mut pending = slot.pending.take().unwrap_or_default();
+            if offset != pending.len() as u64 || pending.len() + data.len() > crate::MAX_DOC_BYTES {
+                return Err(ErrorCode::BadRequest);
+            }
+            pending.extend_from_slice(data);
+            slot.pending = Some(pending);
+            return Ok(data.len() as u32);
         }
         self.root.write(entry.inner_fid, offset, data).await
     }
@@ -229,7 +278,7 @@ impl FileServer for AgentRootView {
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
         let entry = self.resolve_fid(fid)?;
         let mut stat = self.root.stat(entry.inner_fid).await?;
-        if !self.view.allows_write(&entry.target) {
+        if !self.writable(&entry).await {
             stat.writable = false;
         }
         Ok(stat)
@@ -252,6 +301,8 @@ impl FileServer for AgentRootView {
             }
             if fid == Fid::ROOT {
                 ViewFid {
+                    revision: 0,
+                    pending: None,
                     inner_fid: Fid::ROOT,
                     target: ResolvedTarget::Root,
                 }
@@ -283,6 +334,8 @@ impl FileServer for AgentRootView {
                 .expect("agent root view fids mutex poisoned");
             if let std::collections::hash_map::Entry::Vacant(entry) = fids.entry(newfid) {
                 entry.insert(ViewFid {
+                    revision: 0,
+                    pending: None,
                     inner_fid: inner_newfid,
                     target,
                 });
@@ -302,7 +355,7 @@ impl FileServer for AgentRootView {
 
     async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
         let entry = self.resolve_fid(fid)?;
-        if !self.view.allows_write(&entry.target) {
+        if self.delegate.is_some() || !self.view.allows_write(&entry.target) {
             return Err(ErrorCode::NoAccess);
         }
         self.root.remove(entry.inner_fid).await?;
@@ -323,6 +376,19 @@ impl FileServer for AgentRootView {
             .expect("agent root view fids mutex poisoned")
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
+        if let Some((_, agent, _)) = &self.delegate
+            && let Some(data) = &entry.pending
+        {
+            let _commit = agent.commit.lock().await;
+            let written = if self.writable(&entry).await {
+                self.root.write(entry.inner_fid, 0, data).await
+            } else {
+                Err(ErrorCode::NoAccess)
+            };
+            let closed = self.root.clunk(entry.inner_fid).await;
+            written?;
+            return closed;
+        }
         self.root.clunk(entry.inner_fid).await
     }
 }

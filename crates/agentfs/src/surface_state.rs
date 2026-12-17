@@ -56,6 +56,7 @@ impl State {
             Node::MachineDir => match name {
                 "tape" => Ok(Node::Tape),
                 "status" => Ok(Node::Status),
+                "delegation" => Ok(Node::Delegation),
                 "evaluation" => Ok(Node::Evaluation),
                 "work" => Ok(Node::Work),
                 "ctl" => Ok(Node::MachineCtl),
@@ -124,7 +125,7 @@ impl State {
             Node::Root => b"io\nmachine\nevents\nrequests\nactions\ncontext\nchildren".to_vec(),
             Node::ContextDir | Node::ChildrenDir => Vec::new(),
             Node::IoDir => b"input\noutput\nevents".to_vec(),
-            Node::MachineDir => b"tape\nstatus\nevaluation\nwork\nctl\nui\ncheckpoints".to_vec(),
+            Node::MachineDir => b"tape\nstatus\ndelegation\nevaluation\nwork\nctl\nui\ncheckpoints".to_vec(),
             Node::UiDir => {
                 b"activity\nplan\nthinking\nnotice\nusage\nbudget\nsystem1\nevents\nqueue\nmodels\nskills"
                     .to_vec()
@@ -132,6 +133,18 @@ impl State {
             Node::CheckpointsDir => b"current".to_vec(),
             Node::CurrentCheckpoint => format!("{}\n", self.tape_root).into_bytes(),
             Node::Status => self.status.clone().into_bytes(),
+            Node::Delegation => {
+                if self.delegate.strong_count() == 0 {
+                    b"none".to_vec()
+                } else {
+                    let access = match self.granted {
+                        None => "waiting",
+                        Some(true) => "active",
+                        Some(false) => "held",
+                    };
+                    format!("{access} {}", self.revision).into_bytes()
+                }
+            }
             Node::Evaluation => self.evaluation.clone(),
             Node::Work => self.work.clone(),
             Node::UiSkills => self.ui_skills.clone().into_bytes(),
@@ -413,6 +426,7 @@ pub(super) fn node_identity(node: &Node) -> (FileKind, u64) {
         Node::Events => (FileKind::Stream, "events".into()),
         Node::UiEvents => (FileKind::Stream, "machine/ui/events".into()),
         Node::Status => (FileKind::File, "machine/status".into()),
+        Node::Delegation => (FileKind::File, "machine/delegation".into()),
         Node::Evaluation => (FileKind::File, "machine/evaluation".into()),
         Node::Work => (FileKind::File, "machine/work".into()),
         Node::MachineCtl => (FileKind::File, "machine/ctl".into()),

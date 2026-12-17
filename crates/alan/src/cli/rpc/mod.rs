@@ -294,8 +294,10 @@ pub(crate) async fn boot_owned_host_instance(
     let host = AlanOsHost::boot(config, paths.clone()).await?;
     let (boot_id, host_pid, root_pid) =
         (host.status().boot_id, host.status().pid, host.root_pid().0);
+    let (automation, connection) = host.initial_automation().await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server_task = tokio::spawn(async move {
+        let _connection = connection;
         host.serve_until(async move {
             let _ = shutdown_rx.await;
         })
@@ -342,7 +344,7 @@ pub(crate) async fn boot_owned_host_instance(
         boot_id,
         host_pid,
         root_pid,
-        shell,
+        shell: Shell::new(automation),
         reified_mount,
         shutdown_tx: Some(shutdown_tx),
         server_task: Some(server_task),
@@ -358,7 +360,9 @@ pub async fn run_rpc(args: RpcArgs) -> Result<()> {
         validate_attach_args(&args)?;
         let runtime_dir = resolve_attach_runtime_dir(args.runtime_dir.as_ref())?;
         let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
-        let attachment = LocalAttachment::new(paths.clone()).connect().await?;
+        let attachment = LocalAttachment::new(paths.clone())
+            .connect_automation(&target)
+            .await?;
         let ready = InstanceReadyFrame {
             frame_type: "instance_ready",
             mode: "attach",

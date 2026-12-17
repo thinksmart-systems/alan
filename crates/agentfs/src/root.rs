@@ -304,6 +304,19 @@ impl AgentRootFs {
         self.state.lock().await.root_pid = Some(pid.into());
     }
 
+    pub(crate) async fn live_agent(&self, name: &str) -> Result<(String, Arc<AgentFs>), ErrorCode> {
+        let (pid, _) = self.entry_for_name(name).await?;
+        let agent = self
+            .state
+            .lock()
+            .await
+            .agents
+            .get(&pid)
+            .and_then(|r| r.event_sink.clone())
+            .ok_or(ErrorCode::NotFound)?;
+        Ok((pid, agent))
+    }
+
     async fn entry_for_name(&self, name: &str) -> Result<(String, Arc<dyn FileServer>), ErrorCode> {
         let (pid, backing) = {
             let state = self.state.lock().await;

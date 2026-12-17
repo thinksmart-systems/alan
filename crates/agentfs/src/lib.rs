@@ -75,6 +75,7 @@ const MACHINE_CTL_HELP: &str = "\
 compact   compact the tape into a checkpoint
 rollback [turns]  remove recent turns from in-memory context
 rollback-if-current <checkpoint> <turns>  require the current Tape content address
+grant / takeover / handback <revision>  use the current machine/delegation revision as owner
 interrupt stop the current turn; the agent process stays alive
 owner-work-v1 {\"id\":\"UUID\",\"request\":{...}} explicitly submit bounded read-only source-owner work through the ordinary queue
 project-cwd-v1 {\"id\":\"UUID\",\"path\":\"/absolute/namespace/path\"} select Process cwd only while settled; queued work stays paused. Engine validates the selector and current authority.
@@ -126,6 +127,9 @@ struct Action {
 }
 
 struct State {
+    delegate: std::sync::Weak<()>,
+    granted: Option<bool>,
+    revision: u64,
     input: Stream,
     output: Stream,
     /// The aggregate, watchable record stream (`events`): every surface write.
@@ -208,6 +212,7 @@ enum Node {
     MachineDir,
     Tape,
     Status,
+    Delegation,
     Evaluation,
     Work,
     /// The agent-runtime control surface (`machine/ctl`): text commands such as
@@ -253,6 +258,7 @@ type RetentionRecorder = Box<
 
 /// The agent file server.
 pub struct AgentFs {
+    commit: Mutex<()>,
     state: Mutex<State>,
     retention_recorder: Mutex<Option<RetentionRecorder>>,
 }
@@ -267,8 +273,12 @@ impl AgentFs {
     pub fn new() -> Self {
         let (knowledge, tape_root) = initial_tape_knowledge();
         Self {
+            commit: Mutex::new(()),
             retention_recorder: Mutex::new(None),
             state: Mutex::new(State {
+                delegate: std::sync::Weak::new(),
+                granted: None,
+                revision: 0,
                 input: Stream::new(),
                 output: Stream::new(),
                 events: Stream::new(),

@@ -30,6 +30,9 @@ with binary.open("rb") as f:
 
 class Fixture(http.server.BaseHTTPRequestHandler):
     answers = []
+    running = threading.Event()
+    release_turn = threading.Event()
+    handoff_calls = []
 
     def log_message(self, *args):
         pass
@@ -38,6 +41,14 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         data = self.rfile.read(int(self.headers.get("content-length", 0)))
         if b"TURN-END MEMORY WRITE PLAN" in data:
             text = '{"writes":[]}'
+        elif b"HANDOFF_NEXT" in data:
+            self.handoff_calls.append("next")
+            text = "NEXT_DONE"
+        elif b"HANDOFF_FIRST" in data:
+            self.handoff_calls.append("first")
+            self.running.set()
+            self.release_turn.wait(25)
+            text = "FIRST_DONE"
         elif b"QUESTION_TWO" in data:
             text = "ANSWER_TWO"
         elif b"QUESTION_ONE" in data:
@@ -117,6 +128,62 @@ def check(home, provider=None):
         obj = call("wait", **key, timeout_ms=timeout, **kw)
         return {k: obj[k] for k in ("status", "turn_status", "answer", "isError", "submission_id")
                 if k in obj}
+
+    def check_handoff():
+        owner = call("start", ephemeral=True)
+        key = dict(instance_id=owner["instance_id"])
+        peer = call("start", attach_runtime_dir=owner["runtime_dir"])
+        assert call("submit", instance_id=peer["instance_id"], prompt="observer")["isError"]
+        call("stop", instance_id=peer["instance_id"])
+
+        def ns(*argv, strict=True):
+            return cli("ns", "--runtime-dir", owner["runtime_dir"], *argv, strict=strict)
+
+        def grant(expected):
+            status, revision = ns("cat", "/agent/root/machine/delegation").stdout.split()
+            assert status == expected, status
+            return revision
+
+        def paused(active):
+            for _ in range(30):
+                queue = json.loads(ns("cat", "/agent/root/machine/ui/queue").stdout)
+                if queue["paused"] and queue["active_submission_ids"] == active:
+                    assert queue["pending_submission_ids"] == [second], queue
+                    return
+                time.sleep(0.1)
+            raise AssertionError(queue)
+
+        def writable():
+            return call("inspect", **key, path="/agent/root/machine/ctl")["writable"]
+
+        rev = grant("active")
+        assert writable()
+        first = call("submit", **key, prompt="HANDOFF_FIRST")["submission_id"]
+        assert Fixture.running.wait(8)
+        try:
+            second = call("submit", **key, prompt="HANDOFF_NEXT")["submission_id"]
+            ns("ctl", "takeover", rev)
+            paused([first])
+            assert not writable()
+            assert call("submit", **key, prompt="blocked")["isError"]
+            assert call("control", **key, verb="continue_queue")["isError"]
+        finally:
+            Fixture.release_turn.set()
+        done = wait(key, until="turn_finished")
+        assert done["submission_id"] == first and done["answer"] == "FIRST_DONE", done
+        paused([])
+        ns("ctl", "handback", grant("held"))
+        assert ns("ctl", "takeover", rev, strict=False).returncode != 0
+        paused([])
+        assert writable()
+        assert Fixture.handoff_calls == ["first"]
+        ns("ctl", "queue-v1", "continue")
+        done = wait(key, until="turn_finished")
+        assert done["submission_id"] == second and done["answer"] == "NEXT_DONE", done
+        assert Fixture.handoff_calls == ["first", "next"]
+        assert call("stop", **key)["stopped"]
+        result["handoff"] = dict(boot=owner["boot_id"], pid=owner["root_pid"],
+                                 first=first, pending=second, calls=Fixture.handoff_calls)
 
     def check_commands():
         source = Path(__file__).with_name("lib.sh").read_bytes()
@@ -211,6 +278,7 @@ def check(home, provider=None):
                 assert result["distinct_ids"] and result["separate_answers"], pair
                 assert [r["submission_id"] for r in pair] == [a["submission_id"], b["submission_id"]]
                 assert Fixture.answers == ["ANSWER_ONE", "ANSWER_TWO"], Fixture.answers
+                check_handoff()
         result["stop"] = call("stop", **key).get("stopped")
         if args.verify and provider is None:
             check_commands()

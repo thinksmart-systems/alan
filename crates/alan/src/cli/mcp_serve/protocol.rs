@@ -101,7 +101,7 @@ pub(crate) fn tool_definitions() -> Value {
         "tools": [
             {
                 "name": "alan_start",
-                "description": "Boot with explicit saved grants or attach to a live instance. Inspect /agent/root/namespace for mounts. A cwd alone grants no access.",
+                "description": "Boot with explicit saved grants or attach to a live instance. Attachments start read-only. Ask the owner to grant control. Inspect /agent/root/machine/ctl for writable and /agent/root/namespace for mounts. A cwd alone grants no access.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -153,7 +153,7 @@ pub(crate) fn tool_definitions() -> Value {
             },
             {
                 "name": "alan_respond_yield",
-                "description": "Respond to a pending yield request under requests/<request_id>/response.",
+                "description": "Answer a structured task question on the delegated Process. Leave approval and access requests for the user.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -168,7 +168,7 @@ pub(crate) fn tool_definitions() -> Value {
             },
             {
                 "name": "alan_control",
-                "description": "Execute a correlated ctl-v1 machine/ctl command with fail-closed trust ceiling enforcement.",
+                "description": "Interrupt or compact the delegated Process. Only the user can resume or discard queued work or change permissions.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
