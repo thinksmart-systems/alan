@@ -29,7 +29,7 @@ Destructive GUI actions SHALL require confirmation through a unified confirmatio
 - **THEN** the unified confirmation modal opens describing the target and consequence
 - **AND** the destructive action executes only after explicit confirmation
 
-#### Scenario: Review paused work without confusing it with the active turn
+#### Scenario: Queued prompt can be cancelled directly in the GUI
 - **WHEN** a user takes control while the current turn runs
 - **THEN** show the owner beside the hand-back action and distinguish the running turn from paused work
 - **AND** keep submission identifiers in expandable details and distinguish guidance from waiting prompts when known
