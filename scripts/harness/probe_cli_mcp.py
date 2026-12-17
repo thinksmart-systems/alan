@@ -15,7 +15,10 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("binary", type=Path)
 parser.add_argument("--per-turn", action="store_true", help="Use until=turn_finished for the two queued requests")
+parser.add_argument("--verify", action="store_true", help="Require Step 2 evidence, including local shell execution")
 args = parser.parse_args()
+if args.verify and not __debug__:
+    parser.error("--verify requires Python assertions")
 binary = args.binary.resolve(strict=True)
 report = {"os": platform.platform(), "machine": platform.machine()}
 with binary.open("rb") as f:
@@ -26,6 +29,8 @@ with binary.open("rb") as f:
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
+    answers = []
+
     def log_message(self, *args):
         pass
 
@@ -39,6 +44,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             text = "ANSWER_ONE"
         else:
             text = "AUDIT_OK"
+        if text.startswith("ANSWER_"):
+            self.answers.append(text)
         if text == "ANSWER_ONE":
             time.sleep(0.6)
         events = [
@@ -111,6 +118,65 @@ def check(home, provider=None):
         return {k: obj[k] for k in ("status", "turn_status", "answer", "isError", "submission_id")
                 if k in obj}
 
+    def check_commands():
+        source = Path(__file__).with_name("lib.sh").read_bytes()
+        (repo / "lib.sh").write_bytes(source)
+        start = dict(ephemeral=True, cwd=str(repo), grants=["sample"])
+        assert call("start", ephemeral=True, cwd=str(repo))["isError"]
+        cli("host", "grant", "save", "sample", str(repo), "--access", "read-only")
+        assert call("start", **dict(start, cwd=home))["isError"]
+        owner = call("start", **start)
+        key = dict(instance_id=owner["instance_id"])
+        uri = f"alan://{owner['instance_id']}/agent/root/namespace"
+        assert uri in [r["uri"] for r in send("resources/list", {})["resources"]]
+        mounts = send("resources/read", dict(uri=uri))["contents"][0]["text"]
+        assert "/mnt/grants/sample ro" in mounts, mounts
+        assert call("inspect", **key, path="/mnt/grants/sample/lib.sh")["isError"]
+
+        def submit(prompt):
+            return call("submit", **key, intent="command", prompt=prompt)["submission_id"]
+
+        def command_result(sid):
+            waited = call("wait", **key, timeout_ms=10000)
+            assert waited.get("submission_id") == sid, waited
+            assert all(a["call_id"] == sid for a in waited["actions"] if a["name"] == "bash"), waited
+            action = next(a for a in waited["actions"] if a["call_id"] == sid)
+            assert waited["isError"] == (action["status"] != "completed"), waited
+            return action
+
+        refused = command_result(submit("printf denied > blocked"))
+        assert refused["status"] == "failed" and refused["exit_code"] is None, refused
+        assert not (repo / "blocked").exists()
+        assert call("stop", **key)["stopped"]
+        cli("host", "grant", "revoke", "sample")
+        assert call("start", **start)["isError"]
+        cli("host", "grant", "save", "sample", str(repo), "--access", "read-write")
+        key = dict(instance_id=call("start", **start)["instance_id"])
+        ok = command_result(submit("head -n 5 lib.sh"))
+        assert ok["exit_code"] == 0 and not ok["presentation_truncated"], ok
+        raw = call("inspect", **key, path=ok["action_path"] + "/output")
+        assert json.loads(raw["content"])["stdout"].encode() == b"".join(source.splitlines(True)[:5])
+        assert call("stop", **key)["stopped"]
+        key = dict(instance_id=call("start", **start)["instance_id"])
+        first_id = submit("printf '%020000d' 7; exit 7")
+        second_id = submit("printf done")
+        failed = command_result(first_id)
+        assert command_result(second_id)["exit_code"] == 0
+        assert failed["exit_code"] == 7 and failed["status"] == "failed", failed
+        assert failed["preview_truncated"] and failed["presentation_truncated"], failed
+        path = failed["action_path"]
+        metadata = json.loads(call("inspect", **key, path=path + "/result")["content"])
+        assert metadata["call_id"] == failed["call_id"]
+        first = call("inspect", **key, path=path + "/output", max_bytes=60)
+        assert first["truncated"] and first["next_offset"] == 60
+        rest = call("inspect", **key, path=path + "/output", offset=first["next_offset"])
+        output = json.loads(first["content"] + rest["content"])
+        assert output["exit_code"] == 7 and output["stdout"] == "7".zfill(20000)
+        assert call("stop", **key)["stopped"]
+        cli("host", "grant", "revoke", "sample")
+        assert call("start", **start)["isError"]
+        result["commands"] = dict(refused=refused, source_match=True, reused=True, revoked=True, failed=failed)
+
     try:
         init = send("initialize", dict(protocolVersion="2025-06-18", capabilities={},
                                        clientInfo=dict(name="alan_audit", version="1")))
@@ -135,10 +201,19 @@ def check(home, provider=None):
             selector = {"until": "turn_finished"} if args.per_turn else {}
             if selector:
                 result["pair_until"] = selector["until"]
+            if args.verify:
+                result["short_wait"] = wait(key, 1)
+                assert result["short_wait"]["status"] == "timeout"
             pair = [wait(key, 10000, **selector), wait(key, 4000, **selector)]
             result["pair"] = pair
             result["separate_answers"] = [r.get("answer") for r in pair] == ["ANSWER_ONE", "ANSWER_TWO"]
+            if args.verify:
+                assert result["distinct_ids"] and result["separate_answers"], pair
+                assert [r["submission_id"] for r in pair] == [a["submission_id"], b["submission_id"]]
+                assert Fixture.answers == ["ANSWER_ONE", "ANSWER_TWO"], Fixture.answers
         result["stop"] = call("stop", **key).get("stopped")
+        if args.verify and provider is None:
+            check_commands()
     finally:
         proc.stdin.close()
         try:

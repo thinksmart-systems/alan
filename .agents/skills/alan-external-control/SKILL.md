@@ -50,12 +50,14 @@ Routing roles and `reasoning_effort`:
 ## Step 3: Spawn & Supervise Multi-Turn Work (MCP & RPC)
 
 ### MCP Flow (`alan_alan-mcp`)
-1. `alan_start(cwd="/mnt/grants/<wt-id>", grants=[...], posture="confined-smart", ephemeral=true|false)` -> capture `instance_id`, `root_pid`, `socket`, and `attach_cmd`.
-2. `alan_submit(instance_id=..., prompt=..., response_schema=..., reasoning_effort=...)`
+1. `alan_start(cwd="<authorized host directory>", grants=["<wt-id>"], posture="confined-smart", ephemeral=true|false)` -> capture `instance_id`, `root_pid`, `socket`, and `attach_cmd`.
+2. `alan_submit(instance_id=..., prompt=..., response_schema=..., reasoning_effort=...)`. Save the returned `submission_id`. For an explicit command use `intent="command"` in a permitted cwd.
 3. `alan_wait(instance_id=..., until="settled", timeout_ms=120000)`:
-   - On `status == "yielded"`, inspect `pending_yields` (and `alan://<id>/agent/root/machine/tape` or `alan://<id>/proc`). Resolve clear in-scope approvals with `alan_respond_yield`, or pause and escalate ambiguous trust/mount yields to the human.
+   - Match each answer to its `submission_id`. Queued work can stop at `turn_finished` before settlement. On timeout, wait again on the same target without resubmitting. Treat partial snapshots as provisional.
+   - For a command match `actions[].call_id` to the submission. Check status and exit even on completed turns. A refused launch can have no exit code. Inspect `<action_path>/result` or page `<action_path>/output` via `next_offset` when truncated.
+   - On `status == "yield"`, inspect `pending_yields` (and `alan://<id>/agent/root/machine/tape` or `alan://<id>/proc`). Resolve clear in-scope approvals with `alan_respond_yield`, or pause and escalate ambiguous trust/mount yields to the human.
    - Follow-up turns reuse the same `instance_id` via `alan_submit`.
-4. Read `alan://` resources (`ui/activity`, `ui/plan`, `tape`, `proc`) or call `alan_inspect` for progressive-disclosure reads without blowing context.
+4. Read `alan://` resources (`namespace`, `ui/activity`, `ui/plan`, `tape`, `proc`) or call `alan_inspect` for progressive-disclosure reads without blowing context.
 5. Share `attach_cmd` (`ALAN_INSTANCE_RUNTIME_DIR=... alan attach`) whenever the user wants live non-owning TUI inspection or manual steering on the same `/agent/root`.
 
 ### Python RPC Flow (`AlanRpcClient`)

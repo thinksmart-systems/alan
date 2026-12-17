@@ -101,7 +101,7 @@ pub(crate) fn tool_definitions() -> Value {
         "tools": [
             {
                 "name": "alan_start",
-                "description": "Boot a confined foreground Alan instance or attach to an existing live instance runtime directory.",
+                "description": "Boot with explicit saved grants or attach to a live instance. Inspect /agent/root/namespace for mounts. A cwd alone grants no access.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -120,7 +120,7 @@ pub(crate) fn tool_definitions() -> Value {
             },
             {
                 "name": "alan_submit",
-                "description": "Submit a prompt or command into an active Alan instance's io/input.",
+                "description": "Submit once and save submission_id. Use intent=command for a direct command without a model in an authorized working directory.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -138,7 +138,7 @@ pub(crate) fn tool_definitions() -> Value {
             },
             {
                 "name": "alan_wait",
-                "description": "Wait for an Alan instance to settle, finish a turn, or pause on a yield request.",
+                "description": "Wait for settlement, a turn or a yield. Queued results stop at each turn_finished boundary with submission_id. After timeout wait again on the same target without resubmitting.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -183,7 +183,7 @@ pub(crate) fn tool_definitions() -> Value {
             },
             {
                 "name": "alan_inspect",
-                "description": "Progressive-disclosure read of any aP file or directory listing.",
+                "description": "Read Client-visible aP paths. Inspect <action_path>/result for metadata or page <action_path>/output using next_offset when truncated.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -216,6 +216,12 @@ pub(crate) fn tool_definitions() -> Value {
 pub(crate) fn list_resources_for_instances(instances: &[(String, String)]) -> Vec<Value> {
     let mut resources = Vec::new();
     for (id, default_target) in instances {
+        resources.push(json!({
+            "uri": format!("alan://{id}{default_target}/namespace"),
+            "name": format!("{id}:namespace"),
+            "description": "Target Agent mount points and permissions",
+            "mimeType": "text/plain",
+        }));
         resources.push(json!({
             "uri": format!("alan://{id}{default_target}/machine/ui/activity"),
             "name": format!("{id}:activity"),
@@ -296,6 +302,8 @@ impl Drop for ControlWaitGuard {
 /// Non-blocking shared buffer fed by a background `EmbedEventStream` task.
 pub(crate) struct EventCollector {
     pub(crate) buffer: StdMutex<EventBuffer>,
+    // One consumer per cursor. A timeout retains the evidence already scanned.
+    pub(crate) wait: tokio::sync::Mutex<WaitAccumulator>,
     pub(crate) notify: Arc<Notify>,
     stop_tx: StdMutex<Option<oneshot::Sender<()>>>,
     task: StdMutex<Option<JoinHandle<()>>>,
@@ -307,6 +315,7 @@ impl EventCollector {
         let (stop_tx, mut stop_rx) = oneshot::channel();
         let collector = Arc::new(Self {
             buffer: StdMutex::new(EventBuffer::default()),
+            wait: Default::default(),
             notify: Arc::clone(&notify),
             stop_tx: StdMutex::new(Some(stop_tx)),
             task: StdMutex::new(None),
@@ -393,6 +402,7 @@ impl EventCollector {
 
 #[derive(Default)]
 pub(crate) struct WaitAccumulator {
+    pub(crate) submission_id: Option<String>,
     pub(crate) answer: String,
     pub(crate) actions: BTreeMap<String, Value>,
     pub(crate) pending_yields: BTreeMap<String, Value>,
@@ -417,6 +427,13 @@ fn scan_wait_events_inner(
     until: &str,
     acc: &mut WaitAccumulator,
 ) -> bool {
+    // A new submission can arrive between completion and settlement.
+    if acc.turn_status.is_some()
+        && (!buffer.pending_submissions.is_empty() || until == "turn_finished")
+    {
+        acc.stop_reason = Some("turn_finished");
+        return true;
+    }
     while buffer.wait_cursor < buffer.end_seq() {
         let rel = buffer.wait_cursor - buffer.base_seq;
         buffer.wait_cursor += 1;
@@ -444,16 +461,9 @@ fn scan_wait_events_inner(
                     json!({ "call_id": call_id, "name": name, "title": title, "status": "running" }),
                 );
             }
-            EmbedEvent::ToolFinished {
-                call_id,
-                name,
-                status,
-                preview,
-            } => {
-                acc.actions.insert(
-                    call_id.clone(),
-                    json!({ "call_id": call_id, "name": name, "status": status, "preview": preview }),
-                );
+            event @ EmbedEvent::ToolFinished { call_id, .. } => {
+                acc.actions
+                    .insert(call_id.clone(), crate::cli::ns::embed_event_to_json(event));
             }
             EmbedEvent::PendingRequest {
                 request_id,
@@ -517,13 +527,14 @@ fn scan_wait_events_inner(
                 buffer.pending_submissions.retain(|id| id != submission_id);
                 let matched = buffer.pending_submissions.len() != before;
                 if !had_pending || matched {
+                    acc.submission_id = Some(submission_id.clone());
                     acc.turn_status = Some(*status);
                     if let Some(err) = error {
                         acc.error = Some(err.clone());
                     } else if *status == UiInputStatus::Completed {
                         acc.error = None;
                     }
-                    if until == "turn_finished" {
+                    if until == "turn_finished" || !buffer.pending_submissions.is_empty() {
                         acc.stop_reason = Some("turn_finished");
                         return true;
                     }
@@ -588,6 +599,46 @@ mod tests {
         buf.reclaim_consumed();
         assert_eq!(buf.base_seq, 3);
         assert!(buf.events.is_empty());
+    }
+
+    #[test]
+    fn resumed_wait_stops_before_the_next_queued_answer() {
+        let mut buf = EventBuffer::default();
+        buf.pending_submissions
+            .extend(["first".into(), "second".into()]);
+        let text = |id: &str, chunk: &str| EmbedEvent::TextDelta {
+            submission_id: Some(id.into()),
+            chunk: chunk.into(),
+            is_final: false,
+        };
+        let done = |id: &str| EmbedEvent::TurnFinished {
+            submission_id: id.into(),
+            status: UiInputStatus::Completed,
+            error: None,
+        };
+        buf.events.push_back(text("first", "par"));
+        let mut acc = WaitAccumulator::default();
+        assert!(!scan_wait_events(&mut buf, "settled", &mut acc));
+        buf.events.extend([
+            text("first", "tial"),
+            done("first"),
+            text("second", "next"),
+            done("second"),
+            EmbedEvent::AgentSettled {
+                quiesced: true,
+                active_children: 0,
+                pending_requests: 0,
+            },
+        ]);
+        assert!(scan_wait_events(&mut buf, "settled", &mut acc));
+        assert_eq!(acc.submission_id.as_deref(), Some("first"));
+        assert_eq!(acc.answer, "partial");
+        assert_eq!(acc.stop_reason, Some("turn_finished"));
+        let mut next = WaitAccumulator::default();
+        assert!(scan_wait_events(&mut buf, "settled", &mut next));
+        assert_eq!(next.submission_id.as_deref(), Some("second"));
+        assert_eq!(next.answer, "next");
+        assert_eq!(next.stop_reason, Some("settled"));
     }
 
     #[test]

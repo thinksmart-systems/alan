@@ -7,7 +7,7 @@ and [scenario matrix](acceptance-matrix.md#product-regression-scenarios).
 Open the scoped changes in sequence. Verify the current main after each merge.
 
 - [x] Record distinct release and candidate identities, run the same checks and retain failures and unsupported cases. See [Step 0 preflight](pilot-results.md#step-0-preflight--2026-12-16).
-- [ ] Check independent first use (A1, A3, A4) and command and delegation evidence (B1–B2).
+- [x] Check independent first use (A1, A3, A4) and command and delegation evidence (B1–B2).
 - [ ] Verify B3 and C1–C3 from the actual desktop against independent runtime and file observations.
 - [ ] Verify A2 in Codex and Antigravity separately, including upgrades and disconnect.
 - [ ] Calibrate D1–D2 before freezing the formal sample. Keep primary-Agent results separate.

@@ -28,7 +28,9 @@ pub(crate) fn write_action_metadata(
     if let Some(title) = tool_title(name, title_args) {
         envelope["title"] = Value::String(title);
     }
-    if let Some(preview) = crate::runtime::turn_support::tool_result_preview(result) {
+    if let Some((preview, truncated)) = crate::runtime::turn_support::bounded_result_preview(result)
+    {
+        envelope["preview_truncated"] = Value::Bool(truncated);
         envelope["result_preview"] = Value::String(preview);
     }
     if let Some(presentation) = tool_presentation(name, args, result) {

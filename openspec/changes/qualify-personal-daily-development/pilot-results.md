@@ -183,3 +183,32 @@ The configured default for the repeat and release checks was OpenRouter
 Main first attempts 0/2, repeats 2/2. Stable 2/2. These smaller questions
 cannot establish recovery on the full October tasks. Formal progress remains
 0/50 tasks and 0/14 days. No GUI or external client was qualified.
+
+## Step 2 command and wait regression — 2026-12-17
+
+Step 1 [installation and primary Agent evidence](../archive/2026-12-17-align-alan-first-run-and-distribution/verification.md)
+covers A1 and A3a, including the connection failures. The Step 2 probe uses macOS
+27.3 arm64 and the same foreground CLI over real stdio in disposable homes.
+
+- Signed standalone Beta 205 (`09476c8`) combined both queued answers, then
+  timed out. Per-turn waits separated text but omitted both IDs. Exit 7 left
+  `isError` false and required finding the Action manually.
+- Candidate built on `0dd8e827` with the Step 2 patch. Run
+  `python3 scripts/harness/probe_cli_mcp.py <binary> --verify` and repeat with
+  `--per-turn`. Both passed. The probe reports the binary SHA-256.
+- A3b/A4. With no profile, a cwd alone and the project's ungranted parent
+  were refused. The Agent namespace listed the read-only grant. The Client
+  could not directly read the mounted file. A write attempt failed without a
+  process exit or a file. After explicit read-write authorization for this
+  project, a real shell read matched the first five lines of the harness
+  source byte for byte. A second boot reused the grant. Revoking each saved
+  grant blocked the next boot using it. Live unmount was outside this check.
+- B1. A command produced 20,000 digits and exited 7. Both preview and
+  presentation were capped. Reading 60 bytes then following the output offset
+  recovered the exact digits and exit. The next command returned 0 separately.
+- B2. A 1 ms wait timed out. Further waits matched both submitted IDs in
+  order, with one request for each answer at the loopback Responses fixture.
+  The source check above uses a real project copy. The fixture measures
+  attribution and replay only. No external client or model quality claim.
+
+These are regression checks. Formal sampling remains at 0/50 tasks.

@@ -60,6 +60,10 @@ pub enum EmbedEvent {
         name: String,
         status: String,
         preview: Option<String>,
+        action_path: String,
+        preview_truncated: Option<bool>,
+        exit_code: Option<i64>,
+        presentation_truncated: Option<bool>,
     },
     /// A pending yield request under `requests/<request_id>` with decoded metadata.
     PendingRequest {
@@ -728,11 +732,20 @@ impl EmbedEventStream {
 
         if is_terminal && !track.finished_emitted {
             track.finished_emitted = true;
+            let result = result_json.as_ref();
+            // A refused launch may have a wrapper failure but no process exit.
+            let command = result
+                .and_then(|r| r.get("presentation"))
+                .filter(|p| p["form"] == "command");
             self.queued.push_back(EmbedEvent::ToolFinished {
                 call_id: track.call_id.clone(),
                 name: track.name.clone(),
                 status,
                 preview,
+                action_path: format!("{}/actions/{action_id}", self.agent_path),
+                preview_truncated: result.and_then(|r| r["preview_truncated"].as_bool()),
+                exit_code: command.and_then(|p| p["exit_code"].as_i64()),
+                presentation_truncated: command.and_then(|p| p["truncated"].as_bool()),
             });
         }
     }
