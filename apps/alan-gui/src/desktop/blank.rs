@@ -618,7 +618,11 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         ),
                 ),
         ))
-        .child(view().h(px(31.)))
+        .child(crate::canvas::reading(
+            row().h(px(32.)).child(when(active, move || {
+                crate::canvas::approval_control(store, false)
+            })),
+        ))
 }
 
 #[cfg(test)]

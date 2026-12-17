@@ -99,17 +99,85 @@ pub(crate) fn message_row(message: Message, owner: Option<Store>) -> View {
 }
 
 pub(crate) fn usage_readout(i: &Instance) -> Option<String> {
-    let u = i.snap.usage.as_ref()?;
+    let line = readout(i.snap.usage.as_ref()?, false, false);
+    (!line.is_empty()).then_some(line)
+}
+
+fn readout(u: &crate::model::Usage, metrics: bool, compact: bool) -> String {
     let mut parts = Vec::new();
     if u.context_window > 0 {
-        let pct = (u.context_tokens as f64 / u.context_window as f64 * 100.0).round();
+        let pct = u.context_tokens as f64 / u.context_window as f64 * 100.;
         parts.push(format!("ctx {pct:.0}%"));
     }
-    if u.session_tokens > 0 {
-        parts.push(format!("session {} tok", compact_tokens(u.session_tokens)));
+    if metrics {
+        if let Some(hit) = u.cached_input_tokens.filter(|_| u.input_tokens > 0) {
+            let pct = hit.min(u.input_tokens) as f64 / u.input_tokens as f64 * 100.;
+            parts.push(format!("cache {pct:.0}%"));
+        }
+        if let Some(ms) = u.generation_ms.filter(|&ms| ms > 0 && u.output_tokens > 0) {
+            parts.push(format!(
+                "{:.1} tok/s",
+                u.output_tokens as f64 * 1000. / ms as f64
+            ));
+        }
+    }
+    if !compact && u.session_tokens() > 0 {
+        parts.push(format!(
+            "session {} tok",
+            compact_tokens(u.session_tokens())
+        ));
     }
     if let Some(cost) = u.session_cost_usd {
-        parts.push(format!("session {}", compact_cost(cost)));
+        parts.push(compact_cost(cost));
     }
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    parts.join(" · ")
+}
+
+pub(super) fn usage_footer(store: Store) -> View {
+    let compact = signal(false);
+    let line = move |short| {
+        store
+            .focused()
+            .and_then(|i| i.snap.usage)
+            .map(|u| readout(&u, true, short))
+            .unwrap_or_default()
+    };
+    row()
+        .flex_1()
+        .min_w(px(0.))
+        .justify_end()
+        .on_layout(move |b: &Bounds<Points>| {
+            let narrow = b.size.width.0 < 440.;
+            if compact.get_untracked() != narrow {
+                compact.set(narrow);
+            }
+        })
+        .tooltip(crate::desktop::hint(move || {
+            format!(
+                "{}\nCache shows reused input this turn.\nSpeed includes model wait and excludes tools.",
+                line(false)
+            )
+        }))
+        .child(mono_small(move || line(compact.get())).truncate())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::parse_usage;
+
+    #[test]
+    fn turn_rates_need_evidence_and_do_not_use_session_totals() {
+        let usage = parse_usage(br#"{"version":1,"input_tokens":40,"cached_input_tokens":10,"output_tokens":9,"generation_ms":1500,"session_input_tokens":400,"session_output_tokens":90}"#).unwrap();
+        assert_eq!(
+            readout(&usage, true, false),
+            "cache 25% · 6.0 tok/s · session 490 tok"
+        );
+        assert_eq!(readout(&usage, true, true), "cache 25% · 6.0 tok/s");
+        assert_eq!(readout(&usage, false, false), "session 490 tok");
+        let old = parse_usage(br#"{"version":1,"input_tokens":30,"output_tokens":20}"#).unwrap();
+        assert_eq!(readout(&old, true, false), "");
+        let zero = parse_usage(br#"{"version":1,"input_tokens":30,"cached_input_tokens":0,"output_tokens":20,"generation_ms":0}"#).unwrap();
+        assert_eq!(readout(&zero, true, false), "cache 0%");
+    }
 }

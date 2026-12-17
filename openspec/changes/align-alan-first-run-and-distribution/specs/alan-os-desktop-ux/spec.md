@@ -41,6 +41,16 @@ Without an explicit launch destination or remembered project the desktop SHALL o
 - **THEN** show the configured default model in the draft and the target Process's next model in live Chat, with reasoning effort only when known
 - **AND** keep connection identifiers in Settings, show a neutral label for an unresolved choice and retain Shell for commands
 
+#### Scenario: Understand approvals before a first send
+- **WHEN** the user opens approvals from the composer
+- **THEN** the menu describes Ask, Smart and Trusted as defaults for new chats
+- **AND** an existing chat retains its actual approval mode and distinguishes unsandboxed host access from Trusted
+
+#### Scenario: Read measured usage
+- **WHEN** a turn reports cached input or timed output
+- **THEN** the footer shows the share of input tokens served from cache or average output tokens per second when each can be computed
+- **AND** unknown measurements are omitted and narrow layouts may compact totals
+
 #### Scenario: First local command
 
 - **WHEN** a person submits a command beginning with `!` with no project and no configured model

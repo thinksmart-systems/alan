@@ -192,23 +192,36 @@ pub fn draft_font(text: &str) -> &'static str {
 }
 
 pub fn glyph(path: &'static str) -> impl IntoElement {
-    line_glyph(path, ink::text)
+    line_glyph(path, ink::text, false)
+}
+
+/// Shared indicator for the composer model and approval menus.
+pub fn dropdown_chevron(compact: bool) -> View {
+    let color = if compact { ink::muted } else { ink::text };
+    view()
+        .flex_shrink_0()
+        .child(line_glyph("M6 9l6 6 6-6", color, compact))
 }
 
 pub fn accent_glyph(path: &'static str) -> impl IntoElement {
-    line_glyph(path, ink::accent)
+    line_glyph(path, ink::accent, false)
 }
 
-fn line_glyph(path: &'static str, color: fn() -> Hsla) -> impl IntoElement {
+fn line_glyph(path: &'static str, color: fn() -> Hsla, compact: bool) -> impl IntoElement {
+    let (size, scale, weight) = if compact {
+        (ts::SMALL, 0.5, 2.)
+    } else {
+        (17., 0.7, 1.7)
+    };
     canvas(move || {
         Painter::new()
-            .scale(0.7, 0.7)
+            .scale(scale, scale)
             .stroke_color(color())
-            .line_width(1.7)
+            .line_width(weight)
             .stroke_svg(path)
     })
-    .w(px(17.))
-    .h(px(17.))
+    .w(px(size))
+    .h(px(size))
 }
 
 pub fn column() -> View {
@@ -683,7 +696,7 @@ pub fn model_tool(
                                 .text_color(ink::muted)
                         },
                     ))
-                    .child(view().flex_shrink_0().child(glyph("M6 9l6 6 6-6")))
+                    .child(dropdown_chevron(false))
             },
         ))
 }

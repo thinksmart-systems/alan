@@ -525,7 +525,6 @@ where
             .with_reasoning_controls(wire_reasoning)
             .with_session_key(session_key);
 
-        let request_start = Instant::now();
         let reasoning_effort_log = request_controls
             .reasoning_effort()
             .map(|effort| effort.to_string());
@@ -557,6 +556,7 @@ where
             agent_files.clone(),
             guardrail_probe(Arc::clone(&guardrail_context), !guardrail_regenerated),
         );
+        let request_start = Instant::now();
         let response = match Box::pin(generation.generate(
             &llm_generation,
             request,
@@ -605,6 +605,7 @@ where
                 return Err(anyhow::anyhow!(message));
             }
         };
+        let generation_ms = request_start.elapsed().as_millis() as u64;
         live.check()?;
 
         agent_files.observe(crate::runtime::metrics::Observation::generation(
@@ -623,6 +624,7 @@ where
                 &agent_files,
                 &usage,
                 u64::from(state.runtime_config.context_window_tokens),
+                generation_ms,
             )
             .await;
         }

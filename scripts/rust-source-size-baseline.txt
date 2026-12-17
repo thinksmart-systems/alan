@@ -1,9 +1,9 @@
 # Rust source files above the 1,000-line target. Keep sorted by path.
 # A file may only stay equal to this maximum or shrink with this entry tightened.
 apps/alan-gui/src/agent_bridge_tests.rs 1725
-apps/alan-gui/src/canvas.rs 2668
-apps/alan-gui/src/lib.rs 1467
-apps/alan-gui/src/model.rs 1866
+apps/alan-gui/src/canvas.rs 2543
+apps/alan-gui/src/lib.rs 1463
+apps/alan-gui/src/model.rs 1837
 apps/alan-gui/src/palette.rs 1259
 apps/alan-gui/src/state.rs 2835
 apps/alan-gui/src/worker.rs 1382

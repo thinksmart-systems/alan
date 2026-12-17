@@ -79,18 +79,27 @@ impl AgentChoice for Posture {
     }
 
     fn agent_items() -> Vec<AgentItem> {
-        vec![
-            AgentItem::new("governed", "Governed"),
-            AgentItem::new("smart", "Smart"),
-            AgentItem::new("trusted", "Trusted"),
-        ]
+        Self::ALL
+            .into_iter()
+            .map(|p| AgentItem::new(p.to_wire(), p.label()))
+            .collect()
     }
 }
 
 impl Posture {
+    pub const ALL: [Self; 3] = [Self::Governed, Self::Smart, Self::Trusted];
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Governed => "Ask before crossing a permission boundary.",
+            Self::Smart => "Alan checks actions and asks about risks.",
+            Self::Trusted => "Skip approvals within the sandbox.",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Governed => "Governed",
+            Self::Governed => "Ask",
             Self::Smart => "Smart",
             Self::Trusted => "Trusted",
         }

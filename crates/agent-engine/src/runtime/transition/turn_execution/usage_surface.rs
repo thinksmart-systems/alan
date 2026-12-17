@@ -27,7 +27,12 @@ fn add_cost(total: &mut Option<f64>, delta: Option<f64>) {
 }
 
 /// Fold one generation's reported usage into the turn and session counters.
-pub(super) fn accumulate(snapshot: &mut UiUsageSnapshot, usage: &TokenUsage, context_window: u64) {
+pub(super) fn accumulate(
+    snapshot: &mut UiUsageSnapshot,
+    usage: &TokenUsage,
+    context_window: u64,
+    generation_ms: u64,
+) {
     let input = tokens(usage.prompt_tokens);
     let output = tokens(usage.completion_tokens);
     let cached = usage.cached_prompt_tokens.map(tokens);
@@ -36,6 +41,7 @@ pub(super) fn accumulate(snapshot: &mut UiUsageSnapshot, usage: &TokenUsage, con
     snapshot.context_window = context_window;
     snapshot.input_tokens = snapshot.input_tokens.saturating_add(input);
     snapshot.output_tokens = snapshot.output_tokens.saturating_add(output);
+    add(&mut snapshot.generation_ms, Some(generation_ms));
     add(&mut snapshot.cached_input_tokens, cached);
     add(&mut snapshot.reasoning_tokens, reasoning);
     add_cost(&mut snapshot.cost_usd, usage.cost_usd);
@@ -48,6 +54,7 @@ pub(super) fn accumulate(snapshot: &mut UiUsageSnapshot, usage: &TokenUsage, con
 
 /// Zero the per-turn counters while keeping the session totals and context occupancy.
 pub(super) fn reset_turn(snapshot: &mut UiUsageSnapshot, context_window: u64) {
+    snapshot.generation_ms = None;
     snapshot.input_tokens = 0;
     snapshot.cached_input_tokens = None;
     snapshot.output_tokens = 0;
@@ -74,9 +81,14 @@ pub(super) async fn begin_turn(files: &NamespaceAgentFiles, context_window: u64)
 }
 
 /// One generation settled with provider-reported usage.
-pub(super) async fn record(files: &NamespaceAgentFiles, usage: &TokenUsage, context_window: u64) {
+pub(super) async fn record(
+    files: &NamespaceAgentFiles,
+    usage: &TokenUsage,
+    context_window: u64,
+    generation_ms: u64,
+) {
     update(files, |snapshot| {
-        accumulate(snapshot, usage, context_window)
+        accumulate(snapshot, usage, context_window, generation_ms)
     })
     .await;
 }
@@ -103,8 +115,9 @@ mod tests {
             cost_usd: Some(0.5),
             ..usage(10, 4)
         };
-        accumulate(&mut snapshot, &first, 1000);
-        accumulate(&mut snapshot, &usage(30, 5), 1000);
+        accumulate(&mut snapshot, &first, 1000, 400);
+        accumulate(&mut snapshot, &usage(30, 5), 1000, 1100);
+        assert_eq!(snapshot.generation_ms, Some(1500));
 
         assert_eq!(snapshot.input_tokens, 40);
         assert_eq!(snapshot.output_tokens, 9);
@@ -127,9 +140,10 @@ mod tests {
             cached_prompt_tokens: Some(1),
             ..usage(10, 4)
         };
-        accumulate(&mut snapshot, &metered, 1000);
+        accumulate(&mut snapshot, &metered, 1000, 600);
 
         reset_turn(&mut snapshot, 2000);
+        assert_eq!(snapshot.generation_ms, None);
 
         assert_eq!(snapshot.input_tokens, 0);
         assert_eq!(snapshot.cached_input_tokens, None);
@@ -148,7 +162,7 @@ mod tests {
             cost_usd: Some(f64::NAN),
             ..usage(-5, -1)
         };
-        accumulate(&mut snapshot, &invalid, 0);
+        accumulate(&mut snapshot, &invalid, 0, 0);
         assert_eq!(snapshot.input_tokens, 0);
         assert_eq!(snapshot.output_tokens, 0);
         assert_eq!(snapshot.cost_usd, None);

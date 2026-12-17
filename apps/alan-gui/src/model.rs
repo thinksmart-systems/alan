@@ -618,59 +618,30 @@ pub fn plan_glyph(status: &str) -> &'static str {
 }
 
 /// Consumption figures from `machine/ui/usage`.
-#[derive(Clone, Debug, Default)]
-pub struct Usage {
-    pub input_tokens: u64,
-    pub cached_input_tokens: Option<u64>,
-    pub output_tokens: u64,
-    pub reasoning_tokens: Option<u64>,
-    pub context_tokens: u64,
-    pub context_window: u64,
-    pub session_tokens: u64,
-    pub session_input_tokens: u64,
-    pub session_cached_input_tokens: Option<u64>,
-    pub session_output_tokens: u64,
-    pub cost_usd: Option<f64>,
-    pub session_cost_usd: Option<f64>,
-}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Usage(UiUsageSnapshot);
 
-impl PartialEq for Usage {
-    fn eq(&self, other: &Self) -> bool {
-        self.input_tokens == other.input_tokens
-            && self.cached_input_tokens == other.cached_input_tokens
-            && self.output_tokens == other.output_tokens
-            && self.reasoning_tokens == other.reasoning_tokens
-            && self.context_tokens == other.context_tokens
-            && self.context_window == other.context_window
-            && self.session_tokens == other.session_tokens
-            && self.session_input_tokens == other.session_input_tokens
-            && self.session_cached_input_tokens == other.session_cached_input_tokens
-            && self.session_output_tokens == other.session_output_tokens
-            && self.cost_usd.map(f64::to_bits) == other.cost_usd.map(f64::to_bits)
-            && self.session_cost_usd.map(f64::to_bits) == other.session_cost_usd.map(f64::to_bits)
+// Private construction from JSON (or zero defaults) excludes NaN costs.
+impl Eq for Usage {}
+
+impl std::ops::Deref for Usage {
+    type Target = UiUsageSnapshot;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-impl Eq for Usage {}
+impl Usage {
+    pub fn session_tokens(&self) -> u64 {
+        self.session_input_tokens
+            .saturating_add(self.session_output_tokens)
+    }
+}
 
 pub fn parse_usage(bytes: &[u8]) -> Option<Usage> {
-    let snap = serde_json::from_slice::<UiUsageSnapshot>(bytes).ok()?;
-    let usage = Usage {
-        input_tokens: snap.input_tokens,
-        cached_input_tokens: snap.cached_input_tokens,
-        output_tokens: snap.output_tokens,
-        reasoning_tokens: snap.reasoning_tokens,
-        context_tokens: snap.context_tokens,
-        context_window: snap.context_window,
-        session_tokens: snap.session_input_tokens + snap.session_output_tokens,
-        session_input_tokens: snap.session_input_tokens,
-        session_cached_input_tokens: snap.session_cached_input_tokens,
-        session_output_tokens: snap.session_output_tokens,
-        cost_usd: snap.cost_usd,
-        session_cost_usd: snap.session_cost_usd,
-    };
+    let usage = Usage(serde_json::from_slice(bytes).ok()?);
     (usage.context_window > 0
-        || usage.session_tokens > 0
+        || usage.session_tokens() > 0
         || usage.input_tokens > 0
         || usage.output_tokens > 0
         || usage.cost_usd.is_some()
@@ -1700,7 +1671,7 @@ not json
             &["/mnt/code · rw".into()],
         );
         assert_eq!(turn, TurnTelemetry::default());
-        assert_eq!(totals.session_tokens, 750);
+        assert_eq!(totals.session_tokens(), 750);
     }
 
     #[test]
