@@ -83,7 +83,7 @@ Quick Open SHALL find authorized working targets regardless of tile visibility. 
 
 #### Scenario: Navigate with no sidebar or Activity page
 - **WHEN** the user searches from a blank desktop or an open Agent
-- **THEN** Quick Open offers projects, attached sessions, explicit attachment, Agent focus, work creation, Quick Chat and Settings without a second project selector
+- **THEN** Quick Open offers projects, attached sessions, explicit attachment, Agent focus, work creation, new chat with or without a project and Settings without a second project selector
 - **AND** the system bar keeps activity counts, decision access and shutdown accounting independent of tile visibility
 
 ### Requirement: Inspector and Namespace have distinct owners
