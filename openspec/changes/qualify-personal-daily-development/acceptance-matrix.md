@@ -54,7 +54,7 @@ Report independent Alan, external OS use and delegated reasoning separately.
 |---|---|
 | A1 | Clean install and upgrade identify the actual CLI or app executable. CLI-only still works. |
 | A2 | Each external client registers once with consent, loads and calls a tool, detects stale versions and disconnects without losing custom settings. |
-| A3a | With neither external client installed, enter a real task in Alan, cancel and retry login without losing the draft, authorize the project, submit once and independently verify the answer. Returning users skip setup. |
+| A3a | Enter a real task in Alan without relying on Codex or Antigravity. Check draft retention on cancellation and retry. Returning users reuse an existing connection without signing out. Authorize the project, submit once and independently verify the answer. Distinguish setup cancellation, simulated denial and live OAuth in the evidence. |
 | A3b | Without an Alan model, read authorized files or run a permitted explicit command with no model calls. |
 | A4 | Verify minimal project scope, refusal, optional remembered grant, reuse and revocation. |
 | B1 | A failing command exposes its actual exit, truncation and corresponding evidence. |

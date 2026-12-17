@@ -197,6 +197,15 @@ impl Session {
         tag_current_turn_actions(&mut actions, &tape, &events);
         let (requests, requests_complete) = self.pending_requests(agent).await;
         let plan = parse_plan(&sh.cat(&ui("plan")).await.unwrap_or_default());
+        let models = sh.cat(&ui("models")).await.unwrap_or_default();
+        let next_model = serde_json::from_slice::<alan_agent_protocol::UiModelSnapshot>(&models)
+            .ok()
+            .filter(|m| {
+                m.known
+                    && m.is_valid()
+                    && m.process_path.strip_prefix("/proc/") == agent.strip_prefix("/agent/")
+            })
+            .and_then(|m| m.selected_next);
         let usage = parse_usage(&sh.cat(&ui("usage")).await.unwrap_or_default());
         let budget = parse_budget(&sh.cat(&ui("budget")).await.unwrap_or_default());
         let grants = self.grants().await;
@@ -238,6 +247,7 @@ impl Session {
             actions,
             requests,
             plan,
+            next_model,
             usage,
             budget,
             telemetry,
@@ -869,6 +879,7 @@ pub struct Snapshot {
     pub actions: Vec<ActionReceipt>,
     pub requests: Vec<PendingRequest>,
     pub plan: Vec<PlanStep>,
+    pub next_model: Option<alan_agent_protocol::UiModelBinding>,
     pub usage: Option<Usage>,
     pub budget: Option<Budget>,
     pub telemetry: TurnTelemetry,

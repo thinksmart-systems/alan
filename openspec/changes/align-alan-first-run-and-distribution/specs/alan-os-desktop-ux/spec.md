@@ -35,6 +35,12 @@ Without an explicit launch destination or remembered project the desktop SHALL o
 - **WHEN** a person enters a task and cancels connection or project selection
 - **THEN** the original draft remains available and no input has been submitted
 
+#### Scenario: Identify the next model without exposing profile IDs
+
+- **WHEN** the user composes a message in a new draft or a live Agent
+- **THEN** show the configured default model in the draft and the target Process's next model in live Chat, with reasoning effort only when known
+- **AND** keep connection identifiers in Settings, show a neutral label for an unresolved choice and retain Shell for commands
+
 #### Scenario: First local command
 
 - **WHEN** a person submits a command beginning with `!` with no project and no configured model
