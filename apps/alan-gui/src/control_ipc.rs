@@ -267,12 +267,15 @@ fn start_control_servers_with_bridge(
     Owner::detached().run(move || {
         drop(spawn(async move {
             while let Some(env) = rx.recv().await {
-                let response = dispatch_for_channel_with_bridge(
-                    &engine_registry,
-                    bridge.as_ref(),
-                    env.channel,
-                    &env.request,
-                );
+                let response = if bridge.as_ref().is_some_and(|b| !b.is_attached()) {
+                    IpcResponse::err(
+                        env.request.id.clone(),
+                        "detached",
+                        LiveBridgeError::Detached.to_string(),
+                    )
+                } else {
+                    dispatch_for_channel(&engine_registry, env.channel, &env.request)
+                };
                 let _ = env.reply_tx.send(response);
             }
         }));
@@ -374,24 +377,6 @@ pub fn apply_ap_viewport_hint(
         json!({ "steps": [{ "ref": control_id, "action": action, "args": [value] }] }),
     );
     dispatch_viewport_ipc_request(registry, &req)
-}
-
-pub(crate) fn dispatch_for_channel_with_bridge(
-    registry: &AgentRegistry,
-    bridge: Option<&LiveAgentBridge>,
-    channel: ControlChannel,
-    req: &IpcRequest,
-) -> IpcResponse {
-    if let Some(bridge) = bridge
-        && !bridge.is_attached()
-    {
-        return IpcResponse::err(
-            req.id.clone(),
-            "detached",
-            LiveBridgeError::Detached.to_string(),
-        );
-    }
-    dispatch_for_channel(registry, channel, req)
 }
 
 pub(crate) fn dispatch_for_channel(

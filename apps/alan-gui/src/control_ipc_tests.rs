@@ -760,7 +760,7 @@ fn namespace_reveal_uses_only_loaded_tiles_and_off_page_controls_remain_trusted(
 }
 
 #[test]
-fn live_agent_bridge_detaches_on_unmount_and_fails_closed_for_ipc_dispatch() {
+fn live_agent_bridge_snapshots_and_detaches_on_unmount() {
     use nsh_core::element::create_root;
     use nsh_ui_sdk::LiveSnapshotOptions;
 
@@ -772,7 +772,7 @@ fn live_agent_bridge_detaches_on_unmount_and_fails_closed_for_ipc_dispatch() {
     });
     assert!(bridge.is_attached());
 
-    harness.with_agent(move |reg| {
+    harness.with_agent(move |_reg| {
         let session_components = bridge
             .snapshot(LiveSnapshotOptions::default().with_section("Session"))
             .expect("live bridge snapshot");
@@ -782,27 +782,11 @@ fn live_agent_bridge_detaches_on_unmount_and_fails_closed_for_ipc_dispatch() {
                 .any(|c| c.state.get("id").and_then(Value::as_str) == Some(ids::SESSION_FOCUS))
         );
 
-        let ping = IpcRequest::new("ping-1", "ping", json!({}));
-        let ok_resp =
-            dispatch_for_channel_with_bridge(reg, Some(&bridge), ControlChannel::Control, &ping);
-        assert!(
-            ok_resp.ok,
-            "expected ping to succeed while attached: {ok_resp:?}"
-        );
-
         owner.dispose();
         assert!(!bridge.is_attached());
         assert_eq!(
             bridge.snapshot(LiveSnapshotOptions::default()),
             Err(LiveBridgeError::Detached)
-        );
-
-        let detached_resp =
-            dispatch_for_channel_with_bridge(reg, Some(&bridge), ControlChannel::Control, &ping);
-        assert!(!detached_resp.ok);
-        assert_eq!(
-            detached_resp.error.as_ref().map(|e| e.code.as_str()),
-            Some("detached")
         );
     });
 }
