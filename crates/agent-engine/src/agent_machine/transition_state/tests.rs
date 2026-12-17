@@ -247,6 +247,7 @@ fn test_latest_pending_key_tracks_cross_type_insertion_order() {
 fn test_turn_state_buffers_inband_submissions_fifo() {
     let mut state = AgentMachine::new();
     state.push_buffered_inband_submission(Submission {
+        input_source: None,
         intent: Default::default(),
         id: "s1".to_string(),
         op: alan_agent_protocol::Op::Input {
@@ -255,6 +256,7 @@ fn test_turn_state_buffers_inband_submissions_fifo() {
         },
     });
     state.push_buffered_inband_submission(Submission {
+        input_source: None,
         intent: Default::default(),
         id: "s2".to_string(),
         op: alan_agent_protocol::Op::Resume {
@@ -287,6 +289,7 @@ fn test_turn_state_buffers_inband_submissions_fifo() {
 fn test_turn_state_drain_buffered_inband_submissions_preserves_order() {
     let mut state = AgentMachine::new();
     state.push_buffered_inband_submission(Submission {
+        input_source: None,
         intent: Default::default(),
         id: "s1".to_string(),
         op: alan_agent_protocol::Op::Input {
@@ -295,6 +298,7 @@ fn test_turn_state_drain_buffered_inband_submissions_preserves_order() {
         },
     });
     state.push_buffered_inband_submission(Submission {
+        input_source: None,
         intent: Default::default(),
         id: "s2".to_string(),
         op: alan_agent_protocol::Op::Resume {
@@ -316,6 +320,7 @@ fn test_turn_state_drain_buffered_inband_submissions_preserves_order() {
 fn test_clear_buffered_inband_submissions_returns_count() {
     let mut state = AgentMachine::new();
     state.push_buffered_inband_submission(Submission {
+        input_source: None,
         intent: Default::default(),
         id: "s1".to_string(),
         op: alan_agent_protocol::Op::Input {
@@ -324,6 +329,7 @@ fn test_clear_buffered_inband_submissions_returns_count() {
         },
     });
     state.push_buffered_inband_submission(Submission {
+        input_source: None,
         intent: Default::default(),
         id: "s2".to_string(),
         op: alan_agent_protocol::Op::Input {

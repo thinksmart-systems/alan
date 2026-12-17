@@ -8,6 +8,7 @@ async fn command_handler_projects_namespace_result_and_missing_tool_diagnostic()
         handle_submission_with_cancel(
             &mut state,
             Submission {
+                input_source: None,
                 id: id.to_string(),
                 intent: alan_agent_protocol::InputIntent::Command,
                 op: Op::Input {

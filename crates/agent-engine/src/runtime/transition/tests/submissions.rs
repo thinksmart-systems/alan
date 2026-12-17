@@ -177,6 +177,7 @@ async fn command_steering_requires_ordered_admission() {
     ));
     for (op, error_text) in cases {
         let submission = Submission {
+            input_source: None,
             id: uuid::Uuid::new_v4().to_string(),
             intent: InputIntent::Command,
             op,

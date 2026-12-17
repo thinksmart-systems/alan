@@ -98,3 +98,18 @@ pub(super) fn allowed_command(command: &str) -> bool {
     };
     matches!(command, "compact" | "interrupt") || command.starts_with("queue-v1 interrupt ")
 }
+
+// Stamp the final buffered payload after the live connection check. An adapter
+// cannot present itself as a desktop writer. Legacy text keeps its wire format.
+pub(super) fn external_input(data: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+    const MAGIC: &[u8] = b"alan-input-v1\n";
+    let Some(payload) = data.strip_prefix(MAGIC) else {
+        return Ok(data.to_vec());
+    };
+    let mut record: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(payload).map_err(|_| ErrorCode::BadRequest)?;
+    record.insert("input_source".into(), "external_agent".into());
+    let mut bytes = MAGIC.to_vec();
+    serde_json::to_writer(&mut bytes, &record).map_err(|_| ErrorCode::BadRequest)?;
+    Ok(bytes)
+}

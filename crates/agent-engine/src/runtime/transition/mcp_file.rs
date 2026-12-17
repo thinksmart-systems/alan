@@ -45,7 +45,13 @@ where
     let body = format!("MCP · {}", call.name);
     let writer = files.begin_tape_generation().await?;
     let recorded = writer
-        .append_input_record(&body, &submission.id, submission.intent)
+        .append_input_record(
+            &body,
+            Some(&submission.id),
+            &[],
+            Some(submission.intent),
+            submission.input_source,
+        )
         .await;
     let closed = writer.finish().await;
     recorded.and(closed)?;

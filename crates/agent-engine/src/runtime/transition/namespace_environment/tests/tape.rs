@@ -53,7 +53,7 @@ async fn engine_tape_writer_holds_generating_lease_and_allows_readers() {
 
 #[test]
 fn tape_record_shape_is_content_addressable_ready() {
-    let record = tape_record_bytes("assistant", "stable text", None, &[], None).unwrap();
+    let record = tape_record_bytes("assistant", "stable text", None, &[], None, None).unwrap();
     assert_eq!(
         String::from_utf8(record).unwrap(),
         r#"{"version":1,"kind":"message","role":"assistant","content":"stable text"}"#.to_string()
@@ -232,6 +232,12 @@ async fn recovered_dialogue_preserves_command_intent_without_requeueing_or_new_r
         .await
         .unwrap();
     source.add_user_message("!pwd");
+    let mut input = alan_agent_protocol::Submission::new(alan_agent_protocol::Op::Input {
+        parts: vec![crate::tape::ContentPart::text("pwd")],
+        mode: alan_agent_protocol::InputMode::FollowUp,
+    });
+    input.input_source = Some(alan_agent_protocol::InputSource::ExternalAgent);
+    source.accept_input(&input);
     source.add_command_message(vec![crate::tape::ContentPart::text("pwd")]);
     source.flush().await;
     let path = source.rollout_path().unwrap().clone();
@@ -267,6 +273,8 @@ async fn recovered_dialogue_preserves_command_intent_without_requeueing_or_new_r
     assert!(records[0].get("input_intent").is_none());
     assert_eq!(records[1]["content"], "pwd");
     assert_eq!(records[1]["input_intent"], "command");
+    assert!(records[0].get("input_source").is_none());
+    assert_eq!(records[1]["input_source"], "external_agent");
     assert!(
         records
             .iter()

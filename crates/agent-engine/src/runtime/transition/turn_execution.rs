@@ -220,11 +220,12 @@ where
         .filter(|input| !input.trim().is_empty())
     {
         writer
-            .append_record(
-                "user",
+            .append_input_record(
                 &input,
                 state.machine.current_submission_id(),
                 state.machine.related_submission_ids(),
+                None,
+                state.machine.input_source(),
             )
             .await?;
     }

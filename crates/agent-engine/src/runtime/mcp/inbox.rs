@@ -84,6 +84,7 @@ impl McpInbox {
             },
         );
         permit.send(Submission {
+            input_source: None,
             id: id.clone(),
             intent: InputIntent::ForceAgent,
             op: Op::Input {

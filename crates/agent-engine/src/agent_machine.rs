@@ -273,6 +273,11 @@ impl AgentMachine {
             self.user_turn_ordinal = self.user_turn_ordinal.saturating_add(1);
         }
         let message = Message::User {
+            input_source: if count_as_turn {
+                self.input_source()
+            } else {
+                None
+            },
             parts,
             input_intent,
         };
