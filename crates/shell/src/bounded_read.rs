@@ -40,13 +40,15 @@ impl ReadFid {
     }
 
     pub(super) async fn close(&mut self) -> Result<(), ErrorCode> {
-        if !std::mem::replace(&mut self.active, false) {
+        if !self.active {
             return Ok(());
         }
-        tokio::time::timeout(CLEANUP_TIMEOUT, self.shell.clunk(self.fid))
+        let result = tokio::time::timeout(CLEANUP_TIMEOUT, self.shell.clunk(self.fid))
             .await
             .map_err(|_| ErrorCode::Io)
-            .and_then(|result| result)
+            .and_then(|result| result);
+        self.active = false;
+        result
     }
 }
 
