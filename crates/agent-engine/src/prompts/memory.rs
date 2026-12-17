@@ -7,6 +7,7 @@ use tracing::debug;
 
 pub const MEMORY_USER_FILENAME: &str = "USER.md";
 pub const MEMORY_STORE_FILENAME: &str = "MEMORY.md";
+pub const MEMORY_INDEX_FILENAME: &str = "_index.md";
 pub const MEMORY_HANDOFFS_DIRNAME: &str = "handoffs";
 pub const MEMORY_LATEST_FILENAME: &str = "LATEST.md";
 pub const MEMORY_DAILY_DIRNAME: &str = "daily";
@@ -93,13 +94,22 @@ pub fn load_memory_store_bootstrap_files(memory_dir: &Path) -> Vec<MemoryStoreBo
             MEMORY_STORE_FILENAME.to_string(),
             memory_dir.join(MEMORY_STORE_FILENAME),
         ),
-        read_memory_file(
-            format!("{MEMORY_HANDOFFS_DIRNAME}/{MEMORY_LATEST_FILENAME}"),
-            memory_dir
-                .join(MEMORY_HANDOFFS_DIRNAME)
-                .join(MEMORY_LATEST_FILENAME),
-        ),
     ];
+
+    let index_path = memory_dir.join(MEMORY_INDEX_FILENAME);
+    if index_path.is_file() {
+        files.push(read_memory_file(
+            MEMORY_INDEX_FILENAME.to_string(),
+            index_path,
+        ));
+    }
+
+    files.push(read_memory_file(
+        format!("{MEMORY_HANDOFFS_DIRNAME}/{MEMORY_LATEST_FILENAME}"),
+        memory_dir
+            .join(MEMORY_HANDOFFS_DIRNAME)
+            .join(MEMORY_LATEST_FILENAME),
+    ));
 
     files.extend(
         latest_daily_note_targets(memory_dir)
@@ -115,6 +125,7 @@ pub(crate) fn memory_store_tracked_paths(memory_dir: &Path) -> Vec<PathBuf> {
         memory_dir.to_path_buf(),
         memory_dir.join(MEMORY_USER_FILENAME),
         memory_dir.join(MEMORY_STORE_FILENAME),
+        memory_dir.join(MEMORY_INDEX_FILENAME),
         memory_dir
             .join(MEMORY_HANDOFFS_DIRNAME)
             .join(MEMORY_LATEST_FILENAME),
@@ -362,5 +373,25 @@ mod tests {
         assert!(prompt.contains("daily/2026-04-15.md"));
         assert!(prompt.contains("newer"));
         assert!(!prompt.contains("daily/2026-04-14.md"));
+    }
+
+    #[test]
+    fn test_render_memory_store_context_surfaces_index_only_when_present() {
+        let temp_dir = TempDir::new().unwrap();
+        let memory_dir = temp_dir.path().join("memory");
+        ensure_memory_store_layout_at(&memory_dir).unwrap();
+
+        let without_index = render_memory_store_context(&memory_dir);
+        assert!(!without_index.contains("_index.md"));
+
+        fs::write(
+            memory_dir.join(MEMORY_INDEX_FILENAME),
+            "## Engineering\n- [[testing]] — Local test commands and pitfalls\n",
+        )
+        .unwrap();
+        let with_index = render_memory_store_context(&memory_dir);
+        assert!(with_index.contains("Memory Store path: /memory/_index.md"));
+        assert!(with_index.contains("[[testing]]"));
+        assert!(memory_store_tracked_paths(&memory_dir).contains(&memory_dir.join("_index.md")));
     }
 }

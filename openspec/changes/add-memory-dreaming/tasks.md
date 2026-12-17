@@ -12,9 +12,9 @@
 
 ## 3. Bootstrap Index, Recall, and Morning Alignment Brief
 
-- [ ] 3.1 Update `crates/agent-engine/src/prompts/memory.rs` to surface bounded `_index.md` in `## Memory Store Bootstrap` when present, and verify `memory_recall.rs` + `alan-memfs` `recall/<query>` preserve `[[slug]]` links in excerpts.
-- [ ] 3.2 Implement timezone-aware daily morning brief config (`memory.brief_time`, default `"09:00"` local time, `"off"` to disable) and once-per-day startup presentation that stays silent when no substantive updates or conflicts occurred.
-- [ ] 3.3 Add minimal troubleshooting escape hatch `alan memory dream [--domain <DOMAIN>] [--dry-run]` in `crates/alan/src/cli/memory`.
+- [x] 3.1 Update `crates/agent-engine/src/prompts/memory.rs` to surface bounded `_index.md` in `## Memory Store Bootstrap` when present, and verify `memory_recall.rs` + `alan-memfs` `recall/<query>` preserve `[[slug]]` links in excerpts.
+- [x] 3.2 Implement timezone-aware daily morning brief config (`memory.brief_time`, default `"09:00"` local time, `"off"` to disable) and once-per-day startup presentation that stays silent when no substantive updates or conflicts occurred.
+- [x] 3.3 Add minimal troubleshooting escape hatch `alan memory dream [--domain <DOMAIN>] [--dry-run]` in `crates/alan/src/cli/memory`.
 
 ## 4. Verification and Delivery
 

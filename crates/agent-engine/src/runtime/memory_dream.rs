@@ -356,6 +356,65 @@ pub fn dream_state_path(memory_dir: &Path) -> PathBuf {
     memory_dir.join(DREAM_STATE_FILENAME)
 }
 
+/// Validate a configured `memory.brief_time` value (`"HH:MM"` 24-hour clock or `"off"`).
+pub fn validate_brief_time(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return Ok("off".to_string());
+    }
+    let Some((hh, mm)) = trimmed.split_once(':') else {
+        anyhow::bail!("invalid memory.brief_time `{raw}`: expected `HH:MM` or `off`");
+    };
+    if hh.len() != 2 || mm.len() != 2 {
+        anyhow::bail!("invalid memory.brief_time `{raw}`: expected `HH:MM` or `off`");
+    }
+    let hour: u8 = hh
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid hour in memory.brief_time `{raw}`"))?;
+    let minute: u8 = mm
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid minute in memory.brief_time `{raw}`"))?;
+    if hour > 23 || minute > 59 {
+        anyhow::bail!("out-of-range memory.brief_time `{raw}`: expected 00:00..=23:59 or `off`");
+    }
+    Ok(format!("{hour:02}:{minute:02}"))
+}
+
+/// Evaluate whether a daily morning brief is due right now in the user's local timezone.
+///
+/// Returns `Ok(Some(brief))` only when `brief_time` is enabled, local wall-clock time has
+/// reached `brief_time`, today has not yet been briefed, and substantive updates or conflicts
+/// exist. Returns `Ok(None)` when Alan should stay silent.
+pub fn evaluate_morning_brief_for_local_now(
+    memory_dir: &Path,
+    brief_time: &str,
+) -> Result<Option<PendingMorningBrief>> {
+    let normalized = validate_brief_time(brief_time)?;
+    let state = load_dream_state(memory_dir)?;
+    let local_now = chrono::Local::now();
+    let local_date = local_now.format("%Y-%m-%d").to_string();
+    let local_hhmm = local_now.format("%H:%M").to_string();
+    if !state.brief_due_for_local_time(&local_date, &local_hhmm, &normalized) {
+        return Ok(None);
+    }
+    Ok(state.pending_brief)
+}
+
+/// Mark today's daily morning brief as presented or dismissed in `.dream-state.json`.
+///
+/// Returns `Ok(true)` if a pending brief was cleared, or `Ok(false)` if none was pending.
+pub fn dismiss_morning_brief_for_local_today(memory_dir: &Path) -> Result<bool> {
+    let mut state = load_dream_state(memory_dir)?;
+    let had_pending = state
+        .pending_brief
+        .as_ref()
+        .is_some_and(PendingMorningBrief::has_substantive_content);
+    let local_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    state.mark_brief_presented(local_date);
+    save_dream_state_atomic(memory_dir, &state)?;
+    Ok(had_pending)
+}
+
 /// Load `.dream-state.json` from `memory_dir`, returning [`DreamState::default`] when absent.
 pub fn load_dream_state(memory_dir: &Path) -> Result<DreamState> {
     let path = dream_state_path(memory_dir);

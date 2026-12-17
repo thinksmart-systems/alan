@@ -888,3 +888,55 @@ async fn run_memory_dream_aborts_stale_commit_when_store_changes_concurrently() 
         "# Memory\nconcurrent promotion update\n"
     );
 }
+
+#[test]
+fn recall_preserves_wiki_slug_links_and_brief_time_validates() {
+    let temp = TempDir::new().expect("tempdir");
+    fs::create_dir_all(temp.path().join("topics")).expect("topics dir");
+    fs::write(
+        temp.path().join("topics/release-pipeline.md"),
+        "---\nname: release-pipeline\ndescription: Release steps\n---\n\nSee [[signing-keys]] before cutting a release.\n",
+    )
+    .expect("write topic");
+
+    let hits = search_memory_store(temp.path(), "active", "release cutting", None, 5);
+    assert_eq!(hits.len(), 1);
+    assert!(
+        hits[0].snippet.contains("[[signing-keys]]"),
+        "recall excerpt must preserve wiki cross-links: {}",
+        hits[0].snippet
+    );
+
+    assert_eq!(validate_brief_time("09:00").unwrap(), "09:00");
+    assert_eq!(validate_brief_time("off").unwrap(), "off");
+    assert_eq!(validate_brief_time("OFF").unwrap(), "off");
+    assert!(validate_brief_time("25:00").is_err());
+    assert!(validate_brief_time("9:00").is_err());
+
+    let mut state = DreamState::default();
+    state.record_committed_dream(
+        Utc::now(),
+        &["r-1".to_string()],
+        vec!["MEMORY.md:rev-0001".to_string()],
+        vec!["Updated release checklist".to_string()],
+        Vec::new(),
+    );
+    save_dream_state_atomic(temp.path(), &state).expect("save dream state");
+
+    assert!(
+        evaluate_morning_brief_for_local_now(temp.path(), "00:00")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        evaluate_morning_brief_for_local_now(temp.path(), "off")
+            .unwrap()
+            .is_none()
+    );
+    assert!(dismiss_morning_brief_for_local_today(temp.path()).unwrap());
+    assert!(
+        evaluate_morning_brief_for_local_now(temp.path(), "00:00")
+            .unwrap()
+            .is_none()
+    );
+}
