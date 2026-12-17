@@ -1,0 +1,406 @@
+//! Tape messages, structured tape frames, action receipts, and UTF-8 stream decoding.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+/// Upper bound on transcript messages kept per instance (tail of the Tape).
+pub const MAX_MESSAGES: usize = 200;
+/// Upper bound on Action receipts kept per instance.
+pub const MAX_ACTIONS: usize = 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    User,
+    Command,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Message {
+    pub command_id: Option<String>,
+    pub output: Option<(String, i32, String)>,
+    pub role: Role,
+    pub text: String,
+}
+
+/// One Action receipt (`actions/<id>`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ActionReceipt {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub title: String,
+    pub command: Option<String>,
+    pub in_current_turn: bool,
+}
+
+impl ActionReceipt {
+    pub fn from_files(id: &str, name: &str, status: &str, result: &str) -> Self {
+        let trimmed_name = name.trim().to_string();
+        let parsed = serde_json::from_str::<Value>(result).ok();
+        let title = parsed
+            .as_ref()
+            .and_then(|v| v.get("title").and_then(Value::as_str).map(str::to_string))
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| trimmed_name.clone());
+        // A Bash title can contain just the first line of a longer script.
+        // Use the command presentation or an explicit legacy command only.
+        let command = parsed.as_ref().and_then(|v| {
+            if !matches!(
+                trimmed_name.as_str(),
+                "bash" | "exec" | "shell" | "command" | "run_command"
+            ) {
+                return None;
+            }
+            let presentation = &v["presentation"];
+            let cmd = if presentation["form"] == "command" {
+                presentation.get("cmdline")
+            } else {
+                v.get("command").or_else(|| v.get("cmd"))
+            };
+            cmd.and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let status = status.trim();
+        let contradicted = parsed.as_ref().is_some_and(|v| {
+            v["success"] == false
+                || v["outcome"]["success"] == false
+                || [&v["exit_code"], &v["presentation"]["exit_code"]]
+                    .into_iter()
+                    .any(|code| !code.is_null() && code.as_i64() != Some(0))
+        });
+        let status = if Self::is_success(status) && contradicted {
+            "failed"
+        } else {
+            status
+        };
+        Self {
+            id: id.to_string(),
+            name: trimmed_name,
+            status: status.to_string(),
+            title,
+            command,
+            in_current_turn: true,
+        }
+    }
+
+    fn is_success(status: &str) -> bool {
+        matches!(status, "ok" | "completed" | "succeeded" | "done")
+    }
+
+    pub fn succeeded(&self) -> bool {
+        Self::is_success(&self.status)
+    }
+
+    pub fn running(&self) -> bool {
+        self.status == "running"
+    }
+
+    pub fn glyph(&self) -> &'static str {
+        if self.running() {
+            "●"
+        } else if self.succeeded() {
+            "✓"
+        } else {
+            "–"
+        }
+    }
+}
+
+// A recovered dialogue has display-only user messages without submission IDs.
+// Restored action receipts are republished after them, independently of turn order.
+fn user_input_admitted(line: &str) -> Option<bool> {
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    (v["kind"] == "message" && v["role"] == "user").then(|| {
+        v["submission_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+    })
+}
+
+/// Tag `actions` with whether each action belongs to the current/latest turn
+/// (created since the last `TapeKind::Input` boundary in `{agent}/machine/tape`),
+/// by correlating `tape:<len>` and `action:<id>` records in `{agent}/events`.
+pub fn tag_current_turn_actions(
+    actions: &mut [ActionReceipt],
+    tape_bytes: &[u8],
+    events_bytes: &[u8],
+) {
+    let mut total_inputs = 0usize;
+    let mut admitted = false;
+    for line in String::from_utf8_lossy(tape_bytes).lines() {
+        if let Some(live) = user_input_admitted(line) {
+            total_inputs += 1;
+            admitted = live;
+        }
+    }
+    if !admitted {
+        for action in actions {
+            action.in_current_turn = false;
+        }
+        return;
+    }
+
+    let events_text = String::from_utf8_lossy(events_bytes);
+    let mut tape_cursor = 0usize;
+    let mut seen_inputs = 0usize;
+    let mut saw_tape_event = false;
+    let mut action_turn: HashMap<String, usize> = HashMap::new();
+
+    for line in events_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(len_str) = line.strip_prefix("tape:") {
+            let Ok(len) = len_str.parse::<usize>() else {
+                continue;
+            };
+            saw_tape_event = true;
+            let end = tape_cursor.saturating_add(len);
+            if end > tape_bytes.len() {
+                seen_inputs = total_inputs.saturating_add(1);
+                tape_cursor = tape_bytes.len();
+                continue;
+            }
+            let slice = String::from_utf8_lossy(&tape_bytes[tape_cursor..end]);
+            for tape_line in slice.lines() {
+                if user_input_admitted(tape_line).is_some() {
+                    seen_inputs += 1;
+                }
+            }
+            tape_cursor = end;
+        } else if let Some(id) = line.strip_prefix("action:") {
+            let id = id.trim();
+            if !id.is_empty() {
+                action_turn.entry(id.to_string()).or_insert(seen_inputs);
+            }
+        }
+    }
+
+    if !saw_tape_event {
+        for action in actions {
+            action.in_current_turn = false;
+        }
+        return;
+    }
+
+    for action in actions {
+        action.in_current_turn = action_turn.get(&action.id).copied() == Some(total_inputs);
+    }
+}
+
+/// Tail of the Tape's JSONL messages, ignoring other record kinds.
+pub fn parse_tape(bytes: &[u8], limit: usize) -> Vec<Message> {
+    tape_with_ids(bytes, limit).0
+}
+
+pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<String>) {
+    let mut ids = Vec::new();
+    let text = String::from_utf8_lossy(bytes);
+    let mut messages: Vec<Message> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| v["kind"] == "message")
+        .filter_map(|v| {
+            let content = v.get("content")?.as_str()?.to_string();
+            if content.trim().is_empty() {
+                return None;
+            }
+            let role = match v.get("role")?.as_str()? {
+                "user" if v["input_intent"] == "command" => Role::Command,
+                "user" => Role::User,
+                "assistant" => Role::Assistant,
+                _ => return None,
+            };
+            let submission = v["submission_id"].as_str();
+            if matches!(role, Role::User | Role::Command)
+                && let Some(id) = submission
+            {
+                ids.push(id.to_owned());
+            }
+            Some(Message {
+                command_id: submission
+                    .filter(|s| role == Role::Command && !s.is_empty())
+                    .map(str::to_owned),
+                output: None,
+                role,
+                text: content,
+            })
+        })
+        .collect();
+    messages.drain(..messages.len().saturating_sub(limit));
+    (messages, ids)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TapeKind {
+    Input,
+    Output,
+    Tool,
+    Checkpoint,
+    Rollback(usize),
+    System,
+}
+
+impl TapeKind {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Input => "Input",
+            Self::Output => "Output",
+            Self::Tool => "Tool",
+            Self::Checkpoint => "Checkpoint",
+            Self::Rollback(_) => "Rollback",
+            Self::System => "State",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TapeFrame {
+    pub index: usize,
+    pub kind: TapeKind,
+    pub label: String,
+    pub summary: String,
+    pub body: String,
+    pub checkpoint_id: Option<String>,
+    pub is_command: bool,
+    pub rollback_turns: Option<usize>,
+}
+
+/// Structured view of `machine/tape` frames for the Turing Machine `Tape` tab.
+pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut frames: Vec<TapeFrame> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .enumerate()
+        .map(|(i, v)| {
+            let raw_kind = v
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("record")
+                .to_string();
+            let role = v.get("role").and_then(Value::as_str).unwrap_or("");
+            let is_command = raw_kind == "message"
+                && role == "user"
+                && v.get("input_intent").and_then(Value::as_str) == Some("command")
+                && v["content"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'));
+            let kind = match (raw_kind.as_str(), role) {
+                ("message", "user") => TapeKind::Input,
+                ("message", "assistant") => TapeKind::Output,
+                ("tool_call" | "tool_result" | "action", _) => TapeKind::Tool,
+                ("checkpoint", _) => TapeKind::Checkpoint,
+                ("rollback", _) => TapeKind::Rollback(
+                    v["turns"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(usize::MAX),
+                ),
+                _ => TapeKind::System,
+            };
+            let label = match (raw_kind.as_str(), role) {
+                ("message", "user") if is_command => "Command input".to_string(),
+                ("message", "user") => "User input".to_string(),
+                ("message", "assistant") => "Assistant output".to_string(),
+                ("tool_call", _) => v
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(|n| format!("Tool · {n}"))
+                    .unwrap_or_else(|| "Tool call".into()),
+                ("checkpoint", _) => "Checkpoint".to_string(),
+                ("rollback", _) => "Rolled back in memory".to_string(),
+                _ => raw_kind.clone(),
+            };
+            let body = v
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| serde_json::to_string_pretty(&v).unwrap_or_default());
+            let summary = body
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or(&label)
+                .trim()
+                .chars()
+                .take(88)
+                .collect();
+            let checkpoint_id = v
+                .get("checkpoint_id")
+                .or_else(|| v.get("id"))
+                .and_then(Value::as_str)
+                .filter(|_| kind == TapeKind::Checkpoint)
+                .map(str::to_string);
+            TapeFrame {
+                index: i + 1,
+                kind,
+                label,
+                summary,
+                body,
+                checkpoint_id,
+                is_command,
+                rollback_turns: None,
+            }
+        })
+        .collect();
+    if frames.len() > limit {
+        frames.drain(..frames.len() - limit);
+    }
+    // Compute turns required to roll back to each checkpoint (after) or input (inclusive).
+    let mut input_turns_after = 0usize;
+    let mut removed = 0usize;
+    for frame in frames.iter_mut().rev() {
+        match frame.kind {
+            TapeKind::Rollback(count) => removed = removed.saturating_add(count),
+            TapeKind::Input if removed > 0 => removed -= 1,
+            TapeKind::Checkpoint if removed > 0 => {}
+            TapeKind::Input => {
+                input_turns_after += 1;
+                frame.rollback_turns = Some(input_turns_after);
+            }
+            TapeKind::Checkpoint => {
+                frame.rollback_turns = (input_turns_after > 0).then_some(input_turns_after);
+            }
+            _ => {}
+        }
+    }
+    frames
+}
+
+pub fn turns_to_rollback_to_frame(frames: &[TapeFrame], frame_index: usize) -> Option<usize> {
+    frames
+        .iter()
+        .find(|f| f.index == frame_index)
+        .and_then(|f| f.rollback_turns)
+}
+
+/// UTF-8 decoder for `io/output` chunks that may split code points.
+#[derive(Default)]
+pub struct Utf8Carry {
+    pending: Vec<u8>,
+}
+
+impl Utf8Carry {
+    pub fn push(&mut self, chunk: &[u8]) -> String {
+        self.pending.extend_from_slice(chunk);
+        match std::str::from_utf8(&self.pending) {
+            Ok(text) => {
+                let out = text.to_string();
+                self.pending.clear();
+                out
+            }
+            Err(err) if err.error_len().is_none() => {
+                let valid = err.valid_up_to();
+                let out = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
+                self.pending.drain(..valid);
+                out
+            }
+            Err(_) => {
+                let out = String::from_utf8_lossy(&self.pending).into_owned();
+                self.pending.clear();
+                out
+            }
+        }
+    }
+}
