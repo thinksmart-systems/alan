@@ -225,6 +225,7 @@ pub(super) async fn namespace_pending_resume_submission(
                 .is_some()
             {
                 return Ok(Some(Submission {
+                    input_source: None,
                     intent: Default::default(),
                     id: format!("host-mount:{request_id}"),
                     op: Op::Resume {
@@ -282,7 +283,7 @@ where
     }
     for submission in dropped {
         if is_brokered_input(&submission.op) {
-            machine.accept_steering_submission(submission.id);
+            machine.accept_steering_submission(submission.id, submission.input_source);
         }
     }
     if dropped_total > 0 {

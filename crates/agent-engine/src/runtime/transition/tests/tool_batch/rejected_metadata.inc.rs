@@ -20,6 +20,7 @@ async fn rejected_command_handler_records_runtime_metadata_without_execution() {
         let error = handle_submission_with_cancel(
             &mut state,
             Submission {
+                input_source: None,
                 id: id.to_string(),
                 intent: alan_agent_protocol::InputIntent::Command,
                 op,

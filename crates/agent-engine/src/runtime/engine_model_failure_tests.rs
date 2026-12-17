@@ -67,6 +67,7 @@ async fn incompatible_steer_removal_failure_retains_exact_admitted_input() {
     queues.environment = Some(env.clone());
     queues.recorder = machine.input_recorder();
     let input = Submission {
+        input_source: None,
         id: "exact-steer".into(),
         intent: Default::default(),
         op: Op::Input {
@@ -243,6 +244,7 @@ async fn selection_authority_error_never_enters_user_projection() {
     queues.environment = Some(env.clone());
     queues.recorder = machine.input_recorder();
     let input = Submission {
+        input_source: None,
         id: "selection".into(),
         intent: Default::default(),
         op: Op::SelectModel {

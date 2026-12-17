@@ -27,6 +27,14 @@ pub fn parse_input_prefix(input: &str) -> (InputIntent, &str) {
     }
 }
 
+/// Origin of a committed input, independent of its scheduling and model role.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum InputSource {
+    Desktop,
+    ExternalAgent,
+}
+
 /// Payload identity and intent for one committed AgentFS input frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +43,9 @@ pub struct UserInputRecord {
     pub version: u8,
     /// UUID retained from admission through the correlated completion.
     pub submission_id: String,
+    /// Display provenance only. Never used to authorize an operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_source: Option<crate::InputSource>,
     /// Interpretation of the body, separate from when it is scheduled.
     pub intent: InputIntent,
     /// Existing runtime scheduling contract.
@@ -59,6 +70,7 @@ impl UserInputRecord {
     pub fn new(intent: InputIntent, mode: InputMode, body: impl Into<String>) -> Self {
         Self {
             version: 1,
+            input_source: None,
             submission_id: uuid::Uuid::new_v4().to_string(),
             intent,
             mode,

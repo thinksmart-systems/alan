@@ -13,6 +13,7 @@ async fn targeted_queue_cancellation_reconciles_failed_ack_with_durable_recovery
         queues.recorder = machine.input_recorder();
         for id in ["keep", "cancel-me"] {
             let input = Submission {
+                input_source: None,
                 id: id.into(),
                 intent: Default::default(),
                 op: Op::Turn {
@@ -187,6 +188,7 @@ async fn removal_ack_failure_is_uncertain_and_recovery_never_removes_a_prefix() 
         for id in &ids {
             machine
                 .admit_input(&Submission {
+                    input_source: None,
                     id: id.clone(),
                     intent: Default::default(),
                     op: Op::Turn {

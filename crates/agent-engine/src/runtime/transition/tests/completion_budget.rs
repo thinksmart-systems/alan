@@ -175,6 +175,7 @@ async fn answer_fallback_and_cancel_completion_waits_for_descendant_cleanup() {
         ));
         state.core_config.memory.enabled = false;
         let input = Submission {
+            input_source: None,
             id: name.into(),
             intent: alan_agent_protocol::InputIntent::ForceAgent,
             op: if interrupt {

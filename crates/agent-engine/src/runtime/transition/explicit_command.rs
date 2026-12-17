@@ -85,8 +85,10 @@ where
     writer
         .append_input_record(
             &command,
-            &submission_id,
-            alan_agent_protocol::InputIntent::Command,
+            Some(&submission_id),
+            &[],
+            Some(alan_agent_protocol::InputIntent::Command),
+            state.machine.input_source(),
         )
         .await
         .context("write explicit command submission to Agent tape")?;

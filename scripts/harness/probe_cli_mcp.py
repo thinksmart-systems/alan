@@ -181,9 +181,13 @@ def check(home, provider=None):
         done = wait(key, until="turn_finished")
         assert done["submission_id"] == second and done["answer"] == "NEXT_DONE", done
         assert Fixture.handoff_calls == ["first", "next"]
+        records = map(json.loads, ns("cat", "/agent/root/machine/tape").stdout.splitlines())
+        inputs = [(r["submission_id"], r.get("input_source")) for r in records
+                  if r.get("kind") == "message" and r.get("role") == "user"]
+        assert inputs == [(first, "external_agent"), (second, "external_agent")], inputs
         assert call("stop", **key)["stopped"]
         result["handoff"] = dict(boot=owner["boot_id"], pid=owner["root_pid"],
-                                 first=first, pending=second, calls=Fixture.handoff_calls)
+                                 first=first, pending=second, calls=Fixture.handoff_calls, inputs=inputs)
 
     def check_commands():
         source = Path(__file__).with_name("lib.sh").read_bytes()

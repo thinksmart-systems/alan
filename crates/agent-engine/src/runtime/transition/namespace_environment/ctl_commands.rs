@@ -129,6 +129,7 @@ pub(super) fn machine_control_submission(command: &str) -> Option<Submission> {
     if let Some(model) = command.strip_prefix("select-model ") {
         let (id, model) = model.split_once(' ')?;
         return Some(Submission {
+            input_source: None,
             id: id.into(),
             intent: alan_agent_protocol::InputIntent::Agent,
             op: Op::SelectModel {
@@ -151,6 +152,7 @@ pub(super) fn machine_control_submission(command: &str) -> Option<Submission> {
         // A valid envelope retains its identity through semantic rejection.
         // The directory-control owner validates namespace paths and authority.
         return Some(Submission {
+            input_source: None,
             id: selector.id.to_string(),
             intent: alan_agent_protocol::InputIntent::Agent,
             op: Op::SelectProjectDirectory {

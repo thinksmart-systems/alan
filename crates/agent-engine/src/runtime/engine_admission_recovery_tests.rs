@@ -316,6 +316,7 @@ async fn recovered_input(mode: InputMode, available: bool) {
         .await
         .unwrap();
     let input = Submission {
+        input_source: None,
         id: format!("original-{mode:?}-{available}"),
         intent: Default::default(),
         op: Op::Input {

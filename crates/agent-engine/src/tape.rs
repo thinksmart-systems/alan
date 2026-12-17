@@ -88,6 +88,8 @@ pub enum Message {
         /// Historical route only. Restoring a message never dispatches its contents.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input_intent: Option<alan_agent_protocol::InputIntent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_source: Option<alan_agent_protocol::InputSource>,
     },
 
     /// Assistant output (content + optional tool call requests).
@@ -132,6 +134,7 @@ impl Message {
     pub fn user_parts(parts: Vec<ContentPart>) -> Self {
         Message::User {
             parts,
+            input_source: None,
             input_intent: None,
         }
     }

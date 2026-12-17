@@ -193,7 +193,13 @@ where
     let writer = files.begin_tape_generation().await?;
     let body = format!("{action} · {role}\n{task}");
     let recorded = writer
-        .append_input_record(&body, &submission.id, submission.intent)
+        .append_input_record(
+            &body,
+            Some(&submission.id),
+            &[],
+            Some(submission.intent),
+            submission.input_source,
+        )
         .await;
     let close = writer.finish().await;
     recorded.and(close)?;

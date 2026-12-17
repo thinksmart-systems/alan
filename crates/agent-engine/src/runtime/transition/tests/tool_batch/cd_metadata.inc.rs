@@ -67,6 +67,7 @@ async fn budget_paused_cd_resumes_the_process_directory_without_native_shell_rep
     state.machine.task_budget.as_ref().unwrap()
         .reserve(crate::agent_machine::task_budget::Admission::Tool).await.unwrap();
     let submission = Submission {
+        input_source: None,
         id:"budget-cd".into(), intent:alan_agent_protocol::InputIntent::Command,
         op:Op::Input { parts:vec![alan_agent_protocol::ContentPart::text("cd src")], mode:InputMode::FollowUp },
     };
@@ -114,6 +115,7 @@ async fn standalone_cd_handler_projects_actual_cwd_and_failure_without_command_p
         handle_submission_with_cancel(
             &mut state,
             Submission {
+                input_source: None,
                 id: id.to_string(),
                 intent: alan_agent_protocol::InputIntent::Command,
                 op: Op::Input {

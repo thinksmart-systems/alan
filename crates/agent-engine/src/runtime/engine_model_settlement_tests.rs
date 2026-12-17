@@ -76,6 +76,7 @@ async fn acknowledged_binding_failure_is_excluded_and_safely_failed() {
     queues.environment = Some(env.clone());
     queues.recorder = machine.input_recorder();
     let input = Submission {
+        input_source: None,
         id: "binding-excluded".into(),
         intent: Default::default(),
         op: Op::Input {
@@ -121,6 +122,7 @@ async fn binding_failure_with_unknown_removal_stays_paused() {
     queues.environment = Some(env.clone());
     queues.recorder = machine.input_recorder();
     let input = Submission {
+        input_source: None,
         id: "binding-uncertain".into(),
         intent: Default::default(),
         op: Op::Input {
@@ -199,6 +201,7 @@ async fn post_removal_ui_failure_never_requeues_steer() {
     queues.environment = Some(env.clone());
     queues.recorder = machine.input_recorder();
     let input = Submission {
+        input_source: None,
         id: "ui-excluded".into(),
         intent: Default::default(),
         op: Op::Input {
