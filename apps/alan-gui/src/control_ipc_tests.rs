@@ -592,7 +592,7 @@ fn slow_observer_overflow_disconnects_without_blocking_engine_thread() {
 }
 
 #[test]
-fn viewport_cannot_spend_a_control_confirmation_and_focus_changes_invalidate_it() {
+fn neither_socket_can_rollback_the_owners_tape() {
     with_core_bridge(|registry, store| {
         let (dir, paths) = temp_ipc_paths("rollback");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ControlEnvelope>();
@@ -627,7 +627,7 @@ fn viewport_cannot_spend_a_control_confirmation_and_focus_changes_invalidate_it(
                 .result
                 .unwrap();
             assert_eq!(reveal["ok"], true, "{reveal}");
-            let mut step = json!({
+            let step = json!({
                 "ref":ids::STAGE_ROLLBACK, "action":"press",
                 "args":[{"instance_key":"original","agent":"/agent/7","turns":1,"tape_revision":"0000000000000000"}]
             });
@@ -640,27 +640,14 @@ fn viewport_cannot_spend_a_control_confirmation_and_focus_changes_invalidate_it(
                 .unwrap()
                 .result
                 .unwrap();
-            let token = challenge["results"][0]["confirmToken"].as_str().unwrap();
-            step["confirmToken"] = json!(token);
+            assert_eq!(challenge["ok"], false);
+            assert!(challenge["results"][0].get("confirmToken").is_none());
             let denied = vp
                 .send(&IpcRequest::new("deny", "act", json!({"steps":[step]})))
                 .unwrap()
                 .result
                 .unwrap();
             assert_eq!(denied["ok"], false, "{denied}");
-            let stale = ctl
-                .send(&IpcRequest::new("confirm", "act", json!({"steps":[step]})))
-                .unwrap()
-                .result
-                .unwrap();
-            assert_eq!(stale["ok"], false, "{stale}");
-            assert!(
-                stale["results"][0]["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("stale rollback"),
-                "{stale}"
-            );
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !client_thread.is_finished() && std::time::Instant::now() < deadline {

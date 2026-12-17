@@ -191,12 +191,7 @@ pub(crate) fn register_canvas_controls(store: Store) {
                 if untracked(|| store.focus.try_get()).flatten().is_none() {
                     return ActionOutcome::Error("no active agent session".into());
                 }
-                if continue_queue {
-                    store.continue_queue();
-                } else {
-                    store.interrupt();
-                }
-                ActionOutcome::Ok
+                ActionOutcome::Error("Use the Agent window or authorized aP connection".into())
             })
             .section("Composer")
             .on_ui_press(move || {
@@ -662,27 +657,25 @@ fn process_receipts(store: Store) -> View {
 }
 
 fn lost_banner(store: Store) -> View {
+    let reason = move || match store.with_focused(|i| i.link.clone())? {
+        Link::Lost(reason) => Some(reason),
+        _ => None,
+    };
     view().child(when(
-        move || {
-            store
-                .with_focused(|i| matches!(i.link, Link::Lost(_)))
-                .unwrap_or(false)
-        },
+        move || reason().is_some(),
         move || {
             card()
                 .flex_row()
                 .items_center()
                 .gap(px(12.0))
                 .p(px(12.0))
-                .child(body(move || {
-                    store
-                        .with_focused(|i| match &i.link {
-                            Link::Lost(reason) => format!("Disconnected — {reason}"),
-                            _ => String::new(),
-                        })
-                        .unwrap_or_default()
-                }))
-                .child(view().flex_1())
+                .child(
+                    body("Disconnected")
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .tooltip(crate::desktop::hint(move || reason().unwrap_or_default())),
+                )
                 .child(button("Reattach", Tone::Plain, move || {
                     if let Some(key) = store.focus.get_untracked() {
                         store.reattach(&key);
@@ -781,7 +774,7 @@ fn transcript(store: Store) -> View {
                             && !w.preview.trim().is_empty()
                             && !i.snap.tape_inputs.contains(&w.id)
                     })
-                    .map(|w| (w.id.clone(), w.preview.clone()))
+                    .map(|w| (w.id.clone(), w.label(&i.snap), w.preview.clone()))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
@@ -805,26 +798,13 @@ fn transcript(store: Store) -> View {
         ))
         .child(each(
             move || pending_messages.get(),
-            |(id, _): &(String, String)| id.clone(),
+            |(id, label, _): &(String, &'static str, String)| (id.clone(), *label),
             |item, _| {
-                let (_, preview_text) = item.get();
+                let (_, label, text) = item.get();
                 column()
-                    .gap(px(4.0))
-                    .opacity(0.72)
-                    .child(message_row(
-                        Message {
-                            role: if preview_text.trim_start().starts_with('!') {
-                                Role::Command
-                            } else {
-                                Role::User
-                            },
-                            command_id: None,
-                            output: None,
-                            text: preview_text,
-                        },
-                        None,
-                    ))
-                    .child(caption("sending…"))
+                    .gap(px(4.))
+                    .child(caption(label))
+                    .child(small(text))
             },
         ))
         .child(when(
@@ -1996,7 +1976,7 @@ fn composer(store: Store) -> View {
             .text_size(move || px(if is_cmd() { ts::CODE } else { ts::READING }))
             .placeholder(move || {
                 if running.get() {
-                    "Queue a message, or ⌘↩ to steer…"
+                    "↩ to queue for later, ⌘↩ to add to this turn…"
                 } else {
                     "Ask Alan, or type / for actions…"
                 }
@@ -2030,14 +2010,14 @@ fn composer(store: Store) -> View {
                     controls = controls
                         .child(bound(
                             &submit_parts,
-                            button_sized_view("Queue", Tone::Quiet, BtnSize::Xs)
+                            button_sized_view("Queue next", Tone::Quiet, BtnSize::Xs)
                                 .tooltip(crate::desktop::hint("Queue for the next turn  ↩")),
                             submit_composer_or_slash,
                         ))
                         .child(bound(
                             &steer_parts,
-                            button_sized_view("Steer", Tone::Quiet, BtnSize::Xs)
-                                .tooltip(crate::desktop::hint("Steer this turn  ⌘↩")),
+                            button_sized_view("Add to turn", Tone::Quiet, BtnSize::Xs)
+                                .tooltip(crate::desktop::hint("Guide this turn  ⌘↩")),
                             |s| s.submit(true),
                         ));
                 }
@@ -2077,6 +2057,7 @@ fn composer(store: Store) -> View {
         .gap(px(4.))
         .child(slash_popover)
         .child(mention_popover)
+        .child(crate::desktop::delegation::control_row(store))
         .child(crate::submissions::status(store))
         .child(when(
             move || store.parked_count() > 0,

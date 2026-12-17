@@ -150,10 +150,25 @@ pub struct InputWrite {
     pub preview: String,
     pub uncertain: bool,
     pub admitted: bool,
+    pub steer: bool,
     pub creation: Option<Box<alan_agent_protocol::NewAgentRequest>>,
 }
 
 impl InputWrite {
+    pub(crate) fn label(&self, snap: &Snapshot) -> &'static str {
+        if self.uncertain {
+            "Delivery uncertain"
+        } else if !self.admitted {
+            "Sending…"
+        } else if snap.queue.active_submission_ids.contains(&self.id) {
+            "In progress"
+        } else if self.steer && running(snap) {
+            "Guidance for this turn"
+        } else {
+            "Queued"
+        }
+    }
+
     pub(crate) fn from_result(
         agent: &str,
         id: String,
@@ -171,6 +186,7 @@ impl InputWrite {
             preview: String::new(),
             uncertain,
             admitted: false,
+            steer: false,
             creation: None,
         })
     }
@@ -212,7 +228,7 @@ fn rows(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<String> {
     if known {
         if q.paused {
             out.push(format!(
-                "Paused · {} queued · Continue to resume · Terminal /discard removes queued work",
+                "Paused · {} queued",
                 q.pending_submission_ids.len()
             ));
         }
@@ -226,9 +242,14 @@ fn rows(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<String> {
         ] {
             for id in ids {
                 if seen.insert(id) {
-                    let text = writes
-                        .iter()
-                        .find(|w| w.agent == snap.agent && &w.id == id)
+                    let write = writes.iter().find(|w| w.agent == snap.agent && &w.id == id);
+                    let label =
+                        if label == "Queued" && running(snap) && write.is_some_and(|w| w.steer) {
+                            "Guidance"
+                        } else {
+                            label
+                        };
+                    let text = write
                         .map(|w| format!(" · {}", w.preview))
                         .unwrap_or_default();
                     out.push(format!("{label} · {id}{text}"));
@@ -255,48 +276,178 @@ fn rows(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<String> {
     out
 }
 
+fn running(snap: &Snapshot) -> bool {
+    snap.activity == crate::model::Activity::Running || !snap.queue.active_submission_ids.is_empty()
+}
+
+fn fresh(i: &crate::state::Instance) -> bool {
+    i.snap_current()
+        && i.link == Link::Live
+        && i.snap.queue.known
+        && i.snap.queue.is_valid()
+        && i.snap
+            .observed
+            .is_some_and(|at| at.elapsed() <= crate::worker::HEARTBEAT * 3)
+}
+
+fn settled(i: &crate::state::Instance) -> bool {
+    fresh(i) && i.snap.queue.paused && !running(&i.snap)
+}
+
+impl Store {
+    pub fn discard_queue(&self) {
+        let Some(i) = self.visible_agent().filter(settled) else {
+            self.toast.set(Some((
+                "Wait for a paused queue with no active turn.".into(),
+                false,
+            )));
+            return;
+        };
+        let store = *self;
+        let (boot, agent, revision) = (i.key().to_owned(), i.agent_path(), i.snap.queue.revision);
+        self.request_confirm(
+            "Discard all queued messages?",
+            "All pending input for this Agent will be removed.",
+            "Discard all",
+            move || {
+                if store.visible_agent().filter(settled).is_some_and(|v| {
+                    v.key() == boot && v.agent_path() == agent && v.snap.queue.revision == revision
+                }) {
+                    store.focused_control(|_| crate::worker::Control::DiscardQueue);
+                } else {
+                    store
+                        .toast
+                        .set(Some(("Queue changed. Review it again.".into(), false)));
+                }
+            },
+        );
+    }
+}
+
+fn summary(snap: &Snapshot, writes: &[InputWrite], live: bool) -> String {
+    let q = &snap.queue;
+    let mine = || writes.iter().filter(|w| w.agent == snap.agent);
+    if mine().any(|w| w.uncertain) || live && !q.uncertain_submission_ids.is_empty() {
+        return "Delivery uncertain · Check details".into();
+    }
+    if !live {
+        return if mine().next().is_some() || q.paused {
+            "Queue unavailable"
+        } else {
+            ""
+        }
+        .into();
+    }
+    let active = running(snap);
+    let waiting = q
+        .pending_submission_ids
+        .iter()
+        .filter(|id| !active || !mine().any(|w| w.steer && w.id == **id))
+        .count();
+    let mut text = if active { "Current turn running" } else { "" }.to_owned();
+    if q.paused || q.deferred {
+        if active {
+            text.push_str(" · ");
+        }
+        text.push_str(if q.paused {
+            "Queue paused"
+        } else {
+            "Queue deferred"
+        });
+    }
+    if waiting > 0 {
+        if !text.is_empty() {
+            text.push_str(" · ");
+        }
+        text.push_str(&format!("{waiting} waiting"));
+    }
+    text
+}
+
 pub(crate) fn status(store: Store) -> impl IntoElement {
-    let entries = move || {
+    let label = computed(move || {
         store
-            .focused()
-            .filter(|i| i.snap_current())
-            .map(|i| {
-                rows(
-                    &i.snap,
-                    &i.writes,
-                    i.link == Link::Live
-                        && i.snap
-                            .observed
-                            .is_some_and(|at| at.elapsed() <= crate::worker::HEARTBEAT * 3),
-                )
-            })
+            .with_focused(|i| summary(&i.snap, &i.writes, fresh(i)))
             .unwrap_or_default()
-    };
-    let has_pending_queue = move || {
-        store.focused().is_some_and(|i| {
-            i.snap_current()
-                && i.link == Link::Live
-                && i.snap.queue.known
-                && i.snap.queue.is_valid()
-                && !i.snap.queue.pending_submission_ids.is_empty()
-        })
-    };
+    });
+    let ready = move || store.with_focused(settled).unwrap_or(false);
     when(
-        move || !entries().is_empty(),
+        move || !label.get().is_empty(),
         move || {
-            row()
-                .gap(px(8.0))
-                .items_center()
+            let expanded = signal(false);
+            let entries = move || {
+                store
+                    .with_focused(|i| rows(&i.snap, &i.writes, fresh(i)))
+                    .unwrap_or_default()
+            };
+            column()
+                .gap(px(4.))
                 .child(
-                    scroll()
-                        .flex_1()
-                        .h(move || px((entries().len().min(4) * 21 + 6) as f32))
-                        .child(mono_small(move || entries().join("\n"))),
+                    row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(small(move || label.get()).flex_1().truncate())
+                        .child(button_sized(
+                            move || {
+                                if expanded.get() {
+                                    "Hide details"
+                                } else {
+                                    "Details"
+                                }
+                            },
+                            Tone::Quiet,
+                            BtnSize::Xs,
+                            move || expanded.set(!expanded.get_untracked()),
+                        )),
                 )
-                .child(when(has_pending_queue, move || {
-                    button_sized("✕ Discard", Tone::Quiet, BtnSize::Sm, move || {
-                        store.discard_queue();
-                    })
+                .child(when(
+                    move || expanded.get(),
+                    move || {
+                        scroll()
+                            .h(move || px((entries().len().min(4) * 21 + 6) as f32))
+                            .child(mono_small(move || entries().join("\n")))
+                    },
+                ))
+                .child(when(ready, move || {
+                    row()
+                        .gap(px(12.))
+                        .items_center()
+                        .child(view().flex_1())
+                        .child(when(
+                            move || {
+                                store
+                                    .with_focused(|i| {
+                                        !i.snap.queue.pending_submission_ids.is_empty()
+                                            || !i.snap.queue.uncertain_submission_ids.is_empty()
+                                    })
+                                    .unwrap_or(false)
+                            },
+                            move || {
+                                button_sized(
+                                    "Discard all…",
+                                    Tone::Quiet,
+                                    BtnSize::Sm,
+                                    move || store.discard_queue(),
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || {
+                                store
+                                    .with_focused(|i| {
+                                        i.snap.queue.uncertain_submission_ids.is_empty()
+                                    })
+                                    .unwrap_or(false)
+                            },
+                            move || {
+                                button_sized(
+                                    "Resume queue",
+                                    Tone::Primary,
+                                    BtnSize::Sm,
+                                    move || store.continue_queue(),
+                                )
+                            },
+                        ))
                 }))
         },
     )
@@ -326,6 +477,24 @@ mod tests {
         snap.agent = "/agent/1".into();
         reconcile(&mut writes, &snap);
         assert!(writes[0].admitted);
+        snap.queue.active_submission_ids.push("current".into());
+        assert_eq!(
+            summary(&snap, &writes, true),
+            "Current turn running · Queue paused · 1 waiting"
+        );
+        writes[0].steer = true;
+        assert_eq!(
+            summary(&snap, &writes, true),
+            "Current turn running · Queue paused"
+        );
+        assert!(
+            rows(&snap, &writes, true)
+                .join(" ")
+                .contains("Guidance · job")
+        );
+        snap.queue.active_submission_ids.clear();
+        assert_eq!(summary(&snap, &writes, true), "Queue paused · 1 waiting");
+        assert_eq!(writes[0].label(&snap), "Queued");
         let labels = rows(&snap, &writes, true).join(" ");
         assert!(labels.contains("Paused · 1 queued"));
         assert_eq!(labels.matches("job").count(), 1);

@@ -36,6 +36,7 @@ pub(super) struct Tile {
     pub hidden: bool,
     pub starting: bool,
     width: Option<f32>,
+    pub tag_widths: [f32; 2],
     pub zoom: bool,
 }
 
@@ -83,6 +84,7 @@ impl Board {
                         hidden: false,
                         starting: false,
                         width: None,
+                        tag_widths: [0.; 2],
                         zoom: false,
                     },
                 );
@@ -131,6 +133,7 @@ impl Board {
         }
         t.width
             .unwrap_or((max - self.gap()) / 2.)
+            .max(t.tag_widths.iter().sum::<f32>())
             .max(374.)
             .min(max)
     }
@@ -229,6 +232,24 @@ mod tests {
         b.dismiss(c, true);
         assert_eq!(b.width(b.tile(a).unwrap()), b.viewport - 2. * b.gap());
     }
+    #[test]
+    fn tag_growth_reveals_the_active_edge_and_releases_space_afterwards() {
+        let mut b = Board::default();
+        let a = b.open(agent("one"), false);
+        let c = b.open(agent("two"), false);
+        let half = b.width(b.tile(a).unwrap());
+        b.tiles[1].tag_widths = [600., 128.];
+        assert_eq!(b.width(b.tile(a).unwrap()), half);
+        assert_eq!(b.width(b.tile(c).unwrap()), 728.);
+        assert_eq!(b.reveal(c, 0.), 728. - half);
+        b.resize(c, -300.);
+        assert_eq!(b.width(b.tile(c).unwrap()), 728.);
+        b.retile();
+        b.tiles[1].tag_widths = [430., 128.];
+        assert_eq!(b.reveal(c, 728. - half), 0.);
+        assert_eq!(b.extent(), b.viewport);
+    }
+
     #[test]
     fn identical_pids_on_distinct_boots_survive_hide_and_close() {
         let mut b = Board::default();

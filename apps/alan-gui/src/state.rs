@@ -556,7 +556,7 @@ impl Store {
         self.scan_with_feedback(true);
     }
 
-    fn scan_with_feedback(&self, notify: bool) {
+    pub(crate) fn scan_with_feedback(&self, notify: bool) {
         let attached: Vec<String> = self
             .instances
             .with_untracked(|list| list.iter().map(|i| i.key().to_string()).collect());
@@ -564,10 +564,9 @@ impl Store {
             .into_iter()
             .filter(|c| !attached.contains(&c.status.boot_id))
             .collect::<Vec<_>>();
-        let count = found.len();
         self.candidates.set(found);
         if notify {
-            let note = match count {
+            let note = match self.candidates.with_untracked(Vec::len) {
                 0 => "No other running alan found".to_string(),
                 1 => "1 running alan available".to_string(),
                 n => format!("{n} running alan available"),
@@ -1496,7 +1495,7 @@ impl Store {
         self.answer_draft.set(String::new());
     }
 
-    fn focused_control(&self, operation: impl FnOnce(&Snapshot) -> Control) {
+    pub(crate) fn focused_control(&self, operation: impl FnOnce(&Snapshot) -> Control) {
         let Some(instance) = self.focused() else {
             return;
         };
@@ -1518,10 +1517,6 @@ impl Store {
 
     pub fn continue_queue(&self) {
         self.focused_control(|_| Control::ContinueQueue);
-    }
-
-    pub fn discard_queue(&self) {
-        self.focused_control(|_| Control::DiscardQueue);
     }
 
     pub fn request_confirm(

@@ -107,9 +107,9 @@ Start in the existing blank Agent view. Let a person enter a task, connect a
 model and choose a project as needed without installing any external client.
 Keep the draft across cancellation and retry. Offer optional external client
 setup and an example without a mandatory setup wizard or persistent mode.
-Discover minimal Host metadata before explicit attachment. Keep guidance,
-takeover and hand-back in the Agent tag and Composer, using the same actions
-from Quick Open. Follow [ADR-0071](0071-revocable-agent-delegation.md).
+Discover minimal Host metadata before explicit attachment. Keep guidance with
+the draft and pair takeover and hand-back with the external control status.
+Offer the same actions in Quick Open. Keep the tag stable while typing. Follow [ADR-0071](0071-revocable-agent-delegation.md).
 
 ### 4. Coexistence with Vertical Alan Apps
 

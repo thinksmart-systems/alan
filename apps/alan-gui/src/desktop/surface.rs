@@ -2,7 +2,7 @@ use super::{Target, instance, layout::Id, namespace};
 use crate::{
     canvas,
     components::*,
-    model::{Activity, Role},
+    model::Role,
     state::{Link, StageTab, Store, preview},
 };
 use nsh_core::{
@@ -206,33 +206,18 @@ fn tag(store: Store, id: Id) -> View {
     let is_settings = matches!(initial, Target::Settings);
     let is_agent_like = !blank && !ns && !is_settings;
     let address = matches!(initial, Target::Agent(..));
-    let is_running = move || {
-        active(store, id)
-            && store
-                .focused()
-                .is_some_and(|i| i.snap_current() && i.snap.activity == Activity::Running)
-    };
-    let is_paused = move || {
-        active(store, id)
-            && store.focused().is_some_and(|i| {
-                i.snap_current() && i.snap.queue.paused && i.snap.activity != Activity::Running
+    // Measure the two intrinsic groups without the flexible space between them.
+    // Their size must not depend on the tile width, or reflow can feed back.
+    let group = move |side: usize| {
+        row()
+            .h_full()
+            .flex_shrink_0()
+            .gap(px(6.))
+            .on_layout(move |bounds: &Bounds<Points>| {
+                d.measure_tag(id, side, bounds.size.width.0);
             })
     };
-    let mut bar = row()
-        .h(px(35.))
-        .flex_shrink_0()
-        .gap(move || {
-            px(d.board.with(|b| {
-                if b.tile(id).is_some_and(|t| b.width(t) < 550.) {
-                    2.
-                } else {
-                    6.
-                }
-            }))
-        })
-        .pr(px(7.))
-        .bg(move || tag_color(active(store, id)))
-        .overflow_hidden()
+    let mut bar = group(0)
         .child(
             row()
                 .w(px(24.))
@@ -265,14 +250,7 @@ fn tag(store: Store, id: Id) -> View {
             view()
                 .ml(px(5.))
                 .mr(px(7.))
-                .max_w(move || {
-                    px(d.board.with(|b| {
-                        b.tile(id).map_or(224., |t| {
-                            (b.width(t) - if is_agent_like { 340. } else { 240. }).clamp(42., 224.)
-                        })
-                    }))
-                })
-                .min_w(px(0.))
+                .max_w(px(224.))
                 .cursor_pointer()
                 .tooltip(hint(move || description(store, &target(store, id))))
                 .on_press(move || match target(store, id) {
@@ -321,16 +299,6 @@ fn tag(store: Store, id: Id) -> View {
             }));
         }
     } else if is_agent_like {
-        bar = bar
-            .child(when(is_running, move || {
-                row()
-                    .gap(px(6.))
-                    .child(status_dot(7.0, ink::run))
-                    .child(action("Stop", move || store.interrupt()))
-            }))
-            .child(when(is_paused, move || {
-                action("Continue", move || store.continue_queue())
-            }));
         for (label, tab) in [
             ("Chat", StageTab::Conversation),
             ("Tape", StageTab::Tape),
@@ -378,7 +346,8 @@ fn tag(store: Store, id: Id) -> View {
             );
         }
     }
-    bar = bar.child(view().flex_1());
+    let leading = bar;
+    let mut bar = group(1).pl(px(12.)).pr(px(9.));
     if is_agent_like {
         bar = bar.child(
             view()
@@ -392,51 +361,60 @@ fn tag(store: Store, id: Id) -> View {
                 .child(glyph("M2 4h20v16H2zM14 4v16")),
         );
     }
-    bar.child(when(
-        move || d.board.with(|b| b.visible().nth(1).is_some()),
-        move || {
-            action(
-                move || {
-                    d.board.with(|b| {
-                        if b.tile(id).is_some_and(|t| t.zoom) {
-                            "Fit"
-                        } else {
-                            "Fill"
-                        }
-                    })
-                },
-                move || {
-                    d.board.update(|b| b.zoom(id));
-                    store.activate(id)
-                },
-            )
-            .tooltip(hint("Toggle full width and tiled width"))
-        },
-    ))
-    .child(
-        action("Close", move || {
-            let has_blank_draft = blank
-                && store
-                    .desktop
-                    .blank_text
-                    .with_untracked(|m| m.get(&id).is_some_and(|s| !s.trim().is_empty()));
-            if has_blank_draft {
-                store.request_confirm(
+    let trailing = bar
+        .child(when(
+            move || d.board.with(|b| b.visible().nth(1).is_some()),
+            move || {
+                action(
+                    move || {
+                        d.board.with(|b| {
+                            if b.tile(id).is_some_and(|t| t.zoom) {
+                                "Fit"
+                            } else {
+                                "Fill"
+                            }
+                        })
+                    },
+                    move || {
+                        d.board.update(|b| b.zoom(id));
+                        store.activate(id)
+                    },
+                )
+                .tooltip(hint("Toggle full width and tiled width"))
+            },
+        ))
+        .child(
+            action("Close", move || {
+                let has_blank_draft = blank
+                    && store
+                        .desktop
+                        .blank_text
+                        .with_untracked(|m| m.get(&id).is_some_and(|s| !s.trim().is_empty()));
+                if has_blank_draft {
+                    store.request_confirm(
                     "Discard unsent draft?",
                     "This view has an unsent draft that has not been submitted to any Alan host.",
                     "Discard & Close",
                     move || store.dismiss(id, true),
                 );
+                } else {
+                    store.dismiss(id, true);
+                }
+            })
+            .tooltip(hint(if blank {
+                "Discard blank view and draft"
             } else {
-                store.dismiss(id, true);
-            }
-        })
-        .tooltip(hint(if blank {
-            "Discard blank view and draft"
-        } else {
-            "Close view · Agent keeps running"
-        })),
-    )
+                "Close view · Agent keeps running"
+            })),
+        );
+    row()
+        .h(px(35.))
+        .flex_shrink_0()
+        .gap(px(0.))
+        .bg(move || tag_color(active(store, id)))
+        .child(leading)
+        .child(view().flex_1())
+        .child(trailing)
 }
 fn passive(store: Store, id: Id) -> View {
     let messages = move || agent_messages(store, &target(store, id));

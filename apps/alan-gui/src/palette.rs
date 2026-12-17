@@ -19,16 +19,21 @@ use crate::state::{DrawerTab, StageTab, Store, ThemeMode};
 use crate::tactile;
 
 fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
+    use Command::*;
     match command {
-        Command::ToggleMountFinder => Some(ids::INSPECTOR_FINDER_MOUNT),
-        _ => None,
+        Stage(_) | Window(_) | Agent(..) | Decision(..) | ToggleDesktop | OpenSettings
+        | OpenDrawer(_) | ToggleDrawer | NextYield => None,
+        ToggleMountFinder => Some(ids::INSPECTOR_FINDER_MOUNT),
+        _ => Some("native Alan window"),
     }
 }
 
 /// Registers Command Palette (`PALETTE_OPEN` + revealed `PALETTE_QUERY` combobox).
 pub(crate) fn register_palette_controls(store: Store) {
     effect(move || {
-        if !store.palette_open.get() && store.choosing_boot.get_untracked().is_some() {
+        if store.palette_open.get() {
+            store.scan_with_feedback(false);
+        } else if store.choosing_boot.get_untracked().is_some() {
             store.choosing_boot.set(None);
         }
     });
@@ -79,9 +84,7 @@ pub(crate) fn register_palette_controls(store: Store) {
                                 Some(ChangeSource::Pointer | ChangeSource::Keyboard)
                             )
                         {
-                            return Err(format!(
-                                "command `{raw}` requires confirmation; invoke guarded control `{guarded_id}` instead"
-                            ));
+                            return Err(format!("command `{raw}` requires `{guarded_id}`"));
                         }
                         run(store, &item.command);
                         Ok(())
@@ -202,6 +205,8 @@ pub(crate) fn register_mount_picker_controls(store: Store) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Window(u64),
+    Guide(String, String, u64),
+    Delegation(String, String, &'static str, u64),
     Agent(String, String),
     Work(Box<crate::work::Choice>),
     Decision(String, String, String),
@@ -445,14 +450,14 @@ pub fn items(store: Store) -> Vec<Item> {
     store.candidates.with(|list| {
         for c in list {
             out.push(Item {
-                label: format!("Attach terminal · {}", c.short_id()),
+                label: format!("Attach Host · {}", c.short_id()),
                 hint: format!("pid {}", c.status.pid),
                 command: Command::Attach(c.status.boot_id.clone()),
             });
         }
     });
     out.push(Item {
-        label: "Rescan projects and terminals".into(),
+        label: "Rescan projects and Hosts".into(),
         hint: "⌘R".into(),
         command: Command::Scan,
     });
@@ -508,23 +513,7 @@ pub fn items(store: Store) -> Vec<Item> {
             });
         }
     }
-    if store.focused().is_some() {
-        out.push(Item {
-            label: "Mount or unmount namespace in Finder".into(),
-            hint: "alan ns reify".into(),
-            command: Command::ToggleMountFinder,
-        });
-        out.push(Item {
-            label: "Copy terminal attach command".into(),
-            hint: "⌘⇧C".into(),
-            command: Command::CopyAttach,
-        });
-        out.push(Item {
-            label: "Stop the focused run".into(),
-            hint: "⌘.".into(),
-            command: Command::Stop,
-        });
-    }
+    quick::agent_items(store, &mut out);
     if store.focused().is_none() && store.focused_project().is_none() {
         out.retain(|i| {
             !matches!(
@@ -555,6 +544,9 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
 
 pub(crate) fn run(store: Store, command: &Command) {
     match command {
+        Command::Guide(..) | Command::Delegation(..) => {
+            crate::desktop::delegation::apply(store, command)
+        }
         Command::Window(id) => crate::desktop::restore(store, *id),
         Command::Decision(key, path, id) => {
             if let Some(att) = store
