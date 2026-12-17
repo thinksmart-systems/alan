@@ -68,7 +68,7 @@ impl Store {
             }
             Target::Project(k) => Environment::Project(k),
             Target::Blank(e) => e,
-            Target::Home | Target::Settings => Environment::Home,
+            Target::Home | Target::Settings | Target::RestoringSlot(_) => Environment::Home,
         };
         self.open_tile(Target::Blank(env), true);
     }

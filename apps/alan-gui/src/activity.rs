@@ -195,6 +195,7 @@ impl Store {
         if !self
             .waking_projects
             .with_untracked(std::collections::HashSet::is_empty)
+            || self.restoring_inflight.get_untracked() > 0
             || self.instances.with_untracked(|list| {
                 list.iter()
                     .any(|i| i.managed && i.work().needs_confirmation())
@@ -223,6 +224,9 @@ impl Store {
             let launching = self.waking_projects.with(std::collections::HashSet::len);
             if target.is_none() && launching != 0 {
                 rows.push(format!("{launching} starting"));
+            }
+            if target.is_none() && self.has_ephemeral_managed_host() {
+                rows.push("Ephemeral sessions will be discarded and not restored.".into());
             }
             rows.push("Alan will request a checkpoint and stop. Pending inputs may be lost. Terminal sessions keep running.".into());
             rows.join("\n")

@@ -12,6 +12,7 @@ pub(crate) enum Environment {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Target {
     Blank(Environment),
+    RestoringSlot(String),
     Agent(String, String),
     Namespace(String),
     Project(String),

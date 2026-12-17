@@ -173,20 +173,38 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
+fn validate_rollout_id(id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !id.is_empty()
+            && id.len() <= 256
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+        "Invalid rollout identifier"
+    );
+    Ok(())
+}
+
 fn independent_args(dir: &Path, posture: Posture, resume: Option<&str>) -> Result<Vec<String>> {
     let mut args = build_host_serve_args(dir, LaunchMode::Fresh, posture);
     args.push("--no-resume-update".into());
     if let Some(id) = resume {
-        anyhow::ensure!(
-            !id.is_empty()
-                && id.len() <= 256
-                && id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-            "Invalid rollout identifier"
-        );
+        validate_rollout_id(id)?;
         args.push(format!("--resume={id}"));
     }
+    Ok(args)
+}
+
+pub(crate) fn build_resume_args(
+    project_dir: &Path,
+    posture: Posture,
+    grants: &[String],
+    rollout_id: &str,
+) -> Result<Vec<String>> {
+    validate_rollout_id(rollout_id)?;
+    let mut args =
+        build_host_serve_args_with_grants(project_dir, LaunchMode::Fresh, posture, grants);
+    args.push(format!("--resume={rollout_id}"));
     Ok(args)
 }
 
@@ -284,6 +302,17 @@ impl ManagedHost {
         grants: &[String],
     ) -> Result<Self> {
         let args = build_host_serve_args_with_grants(project_dir, mode, posture, grants);
+        Self::launch(project_dir, args)
+    }
+
+    /// Spawn `alan host serve` for `project_dir` resuming an explicit `rollout_id` with grants.
+    pub(crate) fn resume_with_grants(
+        project_dir: &Path,
+        posture: Posture,
+        grants: &[String],
+        rollout_id: &str,
+    ) -> Result<Self> {
+        let args = build_resume_args(project_dir, posture, grants, rollout_id)?;
         Self::launch(project_dir, args)
     }
 
@@ -403,31 +432,34 @@ impl ManagedHost {
 
 /// Release Finder first. Signal each group together so one slow process
 /// does not delay EOF for other instances or multiply the grace period.
+/// Returns `(errors, failed_host_boot_ids)`.
 pub(crate) fn shutdown_all(
     mut mounts: Vec<ReifiedMount>,
     mut hosts: Vec<ManagedHost>,
-) -> Vec<String> {
+) -> (Vec<String>, std::collections::HashSet<String>) {
     let mut failures = Vec::new();
-    let mut collect = |result: Result<()>| {
-        if let Err(err) = result {
-            failures.push(format!("{err:#}"));
-        }
-    };
+    let mut failed_boots = std::collections::HashSet::new();
     for mount in &mut mounts {
         drop(mount.stdin.take());
     }
     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
     for mount in mounts {
-        collect(mount.unmount(deadline));
+        if let Err(err) = mount.unmount(deadline) {
+            failures.push(format!("{err:#}"));
+        }
     }
     for host in &mut hosts {
         drop(host.stdin.take());
     }
     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
     for host in hosts {
-        collect(host.shutdown(deadline));
+        let boot_id = host.candidate.status.boot_id.clone();
+        if let Err(err) = host.shutdown(deadline) {
+            failed_boots.insert(boot_id);
+            failures.push(format!("{err:#}"));
+        }
     }
-    failures
+    (failures, failed_boots)
 }
 
 fn await_exit(child: &mut Child, timeout: Duration) -> Result<()> {
@@ -609,6 +641,29 @@ mod tests {
                 "--no-resume-update"
             ]
         );
+    }
+
+    #[test]
+    fn build_resume_args_includes_grants_and_validates_rollout_id() {
+        let folder = Path::new("/projects/demo");
+        let grants = vec!["grant-a".to_string()];
+        let args = build_resume_args(folder, Posture::Smart, &grants, "rollout-42")
+            .expect("valid resume args");
+        assert_eq!(
+            args,
+            [
+                "host",
+                "serve",
+                "--cwd",
+                "/projects/demo",
+                "--smart",
+                "--grant",
+                "grant-a",
+                "--resume=rollout-42"
+            ]
+        );
+        assert!(build_resume_args(folder, Posture::Governed, &[], "").is_err());
+        assert!(build_resume_args(folder, Posture::Governed, &[], "../bad").is_err());
     }
 
     #[test]

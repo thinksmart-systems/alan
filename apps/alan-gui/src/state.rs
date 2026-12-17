@@ -343,7 +343,7 @@ pub struct Store {
     pub(crate) quitting: Signal<bool>,
     pub(crate) stopping: Signal<usize>,
     pub(crate) stop_failures: Signal<Vec<String>>,
-    mounting: Signal<HashSet<Key>>,
+    pub(crate) mounting: Signal<HashSet<Key>>,
     /// Center stage view tab: Conversation | Tape | Changes.
     pub stage_tab: Signal<StageTab>,
     /// Turing Tape filter (`All | Tools | Checkpoints`).
@@ -384,13 +384,18 @@ pub struct Store {
     pub cli_busy: Signal<bool>,
     pub default_mode: Signal<LaunchMode>,
     pub default_posture: Signal<Posture>,
+    pub reopen_on_launch: Signal<bool>,
+    pub(crate) restore_slots: Signal<HashMap<String, crate::session_restore::RestoreSlotState>>,
+    pub(crate) restoring_inflight: Signal<usize>,
+    pub(crate) restore_notices: Signal<HashMap<Key, crate::session_restore::RestoreNotice>>,
+    pub(crate) quit_snapshot_slots: Stored<crate::session_restore::QuitSnapshotTracker>,
     pub mcp_json_draft: Signal<String>,
     pub mcp_allow_net: Signal<bool>,
     pub memory_domain: Signal<String>,
     pub memory_query: Signal<String>,
     bridge: Stored<Option<Bridge>>,
-    managed_hosts: Stored<HashMap<Key, ManagedHost>>,
-    reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
+    pub(crate) managed_hosts: Stored<HashMap<Key, ManagedHost>>,
+    pub(crate) reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
     // Only the callback owning this launch can promote its prompts to a boot.
     pending_start_prompts: Stored<HashMap<PathBuf, Vec<PendingStartPrompt>>>,
     awaiting_root: Stored<HashMap<Key, BoundPrompts>>,
@@ -465,6 +470,11 @@ impl Store {
             cli_busy: signal(false),
             default_mode: signal(LaunchMode::default()),
             default_posture: signal(Posture::Governed),
+            reopen_on_launch: signal(true),
+            restore_slots: signal(HashMap::new()),
+            restoring_inflight: signal(0),
+            restore_notices: signal(HashMap::new()),
+            quit_snapshot_slots: stored(crate::session_restore::QuitSnapshotTracker::default()),
             mcp_json_draft: signal(String::new()),
             mcp_allow_net: signal(false),
             memory_domain: signal("all".to_string()),
@@ -497,7 +507,9 @@ impl Store {
         self.refresh_projects();
         self.refresh_host_grants();
         self.refresh_routing();
-        if crate::LAUNCH_OPEN.get().is_none()
+        let restored = self.restore_saved_session();
+        if !restored
+            && crate::LAUNCH_OPEN.get().is_none()
             && crate::LAUNCH_ATTACH.get().is_none()
             && crate::LAUNCH_SETTINGS.get().is_none()
             && self.last_saved_project.get_untracked().is_none()
@@ -509,13 +521,13 @@ impl Store {
     pub fn persist_prefs(&self) {
         let selected = self.selected_project.get_untracked();
         self.last_saved_project.set(selected.clone());
-        let prefs = crate::prefs::GuiPrefs {
+        crate::prefs::save(&crate::prefs::GuiPrefs {
             last_project_key: selected,
             theme: Some(self.theme.get_untracked().to_wire().to_string()),
             default_mode: Some(self.default_mode.get_untracked().to_wire().to_string()),
             default_posture: Some(self.default_posture.get_untracked().to_wire().to_string()),
-        };
-        crate::prefs::save(&prefs);
+            reopen_on_launch: self.reopen_on_launch.get_untracked(),
+        });
     }
 
     /// Cycles `System → Light → Dark` and persists the choice.
@@ -961,64 +973,6 @@ impl Store {
             }
         });
         self.scan();
-    }
-
-    pub(crate) fn quit_now(&self) {
-        if self.quitting.get_untracked() {
-            return;
-        }
-        self.quitting.set(true);
-        self.confirm_quit.set(false);
-        crate::control_ipc::shutdown_control_servers();
-        let keys: Vec<Key> = self
-            .instances
-            .with_untracked(|l| l.iter().map(|i| i.key().to_string()).collect());
-        for k in keys {
-            self.send(Intent::Detach(k));
-        }
-        let hosts: Vec<ManagedHost> = self
-            .managed_hosts
-            .with(|map| map.drain().map(|(_, h)| h).collect());
-        let mounts: Vec<ReifiedMount> = self
-            .reified_mounts
-            .with(|map| map.drain().map(|(_, m)| m).collect());
-        self.mounted_paths.update(HashMap::clear);
-        self.drain_resources(mounts, hosts);
-        self.finish_shutdown();
-    }
-
-    fn drain_resources(&self, mounts: Vec<ReifiedMount>, hosts: Vec<ManagedHost>) {
-        if mounts.is_empty() && hosts.is_empty() {
-            return;
-        }
-        let store = *self;
-        self.stopping.update(|count| *count += 1);
-        spawn_detached(async move {
-            let result = blocking(move || crate::host_runner::shutdown_all(mounts, hosts)).await;
-            let errors = result.unwrap_or_else(|_| vec!["Shutdown worker failed".into()]);
-            if !errors.is_empty() {
-                store
-                    .stop_failures
-                    .update(|failures| failures.extend(errors));
-            }
-            store.stopping.update(|count| *count -= 1);
-            store.finish_shutdown();
-        });
-    }
-
-    pub(crate) fn shutdown_pending(&self) -> bool {
-        self.stopping.get() > 0
-            || !self.waking_projects.with(HashSet::is_empty)
-            || !self.mounting.with(HashSet::is_empty)
-    }
-
-    pub(crate) fn finish_shutdown(&self) {
-        if self.quitting.get_untracked()
-            && !self.shutdown_pending()
-            && self.stop_failures.with_untracked(Vec::is_empty)
-        {
-            nsh_core::element::desktop::quit();
-        }
     }
 
     pub fn with_focused<R>(&self, f: impl FnOnce(&Instance) -> R) -> Option<R> {
