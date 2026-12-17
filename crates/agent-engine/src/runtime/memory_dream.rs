@@ -6,7 +6,7 @@
 //! via [`crate::redact_secret_tokens`], and renders a compact labeled transcript
 //! preserving `TOOL CALL` and `TOOL RESULT` ground truth.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -42,8 +42,10 @@ pub const DEFAULT_QUIET_ROLLOUT_THRESHOLD: usize = 3;
 /// Default elapsed hours since last dream before triggering with any new rollout or inbox item.
 pub const DEFAULT_QUIET_HOURS_THRESHOLD: i64 = 24;
 
+/// Rolling lookback window (in days) for discovering unconsolidated rollouts.
+pub(super) const DREAM_DEFAULT_LOOKBACK_DAYS: i64 = 14;
+
 const DREAM_STATE_SCHEMA_VERSION: u32 = 1;
-const MAX_PROCESSED_ROLLOUT_IDS: usize = 512;
 const MAX_TOOL_PAYLOAD_CHARS: usize = 4_000;
 const MAX_BRIEF_HIGHLIGHTS: usize = 5;
 
@@ -104,9 +106,12 @@ pub struct DreamState {
     /// RFC 3339 UTC timestamp of the last atomically committed dream pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_dream_at: Option<String>,
-    /// Bounded list of rollout IDs already consolidated into memory.
+    /// Rollout IDs already consolidated into memory (retained across the lookback window).
     #[serde(default)]
     pub processed_rollout_ids: Vec<String>,
+    /// RFC 3339 UTC timestamp when each processed rollout ID was recorded, for window-based pruning.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub processed_rollout_recorded_at: BTreeMap<String, String>,
     /// Revision IDs recorded by the most recent dream commit (for rollback).
     #[serde(default)]
     pub last_commit_revisions: Vec<String>,
@@ -124,6 +129,7 @@ impl Default for DreamState {
             schema_version: DREAM_STATE_SCHEMA_VERSION,
             last_dream_at: None,
             processed_rollout_ids: Vec::new(),
+            processed_rollout_recorded_at: BTreeMap::new(),
             last_commit_revisions: Vec::new(),
             last_brief_local_date: None,
             pending_brief: None,
@@ -167,16 +173,27 @@ impl DreamState {
         new_highlights: Vec<String>,
         new_conflicts: Vec<DreamBriefConflict>,
     ) {
-        self.last_dream_at = Some(now.to_rfc3339());
+        let now_rfc3339 = now.to_rfc3339();
+        self.last_dream_at = Some(now_rfc3339.clone());
         for id in rollout_ids {
-            if !id.is_empty() && !self.processed_rollout_ids.contains(id) {
-                self.processed_rollout_ids.push(id.clone());
+            if !id.is_empty() {
+                if !self.processed_rollout_ids.contains(id) {
+                    self.processed_rollout_ids.push(id.clone());
+                }
+                self.processed_rollout_recorded_at
+                    .insert(id.clone(), now_rfc3339.clone());
             }
         }
-        if self.processed_rollout_ids.len() > MAX_PROCESSED_ROLLOUT_IDS {
-            let excess = self.processed_rollout_ids.len() - MAX_PROCESSED_ROLLOUT_IDS;
-            self.processed_rollout_ids.drain(0..excess);
-        }
+        // Prune only IDs whose recorded timestamp has aged safely past the discovery lookback window.
+        let prune_cutoff = now - Duration::days(DREAM_DEFAULT_LOOKBACK_DAYS + 1);
+        self.processed_rollout_recorded_at.retain(|_, recorded| {
+            DateTime::parse_from_rfc3339(recorded)
+                .map(|dt| dt.with_timezone(&Utc) >= prune_cutoff)
+                .unwrap_or(true)
+        });
+        let retained_times = &self.processed_rollout_recorded_at;
+        self.processed_rollout_ids
+            .retain(|id| retained_times.is_empty() || retained_times.contains_key(id));
         self.last_commit_revisions = commit_revisions;
 
         if !new_highlights.is_empty() || !new_conflicts.is_empty() {

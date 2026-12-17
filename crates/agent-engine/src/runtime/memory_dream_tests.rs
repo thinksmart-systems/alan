@@ -709,3 +709,37 @@ async fn run_memory_dream_transactional_preflight_blocks_partial_commit_on_symli
             .is_none()
     );
 }
+
+#[test]
+fn dream_state_retains_over_512_recent_rollouts_and_prunes_aged_out_ids() {
+    let mut state = DreamState::default();
+    let old_time = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+    state.record_committed_dream(
+        old_time,
+        &["r-expired".to_string()],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 17, 0, 0, 0).unwrap();
+    let recent_ids: Vec<String> = (0..600).map(|i| format!("r-recent-{i:04}")).collect();
+    state.record_committed_dream(now, &recent_ids, Vec::new(), Vec::new(), Vec::new());
+
+    assert_eq!(state.processed_rollout_ids.len(), 600);
+    assert!(
+        !state
+            .processed_rollout_ids
+            .contains(&"r-expired".to_string())
+    );
+    assert!(
+        state
+            .processed_rollout_ids
+            .contains(&"r-recent-0000".to_string())
+    );
+    assert!(
+        state
+            .processed_rollout_ids
+            .contains(&"r-recent-0599".to_string())
+    );
+}

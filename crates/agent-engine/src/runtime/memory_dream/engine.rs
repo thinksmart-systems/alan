@@ -26,8 +26,8 @@ use crate::redact_secret_tokens;
 use crate::runtime::transition::NamespaceGeneration;
 
 use super::{
-    DreamBriefConflict, DreamState, ExportedRollout, discover_unconsolidated_rollouts,
-    load_dream_state, save_dream_state_atomic,
+    DREAM_DEFAULT_LOOKBACK_DAYS, DreamBriefConflict, DreamState, ExportedRollout,
+    discover_unconsolidated_rollouts, load_dream_state, save_dream_state_atomic,
 };
 
 /// Root index catalog filename maintained by dreaming.
@@ -38,7 +38,6 @@ const MAX_ANALYZE_OUTPUT_TOKENS: i32 = 2048;
 const MAX_ORGANIZE_OUTPUT_TOKENS: i32 = 4096;
 const MAX_EXISTING_CONTEXT_CHARS: usize = 24_000;
 const REVISIONS_DIR: &str = ".revisions";
-const DREAM_DEFAULT_LOOKBACK_DAYS: i64 = 14;
 
 /// Built-in safety budget for one opportunistic or on-demand dreaming pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
