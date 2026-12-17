@@ -498,6 +498,7 @@ impl Store {
         match booted {
             Ok(Ok(host)) => {
                 let boot_id = host.candidate.status.boot_id.clone();
+                let seed_root_agent = host.root_agent.clone();
                 if !clean_shutdown {
                     slot.meta.shutdown_verified = false;
                 }
@@ -520,18 +521,22 @@ impl Store {
                 self.desktop
                     .rebind(Target::RestoringSlot(slot_id), &attaching_target);
                 self.attach_managed_with_options(host, false, false, is_focused);
-                // Seed continuity on the attaching instance until the first live
-                // `/agent/history/catalog` snapshot arrives so an immediate Quit
-                // never loses the known `rollout_id` or `grant_ids`.
+                // Seed continuity and root identity on the attaching instance until
+                // the first live snapshot arrives so an immediate Quit (including
+                // between `Update::Live` and `Update::Snapshot`) preserves both
+                // `rollout_id` and the root draft without misattributing child drafts.
                 self.instances.update(|list| {
-                    if let Some(inst) = list.iter_mut().find(|i| i.key() == boot_id)
-                        && inst.snap.history.is_none()
-                    {
-                        inst.snap.history = Some(crate::session_snapshot::HistoryContinuity {
-                            current_rollout_id: Some(seed_rollout_id),
-                            ephemeral: false,
-                            grant_ids: seed_grants,
-                        });
+                    if let Some(inst) = list.iter_mut().find(|i| i.key() == boot_id) {
+                        if inst.snap.root_agent.is_empty() && !seed_root_agent.is_empty() {
+                            inst.snap.root_agent = seed_root_agent;
+                        }
+                        if inst.snap.history.is_none() {
+                            inst.snap.history = Some(crate::session_snapshot::HistoryContinuity {
+                                current_rollout_id: Some(seed_rollout_id),
+                                ephemeral: false,
+                                grant_ids: seed_grants,
+                            });
+                        }
                     }
                 });
                 if !draft_text.is_empty() {
