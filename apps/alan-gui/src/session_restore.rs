@@ -26,10 +26,12 @@ use crate::worker::{Intent, Key};
 
 const MAX_CONCURRENT_RESTORES: usize = 2;
 
-/// Tracks `boot_id -> slot_id` and accumulated shutdown failures across overlapping drain batches.
+/// Tracks `boot_id -> slot_id`, restored saved grant IDs before `saved_grants` loads,
+/// and accumulated shutdown failures across overlapping drain batches.
 #[derive(Default)]
 pub(crate) struct QuitSnapshotTracker {
     pub boot_to_slot: HashMap<Key, String>,
+    pub seeded_grants: HashMap<Key, Vec<String>>,
     pub failed_slots: HashSet<String>,
     pub any_error: bool,
     pub active: bool,
@@ -156,11 +158,27 @@ impl Store {
                 .unwrap_or_default();
             // Only forward active IDs that correspond to non-revoked System Store
             // saved grants (`--grant <id>`); auto-mounted cwd UUIDs are re-mounted
-            // automatically by `alan host serve --cwd`.
-            let grant_ids = raw_grant_ids
-                .into_iter()
-                .filter(|id| saved_grants.iter().any(|g| !g.revoked && g.id == *id))
-                .collect();
+            // automatically by `alan host serve --cwd`. If `saved_grants` has not
+            // finished loading yet, fall back to known restored grant IDs for this boot.
+            let grant_ids = if !saved_grants.is_empty() {
+                raw_grant_ids
+                    .into_iter()
+                    .filter(|id| saved_grants.iter().any(|g| !g.revoked && g.id == *id))
+                    .collect()
+            } else {
+                let seeded = self
+                    .quit_snapshot_slots
+                    .with(|t| t.seeded_grants.get(&boot).cloned())
+                    .unwrap_or_default();
+                if raw_grant_ids.is_empty() {
+                    seeded
+                } else {
+                    raw_grant_ids
+                        .into_iter()
+                        .filter(|id| seeded.contains(id))
+                        .collect()
+                }
+            };
 
             slots.push(RestoreSlot {
                 id: slot_id.clone(),
@@ -523,8 +541,12 @@ impl Store {
                 self.attach_managed_with_options(host, false, false, is_focused);
                 // Seed continuity and root identity on the attaching instance until
                 // the first live snapshot arrives so an immediate Quit (including
-                // between `Update::Live` and `Update::Snapshot`) preserves both
-                // `rollout_id` and the root draft without misattributing child drafts.
+                // between `Update::Live` and `Update::Snapshot`, or before
+                // `saved_grants` finishes loading) preserves `rollout_id`,
+                // `grant_ids`, and the root draft without misattributing child drafts.
+                self.quit_snapshot_slots.with(|t| {
+                    t.seeded_grants.insert(boot_id.clone(), seed_grants.clone());
+                });
                 self.instances.update(|list| {
                     if let Some(inst) = list.iter_mut().find(|i| i.key() == boot_id) {
                         if inst.snap.root_agent.is_empty() && !seed_root_agent.is_empty() {

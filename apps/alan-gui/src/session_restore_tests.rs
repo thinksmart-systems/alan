@@ -87,6 +87,19 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
         store.draft.set("child-only draft".into());
         let (child_focused_snap, _) = store.build_session_snapshot();
         assert!(child_focused_snap.slots[0].draft_text.is_empty());
+
+        // When `saved_grants` has not finished loading yet, known seeded grant IDs
+        // for a restored boot are retained while unknown/auto-cwd IDs stay excluded.
+        store.saved_grants.set(Vec::new());
+        store.quit_snapshot_slots.with(|t| {
+            t.seeded_grants
+                .insert("boot-durable".into(), vec!["grant-a".into()]);
+        });
+        let (unloaded_grants_snap, _) = store.build_session_snapshot();
+        assert_eq!(
+            unloaded_grants_snap.slots[0].meta.grant_ids,
+            vec!["grant-a".to_string()]
+        );
     });
 }
 
