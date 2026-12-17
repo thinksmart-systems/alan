@@ -35,7 +35,10 @@ use nsh_ui_sdk::nsh_ui_agent::ipc::{
     IpcEvent, IpcId, IpcRequest, IpcResponse, register_socket_cleanup,
 };
 use nsh_ui_sdk::nsh_ui_agent::{AgentRegistry, ObserveGuard, ObserveOptions, UnobserveParams};
-use nsh_ui_sdk::{ChannelPolicy, dispatch_ipc_request_with_policy, use_agent_registry};
+use nsh_ui_sdk::{
+    ChannelPolicy, LiveBridgeError, dispatch_ipc_request_with_policy, use_agent_registry,
+    use_live_agent_bridge,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -229,14 +232,10 @@ pub fn resolve_control_ipc_paths() -> ControlIpcPaths {
 }
 
 /// Starts both Channel A (`control.sock` + `app.json`) and Channel B (`viewport.sock`) IPC
-/// servers once per process on the NSH engine thread, attaching the ambient [`AgentRegistry`].
-pub fn start_control_servers(store: Store) {
-    start_control_servers_with_agent(store, use_agent_registry());
-}
-
-/// Starts both Channel A and Channel B IPC servers with an explicit optional [`AgentRegistry`].
+/// servers once per process on the NSH engine thread, attaching the ambient [`AgentRegistry`]
+/// and an unmount-aware live bridge via [`use_live_agent_bridge`].
 #[cfg(unix)]
-pub fn start_control_servers_with_agent(_store: Store, registry: Option<AgentRegistry>) {
+pub fn start_control_servers(_store: Store) {
     if !is_control_ipc_enabled() {
         return;
     }
@@ -244,9 +243,10 @@ pub fn start_control_servers_with_agent(_store: Store, registry: Option<AgentReg
     if STARTED.set(()).is_err() {
         return;
     }
-    let Some(registry) = registry else {
+    let Some(registry) = use_agent_registry() else {
         return;
     };
+    let bridge = use_live_agent_bridge();
 
     let paths = resolve_control_ipc_paths();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ControlEnvelope>();
@@ -254,7 +254,15 @@ pub fn start_control_servers_with_agent(_store: Store, registry: Option<AgentReg
     Owner::detached().run(move || {
         drop(spawn(async move {
             while let Some(env) = rx.recv().await {
-                let response = dispatch_for_channel(&engine_registry, env.channel, &env.request);
+                let response = if !bridge.is_attached() {
+                    IpcResponse::err(
+                        env.request.id.clone(),
+                        "detached",
+                        LiveBridgeError::Detached.to_string(),
+                    )
+                } else {
+                    dispatch_for_channel(&engine_registry, env.channel, &env.request)
+                };
                 let _ = env.reply_tx.send(response);
             }
         }));
@@ -279,7 +287,7 @@ pub fn start_control_servers_with_agent(_store: Store, registry: Option<AgentReg
 }
 
 #[cfg(not(unix))]
-pub fn start_control_servers_with_agent(_store: Store, _registry: Option<AgentRegistry>) {}
+pub fn start_control_servers(_store: Store) {}
 
 /// Gracefully shuts down active IPC servers and removes owned socket/`app.json` files.
 pub fn shutdown_control_servers() {

@@ -69,6 +69,9 @@ fn probe(dir: Option<String>) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+#[cfg(any(target_os = "macos", test))]
+const APP_BACKGROUND_ENV: &str = "ALAN_GUI_BACKGROUND";
+
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     use nsh_platform_macos as platform;
@@ -116,7 +119,7 @@ fn main() -> std::process::ExitCode {
             _ => {}
         }
     }
-    let background = std::env::var("ALAN_GUI_BACKGROUND").as_deref() == Ok("1");
+    let background = nsh_ui_sdk::is_background_launch_requested(Some(APP_BACKGROUND_ENV));
     tracing::info!(app_id = alan_gui::APP_ID, background, "launching alan-gui");
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<alan_gui::App>().app_id(alan_gui::APP_ID)),
@@ -140,4 +143,79 @@ fn main() -> std::process::ExitCode {
     }
     eprintln!("Alan.app targets macOS; use --probe for a headless projection.");
     std::process::ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    use super::APP_BACKGROUND_ENV;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var_os(key);
+            // SAFETY: serialized by `ENV_LOCK` across all env-mutating tests in this module.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized by `ENV_LOCK` across all env-mutating tests in this module.
+            unsafe {
+                match &self.previous {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn background_launch_honors_unified_and_legacy_env_vars() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+
+        {
+            let _g = EnvGuard::set(nsh_ui_sdk::ENV_AGENT_BACKGROUND, None);
+            let _a = EnvGuard::set(APP_BACKGROUND_ENV, None);
+            assert!(!nsh_ui_sdk::is_background_launch_requested(Some(
+                APP_BACKGROUND_ENV
+            )));
+        }
+        {
+            let _g = EnvGuard::set(nsh_ui_sdk::ENV_AGENT_BACKGROUND, Some("0"));
+            let _a = EnvGuard::set(APP_BACKGROUND_ENV, Some("false"));
+            assert!(!nsh_ui_sdk::is_background_launch_requested(Some(
+                APP_BACKGROUND_ENV
+            )));
+        }
+        {
+            let _g = EnvGuard::set(nsh_ui_sdk::ENV_AGENT_BACKGROUND, Some("1"));
+            let _a = EnvGuard::set(APP_BACKGROUND_ENV, None);
+            assert!(nsh_ui_sdk::is_background_launch_requested(Some(
+                APP_BACKGROUND_ENV
+            )));
+        }
+        {
+            let _g = EnvGuard::set(nsh_ui_sdk::ENV_AGENT_BACKGROUND, None);
+            let _a = EnvGuard::set(APP_BACKGROUND_ENV, Some("1"));
+            assert!(nsh_ui_sdk::is_background_launch_requested(Some(
+                APP_BACKGROUND_ENV
+            )));
+        }
+    }
 }

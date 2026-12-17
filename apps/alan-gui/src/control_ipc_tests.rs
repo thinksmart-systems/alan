@@ -758,3 +758,35 @@ fn namespace_reveal_uses_only_loaded_tiles_and_off_page_controls_remain_trusted(
         fs::remove_dir_all(dir).unwrap();
     });
 }
+
+#[test]
+fn live_agent_bridge_snapshots_and_detaches_on_unmount() {
+    use nsh_core::element::create_root;
+    use nsh_ui_sdk::LiveSnapshotOptions;
+
+    let (mut harness, (owner, bridge)) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        let _registry = install_agent_bridge(store);
+        let (owner, bridge) = create_root(use_live_agent_bridge);
+        (view(), (owner, bridge))
+    });
+    assert!(bridge.is_attached());
+
+    harness.with_agent(move |_reg| {
+        let session_components = bridge
+            .snapshot(LiveSnapshotOptions::default().with_section("Session"))
+            .expect("live bridge snapshot");
+        assert!(
+            session_components
+                .iter()
+                .any(|c| c.state.get("id").and_then(Value::as_str) == Some(ids::SESSION_FOCUS))
+        );
+
+        owner.dispose();
+        assert!(!bridge.is_attached());
+        assert_eq!(
+            bridge.snapshot(LiveSnapshotOptions::default()),
+            Err(LiveBridgeError::Detached)
+        );
+    });
+}
