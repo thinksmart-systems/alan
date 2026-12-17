@@ -255,18 +255,7 @@ impl NamespaceToolExecution {
                 })
             }
             (Some(stream), Err(err)) => {
-                let call_id = evidence.map(|ev| ev.call_id).unwrap_or("");
-                let cmdline = evidence
-                    .and_then(|ev| {
-                        ev.arguments
-                            .get("command")
-                            .and_then(serde_json::Value::as_str)
-                    })
-                    .unwrap_or("");
-                let approval = evidence.map_or("not_required", |ev| ev.approval);
-                stream
-                    .abort_failed(&self.agent_files, call_id, cmdline, approval, &err)
-                    .await;
+                stream.abort_failed(&self.agent_files, evidence, &err).await;
                 Err(err)
             }
             (None, Ok(prepared)) => self.publish_prepared_action(prepared).await,
@@ -295,7 +284,9 @@ impl NamespaceToolExecution {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .to_string();
-        let initial_result = build_live_bash_result_doc(&call_id, &cmdline, "", "", false);
+        let submission_id = evidence.submission_id.map(str::to_owned);
+        let initial_result =
+            build_live_bash_result_doc(&call_id, submission_id.as_deref(), &cmdline, "", "", false);
         client
             .write_document(&format!("{action_path}/name"), b"bash")
             .await?;
@@ -320,8 +311,6 @@ impl NamespaceToolExecution {
 
         let writer_client = self.client();
         let result_path = format!("{action_path}/result");
-        let cmdline_for_task = cmdline.clone();
-        let call_id_for_task = call_id.clone();
         let stop_token = CancellationToken::new();
         let task_stop = stop_token.clone();
         let task = tokio::spawn(async move {
@@ -337,8 +326,8 @@ impl NamespaceToolExecution {
                         if rx.has_changed().unwrap_or(false) {
                             let (stdout_tail, stderr_tail, truncated) = rx.borrow_and_update().clone();
                             let doc = build_live_bash_result_doc(
-                                &call_id_for_task,
-                                &cmdline_for_task,
+                                &call_id, submission_id.as_deref(),
+                                &cmdline,
                                 &stdout_tail,
                                 &stderr_tail,
                                 truncated,
@@ -350,8 +339,9 @@ impl NamespaceToolExecution {
                 }
                 let (stdout_tail, stderr_tail, truncated) = rx.borrow_and_update().clone();
                 let doc = build_live_bash_result_doc(
-                    &call_id_for_task,
-                    &cmdline_for_task,
+                    &call_id,
+                    submission_id.as_deref(),
+                    &cmdline,
                     &stdout_tail,
                     &stderr_tail,
                     truncated,
@@ -507,6 +497,7 @@ impl NamespaceToolExecution {
         });
         if let Some(evidence) = evidence {
             result_doc["call_id"] = serde_json::json!(evidence.call_id);
+            result_doc["submission_id"] = serde_json::json!(evidence.submission_id);
             let payload = crate::runtime::tool_execution::namespace_tool_payload(
                 NamespaceToolActionOutput {
                     action_id: String::new(),
@@ -635,9 +626,7 @@ impl StreamingBashAction {
     async fn abort_failed(
         mut self,
         agent_files: &NamespaceAgentFiles,
-        call_id: &str,
-        cmdline: &str,
-        approval: &str,
+        evidence: Option<NamespaceToolActionEvidence<'_>>,
         err: &anyhow::Error,
     ) {
         self.tool_runner.clear_progress_sink(self.pid);
@@ -645,6 +634,8 @@ impl StreamingBashAction {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+        let call_id = evidence.map_or("", |ev| ev.call_id);
+        let approval = evidence.map_or("not_required", |ev| ev.approval);
         let mut outcome = serde_json::json!({
             "success": false,
             "error": err.to_string(),
@@ -656,13 +647,14 @@ impl StreamingBashAction {
         }
         let mut envelope = serde_json::json!({
             "call_id": call_id,
+            "submission_id": evidence.and_then(|ev| ev.submission_id),
             "exit_code": 1,
             "outcome": outcome,
         });
         let _ = crate::runtime::tool_presentation::write_action_metadata(
             &mut envelope,
             "bash",
-            &serde_json::json!({"command": cmdline}),
+            evidence.map_or(&serde_json::Value::Null, |ev| ev.arguments),
             &outcome,
         );
         let output = redact_durable_evidence_text(
@@ -687,6 +679,7 @@ impl StreamingBashAction {
 
 fn build_live_bash_result_doc(
     call_id: &str,
+    submission_id: Option<&str>,
     cmdline: &str,
     stdout_tail: &str,
     stderr_tail: &str,
@@ -716,6 +709,7 @@ fn build_live_bash_result_doc(
     .unwrap_or_else(|| "Bash".to_string());
     serde_json::json!({
         "call_id": call_id,
+        "submission_id": submission_id,
         "title": title,
         "result_preview": preview,
         "presentation": presentation,

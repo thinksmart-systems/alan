@@ -89,20 +89,13 @@ fn mock_text(text: &str) -> GenerationResponse {
 
 fn mock_tool(call_id: &str, name: &str, args: Value) -> GenerationResponse {
     GenerationResponse {
-        content: String::new(),
-        thinking: None,
-        thinking_signature: None,
-        redacted_thinking: Vec::new(),
         tool_calls: vec![ToolCall {
             id: Some(call_id.to_string()),
             name: name.to_string(),
             arguments: args,
         }],
         usage: None,
-        finish_reason: None,
-        warnings: Vec::new(),
-        provider_response_id: None,
-        provider_response_status: None,
+        ..mock_text("")
     }
 }
 
@@ -280,6 +273,8 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
     let provider = MockLlmProvider::new().with_responses(vec![
         mock_tool("call-mcp", "mcp_echo", json!({ "msg": "hi" })),
         mock_text(r#"{"done":true}"#),
+        mock_tool("call-next", "mcp_echo", json!({ "msg": "bye" })),
+        mock_text(r#"{"done":false}"#),
     ]);
     let mut tools = ToolRegistry::new();
     tools.register(McpEchoTool);
@@ -307,7 +302,6 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
     let registry = Arc::new(McpRegistry::new());
     let (mut writer, mut reader, _sig_tx, server_task) = spawn_mcp_io(&registry);
 
-    // 1. Attach via alan_start(attach_runtime_dir)
     let (started, is_err) = call_tool(
         &mut writer,
         &mut reader,
@@ -319,27 +313,40 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
     assert!(!is_err, "{started}");
     let instance_id = started["instance_id"].as_str().unwrap().to_string();
 
-    // 2. Submit with response_schema and wait until settled.
-    let (sub, is_err) = call_tool(&mut writer, &mut reader, 11, "alan_submit", json!({
-        "instance_id": instance_id, "prompt": "run mcp_echo",
-        "response_schema": { "type": "object", "properties": { "done": { "type": "boolean" } }, "required": ["done"] }
-    })).await;
-    assert!(!is_err, "{sub}");
+    // Queue two tool-using turns before reading either result.
+    let mut expected = Vec::new();
+    for (id, call, done, status) in [
+        (11, "call-mcp", true, "turn_finished"),
+        (12, "call-next", false, "settled"),
+    ] {
+        let (sub, err) = call_tool(&mut writer, &mut reader, id, "alan_submit", json!({
+            "instance_id": instance_id, "prompt": "run mcp_echo",
+            "response_schema": { "type": "object", "properties": { "done": { "type": "boolean" } }, "required": ["done"] }
+        })).await;
+        assert!(!err, "{sub}");
+        expected.push((id, sub["submission_id"].clone(), call, done, status));
+    }
+    for (id, sid, call, done, status) in expected {
+        let (waited, err) = call_tool(
+            &mut writer,
+            &mut reader,
+            id + 10,
+            "alan_wait",
+            json!({
+                "instance_id": instance_id, "until": "settled", "timeout_ms": 15000
+            }),
+        )
+        .await;
+        assert!(!err, "{waited}");
+        assert_eq!(waited["status"], status);
+        assert_eq!(waited["submission_id"], sid);
+        assert_eq!(waited["answer"], json!({"done":done}).to_string());
+        assert_eq!(waited["actions"].as_array().unwrap().len(), 1, "{waited}");
+        assert_eq!(waited["actions"][0]["submission_id"], sid, "{waited}");
+        assert_eq!(waited["actions"][0]["call_id"], call);
+    }
 
-    let (waited, is_err) = call_tool(
-        &mut writer,
-        &mut reader,
-        12,
-        "alan_wait",
-        json!({ "instance_id": instance_id, "until": "settled", "timeout_ms": 15000 }),
-    )
-    .await;
-    assert!(!is_err, "{waited}");
-    assert_eq!(waited["status"], "settled");
-    assert_eq!(waited["answer"], r#"{"done":true}"#);
-    assert_eq!(waited["actions"].as_array().unwrap().len(), 1);
-
-    // 3. alan_control(compact) succeeds; unsafe-host-account is rejected.
+    // alan_control(compact) succeeds; unsafe-host-account is rejected.
     let (ctl_ok, is_err) = call_tool(
         &mut writer,
         &mut reader,
@@ -354,7 +361,6 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
     let (_ctl_bad, is_err) = call_tool(&mut writer, &mut reader, 14, "alan_control", json!({ "instance_id": instance_id, "verb": "set_trust_posture", "args": { "posture": "unsafe-host-account" } })).await;
     assert!(is_err);
 
-    // 4. alan_inspect file & dir
     let (inspected, is_err) = call_tool(
         &mut writer,
         &mut reader,
@@ -366,7 +372,6 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
     assert!(!is_err, "{inspected}");
     assert_eq!(inspected["kind"], "file");
 
-    // 5. resources/list & resources/read
     send_rpc(
         &mut writer,
         &json!({ "jsonrpc": "2.0", "id": 16, "method": "resources/list" }),
@@ -400,21 +405,14 @@ async fn mcp_full_lifecycle_resources_and_control_ceiling() {
         "application/json"
     );
 
-    // 6. alan_stop detaches cleanly
-    send_rpc(
+    let (stopped, is_err) = call_tool(
         &mut writer,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 18,
-            "method": "tools/call",
-            "params": {
-                "name": "alan_stop",
-                "arguments": { "instance_id": instance_id }
-            }
-        }),
+        &mut reader,
+        18,
+        "alan_stop",
+        json!({ "instance_id": instance_id }),
     )
     .await;
-    let (stopped, is_err) = parse_tool_payload(&recv_rpc(&mut reader).await);
     assert!(!is_err);
     assert_eq!(stopped["stopped"], true);
 

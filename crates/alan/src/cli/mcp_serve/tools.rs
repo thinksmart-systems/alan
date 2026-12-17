@@ -382,11 +382,12 @@ async fn tool_wait(
     let mut next = WaitAccumulator::default();
     if acc.submission_id.is_some() && acc.stop_reason == Some("turn_finished") {
         let buffer = collector.buffer.lock().expect("event buffer poisoned");
-        for id in &buffer.pending_submissions {
-            if let Some(action) = acc.actions.remove(id) {
-                next.actions.insert(id.clone(), action);
-            }
-        }
+        next.actions.extend(acc.actions.extract_if(.., |_, action| {
+            let owner = action["submission_id"]
+                .as_str()
+                .or_else(|| action["call_id"].as_str());
+            owner.is_some_and(|id| buffer.pending_submissions.iter().any(|p| p == id))
+        }));
     }
     let mut out = json!({
         "status": acc.stop_reason.unwrap_or("timeout"),
@@ -402,7 +403,7 @@ async fn tool_wait(
     if let Some(id) = &acc.submission_id {
         out["submission_id"] = json!(id);
         // Explicit commands use their submission ID as the Action call ID.
-        if let Some(action) = acc.actions.get(id) {
+        if let Some(action) = acc.actions.values().find(|a| a["call_id"] == id.as_str()) {
             out["command_failed"] = json!(action["status"] != "completed");
         }
     }

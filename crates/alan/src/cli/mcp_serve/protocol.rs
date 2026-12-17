@@ -451,19 +451,13 @@ fn scan_wait_events_inner(
                     acc.answer.push_str(chunk);
                 }
             }
-            EmbedEvent::ToolStarted {
-                call_id,
-                name,
-                title,
-            } => {
-                acc.actions.insert(
-                    call_id.clone(),
-                    json!({ "call_id": call_id, "name": name, "title": title, "status": "running" }),
-                );
-            }
-            event @ EmbedEvent::ToolFinished { call_id, .. } => {
-                acc.actions
-                    .insert(call_id.clone(), crate::cli::ns::embed_event_to_json(event));
+            event @ (EmbedEvent::ToolStarted { action_path, .. }
+            | EmbedEvent::ToolFinished { action_path, .. }) => {
+                let mut action = crate::cli::ns::embed_event_to_json(event);
+                if matches!(event, EmbedEvent::ToolStarted { .. }) {
+                    action["status"] = json!("running");
+                }
+                acc.actions.insert(action_path.clone(), action);
             }
             EmbedEvent::PendingRequest {
                 request_id,

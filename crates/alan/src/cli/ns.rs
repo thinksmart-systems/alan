@@ -259,11 +259,15 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             "is_final": is_final,
         }),
         EmbedEvent::ToolStarted {
+            action_path,
+            submission_id,
             call_id,
             name,
             title,
         } => serde_json::json!({
             "type": "tool_started",
+            "action_path": action_path,
+            "submission_id": submission_id,
             "call_id": call_id,
             "name": name,
             "title": title,
@@ -274,6 +278,7 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             "preview": preview,
         }),
         EmbedEvent::ToolFinished {
+            submission_id,
             call_id,
             name,
             status,
@@ -284,6 +289,7 @@ pub(crate) fn embed_event_to_json(event: &EmbedEvent) -> serde_json::Value {
             presentation_truncated,
         } => serde_json::json!({
             "type": "tool_finished",
+            "submission_id": submission_id,
             "action_path": action_path,
             "preview_truncated": preview_truncated,
             "exit_code": exit_code,
