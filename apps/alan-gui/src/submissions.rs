@@ -226,15 +226,6 @@ fn rows(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     if known {
-        if q.paused {
-            out.push(format!(
-                "Paused · {} queued",
-                q.pending_submission_ids.len()
-            ));
-        }
-        if q.deferred {
-            out.push("Queue deferred".into());
-        }
         for (label, ids) in [
             ("Uncertain", &q.uncertain_submission_ids),
             ("Active", &q.active_submission_ids),
@@ -496,7 +487,7 @@ mod tests {
         assert_eq!(summary(&snap, &writes, true), "Queue paused · 1 waiting");
         assert_eq!(writes[0].label(&snap), "Queued");
         let labels = rows(&snap, &writes, true).join(" ");
-        assert!(labels.contains("Paused · 1 queued"));
+        assert!(labels.contains("Queued · job"));
         assert_eq!(labels.matches("job").count(), 1);
         assert!(!rows(&snap, &writes, false).join(" ").contains("Queued"));
         snap.queue.active_submission_ids = std::mem::take(&mut snap.queue.pending_submission_ids);

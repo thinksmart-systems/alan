@@ -277,10 +277,6 @@ pub fn render(store: Store) -> View {
             move || has_target() && store.stage_tab.get() == StageTab::Tape,
             move || tape_view::render(store),
         ))
-        .child(when(
-            move || has_target() && store.stage_tab.get() == StageTab::Changes,
-            move || crate::changes_view::render(store),
-        ))
         .child(when(show_dock, move || dock(store)))
 }
 
@@ -1312,12 +1308,13 @@ fn handoff_receipt(store: Store) -> View {
             }
 
             // Quiet Secondary Actions: Diff | Rewind context | Open ↗
+            let boot = source_key.clone();
             let mut actions_row = row().justify_end().flex_wrap().gap(px(6.)).child(button_sized(
                 "Diff",
                 Tone::Quiet,
                 BtnSize::Xs,
                 move || {
-                    store.stage_tab.set(StageTab::Changes);
+                    store.open_tile(crate::desktop::Target::Diff(boot.clone()), false);
                 },
             ));
             if can_rollback {
@@ -1444,7 +1441,7 @@ const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("/project", "Switch bound project", "Workspace", "⌘O"),
     ("/new", "Start a new chat", "Workspace", "⌘N"),
     ("/tape", "Show the tape and checkpoints", "Workspace", "⌘T"),
-    ("/diff", "Show changes", "Workspace", "⌘D"),
+    ("/diff", "Open Diff", "Workspace", "⌘D"),
     (
         "/attach",
         "Copy terminal attach command",
@@ -1553,7 +1550,7 @@ fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
         "/settings" => store.open_settings(),
         "/new" => store.new_view(),
         "/tape" => store.stage_tab.set(StageTab::Tape),
-        "/diff" => store.stage_tab.set(StageTab::Changes),
+        "/diff" => store.show_diff(),
         "/attach" => store.copy_attach(),
         "/discard" => store.discard_queue(),
         "/stop" => store.interrupt(),
