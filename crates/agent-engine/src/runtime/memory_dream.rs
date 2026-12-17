@@ -21,6 +21,7 @@ use crate::rollout::{
     MessageRecord, RolloutItem, RolloutMessageRole, RolloutRecorder, ToolCallRecord,
 };
 
+mod commit;
 mod engine;
 pub(super) use engine::run_deferred_dream_action;
 pub use engine::{

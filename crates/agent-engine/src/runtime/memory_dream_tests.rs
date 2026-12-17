@@ -743,3 +743,147 @@ fn dream_state_retains_over_512_recent_rollouts_and_prunes_aged_out_ids() {
             .contains(&"r-recent-0599".to_string())
     );
 }
+
+#[tokio::test]
+async fn run_memory_dream_selects_bounded_prefix_instead_of_halting_on_aggregate_size() {
+    use alan_llm::MockLlmProvider;
+    use tokio_util::sync::CancellationToken;
+
+    let temp = TempDir::new().expect("tempdir");
+    let memory_dir = temp.path().join("memory");
+    let rollouts_dir = temp.path().join("rollouts");
+    fs::create_dir_all(&memory_dir).expect("memory dir");
+    fs::create_dir_all(&rollouts_dir).expect("rollouts dir");
+
+    let recent_ts = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    for (file, id) in [("rollout-01.jsonl", "r-p1"), ("rollout-02.jsonl", "r-p2")] {
+        write_jsonl(
+            &rollouts_dir.join(file),
+            &[
+                sample_meta(id, &recent_ts),
+                RolloutItem::Message(MessageRecord {
+                    role: RolloutMessageRole::User,
+                    content: Some("x".repeat(300)),
+                    tool_name: None,
+                    message: None,
+                    timestamp: recent_ts.clone(),
+                }),
+            ],
+        );
+    }
+
+    let empty_patch = serde_json::to_string(&DreamAnalysisPatch::default()).unwrap();
+    let empty_plan = serde_json::to_string(&DreamOrganizePlan::default()).unwrap();
+    let provider = MockLlmProvider::new()
+        .with_response(mock_json_response(empty_patch))
+        .with_response(mock_json_response(empty_plan));
+    let mut client = crate::llm::LlmClient::new(provider);
+    let cancel = CancellationToken::new();
+
+    // One rollout (~400 chars) fits, two (~800 chars) exceed 550 chars.
+    let budget = DreamBudget {
+        max_rollouts_per_pass: 5,
+        max_total_input_chars: 550,
+        max_llm_calls: 8,
+    };
+    let outcome =
+        run_memory_dream_with_client(&mut client, &memory_dir, &rollouts_dir, budget, &cancel)
+            .await
+            .expect("prefix pass");
+    assert!(!outcome.budget_halted);
+    assert_eq!(outcome.rollouts_processed, 1);
+}
+
+#[tokio::test]
+async fn run_memory_dream_aborts_stale_commit_when_store_changes_concurrently() {
+    use tokio_util::sync::CancellationToken;
+
+    let temp = TempDir::new().expect("tempdir");
+    let memory_dir = temp.path().join("memory");
+    let rollouts_dir = temp.path().join("rollouts");
+    fs::create_dir_all(&memory_dir).expect("memory dir");
+    fs::create_dir_all(&rollouts_dir).expect("rollouts dir");
+
+    let memory_md = memory_dir.join("MEMORY.md");
+    fs::write(&memory_md, "# Memory\ninitial\n").expect("seed MEMORY.md");
+    let recent_ts = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    write_jsonl(
+        &rollouts_dir.join("rollout-01.jsonl"),
+        &[
+            sample_meta("r-stale", &recent_ts),
+            RolloutItem::Message(MessageRecord {
+                role: RolloutMessageRole::User,
+                content: Some("trigger".to_string()),
+                tool_name: None,
+                message: None,
+                timestamp: recent_ts,
+            }),
+        ],
+    );
+
+    // Mutate `MEMORY.md` mid-flight while Organize is running.
+    struct MutatingProvider {
+        target: std::path::PathBuf,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl alan_llm::LlmProvider for MutatingProvider {
+        async fn generate(
+            &mut self,
+            _req: alan_llm::GenerationRequest,
+        ) -> anyhow::Result<alan_llm::GenerationResponse> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(mock_json_response(
+                    serde_json::to_string(&DreamAnalysisPatch::default()).unwrap(),
+                ))
+            } else {
+                fs::write(&self.target, "# Memory\nconcurrent promotion update\n")?;
+                Ok(mock_json_response(
+                    serde_json::to_string(&DreamOrganizePlan {
+                        files: vec![DreamOrganizeFile {
+                            path: "MEMORY.md".to_string(),
+                            content: "# Memory\nstale dream replacement\n".to_string(),
+                        }],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+            }
+        }
+        async fn chat(&mut self, _system: Option<&str>, _user: &str) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        async fn generate_stream(
+            &mut self,
+            _req: alan_llm::GenerationRequest,
+        ) -> anyhow::Result<tokio::sync::mpsc::Receiver<alan_llm::StreamChunk>> {
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            Ok(rx)
+        }
+        fn provider_name(&self) -> &'static str {
+            "mutating-mock"
+        }
+    }
+
+    let mut client = crate::llm::LlmClient::new(MutatingProvider {
+        target: memory_md.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let cancel = CancellationToken::new();
+
+    let err = run_memory_dream_with_client(
+        &mut client,
+        &memory_dir,
+        &rollouts_dir,
+        DreamBudget::default(),
+        &cancel,
+    )
+    .await
+    .expect_err("stale commit must abort");
+    assert!(err.to_string().contains("changed concurrently"));
+    assert_eq!(
+        fs::read_to_string(&memory_md).expect("read MEMORY.md"),
+        "# Memory\nconcurrent promotion update\n"
+    );
+}

@@ -1,33 +1,32 @@
 //! Two-phase offline dreaming execution engine (`Analyze` -> `Organize`),
-//! validation, `.revisions/` snapshots, atomic commit, `inbox/` drainage, and
-//! opportunistic deferred job builder.
+//! validation, bounded batch selection, and opportunistic deferred job builder.
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_machine::AgentMachine;
 use crate::agent_machine::task_budget::TaskBudget;
 use crate::llm::{LlmClient, Message as LlmMessage, build_generation_request};
 use crate::prompts::{
-    MEMORY_DREAM_ANALYZE_PROMPT, MEMORY_DREAM_ORGANIZE_PROMPT, MEMORY_INBOX_DIRNAME,
-    MEMORY_STORE_FILENAME, MEMORY_TOPICS_DIRNAME, MEMORY_USER_FILENAME,
-    ensure_memory_store_layout_at,
+    MEMORY_DREAM_ANALYZE_PROMPT, MEMORY_DREAM_ORGANIZE_PROMPT, MEMORY_STORE_FILENAME,
+    MEMORY_TOPICS_DIRNAME, MEMORY_USER_FILENAME, ensure_memory_store_layout_at,
 };
 use crate::redact_secret_tokens;
 use crate::runtime::transition::NamespaceGeneration;
 
+use super::commit::{
+    PendingInboxItem, collect_pending_inbox_items, commit_dream_transaction,
+    render_existing_memory_snapshot,
+};
 use super::{
     DREAM_DEFAULT_LOOKBACK_DAYS, DreamBriefConflict, DreamState, ExportedRollout,
-    discover_unconsolidated_rollouts, load_dream_state, save_dream_state_atomic,
+    discover_unconsolidated_rollouts, load_dream_state,
 };
 
 /// Root index catalog filename maintained by dreaming.
@@ -36,8 +35,6 @@ pub const MEMORY_INDEX_FILENAME: &str = "_index.md";
 const MAX_ORGANIZED_FILE_BYTES: usize = 102_400; // 100 KiB
 const MAX_ANALYZE_OUTPUT_TOKENS: i32 = 2048;
 const MAX_ORGANIZE_OUTPUT_TOKENS: i32 = 4096;
-const MAX_EXISTING_CONTEXT_CHARS: usize = 24_000;
-const REVISIONS_DIR: &str = ".revisions";
 
 /// Built-in safety budget for one opportunistic or on-demand dreaming pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,29 +147,6 @@ pub struct DreamRunOutcome {
     pub skipped_no_work: bool,
 }
 
-#[derive(Debug, Clone)]
-struct PendingInboxItem {
-    relative_path: String,
-    full_path: PathBuf,
-    content: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RevisionEntry {
-    revision_id: String,
-    created_at: String,
-    sha256: String,
-    bytes: usize,
-    kind: String,
-    snapshot_file: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct RevisionHistory {
-    next_seq: u64,
-    entries: Vec<RevisionEntry>,
-}
-
 /// Build an opportunistic `MemoryDreamJob` when quiet thresholds are crossed.
 pub(crate) fn build_opportunistic_memory_dream_job(
     machine: &AgentMachine,
@@ -184,7 +158,7 @@ pub(crate) fn build_opportunistic_memory_dream_job(
     let current_rollout = machine.rollout_path()?;
     let rollouts_dir = current_rollout.parent()?.to_path_buf();
     let state = load_dream_state(&memory_dir).ok()?;
-    let pending_inbox = count_pending_inbox_items(&memory_dir);
+    let pending_inbox = collect_pending_inbox_items(&memory_dir).len();
     let unconsolidated =
         count_candidate_rollout_files(&rollouts_dir, Some(current_rollout.as_path()), &state);
     if !state.should_trigger_dream(unconsolidated, pending_inbox, Utc::now()) {
@@ -325,27 +299,27 @@ where
     // pass remain eligible until their IDs are recorded in `processed_rollout_ids`.
     let since = Some(Utc::now() - chrono::Duration::days(DREAM_DEFAULT_LOOKBACK_DAYS));
 
-    let rollouts =
+    let discovered_rollouts =
         discover_unconsolidated_rollouts(rollouts_dir, &state, since, budget.max_rollouts_per_pass)
             .await?;
-    let pending_inbox = collect_pending_inbox_items(memory_dir);
+    let discovered_inbox = collect_pending_inbox_items(memory_dir);
 
-    if rollouts.is_empty() && pending_inbox.is_empty() {
+    if discovered_rollouts.is_empty() && discovered_inbox.is_empty() {
         return Ok(DreamRunOutcome {
             skipped_no_work: true,
             ..Default::default()
         });
     }
 
-    let total_input_chars: usize = rollouts
-        .iter()
-        .map(|r| r.rendered_text.chars().count())
-        .sum::<usize>()
-        + pending_inbox
-            .iter()
-            .map(|i| i.content.chars().count())
-            .sum::<usize>();
-    if total_input_chars > budget.max_total_input_chars {
+    // Select a bounded prefix that fits within `max_total_input_chars` so an
+    // aggregate batch above the limit still makes forward progress instead of
+    // halting every pass on the same unchanged prefix.
+    let (rollouts, pending_inbox) = select_bounded_batch(
+        discovered_rollouts,
+        discovered_inbox,
+        budget.max_total_input_chars,
+    );
+    if rollouts.is_empty() && pending_inbox.is_empty() {
         return Ok(DreamRunOutcome {
             budget_halted: true,
             ..Default::default()
@@ -356,7 +330,7 @@ where
     let mut llm_calls = 0usize;
     let mut patches = Vec::new();
 
-    // Phase 1: Read-only Analyze over each rollout.
+    // Phase 1: Read-only Analyze over each selected rollout.
     for rollout in &rollouts {
         ensure_not_cancelled(cancel)?;
         if llm_calls + 1 >= budget.max_llm_calls {
@@ -378,7 +352,7 @@ where
         patches.push(patch);
     }
 
-    // Analyze pending inbox items as one compact batch when present.
+    // Analyze selected pending inbox items as one compact batch when present.
     if !pending_inbox.is_empty() {
         ensure_not_cancelled(cancel)?;
         if llm_calls + 1 >= budget.max_llm_calls {
@@ -434,6 +408,7 @@ where
     let rollout_ids: Vec<String> = rollouts.iter().map(|r| r.rollout_id.clone()).collect();
     let (files_committed, revision_ids, inbox_processed) = commit_dream_transaction(
         memory_dir,
+        &existing_snapshot,
         &validated_files,
         &pending_inbox,
         &patches,
@@ -451,6 +426,31 @@ where
         budget_halted: false,
         skipped_no_work: false,
     })
+}
+
+fn select_bounded_batch(
+    rollouts: Vec<ExportedRollout>,
+    inbox: Vec<PendingInboxItem>,
+    max_chars: usize,
+) -> (Vec<ExportedRollout>, Vec<PendingInboxItem>) {
+    let mut used = 0usize;
+    let mut selected_rollouts = Vec::new();
+    for rollout in rollouts {
+        let chars = rollout.rendered_text.chars().count();
+        if used + chars <= max_chars {
+            used += chars;
+            selected_rollouts.push(rollout);
+        }
+    }
+    let mut selected_inbox = Vec::new();
+    for item in inbox {
+        let chars = item.content.chars().count();
+        if used + chars <= max_chars {
+            used += chars;
+            selected_inbox.push(item);
+        }
+    }
+    (selected_rollouts, selected_inbox)
 }
 
 /// Validate and sanitize files proposed by Organize before any write touches disk.
@@ -530,272 +530,6 @@ fn is_valid_topic_slug(slug: &str) -> bool {
         && !slug.ends_with('-')
 }
 
-struct StagedWrite {
-    rel_path: String,
-    target_path: PathBuf,
-    prior_bytes: Option<Vec<u8>>,
-    temp: NamedTempFile,
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "bundles staged dream transaction inputs without an extra wrapper struct"
-)]
-fn commit_dream_transaction(
-    memory_dir: &Path,
-    files: &[DreamOrganizeFile],
-    pending_inbox: &[PendingInboxItem],
-    patches: &[DreamAnalysisPatch],
-    state: &mut DreamState,
-    rollout_ids: &[String],
-    highlights: Vec<String>,
-    conflicts: Vec<DreamBriefConflict>,
-) -> Result<(Vec<String>, Vec<String>, usize)> {
-    // Phase A: Pre-flight validate every target (no symlinks) and stage all temp files
-    // before mutating any live path.
-    let mut staged_memory = Vec::with_capacity(files.len());
-    for file in files {
-        let target_path = memory_dir.join(&file.path);
-        ensure_no_symlink_target(memory_dir, &target_path)?;
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create parent dir for {}", target_path.display()))?;
-        }
-        let prior_bytes = if target_path.exists() {
-            Some(
-                fs::read(&target_path)
-                    .with_context(|| format!("read existing {}", target_path.display()))?,
-            )
-        } else {
-            None
-        };
-        let temp = stage_temp_file(&target_path, file.content.as_bytes())?;
-        staged_memory.push(StagedWrite {
-            rel_path: file.path.clone(),
-            target_path,
-            prior_bytes,
-            temp,
-        });
-    }
-
-    let mut staged_inbox = Vec::with_capacity(pending_inbox.len());
-    for item in pending_inbox {
-        ensure_no_symlink_target(memory_dir, &item.full_path)?;
-        let new_status = patches
-            .iter()
-            .flat_map(|p| p.inbox_dispositions.iter())
-            .find(|d| d.inbox_path.trim() == item.relative_path)
-            .map(|d| {
-                if d.action.trim().eq_ignore_ascii_case("discard") {
-                    "discarded"
-                } else {
-                    "consolidated"
-                }
-            })
-            .unwrap_or("consolidated");
-        let prior_bytes = fs::read(&item.full_path)
-            .with_context(|| format!("read existing inbox {}", item.full_path.display()))?;
-        let updated =
-            item.content
-                .replacen("status: observed", &format!("status: {new_status}"), 1);
-        let temp = stage_temp_file(&item.full_path, updated.as_bytes())?;
-        staged_inbox.push(StagedWrite {
-            rel_path: item.relative_path.clone(),
-            target_path: item.full_path.clone(),
-            prior_bytes: Some(prior_bytes),
-            temp,
-        });
-    }
-
-    // Record pre-dream revision snapshots only after all pre-flight checks & staging pass.
-    let mut revisions = Vec::new();
-    for staged in &staged_memory {
-        if let Some(prior) = &staged.prior_bytes {
-            let prior_text = String::from_utf8_lossy(prior);
-            let rev = record_pre_dream_snapshot(memory_dir, &staged.rel_path, &prior_text)?;
-            revisions.push(format!("{}:{}", staged.rel_path, rev.revision_id));
-        }
-    }
-
-    // Phase B: Publish all staged files; roll back any already-published files on error.
-    let mut published: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-    let mut committed = Vec::with_capacity(staged_memory.len());
-    let publish_result: Result<usize> = (|| {
-        for staged in staged_memory {
-            let target = staged.target_path;
-            let prior = staged.prior_bytes;
-            staged
-                .temp
-                .persist(&target)
-                .map_err(|err| err.error)
-                .with_context(|| format!("persist {}", target.display()))?;
-            published.push((target, prior));
-            committed.push(staged.rel_path);
-        }
-        let mut inbox_count = 0usize;
-        for staged in staged_inbox {
-            let target = staged.target_path;
-            let prior = staged.prior_bytes;
-            staged
-                .temp
-                .persist(&target)
-                .map_err(|err| err.error)
-                .with_context(|| format!("persist {}", target.display()))?;
-            published.push((target, prior));
-            inbox_count += 1;
-        }
-        let mut next_state = state.clone();
-        next_state.record_committed_dream(
-            Utc::now(),
-            rollout_ids,
-            revisions.clone(),
-            highlights,
-            conflicts,
-        );
-        save_dream_state_atomic(memory_dir, &next_state)?;
-        *state = next_state;
-        Ok(inbox_count)
-    })();
-
-    match publish_result {
-        Ok(inbox_processed) => Ok((committed, revisions, inbox_processed)),
-        Err(err) => {
-            for (target, prior) in published.into_iter().rev() {
-                match prior {
-                    Some(bytes) => {
-                        let _ = write_file_atomic(&target, &bytes);
-                    }
-                    None => {
-                        let _ = fs::remove_file(&target);
-                    }
-                }
-            }
-            Err(err)
-        }
-    }
-}
-
-fn ensure_no_symlink_target(memory_dir: &Path, target_path: &Path) -> Result<()> {
-    let mut cursor = memory_dir.to_path_buf();
-    let rel = target_path
-        .strip_prefix(memory_dir)
-        .with_context(|| format!("target {} outside memory dir", target_path.display()))?;
-    for component in rel.components() {
-        cursor.push(component);
-        if let Ok(meta) = fs::symlink_metadata(&cursor) {
-            ensure!(
-                !meta.file_type().is_symlink(),
-                "refusing to write through symlink at {}",
-                cursor.display()
-            );
-        }
-    }
-    Ok(())
-}
-
-fn stage_temp_file(target: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| anyhow!("missing parent directory for {}", target.display()))?;
-    let mut temp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("create temp file in {}", parent.display()))?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    Ok(temp)
-}
-
-fn record_pre_dream_snapshot(
-    memory_dir: &Path,
-    rel_path: &str,
-    prior_content: &str,
-) -> Result<RevisionEntry> {
-    let key = revision_target_key(rel_path);
-    let target_dir = memory_dir.join(REVISIONS_DIR).join(key);
-    fs::create_dir_all(&target_dir)?;
-
-    let history_path = target_dir.join("history.json");
-    let mut history: RevisionHistory = if history_path.exists() {
-        let raw = fs::read(&history_path)?;
-        serde_json::from_slice(&raw).unwrap_or_default()
-    } else {
-        RevisionHistory::default()
-    };
-
-    history.next_seq = history.next_seq.saturating_add(1);
-    let revision_id = format!("rev-{:04}", history.next_seq);
-    let snapshot_file = format!("{revision_id}.snap");
-    let scrubbed = redact_secret_tokens(prior_content);
-    write_file_atomic(&target_dir.join(&snapshot_file), scrubbed.as_bytes())?;
-
-    let entry = RevisionEntry {
-        revision_id,
-        created_at: Utc::now().to_rfc3339(),
-        sha256: hex::encode(Sha256::digest(scrubbed.as_bytes())),
-        bytes: scrubbed.len(),
-        kind: "pre_dream".to_string(),
-        snapshot_file,
-    };
-    history.entries.push(entry.clone());
-    write_file_atomic(&history_path, &serde_json::to_vec_pretty(&history)?)?;
-    Ok(entry)
-}
-
-fn revision_target_key(rel_path: &str) -> String {
-    let digest = Sha256::digest(rel_path.as_bytes());
-    hex::encode(&digest[..12])
-}
-
-fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| anyhow!("missing parent directory for {}", target.display()))?;
-    let mut temp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("create temp file in {}", parent.display()))?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist(target)
-        .map_err(|err| err.error)
-        .with_context(|| format!("persist {}", target.display()))?;
-    Ok(())
-}
-
-fn collect_pending_inbox_items(memory_dir: &Path) -> Vec<PendingInboxItem> {
-    let inbox_dir = memory_dir.join(MEMORY_INBOX_DIRNAME);
-    if !inbox_dir.is_dir() {
-        return Vec::new();
-    }
-    let mut files = Vec::new();
-    collect_md_recursive(&inbox_dir, &mut files);
-    files.sort();
-
-    let mut pending = Vec::new();
-    for path in files {
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if !content.contains("status: observed") {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(memory_dir)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        if !rel.is_empty() {
-            pending.push(PendingInboxItem {
-                relative_path: rel,
-                full_path: path,
-                content: redact_secret_tokens(&content),
-            });
-        }
-    }
-    pending
-}
-
-fn count_pending_inbox_items(memory_dir: &Path) -> usize {
-    collect_pending_inbox_items(memory_dir).len()
-}
-
 fn count_candidate_rollout_files(
     rollouts_dir: &Path,
     current_rollout: Option<&Path>,
@@ -828,97 +562,6 @@ fn count_candidate_rollout_files(
         }
     }
     count
-}
-
-fn collect_md_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_md_recursive(&path, out);
-        } else if path.is_file() && path.extension().is_some_and(|e| e == "md") {
-            out.push(path);
-        }
-    }
-}
-
-struct MemorySnapshot {
-    rendered: String,
-    complete_paths: BTreeSet<String>,
-}
-
-fn render_existing_memory_snapshot(memory_dir: &Path) -> MemorySnapshot {
-    let mut parts = Vec::new();
-    let mut complete_paths = BTreeSet::new();
-    let mut remaining = MAX_EXISTING_CONTEXT_CHARS;
-    for rel in [
-        MEMORY_USER_FILENAME,
-        MEMORY_STORE_FILENAME,
-        MEMORY_INDEX_FILENAME,
-    ] {
-        let path = memory_dir.join(rel);
-        if let Ok(content) = fs::read_to_string(&path) {
-            let trimmed = content.trim();
-            if trimmed.is_empty() {
-                complete_paths.insert(rel.to_string());
-                continue;
-            }
-            if remaining == 0 {
-                continue;
-            }
-            let scrubbed = redact_secret_tokens(trimmed);
-            let char_len = scrubbed.chars().count();
-            if char_len <= remaining {
-                remaining -= char_len;
-                complete_paths.insert(rel.to_string());
-                parts.push(format!("=== {rel} ===\n{scrubbed}"));
-            } else {
-                let snippet: String = scrubbed.chars().take(remaining).collect();
-                remaining = 0;
-                parts.push(format!("=== {rel} (truncated; read-only) ===\n{snippet}"));
-            }
-        }
-    }
-    let topics_dir = memory_dir.join(MEMORY_TOPICS_DIRNAME);
-    if topics_dir.is_dir() {
-        let mut topic_files = Vec::new();
-        collect_md_recursive(&topics_dir, &mut topic_files);
-        topic_files.sort();
-        for path in topic_files {
-            if remaining == 0 {
-                break;
-            }
-            if let Ok(content) = fs::read_to_string(&path)
-                && let Ok(rel) = path.strip_prefix(memory_dir)
-            {
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                let trimmed = content.trim();
-                if trimmed.is_empty() {
-                    complete_paths.insert(rel_str);
-                    continue;
-                }
-                let scrubbed = redact_secret_tokens(trimmed);
-                let char_len = scrubbed.chars().count();
-                if char_len <= remaining {
-                    remaining -= char_len;
-                    complete_paths.insert(rel_str.clone());
-                    parts.push(format!("=== {rel_str} ===\n{scrubbed}"));
-                } else {
-                    let snippet: String = scrubbed.chars().take(remaining).collect();
-                    remaining = 0;
-                    parts.push(format!(
-                        "=== {rel_str} (truncated; read-only) ===\n{snippet}"
-                    ));
-                }
-            }
-        }
-    }
-    MemorySnapshot {
-        rendered: parts.join("\n\n"),
-        complete_paths,
-    }
 }
 
 fn build_analyze_rollout_prompt(rollout: &ExportedRollout, existing: &str) -> String {
