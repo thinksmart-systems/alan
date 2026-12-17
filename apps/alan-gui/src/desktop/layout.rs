@@ -15,6 +15,7 @@ pub(crate) enum Target {
     RestoringSlot(String),
     Agent(String, String),
     Namespace(String),
+    Diff(String),
     Project(String),
     Settings,
     Home,
@@ -23,7 +24,7 @@ pub(crate) enum Target {
 impl Target {
     pub fn boot(&self) -> Option<&str> {
         match self {
-            Self::Agent(k, _) | Self::Namespace(k) => Some(k),
+            Self::Agent(k, _) | Self::Namespace(k) | Self::Diff(k) => Some(k),
             _ => None,
         }
     }
@@ -33,6 +34,7 @@ impl Target {
 pub(super) struct Tile {
     pub id: Id,
     pub target: Target,
+    pub diff_file: Option<String>,
     pub hidden: bool,
     pub starting: bool,
     width: Option<f32>,
@@ -81,6 +83,7 @@ impl Board {
                     Tile {
                         id,
                         target,
+                        diff_file: None,
                         hidden: false,
                         starting: false,
                         width: None,

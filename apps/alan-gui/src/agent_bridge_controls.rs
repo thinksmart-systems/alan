@@ -146,29 +146,18 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
         "Viewport",
         "tabs",
         true,
-        vec![
-            AgentItem::new("conversation", "Chat"),
-            AgentItem::new("tape", "Tape"),
-            AgentItem::new("changes", "Changes"),
-        ],
-        move || match untracked(|| store.stage_tab.try_get()).unwrap_or_default() {
-            StageTab::Conversation => "conversation",
-            StageTab::Tape => "tape",
-            StageTab::Changes => "changes",
+        StageTab::agent_items(),
+        move || {
+            untracked(|| store.stage_tab.try_get())
+                .unwrap_or_default()
+                .to_wire()
         },
         move |raw| {
-            let next = match raw.trim().to_ascii_lowercase().as_str() {
-                "conversation" | "chat" => StageTab::Conversation,
-                "tape" => StageTab::Tape,
-                "changes" | "diff" => StageTab::Changes,
-                _ => return Err(format!("unknown stage tab `{raw}`")),
-            };
+            let next =
+                StageTab::from_wire(raw).ok_or_else(|| format!("unknown stage tab `{raw}`"))?;
+            store.reveal_bound_agent();
             store.stage_tab.set(next);
-            Ok(match next {
-                StageTab::Conversation => "conversation",
-                StageTab::Tape => "tape",
-                StageTab::Changes => "changes",
-            })
+            Ok(next.to_wire())
         },
     );
 
@@ -228,8 +217,7 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
                     let mut map = base_state(id);
                     map.insert(
                         "value".into(),
-                        untracked(|| store.viewport_diff_file.try_get())
-                            .flatten()
+                        untracked(|| store.active_diff().and_then(|id| store.diff_file(id)))
                             .map_or(Value::Null, Value::String),
                     );
                     map
@@ -242,24 +230,35 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
                         Some(Value::Null) | Some(Value::String(_)) => None,
                         _ => return ActionOutcome::Error("expected diff file path or null".into()),
                     };
-                    if let Some(path) = &next
-                        && !untracked(|| store.visible_agent()).is_some_and(|i| {
-                            i.snap
-                                .branches
-                                .iter()
-                                .flat_map(|b| &b.changed_files)
-                                .any(|f| &f.path == path)
-                        })
-                    {
-                        return ActionOutcome::Error(
-                            "File is outside the active Changes view".into(),
-                        );
+                    let active = untracked(|| store.active_diff());
+                    if let Some(path) = &next {
+                        let host = untracked(|| {
+                            if active.is_some() {
+                                store.focused()
+                            } else {
+                                store.visible_agent()
+                            }
+                        });
+                        if !host.is_some_and(|i| {
+                            i.link == crate::state::Link::Live
+                                && i.snap_current()
+                                && i.snap
+                                    .branches
+                                    .iter()
+                                    .flat_map(|b| &b.changed_files)
+                                    .any(|f| &f.path == path)
+                        }) {
+                            return ActionOutcome::Error("File is outside this Host's Diff".into());
+                        }
+                        if active.is_none() {
+                            store.show_diff();
+                        }
                     }
-                    let prev = untracked(|| store.viewport_diff_file.try_get()).flatten();
-                    store.viewport_diff_file.set(next.clone());
-                    if next.is_some() {
-                        store.stage_tab.set(StageTab::Changes);
-                    }
+                    let Some(tile) = untracked(|| store.active_diff()) else {
+                        return ActionOutcome::Error("No active Diff tile".into());
+                    };
+                    let prev = untracked(|| store.diff_file(tile));
+                    store.select_diff_file(tile, next.clone());
                     emit_change_if_diff(
                         ctx,
                         "value",

@@ -142,6 +142,7 @@ pub enum Command {
     Attach(String),
     Scan,
     Stage(StageTab),
+    Diff(String),
     OpenDrawer(DrawerTab),
     ToggleDrawer,
     NewWorkstream,
@@ -375,31 +376,40 @@ pub fn items(store: Store) -> Vec<Item> {
             });
         }
     });
-    out.push(Item {
-        label: "Rescan projects and Hosts".into(),
-        hint: "⌘R".into(),
-        command: Command::Scan,
-    });
-    out.push(Item {
-        label: "Show Chat".into(),
-        hint: "Esc".into(),
-        command: Command::Stage(StageTab::Conversation),
-    });
-    out.push(Item {
-        label: "Show Tape".into(),
-        hint: "⌘T".into(),
-        command: Command::Stage(StageTab::Tape),
-    });
-    out.push(Item {
-        label: "Show Changes".into(),
-        hint: "⌘D".into(),
-        command: Command::Stage(StageTab::Changes),
-    });
-    out.push(Item {
-        label: "Toggle Inspector".into(),
-        hint: "⌘I".into(),
-        command: Command::ToggleDrawer,
-    });
+    for (label, hint, command) in [
+        ("Rescan projects and Hosts", "⌘R", Command::Scan),
+        ("Show Chat", "Esc", Command::Stage(StageTab::Conversation)),
+        ("Show Tape", "⌘T", Command::Stage(StageTab::Tape)),
+        ("Toggle Inspector", "⌘I", Command::ToggleDrawer),
+        (
+            "Inspector: Context",
+            "mounts · memory · inbox",
+            Command::OpenDrawer(DrawerTab::Mnt),
+        ),
+        (
+            "Inspector: Usage",
+            "tokens · cost · limits",
+            Command::OpenDrawer(DrawerTab::Usage),
+        ),
+        ("Open settings", "⌘,", Command::OpenSettings),
+    ] {
+        out.push(Item {
+            label: label.into(),
+            hint: hint.into(),
+            command,
+        });
+    }
+    if let Some(key) = store.focus.get()
+        && !store
+            .desktop
+            .contains(&crate::desktop::Target::Diff(key.clone()))
+    {
+        out.push(Item {
+            label: "Open Diff".into(),
+            hint: "Changes  ⌘D".into(),
+            command: Command::Diff(key),
+        });
+    }
     if let Some(project) = store.focused_project() {
         out.push(Item {
             label: "New workstream".into(),
@@ -407,21 +417,6 @@ pub fn items(store: Store) -> Vec<Item> {
             command: Command::NewWorkstream,
         });
     }
-    out.push(Item {
-        label: "Inspector: Context".into(),
-        hint: "mounts · memory · inbox".into(),
-        command: Command::OpenDrawer(DrawerTab::Mnt),
-    });
-    out.push(Item {
-        label: "Inspector: Usage".into(),
-        hint: "tokens · cost · limits".into(),
-        command: Command::OpenDrawer(DrawerTab::Usage),
-    });
-    out.push(Item {
-        label: "Open settings".into(),
-        hint: "⌘,".into(),
-        command: Command::OpenSettings,
-    });
     let current = store.theme.get_untracked();
     for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
         if mode != current {
@@ -535,7 +530,9 @@ pub(crate) fn run(store: Store, command: &Command) {
             store.scan();
             store.refresh_projects();
         }
+        Command::Diff(boot) => store.open_tile(crate::desktop::Target::Diff(boot.clone()), false),
         Command::Stage(tab) => {
+            store.reveal_bound_agent();
             store.settings_open.set(false);
             store.stage_tab.set(*tab);
         }

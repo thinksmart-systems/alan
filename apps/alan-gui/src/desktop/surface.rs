@@ -81,6 +81,7 @@ fn tag_project(store: Store, id: Id) -> String {
 fn path(store: Store, target: &Target) -> String {
     match target {
         Target::Agent(_, p) => p.clone(),
+        Target::Diff(_) => "/mnt/branch".into(),
         Target::Namespace(k) => store
             .desktop
             .pages
@@ -109,6 +110,7 @@ pub(super) fn topic(store: Store, t: &Target) -> String {
             .map(|m| preview(&m.text, 52).replace('\n', " "))
             .unwrap_or_else(|| "Alan Agent".into()),
         Target::Namespace(_) => "Namespace".into(),
+        Target::Diff(_) => "Diff".into(),
         Target::Project(_) => "Project".into(),
         Target::Blank(_) => "Draft".into(),
         Target::RestoringSlot(_) => "Restoring".into(),
@@ -120,6 +122,7 @@ pub(super) fn description(store: Store, t: &Target) -> String {
     let boot = t
         .boot()
         .and_then(|k| instance(store, k))
+        .filter(|i| i.project_name.is_some())
         .map(|i| i.candidate.short_id())
         .unwrap_or_default();
     format!(
@@ -206,7 +209,8 @@ fn tag(store: Store, id: Id) -> View {
     let blank = matches!(initial, Target::Blank(_));
     let ns = matches!(initial, Target::Namespace(_));
     let is_settings = matches!(initial, Target::Settings);
-    let is_agent_like = !blank && !ns && !is_settings;
+    let diff = matches!(initial, Target::Diff(_));
+    let is_agent_like = !blank && !ns && !is_settings && !diff;
     let address = matches!(initial, Target::Agent(..));
     // Measure the two intrinsic groups without the flexible space between them.
     // Their size must not depend on the tile width, or reflow can feed back.
@@ -264,6 +268,7 @@ fn tag(store: Store, id: Id) -> View {
                     body(move || match target(store, id) {
                         Target::Agent(_, p) => format!("{}  {p}", tag_project(store, id)),
                         Target::Blank(_) => "Alan Agent".to_string(),
+                        Target::Diff(_) => format!("Diff  ·  {}", tag_project(store, id)),
                         Target::Project(_) => tag_project(store, id),
                         t => topic(store, &t),
                     })
@@ -286,7 +291,7 @@ fn tag(store: Store, id: Id) -> View {
                 ),
         )
         .child(when(
-            move || !is_settings,
+            move || !is_settings && !diff,
             || view().w(px(1.)).h(px(14.)).bg(ink::line_strong),
         ));
     if blank {
@@ -305,11 +310,7 @@ fn tag(store: Store, id: Id) -> View {
             .h_full()
             .gap(px(0.))
             .agent_presence_target(ids::STAGE_TAB);
-        for (label, tab) in [
-            ("Chat", StageTab::Conversation),
-            ("Tape", StageTab::Tape),
-            ("Changes", StageTab::Changes),
-        ] {
+        for (label, tab) in [("Chat", StageTab::Conversation), ("Tape", StageTab::Tape)] {
             let selected = move || {
                 if active(store, id) {
                     store.stage_tab.get() == tab
@@ -505,6 +506,8 @@ fn tile(store: Store, id: Id) -> View {
         content = content.child(crate::session_restore::render_restoring_tile(
             store, slot_id,
         ));
+    } else if let Target::Diff(key) = target(store, id) {
+        content = content.child(crate::changes_view::render(store, id, key));
     } else if let Target::Namespace(key) = target(store, id) {
         content = content.child(namespace::render(store, key));
     } else if target(store, id) == Target::Settings {

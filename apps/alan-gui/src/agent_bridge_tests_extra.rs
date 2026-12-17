@@ -549,9 +549,9 @@ fn desktop_mount_switches_same_pid_across_boots_and_restores_drafts() {
     h.with_agent(move |_| {
         assert_eq!(crate::desktop::window_commands(store).len(), 3);
         assert!(store.stage_obscured());
-        store.stage_tab.set(StageTab::Changes);
+        store.stage_tab.set(StageTab::Tape);
         crate::handle_escape(store);
-        assert_eq!(store.stage_tab.get(), StageTab::Changes);
+        assert_eq!(store.stage_tab.get(), StageTab::Tape);
         store.select_instance("a");
         assert!(!store.stage_obscured());
         assert_eq!(crate::desktop::window_commands(store).len(), 3);

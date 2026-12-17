@@ -59,7 +59,7 @@ impl Store {
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()))
             .unwrap_or_else(|| current(*self));
         let env = match source {
-            Target::Agent(k, _) | Target::Namespace(k) => {
+            Target::Agent(k, _) | Target::Namespace(k) | Target::Diff(k) => {
                 if instance(*self, &k).is_some_and(|i| i.is_scratchpad()) {
                     Environment::Home
                 } else {
