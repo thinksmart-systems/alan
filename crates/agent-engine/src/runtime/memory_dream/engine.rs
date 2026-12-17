@@ -321,12 +321,10 @@ where
     })?;
 
     let mut state = load_dream_state(memory_dir)?;
-    let since = state
-        .last_dream_at
-        .as_deref()
-        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .or_else(|| Some(Utc::now() - chrono::Duration::days(DREAM_DEFAULT_LOOKBACK_DAYS)));
+    // Use a rolling lookback window rather than `last_dream_at` so rollouts
+    // deferred past `max_rollouts_per_pass` or writer-locked during an earlier
+    // pass remain eligible until their IDs are recorded in `processed_rollout_ids`.
+    let since = Some(Utc::now() - chrono::Duration::days(DREAM_DEFAULT_LOOKBACK_DAYS));
 
     let rollouts =
         discover_unconsolidated_rollouts(rollouts_dir, &state, since, budget.max_rollouts_per_pass)
@@ -368,7 +366,7 @@ where
                 ..Default::default()
             });
         }
-        let user_msg = build_analyze_rollout_prompt(rollout, &existing_snapshot);
+        let user_msg = build_analyze_rollout_prompt(rollout, &existing_snapshot.rendered);
         llm_calls += 1;
         let raw = invoke_llm(
             MEMORY_DREAM_ANALYZE_PROMPT.to_string(),
@@ -390,7 +388,7 @@ where
                 ..Default::default()
             });
         }
-        let user_msg = build_analyze_inbox_prompt(&pending_inbox, &existing_snapshot);
+        let user_msg = build_analyze_inbox_prompt(&pending_inbox, &existing_snapshot.rendered);
         llm_calls += 1;
         let raw = invoke_llm(
             MEMORY_DREAM_ANALYZE_PROMPT.to_string(),
@@ -412,7 +410,7 @@ where
     }
 
     // Phase 2: Single-writer Organize.
-    let organize_prompt = build_organize_prompt(&patches, &existing_snapshot)?;
+    let organize_prompt = build_organize_prompt(&patches, &existing_snapshot.rendered)?;
     let raw_plan = invoke_llm(
         MEMORY_DREAM_ORGANIZE_PROMPT.to_string(),
         organize_prompt,
@@ -424,19 +422,27 @@ where
 
     ensure_not_cancelled(cancel)?;
     let validated_files = validate_organize_plan(&plan)?;
-    let (files_committed, revision_ids) =
-        commit_organize_files_atomic(memory_dir, &validated_files)?;
-    let inbox_processed = apply_inbox_dispositions(&pending_inbox, &patches)?;
+    for file in &validated_files {
+        let target_path = memory_dir.join(&file.path);
+        if target_path.exists() && !existing_snapshot.complete_paths.contains(&file.path) {
+            bail!(
+                "refusing to replace `{}` because its existing contents were not fully included in the organize snapshot",
+                file.path
+            );
+        }
+    }
 
     let rollout_ids: Vec<String> = rollouts.iter().map(|r| r.rollout_id.clone()).collect();
-    state.record_committed_dream(
-        Utc::now(),
+    let (files_committed, revision_ids, inbox_processed) = commit_dream_transaction(
+        memory_dir,
+        &validated_files,
+        &pending_inbox,
+        &patches,
+        &mut state,
         &rollout_ids,
-        revision_ids.clone(),
         plan.highlights,
         plan.conflicts,
-    );
-    save_dream_state_atomic(memory_dir, &state)?;
+    )?;
 
     Ok(DreamRunOutcome {
         rollouts_processed: rollout_ids.len(),
@@ -525,33 +531,178 @@ fn is_valid_topic_slug(slug: &str) -> bool {
         && !slug.ends_with('-')
 }
 
-fn commit_organize_files_atomic(
+struct StagedWrite {
+    rel_path: String,
+    target_path: PathBuf,
+    prior_bytes: Option<Vec<u8>>,
+    temp: NamedTempFile,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "bundles staged dream transaction inputs without an extra wrapper struct"
+)]
+fn commit_dream_transaction(
     memory_dir: &Path,
     files: &[DreamOrganizeFile],
-) -> Result<(Vec<String>, Vec<String>)> {
-    let mut committed = Vec::with_capacity(files.len());
-    let mut revisions = Vec::new();
+    pending_inbox: &[PendingInboxItem],
+    patches: &[DreamAnalysisPatch],
+    state: &mut DreamState,
+    rollout_ids: &[String],
+    highlights: Vec<String>,
+    conflicts: Vec<DreamBriefConflict>,
+) -> Result<(Vec<String>, Vec<String>, usize)> {
+    // Phase A: Pre-flight validate every target (no symlinks) and stage all temp files
+    // before mutating any live path.
+    let mut staged_memory = Vec::with_capacity(files.len());
     for file in files {
         let target_path = memory_dir.join(&file.path);
+        ensure_no_symlink_target(memory_dir, &target_path)?;
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create parent dir for {}", target_path.display()))?;
         }
-        if target_path.exists() {
-            let meta = fs::symlink_metadata(&target_path)?;
+        let prior_bytes = if target_path.exists() {
+            Some(
+                fs::read(&target_path)
+                    .with_context(|| format!("read existing {}", target_path.display()))?,
+            )
+        } else {
+            None
+        };
+        let temp = stage_temp_file(&target_path, file.content.as_bytes())?;
+        staged_memory.push(StagedWrite {
+            rel_path: file.path.clone(),
+            target_path,
+            prior_bytes,
+            temp,
+        });
+    }
+
+    let mut staged_inbox = Vec::with_capacity(pending_inbox.len());
+    for item in pending_inbox {
+        ensure_no_symlink_target(memory_dir, &item.full_path)?;
+        let new_status = patches
+            .iter()
+            .flat_map(|p| p.inbox_dispositions.iter())
+            .find(|d| d.inbox_path.trim() == item.relative_path)
+            .map(|d| {
+                if d.action.trim().eq_ignore_ascii_case("discard") {
+                    "discarded"
+                } else {
+                    "consolidated"
+                }
+            })
+            .unwrap_or("consolidated");
+        let prior_bytes = fs::read(&item.full_path)
+            .with_context(|| format!("read existing inbox {}", item.full_path.display()))?;
+        let updated =
+            item.content
+                .replacen("status: observed", &format!("status: {new_status}"), 1);
+        let temp = stage_temp_file(&item.full_path, updated.as_bytes())?;
+        staged_inbox.push(StagedWrite {
+            rel_path: item.relative_path.clone(),
+            target_path: item.full_path.clone(),
+            prior_bytes: Some(prior_bytes),
+            temp,
+        });
+    }
+
+    // Record pre-dream revision snapshots only after all pre-flight checks & staging pass.
+    let mut revisions = Vec::new();
+    for staged in &staged_memory {
+        if let Some(prior) = &staged.prior_bytes {
+            let prior_text = String::from_utf8_lossy(prior);
+            let rev = record_pre_dream_snapshot(memory_dir, &staged.rel_path, &prior_text)?;
+            revisions.push(format!("{}:{}", staged.rel_path, rev.revision_id));
+        }
+    }
+
+    // Phase B: Publish all staged files; roll back any already-published files on error.
+    let mut published: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut committed = Vec::with_capacity(staged_memory.len());
+    let publish_result: Result<usize> = (|| {
+        for staged in staged_memory {
+            let target = staged.target_path;
+            let prior = staged.prior_bytes;
+            staged
+                .temp
+                .persist(&target)
+                .map_err(|err| err.error)
+                .with_context(|| format!("persist {}", target.display()))?;
+            published.push((target, prior));
+            committed.push(staged.rel_path);
+        }
+        let mut inbox_count = 0usize;
+        for staged in staged_inbox {
+            let target = staged.target_path;
+            let prior = staged.prior_bytes;
+            staged
+                .temp
+                .persist(&target)
+                .map_err(|err| err.error)
+                .with_context(|| format!("persist {}", target.display()))?;
+            published.push((target, prior));
+            inbox_count += 1;
+        }
+        let mut next_state = state.clone();
+        next_state.record_committed_dream(
+            Utc::now(),
+            rollout_ids,
+            revisions.clone(),
+            highlights,
+            conflicts,
+        );
+        save_dream_state_atomic(memory_dir, &next_state)?;
+        *state = next_state;
+        Ok(inbox_count)
+    })();
+
+    match publish_result {
+        Ok(inbox_processed) => Ok((committed, revisions, inbox_processed)),
+        Err(err) => {
+            for (target, prior) in published.into_iter().rev() {
+                match prior {
+                    Some(bytes) => {
+                        let _ = write_file_atomic(&target, &bytes);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn ensure_no_symlink_target(memory_dir: &Path, target_path: &Path) -> Result<()> {
+    let mut cursor = memory_dir.to_path_buf();
+    let rel = target_path
+        .strip_prefix(memory_dir)
+        .with_context(|| format!("target {} outside memory dir", target_path.display()))?;
+    for component in rel.components() {
+        cursor.push(component);
+        if let Ok(meta) = fs::symlink_metadata(&cursor) {
             ensure!(
                 !meta.file_type().is_symlink(),
-                "refusing to overwrite symlink at {}",
-                target_path.display()
+                "refusing to write through symlink at {}",
+                cursor.display()
             );
-            let prior = fs::read_to_string(&target_path).unwrap_or_default();
-            let rev = record_pre_dream_snapshot(memory_dir, &file.path, &prior)?;
-            revisions.push(format!("{}:{}", file.path, rev.revision_id));
         }
-        write_file_atomic(&target_path, file.content.as_bytes())?;
-        committed.push(file.path.clone());
     }
-    Ok((committed, revisions))
+    Ok(())
+}
+
+fn stage_temp_file(target: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow!("missing parent directory for {}", target.display()))?;
+    let mut temp = NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temp file in {}", parent.display()))?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
 }
 
 fn record_pre_dream_snapshot(
@@ -642,37 +793,6 @@ fn collect_pending_inbox_items(memory_dir: &Path) -> Vec<PendingInboxItem> {
     pending
 }
 
-fn apply_inbox_dispositions(
-    pending: &[PendingInboxItem],
-    patches: &[DreamAnalysisPatch],
-) -> Result<usize> {
-    if pending.is_empty() {
-        return Ok(0);
-    }
-    let mut processed = 0usize;
-    for item in pending {
-        let new_status = patches
-            .iter()
-            .flat_map(|p| p.inbox_dispositions.iter())
-            .find(|d| d.inbox_path.trim() == item.relative_path)
-            .map(|d| {
-                if d.action.trim().eq_ignore_ascii_case("discard") {
-                    "discarded"
-                } else {
-                    "consolidated"
-                }
-            })
-            .unwrap_or("consolidated");
-
-        let updated =
-            item.content
-                .replacen("status: observed", &format!("status: {new_status}"), 1);
-        write_file_atomic(&item.full_path, updated.as_bytes())?;
-        processed += 1;
-    }
-    Ok(processed)
-}
-
 fn count_pending_inbox_items(memory_dir: &Path) -> usize {
     collect_pending_inbox_items(memory_dir).len()
 }
@@ -725,8 +845,14 @@ fn collect_md_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn render_existing_memory_snapshot(memory_dir: &Path) -> String {
+struct MemorySnapshot {
+    rendered: String,
+    complete_paths: BTreeSet<String>,
+}
+
+fn render_existing_memory_snapshot(memory_dir: &Path) -> MemorySnapshot {
     let mut parts = Vec::new();
+    let mut complete_paths = BTreeSet::new();
     let mut remaining = MAX_EXISTING_CONTEXT_CHARS;
     for rel in [
         MEMORY_USER_FILENAME,
@@ -734,14 +860,26 @@ fn render_existing_memory_snapshot(memory_dir: &Path) -> String {
         MEMORY_INDEX_FILENAME,
     ] {
         let path = memory_dir.join(rel);
-        if let Ok(content) = fs::read_to_string(&path)
-            && !content.trim().is_empty()
-            && remaining > 0
-        {
-            let scrubbed = redact_secret_tokens(content.trim());
-            let snippet: String = scrubbed.chars().take(remaining).collect();
-            remaining = remaining.saturating_sub(snippet.chars().count());
-            parts.push(format!("=== {rel} ===\n{snippet}"));
+        if let Ok(content) = fs::read_to_string(&path) {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                complete_paths.insert(rel.to_string());
+                continue;
+            }
+            if remaining == 0 {
+                continue;
+            }
+            let scrubbed = redact_secret_tokens(trimmed);
+            let char_len = scrubbed.chars().count();
+            if char_len <= remaining {
+                remaining -= char_len;
+                complete_paths.insert(rel.to_string());
+                parts.push(format!("=== {rel} ===\n{scrubbed}"));
+            } else {
+                let snippet: String = scrubbed.chars().take(remaining).collect();
+                remaining = 0;
+                parts.push(format!("=== {rel} (truncated; read-only) ===\n{snippet}"));
+            }
         }
     }
     let topics_dir = memory_dir.join(MEMORY_TOPICS_DIRNAME);
@@ -757,14 +895,31 @@ fn render_existing_memory_snapshot(memory_dir: &Path) -> String {
                 && let Ok(rel) = path.strip_prefix(memory_dir)
             {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
-                let scrubbed = redact_secret_tokens(content.trim());
-                let snippet: String = scrubbed.chars().take(remaining).collect();
-                remaining = remaining.saturating_sub(snippet.chars().count());
-                parts.push(format!("=== {rel_str} ===\n{snippet}"));
+                let trimmed = content.trim();
+                if trimmed.is_empty() {
+                    complete_paths.insert(rel_str);
+                    continue;
+                }
+                let scrubbed = redact_secret_tokens(trimmed);
+                let char_len = scrubbed.chars().count();
+                if char_len <= remaining {
+                    remaining -= char_len;
+                    complete_paths.insert(rel_str.clone());
+                    parts.push(format!("=== {rel_str} ===\n{scrubbed}"));
+                } else {
+                    let snippet: String = scrubbed.chars().take(remaining).collect();
+                    remaining = 0;
+                    parts.push(format!(
+                        "=== {rel_str} (truncated; read-only) ===\n{snippet}"
+                    ));
+                }
             }
         }
     }
-    parts.join("\n\n")
+    MemorySnapshot {
+        rendered: parts.join("\n\n"),
+        complete_paths,
+    }
 }
 
 fn build_analyze_rollout_prompt(rollout: &ExportedRollout, existing: &str) -> String {

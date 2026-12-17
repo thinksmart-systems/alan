@@ -475,3 +475,237 @@ async fn run_memory_dream_budget_halt_leaves_store_and_watermark_untouched() {
     assert!(state.last_dream_at.is_none());
     assert!(state.processed_rollout_ids.is_empty());
 }
+
+fn mock_json_response(body: String) -> alan_llm::GenerationResponse {
+    alan_llm::GenerationResponse {
+        content: body,
+        thinking: None,
+        thinking_signature: None,
+        redacted_thinking: Vec::new(),
+        tool_calls: Vec::new(),
+        usage: None,
+        finish_reason: None,
+        provider_response_id: None,
+        provider_response_status: None,
+        warnings: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn run_memory_dream_preserves_unprocessed_backlog_across_passes() {
+    use alan_llm::MockLlmProvider;
+    use tokio_util::sync::CancellationToken;
+
+    let temp = TempDir::new().expect("tempdir");
+    let memory_dir = temp.path().join("memory");
+    let rollouts_dir = temp.path().join("rollouts");
+    fs::create_dir_all(&memory_dir).expect("memory dir");
+    fs::create_dir_all(&rollouts_dir).expect("rollouts dir");
+
+    let recent_ts = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+    for (file, id) in [
+        ("rollout-01.jsonl", "r-batch-1"),
+        ("rollout-02.jsonl", "r-batch-2"),
+    ] {
+        write_jsonl(
+            &rollouts_dir.join(file),
+            &[
+                sample_meta(id, &recent_ts),
+                RolloutItem::Message(MessageRecord {
+                    role: RolloutMessageRole::User,
+                    content: Some(format!("session {id}")),
+                    tool_name: None,
+                    message: None,
+                    timestamp: recent_ts.clone(),
+                }),
+            ],
+        );
+    }
+
+    let empty_patch = serde_json::to_string(&DreamAnalysisPatch::default()).unwrap();
+    let empty_plan = serde_json::to_string(&DreamOrganizePlan::default()).unwrap();
+    let provider = MockLlmProvider::new()
+        .with_response(mock_json_response(empty_patch.clone()))
+        .with_response(mock_json_response(empty_plan.clone()))
+        .with_response(mock_json_response(empty_patch))
+        .with_response(mock_json_response(empty_plan));
+    let mut client = crate::llm::LlmClient::new(provider);
+    let cancel = CancellationToken::new();
+    let one_per_pass = DreamBudget {
+        max_rollouts_per_pass: 1,
+        ..DreamBudget::default()
+    };
+
+    let first = run_memory_dream_with_client(
+        &mut client,
+        &memory_dir,
+        &rollouts_dir,
+        one_per_pass,
+        &cancel,
+    )
+    .await
+    .expect("first pass");
+    assert_eq!(first.rollouts_processed, 1);
+
+    let second = run_memory_dream_with_client(
+        &mut client,
+        &memory_dir,
+        &rollouts_dir,
+        one_per_pass,
+        &cancel,
+    )
+    .await
+    .expect("second pass");
+    assert_eq!(second.rollouts_processed, 1);
+
+    let state = load_dream_state(&memory_dir).expect("dream state");
+    assert!(
+        state
+            .processed_rollout_ids
+            .contains(&"r-batch-1".to_string())
+    );
+    assert!(
+        state
+            .processed_rollout_ids
+            .contains(&"r-batch-2".to_string())
+    );
+}
+
+#[tokio::test]
+async fn run_memory_dream_refuses_replacing_truncated_existing_file() {
+    use alan_llm::MockLlmProvider;
+    use tokio_util::sync::CancellationToken;
+
+    let temp = TempDir::new().expect("tempdir");
+    let memory_dir = temp.path().join("memory");
+    let rollouts_dir = temp.path().join("rollouts");
+    fs::create_dir_all(memory_dir.join("topics")).expect("topics dir");
+    fs::create_dir_all(&rollouts_dir).expect("rollouts dir");
+
+    // Exceed the 24,000-char shared snapshot cap so `topics/overflow.md` is omitted/truncated.
+    fs::write(memory_dir.join("MEMORY.md"), "a".repeat(25_000)).expect("write large MEMORY.md");
+    let overflow_path = memory_dir.join("topics/overflow.md");
+    fs::write(&overflow_path, "important existing facts").expect("write overflow topic");
+
+    let recent_ts = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    write_jsonl(
+        &rollouts_dir.join("rollout-01.jsonl"),
+        &[
+            sample_meta("r-trunc", &recent_ts),
+            RolloutItem::Message(MessageRecord {
+                role: RolloutMessageRole::User,
+                content: Some("trigger dream".to_string()),
+                tool_name: None,
+                message: None,
+                timestamp: recent_ts,
+            }),
+        ],
+    );
+
+    let patch = serde_json::to_string(&DreamAnalysisPatch::default()).unwrap();
+    let bad_plan = serde_json::to_string(&DreamOrganizePlan {
+        files: vec![DreamOrganizeFile {
+            path: "topics/overflow.md".to_string(),
+            content: "wiped content".to_string(),
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let provider = MockLlmProvider::new()
+        .with_response(mock_json_response(patch))
+        .with_response(mock_json_response(bad_plan));
+    let mut client = crate::llm::LlmClient::new(provider);
+    let cancel = CancellationToken::new();
+
+    let err = run_memory_dream_with_client(
+        &mut client,
+        &memory_dir,
+        &rollouts_dir,
+        DreamBudget::default(),
+        &cancel,
+    )
+    .await
+    .expect_err("must refuse replacing file missing from complete snapshot");
+    assert!(err.to_string().contains("not fully included"));
+    assert_eq!(
+        fs::read_to_string(&overflow_path).expect("read overflow"),
+        "important existing facts"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_memory_dream_transactional_preflight_blocks_partial_commit_on_symlink() {
+    use alan_llm::MockLlmProvider;
+    use std::os::unix::fs::symlink;
+    use tokio_util::sync::CancellationToken;
+
+    let temp = TempDir::new().expect("tempdir");
+    let memory_dir = temp.path().join("memory");
+    let rollouts_dir = temp.path().join("rollouts");
+    fs::create_dir_all(memory_dir.join("topics")).expect("topics dir");
+    fs::create_dir_all(&rollouts_dir).expect("rollouts dir");
+
+    let memory_md = memory_dir.join("MEMORY.md");
+    fs::write(&memory_md, "# Memory\noriginal\n").expect("seed MEMORY.md");
+    let outside = temp.path().join("outside.md");
+    fs::write(&outside, "outside").expect("outside file");
+    symlink(&outside, memory_dir.join("topics/bad.md")).expect("symlink target");
+
+    let recent_ts = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    write_jsonl(
+        &rollouts_dir.join("rollout-01.jsonl"),
+        &[
+            sample_meta("r-tx", &recent_ts),
+            RolloutItem::Message(MessageRecord {
+                role: RolloutMessageRole::User,
+                content: Some("trigger dream".to_string()),
+                tool_name: None,
+                message: None,
+                timestamp: recent_ts,
+            }),
+        ],
+    );
+
+    let patch = serde_json::to_string(&DreamAnalysisPatch::default()).unwrap();
+    let plan = serde_json::to_string(&DreamOrganizePlan {
+        files: vec![
+            DreamOrganizeFile {
+                path: "MEMORY.md".to_string(),
+                content: "# Memory\npartial write that must not land\n".to_string(),
+            },
+            DreamOrganizeFile {
+                path: "topics/bad.md".to_string(),
+                content: "through symlink".to_string(),
+            },
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    let provider = MockLlmProvider::new()
+        .with_response(mock_json_response(patch))
+        .with_response(mock_json_response(plan));
+    let mut client = crate::llm::LlmClient::new(provider);
+    let cancel = CancellationToken::new();
+
+    let err = run_memory_dream_with_client(
+        &mut client,
+        &memory_dir,
+        &rollouts_dir,
+        DreamBudget::default(),
+        &cancel,
+    )
+    .await
+    .expect_err("symlink target must fail transaction");
+    assert!(err.to_string().contains("symlink"));
+    assert_eq!(
+        fs::read_to_string(&memory_md).expect("MEMORY.md intact"),
+        "# Memory\noriginal\n"
+    );
+    assert!(
+        load_dream_state(&memory_dir)
+            .unwrap()
+            .last_dream_at
+            .is_none()
+    );
+}
