@@ -1,0 +1,100 @@
+//! A connection owns the strong reference. A descriptor only remembers the
+//! grant at walk time, so hand-back cannot resurrect an old pending write.
+use super::*;
+use std::sync::Weak;
+
+impl AgentRootFs {
+    /// The Host grants automatically only for its own newly booted Process.
+    /// Subsequent attachments wait for explicit consent. A second observer
+    /// cannot displace a live connection.
+    pub async fn automation_view(
+        self: &Arc<Self>,
+        name: &str,
+        initial: bool,
+    ) -> Result<(Arc<AgentRootView>, Arc<()>), ErrorCode> {
+        let (pid, agent) = self.live_agent(name).await?;
+        let connection = Arc::new(());
+        let identity = Arc::downgrade(&connection);
+        {
+            let mut state = agent.state.lock().await;
+            if state.delegate.strong_count() == 0 {
+                state.delegate = identity.clone();
+                state.granted = initial.then_some(true);
+                state.revision = Fid::fresh().0;
+                state.bump(&crate::Node::Delegation);
+            }
+        }
+        let mut view = AgentRootView::new(self.clone(), AgentActorView::Client);
+        view.delegate = Some((pid, agent, identity));
+        Ok((Arc::new(view), connection))
+    }
+}
+
+impl AgentRootView {
+    pub(super) async fn writable(&self, entry: &ViewFid) -> bool {
+        if !self.view.allows_write(&entry.target) {
+            return false;
+        }
+        let Some((process, agent, connection)) = &self.delegate else {
+            return true;
+        };
+        let state = agent.state.lock().await;
+        if state.granted != Some(true)
+            || entry.revision != state.revision
+            || !Weak::ptr_eq(connection, &state.delegate)
+            || connection.strong_count() == 0
+        {
+            return false;
+        }
+        match &entry.target {
+            ResolvedTarget::ProcSurface { pid, .. } => pid == process,
+            ResolvedTarget::AgentSurface { pid, names } if pid == process => match names.as_slice()
+            {
+                [dir, _] => dir == "machine" || dir == "io",
+                [_, id, _] => state
+                    .requests
+                    .get(id)
+                    .is_some_and(|request| request.kind == "structured_input"),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    pub(super) async fn change_grant(&self, pid: &str, command: &str) -> Result<(), ErrorCode> {
+        if self.view != AgentActorView::Client || self.delegate.is_some() {
+            return Err(ErrorCode::NoAccess);
+        }
+        let (_, agent) = self.root.live_agent(pid).await?;
+        let _commit = agent.commit.lock().await;
+        let mut state = agent.state.lock().await;
+        let (verb, rev) = command.split_once(' ').ok_or(ErrorCode::BadRequest)?;
+        if state.delegate.strong_count() == 0
+            || rev != state.revision.to_string()
+            || !matches!(
+                (verb, state.granted),
+                ("grant", None) | ("takeover", Some(true)) | ("handback", Some(false))
+            )
+        {
+            return Err(ErrorCode::NoAccess);
+        }
+        state.granted = Some(verb != "takeover");
+        state.revision = Fid::fresh().0;
+        state.bump(&crate::Node::Delegation);
+        if verb == "takeover" {
+            state.events.append(b"ctl:queue-v1 pause\n").await;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn allowed_command(command: &str) -> bool {
+    let envelope;
+    let command = if let Some(json) = command.strip_prefix("ctl-v1 ") {
+        envelope = serde_json::from_str::<serde_json::Value>(json).unwrap_or_default();
+        envelope["command"].as_str().unwrap_or_default()
+    } else {
+        command
+    };
+    matches!(command, "compact" | "interrupt") || command.starts_with("queue-v1 interrupt ")
+}

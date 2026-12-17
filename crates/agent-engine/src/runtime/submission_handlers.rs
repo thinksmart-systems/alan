@@ -134,7 +134,7 @@ where
             })
             .await;
         }
-        Op::ContinueQueue | Op::DiscardQueue | Op::InterruptSubmission { .. } => {
+        Op::PauseQueue | Op::ContinueQueue | Op::DiscardQueue | Op::InterruptSubmission { .. } => {
             anyhow::bail!("queue controls require Process-loop admission");
         }
         Op::Interrupt => {

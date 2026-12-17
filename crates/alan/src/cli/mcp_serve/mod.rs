@@ -4,6 +4,8 @@ pub(crate) mod protocol;
 pub(crate) mod tools;
 
 #[cfg(test)]
+mod delegation_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
@@ -175,7 +177,9 @@ impl McpRegistry {
     ) -> Result<Value> {
         let target = validate_agent_target(default_target)?;
         let paths = HostEndpointPaths::from_runtime_dir(&runtime_dir)?;
-        let attachment = LocalAttachment::new(paths.clone()).connect().await?;
+        let attachment = LocalAttachment::new(paths.clone())
+            .connect_automation(&target)
+            .await?;
         let shell = Shell::new(attachment.root.clone());
         let root_pid = resolve_root_agent_pid(&shell).await?;
         let stream = EmbedEventStream::open(shell.clone(), target.clone()).await?;

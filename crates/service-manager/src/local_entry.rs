@@ -140,6 +140,32 @@ impl LocalEntryService {
         Arc::new(MountFs::from_live_namespace(namespace))
     }
 
+    /// Project existing mounts read-only and replace only the Agent view.
+    pub async fn namespace_for_automation(
+        &self,
+        process: &str,
+        initial: bool,
+    ) -> Result<(Arc<MountFs>, Arc<()>), ErrorCode> {
+        let root = self.agent_root.as_ref().ok_or(ErrorCode::NotFound)?;
+        let base = self.login_namespace.snapshot();
+        let mounts = base.describe();
+        let mut ns = base
+            .project_mounts(
+                mounts
+                    .iter()
+                    .map(|(path, _)| (path.as_str(), path.as_str(), Access::ReadOnly)),
+            )
+            .map_err(|_| ErrorCode::NoAccess)?;
+        let (view, connection) = root.automation_view(process, initial).await?;
+        ns.unmount("/agent");
+        ns.mount(
+            "/agent",
+            alan_ap::InProcessTransport::new(view),
+            Access::ReadWrite,
+        );
+        Ok((Arc::new(MountFs::new(ns)), connection))
+    }
+
     pub async fn handoff(&self, entry_id: &str) -> Option<(Pid, Arc<MountFs>)> {
         let state = self.state.lock().await;
         let entry = state.entries.get(entry_id)?;

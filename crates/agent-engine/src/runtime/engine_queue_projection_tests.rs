@@ -186,7 +186,14 @@ async fn accepted_queue_lifecycle_is_serialized_and_not_activity() {
     queues.recorder = machine.input_recorder();
     queues.push_outer_submission(first.clone());
     queues.push_outer_submission(second.clone());
-    queues.pause();
+    let cancel = CancellationToken::new();
+    assert!(
+        queues
+            .handle_control(&Submission::new(Op::PauseQueue), &files, Some(&cancel))
+            .await
+    );
+    assert!(!cancel.is_cancelled());
+    assert!(queues.pop_outer().is_none());
     crate::runtime::queue_publication::publish(&queue)
         .await
         .unwrap();

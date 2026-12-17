@@ -596,6 +596,7 @@ async fn tool_inspect(registry: &McpRegistry, args: Value) -> Result<Value> {
     .await?;
     Ok(json!({
         "path": valid_path,
+        "writable": stat.writable,
         "kind": if read.kind == FileKind::Stream { "stream" } else { "file" },
         "offset": offset,
         "next_offset": read.next_offset,

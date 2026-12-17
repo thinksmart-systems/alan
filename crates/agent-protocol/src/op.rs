@@ -152,6 +152,8 @@ pub enum Op {
     /// Validate and install a same-profile model for subsequently admitted input.
     SelectModel { model: String },
 
+    /// Retain ordinary inputs without cancelling active work.
+    PauseQueue,
     /// Continue ordinary input retained after interruption.
     ContinueQueue,
     /// Discard ordinary input retained after interruption without executing it.

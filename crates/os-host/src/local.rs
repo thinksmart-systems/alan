@@ -20,6 +20,7 @@ use alan_service_manager::{BOOT_ID_PATH, BOOT_STATE_PATH, HostMountAccess, Servi
 
 use crate::HostBootConfig;
 
+mod automation;
 mod connections;
 mod project_mount;
 pub use project_mount::{HostProjectMount, ProjectMountRejected};
@@ -41,6 +42,9 @@ enum LocalRequest {
     // Keep the original operation's Shell Process behavior for older clients.
     Attach,
     AttachClient,
+    AttachAutomation {
+        process: String,
+    },
     ApproveHostMount {
         request_id: String,
         host_path: PathBuf,
@@ -379,14 +383,20 @@ impl AlanOsHost {
                                 serve_namespace_attachment(
                                     namespace,
                                     Some((local_entry, entry_id)),
+                                    None,
                                     read,
                                     write,
                                 )
                                 .await
                             }
+                            LocalRequest::AttachAutomation { process } => {
+                                let (namespace, connection) = local_entry
+                                    .namespace_for_automation(&process, false).await?;
+                                serve_namespace_attachment(namespace, None, Some(connection), read, write).await
+                            }
                             LocalRequest::AttachClient => {
                                 let namespace = local_entry.namespace_for_local_client();
-                                serve_namespace_attachment(namespace, None, read, write).await
+                                serve_namespace_attachment(namespace, None, None, read, write).await
                             }
                             LocalRequest::ApproveHostMount { request_id, host_path } => {
                                 let result = crate::host_mounts::approve_host_mount(
@@ -567,6 +577,7 @@ impl LocalAttachment {
 async fn serve_namespace_attachment<R, W>(
     namespace: Arc<MountFs>,
     entry: Option<(Arc<alan_service_manager::LocalEntryService>, String)>,
+    connection: Option<Arc<()>>,
     read: R,
     write: W,
 ) -> Result<()>
@@ -575,6 +586,7 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let result = export_file_server(namespace.clone(), BufReader::new(read), write).await;
+    drop(connection); // EOF cleanup must not commit buffered automation writes.
     namespace.clunk_all().await;
     if let Some((local_entry, entry_id)) = entry {
         let _ = local_entry.drain_entry(&entry_id).await;

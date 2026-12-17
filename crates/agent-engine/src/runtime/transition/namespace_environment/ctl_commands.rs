@@ -188,6 +188,7 @@ pub(super) fn machine_control_submission(command: &str) -> Option<Submission> {
             .map(|turns| Submission::new(Op::Rollback { turns }));
     }
     match command {
+        "queue-v1 pause" => Some(Submission::new(Op::PauseQueue)),
         "queue-v1 continue" => Some(Submission::new(Op::ContinueQueue)),
         "queue-v1 discard" => Some(Submission::new(Op::DiscardQueue)),
         "compact" => Some(Submission::new(Op::CompactWithOptions { focus: None })),

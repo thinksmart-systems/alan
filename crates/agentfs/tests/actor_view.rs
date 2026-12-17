@@ -788,3 +788,120 @@ async fn agent_root_enforces_write_exclusive_leases_across_aliases_and_allows_cl
         engine.call(Request::Clunk { fid: next_fid }).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn delegation_checks_connection_process_and_grant_at_commit() {
+    let fx = setup_fixture().await;
+    let owner = Shell::new(InProcessTransport::new(
+        fx.agent_root.actor_view(AgentActorView::Client),
+    ));
+    let (writer, connection) = fx.agent_root.automation_view("root", true).await.unwrap();
+    let (other, _observer) = fx
+        .agent_root
+        .automation_view(&fx.root_pid, false)
+        .await
+        .unwrap();
+    let delegate = Shell::new(InProcessTransport::new(writer.clone()));
+    let observer = Shell::new(InProcessTransport::new(other));
+    let input = "/root/io/input";
+    let ctl = "/root/machine/ctl";
+    let grant = "/root/machine/delegation";
+    let response = format!("/root/requests/{}/response", fx.root_request_id);
+    assert_eq!(
+        observer.write(input, b"other").await,
+        Err(ErrorCode::NoAccess)
+    );
+    assert_eq!(
+        delegate
+            .write(&format!("/{}/io/input", fx.child_pid), b"wrong")
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    assert_eq!(
+        delegate.write(&response, b"yes").await,
+        Err(ErrorCode::NoAccess)
+    );
+    assert_eq!(
+        delegate
+            .write(
+                ctl,
+                br#"ctl-v1 {"id":"x","command":"trust-posture trusted"}"#
+            )
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    let engine = Shell::new(InProcessTransport::new(fx.agent_root.actor_view(
+        AgentActorView::Engine {
+            self_pid: fx.root_pid,
+        },
+    )));
+    engine
+        .write(&response.replace("/response", "/kind"), b"structured_input")
+        .await
+        .unwrap();
+    let mut dirty = Vec::new();
+    for path in [input, response.as_str()] {
+        let fid = next_fid();
+        writer
+            .walk(Fid::ROOT, fid, &split_path(path))
+            .await
+            .unwrap();
+        writer.open(fid, OpenMode::Write).await.unwrap();
+        writer.write(fid, 0, b"stale").await.unwrap();
+        dirty.push(fid);
+    }
+    let current = String::from_utf8(owner.cat(grant).await.unwrap()).unwrap();
+    let revoke = current.replace("active ", "takeover ");
+    assert_eq!(
+        delegate.write(ctl, revoke.as_bytes()).await,
+        Err(ErrorCode::NoAccess)
+    );
+    owner.write(ctl, revoke.as_bytes()).await.unwrap();
+    assert_eq!(
+        delegate.write(input, b"blocked").await,
+        Err(ErrorCode::NoAccess)
+    );
+    let held = String::from_utf8(owner.cat(grant).await.unwrap()).unwrap();
+    let handback = held.replace("held ", "handback ");
+    owner.write(ctl, handback.as_bytes()).await.unwrap();
+    assert_eq!(
+        owner.write(ctl, revoke.as_bytes()).await,
+        Err(ErrorCode::NoAccess)
+    );
+    for fid in dirty {
+        assert_eq!(writer.clunk(fid).await, Err(ErrorCode::NoAccess));
+    }
+    assert!(owner.cat(&response).await.unwrap().is_empty());
+    delegate.write(&response, b"fresh").await.unwrap();
+    delegate.write(input, b"fresh").await.unwrap();
+    assert_eq!(owner.cat(&response).await.unwrap(), b"fresh");
+    drop(connection);
+    assert_eq!(owner.cat(grant).await.unwrap(), b"none");
+    assert_eq!(
+        delegate.write(input, b"gone").await,
+        Err(ErrorCode::NoAccess)
+    );
+    assert_eq!(
+        owner.write(ctl, handback.as_bytes()).await,
+        Err(ErrorCode::NoAccess)
+    );
+    let (replacement, _new_connection) =
+        fx.agent_root.automation_view("root", false).await.unwrap();
+    let waiting = String::from_utf8(owner.cat(grant).await.unwrap()).unwrap();
+    let replacement = Shell::new(InProcessTransport::new(replacement));
+    assert_eq!(
+        replacement.write(input, b"wrong").await,
+        Err(ErrorCode::NoAccess)
+    );
+    assert_eq!(
+        owner
+            .write(ctl, waiting.replace("waiting ", "handback ").as_bytes())
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    owner
+        .write(ctl, waiting.replace("waiting ", "grant ").as_bytes())
+        .await
+        .unwrap();
+    replacement.write(input, b"new").await.unwrap();
+}

@@ -227,6 +227,7 @@ impl RuntimeSubmissionQueues {
                 input.op,
                 Op::Interrupt
                     | Op::InterruptSubmission { .. }
+                    | Op::PauseQueue
                     | Op::ContinueQueue
                     | Op::DiscardQueue
                     | Op::Resume { .. }
@@ -333,6 +334,12 @@ impl RuntimeSubmissionQueues {
             return self
                 .interrupt_submission(&submission.id, submission_id, files, cancel)
                 .await;
+        }
+        if matches!(submission.op, Op::PauseQueue) {
+            self.pause();
+            self.emit_ctl_result(files, &submission.id, true, None)
+                .await;
+            return true;
         }
         if matches!(submission.op, Op::Interrupt) {
             if let Some(cancel) = cancel {
