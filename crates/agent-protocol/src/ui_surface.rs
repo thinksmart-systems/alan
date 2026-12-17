@@ -220,6 +220,9 @@ pub struct UiUsageSnapshot {
     pub output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    /// Wall time of model calls reporting usage this turn, including first-token wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_ms: Option<u64>,
     /// Prompt tokens of the most recent generation: the current context occupancy.
     #[serde(default)]
     pub context_tokens: u64,

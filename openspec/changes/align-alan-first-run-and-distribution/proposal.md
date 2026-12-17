@@ -10,6 +10,6 @@ The desktop opens on a project picker before a person can write down the task. A
 
 ## Impact
 
-- Affected specs: alan-os-desktop-ux, alan-gui-workbench-ux, alan-gui-pro-workbench
-- Affected code: apps/alan-gui, existing host and connection CLI clients
+- Affected specs: alan-os-desktop-ux, alan-gui-workbench-ux, alan-gui-pro-workbench, agent-runtime-ui-file-surfaces
+- Affected code: apps/alan-gui, existing host and connection CLI clients, Agent Runtime usage projection
 - External delegation, registration and Live Apps remain out of scope.

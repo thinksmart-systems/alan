@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use nsh_core::prelude::*;
-use nsh_ui_sdk::{SelectParts, use_part};
+use nsh_ui_sdk::{AgentChoice, SelectParts, use_part};
 
 use crate::agent_bridge::ids;
 use crate::components::*;
@@ -111,61 +111,23 @@ pub fn render(store: Store) -> View {
     };
 
     let posture_bar = {
-        let mut bar = segmented_bar()
-            .child(if let Some(p) = &posture_parts {
+        let mut bar = segmented_bar();
+        for mode in Posture::ALL {
+            let selected = move || store.default_posture.get() == mode;
+            let button = if let Some(p) = &posture_parts {
                 p.bind_option(
-                    segment_view("Governed", move || {
-                        store.default_posture.get() == Posture::Governed
-                    }),
-                    "governed",
-                    "Governed",
+                    segment_view(mode.label(), selected),
+                    mode.to_wire(),
+                    mode.label(),
                 )
             } else {
-                segment(
-                    "Governed",
-                    move || store.default_posture.get() == Posture::Governed,
-                    move || {
-                        store.default_posture.set(Posture::Governed);
-                        store.persist_prefs();
-                    },
-                )
-            })
-            .child(if let Some(p) = &posture_parts {
-                p.bind_option(
-                    segment_view("Smart", move || {
-                        store.default_posture.get() == Posture::Smart
-                    }),
-                    "smart",
-                    "Smart",
-                )
-            } else {
-                segment(
-                    "Smart",
-                    move || store.default_posture.get() == Posture::Smart,
-                    move || {
-                        store.default_posture.set(Posture::Smart);
-                        store.persist_prefs();
-                    },
-                )
-            })
-            .child(if let Some(p) = &posture_parts {
-                p.bind_option(
-                    segment_view("Trusted", move || {
-                        store.default_posture.get() == Posture::Trusted
-                    }),
-                    "trusted",
-                    "Trusted",
-                )
-            } else {
-                segment(
-                    "Trusted",
-                    move || store.default_posture.get() == Posture::Trusted,
-                    move || {
-                        store.default_posture.set(Posture::Trusted);
-                        store.persist_prefs();
-                    },
-                )
-            });
+                segment(mode.label(), selected, move || {
+                    store.default_posture.set(mode);
+                    store.persist_prefs();
+                })
+            };
+            bar = bar.child(button.tooltip(crate::desktop::hint(mode.description())));
+        }
         if let Some(p) = &posture_parts {
             bar = p.bind_group(bar);
         }
@@ -182,9 +144,8 @@ pub fn render(store: Store) -> View {
         ))
         .child(hairline())
         .child(setting_row(
-            "Trust posture",
-            "Governed asks before effects outside the sandbox; Smart lets a reviewer approve \
-             routine effects; Trusted never asks.",
+            "Approvals for new chats",
+            move || store.default_posture.get().description(),
             posture_bar,
         ));
 

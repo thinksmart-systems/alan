@@ -10,7 +10,7 @@ mod skills;
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::{ActionOutcome, AgentItem, ComponentDescriptor, OffPageDescriptor};
 use nsh_ui_sdk::{
-    AgentScope, DialogParts, DialogPartsConfig, InputPartsConfig, SelectPartsConfig,
+    AgentChoice, AgentScope, DialogParts, DialogPartsConfig, InputPartsConfig, SelectPartsConfig,
     SwitchPartsConfig, TabsParts, TabsPartsConfig, register_control, use_dialog_parts,
     use_input_parts, use_part, use_revealed_scope_unit, use_select_parts, use_switch_parts,
     use_tabs_parts, with_agent_scope,
@@ -75,14 +75,10 @@ pub(crate) fn register_settings_controls(store: Store) {
                 .actions(["setValue"]),
             OffPageDescriptor::new("select")
                 .id(ids::SETTINGS_POSTURE)
-                .label("Default Trust Posture")
+                .label("Approvals for new chats")
                 .closed(true)
-                .confirm("Change default Alan host trust posture?")
-                .items(vec![
-                    AgentItem::new("governed", "Governed"),
-                    AgentItem::new("smart", "Smart"),
-                    AgentItem::new("trusted", "Trusted"),
-                ])
+                .confirm("Change approvals for new chats?")
+                .items(crate::host_runner::Posture::agent_items())
                 .actions(["setValue"]),
             OffPageDescriptor::new("input")
                 .id(ids::SETTINGS_MCP_JSON)
@@ -140,7 +136,7 @@ pub(crate) fn register_settings_controls(store: Store) {
             let _ = use_select_parts(
                 SelectPartsConfig::from_choice(
                     ids::SETTINGS_POSTURE,
-                    "Default Trust Posture",
+                    "Approvals for new chats",
                     store.default_posture,
                     move |next| {
                         store.default_posture.set(next);
@@ -150,7 +146,7 @@ pub(crate) fn register_settings_controls(store: Store) {
                 )
                 .section("Settings")
                 .reveal_by(ids::SETTINGS_OPEN, true)
-                .confirm("Change default Alan host trust posture?"),
+                .confirm("Change approvals for new chats?"),
             );
 
             let _ = use_input_parts(

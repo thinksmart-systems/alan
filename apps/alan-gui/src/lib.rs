@@ -545,18 +545,14 @@ fn open_prompt_modal(store: Store) -> View {
             ),
         )
         .child(
-            column().gap(px(6.0)).child(small("Trust posture")).child(
+            column().gap(px(6.0)).child(small("Approvals")).child(
                 row()
                     .gap(px(10.0))
                     .child({
                         let mut bar = segmented_bar();
-                        for (label, target) in [
-                            ("Governed", Posture::Governed),
-                            ("Smart", Posture::Smart),
-                            ("Trusted", Posture::Trusted),
-                        ] {
+                        for target in Posture::ALL {
                             bar = bar.child(segment(
-                                label,
+                                target.label(),
                                 move || {
                                     store.open_prompt.get().is_some_and(|(_, _, p)| p == target)
                                 },
@@ -576,7 +572,7 @@ fn open_prompt_modal(store: Store) -> View {
                         store
                             .open_prompt
                             .get()
-                            .map(|(_, _, p)| p.label().to_string())
+                            .map(|(_, _, p)| p.description().to_string())
                             .unwrap_or_default()
                     })),
             ),

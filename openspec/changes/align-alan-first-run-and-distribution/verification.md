@@ -34,3 +34,21 @@ registered, invoked by Alan or used for inference.
 
 No live sign-out or fresh OAuth exchange, uninstall or clean OS trial was
 performed. These checks do not count toward the formal daily-use sample.
+
+## Native composer and distribution checks (2026-12-17)
+
+- Relaunched Alan Dev at 1280 × 820 and 820 × 680 pt. Compared the
+  transcript, receipt and composer edges, the approval trigger and the
+  anchored menu. The local profile showed Smart. A disposable configuration
+  showed Ask and GPT-5.4 high, with separate defaults for future chats.
+  No live permission change was issued.
+- A loopback Responses fixture reported 720 cached tokens out of 1,200
+  input tokens and 48 output tokens after a 1.2 s delay. The running GUI
+  showed 60% cache reuse and about 39 tokens/s. These synthetic values
+  check the projection, not production throughput. Model wait is included.
+  Tool execution and turns lacking measurements are excluded.
+- Upgraded both A1 destinations from beta .204 to signed
+  `0.1.13-beta.20261216.205` (`09476c8`). Checked artifact digests,
+  app ticket, signatures, executable paths, the nine icon representations
+  and native macOS renders. The packaged icon matched the source bytes.
+  This distribution predates the composer changes above.

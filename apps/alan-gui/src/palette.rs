@@ -380,7 +380,7 @@ pub fn items(store: Store) -> Vec<Item> {
         });
         desktop.push(Item {
             label: "Start independent instance".into(),
-            hint: "Governed".into(),
+            hint: crate::host_runner::Posture::Governed.label().into(),
             command: Command::Independent,
         });
         desktop.push(Item {

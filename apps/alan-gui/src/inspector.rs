@@ -761,7 +761,7 @@ fn usage_lines(i: &crate::state::Instance) -> (Vec<UsageLine>, Vec<UsageLine>) {
         }
         tokens.push(UsageLine {
             label: "Session total",
-            value: compact_tokens(u.session_tokens),
+            value: compact_tokens(u.session_tokens()),
             ratio: None,
         });
         if let Some(cost) = u.session_cost_usd {

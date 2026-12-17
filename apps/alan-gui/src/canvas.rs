@@ -10,9 +10,9 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::ActionOutcome;
 use nsh_ui_sdk::{
-    AutocompletePartsConfig, ButtonParts, ButtonPartsConfig, InputParts, InputPartsConfig,
-    PopoverPartsConfig, TriggerConfig, use_autocomplete_parts, use_button_parts, use_input_parts,
-    use_layer_stack, use_part, use_popover_parts,
+    AgentChoice, AutocompletePartsConfig, ButtonParts, ButtonPartsConfig, InputParts,
+    InputPartsConfig, PopoverPartsConfig, TriggerConfig, use_autocomplete_parts, use_button_parts,
+    use_input_parts, use_layer_stack, use_part, use_popover_parts,
 };
 use serde_json::Value;
 
@@ -376,7 +376,6 @@ fn stage_conversation(store: Store) -> View {
                 column()
                     .gap(px(16.0))
                     .py(px(18.0))
-                    .px(px(14.))
                     .child(when(
                         move || !has_focus() && has_project(),
                         move || project_launchpad(store),
@@ -769,6 +768,7 @@ fn transcript(store: Store) -> View {
     };
     column()
         .gap(px(18.0))
+        .px(px(17.))
         .child(when(
             move || {
                 messages().is_empty()
@@ -803,7 +803,7 @@ fn transcript(store: Store) -> View {
                         },
                         None,
                     ))
-                    .child(view().pl(px(36.0)).child(caption("sending…")))
+                    .child(caption("sending…"))
             },
         ))
         .child(when(
@@ -830,6 +830,8 @@ fn transcript(store: Store) -> View {
 
 mod kept_work;
 
+mod approvals;
+pub(crate) use approvals::approval_control;
 mod message;
 pub(crate) use message::{message_row, usage_readout};
 
@@ -1206,18 +1208,11 @@ fn handoff_receipt(store: Store) -> View {
                 _ => (ink::run(), "Turn idle"),
             };
 
-            let mut receipt = card().p(px(16.0)).gap(px(12.0)).child(
+            let mut receipt = card().mt(px(12.)).p(px(16.)).gap(px(10.)).child(
                 row()
-                    .gap(px(8.0))
-                    .items_start()
-                    .child(status_dot(8.0, move || status_led_color).mt(px(6.0)))
-                    .child(
-                        column()
-                            .gap(px(2.0))
-                            .flex_1()
-                            .child(caption(status_label))
-                            .child(body(verdict).font_weight(FontWeight::MEDIUM)),
-                    ),
+                    .child(body(verdict).min_w(px(0.)).flex_1().truncate().font_weight(FontWeight::MEDIUM))
+                    .child(status_dot(7., move || status_led_color))
+                    .child(caption(status_label)),
             );
 
             if !proofs.is_empty() {
@@ -1267,10 +1262,6 @@ fn handoff_receipt(store: Store) -> View {
             // Tabular Machine Telemetry Footer Strip
             if !cells.is_empty() || !commands.is_empty() {
                 let mut strip = row()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(R_SM))
-                    .bg(ink::well)
                     .gap(px(16.0))
                     .flex_wrap();
                 for (k, v) in cells {
@@ -1297,7 +1288,7 @@ fn handoff_receipt(store: Store) -> View {
                         move || commands_open.update(|v| *v = !*v),
                     ));
                 }
-                receipt = receipt.child(strip);
+                receipt = receipt.child(hairline()).child(strip);
             }
 
             if !commands.is_empty() {
@@ -1319,7 +1310,7 @@ fn handoff_receipt(store: Store) -> View {
             }
 
             // Quiet Secondary Actions: Diff | Rewind context | Open ↗
-            let mut actions_row = row().gap(px(6.0)).child(button_sized(
+            let mut actions_row = row().justify_end().flex_wrap().gap(px(6.)).child(button_sized(
                 "Diff",
                 Tone::Quiet,
                 BtnSize::Xs,
@@ -1362,7 +1353,7 @@ fn handoff_receipt(store: Store) -> View {
                     store.open_in_editor()
                 })
             };
-            actions_row = actions_row.child(open_editor_btn).child(view().flex_1());
+            actions_row = actions_row.child(open_editor_btn);
 
             receipt.child(hairline()).child(actions_row)
         },
@@ -1385,7 +1376,7 @@ fn dock(store: Store) -> View {
     reading(
         column()
             .gap(px(8.0))
-            .pb(px(6.0))
+            .pb(px(4.))
             .on_file_drop(move |ev: &FileDropEvent| {
                 handle_dropped_files(store, &ev.uris);
             })
@@ -1442,16 +1433,9 @@ fn handle_dropped_files(store: Store, uris: &[String]) {
     }
 }
 
-const POSTURE_CHOICES: &[(Posture, &str)] = &[
-    (Posture::Governed, "Asks before effects outside the sandbox"),
-    (Posture::Smart, "Lets a reviewer approve routine effects"),
-    (Posture::Trusted, "Runs without approval prompts"),
-];
-
-/// Unified 4-group Slash Commands: Core / Workspace / Memory & Extensions (+ dynamic Skills).
 const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("/model", "Switch model or provider routing", "Core", "⌘,"),
-    ("/posture", "Set trust posture", "Core", "▾"),
+    ("/posture", "Set approvals for new chats", "Core", "▾"),
     ("/stop", "Stop the active run", "Core", "Esc"),
     ("/discard", "Discard queued follow-up prompts", "Core", "✕"),
     ("/mount", "Mount a host folder (RO)", "Workspace", "⌘⇧M"),
@@ -1478,14 +1462,14 @@ fn slash_popover_items(store: Store, draft: &str) -> Vec<(String, String, String
     let lower = trimmed.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("/posture ") {
         let q = rest.trim();
-        return POSTURE_CHOICES
-            .iter()
-            .filter(|(p, _)| q.is_empty() || p.label().to_ascii_lowercase().contains(q))
-            .map(|(p, d)| {
+        return Posture::ALL
+            .into_iter()
+            .filter(|p| p.label().to_ascii_lowercase().contains(q) || p.to_wire().contains(q))
+            .map(|p| {
                 (
                     format!("/posture {}", p.label().to_ascii_lowercase()),
-                    (*d).into(),
-                    "Posture".into(),
+                    p.description().into(),
+                    "Approvals".into(),
                     p.label().into(),
                 )
             })
@@ -1535,16 +1519,16 @@ fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
     let trimmed = raw_cmd.trim();
     let lower = trimmed.to_ascii_lowercase();
     if let Some(arg) = lower.strip_prefix("/posture ") {
-        if let Some(&(p, _)) = POSTURE_CHOICES
-            .iter()
-            .find(|(p, _)| p.label().eq_ignore_ascii_case(arg.trim()))
+        if let Some(p) = Posture::ALL
+            .into_iter()
+            .find(|p| p.label().eq_ignore_ascii_case(arg.trim()) || p.to_wire() == arg.trim())
         {
             store.default_posture.set(p);
             store.persist_prefs();
             store.draft.set(String::new());
             store
                 .toast
-                .set(Some((format!("Default posture: {}", p.label()), true)));
+                .set(Some((format!("New chats: {}", p.label()), true)));
             return true;
         }
         return false;
@@ -1666,22 +1650,6 @@ fn modal_or_substage_active(store: Store) -> bool {
         || store.stage_tab.get_untracked() != StageTab::Conversation
 }
 
-fn active_posture_label(raw: &str, is_tty: bool) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "governed" | "confined" => "Governed".into(),
-        "smart" | "confined-smart" => "Smart".into(),
-        "trusted" | "unconfined" => "Trusted".into(),
-        "" => {
-            if is_tty {
-                "Terminal".into()
-            } else {
-                "Active".into()
-            }
-        }
-        other => other.to_string(),
-    }
-}
-
 fn mount_chip_view(
     store: Store,
     chip: MountChip,
@@ -1739,10 +1707,6 @@ fn popover_item_row() -> View {
         .hover(|s| s.bg(ink::hover()))
 }
 
-fn popover_row(label: impl IntoReactive<SharedString>) -> View {
-    popover_item_row().child(small(label).text_color(ink::text))
-}
-
 fn popover_card(child: impl IntoElement) -> View {
     card()
         .p(px(4.0))
@@ -1761,17 +1725,6 @@ fn composer(store: Store) -> View {
         .map_or_else(element_ref, InputParts::input_ref);
     let active_chip_path = signal::<Option<PathBuf>>(None);
     let last_target_key = signal::<Option<String>>(None);
-    let posture_open = signal(false);
-    let posture_popover_parts = use_popover_parts(
-        PopoverPartsConfig::from_signal(
-            ids::COMPOSER_POSTURE_POPOVER,
-            "Trust Posture",
-            posture_open,
-        )
-        .section("Composer")
-        .disabled_fn(move || untracked(|| store.focused()).is_some()),
-    );
-
     effect(move || {
         let cur_key = store
             .focused()
@@ -1780,7 +1733,6 @@ fn composer(store: Store) -> View {
         let changed = last_target_key.with_untracked(|prev| *prev != cur_key);
         if changed {
             last_target_key.set(cur_key);
-            posture_open.set(false);
             if !modal_or_substage_active(store) {
                 input_ref.focus();
             }
@@ -2009,43 +1961,6 @@ fn composer(store: Store) -> View {
         );
     }
 
-    let posture_popover_content = posture_popover_parts.clone();
-    let posture_popover = when(
-        move || posture_open.get() && store.focused().is_none(),
-        move || {
-            let mut menu = card()
-                .p(px(4.0))
-                .gap(px(2.0))
-                .w(px(320.0))
-                .shadow(floating())
-                .child(
-                    view()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .child(caption("Trust posture for the next session")),
-                );
-            for &(posture, summary) in POSTURE_CHOICES {
-                let close_popover = posture_popover_content.clone();
-                menu = menu.child(
-                    popover_row(format!("{} — {summary}", posture.label()))
-                        .bg(move || {
-                            if store.default_posture.get() == posture {
-                                ink::select()
-                            } else {
-                                ink::clear()
-                            }
-                        })
-                        .on_press(move || {
-                            store.default_posture.set(posture);
-                            store.persist_prefs();
-                            let _ = close_popover.close();
-                        }),
-                );
-            }
-            posture_popover_content.bind_content(menu)
-        },
-    );
-
     let submit_action = move || submit_composer_or_slash(store);
     let draft_input = {
         let inp = input()
@@ -2070,20 +1985,6 @@ fn composer(store: Store) -> View {
         } else {
             inp.element_ref(&input_ref)
                 .on_change(move |v: &str| store.draft.set(v.to_string()))
-        }
-    };
-
-    let posture_trigger_parts = posture_popover_parts.clone();
-    let posture_control = move || {
-        if let Some(i) = store.focused() {
-            let label = active_posture_label(&i.posture, i.is_tty());
-            view().child(small(label))
-        } else {
-            posture_trigger_parts.bind_trigger(button_sized_view(
-                move || format!("{} ▾", store.default_posture.get().label()),
-                Tone::Quiet,
-                BtnSize::Xs,
-            ))
         }
     };
 
@@ -2149,10 +2050,9 @@ fn composer(store: Store) -> View {
     };
 
     column()
-        .gap(px(8.0))
+        .gap(px(4.))
         .child(slash_popover)
         .child(mention_popover)
-        .child(posture_popover)
         .child(crate::submissions::status(store))
         .child(when(
             move || store.parked_count() > 0,
@@ -2203,18 +2103,9 @@ fn composer(store: Store) -> View {
         )
         .child(
             row()
-                .px(px(5.))
-                .gap(px(10.))
-                .child(view().child(each(
-                    move || {
-                        vec![(
-                            store.focused().map(|i| (i.posture.clone(), i.is_tty())),
-                            store.default_posture.get().label(),
-                        )]
-                    },
-                    Clone::clone,
-                    move |_, _| posture_control(),
-                )))
+                .pr(px(8.))
+                .gap(px(4.))
+                .child(approval_control(store, true))
                 .child(small(move || {
                     if is_cmd()
                         || store.focused().is_some_and(|i| {
@@ -2229,14 +2120,7 @@ fn composer(store: Store) -> View {
                         ""
                     }
                 }))
-                .child(view().flex_1())
-                .child(mono_small(move || {
-                    store
-                        .focused()
-                        .as_ref()
-                        .and_then(usage_readout)
-                        .unwrap_or_default()
-                })),
+                .child(message::usage_footer(store)),
         )
 }
 
@@ -2551,15 +2435,6 @@ mod tests {
             action_group_key(&("boot-a|/agent/1".into(), g1)),
             action_group_key(&("boot-a|/agent/1".into(), g2)),
         );
-    }
-
-    #[test]
-    fn active_posture_label_maps_known_values_and_tty_fallback() {
-        assert_eq!(active_posture_label("governed", false), "Governed");
-        assert_eq!(active_posture_label("confined-smart", false), "Smart");
-        assert_eq!(active_posture_label("unconfined", false), "Trusted");
-        assert_eq!(active_posture_label("", true), "Terminal");
-        assert_eq!(active_posture_label("", false), "Active");
     }
 
     #[test]
