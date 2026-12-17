@@ -34,11 +34,6 @@ pub use file_backed::{
     run_stdio_task_with_options,
 };
 
-/// Return `true` when `ALAN_NO_WELCOME` disables the empty-session welcome header.
-pub fn welcome_header_disabled() -> bool {
-    file_backed::welcome::is_disabled()
-}
-
 /// Configuration for rendering an Agent Process through a mounted file-backed surface.
 #[derive(Clone)]
 pub struct FileBackedRunConfig {

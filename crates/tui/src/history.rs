@@ -57,7 +57,6 @@ pub struct WelcomeBanner {
     pub sandbox: String,
     pub trust_posture: Option<String>,
     pub update_notice: Option<String>,
-    pub morning_brief: Vec<String>,
 }
 
 /// Inline image attachment rendered as a calm text badge in live frames and committed atomically

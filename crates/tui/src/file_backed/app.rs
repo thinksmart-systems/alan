@@ -900,6 +900,13 @@ impl FileBackedApp {
             self.transcript
                 .push(HistoryCell::Welcome(super::welcome::from_app(self)));
         }
+        let brief = std::mem::take(&mut self.morning_brief);
+        if !brief.is_empty() {
+            let lines = super::welcome::render_morning_brief_lines(&brief, self.theme);
+            if !lines.is_empty() {
+                self.transcript.push(HistoryCell::Styled(lines));
+            }
+        }
     }
 
     pub(super) fn render_opts(&self, width: usize) -> RenderOpts {

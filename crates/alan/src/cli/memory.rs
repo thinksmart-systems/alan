@@ -696,7 +696,7 @@ pub fn prepare_startup_morning_brief(
     store: &SystemStorePaths,
     ephemeral: bool,
 ) -> Option<Vec<String>> {
-    if ephemeral || alan_tui::welcome_header_disabled() {
+    if ephemeral {
         return None;
     }
     let stores_root = store.memory_stores().ok()?;

@@ -15,7 +15,7 @@ const RABBIT_LEFT: [&str; 4] = [
 ];
 
 /// Return `true` when `ALAN_NO_WELCOME` disables the empty-session welcome header.
-pub(crate) fn is_disabled() -> bool {
+pub(in crate::file_backed) fn is_disabled() -> bool {
     std::env::var_os("ALAN_NO_WELCOME").is_some_and(|value| {
         let raw = value.to_string_lossy();
         let trimmed = raw.trim();
@@ -59,20 +59,12 @@ pub(in crate::file_backed) fn from_app(app: &FileBackedApp) -> WelcomeBanner {
         .map(super::model::safe)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let morning_brief = app
-        .morning_brief
-        .iter()
-        .map(|line| super::model::safe(line))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
     WelcomeBanner {
         project,
         model,
         sandbox,
         trust_posture,
         update_notice,
-        morning_brief,
     }
 }
 
@@ -223,28 +215,31 @@ pub(crate) fn render_banner_lines(
         }
     }
 
-    if !banner.morning_brief.is_empty() {
-        let indent = if width >= 64 { "  " } else { "" };
-        for (idx, item) in banner.morning_brief.iter().enumerate() {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let text = clamp_width(&format!("{indent}{trimmed}"), width);
-            if text.is_empty() {
-                continue;
-            }
-            let style = if idx == 0 {
-                theme.accent_bold()
-            } else if trimmed.contains("CONFLICT:") {
-                theme.wait_style()
-            } else {
-                theme.muted_style()
-            };
-            lines.push(Line::styled(text, style));
-        }
-    }
+    lines
+}
 
+/// Render sanitized startup Morning Brief lines as a standalone transcript cell so the brief
+/// appears regardless of whether the empty-session welcome header is shown or suppressed.
+pub(in crate::file_backed) fn render_morning_brief_lines(
+    items: &[String],
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (idx, raw) in items.iter().enumerate() {
+        let safe = super::model::safe(raw);
+        let trimmed = safe.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let style = if idx == 0 {
+            theme.accent_bold()
+        } else if trimmed.contains("CONFLICT:") {
+            theme.wait_style()
+        } else {
+            theme.muted_style()
+        };
+        lines.push(Line::styled(trimmed.to_string(), style));
+    }
     lines
 }
 
@@ -323,23 +318,31 @@ mod tests {
     }
 
     #[test]
-    fn welcome_banner_renders_morning_brief_only_when_present() {
+    fn morning_brief_renders_independently_of_welcome_header_and_resumed_history() {
         let mut app = FileBackedApp::new("/agent/root".into());
         app.effective_model = Some("gpt-5.4".into());
+        app.transcript
+            .push(crate::history::HistoryCell::User("resumed prompt".into()));
         app.morning_brief = vec![
             "Morning Brief · updated from 3 recent session(s)\x1b".into(),
             "· Updated release checklist".into(),
             "! CONFLICT: Conflicting rollout path (topics/release.md)".into(),
         ];
 
-        let banner = from_app(&app);
-        assert_eq!(banner.morning_brief.len(), 3);
-        assert!(!banner.morning_brief[0].contains('\x1b'));
+        app.maybe_insert_welcome_header();
+        assert!(app.morning_brief.is_empty());
+        assert_eq!(app.transcript.len(), 2);
+        let crate::history::HistoryCell::Styled(lines) = &app.transcript[1] else {
+            panic!("expected standalone styled morning brief cell");
+        };
+        assert_eq!(lines.len(), 3);
+        assert!(!lines[0].to_string().contains('\x1b'));
+        assert!(lines[0].to_string().contains("Morning Brief"));
+        assert!(lines[1].to_string().contains("Updated release checklist"));
+        assert!(lines[2].to_string().contains("CONFLICT:"));
 
-        let lines = render_banner_lines(&banner, 80, Theme::midnight());
-        assert_eq!(lines.len(), 7);
-        assert!(lines[4].to_string().contains("Morning Brief"));
-        assert!(lines[5].to_string().contains("Updated release checklist"));
-        assert!(lines[6].to_string().contains("CONFLICT:"));
+        // Calling again is a no-op once inserted.
+        app.maybe_insert_welcome_header();
+        assert_eq!(app.transcript.len(), 2);
     }
 }
