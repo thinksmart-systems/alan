@@ -1073,9 +1073,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f3ae811d476a63b86f9f72e9faeb79fb5142905aa56fc1a1226dc3cacb9225f"
+checksum = "d5e582977347326a1ef67b09d8311a6fe4473e10c4163370d74d6add97eb5867"
 dependencies = [
  "chrono",
  "html5ever",
@@ -1101,9 +1101,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d347b52ef47ca3de1bbc95f616f3409116e7bc710b8ad2bd2f6865f7e12d599f"
+checksum = "e2a258a017920ed63a90526a589d1e6623241469dc7a0820b21a0141696b1252"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -1131,9 +1131,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "519774552341f7d9a400e0d23448dd8af9f888209a1e91c884a80f0550979aa7"
+checksum = "61828048a67014c0ff854e3ec5ea7d4abffba072f3269fab69490428047a93e5"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
@@ -1150,9 +1150,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0c99d951535ff1554c865dc365a898223e0217af97f6b0449cc44a5aff9aaef"
+checksum = "cc4b36a34613dc181cca4d455e55d4fc0d8cf7b6558e8447eabe577e1392c7dc"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -1164,9 +1164,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-apple"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6499f0437b58202835b7406a95abc5bb6297de35f6e854b41745ed1a4b3938a"
+checksum = "8f8ced4daca02662b9cdf66aa681cd88ba939dd8d393c25e91b0b4baacd7b0b1"
 dependencies = [
  "block2",
  "cc",
@@ -1182,6 +1182,7 @@ dependencies = [
  "objc2-core-text",
  "objc2-foundation",
  "objc2-image-io",
+ "objc2-quartz-core",
  "objc2-ui-kit",
  "rustc-hash",
  "serde_json",
@@ -1190,9 +1191,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-macos"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c227159a9ceec5acacb2e15b47e7dd87a8aa16650d73587be4f987dbaa2c8203"
+checksum = "c9b1b33e28ab9c890b037bb5c22523b97db14ae32401e34f2917a610847cb1a5"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -1220,8 +1221,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-agent"
-version = "0.13.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.13.0#ed5461face68bfbcc7ded42e05d7ac404d34a4be"
+version = "0.14.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.14.0#648d829e1bfaf96109163317ca74e5b9277afd1b"
 dependencies = [
  "serde",
  "serde_json",
@@ -1229,16 +1230,16 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-behaviors"
-version = "0.13.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.13.0#ed5461face68bfbcc7ded42e05d7ac404d34a4be"
+version = "0.14.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.14.0#648d829e1bfaf96109163317ca74e5b9277afd1b"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nsh-ui-sdk"
-version = "0.13.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.13.0#ed5461face68bfbcc7ded42e05d7ac404d34a4be"
+version = "0.14.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.14.0#648d829e1bfaf96109163317ca74e5b9277afd1b"
 dependencies = [
  "nsh-core",
  "nsh-ui-agent",

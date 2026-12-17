@@ -134,21 +134,21 @@ impl Instance {
         true
     }
 
-    pub fn apply_snapshot(&mut self, mut snap: Snapshot, epoch: u64) {
+    pub fn apply_snapshot(&mut self, mut snap: Snapshot, epoch: u64) -> bool {
         if epoch != self.focus_epoch {
-            return;
+            return false;
         }
         if let Some(wanted) = self.agent.as_deref()
             && !snap.agent.is_empty()
             && snap.agent != wanted
         {
-            return;
+            return false;
         }
         let agent_changed = snap.agent != self.snap.agent;
-        if agent_changed
+        let cleared_live = agent_changed
             || snap.messages != self.snap.messages
-            || snap.activity != Activity::Running
-        {
+            || snap.activity != Activity::Running;
+        if cleared_live {
             self.live.clear();
             self.output_watermark = if agent_changed {
                 snap.output_offset
@@ -166,6 +166,7 @@ impl Instance {
         }
         crate::submissions::reconcile(&mut self.writes, &snap);
         self.snap = snap;
+        cleared_live
     }
 
     pub fn apply_output(&mut self, agent: &str, text: &str, end_offset: u64, epoch: u64) {
@@ -304,6 +305,9 @@ pub struct Store {
     pub(crate) desktop: crate::desktop::Desktop,
     pub candidates: Signal<Vec<Candidate>>,
     pub instances: Signal<Vec<Instance>>,
+    /// Decoupled per-instance streaming output so token chunks do not wake `instances` subscribers.
+    pub live_output: Signal<HashMap<Key, String>>,
+    live_watermarks: Stored<HashMap<Key, u64>>,
     pub focus: Signal<Option<Key>>,
     pub draft: Signal<String>,
     pub answer_draft: Signal<String>,
@@ -405,6 +409,8 @@ impl Store {
             desktop: crate::desktop::Desktop::new(),
             candidates: signal(Vec::new()),
             instances: signal(Vec::new()),
+            live_output: signal(HashMap::new()),
+            live_watermarks: stored(HashMap::new()),
             focus: signal(None),
             draft: signal(String::new()),
             answer_draft: signal(String::new()),
@@ -478,8 +484,13 @@ impl Store {
         let (bridge, mut updates) = Bridge::start();
         self.bridge.replace(Some(bridge));
         spawn_detached(async move {
-            while let Some(update) = updates.recv().await {
-                self.apply(update);
+            let mut pending = Vec::new();
+            while let Some(first) = updates.recv().await {
+                pending.push(first);
+                while let Ok(next) = updates.try_recv() {
+                    pending.push(next);
+                }
+                self.apply_batch(std::mem::take(&mut pending));
             }
         });
         self.scan_with_feedback(false);
@@ -575,6 +586,9 @@ impl Store {
                 attach_epoch = Some(0);
             }
         });
+        if attach_epoch.is_some() {
+            self.clear_live_for(&key, Some(0));
+        }
         self.select_instance(&key);
         if let Some(epoch) = attach_epoch {
             self.send(Intent::Attach { candidate, epoch });
@@ -661,9 +675,10 @@ impl Store {
                             .set(crate::store_cli::Inbox::Unavailable);
                         if let Some(dir) = removed_dir
                             && store
-                                .focused()
-                                .and_then(|i| i.project_dir)
-                                .is_some_and(|d| same_dir(&d, &dir))
+                                .with_focused_untracked(|i| {
+                                    i.project_dir.as_deref().is_some_and(|d| same_dir(d, &dir))
+                                })
+                                .unwrap_or(false)
                         {
                             store.focus.set(None);
                         }
@@ -851,37 +866,42 @@ impl Store {
         self.managed_hosts.with(|map| {
             map.insert(key.clone(), host);
         });
-        self.candidates
-            .update(|list| list.retain(|c| c.status.boot_id != key));
         let mut attach_epoch = None;
         let mut already_live = None;
-        self.instances.update(|list| {
-            if let Some(existing) = list.iter_mut().find(|i| i.key() == key) {
-                existing.managed = true;
-                existing.ephemeral = ephemeral;
-                existing.project_dir = dir;
-                existing.project_name = Some(name.clone());
-                existing.posture = posture;
-                if matches!(existing.link, Link::Lost(_)) {
-                    attach_epoch = Some(existing.begin_reattach());
-                } else if existing.link == Link::Live {
-                    already_live = Some(existing.agent_path());
+        batch(|| {
+            self.candidates
+                .update(|list| list.retain(|c| c.status.boot_id != key));
+            self.instances.update(|list| {
+                if let Some(existing) = list.iter_mut().find(|i| i.key() == key) {
+                    existing.managed = true;
+                    existing.ephemeral = ephemeral;
+                    existing.project_dir = dir;
+                    existing.project_name = Some(name.clone());
+                    existing.posture = posture;
+                    if matches!(existing.link, Link::Lost(_)) {
+                        attach_epoch = Some(existing.begin_reattach());
+                    } else if existing.link == Link::Live {
+                        already_live = Some(existing.agent_path());
+                    }
+                } else {
+                    list.push(Instance::attaching(
+                        candidate.clone(),
+                        true,
+                        ephemeral,
+                        Some(name.clone()),
+                        dir,
+                        posture,
+                    ));
+                    attach_epoch = Some(0);
                 }
-            } else {
-                list.push(Instance::attaching(
-                    candidate.clone(),
-                    true,
-                    ephemeral,
-                    Some(name.clone()),
-                    dir,
-                    posture,
-                ));
-                attach_epoch = Some(0);
+            });
+            if attach_epoch.is_some() {
+                self.clear_live_for(&key, Some(0));
+            }
+            if focus {
+                self.select_instance(&key);
             }
         });
-        if focus {
-            self.select_instance(&key);
-        }
         if let Some(epoch) = attach_epoch {
             self.send(Intent::Attach { candidate, epoch });
         }
@@ -899,6 +919,7 @@ impl Store {
             }
         });
         if let Some((candidate, epoch)) = attach {
+            self.clear_live_for(key, Some(0));
             self.send(Intent::Attach { candidate, epoch });
         }
     }
@@ -906,36 +927,39 @@ impl Store {
     /// Detach an external instance, or gracefully checkpoint & stop a managed one.
     pub(super) fn detach(&self, key: &str) {
         self.release_start_prompts(key, None);
-        self.remove_boot(key);
-        self.receipts
-            .update(|items| items.retain(|r| r.boot != key));
         self.send(Intent::Detach(key.to_string()));
         let mounts = self
             .reified_mounts
             .with(|map| map.remove(key))
             .into_iter()
             .collect();
-        self.mounted_paths.update(|m| {
-            m.remove(key);
-        });
         let hosts = self
             .managed_hosts
             .with(|map| map.remove(key))
             .into_iter()
             .collect();
         self.drain_resources(mounts, hosts);
-        self.instances
-            .update(|list| list.retain(|i| i.key() != key));
-        if self.focus.get_untracked().as_deref() == Some(key) {
-            let next = self
-                .instances
-                .with_untracked(|l| l.first().map(|i| i.key().to_string()));
-            if let Some(next_key) = next {
-                self.select_instance(&next_key);
-            } else {
-                self.focus.set(None);
+        batch(|| {
+            self.remove_boot(key);
+            self.receipts
+                .update(|items| items.retain(|r| r.boot != key));
+            self.mounted_paths.update(|m| {
+                m.remove(key);
+            });
+            self.clear_live_for(key, None);
+            self.instances
+                .update(|list| list.retain(|i| i.key() != key));
+            if self.focus.get_untracked().as_deref() == Some(key) {
+                let next = self
+                    .instances
+                    .with_untracked(|l| l.first().map(|i| i.key().to_string()));
+                if let Some(next_key) = next {
+                    self.select_instance(&next_key);
+                } else {
+                    self.focus.set(None);
+                }
             }
-        }
+        });
         self.scan();
     }
 
@@ -997,10 +1021,100 @@ impl Store {
         }
     }
 
-    pub fn focused(&self) -> Option<Instance> {
+    pub fn with_focused<R>(&self, f: impl FnOnce(&Instance) -> R) -> Option<R> {
         let key = self.focus.get()?;
         self.instances
-            .with(|list| list.iter().find(|i| i.key() == key).cloned())
+            .with(|list| list.iter().find(|i| i.key() == key).map(f))
+    }
+
+    pub fn with_focused_untracked<R>(&self, f: impl FnOnce(&Instance) -> R) -> Option<R> {
+        let key = self.focus.get_untracked()?;
+        self.instances
+            .with_untracked(|list| list.iter().find(|i| i.key() == key).map(f))
+    }
+
+    pub fn has_focused(&self) -> bool {
+        self.with_focused(|_| ()).is_some()
+    }
+
+    pub fn focused(&self) -> Option<Instance> {
+        self.with_focused(Clone::clone)
+    }
+
+    pub fn live_for(&self, key: &str) -> String {
+        self.live_output
+            .with(|map| map.get(key).cloned().unwrap_or_default())
+    }
+
+    pub fn focused_live(&self) -> String {
+        let Some(key) = self.focus.get() else {
+            return String::new();
+        };
+        self.live_for(&key)
+    }
+
+    pub fn focused_has_live(&self) -> bool {
+        let Some(key) = self.focus.get() else {
+            return false;
+        };
+        self.live_output
+            .with(|map| map.get(&key).is_some_and(|s| !s.is_empty()))
+    }
+
+    pub fn focused_live_len(&self) -> usize {
+        let Some(key) = self.focus.get() else {
+            return 0;
+        };
+        self.live_output
+            .with(|map| map.get(&key).map_or(0, String::len))
+    }
+
+    fn clear_live_for(&self, key: &str, watermark: Option<u64>) {
+        self.live_watermarks.with(|map| match watermark {
+            Some(wm) => {
+                map.insert(key.to_owned(), wm);
+            }
+            None => {
+                map.remove(key);
+            }
+        });
+        if self.live_output.with_untracked(|m| m.contains_key(key)) {
+            self.live_output.update(|map| {
+                map.remove(key);
+            });
+        }
+    }
+
+    fn output_watermark_for(&self, key: &str, agent: &str, epoch: u64) -> Option<u64> {
+        let inst_wm = self.instances.with_untracked(|list| {
+            list.iter()
+                .find(|i| {
+                    i.key() == key
+                        && i.focus_epoch == epoch
+                        && i.snap_current()
+                        && i.snap.agent == agent
+                })
+                .map(|i| i.output_watermark)
+        })?;
+        let live_wm = self.live_watermarks.with(|m| m.get(key).copied());
+        Some(live_wm.map_or(inst_wm, |wm| wm.max(inst_wm)))
+    }
+
+    fn apply_output_chunk(&self, key: Key, agent: &str, epoch: u64, end_offset: u64, text: String) {
+        let Some(wm) = self.output_watermark_for(&key, agent, epoch) else {
+            return;
+        };
+        if end_offset <= wm {
+            return;
+        }
+        self.live_watermarks.with(|m| {
+            m.insert(key.clone(), end_offset);
+        });
+        if !text.is_empty() {
+            self.live_output.update(|map| {
+                map.entry(key).or_default().push_str(&text);
+            });
+        }
     }
 
     pub fn focused_project(&self) -> Option<ProjectRecordDto> {
@@ -1011,7 +1125,7 @@ impl Store {
         {
             return Some(p);
         }
-        let dir = self.focused().and_then(|i| i.project_dir)?;
+        let dir = self.with_focused(|i| i.project_dir.clone()).flatten()?;
         self.projects.with(|list| {
             list.iter()
                 .find(|p| same_dir(&p.canonical_root_path, &dir))
@@ -1086,14 +1200,16 @@ impl Store {
     }
 
     pub(crate) fn bind_instance(&self, key: &str) {
-        self.settings_open.set(false);
-        self.focus.set(Some(key.to_string()));
-        self.project_inbox.set(crate::store_cli::Inbox::Unavailable);
-        if let Some(p) = self.matched_project_for_instance(key) {
-            self.selected_project.set(Some(p.project_key));
-            self.refresh_project_inbox(p.canonical_root_path);
-        } else {
-            self.selected_project.set(None);
+        let matched = self.matched_project_for_instance(key);
+        let inbox_path = matched.as_ref().map(|p| p.canonical_root_path.clone());
+        batch(|| {
+            self.settings_open.set(false);
+            self.focus.set(Some(key.to_string()));
+            self.project_inbox.set(crate::store_cli::Inbox::Unavailable);
+            self.selected_project.set(matched.map(|p| p.project_key));
+        });
+        if let Some(path) = inbox_path {
+            self.refresh_project_inbox(path);
         }
     }
 
@@ -1514,6 +1630,7 @@ impl Store {
         self.edit(key, |i| next_epoch = i.select_agent(agent.clone()));
         self.reveal_bound_agent();
         if let Some(epoch) = next_epoch {
+            self.clear_live_for(key, Some(0));
             self.send(Intent::FocusAgent {
                 key: key.to_string(),
                 agent,
@@ -1695,7 +1812,10 @@ impl Store {
     }
 
     pub fn copy_attach(&self) {
-        if let Some(command) = self.focused().and_then(|i| i.attach_command()) {
+        if let Some(command) = self
+            .with_focused_untracked(Instance::attach_command)
+            .flatten()
+        {
             drop(set_clipboard_text(command));
             self.toast
                 .set(Some(("Copied alan attach command".into(), true)));
@@ -1709,8 +1829,8 @@ impl Store {
 
     pub fn open_in_editor(&self) {
         let dir = self
-            .focused()
-            .and_then(|i| i.project_dir)
+            .with_focused_untracked(|i| i.project_dir.clone())
+            .flatten()
             .or_else(|| self.focused_project().map(|p| p.canonical_root_path));
         let Some(dir) = dir else {
             self.toast
@@ -1770,11 +1890,13 @@ impl Store {
     }
 
     pub fn jump_to_yield(&self, attention: &Attention) {
-        self.select_yield(attention);
-        self.settings_open.set(false);
-        self.mount_picker_open.set(false);
-        self.palette_open.set(false);
-        self.open_agent(attention.key.clone(), attention.agent.clone(), false);
+        batch(|| {
+            self.select_yield(attention);
+            self.settings_open.set(false);
+            self.mount_picker_open.set(false);
+            self.palette_open.set(false);
+            self.open_agent(attention.key.clone(), attention.agent.clone(), false);
+        });
     }
 
     pub fn cycle_and_jump_yield(&self) {
@@ -1783,9 +1905,66 @@ impl Store {
         }
     }
 
+    pub(crate) fn apply_batch(&self, updates: Vec<Update>) {
+        batch(|| {
+            let mut pending: Option<(Key, String, u64, u64, String)> = None;
+            let flush = |pending: &mut Option<(Key, String, u64, u64, String)>| {
+                if let Some((key, agent, epoch, end_offset, text)) = pending.take() {
+                    self.apply_output_chunk(key, &agent, epoch, end_offset, text);
+                }
+            };
+            for update in updates {
+                match update {
+                    Update::Output {
+                        key,
+                        agent,
+                        epoch,
+                        end_offset,
+                        text,
+                    } => {
+                        if let Some((pk, pa, pe, p_end, p_text)) = pending.as_mut()
+                            && *pk == key
+                            && *pa == agent
+                            && *pe == epoch
+                        {
+                            if end_offset > *p_end {
+                                p_text.push_str(&text);
+                                *p_end = end_offset;
+                            }
+                            continue;
+                        }
+                        flush(&mut pending);
+                        if self
+                            .output_watermark_for(&key, &agent, epoch)
+                            .is_some_and(|wm| end_offset > wm)
+                        {
+                            pending = Some((key, agent, epoch, end_offset, text));
+                        }
+                    }
+                    other => {
+                        flush(&mut pending);
+                        self.apply(other);
+                    }
+                }
+            }
+            flush(&mut pending);
+        });
+    }
+
     fn apply(&self, update: Update) {
         match update {
-            Update::Attaching { key, epoch } => self.edit(&key, |i| i.apply_attaching(epoch)),
+            Update::Attaching { key, epoch } => {
+                let mut matched = false;
+                self.edit(&key, |i| {
+                    if epoch == i.focus_epoch {
+                        matched = true;
+                    }
+                    i.apply_attaching(epoch);
+                });
+                if matched {
+                    self.clear_live_for(&key, Some(0));
+                }
+            }
             Update::Live { key, agent, epoch } => {
                 let mut accepted = false;
                 self.edit(&key, |i| accepted = i.apply_live(agent.clone(), epoch));
@@ -1813,7 +1992,19 @@ impl Store {
                 }
             }),
             Update::Snapshot { key, epoch, snap } => {
-                self.edit(&key, |i| i.apply_snapshot(*snap, epoch))
+                let prev_wm = self.live_watermarks.with(|m| m.get(&key).copied());
+                let mut cleared = None;
+                self.edit(&key, |i| {
+                    if let Some(wm) = prev_wm {
+                        i.output_watermark = i.output_watermark.max(wm);
+                    }
+                    if i.apply_snapshot(*snap, epoch) {
+                        cleared = Some(i.output_watermark);
+                    }
+                });
+                if let Some(wm) = cleared {
+                    self.clear_live_for(&key, Some(wm));
+                }
             }
             Update::Output {
                 key,
@@ -1821,7 +2012,7 @@ impl Store {
                 epoch,
                 end_offset,
                 text,
-            } => self.edit(&key, |i| i.apply_output(&agent, &text, end_offset, epoch)),
+            } => self.apply_output_chunk(key, &agent, epoch, end_offset, text),
             Update::Lost { key, reason } => {
                 self.edit(&key, |i| i.link = Link::Lost(reason));
                 self.release_start_prompts(&key, None);
@@ -1860,8 +2051,10 @@ impl Store {
                     status,
                 };
                 if self
-                    .focused()
-                    .is_some_and(|i| i.key() == receipt.boot && i.agent_path() == receipt.agent)
+                    .with_focused_untracked(|i| {
+                        i.key() == receipt.boot && i.agent_path() == receipt.agent
+                    })
+                    .unwrap_or(false)
                     && (!ok || self.toast.get_untracked().is_none())
                 {
                     self.toast.set(Some((receipt.label(), ok)));
@@ -2164,672 +2357,4 @@ fn evaluate_draft_submit(body: &str) -> DraftSubmitGate {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::discovery::HostStatus;
-
-    fn instance(boot: &str, link: Link, requests: usize) -> Instance {
-        let mut snap = Snapshot {
-            agent: "/agent/7".into(),
-            ..Snapshot::default()
-        };
-        for n in 0..requests {
-            snap.requests.push(PendingRequest::from_files(
-                &format!("r{n}"),
-                "confirmation",
-                "Run tests",
-                "{}",
-            ));
-        }
-        Instance {
-            candidate: Candidate {
-                runtime_dir: "/tmp/alan-x".into(),
-                status: HostStatus {
-                    version: 2,
-                    local_attachment_protocol_version: 4,
-                    boot_id: boot.into(),
-                    pid: 1,
-                    readiness: "ready".into(),
-                    socket: "/tmp/alan-x/Alan OS/namespace.ap.sock".into(),
-                },
-            },
-            agent: Some("/agent/7".into()),
-            focus_epoch: 0,
-            link,
-            snap,
-            live: String::new(),
-            output_watermark: 0,
-            writes: Vec::new(),
-            managed: false,
-            ephemeral: false,
-            project_name: None,
-            project_dir: None,
-            posture: String::new(),
-        }
-    }
-
-    #[test]
-    fn new_view_detaches_both_project_and_process_without_starting_work() {
-        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
-            let store = Store::new();
-            crate::desktop::install(store);
-            (view(), store)
-        });
-        let mut rx = harness.with_agent(move |_| {
-            let (bridge, rx) = Bridge::recording();
-            store.bridge.replace(Some(bridge));
-            let mut child = instance("a", Link::Live, 0);
-            child.snap.root_agent = "/agent/8".into();
-            store.instances.set(vec![child]);
-            store.focus.set(Some("a".into()));
-            store.selected_project.set(Some("source".into()));
-            rx
-        });
-        harness.with_agent(move |_| {
-            assert_eq!(store.focus_view()["kind"], "agent");
-            store.draft.set("child draft".into());
-            store.new_view();
-        });
-        harness.with_agent(move |_| {
-            assert_eq!(store.focus_view()["kind"], "blank");
-            assert!(store.focused().is_none() && store.selected_project.get().is_none());
-            assert!(store.draft.get().is_empty());
-            assert!(rx.try_recv().is_err());
-            store.step(-1);
-        });
-        harness.with_agent(move |_| assert_eq!(store.draft.get(), "child draft"));
-    }
-
-    #[test]
-    fn late_child_completion_cannot_settle_or_notify_another_boot() {
-        use crate::submissions::InputWrite;
-        use alan_agent_protocol::UiInputStatus;
-        let (mut harness, store) =
-            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-        harness.with_agent(move |_| {
-            let make = |boot| {
-                let mut i = instance(boot, Link::Live, 0);
-                for (agent, id) in [
-                    ("/agent/7", "mine"),
-                    ("/agent/7", "other"),
-                    ("/agent/9", "mine"),
-                ] {
-                    i.writes
-                        .push(InputWrite::from_result(agent, id.into(), Ok(())).unwrap());
-                }
-                i
-            };
-            store.instances.set(vec![make("old"), make("new")]);
-            store.focus.set(Some("new".into()));
-            let settle = |key: &str| {
-                store.apply(Update::InputEnded {
-                    key: key.into(),
-                    agent: "/agent/7".into(),
-                    id: "mine".into(),
-                    status: UiInputStatus::Cancelled,
-                })
-            };
-            settle("old");
-            assert!(store.toast.get().is_none());
-            assert!(store.child_results("new", "/agent/7").is_empty());
-            assert!(store.child_results("old", "/agent/9").is_empty());
-            assert_eq!(
-                store.child_results("old", "/agent/7"),
-                ["/agent/7 · input cancelled · mine"]
-            );
-            // The original child can exit before the user returns.
-            store.edit("old", |i| {
-                i.snap.child_issue = Some(crate::client::ChildIssue::Exited);
-                i.select_agent("/agent/9".into());
-            });
-            store.focus.set(Some("old".into()));
-            store.apply(Update::InputEnded {
-                key: "old".into(),
-                agent: "/agent/7".into(),
-                id: "late".into(),
-                status: UiInputStatus::Failed,
-            });
-            assert!(store.toast.get().is_none());
-            store.edit("old", |i| {
-                i.select_agent("/agent/7".into());
-            });
-            assert_eq!(
-                store.child_results("old", "/agent/7"),
-                [
-                    "/agent/7 · input failed · late",
-                    "/agent/7 · input cancelled · mine"
-                ]
-            );
-            store.focus.set(Some("new".into()));
-            assert_eq!(store.focused().unwrap().writes.len(), 3);
-            let remaining = store.instances.get()[0].writes.clone();
-            assert_eq!(remaining.len(), 2);
-            assert_eq!(remaining[0].id, "other");
-            assert_eq!(remaining[1].agent, "/agent/9");
-            settle("new");
-            let (message, ok) = store.toast.get().unwrap();
-            assert!(!ok && message.contains("cancelled") && message.contains("mine"));
-        });
-    }
-
-    #[test]
-    fn terminal_handoff_requires_a_live_concrete_target() {
-        let boot = "0b6c1d2e-0000-4000-8000-000000000001";
-        let mut i = instance(boot, Link::Live, 0);
-        assert!(i.attach_command().is_none());
-        i.snap.processes.push(crate::model::ProcessNode {
-            pid: 7,
-            agent_path: "/agent/7".into(),
-            parent_pid: None,
-            status: "running".into(),
-            title: String::new(),
-        });
-        assert_eq!(
-            i.attach_command().unwrap(),
-            format!("alan attach --runtime-dir /tmp/alan-x --agent /agent/7 --boot-id {boot}")
-        );
-        i.snap.child_issue = Some(crate::client::ChildIssue::Unavailable);
-        assert!(i.attach_command().is_none());
-        i.snap.child_issue = None;
-        i.agent = Some("/agent/9".into());
-        assert!(i.attach_command().is_none());
-        i.agent = Some("/agent/7".into());
-        i.snap.processes[0].status = "exited".into();
-        assert!(i.attach_command().is_none());
-        i.snap.processes[0].status = "running".into();
-        i.link = Link::Lost("disconnected".into());
-        assert!(i.attach_command().is_none());
-    }
-
-    #[test]
-    fn managed_instance_uses_project_name_as_label() {
-        let mut i = instance("cccccccc-1", Link::Live, 0);
-        i.managed = true;
-        i.project_name = Some("alan".into());
-        assert_eq!(i.label(), "alan");
-    }
-
-    #[test]
-    fn attention_spans_live_instances_only_with_routable_sources() {
-        let list = vec![
-            instance("aaaaaaaa-1", Link::Live, 2),
-            instance("bbbbbbbb-2", Link::Lost("gone".into()), 1),
-        ];
-        let attention = collect_attention(&list);
-        assert_eq!(attention.len(), 2);
-        assert_eq!(attention[1].agent, "/agent/7");
-        assert_eq!(attention[1].source, "/agent/7/requests/r1");
-        assert_eq!(attention[0].instance_label, "alan · aaaaaaaa");
-        assert_eq!(list[0].state_text(), "needs you");
-        assert_eq!(list[1].state_text(), "disconnected");
-    }
-
-    #[test]
-    fn attention_identity_and_equality_distinguish_agent_processes() {
-        let mut root_inst = instance("aaaaaaaa-1", Link::Live, 1);
-        root_inst.agent = Some("/agent/root".into());
-        root_inst.snap.agent = "/agent/root".into();
-        root_inst.snap.requests[0].id = "r0".into();
-        let mut child_inst = root_inst.clone();
-        child_inst.agent = Some("/agent/7".into());
-        child_inst.snap.agent = "/agent/7".into();
-        let a_root = collect_attention(&[root_inst]).pop().unwrap();
-        let a_child = collect_attention(&[child_inst]).pop().unwrap();
-        assert_ne!(a_root.identity(), a_child.identity());
-        assert_ne!(a_root, a_child);
-    }
-
-    #[test]
-    fn collect_attention_suppresses_stale_snapshot_during_agent_switch() {
-        let mut switching = instance("aaaaaaaa-1", Link::Live, 1);
-        switching.agent = Some("/agent/9".into());
-        assert!(!switching.snap_current());
-        assert_eq!(switching.state_text(), "switching");
-        assert!(collect_attention(std::slice::from_ref(&switching)).is_empty());
-
-        switching.snap.agent = "/agent/9".into();
-        assert!(switching.snap_current());
-        let attention = collect_attention(&[switching]);
-        assert_eq!(attention.len(), 1);
-        assert_eq!(attention[0].agent, "/agent/9");
-    }
-
-    #[test]
-    fn root_replacement_at_same_epoch_advances_selected_agent_and_snapshot() {
-        let mut inst = instance("aaaaaaaa-1", Link::Live, 1);
-        assert!(inst.apply_live("/agent/8".into(), 0));
-        assert_eq!(inst.agent.as_deref(), Some("/agent/8"));
-        assert!(!inst.snap_current());
-        assert_eq!(inst.state_text(), "switching");
-        assert!(collect_attention(std::slice::from_ref(&inst)).is_empty());
-
-        inst.apply_output("/agent/7", "stale", 10, 0);
-        assert!(inst.live.is_empty());
-
-        let mut replacement = Snapshot {
-            agent: "/agent/8".into(),
-            activity: Activity::Running,
-            ..Snapshot::default()
-        };
-        replacement.requests.push(PendingRequest::from_files(
-            "r0",
-            "confirmation",
-            "Approve replacement",
-            "{}",
-        ));
-        inst.apply_snapshot(replacement, 0);
-        assert!(inst.snap_current());
-        inst.apply_output("/agent/8", "live ok", 7, 0);
-        assert_eq!(inst.live, "live ok");
-        let attention = collect_attention(&[inst]);
-        assert_eq!(attention.len(), 1);
-        assert_eq!(attention[0].agent, "/agent/8");
-    }
-
-    #[test]
-    fn stale_epoch_updates_are_ignored_after_rapid_agent_switch() {
-        let mut inst = instance("aaaaaaaa-1", Link::Live, 0);
-        assert_eq!(inst.select_agent("/agent/8".into()), Some(1));
-        assert_eq!(inst.select_agent("/agent/9".into()), Some(2));
-
-        assert!(!inst.apply_live("/agent/8".into(), 1));
-        assert_eq!(inst.agent.as_deref(), Some("/agent/9"));
-        inst.apply_snapshot(
-            Snapshot {
-                agent: "/agent/8".into(),
-                ..Snapshot::default()
-            },
-            1,
-        );
-        assert_eq!(inst.snap.agent, "/agent/7");
-
-        assert!(inst.apply_live("/agent/9".into(), 2));
-        inst.apply_snapshot(
-            Snapshot {
-                agent: "/agent/9".into(),
-                activity: Activity::Running,
-                ..Snapshot::default()
-            },
-            2,
-        );
-        inst.apply_output("/agent/8", "stale", 5, 1);
-        inst.apply_output("/agent/9", "fresh", 5, 2);
-        assert_eq!(inst.snap.agent, "/agent/9");
-        assert_eq!(inst.live, "fresh");
-    }
-
-    #[test]
-    fn late_output_chunks_before_snapshot_watermark_are_ignored() {
-        let mut inst = instance("aaaaaaaa-1", Link::Live, 0);
-        inst.snap.activity = Activity::Running;
-        inst.apply_output("/agent/7", "hel", 10, 0);
-        assert_eq!(inst.live, "hel");
-
-        inst.apply_snapshot(
-            Snapshot {
-                agent: "/agent/7".into(),
-                activity: Activity::Idle,
-                output_offset: 25,
-                ..Snapshot::default()
-            },
-            0,
-        );
-        assert!(inst.live.is_empty());
-        assert_eq!(inst.output_watermark, 25);
-
-        // Late chunk already covered by the committed snapshot must not recreate `live`.
-        inst.apply_output("/agent/7", "lo world", 25, 0);
-        assert!(inst.live.is_empty());
-
-        // Later output from a new turn beyond the watermark streams normally.
-        inst.apply_output("/agent/7", "next", 32, 0);
-        assert_eq!(inst.live, "next");
-    }
-
-    #[test]
-    fn preview_is_single_line_and_bounded() {
-        assert_eq!(preview("\n  hello world\nmore", 20), "hello world");
-        assert_eq!(preview("abcdefgh", 5), "abcd…");
-    }
-
-    #[test]
-    fn v03_workbench_defaults_match_spec() {
-        assert_eq!(StageTab::default(), StageTab::Conversation);
-        assert_eq!(DrawerTab::default(), DrawerTab::Mnt);
-        assert_eq!(ThemeMode::default(), ThemeMode::System);
-        assert_eq!(SettingsTab::default(), SettingsTab::General);
-        let dir = std::env::temp_dir();
-        assert!(same_dir(&dir, &dir));
-    }
-
-    #[test]
-    fn mount_chip_and_instance_badge_helpers_behave_cleanly() {
-        let mut chips = Vec::new();
-        let mut recent = Vec::new();
-        let dir = std::env::temp_dir();
-
-        add_mount_chip_in(
-            &mut chips,
-            dir.clone(),
-            false,
-            Some("g1".into()),
-            Some("/mnt/g1".into()),
-        );
-        record_recent_mount_in(&mut recent, dir.display().to_string());
-        assert_eq!(
-            chips,
-            vec![MountChip {
-                path: dir.clone(),
-                read_write: false,
-                grant_id: Some("g1".into()),
-                namespace_path: Some("/mnt/g1".into()),
-            }]
-        );
-        toggle_mount_chip_rw_in(&mut chips, &dir, None, None);
-        assert!(chips[0].read_write);
-        assert!(chips[0].grant_id.is_none());
-        add_mount_chip_in(&mut chips, dir.clone(), false, None, None);
-        assert_eq!(chips.len(), 1);
-        assert!(!chips[0].read_write);
-        record_recent_mount_in(&mut recent, dir.display().to_string());
-        assert_eq!(recent.len(), 1);
-        remove_mount_chip_in(&mut chips, &dir);
-        assert!(chips.is_empty());
-
-        let mut tty_inst = instance("dddddddd-1", Link::Live, 0);
-        tty_inst.snap.root_agent = "/agent/1".into();
-        tty_inst.agent = Some("/agent/42".into());
-        assert!(tty_inst.is_tty());
-        assert_eq!(tty_inst.pid_badge().as_deref(), Some("#42"));
-        tty_inst.managed = true;
-        tty_inst.agent = Some("/agent/1".into());
-        assert!(!tty_inst.is_tty());
-        assert!(tty_inst.pid_badge().is_none());
-    }
-
-    #[test]
-    fn only_the_launch_boot_and_original_root_can_consume_input() {
-        use nsh_ui_sdk::AgentCoreHarness;
-        let (mut harness, store) = AgentCoreHarness::mount_with(|| {
-            let store = Store::new();
-            (view(), store)
-        });
-        harness.with_agent(move |_| {
-            let (bridge, mut rx) = Bridge::recording();
-            store.bridge.replace(Some(bridge));
-            let dir = PathBuf::from("/fixture/same");
-            let make = |boot| {
-                let mut i = instance(boot, Link::Attaching, 0);
-                i.project_dir = Some(dir.clone());
-                i.managed = true;
-                i
-            };
-            store.instances.set(vec![make("wanted"), make("another")]);
-            let chip = MountChip::new(dir.clone(), false);
-            let bind = || {
-                store.awaiting_root.with(|map| {
-                    map.insert(
-                        "wanted".into(),
-                        BoundPrompts {
-                            root: "/agent/7".into(),
-                            project: Some("source".into()),
-                            inputs: vec![("first".into(), false, vec![chip.clone()])],
-                        },
-                    );
-                })
-            };
-            let live = |key: &str, agent: &str| {
-                store.apply(Update::Live {
-                    key: key.into(),
-                    agent: agent.into(),
-                    epoch: 0,
-                })
-            };
-            store.open_agent("wanted".into(), "/agent/root".into(), false);
-            store.new_unbound_view();
-            let foreground = store.focus_view();
-            bind();
-            live("another", "/agent/7");
-            assert!(rx.try_recv().is_err());
-            live("wanted", "/agent/7");
-            assert!(
-                matches!(rx.try_recv(),Ok(Intent::Submit{key,agent,mounts,body,..}) if
-                key=="wanted" && agent=="/agent/7" && mounts==vec![chip.clone()] && body=="first")
-            );
-            assert_eq!(store.focus_view(), foreground);
-            store.step(-1);
-            assert_eq!(store.focus_view()["path"], "/agent/7");
-            store.new_unbound_view();
-            live("wanted", "/agent/7");
-            assert!(rx.try_recv().is_err());
-            bind();
-            store.selected_project.set(Some("source".into()));
-            live("wanted", "/agent/10");
-            assert_eq!(store.draft.get_untracked(), "first");
-            assert_eq!(store.mount_chips.get_untracked(), vec![chip]);
-            live("wanted", "/agent/7");
-            assert!(rx.try_recv().is_err());
-            assert!(store.awaiting_root.with(|map| map.is_empty()));
-        });
-    }
-
-    #[test]
-    fn concurrent_start_prompts_preserve_per_project_fifo_and_lock() {
-        let mut prompts = HashMap::new();
-        let dir_a = PathBuf::from("/tmp/proj-a");
-        let dir_b = PathBuf::from("/tmp/proj-b");
-        let chip = MountChip::new(PathBuf::from("/tmp/notes"), false);
-        enqueue_start_prompt(
-            &mut prompts,
-            &dir_a,
-            "first-a".into(),
-            false,
-            vec![chip.clone()],
-        );
-        enqueue_start_prompt(&mut prompts, &dir_b, "first-b".into(), true, Vec::new());
-        enqueue_start_prompt(&mut prompts, &dir_a, "second-a".into(), true, Vec::new());
-
-        assert_eq!(
-            take_start_prompts(&mut prompts, &dir_a),
-            vec![
-                ("first-a".into(), false, vec![chip]),
-                ("second-a".into(), true, Vec::new()),
-            ]
-        );
-        assert!(take_start_prompts(&mut prompts, &dir_a).is_empty());
-        assert_eq!(
-            take_start_prompts(&mut prompts, &dir_b),
-            vec![("first-b".into(), true, Vec::new())]
-        );
-
-        let mut waking = HashSet::new();
-        assert!(mark_waking(&mut waking, &dir_a));
-        assert!(!mark_waking(&mut waking, &dir_a));
-        assert!(mark_waking(&mut waking, &dir_b));
-        clear_waking(&mut waking, &dir_a);
-        assert!(mark_waking(&mut waking, &dir_a));
-    }
-
-    #[test]
-    fn focus_agent_syncs_instance_and_project_selection() {
-        let mut inst_a = instance("aaaaaaaa-1", Link::Live, 0);
-        inst_a.project_dir = Some(PathBuf::from("/tmp/proj-a"));
-        let mut inst_b = instance("bbbbbbbb-1", Link::Live, 0);
-        inst_b.project_dir = Some(PathBuf::from("/tmp/proj-b"));
-        let inst_adhoc = instance("cccccccc-1", Link::Live, 0);
-
-        let projects = vec![
-            crate::cli_bridge::ProjectRecordDto {
-                project_key: "proj-a".into(),
-                canonical_root_path: PathBuf::from("/tmp/proj-a"),
-                grant_ref: None,
-                counts: crate::cli_bridge::ProjectCountsDto::default(),
-                active_non_archived: 0,
-                unread_inbox_count: 0,
-                streams: Vec::new(),
-            },
-            crate::cli_bridge::ProjectRecordDto {
-                project_key: "proj-b".into(),
-                canonical_root_path: PathBuf::from("/tmp/proj-b"),
-                grant_ref: None,
-                counts: crate::cli_bridge::ProjectCountsDto::default(),
-                active_non_archived: 0,
-                unread_inbox_count: 0,
-                streams: Vec::new(),
-            },
-        ];
-
-        let instances = vec![inst_a, inst_b, inst_adhoc];
-        let matched_b = matched_project_for_instance_in(&instances, &projects, "bbbbbbbb-1")
-            .map(|p| p.project_key.as_str());
-        assert_eq!(matched_b, Some("proj-b"));
-        assert!(matched_project_for_instance_in(&instances, &projects, "cccccccc-1").is_none());
-
-        // Switching across instances A -> B must synchronize selection and inbox.
-        assert!(should_sync_instance_for_focus(
-            Some("aaaaaaaa-1"),
-            Some("proj-a"),
-            "bbbbbbbb-1",
-            matched_b,
-        ));
-        // Switching agents inside the already-synchronized instance must not clear inbox.
-        assert!(!should_sync_instance_for_focus(
-            Some("bbbbbbbb-1"),
-            Some("proj-b"),
-            "bbbbbbbb-1",
-            matched_b,
-        ));
-        // Desynced project for the active instance must resynchronize.
-        assert!(should_sync_instance_for_focus(
-            Some("bbbbbbbb-1"),
-            Some("proj-a"),
-            "bbbbbbbb-1",
-            matched_b,
-        ));
-        // Ad-hoc instance with no project must clear stale selected_project.
-        assert!(should_sync_instance_for_focus(
-            Some("cccccccc-1"),
-            Some("proj-a"),
-            "cccccccc-1",
-            None,
-        ));
-    }
-
-    #[test]
-    fn theme_mode_resolves_system_and_round_trips_wire_values() {
-        assert!(ThemeMode::System.resolve(true));
-        assert!(!ThemeMode::System.resolve(false));
-        assert!(ThemeMode::Dark.resolve(false));
-        assert!(!ThemeMode::Light.resolve(true));
-        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
-            assert_eq!(ThemeMode::from_wire(mode.to_wire()), Some(mode));
-        }
-        assert_eq!(parse_theme_mode("black"), ThemeMode::Dark);
-        assert_eq!(parse_theme_mode("field-silver"), ThemeMode::System);
-        assert_eq!(ThemeMode::System.next(), ThemeMode::Light);
-        assert_eq!(ThemeMode::Dark.next(), ThemeMode::System);
-    }
-
-    #[test]
-    fn ephemeral_project_launch_preserves_directory_and_queued_prompts() {
-        let project_dir = PathBuf::from("/tmp/ephemeral-proj");
-        let (name, dir) = managed_instance_metadata("ephemeral-proj", &project_dir, false);
-        assert_eq!(name, "ephemeral-proj");
-        assert_eq!(dir.as_deref(), Some(project_dir.as_path()));
-
-        let mut proj_ephemeral = instance("eeeeeeee-1", Link::Live, 0);
-        proj_ephemeral.managed = true;
-        proj_ephemeral.ephemeral = true;
-        proj_ephemeral.project_name = Some(name);
-        proj_ephemeral.project_dir = dir;
-        assert!(!proj_ephemeral.is_scratchpad());
-
-        let mut prompts = HashMap::new();
-        enqueue_start_prompt(
-            &mut prompts,
-            &project_dir,
-            "first prompt".into(),
-            false,
-            Vec::new(),
-        );
-        let drained_dir = proj_ephemeral
-            .project_dir
-            .as_deref()
-            .expect("ephemeral project launch retains launch directory");
-        assert_eq!(
-            take_start_prompts(&mut prompts, drained_dir),
-            vec![("first prompt".into(), false, Vec::new())]
-        );
-
-        let (scratch_name, scratch_dir) =
-            managed_instance_metadata("scratch", Path::new("/tmp/alan-scratch-1"), true);
-        assert_eq!(scratch_name, "No project · Temporary");
-        assert_eq!(scratch_dir, None);
-
-        let mut scratchpad = instance("ffffffff-1", Link::Live, 0);
-        scratchpad.managed = true;
-        scratchpad.ephemeral = true;
-        scratchpad.project_name = Some(scratch_name);
-        scratchpad.project_dir = scratch_dir;
-        assert!(scratchpad.is_scratchpad());
-    }
-
-    #[test]
-    fn empty_command_prefix_submission_is_rejected_by_draft_gate() {
-        assert_eq!(evaluate_draft_submit("   "), DraftSubmitGate::IgnoreEmpty);
-        for invalid in ["!", "!   ", "   !  "] {
-            assert_eq!(
-                evaluate_draft_submit(invalid),
-                DraftSubmitGate::Reject("Enter a command after !".into())
-            );
-        }
-        assert_eq!(evaluate_draft_submit("!pwd"), DraftSubmitGate::Proceed);
-        assert_eq!(evaluate_draft_submit(":force"), DraftSubmitGate::Proceed);
-    }
-
-    #[test]
-    fn rebinding_known_project_preserves_streams_and_counts() {
-        use crate::cli_bridge::{ProjectCountsDto, WorkstreamDto};
-
-        let existing = ProjectRecordDto {
-            project_key: "proj-1".into(),
-            canonical_root_path: PathBuf::from("/tmp/proj-1"),
-            grant_ref: Some("grant-a".into()),
-            counts: ProjectCountsDto {
-                running: 0,
-                idle: 1,
-                paused_error: 0,
-                archived: 0,
-            },
-            active_non_archived: 1,
-            unread_inbox_count: 3,
-            streams: vec![WorkstreamDto {
-                name: "feat-x".into(),
-                scope: "Build feature X".into(),
-                persistence: "persistent".into(),
-                state: "idle".into(),
-                write_mode: "worktree".into(),
-                worktree_ref: None,
-                cron_binding: None,
-                updated_at: String::new(),
-            }],
-        };
-        let mut list = vec![existing];
-        let rebound = ProjectRecordDto {
-            project_key: "proj-1".into(),
-            canonical_root_path: PathBuf::from("/tmp/proj-1"),
-            grant_ref: None,
-            counts: ProjectCountsDto::default(),
-            active_non_archived: 0,
-            unread_inbox_count: 0,
-            streams: Vec::new(),
-        };
-
-        upsert_bound_project_in(&mut list, rebound);
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].streams.len(), 1);
-        assert_eq!(list[0].unread_inbox_count, 3);
-        assert_eq!(list[0].active_non_archived, 1);
-        assert_eq!(list[0].grant_ref.as_deref(), Some("grant-a"));
-    }
-}
+mod tests;

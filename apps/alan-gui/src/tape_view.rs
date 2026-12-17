@@ -188,18 +188,20 @@ pub fn render(store: Store) -> View {
     }
     let rollback_confirm_id = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let _rollback_guard = stored(CancelRollbackOnDispose(store, rollback_confirm_id.clone()));
-    let current_scope = move || {
+    let current_scope = computed(move || {
         store
-            .focused()
-            .filter(|i| i.snap_current() && i.link == crate::state::Link::Live)
-            .map(|i| (i.key().to_owned(), i.agent_path(), i.snap.tape_hash))
-    };
+            .with_focused(|i| {
+                (i.snap_current() && i.link == crate::state::Link::Live)
+                    .then(|| (i.key().to_owned(), i.agent_path(), i.snap.tape_hash))
+            })
+            .flatten()
+    });
     // Indexes and turn counts are only meaningful within one observed Tape.
     let previous = signal(None);
     {
         let id_scope = rollback_confirm_id.clone();
         effect(move || {
-            let scope = current_scope();
+            let scope = current_scope.get();
             if previous.get_untracked() != scope {
                 previous.set(scope);
                 selected_checkpoint.set(None);
@@ -211,29 +213,30 @@ pub fn render(store: Store) -> View {
         });
     }
 
-    let all_frames = move || {
+    let all_frames = computed(move || {
         store
-            .focused()
-            .map(|i| i.snap.tape_frames)
+            .with_focused(|i| i.snap.tape_frames.clone())
             .unwrap_or_default()
-    };
+    });
 
-    let frames = move || {
-        let all = all_frames();
-        match store.tape_filter.get() {
-            TapeFilter::All => all,
+    let frames = computed(move || {
+        let filter = store.tape_filter.get();
+        all_frames.with(|all| match filter {
+            TapeFilter::All => all.clone(),
             TapeFilter::Tools => all
-                .into_iter()
+                .iter()
                 .filter(|f| f.kind == TapeKind::Tool)
+                .cloned()
                 .collect(),
             TapeFilter::Checkpoints => all
-                .into_iter()
+                .iter()
                 .filter(|f| f.kind == TapeKind::Checkpoint)
+                .cloned()
                 .collect(),
-        }
-    };
+        })
+    });
 
-    let can_undo = move || has_undoable_turn(&all_frames());
+    let can_undo = computed(move || all_frames.with(|all| has_undoable_turn(all)));
 
     let mut filter_bar = segmented_bar()
         .child(if let Some(p) = &filter_parts {
@@ -288,14 +291,14 @@ pub fn render(store: Store) -> View {
         .child(section("Execution Tape"))
         .child(filter_bar)
         .child(view().flex_1())
-        .child(when(can_undo, {
+        .child(when(move || can_undo.get(), {
             let id_undo = rollback_confirm_id.clone();
             move || {
                 let rb = rollback_parts.clone();
                 let id_undo = id_undo.clone();
                 button_sized("Rewind last turn", Tone::Plain, BtnSize::Sm, move || {
                     selected_checkpoint.set(None);
-                    let Some(expected) = untracked(current_scope) else {
+                    let Some(expected) = untracked(move || current_scope.get()) else {
                         store.toast.set(Some((
                             "Waiting for a live Tape snapshot before rollback.".into(),
                             false,
@@ -370,7 +373,7 @@ pub fn render(store: Store) -> View {
                                 BtnSize::Sm,
                                 move || {
                                     selected_checkpoint.set(None);
-                                    let Some(expected) = untracked(current_scope) else {
+                                    let Some(expected) = untracked(move || current_scope.get()) else {
                                         store.toast.set(Some((
                                             "Waiting for a live Tape snapshot before rollback."
                                                 .into(),
@@ -414,27 +417,31 @@ pub fn render(store: Store) -> View {
         }
     });
 
-    let scope_key = move || store.focused().map(|i| tape_scope(&i)).unwrap_or_default();
+    let scope_key = computed(move || store.with_focused(tape_scope).unwrap_or_default());
 
-    let scoped_frames = move || {
-        let prefix = scope_key();
-        let all = all_frames();
-        frames()
-            .into_iter()
-            .map(|f| {
-                let cp_turns = checkpoint_rollback_turns(&all, &f);
-                (prefix.clone(), cp_turns, f)
+    let scoped_frames = computed(move || {
+        let prefix = scope_key.get();
+        all_frames.with(|all| {
+            frames.with(|vis| {
+                vis.iter()
+                    .map(|f| {
+                        let cp_turns = checkpoint_rollback_turns(all, f);
+                        (prefix.clone(), cp_turns, f.clone())
+                    })
+                    .collect::<Vec<_>>()
             })
-            .collect::<Vec<_>>()
-    };
+        })
+    });
 
     let body_col = column()
         .gap(px(10.0))
         .py(px(16.0))
         .child(controls)
         .child(path(move || {
-            if let Some(i) = store.focused() {
-                format!("{} · {}/machine/tape", i.label(), i.agent_path())
+            if let Some(p) =
+                store.with_focused(|i| format!("{} · {}/machine/tape", i.label(), i.agent_path()))
+            {
+                p
             } else if let Some(p) = store.focused_project() {
                 format!("{} · /agent/root/machine/tape (idle)", p.display_name())
             } else {
@@ -444,10 +451,10 @@ pub fn render(store: Store) -> View {
         .child(preview_banner)
         .child(divider_h())
         .child(when(
-            move || frames().is_empty(),
+            move || frames.with(Vec::is_empty),
             move || {
                 view().py(px(24.0)).child(small(move || {
-                    if store.focused().is_none() {
+                    if !store.has_focused() {
                         "Host is idle — send a prompt in Chat to start recording Tape frames."
                     } else {
                         "No matching tape frames recorded yet."
@@ -456,7 +463,7 @@ pub fn render(store: Store) -> View {
             },
         ))
         .child(column().gap(px(0.0)).child(each(
-            scoped_frames,
+            move || scoped_frames.get(),
             |(prefix, cp_turns, f): &(String, Option<usize>, TapeFrame)| {
                 (prefix.clone(), f.index, *cp_turns, content_hash(f))
             },
