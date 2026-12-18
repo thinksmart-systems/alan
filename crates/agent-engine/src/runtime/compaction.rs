@@ -28,8 +28,9 @@ pub(crate) use self::context::{
     DEGRADED_COMPACTION_SUMMARY_MAX_CHARS, sanitize_tool_text_for_compaction,
 };
 use self::context::{
-    CompactionErrorClass, CompactionUsageSummary, classify_compaction_error,
-    split_interaction_boundary,
+    CompactionErrorClass, CompactionEvidencePointer, CompactionUsageSummary,
+    append_evidence_index_if_missing, classify_compaction_error,
+    collect_compaction_evidence_pointers, split_interaction_boundary,
 };
 pub(crate) use self::context::{
     build_degraded_compaction_summary, build_tool_free_llm_messages,
@@ -252,6 +253,7 @@ fn generate_compaction_summary_transactional<'a>(
 struct CompactionFailureContext<'a> {
     request: &'a CompactionRequest,
     sanitized_to_summarize: &'a [crate::tape::Message],
+    evidence_pointers: &'a [CompactionEvidencePointer],
     keep_last: usize,
     input_prompt_tokens: usize,
     pressure_level: Option<CompactionPressureLevel>,
@@ -505,6 +507,7 @@ where
     let CompactionFailureContext {
         request,
         sanitized_to_summarize,
+        evidence_pointers,
         keep_last,
         input_prompt_tokens,
         pressure_level,
@@ -520,6 +523,7 @@ where
         && let Some(summary) =
             build_degraded_compaction_summary(sanitized_to_summarize, machine.tape_summary())
     {
+        let summary = append_evidence_index_if_missing(summary, evidence_pointers);
         let attempt_id = uuid::Uuid::new_v4().to_string();
         let failure_streak = machine.note_compaction_failure();
         let warning_message = compaction_warning_message(
@@ -714,6 +718,7 @@ where
     }
 
     let compaction_count = runtime.machine.compaction_count();
+    let evidence_pointers = collect_compaction_evidence_pointers(&to_summarize);
     let sanitized_to_summarize = sanitize_messages_for_compaction(&to_summarize);
     let memory_flush_attempt_id = maybe_flush_memory_before_compaction(
         &mut runtime,
@@ -804,6 +809,7 @@ where
                 CompactionFailureContext {
                     request,
                     sanitized_to_summarize: &sanitized_to_summarize,
+                    evidence_pointers: &evidence_pointers,
                     keep_last,
                     input_prompt_tokens: estimated_prompt_tokens,
                     pressure_level: compaction_pressure_level,
@@ -818,6 +824,7 @@ where
         }
     };
 
+    let summary = append_evidence_index_if_missing(summary, &evidence_pointers);
     let input_prompt_tokens = estimated_prompt_tokens;
     let success_result = compaction_success_result(retry_count);
     let reference_context_revision = runtime.machine.context_revision();

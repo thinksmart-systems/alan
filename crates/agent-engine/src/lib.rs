@@ -72,6 +72,10 @@ pub use request_controls::{
     RequestControlSource, ResolvedRequestControls, provider_capabilities_for_config,
     resolve_request_controls, resolve_runtime_request_controls, resolve_turn_request_controls,
 };
+pub use rollout::decision_point_eval::{
+    CompactionRetentionReport, DecisionPoint, DecisionPointKind, evaluate_compaction_retention,
+    extract_decision_points,
+};
 pub use rollout::{
     AgentMachineMeta, CheckpointRecord, EffectRecord, EffectStatus, EventRecord, MessageRecord,
     RolloutItem, RolloutMessageRole, RolloutRecorder, ToolCallRecord, process_storage_key,

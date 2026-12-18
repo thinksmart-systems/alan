@@ -559,3 +559,77 @@ async fn context_window_exceeded_rolls_summary_across_interaction_chunks_preserv
         Some("Final rolling summary: investigate-only constraint + check compaction path.")
     );
 }
+
+#[tokio::test]
+async fn compaction_appends_missing_namespace_evidence_index_deterministically() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![Ok(
+        "## Current Goal\nInvestigate compile failure.\n## User Constraints & Corrections\n- Do not modify production code."
+            .to_string(),
+    )])));
+    let mut state = namespace_state_with_provider(SequencedOutcomeProvider {
+        requests: Arc::clone(&requests),
+        outcomes,
+    });
+    state.core_config.memory.enabled = false;
+    state.runtime_config.compaction_keep_last = 2;
+
+    let evidence_payload = crate::evidence::project_evidence_payload(
+        &serde_json::json!({
+            "success": false,
+            "exit_code": 1,
+            "stderr": "error[E0308]: mismatched types"
+        }),
+        Some(crate::evidence::NamespaceEvidenceReference {
+            path: "/agent/root/actions/act-99/output.txt".to_string(),
+            offset: Some(0),
+            length: Some(4096),
+        }),
+        Vec::new(),
+        None,
+    );
+
+    state
+        .machine
+        .add_user_message("Investigate compile failure. Do not modify production code.");
+    state
+        .machine
+        .push_tape_message(Message::assistant_with_tools(
+            "Running cargo check.",
+            vec![crate::tape::ToolRequest {
+                id: "call_check".to_string(),
+                name: "bash".to_string(),
+                arguments: serde_json::json!({"command": "cargo check"}),
+            }],
+        ));
+    state.machine.push_tape_message(Message::Tool {
+        responses: vec![crate::tape::ToolResponse {
+            id: "call_check".to_string(),
+            content: vec![crate::tape::ContentPart::Structured {
+                data: evidence_payload,
+            }],
+        }],
+    });
+    state.machine.add_user_message("Latest follow-up.");
+    state
+        .machine
+        .add_assistant_message("Checking latest follow-up.", None);
+
+    let mut emit = |_event: Event| async {};
+    let runtime = crate::runtime::transition::compaction_runtime(&mut state);
+    let outcome = maybe_compact_context_with_cancel(
+        runtime,
+        &mut emit,
+        &CompactionRequest::manual(None),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(outcome, CompactionOutcome::Applied(_)));
+    let summary = state.machine.tape_summary().expect("compacted summary");
+    assert!(summary.contains("Do not modify production code."));
+    assert!(summary.contains(super::context::COMPACTION_EVIDENCE_INDEX_HEADER));
+    assert!(summary.contains("/agent/root/actions/act-99/output.txt"));
+    assert!(summary.contains("exit_code=1"));
+}
