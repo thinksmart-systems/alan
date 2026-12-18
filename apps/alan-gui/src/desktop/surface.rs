@@ -1,5 +1,6 @@
 use super::{Target, instance, layout::Id, namespace};
 use crate::{
+    agent_bridge::ids,
     canvas,
     components::*,
     model::Role,
@@ -9,6 +10,7 @@ use nsh_core::{
     element::{PanEvent, ScrollEvent, desktop::title_bar},
     prelude::*,
 };
+use nsh_ui_sdk::AgentViewExt;
 
 pub(super) fn tag_color(active: bool) -> Hsla {
     match (is_dark(), active) {
@@ -299,6 +301,10 @@ fn tag(store: Store, id: Id) -> View {
             }));
         }
     } else if is_agent_like {
+        let mut stage_tabs = row()
+            .h_full()
+            .gap(px(0.))
+            .agent_presence_target(ids::STAGE_TAB);
         for (label, tab) in [
             ("Chat", StageTab::Conversation),
             ("Tape", StageTab::Tape),
@@ -311,7 +317,7 @@ fn tag(store: Store, id: Id) -> View {
                     tab == StageTab::Conversation
                 }
             };
-            bar = bar.child(
+            stage_tabs = stage_tabs.child(
                 column()
                     .h_full()
                     .px(px(6.))
@@ -345,6 +351,7 @@ fn tag(store: Store, id: Id) -> View {
                     ),
             );
         }
+        bar = bar.child(stage_tabs);
     }
     let leading = bar;
     let mut bar = group(1).pl(px(12.)).pr(px(9.));
@@ -358,6 +365,7 @@ fn tag(store: Store, id: Id) -> View {
                     store.activate(id);
                     store.toggle_drawer()
                 })
+                .agent_presence_target(ids::INSPECTOR_OPEN)
                 .child(glyph("M2 4h20v16H2zM14 4v16")),
         );
     }
@@ -794,6 +802,7 @@ pub(crate) fn render(store: Store) -> View {
                 .hover(|s| s.bg(ink::accent_wash()))
                 .tooltip(hint("Quick Open   ⌘K"))
                 .on_press(move || store.quick(""))
+                .agent_presence_target(ids::PALETTE_OPEN)
                 .child(glyph(
                     "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l6 6",
                 )),

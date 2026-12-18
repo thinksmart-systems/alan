@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use nsh_core::prelude::*;
-use nsh_ui_sdk::{AgentChoice, SelectParts, use_part};
+use nsh_ui_sdk::{AgentChoice, AgentViewExt, SelectParts, use_part};
 
 use crate::agent_bridge::ids;
 use crate::components::*;
@@ -54,7 +54,7 @@ pub fn render(store: Store) -> View {
         if let Some(p) = &theme_parts {
             bar = p.bind_group(bar);
         }
-        bar
+        bar.agent_presence_target(ids::SETTINGS_THEME)
     };
 
     let appearance_group = column()

@@ -514,7 +514,7 @@ pub(crate) fn yield_bar(store: Store) -> View {
                              tone: Tone,
                              fallback: fn(Store)| {
                 if let Some(p) = parts {
-                    p.bind_trigger(button_sized_view(label, tone, BtnSize::Xs))
+                    p.bind_trigger_with_presence(button_sized_view(label, tone, BtnSize::Xs))
                 } else {
                     button_sized(label, tone, BtnSize::Xs, move || fallback(store))
                 }
