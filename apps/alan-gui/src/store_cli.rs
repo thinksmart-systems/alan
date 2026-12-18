@@ -632,7 +632,7 @@ impl Store {
         self.memory_show.set(None);
         self.memory_show_revisions.set(0);
         self.settings_tab.set(SettingsTab::Memory);
-        self.settings_open.set(true);
+        self.open_tile(crate::desktop::Target::Settings, false);
         self.refresh_memory(domain, String::new());
     }
 }
