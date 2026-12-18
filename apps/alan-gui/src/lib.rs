@@ -51,7 +51,11 @@ use host_runner::{LaunchMode, Posture};
 use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::{MenuItem, on_quit_request, set_application_menu, window};
 use nsh_core::prelude::*;
-use nsh_ui_sdk::{AgentChoice, DialogParts, use_part};
+use nsh_ui_sdk::nsh_ui_agent::AgentPresencePhase;
+use nsh_ui_sdk::{
+    AgentChoice, AgentCursorShape, AgentCursorState, AgentCursorStyle, AgentPresenceOverlay,
+    DialogParts, format_cursor_caption, use_agent_presence, use_part,
+};
 use state::{Store, ThemeMode};
 
 /// Bundle identifier shared by the desktop launchers.
@@ -222,6 +226,7 @@ pub fn App() -> impl IntoElement {
     });
     shortcuts(store);
     let _agent_registry = agent_bridge::install_agent_bridge(store);
+    let _presence = use_agent_presence();
     control_ipc::start_control_servers(store);
     // A previous timer must never clear a more recent, different receipt.
     effect(move || {
@@ -333,6 +338,7 @@ fn mount_picker_overlay(store: Store) -> View {
 }
 
 fn workbench_root(store: Store) -> View {
+    let presence = use_agent_presence();
     let workspace = move || {
         row()
             .gap(px(0.))
@@ -363,6 +369,7 @@ fn workbench_root(store: Store) -> View {
     };
 
     column()
+        .relative()
         .gap(px(0.))
         .flex_1()
         .bg(ink::window)
@@ -429,6 +436,148 @@ fn workbench_root(store: Store) -> View {
                     shutdown_status,
                 )),
         )
+        .child(
+            AgentPresenceOverlay::new(presence)
+                .style(
+                    AgentCursorStyle::default()
+                        .accent_hex(0x002fa7)
+                        .border_width(1.0)
+                        .corner_radius(R_MD)
+                        .highlight_padding(2.0)
+                        .shape(AgentCursorShape::Arrow),
+                )
+                .render_cursor(move |cursor| {
+                    render_agent_cursor(cursor, store.window_width.get_untracked())
+                }),
+        )
+}
+
+fn render_agent_cursor(cursor: &AgentCursorState, window_width: f32) -> View {
+    let accent = cursor
+        .actor
+        .color_hint
+        .as_deref()
+        .and_then(|hint| {
+            let trimmed = hint.trim();
+            let raw = trimmed
+                .strip_prefix('#')
+                .or_else(|| trimmed.strip_prefix("0x"))
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            (raw.len() == 6 && raw.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u32::from_str_radix(raw, 16).ok())
+                .flatten()
+        })
+        .map(hex)
+        .unwrap_or_else(|| {
+            if cursor.actor.id == "agent" {
+                ink::accent()
+            } else {
+                avatar::seed_color(&cursor.actor.id)
+            }
+        });
+    let opacity = match cursor.phase {
+        AgentPresencePhase::Acting => 1.0,
+        AgentPresencePhase::Hovering => 0.9,
+        AgentPresencePhase::Settled => 0.72,
+        AgentPresencePhase::Idle => 0.0,
+    };
+    let arrow = canvas(move || {
+        Painter::new()
+            .fill_color(accent)
+            .stroke_color(ink::card())
+            .line_width(1.1)
+            .fill_svg("M1 1 L1 12.5 L4.2 9.4 L6.5 13.5 L8.1 12.6 L5.8 8.6 L10.2 8.6 Z")
+            .stroke_svg("M1 1 L1 12.5 L4.2 9.4 L6.5 13.5 L8.1 12.6 L5.8 8.6 L10.2 8.6 Z")
+    })
+    .w(px(12.0))
+    .h(px(14.0))
+    .pointer_events(PointerEvents::None)
+    .focusable(false);
+    let caption = format_cursor_caption(cursor);
+
+    if let Some(bounds) = cursor.bounds {
+        let pad = 2.0;
+        view()
+            .absolute()
+            .inset_0()
+            .pointer_events(PointerEvents::None)
+            .focusable(false)
+            .child(
+                view()
+                    .absolute()
+                    .left(px((bounds.x - pad).max(0.0)))
+                    .top(px((bounds.y - pad).max(0.0)))
+                    .w(px((bounds.width + pad * 2.0).max(1.0)))
+                    .h(px((bounds.height + pad * 2.0).max(1.0)))
+                    .border_1()
+                    .border_color(accent)
+                    .bg(accent.opacity(0.08))
+                    .rounded(px(R_MD))
+                    .opacity(opacity)
+                    .transition_all()
+                    .pointer_events(PointerEvents::None)
+                    .focusable(false),
+            )
+            .child({
+                let near_right_edge =
+                    window_width > 0.0 && bounds.x + bounds.width + 240.0 > window_width;
+                let pill = view()
+                    .bg(accent)
+                    .rounded(px(R_MD))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .pointer_events(PointerEvents::None)
+                    .focusable(false)
+                    .child(
+                        text(caption)
+                            .text_size(px(ts::CAPTION))
+                            .text_color(hex(0xffffff))
+                            .pointer_events(PointerEvents::None),
+                    );
+                let badge = row()
+                    .absolute()
+                    .gap(px(4.0))
+                    .opacity(opacity)
+                    .transition_all()
+                    .pointer_events(PointerEvents::None)
+                    .focusable(false);
+                if near_right_edge {
+                    badge
+                        .right(px((window_width - (bounds.x + bounds.width)).max(12.0)))
+                        .top(px(bounds.y + bounds.height + 4.0))
+                        .child(pill)
+                        .child(arrow)
+                } else {
+                    badge
+                        .left(px((bounds.x + bounds.width - 2.0).max(0.0)))
+                        .top(px((bounds.y + bounds.height - 2.0).max(0.0)))
+                        .child(arrow)
+                        .child(pill)
+                }
+            })
+    } else {
+        row()
+            .absolute()
+            .right(px(14.0))
+            .bottom(px(54.0))
+            .gap(px(6.0))
+            .bg(accent)
+            .rounded(px(R_MD))
+            .px(px(8.0))
+            .py(px(4.0))
+            .opacity(opacity)
+            .transition_all()
+            .pointer_events(PointerEvents::None)
+            .focusable(false)
+            .child(arrow)
+            .child(
+                text(caption)
+                    .text_size(px(ts::CAPTION))
+                    .text_color(hex(0xffffff))
+                    .pointer_events(PointerEvents::None),
+            )
+    }
 }
 
 fn setup_menu(store: Store) {

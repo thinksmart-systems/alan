@@ -745,3 +745,87 @@ fn file_notice_hints_are_typed_visible_and_edge_triggered() {
     });
     harness.with_agent(move |_| assert!(store.viewport_notice.get().is_none()));
 }
+
+#[test]
+fn agent_presence_tracks_ipc_act_events_and_redacts_secret_inputs() {
+    use nsh_ui_sdk::nsh_ui_agent::{AgentActor, AgentPresencePhase, with_agent_actor};
+    use nsh_ui_sdk::{format_cursor_caption, use_agent_presence};
+
+    let (mut harness, (store, presence, secret_value)) = AgentCoreHarness::mount_with(move || {
+        let store = Store::new();
+        install_agent_bridge(store);
+        let presence = use_agent_presence();
+        let secret_value = signal(String::new());
+        let _ = use_input_parts(
+            InputPartsConfig::new(
+                "alan.test.secret_token",
+                "API Token",
+                move || secret_value.get(),
+                move |v| {
+                    secret_value.set(v.to_string());
+                    Ok(())
+                },
+            )
+            .secret(true),
+        );
+        (view(), (store, presence, secret_value))
+    });
+
+    harness.with_agent(move |registry| {
+        assert!(presence.active_cursors().is_empty());
+
+        // 1. IPC `act` through Channel A updates presence with action + non-secret detail.
+        let req = IpcRequest::new(
+            "presence-1",
+            "act",
+            json!({
+                "steps": [{
+                    "ref": ids::STAGE_TAB,
+                    "action": "setValue",
+                    "args": ["tape"],
+                }]
+            }),
+        );
+        let resp = dispatch_external_ipc_request(registry, &req);
+        assert!(resp.ok, "IPC act should succeed: {resp:?}");
+        assert_eq!(store.stage_tab.get_untracked(), StageTab::Tape);
+
+        let cursors = presence.active_cursors();
+        assert_eq!(cursors.len(), 1);
+        assert_eq!(cursors[0].actor.id, "agent");
+        assert_eq!(cursors[0].action, "setValue");
+        assert_eq!(cursors[0].detail.as_deref(), Some("tape"));
+        assert_eq!(cursors[0].phase, AgentPresencePhase::Settled);
+
+        // 2. Named worker actor acting on a `secret` input must redact its value from presence.
+        let secret_step = AgentStep {
+            r#ref: "alan.test.secret_token".to_string(),
+            action: "setValue".to_string(),
+            args: vec![json!("sk-live-super-secret-value")],
+            row: None,
+            confirm_token: None,
+            approval_id: None,
+        };
+        let worker = AgentActor::new("worker/docs-audit", "Docs Audit");
+        let outcomes = with_agent_actor(worker, || registry.act(&[secret_step], None));
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            outcomes[0].ok,
+            "secret input act should succeed: {outcomes:?}"
+        );
+        assert_eq!(secret_value.get_untracked(), "sk-live-super-secret-value");
+
+        let worker_cursor = presence.cursor_for("worker/docs-audit");
+        assert!(worker_cursor.is_some(), "worker actor should be tracked");
+        if let Some(cursor) = worker_cursor {
+            assert_eq!(cursor.action, "setValue");
+            assert_eq!(cursor.detail, None, "secret input value must be redacted");
+            let caption = format_cursor_caption(&cursor);
+            assert!(
+                !caption.contains("sk-live-super-secret-value"),
+                "caption must never echo secret text: {caption}"
+            );
+            assert!(caption.contains("Docs Audit"));
+        }
+    });
+}

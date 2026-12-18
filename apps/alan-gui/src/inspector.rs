@@ -151,7 +151,7 @@ pub fn render(store: Store) -> View {
         .child(tab("Context", DrawerTab::Mnt))
         .child(tab("Usage", DrawerTab::Usage));
     if let Some(tabs) = &tab_parts {
-        tabs_bar = tabs.bind_list(tabs_bar);
+        tabs_bar = tabs.bind_list_with_presence(tabs_bar);
     }
 
     let header = row()
@@ -245,7 +245,11 @@ fn mnt_tab(store: Store) -> View {
                     .gap(px(6.0))
                     .child(
                         if let Some(parts) = use_part::<ButtonParts>(ids::INSPECTOR_FINDER_MOUNT) {
-                            parts.bind_trigger(button_sized_view(label, Tone::Plain, BtnSize::Xs))
+                            parts.bind_trigger_with_presence(button_sized_view(
+                                label,
+                                Tone::Plain,
+                                BtnSize::Xs,
+                            ))
                         } else {
                             button_sized(label, Tone::Plain, BtnSize::Xs, move || {
                                 if let Some(key) = store.focus.get_untracked() {

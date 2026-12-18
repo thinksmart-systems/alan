@@ -334,7 +334,7 @@ pub(crate) fn render(store: Store) -> View {
     }
 
     let create_btn = if let Some(btn) = &ws_create_parts {
-        btn.bind_trigger(button_sized_view("Create", Tone::Primary, BtnSize::Xs))
+        btn.bind_trigger_with_presence(button_sized_view("Create", Tone::Primary, BtnSize::Xs))
     } else {
         button_sized("Create", Tone::Primary, BtnSize::Xs, submit_ws)
     };

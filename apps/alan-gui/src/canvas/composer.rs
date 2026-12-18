@@ -635,7 +635,7 @@ pub(super) fn composer(store: Store) -> View {
         move |(is_running, has_text): (bool, bool)| {
             let bound = |parts: &Option<ButtonParts>, control: View, fallback: fn(Store)| {
                 if let Some(p) = parts {
-                    p.bind_trigger(control)
+                    p.bind_trigger_with_presence(control)
                 } else {
                     control.on_press(move || fallback(store))
                 }

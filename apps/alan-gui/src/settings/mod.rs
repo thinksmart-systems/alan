@@ -332,7 +332,7 @@ pub fn render_rail(store: Store) -> View {
             SettingsTab::Memory,
         ));
     if let Some(tabs) = &tab_parts {
-        nav_groups = tabs.bind_list(nav_groups);
+        nav_groups = tabs.bind_list_with_presence(nav_groups);
     }
 
     column()
