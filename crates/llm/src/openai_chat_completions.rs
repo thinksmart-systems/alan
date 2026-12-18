@@ -69,6 +69,10 @@ pub struct OpenAiChatCompletionsClient {
     api_flavor: OpenAiChatCompletionsApiFlavor,
     /// Stable per-client headers sent on every request.
     extra_headers: Vec<(String, String)>,
+    /// Optional header name carrying the per-conversation session ID.
+    session_id_header: Option<String>,
+    /// Stable fallback session ID minted once per client.
+    client_session_id: String,
     /// Canonical effort name → wire `reasoning_effort` (`None` omits the field).
     reasoning_effort_map: Option<std::sync::Arc<ReasoningEffortMap>>,
     /// Opt-in uncalibrated structured-generation decision fallback.
@@ -115,6 +119,8 @@ impl OpenAiChatCompletionsClient {
             model: model.to_string(),
             api_flavor,
             extra_headers: Vec::new(),
+            session_id_header: None,
+            client_session_id: crate::session_affinity::new_session_id(),
             reasoning_effort_map: None,
             decision_fallback: false,
         }
@@ -128,6 +134,13 @@ impl OpenAiChatCompletionsClient {
     /// [`CalibrationKind::Uncalibrated`] (never [`CalibrationKind::Calibrated`]).
     pub fn with_decision_fallback(mut self, enabled: bool) -> Self {
         self.decision_fallback = enabled;
+        self
+    }
+
+    /// Attach a per-conversation session ID header on generation requests.
+    pub fn with_session_id_header(mut self, header_name: impl Into<String>) -> Self {
+        let header_name = header_name.into();
+        self.session_id_header = (!header_name.trim().is_empty()).then_some(header_name);
         self
     }
 
@@ -249,6 +262,8 @@ impl OpenAiChatCompletionsClient {
             model: self.model.clone(),
             api_flavor: self.api_flavor,
             extra_headers: self.extra_headers.clone(),
+            session_id_header: self.session_id_header.clone(),
+            client_session_id: self.client_session_id.clone(),
             reasoning_effort_map: self.reasoning_effort_map.clone(),
             decision_fallback: self.decision_fallback,
         }
@@ -258,7 +273,16 @@ impl OpenAiChatCompletionsClient {
     #[instrument(skip(self, request))]
     pub async fn openai_chat_completions(
         &self,
+        request: OpenAiChatCompletionsRequest,
+    ) -> Result<OpenAiChatCompletionsResponse> {
+        self.openai_chat_completions_with_session(request, None)
+            .await
+    }
+
+    async fn openai_chat_completions_with_session(
+        &self,
         mut request: OpenAiChatCompletionsRequest,
+        session_key: Option<&str>,
     ) -> Result<OpenAiChatCompletionsResponse> {
         let url = format!("{}/chat/completions", self.base_url);
 
@@ -269,9 +293,9 @@ impl OpenAiChatCompletionsClient {
 
         debug!(url = %url, model = %request.model, "Sending chat completion request");
 
+        let req = self.authorize(self.client.post(&url)).await?;
         let response = self
-            .authorize(self.client.post(&url))
-            .await?
+            .apply_session_id_header(req, session_key)
             .json(&request)
             .send()
             .await
@@ -947,6 +971,7 @@ impl OpenAiChatCompletionsClient {
         &mut self,
         request: GenerationRequest,
     ) -> anyhow::Result<GenerationResponse> {
+        let session_key = request.session_key.clone();
         let mut chat_request = build_chat_completions_request_for_model(
             self.model.clone(),
             self.instruction_role_name(),
@@ -955,7 +980,9 @@ impl OpenAiChatCompletionsClient {
         )?;
         self.apply_reasoning_effort_map(&mut chat_request);
 
-        let response = self.openai_chat_completions(chat_request).await?;
+        let response = self
+            .openai_chat_completions_with_session(chat_request, session_key.as_deref())
+            .await?;
         convert_openai_chat_completions_response(response)
     }
 }

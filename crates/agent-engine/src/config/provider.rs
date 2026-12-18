@@ -416,11 +416,18 @@ impl Config {
                             "OpenAI Chat Completions API-compatible provider requires openai_chat_completions_compatible_api_key"
                         )
                     })?;
-                Ok(ProviderConfig::openai_chat_completions_compatible(
+                let mut config = ProviderConfig::openai_chat_completions_compatible(
                     api_key,
                     &self.openai_chat_completions_compatible_model,
                 )
-                .with_base_url(&self.openai_chat_completions_compatible_base_url))
+                .with_base_url(&self.openai_chat_completions_compatible_base_url);
+                if let Some(header) = self
+                    .llm_provider_preset
+                    .and_then(alan_llm::routing::ProviderPreset::session_id_header)
+                {
+                    config = config.with_session_id_header(header);
+                }
+                Ok(config)
             }
             LlmProvider::OpenRouter => {
                 let api_key = self.openrouter_api_key.as_ref().ok_or_else(|| {
@@ -457,6 +464,12 @@ impl Config {
                 }
                 if let Some(user_agent) = &self.anthropic_messages_user_agent {
                     config = config.with_user_agent(user_agent);
+                }
+                if let Some(header) = self
+                    .llm_provider_preset
+                    .and_then(alan_llm::routing::ProviderPreset::session_id_header)
+                {
+                    config = config.with_session_id_header(header);
                 }
 
                 Ok(config)

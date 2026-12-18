@@ -29,6 +29,7 @@ struct Recorded {
     authorization: Arc<Mutex<Vec<Option<String>>>>,
     api_key: Arc<Mutex<Vec<Option<String>>>>,
     anthropic_version: Arc<Mutex<Vec<Option<String>>>>,
+    commandcode_session_id: Arc<Mutex<Vec<Option<String>>>>,
     bodies: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -47,6 +48,10 @@ impl Recorded {
             .lock()
             .unwrap()
             .push(header(headers, "anthropic-version"));
+        self.commandcode_session_id
+            .lock()
+            .unwrap()
+            .push(header(headers, "commandcode-session-id"));
         self.bodies.lock().unwrap().push(body);
     }
 
@@ -336,6 +341,10 @@ async fn opencode_zen_anthropic_driver_posts_zen_v1_messages() {
         recorded.api_key.lock().unwrap().as_slice(),
         [Some("zen-key".to_string())]
     );
+    assert_eq!(
+        recorded.commandcode_session_id.lock().unwrap().as_slice(),
+        [None]
+    );
     handle.abort();
 }
 
@@ -347,7 +356,7 @@ async fn commandcode_openai_driver_posts_provider_v1_chat_completions() {
         ProviderPreset::CommandCode,
         ProtocolDriver::OpenAiChat,
     );
-    let client = factory_client(
+    let mut client = factory_client(
         ProviderPreset::CommandCode,
         ProtocolDriver::OpenAiChat,
         "cc-key",
@@ -355,16 +364,53 @@ async fn commandcode_openai_driver_posts_provider_v1_chat_completions() {
         "cc-model",
     );
 
-    generate(client).await;
+    client
+        .generate(
+            GenerationRequest::new()
+                .with_user_message("turn 1")
+                .with_session_key("boot-1/agent/root"),
+        )
+        .await
+        .expect("first commandcode completion succeeds");
+    client
+        .generate(
+            GenerationRequest::new()
+                .with_user_message("turn 2")
+                .with_session_key("boot-1/agent/root"),
+        )
+        .await
+        .expect("second commandcode completion succeeds");
+    client
+        .generate(
+            GenerationRequest::new()
+                .with_user_message("other session")
+                .with_session_key("boot-1/agent/7"),
+        )
+        .await
+        .expect("other-session commandcode completion succeeds");
 
-    assert_eq!(recorded.only_path(), "/provider/v1/chat/completions");
+    let paths = recorded.paths.lock().unwrap().clone();
+    assert_eq!(paths, vec!["/provider/v1/chat/completions"; 3]);
     assert_eq!(
         recorded.authorization.lock().unwrap().as_slice(),
-        [Some("Bearer cc-key".to_string())]
+        [
+            Some("Bearer cc-key".to_string()),
+            Some("Bearer cc-key".to_string()),
+            Some("Bearer cc-key".to_string()),
+        ]
     );
-    let body = recorded.only_body();
-    assert_eq!(body["model"], "cc-model");
-    assert_eq!(body["stream"], false);
+    let session_ids = recorded.commandcode_session_id.lock().unwrap().clone();
+    let first = session_ids[0]
+        .as_deref()
+        .expect("CommandCode-Session-Id header must be present");
+    assert!(!first.is_empty() && first.len() <= 256 && first.is_ascii());
+    assert_eq!(session_ids[1].as_deref(), Some(first));
+    assert_ne!(session_ids[2].as_deref(), Some(first));
+    assert!(session_ids[2].as_deref().is_some_and(|id| !id.is_empty()));
+
+    let bodies = recorded.bodies.lock().unwrap().clone();
+    assert_eq!(bodies[0]["model"], "cc-model");
+    assert_eq!(bodies[0]["stream"], false);
     handle.abort();
 }
 
@@ -385,12 +431,43 @@ async fn commandcode_anthropic_driver_posts_provider_v1_messages() {
     );
 
     client
-        .generate(GenerationRequest::new().with_user_message("hi"))
+        .generate(
+            GenerationRequest::new()
+                .with_user_message("turn 1")
+                .with_session_key("boot-1/agent/root"),
+        )
         .await
-        .expect("mock anthropic completion succeeds");
+        .expect("first mock anthropic completion succeeds");
+    client
+        .generate(
+            GenerationRequest::new()
+                .with_user_message("turn 2")
+                .with_session_key("boot-1/agent/root"),
+        )
+        .await
+        .expect("second mock anthropic completion succeeds");
+    client
+        .generate(
+            GenerationRequest::new()
+                .with_user_message("other session")
+                .with_session_key("boot-1/agent/7"),
+        )
+        .await
+        .expect("other-session mock anthropic completion succeeds");
 
-    assert_eq!(recorded.only_path(), "/provider/v1/messages");
-    assert_eq!(recorded.only_body()["model"], "claude-sonnet-4-6");
+    let paths = recorded.paths.lock().unwrap().clone();
+    assert_eq!(paths, vec!["/provider/v1/messages"; 3]);
+    let session_ids = recorded.commandcode_session_id.lock().unwrap().clone();
+    let first = session_ids[0]
+        .as_deref()
+        .expect("CommandCode-Session-Id header must be present");
+    assert!(!first.is_empty() && first.len() <= 256 && first.is_ascii());
+    assert_eq!(session_ids[1].as_deref(), Some(first));
+    assert_ne!(session_ids[2].as_deref(), Some(first));
+    assert_eq!(
+        recorded.bodies.lock().unwrap()[0]["model"],
+        "claude-sonnet-4-6"
+    );
     handle.abort();
 }
 
@@ -416,6 +493,10 @@ async fn deepseek_openai_driver_posts_v1_chat_completions() {
     assert_eq!(
         recorded.authorization.lock().unwrap().as_slice(),
         [Some("Bearer ds-key".to_string())]
+    );
+    assert_eq!(
+        recorded.commandcode_session_id.lock().unwrap().as_slice(),
+        [None]
     );
     let body = recorded.only_body();
     assert_eq!(body["model"], "deepseek-chat");

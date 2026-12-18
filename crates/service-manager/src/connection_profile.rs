@@ -847,6 +847,10 @@ fn apply_resolved_profile_metadata_to_config(
 ) {
     config.reset_internal_provider_config();
     config.connection_profile = Some(resolved.profile_id.clone());
+    config.llm_provider_preset = resolved
+        .settings
+        .get("preset")
+        .and_then(|name| alan_llm::routing::ProviderPreset::from_name(name));
     match resolved.provider {
         LlmProvider::TypesafeEvaluation => {
             config.llm_provider = LlmProvider::TypesafeEvaluation;

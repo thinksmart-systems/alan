@@ -36,6 +36,8 @@ pub struct AnthropicMessagesClient {
     base_url: String,
     model: String,
     custom_headers: HeaderMap,
+    session_id_header: Option<HeaderName>,
+    client_session_id: String,
     decision_fallback: bool,
 }
 
@@ -52,6 +54,8 @@ impl AnthropicMessagesClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
             custom_headers: HeaderMap::new(),
+            session_id_header: None,
+            client_session_id: crate::session_affinity::new_session_id(),
             decision_fallback: false,
         }
     }
@@ -94,6 +98,27 @@ impl AnthropicMessagesClient {
             self.custom_headers.insert("User-Agent", val);
         }
         self
+    }
+
+    /// Attach a per-conversation session ID header on generation requests.
+    pub fn with_session_id_header(mut self, header_name: &str) -> Self {
+        let trimmed = header_name.trim();
+        self.session_id_header = if trimmed.is_empty() {
+            None
+        } else {
+            HeaderName::from_bytes(trimmed.as_bytes()).ok()
+        };
+        self
+    }
+
+    fn insert_session_id_header(&self, headers: &mut HeaderMap, session_key: Option<&str>) {
+        if let Some(name) = &self.session_id_header {
+            let sid =
+                crate::session_affinity::request_session_id(session_key, &self.client_session_id);
+            if let Ok(value) = HeaderValue::from_str(&sid) {
+                headers.insert(name.clone(), value);
+            }
+        }
     }
 
     pub async fn anthropic_messages(
@@ -268,7 +293,11 @@ impl AnthropicMessagesClient {
         };
         apply_prompt_cache(&mut request);
 
-        let response = self.anthropic_messages(request).await?;
+        let mut headers = HeaderMap::new();
+        self.insert_session_id_header(&mut headers, None);
+        let response = self
+            .anthropic_messages_with_headers(request, Some(&headers))
+            .await?;
         let text = response
             .content
             .into_iter()
@@ -293,7 +322,7 @@ impl AnthropicMessagesClient {
             temperature,
             max_tokens,
             reasoning,
-            session_key: _,
+            session_key,
             response_schema,
             mut extra_params,
         } = request;
@@ -301,7 +330,8 @@ impl AnthropicMessagesClient {
         let (messages, system_prompt) =
             convert_messages_for_anthropic_messages(request_messages, system_prompt)?;
         let tools = convert_tools_for_anthropic_messages(request_tools);
-        let request_headers = build_request_headers(&messages, &mut extra_params)?;
+        let mut request_headers = build_request_headers(&messages, &mut extra_params)?;
+        self.insert_session_id_header(&mut request_headers, session_key.as_deref());
         if !extra_params.is_empty() {
             debug!(
                 keys = ?extra_params.keys().collect::<Vec<_>>(),

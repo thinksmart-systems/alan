@@ -35,10 +35,12 @@ pub struct ProviderConfig {
     pub project_id: Option<String>, // For Google Gemini GenerateContent
     pub location: Option<String>,   // For Google Gemini GenerateContent
     pub custom_headers: Option<HashMap<String, String>>, // Custom HTTP headers
+    /// Optional request header name carrying the per-conversation session ID.
+    pub session_id_header: Option<String>,
     pub client_name: Option<String>, // Client name for usage tracking
-    pub user_agent: Option<String>, // User-Agent header
+    pub user_agent: Option<String>,  // User-Agent header
     pub http_referer: Option<String>, // OpenRouter HTTP-Referer metadata
-    pub x_title: Option<String>,    // OpenRouter X-Title metadata
+    pub x_title: Option<String>,     // OpenRouter X-Title metadata
     pub app_categories: Option<Vec<String>>, // OpenRouter app category metadata
     /// Opt-in generation-based uncalibrated decision fallback for generation-only
     /// providers. Defaults to `false`.
@@ -75,6 +77,7 @@ impl ProviderConfig {
             project_id: Some(project_id.into()),
             location: Some("global".to_string()),
             custom_headers: None,
+            session_id_header: None,
             client_name: None,
             user_agent: None,
             http_referer: None,
@@ -98,6 +101,7 @@ impl ProviderConfig {
             project_id: None,
             location: Some("global".to_string()),
             custom_headers: None,
+            session_id_header: None,
             client_name: None,
             user_agent: None,
             http_referer: None,
@@ -121,6 +125,7 @@ impl ProviderConfig {
             project_id: None,
             location: None,
             custom_headers: None,
+            session_id_header: None,
             client_name: None,
             user_agent: None,
             http_referer: None,
@@ -144,6 +149,7 @@ impl ProviderConfig {
             project_id: None,
             location: None,
             custom_headers: None,
+            session_id_header: None,
             client_name: None,
             user_agent: None,
             http_referer: None,
@@ -167,6 +173,7 @@ impl ProviderConfig {
             project_id: None,
             location: None,
             custom_headers: None,
+            session_id_header: None,
             client_name: None,
             user_agent: None,
             http_referer: None,
@@ -190,6 +197,7 @@ impl ProviderConfig {
             project_id: None,
             location: None,
             custom_headers: None,
+            session_id_header: None,
             client_name: None,
             user_agent: None,
             http_referer: None,
@@ -216,6 +224,7 @@ impl ProviderConfig {
             project_id: None,
             location: None,
             custom_headers: None,
+            session_id_header: None,
             client_name: None,
             user_agent: None,
             http_referer: None,
@@ -250,6 +259,7 @@ impl ProviderConfig {
             project_id: None,
             location: None,
             custom_headers: None,
+            session_id_header: None,
             client_name: None,
             user_agent: None,
             http_referer: None,
@@ -273,6 +283,7 @@ impl ProviderConfig {
             project_id: None,
             location: None,
             custom_headers: None,
+            session_id_header: None,
             client_name: None,
             user_agent: None,
             http_referer: None,
@@ -316,6 +327,13 @@ impl ProviderConfig {
     /// Set custom HTTP headers
     pub fn with_headers(mut self, headers: HashMap<String, String>) -> Self {
         self.custom_headers = Some(headers);
+        self
+    }
+
+    /// Set the request header name used to send per-conversation session IDs.
+    pub fn with_session_id_header(mut self, header_name: impl Into<String>) -> Self {
+        let header_name = header_name.into();
+        self.session_id_header = (!header_name.trim().is_empty()).then_some(header_name);
         self
     }
 
@@ -422,6 +440,7 @@ impl ProviderConfig {
             project_id: None,
             location: None,
             custom_headers: None,
+            session_id_header: preset.session_id_header().map(str::to_string),
             client_name: None,
             user_agent: None,
             http_referer: None,
@@ -520,6 +539,11 @@ impl LlmProvider for DecisionsOnly {
 }
 
 fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
+    let session_id_header = config.session_id_header.clone().or_else(|| {
+        config
+            .preset_driver
+            .and_then(|(preset, _)| preset.session_id_header().map(str::to_string))
+    });
     match config.provider_type {
         ProviderType::TypesafeEvaluation => {
             anyhow::ensure!(
@@ -689,7 +713,7 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
         ProviderType::OpenAiChatCompletionsCompatible => {
             #[cfg(feature = "provider-openai")]
             {
-                let client = match (config.api_key, config.credential_id) {
+                let mut client = match (config.api_key, config.credential_id) {
                     (Some(key), _) => OpenAiChatCompletionsClient::compatible_with_params(
                         &key,
                         config
@@ -720,6 +744,10 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                         "OpenAI Chat Completions API-compatible provider requires api_key or managed OpenCode credential_id"
                     ),
                 };
+
+                if let Some(header) = session_id_header {
+                    client = client.with_session_id_header(header);
+                }
 
                 Ok(Box::new(
                     client.with_decision_fallback(config.decision_fallback),
@@ -784,6 +812,9 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                 }
                 if let Some(user_agent) = config.user_agent {
                     client = client.with_user_agent(&user_agent);
+                }
+                if let Some(header) = session_id_header {
+                    client = client.with_session_id_header(&header);
                 }
                 if config.decision_fallback {
                     client = client.with_decision_fallback(true);
