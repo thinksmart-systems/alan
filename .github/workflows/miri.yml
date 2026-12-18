@@ -9,6 +9,7 @@ on:
     paths:
       - "crates/ap/**"
       - "crates/agent-protocol/**"
+      - "crates/kernel/**"
       - ".github/workflows/miri.yml"
 
 permissions:
@@ -24,7 +25,7 @@ env:
 
 jobs:
   miri:
-    name: Miri (alan-ap & alan-agent-protocol)
+    name: Miri (alan-ap, alan-agent-protocol, alan-kernel)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -48,3 +49,9 @@ jobs:
 
       - name: Run Miri on alan-agent-protocol unit tests
         run: cargo +nightly miri test --locked -p alan-agent-protocol --lib
+
+      - name: Run Miri on alan-kernel pure-Rust unit tests
+        run: |
+          cargo +nightly miri test --locked -p alan-kernel --lib process::tests
+          cargo +nightly miri test --locked -p alan-kernel --lib namespace::mutant_tests
+          cargo +nightly miri test --locked -p alan-kernel --lib lease::tests

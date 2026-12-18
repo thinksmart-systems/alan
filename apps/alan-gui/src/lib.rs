@@ -20,6 +20,7 @@ pub mod control_ipc;
 mod decision;
 mod desktop;
 pub mod discovery;
+pub mod frame_telemetry;
 pub mod host_runner;
 mod inspector;
 pub mod model;
@@ -272,7 +273,10 @@ pub fn App() -> impl IntoElement {
                     set_tokens(tokens);
                 }
             });
-            workbench_root(store)
+            let frame_start = frame_telemetry::begin_frame();
+            let root = workbench_root(store);
+            frame_telemetry::finish_frame(frame_start);
+            root
         })
 }
 
