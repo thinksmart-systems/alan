@@ -18,6 +18,6 @@
 
 ## 4. Verification and Delivery
 
-- [ ] 4.1 Write behavior-driven tests using `alan-llm --features mock` covering: tool-result ground-truth correction, `CONFLICT:` vs human decision preservation, `inbox/` drainage, prompt-injection containment, cancellation/budget-cap abort with unchanged watermark, morning brief timezone gating + silent no-op behavior, and `alan memory revert` rollback.
-- [ ] 4.2 Run `just openspec-check`, `just verify`, `just quality`, and `scripts/check-rust-architecture.sh` / `scripts/check-host-source-boundaries.sh`.
-- [ ] 4.3 Open Draft PR, reach green CI, pass `@codex review`, squash merge, sync delta specs into `openspec/specs/`, and archive to `openspec/changes/archive/YYYY-MM-DD-add-memory-dreaming/`.
+- [x] 4.1 Write behavior-driven tests using `alan-llm --features mock` covering: tool-result ground-truth correction, `CONFLICT:` vs human decision preservation, `inbox/` drainage, prompt-injection containment, cancellation/budget-cap abort with unchanged watermark, morning brief timezone gating + silent no-op behavior, and `alan memory revert` rollback.
+- [x] 4.2 Run `just openspec-check`, `just verify`, `just quality`, and `scripts/check-rust-architecture.sh` / `scripts/check-host-source-boundaries.sh`.
+- [x] 4.3 Open Draft PR, reach green CI, pass `@codex review`, squash merge, sync delta specs into `openspec/specs/`, and archive to `openspec/changes/archive/YYYY-MM-DD-add-memory-dreaming/`.
