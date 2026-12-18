@@ -132,11 +132,16 @@ where
     }
 
     let (provider, model) = active_provider_and_model(state);
+    let active_response_schema = state
+        .machine
+        .active_turn_response_schema()
+        .or(state.runtime_config.response_schema.as_ref());
     let estimated_prompt_tokens = state.machine.calibrated_prompt_tokens(
         Some(provider.as_str()),
         Some(model.as_str()),
         None,
         None,
+        Some(active_response_schema),
         additional_prompt_tokens,
     );
     let context_window_tokens = state.runtime_config.context_window_tokens as usize;

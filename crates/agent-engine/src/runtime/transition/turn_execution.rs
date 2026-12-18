@@ -276,6 +276,11 @@ where
         effective_provider,
         &model,
     );
+    let active_response_schema = state
+        .machine
+        .active_turn_response_schema()
+        .cloned()
+        .or_else(|| state.runtime_config.response_schema.clone());
 
     if !should_skip_auto_compaction_for_responses_continuation(state) {
         let additional_prompt_tokens = estimate_pending_turn_prompt_tokens(
@@ -289,6 +294,7 @@ where
             Some(&model),
             Some(&system_prompt),
             Some(&tools),
+            Some(active_response_schema.as_ref()),
             additional_prompt_tokens,
         );
         let compaction_request = CompactionRequest::automatic_pre_turn()
@@ -440,6 +446,7 @@ where
             Some(&model),
             Some(&system_prompt),
             Some(&tools),
+            Some(active_response_schema.as_ref()),
             request_overhead_tokens,
         );
         let context_revision = prompt_view.reference_context.revision;
@@ -471,11 +478,6 @@ where
             })
             .collect();
 
-        let active_response_schema = state
-            .machine
-            .active_turn_response_schema()
-            .cloned()
-            .or_else(|| state.runtime_config.response_schema.clone());
         let mut request = build_generation_request(
             Some(system_prompt.clone()),
             llm_messages,
@@ -600,6 +602,7 @@ where
                     &model,
                     &system_prompt,
                     &tools,
+                    active_response_schema.as_ref(),
                     tape_len_before_request,
                     prompt_tokens,
                     request_overhead_tokens,

@@ -18,6 +18,7 @@ pub(crate) struct PromptBudgetAnchor {
     model: String,
     system_prompt_hash: String,
     tools_hash: String,
+    response_schema_hash: Option<String>,
     compaction_count: usize,
     context_revision: u64,
     tape_len: usize,
@@ -38,6 +39,7 @@ impl AgentMachine {
         model: &str,
         system_prompt: &str,
         tools: &[crate::llm::ToolDefinition],
+        response_schema: Option<&serde_json::Value>,
         tape_len: usize,
         reported_prompt_tokens: usize,
         request_overhead_tokens: usize,
@@ -50,6 +52,7 @@ impl AgentMachine {
             model: model.to_string(),
             system_prompt_hash: fingerprint_text(system_prompt),
             tools_hash: fingerprint_tool_definitions(tools),
+            response_schema_hash: response_schema.map(fingerprint_json_value),
             compaction_count: self.tape.compaction_count(),
             context_revision: self.tape.context_revision(),
             tape_len,
@@ -66,6 +69,7 @@ impl AgentMachine {
         model: Option<&str>,
         system_prompt: Option<&str>,
         tools: Option<&[crate::llm::ToolDefinition]>,
+        response_schema: Option<Option<&serde_json::Value>>,
         additional_prompt_tokens: usize,
     ) -> usize {
         if let Some(anchor) = &self.prompt_budget_anchor
@@ -76,6 +80,8 @@ impl AgentMachine {
             && model.is_none_or(|m| anchor.model == m)
             && system_prompt.is_none_or(|sp| anchor.system_prompt_hash == fingerprint_text(sp))
             && tools.is_none_or(|t| anchor.tools_hash == fingerprint_tool_definitions(t))
+            && response_schema
+                .is_none_or(|s| anchor.response_schema_hash == s.map(fingerprint_json_value))
         {
             let base = anchor
                 .reported_prompt_tokens
@@ -261,6 +267,10 @@ fn fingerprint_text(text: &str) -> String {
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
+fn fingerprint_json_value(value: &serde_json::Value) -> String {
+    fingerprint_text(&value.to_string())
+}
+
 fn fingerprint_tool_definitions(tools: &[crate::llm::ToolDefinition]) -> String {
     let mut hasher = Sha256::new();
     for tool in tools {
@@ -291,11 +301,13 @@ mod tests {
         let prefix_len = machine.tape_len();
 
         // Provider reports 10,500 prompt tokens (including system prompt, tools, and 500 overhead).
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
         machine.record_prompt_budget_anchor(
             "openai",
             "gpt-5",
             "You are Alan.",
             &tools,
+            Some(&schema),
             prefix_len,
             10_500,
             500,
@@ -311,6 +323,7 @@ mod tests {
             Some("gpt-5"),
             Some("You are Alan."),
             Some(&tools),
+            Some(Some(&schema)),
             200,
         );
         assert_eq!(calibrated, 10_000 + expected_delta + 200);
@@ -324,12 +337,15 @@ mod tests {
             vec![ToolDefinition::new("read_file", "Read a file").with_parameters(json!({}))];
         let different_tools =
             vec![ToolDefinition::new("write_file", "Write a file").with_parameters(json!({}))];
+        let schema = json!({"type": "object"});
+        let different_schema = json!({"type": "array"});
 
         machine.record_prompt_budget_anchor(
             "openai",
             "gpt-5",
             "System A",
             &tools,
+            Some(&schema),
             machine.tape_len(),
             20_000,
             0,
@@ -338,13 +354,27 @@ mod tests {
         let local_fallback = machine.estimated_prompt_tokens() + 50;
         assert!(local_fallback < 20_000);
 
-        // Mismatched provider, model, system prompt, or tools fall back to local estimate.
+        // Mismatched provider, model, system prompt, tools, or response schema fall back.
         assert_eq!(
-            machine.calibrated_prompt_tokens(Some("anthropic"), Some("gpt-5"), None, None, 50),
+            machine.calibrated_prompt_tokens(
+                Some("anthropic"),
+                Some("gpt-5"),
+                None,
+                None,
+                None,
+                50
+            ),
             local_fallback
         );
         assert_eq!(
-            machine.calibrated_prompt_tokens(Some("openai"), Some("gpt-5-mini"), None, None, 50),
+            machine.calibrated_prompt_tokens(
+                Some("openai"),
+                Some("gpt-5-mini"),
+                None,
+                None,
+                None,
+                50
+            ),
             local_fallback
         );
         assert_eq!(
@@ -353,6 +383,7 @@ mod tests {
                 Some("gpt-5"),
                 Some("System B"),
                 Some(&tools),
+                Some(Some(&schema)),
                 50
             ),
             local_fallback
@@ -363,6 +394,29 @@ mod tests {
                 Some("gpt-5"),
                 Some("System A"),
                 Some(&different_tools),
+                Some(Some(&schema)),
+                50
+            ),
+            local_fallback
+        );
+        assert_eq!(
+            machine.calibrated_prompt_tokens(
+                Some("openai"),
+                Some("gpt-5"),
+                Some("System A"),
+                Some(&tools),
+                Some(None),
+                50
+            ),
+            local_fallback
+        );
+        assert_eq!(
+            machine.calibrated_prompt_tokens(
+                Some("openai"),
+                Some("gpt-5"),
+                Some("System A"),
+                Some(&tools),
+                Some(Some(&different_schema)),
                 50
             ),
             local_fallback
@@ -372,7 +426,7 @@ mod tests {
         machine.compact_tape("Summary".to_string(), 1);
         let post_compaction_fallback = machine.estimated_prompt_tokens() + 50;
         assert_eq!(
-            machine.calibrated_prompt_tokens(Some("openai"), Some("gpt-5"), None, None, 50),
+            machine.calibrated_prompt_tokens(Some("openai"), Some("gpt-5"), None, None, None, 50),
             post_compaction_fallback
         );
     }
@@ -381,9 +435,9 @@ mod tests {
     fn record_prompt_budget_anchor_ignores_zero_usage() {
         let mut machine = AgentMachine::new();
         machine.push_tape_message(Message::user("Hello"));
-        machine.record_prompt_budget_anchor("openai", "gpt-5", "sys", &[], 1, 0, 0);
+        machine.record_prompt_budget_anchor("openai", "gpt-5", "sys", &[], None, 1, 0, 0);
         assert_eq!(
-            machine.calibrated_prompt_tokens(Some("openai"), Some("gpt-5"), None, None, 10),
+            machine.calibrated_prompt_tokens(Some("openai"), Some("gpt-5"), None, None, None, 10),
             machine.estimated_prompt_tokens() + 10
         );
     }

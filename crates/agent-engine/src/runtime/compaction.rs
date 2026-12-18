@@ -672,6 +672,7 @@ where
             None,
             None,
             None,
+            None,
             request.additional_prompt_tokens(),
         )
     });
