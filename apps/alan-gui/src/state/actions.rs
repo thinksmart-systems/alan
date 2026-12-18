@@ -407,6 +407,7 @@ impl Store {
         let k = key.to_string();
         self.toast
             .set(Some(("Mounting namespace in Finder…".into(), true)));
+        let suppress_reveal = nsh_ui_sdk::is_agent_action_in_progress();
         spawn_detached(async move {
             let target = mount_dir.clone();
             let mounted = blocking(move || ReifiedMount::spawn(&runtime_dir, &target)).await;
@@ -433,7 +434,9 @@ impl Store {
                     store
                         .mounted_paths
                         .update(|m| drop(m.insert(k, shown.clone())));
-                    drop(reveal_path(shown.clone()));
+                    if !suppress_reveal && !nsh_ui_sdk::is_agent_action_in_progress() {
+                        drop(reveal_path(shown.clone()));
+                    }
                     store
                         .toast
                         .set(Some((format!("Mounted at {}", shown.display()), true)));
@@ -472,6 +475,10 @@ impl Store {
                 .set(Some(("No project folder selected to open".into(), false)));
             return;
         };
+        if nsh_ui_sdk::is_agent_action_in_progress() {
+            tracing::debug!("suppressed native reveal_path during agent action");
+            return;
+        }
         drop(reveal_path(dir.clone()));
         self.toast
             .set(Some((format!("Opened {}", dir.display()), true)));
