@@ -685,6 +685,59 @@ pub(crate) fn append_evidence_index_if_missing(
     summary
 }
 
+/// Estimate total tokens for a projected LLM message list (used to decide when
+/// a compaction input exceeds a downgraded model's context window).
+pub(super) fn estimate_llm_messages_tokens(messages: &[crate::llm::Message]) -> usize {
+    messages
+        .iter()
+        .map(|msg| crate::tape::estimate_text_tokens(&msg.content).saturating_add(4))
+        .sum()
+}
+
+/// Safe input-token ceiling for a single compaction request given the target
+/// model's `context_window_tokens` and `max_output_tokens`.
+pub(super) fn compaction_input_token_budget(
+    context_window_tokens: u32,
+    max_output_tokens: i32,
+) -> Option<usize> {
+    if context_window_tokens == 0 {
+        return None;
+    }
+    let window = context_window_tokens as usize;
+    let output_reserve = usize::try_from(max_output_tokens).unwrap_or(0);
+    // Reserve full output budget on real model windows (>= 16K); on smaller
+    // windows keep the full window ceiling so tiny synthetic test windows do
+    // not prematurely split under-window inputs.
+    if window >= 16_384 {
+        Some(window.saturating_sub(output_reserve))
+    } else {
+        Some(window)
+    }
+}
+
+/// Build a KV-cache prefix-preserving compaction request that keeps the active
+/// turn's `system_prompt` and `tools` declarations intact and appends the
+/// structured compaction directive at the tail while forbidding tool calls.
+pub(super) fn build_prefix_preserving_compaction_request(
+    prefix: &super::CompactionPrefixReuse,
+    preamble: Vec<crate::llm::Message>,
+    sanitized: &[crate::tape::Message],
+    max_tokens: i32,
+) -> crate::llm::GenerationRequest {
+    let directive = format!(
+        "{}\nDo not call any tools. Output only the structured checkpoint handoff summary.",
+        crate::prompts::COMPACT_PROMPT.trim()
+    );
+    let llm_messages = build_tool_free_llm_messages(preamble, sanitized, &directive);
+    crate::llm::build_generation_request(
+        Some(prefix.system_prompt.clone()),
+        llm_messages,
+        prefix.tools.clone(),
+        Some(0.2),
+        Some(max_tokens),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

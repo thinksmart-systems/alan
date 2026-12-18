@@ -633,3 +633,122 @@ async fn compaction_appends_missing_namespace_evidence_index_deterministically()
     assert!(summary.contains("/agent/root/actions/act-99/output.txt"));
     assert!(summary.contains("exit_code=1"));
 }
+
+#[tokio::test]
+async fn proactive_rolling_compaction_splits_before_sending_when_downgraded_to_smaller_window() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![
+        Ok("Chunk 1 summary: keep investigate-only constraint.".to_string()),
+        Ok("Final downgraded-window summary: investigate-only + inspect compaction.".to_string()),
+    ])));
+    let mut state = namespace_state_with_provider(SequencedOutcomeProvider {
+        requests: Arc::clone(&requests),
+        outcomes,
+    });
+    state.core_config.memory.enabled = false;
+    state.runtime_config.compaction_keep_last = 2;
+    // Simulate downgrading to a small window that fits each interaction chunk (~165 tokens)
+    // but cannot hold both interaction groups (~310 tokens) at once.
+    state.runtime_config.context_window_tokens = 240;
+    state.machine.add_user_message(&format!(
+        "Do not edit files; investigate only. {}",
+        "a".repeat(260)
+    ));
+    state
+        .machine
+        .add_assistant_message(&format!("Checked logs. {}", "b".repeat(260)), None);
+    state
+        .machine
+        .add_user_message(&format!("Now inspect compaction.rs {}", "c".repeat(260)));
+    state
+        .machine
+        .add_assistant_message(&format!("Reading compaction.rs {}", "d".repeat(260)), None);
+    state.machine.add_user_message("keep-user");
+    state.machine.add_assistant_message("keep-assistant", None);
+
+    let mut emit = |_event: Event| async {};
+    let runtime = crate::runtime::transition::compaction_runtime(&mut state);
+    let outcome = maybe_compact_context_with_cancel(
+        runtime,
+        &mut emit,
+        &CompactionRequest::manual(None),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(outcome, CompactionOutcome::Applied(_)));
+    let recorded = requests.lock().unwrap();
+    // Proactively split into 2 chunks without ever sending an oversized combined request.
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded[0]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Do not edit files; investigate only."))
+    );
+    assert!(recorded[1].messages.iter().any(|m| {
+        m.content
+            .contains("[Rolling compaction intermediate summary]")
+            && m.content.contains("investigate-only")
+    }));
+}
+
+#[tokio::test]
+async fn prefix_preserving_compaction_reuses_system_prompt_and_tools_and_falls_back_on_empty() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![
+        // First call returns empty text (e.g. model tried calling a tool instead of summarizing).
+        Ok("   ".to_string()),
+        // Retry falls back to tool-free COMPACT_PROMPT and succeeds.
+        Ok("Fallback tool-free compaction summary.".to_string()),
+    ])));
+    let mut state = namespace_state_with_provider(SequencedOutcomeProvider {
+        requests: Arc::clone(&requests),
+        outcomes,
+    });
+    state.core_config.memory.enabled = false;
+    state.runtime_config.compaction_keep_last = 2;
+    state.machine.add_user_message("u1");
+    state.machine.add_assistant_message("a1", None);
+    state.machine.add_user_message("u2");
+    state.machine.add_assistant_message("a2", None);
+
+    let tools = vec![
+        crate::llm::ToolDefinition::new("read_file", "Read file")
+            .with_parameters(serde_json::json!({})),
+    ];
+    let request = CompactionRequest::manual(None)
+        .with_prefix_reuse("Active Turn System Prompt".to_string(), tools.clone());
+
+    let mut emit = |_event: Event| async {};
+    let runtime = crate::runtime::transition::compaction_runtime(&mut state);
+    let outcome =
+        maybe_compact_context_with_cancel(runtime, &mut emit, &request, &CancellationToken::new())
+            .await
+            .unwrap();
+
+    match outcome {
+        CompactionOutcome::Applied(applied) => {
+            assert_eq!(applied.result, CompactionResult::Retry);
+            assert_eq!(applied.retry_count, 1);
+        }
+        other => panic!("expected Applied after tool-free fallback retry, got {other:?}"),
+    }
+
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    // Attempt 1 preserved the exact turn system prompt & tools for KV-cache prefix reuse.
+    assert_eq!(
+        recorded[0].system_prompt.as_deref(),
+        Some("Active Turn System Prompt")
+    );
+    assert_eq!(recorded[0].tools.len(), 1);
+    assert_eq!(recorded[0].tools[0].name, "read_file");
+    // Attempt 2 fell back cleanly to tool-free COMPACT_PROMPT.
+    assert_eq!(
+        recorded[1].system_prompt.as_deref(),
+        Some(crate::prompts::COMPACT_PROMPT)
+    );
+    assert!(recorded[1].tools.is_empty());
+}

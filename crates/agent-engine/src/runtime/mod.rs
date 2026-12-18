@@ -196,6 +196,8 @@ pub struct RuntimeConfig {
     pub compaction_soft_trigger_ratio: f32,
     /// Utilization ratio at which automatic compaction becomes mandatory.
     pub compaction_hard_trigger_ratio: f32,
+    /// Opt-in experimental mode: preserve active system prompt & tools prefix during compaction.
+    pub compaction_preserve_kv_cache_prefix: bool,
     /// Governance configuration for policy loading/profile selection.
     pub governance: alan_agent_protocol::GovernanceConfig,
     /// Loaded policy engine for this runtime/machine.
@@ -267,6 +269,7 @@ impl Default for RuntimeConfig {
                 .effective_compaction_soft_trigger_ratio(),
             compaction_hard_trigger_ratio: crate::config::Config::default()
                 .effective_compaction_hard_trigger_ratio(),
+            compaction_preserve_kv_cache_prefix: false,
             governance: alan_agent_protocol::GovernanceConfig::default(),
             policy_engine: crate::policy::PolicyEngine::autonomous(),
             trust_posture: crate::policy::TrustPosture::Governed,
@@ -304,6 +307,7 @@ impl From<&crate::config::Config> for RuntimeConfig {
             context_window_tokens: config.effective_context_window_tokens(),
             compaction_soft_trigger_ratio: config.effective_compaction_soft_trigger_ratio(),
             compaction_hard_trigger_ratio: config.effective_compaction_hard_trigger_ratio(),
+            compaction_preserve_kv_cache_prefix: config.compaction_preserve_kv_cache_prefix,
             governance: alan_agent_protocol::GovernanceConfig::default(),
             policy_engine: crate::policy::PolicyEngine::autonomous(),
             trust_posture: crate::policy::TrustPosture::Governed,

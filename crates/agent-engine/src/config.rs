@@ -379,6 +379,11 @@ pub struct Config {
     #[serde(default)]
     pub compaction_hard_trigger_ratio: Option<f32>,
 
+    /// Opt-in experimental mode: reuse the active turn's system prompt and tool
+    /// declarations during single-pass compaction to preserve provider KV cache prefixes.
+    #[serde(default)]
+    pub compaction_preserve_kv_cache_prefix: bool,
+
     // ========================================================================
     // Prompt Logging
     // ========================================================================
@@ -570,6 +575,7 @@ impl Default for Config {
             context_window_tokens: None,
             compaction_soft_trigger_ratio: None,
             compaction_hard_trigger_ratio: None,
+            compaction_preserve_kv_cache_prefix: false,
             prompt_snapshot_enabled: false,
             prompt_snapshot_max_chars: default_prompt_snapshot_max_chars(),
             model_reasoning_effort: None,

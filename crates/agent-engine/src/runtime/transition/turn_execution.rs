@@ -297,9 +297,13 @@ where
             Some(active_response_schema.as_ref()),
             additional_prompt_tokens,
         );
-        let compaction_request = CompactionRequest::automatic_pre_turn()
+        let mut compaction_request = CompactionRequest::automatic_pre_turn()
             .with_additional_prompt_tokens(additional_prompt_tokens)
             .with_calibrated_prompt_tokens(calibrated_prompt_tokens);
+        if state.runtime_config.compaction_preserve_kv_cache_prefix {
+            compaction_request =
+                compaction_request.with_prefix_reuse(system_prompt.clone(), tools.clone());
+        }
         let compaction = Box::pin(maybe_compact_context_with_turn_timeout(
             state,
             emit,

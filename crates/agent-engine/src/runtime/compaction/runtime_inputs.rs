@@ -1,12 +1,21 @@
 use std::path::PathBuf;
 
 use alan_agent_protocol::{
-    CompactionMode, CompactionReason, CompactionRequestMetadata, CompactionTrigger,
+    CompactionMode, CompactionReason, CompactionRequestMetadata, CompactionResult,
+    CompactionTrigger,
 };
 
 use crate::agent_machine::AgentMachine;
 
 use super::super::transition::{NamespaceAgentFiles, NamespaceGeneration};
+
+/// Active turn's system prompt and tool declarations passed to compaction when
+/// opt-in KV-cache prefix reuse is enabled.
+#[derive(Debug, Clone)]
+pub(crate) struct CompactionPrefixReuse {
+    pub(crate) system_prompt: String,
+    pub(crate) tools: Vec<crate::llm::ToolDefinition>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CompactionRequest {
@@ -16,6 +25,7 @@ pub(crate) struct CompactionRequest {
     focus: Option<String>,
     additional_prompt_tokens: usize,
     calibrated_prompt_tokens: Option<usize>,
+    prefix_reuse: Option<CompactionPrefixReuse>,
 }
 
 impl CompactionRequest {
@@ -27,6 +37,7 @@ impl CompactionRequest {
             focus: normalize_compaction_focus(focus),
             additional_prompt_tokens: 0,
             calibrated_prompt_tokens: None,
+            prefix_reuse: None,
         }
     }
 
@@ -38,6 +49,7 @@ impl CompactionRequest {
             focus: None,
             additional_prompt_tokens: 0,
             calibrated_prompt_tokens: None,
+            prefix_reuse: None,
         }
     }
 
@@ -49,6 +61,7 @@ impl CompactionRequest {
             focus: None,
             additional_prompt_tokens: 0,
             calibrated_prompt_tokens: None,
+            prefix_reuse: None,
         }
     }
 
@@ -59,6 +72,18 @@ impl CompactionRequest {
 
     pub(crate) fn with_calibrated_prompt_tokens(mut self, calibrated_prompt_tokens: usize) -> Self {
         self.calibrated_prompt_tokens = Some(calibrated_prompt_tokens);
+        self
+    }
+
+    pub(crate) fn with_prefix_reuse(
+        mut self,
+        system_prompt: String,
+        tools: Vec<crate::llm::ToolDefinition>,
+    ) -> Self {
+        self.prefix_reuse = Some(CompactionPrefixReuse {
+            system_prompt,
+            tools,
+        });
         self
     }
 
@@ -84,6 +109,10 @@ impl CompactionRequest {
 
     pub(crate) fn calibrated_prompt_tokens(&self) -> Option<usize> {
         self.calibrated_prompt_tokens
+    }
+
+    pub(crate) fn prefix_reuse(&self) -> Option<&CompactionPrefixReuse> {
+        self.prefix_reuse.as_ref()
     }
 
     pub(crate) fn metadata(&self) -> CompactionRequestMetadata {
@@ -173,5 +202,38 @@ impl<'a> CompactionRuntime<'a> {
             settings,
             memory,
         }
+    }
+}
+
+pub(super) fn compaction_warning_message(
+    result: CompactionResult,
+    error: &str,
+    retry_count: u32,
+    failure_streak: u32,
+) -> String {
+    let mut message = match result {
+        CompactionResult::Degraded => format!(
+            "Context compaction degraded after {retry_count} retry attempt(s): {error}. Used deterministic fallback summary."
+        ),
+        CompactionResult::Failure => format!(
+            "Context compaction failed after {retry_count} retry attempt(s): {error}. Preserving existing context."
+        ),
+        _ => format!("Context compaction result {result:?}: {error}"),
+    };
+
+    if failure_streak >= 2 {
+        message.push_str(
+            " Repeated compaction degradation/failure detected; consider starting a new machine.",
+        );
+    }
+
+    message
+}
+
+pub(super) fn compaction_success_result(retry_count: usize) -> CompactionResult {
+    if retry_count > 0 {
+        CompactionResult::Retry
+    } else {
+        CompactionResult::Success
     }
 }
