@@ -126,3 +126,60 @@ impl Drop for LeaseGuard {
         self.table.release(&self.path, self.id, self.exclusive);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_lease_blocks_writers_allows_reads_and_releases_on_drop() {
+        let table = ExclusiveLeaseTable::new();
+        assert!(table.acquire("/a", OpenMode::Read).unwrap().is_none());
+
+        let exclusive = table
+            .acquire("/a", OpenMode::WriteExclusive)
+            .unwrap()
+            .expect("exclusive guard");
+        assert_eq!(
+            table.acquire("/a", OpenMode::Write).err(),
+            Some(ErrorCode::NoAccess)
+        );
+        assert_eq!(
+            table.acquire("/a", OpenMode::ReadWrite).err(),
+            Some(ErrorCode::NoAccess)
+        );
+        assert_eq!(
+            table.acquire("/a", OpenMode::WriteExclusive).err(),
+            Some(ErrorCode::NoAccess)
+        );
+        assert!(table.acquire("/a", OpenMode::Read).unwrap().is_none());
+
+        drop(exclusive);
+
+        let w1 = table
+            .acquire("/a", OpenMode::Write)
+            .unwrap()
+            .expect("first shared writer");
+        let w2 = table
+            .acquire("/a", OpenMode::ReadWrite)
+            .unwrap()
+            .expect("second shared writer");
+        assert_eq!(
+            table.acquire("/a", OpenMode::WriteExclusive).err(),
+            Some(ErrorCode::NoAccess)
+        );
+        drop(w1);
+        assert_eq!(
+            table.acquire("/a", OpenMode::WriteExclusive).err(),
+            Some(ErrorCode::NoAccess)
+        );
+        drop(w2);
+
+        assert!(
+            table
+                .acquire("/a", OpenMode::WriteExclusive)
+                .unwrap()
+                .is_some()
+        );
+    }
+}

@@ -20,6 +20,7 @@ pub mod control_ipc;
 mod decision;
 mod desktop;
 pub mod discovery;
+mod frame_telemetry;
 pub mod host_runner;
 mod inspector;
 pub mod model;
@@ -272,6 +273,7 @@ pub fn App() -> impl IntoElement {
                     set_tokens(tokens);
                 }
             });
+            frame_telemetry::install();
             workbench_root(store)
         })
 }

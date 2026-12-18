@@ -56,7 +56,7 @@ jobs:
             fi
           }
           {
-            echo "rust=$(match '^(justfile$|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|docs/harness/scenarios/|docs/harness/self_eval/.*[.]env$|scripts/|\.github/workflows/ci\.yml)')"
+            echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|docs/harness/scenarios/|docs/harness/self_eval/.*[.]env$|scripts/|\.github/workflows/ci\.yml)')"
             echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "formal=$(match '^(formal/|justfile$|\.github/workflows/ci\.yml)')"
             echo "openspec=$(match '^(openspec/|scripts/.*openspec|\.github/workflows/ci\.yml)')"
@@ -90,11 +90,22 @@ jobs:
           sudo apt-get install --yes ripgrep
           npm install --global @fission-ai/openspec@2.2.0
 
-      - if: needs.changes.outputs.rust == 'true'
-        name: Install just and cargo-machete
+      - name: Install ast-grep CLI
+        run: npm install --global @ast-grep/cli@0.38.6
+
+      - name: Install just
         uses: taiki-e/install-action@v2
         with:
-          tool: just,cargo-machete
+          tool: just
+
+      - if: needs.changes.outputs.rust == 'true'
+        name: Install cargo-machete
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete
+
+      - name: Run structural Rust AST checks
+        run: just ast-check
 
       - if: needs.changes.outputs.rust == 'true'
         name: Cache Cargo dependencies
