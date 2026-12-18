@@ -259,6 +259,9 @@ pub(crate) fn morning_brief_card<F>(store: Store, domain: F) -> View
 where
     F: Fn() -> String + Copy + 'static,
 {
+    effect(move || {
+        store.refresh_memory_brief(domain());
+    });
     view().child(when(
         move || store.due_memory_brief(&domain()).is_some(),
         move || {
