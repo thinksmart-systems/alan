@@ -126,6 +126,7 @@ impl ProviderFailureKind {
             "stream_error:unavailable" | "stream_error:connect" => Self::UpstreamUnavailable,
             "stream_error:timeout" => Self::TimedOut,
             "stream_error:bad_request"
+            | "stream_error:context_length_exceeded"
             | "stream_error:not_found"
             | "stream_error:payload_too_large"
             | "stream_error:unprocessable"
@@ -161,6 +162,18 @@ const QUOTA_WINDOW_MARKERS: &[&str] = &[
     "limit reached",
 ];
 
+const CONTEXT_OVERFLOW_MARKERS: &[&str] = &[
+    "context_length_exceeded",
+    "maximum context length",
+    "context window",
+    "too many tokens",
+    "prompt is too long",
+    "input is too long",
+    "exceeds the context",
+    "token limit",
+    "request too large",
+];
+
 fn mentions(body: &str, needles: &[&str]) -> bool {
     let body = body.to_ascii_lowercase();
     needles.iter().any(|needle| body.contains(needle))
@@ -175,15 +188,20 @@ pub struct ProviderFailure {
     pub http_status: Option<u16>,
     /// Upstream `retry-after` hint in whole seconds, when reported.
     pub retry_after_secs: Option<u64>,
+    /// Whether the provider rejected the request specifically for exceeding the context window.
+    pub context_length_exceeded: bool,
 }
 
 impl ProviderFailure {
     /// Classify a pre-stream HTTP error.
     pub fn from_http(status: u16, retry_after_secs: Option<u64>, body: &str) -> Self {
+        let context_length_exceeded = status == 413
+            || (matches!(status, 400 | 422) && mentions(body, CONTEXT_OVERFLOW_MARKERS));
         Self {
             kind: ProviderFailureKind::classify_http(status, body),
             http_status: Some(status),
             retry_after_secs,
+            context_length_exceeded,
         }
     }
 
@@ -204,12 +222,42 @@ impl ProviderFailure {
         }
     }
 
+    /// Check an HTTP response and inspect a bounded error body snippet (without retaining it)
+    /// to preserve context-overflow and quota/credit failure classifications.
+    #[cfg(any(
+        feature = "provider-openai",
+        feature = "provider-vertex",
+        feature = "provider-openrouter",
+        feature = "provider-anthropic-adapter"
+    ))]
+    pub(crate) async fn check_response_with_body(
+        response: reqwest::Response,
+    ) -> Result<reqwest::Response, Self> {
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        let delay = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|header| header.to_str().ok())
+            .and_then(parse_retry_after_secs);
+        let body = if matches!(status, 400 | 402 | 422 | 429) {
+            let text = response.text().await.unwrap_or_default();
+            text.chars().take(2048).collect::<String>()
+        } else {
+            String::new()
+        };
+        Err(Self::from_http(status, delay, &body))
+    }
+
     /// Failure observed after stream bytes were committed.
     pub fn mid_stream(http_status: Option<u16>) -> Self {
         Self {
             kind: ProviderFailureKind::MidStreamError,
             http_status,
             retry_after_secs: None,
+            context_length_exceeded: false,
         }
     }
 
@@ -219,6 +267,10 @@ impl ProviderFailure {
             kind,
             http_status: None,
             retry_after_secs: None,
+            context_length_exceeded: matches!(
+                reason,
+                "stream_error:context_length_exceeded" | "stream_error:payload_too_large"
+            ),
         })
     }
 
@@ -230,6 +282,7 @@ impl ProviderFailure {
                 kind: ProviderFailureKind::QuotaWindowExhausted,
                 http_status: None,
                 retry_after_secs: None,
+                context_length_exceeded: false,
             },
         }
     }

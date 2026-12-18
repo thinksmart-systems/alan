@@ -335,7 +335,7 @@ async fn persistent_empty_summary_exhausts_retries_without_mutating_tape_below_h
 
 struct SequencedOutcomeProvider {
     requests: Arc<Mutex<Vec<GenerationRequest>>>,
-    outcomes: Arc<Mutex<std::collections::VecDeque<Result<String, String>>>>,
+    outcomes: Arc<Mutex<std::collections::VecDeque<Result<String, alan_llm::ProviderFailure>>>>,
 }
 
 #[async_trait::async_trait]
@@ -361,16 +361,16 @@ impl LlmProvider for SequencedOutcomeProvider {
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| Err("no scripted outcome".to_string()));
-        let (tx, rx) = mpsc::channel(4);
-        let (text, finish_reason) = match outcome {
-            Ok(response) => (Some(response), Some("stop".to_string())),
-            Err(stream_err) => (None, Some(stream_err)),
+            .unwrap_or_else(|| Err(alan_llm::ProviderFailure::from_http(500, None, "exhausted")));
+        let response = match outcome {
+            Ok(response) => response,
+            Err(failure) => return Err(anyhow::Error::new(failure)),
         };
+        let (tx, rx) = mpsc::channel(4);
         tokio::spawn(async move {
             let _ = tx
                 .send(StreamChunk {
-                    text,
+                    text: Some(response),
                     thinking: None,
                     thinking_signature: None,
                     redacted_thinking: None,
@@ -380,7 +380,7 @@ impl LlmProvider for SequencedOutcomeProvider {
                     sequence_number: None,
                     tool_call_delta: None,
                     is_finished: true,
-                    finish_reason,
+                    finish_reason: Some("stop".to_string()),
                 })
                 .await;
         });
@@ -396,7 +396,11 @@ impl LlmProvider for SequencedOutcomeProvider {
 async fn transient_error_retries_without_dropping_earliest_user_constraint() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![
-        Err("stream_error:rate_limit".to_string()),
+        Err(alan_llm::ProviderFailure::from_http(
+            429,
+            None,
+            "rate limit exceeded",
+        )),
         Ok("Summary preserving read-only investigation constraint".to_string()),
     ])));
     let mut state = namespace_state_with_provider(SequencedOutcomeProvider {
@@ -446,7 +450,7 @@ async fn transient_error_retries_without_dropping_earliest_user_constraint() {
 async fn fatal_auth_error_stops_immediately_without_wasted_retries_or_tape_mutation() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![Err(
-        "stream_error:authentication".to_string(),
+        alan_llm::ProviderFailure::from_http(401, None, "invalid api key"),
     )])));
     let mut state = namespace_state_with_provider(SequencedOutcomeProvider {
         requests: Arc::clone(&requests),
@@ -488,7 +492,11 @@ async fn context_window_exceeded_rolls_summary_across_interaction_chunks_preserv
  {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![
-        Err("stream_error:payload_too_large".to_string()),
+        Err(alan_llm::ProviderFailure::from_http(
+            400,
+            None,
+            r#"{"error":{"code":"context_length_exceeded","message":"maximum context length"}}"#,
+        )),
         Ok("Chunk 1 summary: user constraint is investigate-only, no edits.".to_string()),
         Ok(
             "Final rolling summary: investigate-only constraint + check compaction path."

@@ -108,7 +108,7 @@ impl OpenRouterClient {
             .send()
             .await
             .context("OpenRouter stream request failed")?;
-        crate::ProviderFailure::check_response(&response)?;
+        let response = crate::ProviderFailure::check_response_with_body(response).await?;
 
         let (tx, rx) = mpsc::channel(100);
 

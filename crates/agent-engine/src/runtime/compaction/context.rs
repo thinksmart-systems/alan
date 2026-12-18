@@ -24,6 +24,7 @@ pub(super) fn classify_compaction_error(
     }
     let msg = format!("{err:#}").to_ascii_lowercase();
     const OVERFLOW: &[&str] = &[
+        "stream_error:context_length_exceeded",
         "stream_error:payload_too_large",
         "context_length_exceeded",
         "maximum context length",
