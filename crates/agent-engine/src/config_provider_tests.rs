@@ -332,6 +332,50 @@ fn test_to_provider_config_anthropic_messages_missing_key() {
 }
 
 #[test]
+fn test_to_provider_config_commandcode_preset_attaches_session_id_header_only_for_commandcode() {
+    let mut cc_compat =
+        Config::for_openai_chat_completions_compatible("cc-key", None, Some("deepseek-v4"));
+    assert_eq!(
+        cc_compat.to_provider_config().unwrap().session_id_header,
+        None
+    );
+    cc_compat.llm_provider_preset = Some(alan_llm::routing::ProviderPreset::CommandCode);
+    assert_eq!(
+        cc_compat
+            .to_provider_config()
+            .unwrap()
+            .session_id_header
+            .as_deref(),
+        Some("CommandCode-Session-Id")
+    );
+    cc_compat.llm_provider_preset = Some(alan_llm::routing::ProviderPreset::DeepSeek);
+    assert_eq!(
+        cc_compat.to_provider_config().unwrap().session_id_header,
+        None
+    );
+
+    let mut cc_anthropic = Config::for_anthropic_messages("cc-key", None, Some("claude-sonnet-5"));
+    assert_eq!(
+        cc_anthropic.to_provider_config().unwrap().session_id_header,
+        None
+    );
+    cc_anthropic.llm_provider_preset = Some(alan_llm::routing::ProviderPreset::CommandCode);
+    assert_eq!(
+        cc_anthropic
+            .to_provider_config()
+            .unwrap()
+            .session_id_header
+            .as_deref(),
+        Some("CommandCode-Session-Id")
+    );
+    cc_anthropic.llm_provider_preset = Some(alan_llm::routing::ProviderPreset::OpenCodeZen);
+    assert_eq!(
+        cc_anthropic.to_provider_config().unwrap().session_id_header,
+        None
+    );
+}
+
+#[test]
 fn test_default_functions() {
     assert_eq!(default_llm_provider(), LlmProvider::OpenAiResponses);
     assert_eq!(default_google_gemini_generate_content_location(), "global");

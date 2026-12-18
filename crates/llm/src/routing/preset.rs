@@ -278,6 +278,22 @@ impl ProviderPreset {
         }
     }
 
+    /// Request header carrying the per-conversation session ID, when required
+    /// by this preset's Provider API.
+    pub const fn session_id_header(self) -> Option<&'static str> {
+        match self {
+            Self::CommandCode => Some("CommandCode-Session-Id"),
+            Self::OpenAi
+            | Self::Chatgpt
+            | Self::VertexGemini
+            | Self::OpenRouter
+            | Self::Typesafe
+            | Self::OpenCodeGo
+            | Self::OpenCodeZen
+            | Self::DeepSeek => None,
+        }
+    }
+
     /// Whether the preset exposes a native calibrated Decisions endpoint.
     pub fn supports_native_decisions(self) -> bool {
         self.supports_driver(ProtocolDriver::DecisionsNative)

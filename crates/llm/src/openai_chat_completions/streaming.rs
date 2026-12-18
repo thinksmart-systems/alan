@@ -26,6 +26,20 @@ use crate::openai_responses::stream_events::ResponsesStreamProjector;
 pub(super) use crate::openai_responses::stream_events::responses_stream_text_delta;
 
 impl OpenAiChatCompletionsClient {
+    pub(super) fn apply_session_id_header(
+        &self,
+        builder: reqwest::RequestBuilder,
+        session_key: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        match &self.session_id_header {
+            Some(name) => builder.header(
+                name,
+                crate::session_affinity::request_session_id(session_key, &self.client_session_id),
+            ),
+            None => builder,
+        }
+    }
+
     /// Chat completion with streaming (SSE)
     #[instrument(skip(self, request, tx))]
     pub async fn stream_openai_chat_completions(
@@ -33,13 +47,14 @@ impl OpenAiChatCompletionsClient {
         request: OpenAiChatCompletionsRequest,
         tx: tokio::sync::mpsc::Sender<OpenAiChatCompletionsChunk>,
     ) -> Result<()> {
-        let response = self.open_chat_stream(request).await?;
+        let response = self.open_chat_stream(request, None).await?;
         Self::consume_chat_stream(response, tx).await
     }
 
     async fn open_chat_stream(
         &self,
         mut request: OpenAiChatCompletionsRequest,
+        session_key: Option<&str>,
     ) -> Result<reqwest::Response> {
         let url = format!("{}/chat/completions", self.base_url);
 
@@ -53,9 +68,9 @@ impl OpenAiChatCompletionsClient {
 
         debug!(url = %url, model = %request.model, "Sending streaming chat completion request");
 
+        let req = self.authorize(self.client.post(&url)).await?;
         let response = self
-            .authorize(self.client.post(&url))
-            .await?
+            .apply_session_id_header(req, session_key)
             .json(&request)
             .send()
             .await
@@ -215,6 +230,7 @@ impl OpenAiChatCompletionsClient {
         &mut self,
         request: GenerationRequest,
     ) -> anyhow::Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
+        let session_key = request.session_key.clone();
         let mut chat_request = build_chat_completions_request_for_model(
             self.model.clone(),
             self.instruction_role_name(),
@@ -228,7 +244,9 @@ impl OpenAiChatCompletionsClient {
         let (stream_status_tx, stream_status_rx) =
             tokio::sync::oneshot::channel::<Option<&'static str>>();
 
-        let response = self.open_chat_stream(chat_request).await?;
+        let response = self
+            .open_chat_stream(chat_request, session_key.as_deref())
+            .await?;
         tokio::spawn(async move {
             let outcome = Self::consume_chat_stream(response, chunk_tx).await.err();
             let outcome = outcome.as_ref().map(crate::safe_failure_reason);

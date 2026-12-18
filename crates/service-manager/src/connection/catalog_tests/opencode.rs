@@ -403,6 +403,10 @@ async fn commandcode_secret_account_routes_secondary_anthropic_driver_and_manage
         claude.config.anthropic_messages_base_url,
         "https://api.commandcode.ai/provider"
     );
+    assert_eq!(
+        claude.config.llm_provider_preset,
+        Some(ProviderPreset::CommandCode)
+    );
 
     let chat = authority(&service, "commandcode")
         .capture(Some("deepseek/deepseek-v4-flash"))
@@ -411,6 +415,10 @@ async fn commandcode_secret_account_routes_secondary_anthropic_driver_and_manage
     assert_eq!(
         chat.config.llm_provider,
         ProviderId::OpenAiChatCompletionsCompatible
+    );
+    assert_eq!(
+        chat.config.llm_provider_preset,
+        Some(ProviderPreset::CommandCode)
     );
 
     let oc_catalog = authority(&service, "opencode-go").catalog().await.unwrap();

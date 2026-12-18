@@ -199,6 +199,10 @@ pub struct Config {
     #[serde(skip, default = "default_llm_provider")]
     pub llm_provider: LlmProvider,
 
+    /// Active provider preset resolved from the selected connection profile, if any.
+    #[serde(skip, default)]
+    pub llm_provider_preset: Option<alan_llm::routing::ProviderPreset>,
+
     // ========================================================================
     // Google Gemini GenerateContent API Configuration
     // ========================================================================
@@ -524,6 +528,7 @@ impl Default for Config {
             smart_evaluator_profile: None,
             guardian: GuardianConfig::default(),
             llm_provider: default_llm_provider(),
+            llm_provider_preset: None,
             google_gemini_generate_content_api_key: None,
             google_gemini_generate_content_project_id: None,
             google_gemini_generate_content_location:
@@ -582,6 +587,7 @@ impl Default for Config {
 impl Config {
     pub fn reset_internal_provider_config(&mut self) {
         self.llm_provider = default_llm_provider();
+        self.llm_provider_preset = None;
         self.google_gemini_generate_content_api_key = None;
         self.google_gemini_generate_content_project_id = None;
         self.google_gemini_generate_content_location =
