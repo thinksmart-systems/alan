@@ -96,7 +96,7 @@ async fn saved_grant_boot_injects_non_authoritative_project_knowledge_and_revoke
 
     assert_eq!(boot.trust_posture(), TrustPosture::Governed);
     let manager = boot.boot_foreground().await.unwrap();
-    let root_pid = manager.root_pid().0;
+    let root_pid = manager.root_pid().as_u64();
     let host_mount = manager.host_mount();
 
     assert_eq!(

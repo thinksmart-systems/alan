@@ -196,7 +196,7 @@ impl AgentRuntimeService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(
-                pid.0,
+                pid.as_u64(),
                 PendingRootLaunch {
                     template: template.clone(),
                     namespace: live_namespace.clone(),
@@ -226,7 +226,7 @@ impl AgentRuntimeService {
             self.pending_roots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&pid.0);
+                .remove(&pid.as_u64());
             return Err(error);
         }
         let session_ns = InProcessTransport::new(Arc::new(
@@ -248,7 +248,7 @@ impl AgentRuntimeService {
             self.session_stops
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(pid.0, stop);
+                .insert(pid.as_u64(), stop);
         }
         let client_namespace = LiveNamespace::new(live_namespace.snapshot().child());
         client_namespace.replace_mount(
@@ -270,7 +270,7 @@ impl AgentRuntimeService {
             .active_root_pid
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            == Some(pid.0)
+            == Some(pid.as_u64())
         {
             anyhow::bail!("cannot close primary Root Agent via close_session; use reset_session");
         }
@@ -278,8 +278,8 @@ impl AgentRuntimeService {
             .session_stops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&pid.0)
-            .with_context(|| format!("unknown or already-closed Agent session {}", pid.0))?;
+            .remove(&pid.as_u64())
+            .with_context(|| format!("unknown or already-closed Agent session {}", pid.as_u64()))?;
         let _ = stop.send(());
         wait_for_process_exit(&self.procfs, pid, Duration::from_secs(12)).await?;
         self.release_process(pid).await
@@ -294,7 +294,7 @@ impl AgentRuntimeService {
         let mut pids = Vec::with_capacity(drained.len());
         for (pid, stop) in drained {
             let _ = stop.send(());
-            pids.push(Pid(pid));
+            pids.push(Pid::new(pid));
         }
         for pid in pids {
             wait_for_process_exit(&self.procfs, pid, Duration::from_secs(12)).await?;

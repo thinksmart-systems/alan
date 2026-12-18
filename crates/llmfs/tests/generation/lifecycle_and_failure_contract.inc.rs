@@ -1,10 +1,10 @@
 #[tokio::test]
 async fn reading_requires_a_read_open() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &[
             "connections".into(),
             "default".into(),
@@ -15,33 +15,33 @@ async fn reading_requires_a_read_open() {
     .await
     .unwrap();
     // No open: read is denied.
-    assert_eq!(fs.read(Fid(2), 0, 64).await, Err(ErrorCode::NoAccess));
+    assert_eq!(fs.read(Fid::new(2), 0, 64).await, Err(ErrorCode::NoAccess));
 }
 
 #[tokio::test]
 async fn writing_requires_a_write_open() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &["connections".into(), "default".into(), g, "data".into()],
     )
     .await
     .unwrap();
     // Walked but not opened for write: a write is refused.
-    assert_eq!(fs.write(Fid(2), 0, b"{}").await, Err(ErrorCode::NoAccess));
+    assert_eq!(fs.write(Fid::new(2), 0, b"{}").await, Err(ErrorCode::NoAccess));
 }
 
 #[tokio::test]
 async fn read_open_of_a_write_only_file_is_refused() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     // `data` and `ctl` are write-only sinks: a read-intent open fails at dial time.
     for leaf in ["data", "ctl"] {
         fs.walk(
             Fid::ROOT,
-            Fid(2),
+            Fid::new(2),
             &[
                 "connections".into(),
                 "default".into(),
@@ -52,20 +52,20 @@ async fn read_open_of_a_write_only_file_is_refused() {
         .await
         .unwrap();
         assert_eq!(
-            fs.open(Fid(2), OpenMode::Read).await,
+            fs.open(Fid::new(2), OpenMode::Read).await,
             Err(ErrorCode::NoAccess)
         );
-        fs.clunk(Fid(2)).await.ok();
+        fs.clunk(Fid::new(2)).await.ok();
     }
 }
 
 #[tokio::test]
 async fn an_empty_request_is_rejected() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &[
             "connections".into(),
             "default".into(),
@@ -75,10 +75,10 @@ async fn an_empty_request_is_rejected() {
     )
     .await
     .unwrap();
-    fs.open(Fid(2), OpenMode::Write).await.unwrap();
+    fs.open(Fid::new(2), OpenMode::Write).await.unwrap();
     // Zero bytes written: an empty request is malformed.
-    assert_eq!(fs.clunk(Fid(2)).await, Err(ErrorCode::BadRequest));
-    assert_eq!(status_of(&fs, &g, Fid(3)).await, "rejected");
+    assert_eq!(fs.clunk(Fid::new(2)).await, Err(ErrorCode::BadRequest));
+    assert_eq!(status_of(&fs, &g, Fid::new(3)).await, "rejected");
 }
 
 #[tokio::test]
@@ -87,20 +87,20 @@ async fn invalid_v2_request_is_rejected_before_running() {
     let fs = llmfs_with(RecordingProvider {
         requests: Arc::clone(&requests),
     });
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
 
     assert_eq!(
-        commit_request(&fs, &g, Fid(2), br#"{"version":2,"messages":[]}"#).await,
+        commit_request(&fs, &g, Fid::new(2), br#"{"version":2,"messages":[]}"#).await,
         Err(ErrorCode::BadRequest)
     );
-    assert_eq!(status_of(&fs, &g, Fid(3)).await, "rejected");
+    assert_eq!(status_of(&fs, &g, Fid::new(3)).await, "rejected");
     assert!(
         requests.lock().unwrap().is_empty(),
         "invalid v2 documents must not reach the provider"
     );
 
     let events =
-        String::from_utf8(read_all(&fs, &["connections", "default", &g, "events"], Fid(4)).await)
+        String::from_utf8(read_all(&fs, &["connections", "default", &g, "events"], Fid::new(4)).await)
             .unwrap();
     assert!(
         events.contains("\"rejected\""),
@@ -132,14 +132,14 @@ async fn retired_or_invalid_request_documents_never_reach_the_provider() {
 
     for (index, (case, body)) in rejected.into_iter().enumerate() {
         let base = 10 + index as u64 * 3;
-        let generation = clone_gen(&fs, Fid(base)).await;
+        let generation = clone_gen(&fs, Fid::new(base)).await;
         assert_eq!(
-            commit_request(&fs, &generation, Fid(base + 1), body).await,
+            commit_request(&fs, &generation, Fid::new(base + 1), body).await,
             Err(ErrorCode::BadRequest),
             "{case} must fail at commit"
         );
         assert_eq!(
-            status_of(&fs, &generation, Fid(base + 2)).await,
+            status_of(&fs, &generation, Fid::new(base + 2)).await,
             "rejected",
             "{case} must leave a terminal rejected generation"
         );
@@ -153,12 +153,12 @@ async fn retired_or_invalid_request_documents_never_reach_the_provider() {
 #[tokio::test]
 async fn unknown_request_fields_are_rejected() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     assert_eq!(
         commit_request(
             &fs,
             &g,
-            Fid(2),
+            Fid::new(2),
             br#"{"version":2,"messages":[{"role":"user","content":"hi"}],"unknown":true}"#,
         )
         .await,
@@ -169,13 +169,13 @@ async fn unknown_request_fields_are_rejected() {
 #[tokio::test]
 async fn a_started_generation_cannot_be_restarted() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
-    commit_request(&fs, &g, Fid(2), SIMPLE_REQUEST)
+    let g = clone_gen(&fs, Fid::new(1)).await;
+    commit_request(&fs, &g, Fid::new(2), SIMPLE_REQUEST)
         .await
         .unwrap();
     // A second request document into the same Generation is refused.
     assert_eq!(
-        commit_request(&fs, &g, Fid(3), AGAIN_REQUEST).await,
+        commit_request(&fs, &g, Fid::new(3), AGAIN_REQUEST).await,
         Err(ErrorCode::BadRequest)
     );
 }
@@ -183,9 +183,9 @@ async fn a_started_generation_cannot_be_restarted() {
 #[tokio::test]
 async fn a_connection_lists_its_generations() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     let listing =
-        String::from_utf8(read_all(&fs, &["connections", "default"], Fid(2)).await).unwrap();
+        String::from_utf8(read_all(&fs, &["connections", "default"], Fid::new(2)).await).unwrap();
     assert!(listing.lines().any(|l| l == "clone"));
     assert!(
         listing.lines().any(|l| l == g),
@@ -196,24 +196,24 @@ async fn a_connection_lists_its_generations() {
 #[tokio::test]
 async fn distinct_generations_get_distinct_status_qids() {
     let fs = llmfs();
-    let a = clone_gen(&fs, Fid(1)).await;
-    let b = clone_gen(&fs, Fid(2)).await;
+    let a = clone_gen(&fs, Fid::new(1)).await;
+    let b = clone_gen(&fs, Fid::new(2)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(3),
+        Fid::new(3),
         &["connections".into(), "default".into(), a, "status".into()],
     )
     .await
     .unwrap();
-    let pa = fs.stat(Fid(3)).await.unwrap().qid.path;
+    let pa = fs.stat(Fid::new(3)).await.unwrap().qid.path;
     fs.walk(
         Fid::ROOT,
-        Fid(4),
+        Fid::new(4),
         &["connections".into(), "default".into(), b, "status".into()],
     )
     .await
     .unwrap();
-    let pb = fs.stat(Fid(4)).await.unwrap().qid.path;
+    let pb = fs.stat(Fid::new(4)).await.unwrap().qid.path;
     assert_ne!(
         pa, pb,
         "distinct generations must have distinct status qids"
@@ -223,10 +223,10 @@ async fn distinct_generations_get_distinct_status_qids() {
 #[tokio::test]
 async fn status_qid_version_bumps_as_the_generation_advances() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &[
             "connections".into(),
             "default".into(),
@@ -236,29 +236,29 @@ async fn status_qid_version_bumps_as_the_generation_advances() {
     )
     .await
     .unwrap();
-    let v0 = fs.stat(Fid(2)).await.unwrap().qid.version;
-    commit_request(&fs, &g, Fid(3), SIMPLE_REQUEST)
+    let v0 = fs.stat(Fid::new(2)).await.unwrap().qid.version;
+    commit_request(&fs, &g, Fid::new(3), SIMPLE_REQUEST)
         .await
         .unwrap();
-    drain_events(&fs, &g, Fid(4)).await;
+    drain_events(&fs, &g, Fid::new(4)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(5),
+        Fid::new(5),
         &["connections".into(), "default".into(), g, "status".into()],
     )
     .await
     .unwrap();
-    let v1 = fs.stat(Fid(5)).await.unwrap().qid.version;
+    let v1 = fs.stat(Fid::new(5)).await.unwrap().qid.version;
     assert_ne!(v0, v1, "status qid version must change as status advances");
 }
 
 #[tokio::test]
 async fn stat_reports_real_status_length() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &[
             "connections".into(),
             "default".into(),
@@ -268,9 +268,9 @@ async fn stat_reports_real_status_length() {
     )
     .await
     .unwrap();
-    let stat_len = fs.stat(Fid(2)).await.unwrap().length;
+    let stat_len = fs.stat(Fid::new(2)).await.unwrap().length;
     let status =
-        String::from_utf8(read_all(&fs, &["connections", "default", &g, "status"], Fid(3)).await)
+        String::from_utf8(read_all(&fs, &["connections", "default", &g, "status"], Fid::new(3)).await)
             .unwrap();
     assert_eq!(
         stat_len,
@@ -282,22 +282,22 @@ async fn stat_reports_real_status_length() {
 #[tokio::test]
 async fn status_exposes_progress_tokens_and_cost() {
     let fs = llmfs_with(UsageProvider);
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(5),
+        Fid::new(5),
         &["connections".into(), "default".into(), "meter".into()],
     )
     .await
     .unwrap();
-    let meter_v0 = fs.stat(Fid(5)).await.unwrap().qid.version;
+    let meter_v0 = fs.stat(Fid::new(5)).await.unwrap().qid.version;
 
-    commit_request(&fs, &g, Fid(2), SIMPLE_REQUEST)
+    commit_request(&fs, &g, Fid::new(2), SIMPLE_REQUEST)
         .await
         .unwrap();
-    drain_events(&fs, &g, Fid(3)).await;
+    drain_events(&fs, &g, Fid::new(3)).await;
 
-    let status = status_doc_of(&fs, &g, Fid(4)).await;
+    let status = status_doc_of(&fs, &g, Fid::new(4)).await;
     assert_eq!(status["version"], 1);
     assert_eq!(status["generation"], g);
     assert_eq!(status["connection"], "default");
@@ -312,14 +312,14 @@ async fn status_exposes_progress_tokens_and_cost() {
     assert_eq!(status["cost"]["currency"], "USD");
     assert!(status["cost"]["amount_microusd"].is_null());
     assert_eq!(status["cost"]["metered"], false);
-    let meter_v1 = fs.stat(Fid(5)).await.unwrap().qid.version;
+    let meter_v1 = fs.stat(Fid::new(5)).await.unwrap().qid.version;
     assert_ne!(
         meter_v0, meter_v1,
         "meter qid version changes when usage updates token totals"
     );
 
     let meter: serde_json::Value =
-        serde_json::from_slice(&read_all(&fs, &["connections", "default", "meter"], Fid(6)).await)
+        serde_json::from_slice(&read_all(&fs, &["connections", "default", "meter"], Fid::new(6)).await)
             .unwrap();
     assert_eq!(meter["meter"]["generation_starts"], 1);
     assert_eq!(meter["meter"]["total_tokens"], 18);
@@ -331,17 +331,17 @@ async fn terminal_generations_are_reaped_by_retention_policy() {
     let fs = llmfs();
     let mut ids = Vec::new();
     for i in 0..17 {
-        let gen_id = clone_gen(&fs, Fid(10 + i * 3)).await;
-        commit_request(&fs, &gen_id, Fid(11 + i * 3), SIMPLE_REQUEST)
+        let gen_id = clone_gen(&fs, Fid::new(10 + i * 3)).await;
+        commit_request(&fs, &gen_id, Fid::new(11 + i * 3), SIMPLE_REQUEST)
             .await
             .unwrap();
-        drain_events(&fs, &gen_id, Fid(12 + i * 3)).await;
+        drain_events(&fs, &gen_id, Fid::new(12 + i * 3)).await;
         ids.push(gen_id);
     }
 
-    let open_gen = clone_gen(&fs, Fid(1000)).await;
+    let open_gen = clone_gen(&fs, Fid::new(1000)).await;
     let listing =
-        String::from_utf8(read_all(&fs, &["connections", "default"], Fid(1001)).await).unwrap();
+        String::from_utf8(read_all(&fs, &["connections", "default"], Fid::new(1001)).await).unwrap();
     assert!(
         !listing.lines().any(|line| line == ids[0]),
         "oldest terminal Generation should be reaped: {listing:?}"
@@ -357,7 +357,7 @@ async fn terminal_generations_are_reaped_by_retention_policy() {
     assert_eq!(
         fs.walk(
             Fid::ROOT,
-            Fid(1002),
+            Fid::new(1002),
             &[
                 "connections".into(),
                 "default".into(),
@@ -375,24 +375,24 @@ async fn terminal_generations_are_reaped_by_retention_policy() {
 async fn opened_events_stat_survives_retention_reap() {
     let fs = llmfs();
     let mut oldest = String::new();
-    let oldest_events_fid = Fid(12);
+    let oldest_events_fid = Fid::new(12);
 
     for i in 0..17 {
-        let gen_id = clone_gen(&fs, Fid(10 + i * 3)).await;
-        commit_request(&fs, &gen_id, Fid(11 + i * 3), SIMPLE_REQUEST)
+        let gen_id = clone_gen(&fs, Fid::new(10 + i * 3)).await;
+        commit_request(&fs, &gen_id, Fid::new(11 + i * 3), SIMPLE_REQUEST)
             .await
             .unwrap();
-        drain_events(&fs, &gen_id, Fid(12 + i * 3)).await;
+        drain_events(&fs, &gen_id, Fid::new(12 + i * 3)).await;
         if i == 0 {
             oldest = gen_id;
         }
     }
 
-    let _open_gen = clone_gen(&fs, Fid(1000)).await;
+    let _open_gen = clone_gen(&fs, Fid::new(1000)).await;
     assert_eq!(
         fs.walk(
             Fid::ROOT,
-            Fid(1001),
+            Fid::new(1001),
             &[
                 "connections".into(),
                 "default".into(),
@@ -420,12 +420,12 @@ async fn opened_events_stat_survives_retention_reap() {
 #[tokio::test]
 async fn a_reused_fid_is_rejected() {
     let fs = llmfs();
-    fs.walk(Fid::ROOT, Fid(1), &["connections".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["connections".into()])
         .await
         .unwrap();
-    // Fid(1) is live; rebinding it must be refused.
+    // Fid::new(1) is live; rebinding it must be refused.
     assert_eq!(
-        fs.walk(Fid::ROOT, Fid(1), &["connections".into()]).await,
+        fs.walk(Fid::ROOT, Fid::new(1), &["connections".into()]).await,
         Err(ErrorCode::BadRequest)
     );
 }
@@ -435,15 +435,15 @@ async fn a_repeated_clone_open_is_rejected() {
     let fs = llmfs();
     fs.walk(
         Fid::ROOT,
-        Fid(1),
+        Fid::new(1),
         &["connections".into(), "default".into(), "clone".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
     // A second open of the same clone fid must not allocate a second Generation.
     assert_eq!(
-        fs.open(Fid(1), OpenMode::ReadWrite).await,
+        fs.open(Fid::new(1), OpenMode::ReadWrite).await,
         Err(ErrorCode::BadRequest)
     );
 }
@@ -451,10 +451,10 @@ async fn a_repeated_clone_open_is_rejected() {
 #[tokio::test]
 async fn ctl_accepts_a_newline_terminated_abort() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &[
             "connections".into(),
             "default".into(),
@@ -464,20 +464,20 @@ async fn ctl_accepts_a_newline_terminated_abort() {
     )
     .await
     .unwrap();
-    fs.open(Fid(2), OpenMode::Write).await.unwrap();
+    fs.open(Fid::new(2), OpenMode::Write).await.unwrap();
     // `echo abort > ctl` delivers "abort\n".
-    fs.write(Fid(2), 0, b"abort\n").await.unwrap();
-    assert_eq!(status_of(&fs, &g, Fid(3)).await, "aborted");
+    fs.write(Fid::new(2), 0, b"abort\n").await.unwrap();
+    assert_eq!(status_of(&fs, &g, Fid::new(3)).await, "aborted");
 }
 
 #[tokio::test]
 async fn abort_before_commit_makes_the_later_commit_fail() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     // Abort while still open.
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &[
             "connections".into(),
             "default".into(),
@@ -487,17 +487,17 @@ async fn abort_before_commit_makes_the_later_commit_fail() {
     )
     .await
     .unwrap();
-    fs.open(Fid(2), OpenMode::Write).await.unwrap();
-    fs.write(Fid(2), 0, b"abort").await.unwrap();
-    fs.clunk(Fid(2)).await.unwrap();
+    fs.open(Fid::new(2), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(2), 0, b"abort").await.unwrap();
+    fs.clunk(Fid::new(2)).await.unwrap();
     // The aborted Generation cannot then be started by committing a request.
     assert_eq!(
-        commit_request(&fs, &g, Fid(3), SIMPLE_REQUEST).await,
+        commit_request(&fs, &g, Fid::new(3), SIMPLE_REQUEST).await,
         Err(ErrorCode::BadRequest)
     );
     // And a watcher sees a terminal record rather than blocking forever.
     let events =
-        String::from_utf8(read_all(&fs, &["connections", "default", &g, "events"], Fid(4)).await)
+        String::from_utf8(read_all(&fs, &["connections", "default", &g, "events"], Fid::new(4)).await)
             .unwrap();
     assert!(
         events.contains("aborted"),
@@ -508,21 +508,21 @@ async fn abort_before_commit_makes_the_later_commit_fail() {
 #[tokio::test]
 async fn abort_after_done_is_rejected() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
-    commit_request(&fs, &g, Fid(2), SIMPLE_REQUEST)
+    let g = clone_gen(&fs, Fid::new(1)).await;
+    commit_request(&fs, &g, Fid::new(2), SIMPLE_REQUEST)
         .await
         .unwrap();
-    drain_events(&fs, &g, Fid(3)).await; // runs to done
+    drain_events(&fs, &g, Fid::new(3)).await; // runs to done
     fs.walk(
         Fid::ROOT,
-        Fid(4),
+        Fid::new(4),
         &["connections".into(), "default".into(), g, "ctl".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(4), OpenMode::Write).await.unwrap();
+    fs.open(Fid::new(4), OpenMode::Write).await.unwrap();
     assert_eq!(
-        fs.write(Fid(4), 0, b"abort").await,
+        fs.write(Fid::new(4), 0, b"abort").await,
         Err(ErrorCode::BadRequest)
     );
 }
@@ -530,14 +530,14 @@ async fn abort_after_done_is_rejected() {
 #[tokio::test]
 async fn a_running_generation_can_be_aborted() {
     let fs = llmfs_with(HangingProvider);
-    let g = clone_gen(&fs, Fid(1)).await;
-    commit_request(&fs, &g, Fid(2), SIMPLE_REQUEST)
+    let g = clone_gen(&fs, Fid::new(1)).await;
+    commit_request(&fs, &g, Fid::new(2), SIMPLE_REQUEST)
         .await
         .unwrap();
     // The provider never finishes; abort settles the Generation and records it.
     fs.walk(
         Fid::ROOT,
-        Fid(3),
+        Fid::new(3),
         &[
             "connections".into(),
             "default".into(),
@@ -547,22 +547,22 @@ async fn a_running_generation_can_be_aborted() {
     )
     .await
     .unwrap();
-    fs.open(Fid(3), OpenMode::Write).await.unwrap();
-    fs.write(Fid(3), 0, b"abort").await.unwrap();
-    assert_eq!(status_of(&fs, &g, Fid(4)).await, "aborted");
+    fs.open(Fid::new(3), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(3), 0, b"abort").await.unwrap();
+    assert_eq!(status_of(&fs, &g, Fid::new(4)).await, "aborted");
 }
 
 #[tokio::test]
 async fn unregister_connection_aborts_active_generations() {
     let fs = llmfs_with(HangingProvider);
-    let g = clone_gen(&fs, Fid(1)).await;
-    commit_request(&fs, &g, Fid(2), SIMPLE_REQUEST)
+    let g = clone_gen(&fs, Fid::new(1)).await;
+    commit_request(&fs, &g, Fid::new(2), SIMPLE_REQUEST)
         .await
         .unwrap();
 
     fs.walk(
         Fid::ROOT,
-        Fid(3),
+        Fid::new(3),
         &[
             "connections".into(),
             "default".into(),
@@ -572,16 +572,16 @@ async fn unregister_connection_aborts_active_generations() {
     )
     .await
     .unwrap();
-    fs.open(Fid(3), OpenMode::Read).await.unwrap();
+    fs.open(Fid::new(3), OpenMode::Read).await.unwrap();
     fs.unregister_connection("default").await;
 
-    let events = String::from_utf8(fs.read(Fid(3), 0, 65536).await.unwrap()).unwrap();
+    let events = String::from_utf8(fs.read(Fid::new(3), 0, 65536).await.unwrap()).unwrap();
     assert!(
         events.contains("\"aborted\""),
         "unregister appends a terminal aborted event: {events:?}"
     );
     assert_eq!(
-        fs.walk(Fid::ROOT, Fid(4), &["connections".into(), "default".into()])
+        fs.walk(Fid::ROOT, Fid::new(4), &["connections".into(), "default".into()])
             .await,
         Err(ErrorCode::NotFound),
         "the connection endpoint is removed"
@@ -589,7 +589,7 @@ async fn unregister_connection_aborts_active_generations() {
 
     fs.register_connection("default", Box::new(MockLlmProvider::new()));
     let listing =
-        String::from_utf8(read_all(&fs, &["connections", "default"], Fid(5)).await).unwrap();
+        String::from_utf8(read_all(&fs, &["connections", "default"], Fid::new(5)).await).unwrap();
     assert!(
         !listing.lines().any(|line| line == g),
         "old aborted generation must not reappear under a re-registered connection: {listing:?}"
@@ -599,11 +599,11 @@ async fn unregister_connection_aborts_active_generations() {
 #[tokio::test]
 async fn unregister_connection_makes_in_flight_data_commit_fail() {
     let fs = llmfs();
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
 
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &[
             "connections".into(),
             "default".into(),
@@ -613,13 +613,13 @@ async fn unregister_connection_makes_in_flight_data_commit_fail() {
     )
     .await
     .unwrap();
-    fs.open(Fid(2), OpenMode::Write).await.unwrap();
-    fs.write(Fid(2), 0, SIMPLE_REQUEST).await.unwrap();
+    fs.open(Fid::new(2), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(2), 0, SIMPLE_REQUEST).await.unwrap();
 
     fs.unregister_connection("default").await;
 
     assert_eq!(
-        fs.clunk(Fid(2)).await,
+        fs.clunk(Fid::new(2)).await,
         Err(ErrorCode::BadRequest),
         "commit-on-clunk must not report success after unregister discards the Generation"
     );
@@ -628,15 +628,15 @@ async fn unregister_connection_makes_in_flight_data_commit_fail() {
 #[tokio::test]
 async fn an_early_closed_stream_ends_with_a_terminal_error() {
     let fs = llmfs_with(EarlyCloseProvider);
-    let g = clone_gen(&fs, Fid(1)).await;
-    commit_request(&fs, &g, Fid(2), SIMPLE_REQUEST)
+    let g = clone_gen(&fs, Fid::new(1)).await;
+    commit_request(&fs, &g, Fid::new(2), SIMPLE_REQUEST)
         .await
         .unwrap();
     // Tail events: a stream that closes without a finished chunk must still reach a
     // terminal record (error), not block the reader forever.
     fs.walk(
         Fid::ROOT,
-        Fid(3),
+        Fid::new(3),
         &[
             "connections".into(),
             "default".into(),
@@ -646,12 +646,12 @@ async fn an_early_closed_stream_ends_with_a_terminal_error() {
     )
     .await
     .unwrap();
-    fs.open(Fid(3), OpenMode::Read).await.unwrap();
+    fs.open(Fid::new(3), OpenMode::Read).await.unwrap();
     let mut acc = String::new();
     let mut offset = 0u64;
     loop {
         let chunk =
-            tokio::time::timeout(Duration::from_millis(500), fs.read(Fid(3), offset, 65536))
+            tokio::time::timeout(Duration::from_millis(500), fs.read(Fid::new(3), offset, 65536))
                 .await
                 .expect("events stalled without a terminal record")
                 .unwrap();
@@ -665,20 +665,20 @@ async fn an_early_closed_stream_ends_with_a_terminal_error() {
         acc.contains("partial"),
         "the partial text was recorded: {acc:?}"
     );
-    assert_eq!(status_of(&fs, &g, Fid(5)).await, "error");
+    assert_eq!(status_of(&fs, &g, Fid::new(5)).await, "error");
 }
 
 #[tokio::test]
 async fn a_startup_failure_is_terminal() {
     let fs = llmfs_with(StartupFailProvider);
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     // generate_stream errors before a receiver: the commit fails and the
     // Generation is left in a terminal error state (not stuck open).
     assert_eq!(
-        commit_request(&fs, &g, Fid(2), SIMPLE_REQUEST).await,
+        commit_request(&fs, &g, Fid::new(2), SIMPLE_REQUEST).await,
         Err(ErrorCode::Io)
     );
-    assert_eq!(status_of(&fs, &g, Fid(3)).await, "error");
+    assert_eq!(status_of(&fs, &g, Fid::new(3)).await, "error");
 }
 
 /// A provider whose `generate_stream` startup takes a while before returning a
@@ -715,10 +715,10 @@ impl LlmProvider for SlowStartupProvider {
 #[tokio::test]
 async fn abort_during_provider_startup_cancels_it() {
     let fs = Arc::new(llmfs_with(SlowStartupProvider(None)));
-    let g = clone_gen(&fs, Fid(1)).await;
+    let g = clone_gen(&fs, Fid::new(1)).await;
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &[
             "connections".into(),
             "default".into(),
@@ -728,18 +728,18 @@ async fn abort_during_provider_startup_cancels_it() {
     )
     .await
     .unwrap();
-    fs.open(Fid(2), OpenMode::Write).await.unwrap();
-    fs.write(Fid(2), 0, SIMPLE_REQUEST).await.unwrap();
+    fs.open(Fid::new(2), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(2), 0, SIMPLE_REQUEST).await.unwrap();
 
     // Commit in a task: it parks awaiting the slow provider startup.
     let committer = fs.clone();
-    let commit = tokio::spawn(async move { committer.clunk(Fid(2)).await });
+    let commit = tokio::spawn(async move { committer.clunk(Fid::new(2)).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Abort while startup is still in flight.
     fs.walk(
         Fid::ROOT,
-        Fid(3),
+        Fid::new(3),
         &[
             "connections".into(),
             "default".into(),
@@ -749,8 +749,8 @@ async fn abort_during_provider_startup_cancels_it() {
     )
     .await
     .unwrap();
-    fs.open(Fid(3), OpenMode::Write).await.unwrap();
-    fs.write(Fid(3), 0, b"abort").await.unwrap();
+    fs.open(Fid::new(3), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(3), 0, b"abort").await.unwrap();
 
     // The commit returns promptly (the provider future is dropped), well before
     // the 5s startup would finish, and the Generation is aborted.
@@ -759,7 +759,7 @@ async fn abort_during_provider_startup_cancels_it() {
         .expect("commit did not cancel on abort")
         .unwrap();
     assert_eq!(r, Ok(()));
-    assert_eq!(status_of(&fs, &g, Fid(4)).await, "aborted");
+    assert_eq!(status_of(&fs, &g, Fid::new(4)).await, "aborted");
 }
 
 /// A second request must cancel even while another startup owns the provider lock.
@@ -767,12 +767,12 @@ async fn abort_during_provider_startup_cancels_it() {
 async fn abort_while_waiting_for_provider_lock_returns_without_starting() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let fs = Arc::new(llmfs_with(SlowStartupProvider(Some(entered.clone()))));
-    let first = clone_gen(&fs, Fid(100)).await;
-    let second = clone_gen(&fs, Fid(101)).await;
+    let first = clone_gen(&fs, Fid::new(100)).await;
+    let second = clone_gen(&fs, Fid::new(101)).await;
     let first_fs = fs.clone();
     let first_id = first.clone();
     let first_commit = tokio::spawn(async move {
-        commit_request(&first_fs, &first_id, Fid(102), SIMPLE_REQUEST).await
+        commit_request(&first_fs, &first_id, Fid::new(102), SIMPLE_REQUEST).await
     });
     tokio::time::timeout(Duration::from_secs(1), entered.notified())
         .await
@@ -780,31 +780,31 @@ async fn abort_while_waiting_for_provider_lock_returns_without_starting() {
     let second_fs = fs.clone();
     let second_id = second.clone();
     let second_commit = tokio::spawn(async move {
-        commit_request(&second_fs, &second_id, Fid(103), SIMPLE_REQUEST).await
+        commit_request(&second_fs, &second_id, Fid::new(103), SIMPLE_REQUEST).await
     });
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            let status = status_of(&fs, &second, Fid(104)).await;
-            fs.clunk(Fid(104)).await.unwrap();
+            let status = status_of(&fs, &second, Fid::new(104)).await;
+            fs.clunk(Fid::new(104)).await.unwrap();
             if status == "running" {
                 break;
             }
             tokio::task::yield_now().await;
         }
     }).await.expect("second request never entered startup");
-    for (id, fid) in [(&second, Fid(105)), (&first, Fid(106))] {
+    for (id, fid) in [(&second, Fid::new(105)), (&first, Fid::new(106))] {
         fs.walk(Fid::ROOT, fid, &[
             "connections".into(), "default".into(), id.clone(), "ctl".into(),
         ]).await.unwrap();
         fs.open(fid, OpenMode::Write).await.unwrap();
     }
-    fs.write(Fid(105), 0, b"abort").await.unwrap();
+    fs.write(Fid::new(105), 0, b"abort").await.unwrap();
     let second_result = tokio::time::timeout(Duration::from_millis(500), second_commit).await;
     // Always release the first request, including when the regression is present.
-    fs.write(Fid(106), 0, b"abort").await.unwrap();
+    fs.write(Fid::new(106), 0, b"abort").await.unwrap();
     assert_eq!(first_commit.await.unwrap(), Ok(()));
     assert_eq!(second_result.expect("aborted request waited for provider lock").unwrap(), Ok(()));
-    assert_eq!(status_of(&fs, &second, Fid(107)).await, "aborted");
+    assert_eq!(status_of(&fs, &second, Fid::new(107)).await, "aborted");
 }
 
 /// Emits some text then a *finished* chunk whose finish_reason is `stream_error`
@@ -842,14 +842,14 @@ impl LlmProvider for StreamErrorProvider {
 #[tokio::test]
 async fn a_stream_error_finish_reason_is_terminal_error_not_done() {
     let fs = llmfs_with(StreamErrorProvider);
-    let g = clone_gen(&fs, Fid(1)).await;
-    commit_request(&fs, &g, Fid(2), SIMPLE_REQUEST)
+    let g = clone_gen(&fs, Fid::new(1)).await;
+    commit_request(&fs, &g, Fid::new(2), SIMPLE_REQUEST)
         .await
         .unwrap();
     // Tail events to a terminal record.
     fs.walk(
         Fid::ROOT,
-        Fid(3),
+        Fid::new(3),
         &[
             "connections".into(),
             "default".into(),
@@ -859,12 +859,12 @@ async fn a_stream_error_finish_reason_is_terminal_error_not_done() {
     )
     .await
     .unwrap();
-    fs.open(Fid(3), OpenMode::Read).await.unwrap();
+    fs.open(Fid::new(3), OpenMode::Read).await.unwrap();
     let mut acc = String::new();
     let mut offset = 0u64;
     loop {
         let chunk =
-            tokio::time::timeout(Duration::from_millis(500), fs.read(Fid(3), offset, 65536))
+            tokio::time::timeout(Duration::from_millis(500), fs.read(Fid::new(3), offset, 65536))
                 .await
                 .expect("events stalled")
                 .unwrap();
@@ -883,5 +883,5 @@ async fn a_stream_error_finish_reason_is_terminal_error_not_done() {
         "unsafe reason: {acc}"
     );
     assert!(acc.contains("stream_error"));
-    assert_eq!(status_of(&fs, &g, Fid(4)).await, "error");
+    assert_eq!(status_of(&fs, &g, Fid::new(4)).await, "error");
 }

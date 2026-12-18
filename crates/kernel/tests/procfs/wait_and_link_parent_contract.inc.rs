@@ -86,7 +86,7 @@ impl BlockingWaitRunner {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("runner did not start for pid {}", pid.0));
+        .unwrap_or_else(|_| panic!("runner did not start for pid {}", pid.as_u64()));
     }
 
     async fn wait_aborted(&self, pid: Pid) {
@@ -99,7 +99,7 @@ impl BlockingWaitRunner {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("runner task was not aborted for pid {}", pid.0));
+        .unwrap_or_else(|_| panic!("runner task was not aborted for pid {}", pid.as_u64()));
     }
 }
 
@@ -139,30 +139,30 @@ impl ProcessRunner for BlockingWaitRunner {
 #[tokio::test]
 async fn proc_wait_is_read_only_stream_on_pid_and_self_and_blocks_until_exit() {
     let fs = proc();
-    let pid = spawn(&fs, Fid(10)).await;
+    let pid = spawn(&fs, Fid::new(10)).await;
     let pid_num: u64 = pid.parse().unwrap();
 
     // Directory listing exposes `wait`.
-    let listing = String::from_utf8(read_at(&fs, &[&pid], Fid(11)).await.unwrap()).unwrap();
+    let listing = String::from_utf8(read_at(&fs, &[&pid], Fid::new(11)).await.unwrap()).unwrap();
     assert!(
         listing.lines().any(|entry| entry == "wait"),
         "expected `wait` in /proc/{pid} listing: {listing:?}"
     );
 
     // `/proc/<pid>/wait` stat reports read-only `FileKind::Stream` with length 0 while alive.
-    fs.walk(Fid::ROOT, Fid(12), &[pid.clone(), "wait".into()])
+    fs.walk(Fid::ROOT, Fid::new(12), &[pid.clone(), "wait".into()])
         .await
         .unwrap();
-    let stat = fs.stat(Fid(12)).await.unwrap();
+    let stat = fs.stat(Fid::new(12)).await.unwrap();
     assert_eq!(stat.qid.kind, alan_ap::FileKind::Stream);
     assert!(!stat.writable);
     assert_eq!(stat.length, 0);
-    fs.clunk(Fid(12)).await.unwrap();
+    fs.clunk(Fid::new(12)).await.unwrap();
 
     // `/proc/self/wait` exposes the same read-only stream and rejects all write-intent opens at dial time.
-    let self_view = fs.for_spawner(Some(Pid(pid_num)), Namespace::new(), Credentials::user("alan"));
+    let self_view = fs.for_spawner(Some(Pid::new(pid_num)), Namespace::new(), Credentials::user("alan"));
     let self_listing =
-        String::from_utf8(read_at(&self_view, &["self"], Fid(13)).await.unwrap()).unwrap();
+        String::from_utf8(read_at(&self_view, &["self"], Fid::new(13)).await.unwrap()).unwrap();
     assert!(self_listing.lines().any(|entry| entry == "wait"));
 
     for (index, mode) in [
@@ -173,7 +173,7 @@ async fn proc_wait_is_read_only_stream_on_pid_and_self_and_blocks_until_exit() {
     .into_iter()
     .enumerate()
     {
-        let fid_pid = Fid(20 + index as u64);
+        let fid_pid = Fid::new(20 + index as u64);
         fs.walk(Fid::ROOT, fid_pid, &[pid.clone(), "wait".into()])
             .await
             .unwrap();
@@ -184,7 +184,7 @@ async fn proc_wait_is_read_only_stream_on_pid_and_self_and_blocks_until_exit() {
         );
         fs.clunk(fid_pid).await.unwrap();
 
-        let fid_self = Fid(30 + index as u64);
+        let fid_self = Fid::new(30 + index as u64);
         self_view
             .walk(Fid::ROOT, fid_self, &["self".into(), "wait".into()])
             .await
@@ -201,11 +201,11 @@ async fn proc_wait_is_read_only_stream_on_pid_and_self_and_blocks_until_exit() {
     let fs_waiter = fs.clone();
     let pid_waiter = pid.clone();
     let pid_reader =
-        tokio::spawn(async move { wait_stream_read(&fs_waiter, &[&pid_waiter, "wait"], Fid(40)).await });
+        tokio::spawn(async move { wait_stream_read(&fs_waiter, &[&pid_waiter, "wait"], Fid::new(40)).await });
 
     let self_waiter = self_view.clone();
     let self_reader =
-        tokio::spawn(async move { wait_stream_read(&self_waiter, &["self", "wait"], Fid(41)).await });
+        tokio::spawn(async move { wait_stream_read(&self_waiter, &["self", "wait"], Fid::new(41)).await });
 
     // Neither reader resolves while the process is still running.
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -213,7 +213,7 @@ async fn proc_wait_is_read_only_stream_on_pid_and_self_and_blocks_until_exit() {
     assert!(!self_reader.is_finished());
 
     // Normal exit unblocks both waiters immediately with the exact terminal JSON line.
-    fs.record_exit(Pid(pid_num), 0).await;
+    fs.record_exit(Pid::new(pid_num), 0).await;
 
     let pid_bytes = tokio::time::timeout(std::time::Duration::from_secs(1), pid_reader)
         .await
@@ -228,11 +228,11 @@ async fn proc_wait_is_read_only_stream_on_pid_and_self_and_blocks_until_exit() {
     assert_wait_record(&self_bytes, pid_num, 0, "normal");
 
     // `stat.length` reflects the retained terminal JSON record length after exit.
-    fs.walk(Fid::ROOT, Fid(42), &[pid.clone(), "wait".into()])
+    fs.walk(Fid::ROOT, Fid::new(42), &[pid.clone(), "wait".into()])
         .await
         .unwrap();
-    assert_eq!(fs.stat(Fid(42)).await.unwrap().length, pid_bytes.len() as u64);
-    fs.clunk(Fid(42)).await.unwrap();
+    assert_eq!(fs.stat(Fid::new(42)).await.unwrap().length, pid_bytes.len() as u64);
+    fs.clunk(Fid::new(42)).await.unwrap();
 }
 
 #[tokio::test]
@@ -240,12 +240,12 @@ async fn proc_wait_post_exit_read_is_immediate_and_covers_failed_and_cancelled_r
     let fs = proc();
 
     // Case 1: failed exit recorded before any consumer attaches to `wait`.
-    let failed_pid = spawn(&fs, Fid(10)).await;
+    let failed_pid = spawn(&fs, Fid::new(10)).await;
     let failed_num: u64 = failed_pid.parse().unwrap();
-    fs.record_exit(Pid(failed_num), 42).await;
+    fs.record_exit(Pid::new(failed_num), 42).await;
 
     // Repeated late reads from offset 0 return immediately without blocking.
-    for fid in [Fid(11), Fid(12)] {
+    for fid in [Fid::new(11), Fid::new(12)] {
         let bytes = tokio::time::timeout(
             std::time::Duration::from_millis(100),
             wait_stream_read(&fs, &[&failed_pid, "wait"], fid),
@@ -256,13 +256,13 @@ async fn proc_wait_post_exit_read_is_immediate_and_covers_failed_and_cancelled_r
     }
 
     // Offset-chunked read also works cleanly from the retained stream.
-    fs.walk(Fid::ROOT, Fid(13), &[failed_pid.clone(), "wait".into()])
+    fs.walk(Fid::ROOT, Fid::new(13), &[failed_pid.clone(), "wait".into()])
         .await
         .unwrap();
-    fs.open(Fid(13), OpenMode::Read).await.unwrap();
-    let first_chunk = fs.read(Fid(13), 0, 10).await.unwrap();
-    let rest = fs.read(Fid(13), first_chunk.len() as u64, 4096).await.unwrap();
-    fs.clunk(Fid(13)).await.unwrap();
+    fs.open(Fid::new(13), OpenMode::Read).await.unwrap();
+    let first_chunk = fs.read(Fid::new(13), 0, 10).await.unwrap();
+    let rest = fs.read(Fid::new(13), first_chunk.len() as u64, 4096).await.unwrap();
+    fs.clunk(Fid::new(13)).await.unwrap();
     let mut combined = first_chunk;
     combined.extend_from_slice(&rest);
     assert_wait_record(&combined, failed_num, 42, "failed");
@@ -273,27 +273,27 @@ async fn proc_wait_post_exit_read_is_immediate_and_covers_failed_and_cancelled_r
         .enumerate()
     {
         let base = 20 + (idx as u64) * 10;
-        let cancelled_pid = spawn(&fs, Fid(base)).await;
+        let cancelled_pid = spawn(&fs, Fid::new(base)).await;
         let cancelled_num: u64 = cancelled_pid.parse().unwrap();
 
-        fs.walk(Fid::ROOT, Fid(base + 1), &[cancelled_pid.clone(), "ctl".into()])
+        fs.walk(Fid::ROOT, Fid::new(base + 1), &[cancelled_pid.clone(), "ctl".into()])
             .await
             .unwrap();
-        fs.open(Fid(base + 1), OpenMode::Write).await.unwrap();
-        fs.write(Fid(base + 1), 0, cmd).await.unwrap();
-        fs.clunk(Fid(base + 1)).await.unwrap();
+        fs.open(Fid::new(base + 1), OpenMode::Write).await.unwrap();
+        fs.write(Fid::new(base + 1), 0, cmd).await.unwrap();
+        fs.clunk(Fid::new(base + 1)).await.unwrap();
 
         // Duplicate cancel must not append a second JSON line or clobber the wait stream.
-        fs.walk(Fid::ROOT, Fid(base + 2), &[cancelled_pid.clone(), "ctl".into()])
+        fs.walk(Fid::ROOT, Fid::new(base + 2), &[cancelled_pid.clone(), "ctl".into()])
             .await
             .unwrap();
-        fs.open(Fid(base + 2), OpenMode::Write).await.unwrap();
-        fs.write(Fid(base + 2), 0, b"cancel").await.unwrap();
-        fs.clunk(Fid(base + 2)).await.unwrap();
+        fs.open(Fid::new(base + 2), OpenMode::Write).await.unwrap();
+        fs.write(Fid::new(base + 2), 0, b"cancel").await.unwrap();
+        fs.clunk(Fid::new(base + 2)).await.unwrap();
 
         let bytes = tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            wait_stream_read(&fs, &[&cancelled_pid, "wait"], Fid(base + 3)),
+            wait_stream_read(&fs, &[&cancelled_pid, "wait"], Fid::new(base + 3)),
         )
         .await
         .expect("post-cancel /proc/<pid>/wait read must succeed immediately");
@@ -318,67 +318,67 @@ async fn link_parent_cascades_multi_level_cancellation_across_all_parent_exit_re
         let fs = ProcFs::new().with_runner(runner.clone());
 
         // Spawn root parent A.
-        let root_str = spawn_exec_with_link(&fs, Fid(10), "/bin/root", serde_json::json!([]), false).await;
-        let root_pid = Pid(root_str.parse().unwrap());
+        let root_str = spawn_exec_with_link(&fs, Fid::new(10), "/bin/root", serde_json::json!([]), false).await;
+        let root_pid = Pid::new(root_str.parse().unwrap());
         runner.wait_started(root_pid).await;
 
         // Spawn B (linked to A) and U (unlinked control child of A) via ProcFs::for_spawner.
         let a_spawner = fs.for_spawner(Some(root_pid), Namespace::new(), Credentials::user("alan"));
         let b_str =
-            spawn_exec_with_link(&a_spawner, Fid(11), "/bin/b", serde_json::json!([]), true).await;
-        let b_pid = Pid(b_str.parse().unwrap());
+            spawn_exec_with_link(&a_spawner, Fid::new(11), "/bin/b", serde_json::json!([]), true).await;
+        let b_pid = Pid::new(b_str.parse().unwrap());
         let u_str =
-            spawn_exec_with_link(&a_spawner, Fid(12), "/bin/u", serde_json::json!([]), false).await;
-        let u_pid = Pid(u_str.parse().unwrap());
+            spawn_exec_with_link(&a_spawner, Fid::new(12), "/bin/u", serde_json::json!([]), false).await;
+        let u_pid = Pid::new(u_str.parse().unwrap());
         runner.wait_started(b_pid).await;
         runner.wait_started(u_pid).await;
 
         // Spawn C (linked to B) and D (linked to C) -> 3 levels deep below A.
         let b_spawner = fs.for_spawner(Some(b_pid), Namespace::new(), Credentials::user("alan"));
         let c_str =
-            spawn_exec_with_link(&b_spawner, Fid(13), "/bin/c", serde_json::json!([]), true).await;
-        let c_pid = Pid(c_str.parse().unwrap());
+            spawn_exec_with_link(&b_spawner, Fid::new(13), "/bin/c", serde_json::json!([]), true).await;
+        let c_pid = Pid::new(c_str.parse().unwrap());
         runner.wait_started(c_pid).await;
 
         let c_spawner = fs.for_spawner(Some(c_pid), Namespace::new(), Credentials::user("alan"));
         let d_str =
-            spawn_exec_with_link(&c_spawner, Fid(14), "/bin/d", serde_json::json!([]), true).await;
-        let d_pid = Pid(d_str.parse().unwrap());
+            spawn_exec_with_link(&c_spawner, Fid::new(14), "/bin/d", serde_json::json!([]), true).await;
+        let d_pid = Pid::new(d_str.parse().unwrap());
         runner.wait_started(d_pid).await;
 
         // Spawn U_child (linked to U) to prove an unlinked parent insulates its subtree.
         let u_spawner = fs.for_spawner(Some(u_pid), Namespace::new(), Credentials::user("alan"));
         let u_child_str = spawn_exec_with_link(
             &u_spawner,
-            Fid(15),
+            Fid::new(15),
             "/bin/u-child",
             serde_json::json!([]),
             true,
         )
         .await;
-        let u_child_pid = Pid(u_child_str.parse().unwrap());
+        let u_child_pid = Pid::new(u_child_str.parse().unwrap());
         runner.wait_started(u_child_pid).await;
 
         // Attach pre-exit blocking waiters on B, C, D, and unlinked control U.
         let fs_b = fs.clone();
         let b_wait_str = b_str.clone();
         let b_waiter = tokio::spawn(async move {
-            wait_stream_read(&fs_b, &[&b_wait_str, "wait"], Fid(100)).await
+            wait_stream_read(&fs_b, &[&b_wait_str, "wait"], Fid::new(100)).await
         });
         let fs_c = fs.clone();
         let c_wait_str = c_str.clone();
         let c_waiter = tokio::spawn(async move {
-            wait_stream_read(&fs_c, &[&c_wait_str, "wait"], Fid(101)).await
+            wait_stream_read(&fs_c, &[&c_wait_str, "wait"], Fid::new(101)).await
         });
         let fs_d = fs.clone();
         let d_wait_str = d_str.clone();
         let d_waiter = tokio::spawn(async move {
-            wait_stream_read(&fs_d, &[&d_wait_str, "wait"], Fid(102)).await
+            wait_stream_read(&fs_d, &[&d_wait_str, "wait"], Fid::new(102)).await
         });
         let fs_u = fs.clone();
         let u_wait_str = u_str.clone();
         let u_waiter = tokio::spawn(async move {
-            wait_stream_read(&fs_u, &[&u_wait_str, "wait"], Fid(103)).await
+            wait_stream_read(&fs_u, &[&u_wait_str, "wait"], Fid::new(103)).await
         });
 
         // Exit parent A with the mode under test.
@@ -392,19 +392,19 @@ async fn link_parent_cascades_multi_level_cancellation_across_all_parent_exit_re
                 (9, "failed")
             }
             ParentExitMode::Cancelled => {
-                fs.walk(Fid::ROOT, Fid(200), &[root_str.clone(), "ctl".into()])
+                fs.walk(Fid::ROOT, Fid::new(200), &[root_str.clone(), "ctl".into()])
                     .await
                     .unwrap();
-                fs.open(Fid(200), OpenMode::Write).await.unwrap();
-                fs.write(Fid(200), 0, b"cancel").await.unwrap();
-                fs.clunk(Fid(200)).await.unwrap();
+                fs.open(Fid::new(200), OpenMode::Write).await.unwrap();
+                fs.write(Fid::new(200), 0, b"cancel").await.unwrap();
+                fs.clunk(Fid::new(200)).await.unwrap();
                 (130, "cancelled")
             }
         };
 
         // Parent A's wait stream reflects its own exit code and reason.
-        let root_wait = wait_stream_read(&fs, &[&root_str, "wait"], Fid(201)).await;
-        assert_wait_record(&root_wait, root_pid.0, expected_root_code, expected_root_reason);
+        let root_wait = wait_stream_read(&fs, &[&root_str, "wait"], Fid::new(201)).await;
+        assert_wait_record(&root_wait, root_pid.as_u64(), expected_root_code, expected_root_reason);
 
         // Linked descendants B, C, D all unblock immediately with cancelled records and aborted tasks.
         let b_wait = tokio::time::timeout(std::time::Duration::from_secs(1), b_waiter)
@@ -420,9 +420,9 @@ async fn link_parent_cascades_multi_level_cancellation_across_all_parent_exit_re
             .expect("linked great-grandchild D must unblock on parent exit")
             .unwrap();
 
-        assert_wait_record(&b_wait, b_pid.0, 130, "cancelled");
-        assert_wait_record(&c_wait, c_pid.0, 130, "cancelled");
-        assert_wait_record(&d_wait, d_pid.0, 130, "cancelled");
+        assert_wait_record(&b_wait, b_pid.as_u64(), 130, "cancelled");
+        assert_wait_record(&c_wait, c_pid.as_u64(), 130, "cancelled");
+        assert_wait_record(&d_wait, d_pid.as_u64(), 130, "cancelled");
 
         runner.wait_aborted(b_pid).await;
         runner.wait_aborted(c_pid).await;
@@ -435,12 +435,12 @@ async fn link_parent_cascades_multi_level_cancellation_across_all_parent_exit_re
             "link_parent: false child U must remain running when parent exits"
         );
         assert_eq!(
-            String::from_utf8(read_at(&fs, &[&u_str, "status"], Fid(202)).await.unwrap()).unwrap(),
+            String::from_utf8(read_at(&fs, &[&u_str, "status"], Fid::new(202)).await.unwrap()).unwrap(),
             "running\n"
         );
         assert_eq!(
             String::from_utf8(
-                read_at(&fs, &[&u_child_str, "status"], Fid(203))
+                read_at(&fs, &[&u_child_str, "status"], Fid::new(203))
                     .await
                     .unwrap()
             )
@@ -454,9 +454,9 @@ async fn link_parent_cascades_multi_level_cancellation_across_all_parent_exit_re
             .await
             .unwrap()
             .unwrap();
-        assert_wait_record(&u_wait, u_pid.0, 0, "normal");
-        let u_child_wait = wait_stream_read(&fs, &[&u_child_str, "wait"], Fid(204)).await;
-        assert_wait_record(&u_child_wait, u_child_pid.0, 130, "cancelled");
+        assert_wait_record(&u_wait, u_pid.as_u64(), 0, "normal");
+        let u_child_wait = wait_stream_read(&fs, &[&u_child_str, "wait"], Fid::new(204)).await;
+        assert_wait_record(&u_child_wait, u_child_pid.as_u64(), 130, "cancelled");
         runner.wait_aborted(u_child_pid).await;
     }
 }
@@ -481,21 +481,21 @@ async fn link_parent_cascades_through_rebound_proc_clone_commits_in_child_namesp
                 proc_clone
                     .call(Request::Walk {
                         fid: Fid::ROOT,
-                        newfid: Fid(900),
+                        newfid: Fid::new(900),
                         names: proc_clone.rel.clone(),
                     })
                     .await
                     .unwrap();
                 proc_clone
                     .call(Request::Open {
-                        fid: Fid(900),
+                        fid: Fid::new(900),
                         mode: OpenMode::ReadWrite,
                     })
                     .await
                     .unwrap();
                 let grandchild = match proc_clone
                     .call(Request::Read {
-                        fid: Fid(900),
+                        fid: Fid::new(900),
                         offset: 0,
                         count: 64,
                     })
@@ -514,14 +514,14 @@ async fn link_parent_cascades_through_rebound_proc_clone_commits_in_child_namesp
                 .to_string();
                 proc_clone
                     .call(Request::Write {
-                        fid: Fid(900),
+                        fid: Fid::new(900),
                         offset: 0,
                         data: spec.into_bytes(),
                     })
                     .await
                     .unwrap();
                 proc_clone
-                    .call(Request::Clunk { fid: Fid(900) })
+                    .call(Request::Clunk { fid: Fid::new(900) })
                     .await
                     .unwrap();
                 *self.grandchild_pid.lock().unwrap() = Some(grandchild);
@@ -544,14 +544,14 @@ async fn link_parent_cascades_through_rebound_proc_clone_commits_in_child_namesp
         grandchild_pid: Arc::clone(&grandchild_pid),
         grandchild_ready: Arc::clone(&grandchild_ready),
         release_parent: Arc::clone(&release_parent),
-        parent_pid: Pid(1),
+        parent_pid: Pid::new(1),
     });
     let fs = ProcFs::new().with_runner(runner);
 
     let parent_str =
-        spawn_exec_with_link(&fs, Fid(10), "/bin/parent", serde_json::json!([]), false).await;
-    let parent_pid = Pid(parent_str.parse().unwrap());
-    assert_eq!(parent_pid, Pid(1));
+        spawn_exec_with_link(&fs, Fid::new(10), "/bin/parent", serde_json::json!([]), false).await;
+    let parent_pid = Pid::new(parent_str.parse().unwrap());
+    assert_eq!(parent_pid, Pid::new(1));
 
     let mut parent_ns = Namespace::new();
     parent_ns.mount(
@@ -566,7 +566,7 @@ async fn link_parent_cascades_through_rebound_proc_clone_commits_in_child_namesp
     let spawner = fs.for_spawner(Some(parent_pid), parent_ns, Credentials::user("alan"));
     let child_str = spawn_exec_with_link(
         &spawner,
-        Fid(20),
+        Fid::new(20),
         "/bin/child",
         serde_json::json!([{"path": "/proc", "access": "rw"}]),
         true,
@@ -585,24 +585,24 @@ async fn link_parent_cascades_through_rebound_proc_clone_commits_in_child_namesp
 
     let parent_wait = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        wait_stream_read(&fs, &[&parent_str, "wait"], Fid(30)),
+        wait_stream_read(&fs, &[&parent_str, "wait"], Fid::new(30)),
     )
     .await
     .unwrap();
     let child_wait = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        wait_stream_read(&fs, &[&child_str, "wait"], Fid(31)),
+        wait_stream_read(&fs, &[&child_str, "wait"], Fid::new(31)),
     )
     .await
     .unwrap();
     let grandchild_wait = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        wait_stream_read(&fs, &[&grandchild_str, "wait"], Fid(32)),
+        wait_stream_read(&fs, &[&grandchild_str, "wait"], Fid::new(32)),
     )
     .await
     .unwrap();
 
-    assert_wait_record(&parent_wait, parent_pid.0, 0, "normal");
+    assert_wait_record(&parent_wait, parent_pid.as_u64(), 0, "normal");
     assert_wait_record(&child_wait, child_pid, 130, "cancelled");
     assert_wait_record(&grandchild_wait, grandchild_num, 130, "cancelled");
 }
@@ -612,17 +612,17 @@ async fn linked_child_committed_after_parent_exit_publishes_cancelled_wait_immed
     let runner = Arc::new(CaptureRunner::new());
     let fs = ProcFs::new().with_runner(runner.clone());
 
-    let parent_str = spawn(&fs, Fid(10)).await;
-    let parent_pid = Pid(parent_str.parse().unwrap());
+    let parent_str = spawn(&fs, Fid::new(10)).await;
+    let parent_pid = Pid::new(parent_str.parse().unwrap());
     let spawner = fs.for_spawner(Some(parent_pid), Namespace::new(), Credentials::user("alan"));
 
     // Begin clone while parent is alive.
     spawner
-        .walk(Fid::ROOT, Fid(11), &["clone".to_string()])
+        .walk(Fid::ROOT, Fid::new(11), &["clone".to_string()])
         .await
         .unwrap();
-    spawner.open(Fid(11), OpenMode::ReadWrite).await.unwrap();
-    let child_str = String::from_utf8(spawner.read(Fid(11), 0, 64).await.unwrap()).unwrap();
+    spawner.open(Fid::new(11), OpenMode::ReadWrite).await.unwrap();
+    let child_str = String::from_utf8(spawner.read(Fid::new(11), 0, 64).await.unwrap()).unwrap();
     let child_num: u64 = child_str.parse().unwrap();
     let exec = serde_json::json!({
         "executable": "/bin/late-child",
@@ -631,17 +631,17 @@ async fn linked_child_committed_after_parent_exit_publishes_cancelled_wait_immed
         "link_parent": true,
     })
     .to_string();
-    spawner.write(Fid(11), 0, exec.as_bytes()).await.unwrap();
+    spawner.write(Fid::new(11), 0, exec.as_bytes()).await.unwrap();
 
     // Parent exits before child commits.
     fs.record_exit(parent_pid, 0).await;
 
     // Commit linked child -> immediately cancelled, wait stream ready, runner never invoked.
-    spawner.clunk(Fid(11)).await.unwrap();
+    spawner.clunk(Fid::new(11)).await.unwrap();
 
     let child_wait = tokio::time::timeout(
         std::time::Duration::from_millis(100),
-        wait_stream_read(&fs, &[&child_str, "wait"], Fid(12)),
+        wait_stream_read(&fs, &[&child_str, "wait"], Fid::new(12)),
     )
     .await
     .expect("late-committed linked child must immediately expose cancelled wait record");
@@ -652,7 +652,7 @@ async fn linked_child_committed_after_parent_exit_publishes_cancelled_wait_immed
             .lock()
             .unwrap()
             .iter()
-            .any(|inv| inv.pid == Pid(child_num)),
+            .any(|inv| inv.pid == Pid::new(child_num)),
         "runner must not execute a linked child whose parent already exited"
     );
 }

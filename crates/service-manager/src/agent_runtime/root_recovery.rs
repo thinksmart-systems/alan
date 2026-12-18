@@ -382,7 +382,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let pid = manager.root_pid();
-                if pid.0 != 0 && pid != old_pid {
+                if pid.as_u64() != 0 && pid != old_pid {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -404,7 +404,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let pid = manager_b.root_pid();
-                if pid.0 != 0 && pid != old_pid_b {
+                if pid.as_u64() != 0 && pid != old_pid_b {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -508,7 +508,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let pid = manager.root_pid();
-                if pid.0 != 0 && pid != old_pid {
+                if pid.as_u64() != 0 && pid != old_pid {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

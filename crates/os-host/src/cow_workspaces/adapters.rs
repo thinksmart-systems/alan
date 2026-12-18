@@ -274,7 +274,11 @@ impl CowArenaWorkspaceAdapter {
         host_mount: Arc<HostMountService>,
         parent_pid: Pid,
     ) -> Self {
-        Self::with_dynamic_parent_pid(manager, host_mount, Arc::new(AtomicU64::new(parent_pid.0)))
+        Self::with_dynamic_parent_pid(
+            manager,
+            host_mount,
+            Arc::new(AtomicU64::new(parent_pid.as_u64())),
+        )
     }
 
     /// Construct an executable-arena workspace adapter tracking a dynamic Root `parent_pid`.
@@ -299,7 +303,7 @@ impl CowArenaWorkspaceAdapter {
     }
 
     fn current_parent_pid(&self) -> Pid {
-        Pid(self.parent_pid.load(Ordering::Acquire))
+        Pid::new(self.parent_pid.load(Ordering::Acquire))
     }
 }
 
@@ -338,7 +342,8 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
         {
             return Err(format!(
                 "parent Process {} does not hold active source_grant `{}`",
-                parent_pid.0, request.source_grant
+                parent_pid.as_u64(),
+                request.source_grant
             ));
         }
         let host_root = resolve_grant_host_root(&self.host_mount, &request.source_grant)?;
@@ -514,7 +519,7 @@ impl CowWorkspaceIsolationAdapter {
         parent_pid: Pid,
     ) -> Self {
         let adapter = Self::new(manager);
-        adapter.attach(host_mount, Arc::new(AtomicU64::new(parent_pid.0)));
+        adapter.attach(host_mount, Arc::new(AtomicU64::new(parent_pid.as_u64())));
         adapter
     }
 
@@ -540,7 +545,7 @@ impl CowWorkspaceIsolationAdapter {
             .map(|pid| pid.load(Ordering::Acquire))
             .filter(|&pid| pid > 0)
             .ok_or_else(|| anyhow::anyhow!("Root PID is not bound to CoW isolation port"))?;
-        Ok((host_mount, Pid(pid_val)))
+        Ok((host_mount, Pid::new(pid_val)))
     }
 }
 
@@ -561,12 +566,12 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
             .get()
             .ok_or_else(|| anyhow::anyhow!("missing Host Mount authority"))?;
         anyhow::ensure!(
-            service.process_holds_grant(Pid(owner), grant),
+            service.process_holds_grant(Pid::new(owner), grant),
             "guest source grant is no longer active"
         );
         self.run_guest(
             isolation,
-            (Pid(owner), grant.to_owned()),
+            (Pid::new(owner), grant.to_owned()),
             service.clone(),
             command,
             files,
@@ -583,7 +588,7 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
         anyhow::ensure!(
             host_mount.process_holds_grant(parent_pid, &request.source_grant_id),
             "parent Process {} does not hold active source_grant `{}`",
-            parent_pid.0,
+            parent_pid.as_u64(),
             request.source_grant_id
         );
         let host_root = resolve_grant_host_root(&host_mount, &request.source_grant_id)

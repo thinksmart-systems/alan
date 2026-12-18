@@ -573,7 +573,7 @@ where
 
     let host = AlanOsHost::boot(config, paths.clone()).await?;
     let status = host.status().clone();
-    let root_pid = host.root_pid().0;
+    let root_pid = host.root_pid().as_u64();
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let mut server = tokio::spawn(async move {

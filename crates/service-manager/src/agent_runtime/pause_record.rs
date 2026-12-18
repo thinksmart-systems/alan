@@ -8,7 +8,7 @@ pub(super) async fn read_child_pause(
     shell: &alan_shell::Shell,
     pid: Pid,
 ) -> Result<Option<AgentExecutablePause>> {
-    let requests_path = format!("/agent/{}/requests", pid.0);
+    let requests_path = format!("/agent/{}/requests", pid.as_u64());
     for request_id in shell.ls(&requests_path).await? {
         if matches!(request_id.as_str(), "clone" | "events") {
             continue;

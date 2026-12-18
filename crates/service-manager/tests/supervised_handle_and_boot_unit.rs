@@ -41,7 +41,7 @@ impl FileServer for BlockingReadFs {
         Ok(Qid {
             kind: FileKind::Stream,
             version: 0,
-            path: newfid.0,
+            path: newfid.as_u64(),
         })
     }
 
@@ -49,7 +49,7 @@ impl FileServer for BlockingReadFs {
         Ok(Qid {
             kind: FileKind::Stream,
             version: 0,
-            path: fid.0,
+            path: fid.as_u64(),
         })
     }
 
@@ -69,7 +69,7 @@ impl FileServer for BlockingReadFs {
             qid: Qid {
                 kind: FileKind::Stream,
                 version: 0,
-                path: fid.0,
+                path: fid.as_u64(),
             },
             length: 0,
             executable: false,
@@ -102,7 +102,7 @@ async fn supervised_handle_starts_unbound_and_rejects_ops_with_io() {
     assert_eq!(handle.generation(), 0);
     assert!(!handle.is_bound());
     assert_eq!(
-        handle.walk(Fid::ROOT, Fid(1), &[]).await,
+        handle.walk(Fid::ROOT, Fid::new(1), &[]).await,
         Err(ErrorCode::Io)
     );
     assert_eq!(handle.stat(Fid::ROOT).await, Err(ErrorCode::Io));
@@ -123,30 +123,33 @@ async fn supervised_handle_stale_generation_fids_fail_with_io_across_all_ops() {
 
     // Create a file and a subdirectory in generation 1, plus walk a separate fid to each.
     handle
-        .create(Fid::ROOT, Fid(1), "doc", FileKind::File)
+        .create(Fid::ROOT, Fid::new(1), "doc", FileKind::File)
         .await
         .unwrap();
-    handle.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
-    assert_eq!(handle.write(Fid(1), 0, b"gen1-data").await.unwrap(), 9);
+    handle.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
+    assert_eq!(handle.write(Fid::new(1), 0, b"gen1-data").await.unwrap(), 9);
 
     handle
-        .create(Fid::ROOT, Fid(2), "dir", FileKind::Dir)
+        .create(Fid::ROOT, Fid::new(2), "dir", FileKind::Dir)
         .await
         .unwrap();
 
     // Also hold an unopened fid walked in generation 1 to test stale `open`.
     handle
-        .walk(Fid::ROOT, Fid(3), &["doc".to_string()])
+        .walk(Fid::ROOT, Fid::new(3), &["doc".to_string()])
         .await
         .unwrap();
 
     // Hold a commit-on-clunk style write-only buffered fid in generation 1.
     handle
-        .walk(Fid::ROOT, Fid(4), &["doc".to_string()])
+        .walk(Fid::ROOT, Fid::new(4), &["doc".to_string()])
         .await
         .unwrap();
-    handle.open(Fid(4), OpenMode::Write).await.unwrap();
-    assert_eq!(handle.write(Fid(4), 0, b"stale-write").await.unwrap(), 11);
+    handle.open(Fid::new(4), OpenMode::Write).await.unwrap();
+    assert_eq!(
+        handle.write(Fid::new(4), 0, b"stale-write").await.unwrap(),
+        11
+    );
 
     // Simulate restart: deactivate then rebind to a fresh generation 2 server.
     handle.deactivate();
@@ -160,41 +163,52 @@ async fn supervised_handle_stale_generation_fids_fail_with_io_across_all_ops() {
 
     // Pre-restart fids must fail cleanly with ErrorCode::Io across every FileServer op.
     assert_eq!(
-        handle.open(Fid(3), OpenMode::Read).await,
+        handle.open(Fid::new(3), OpenMode::Read).await,
         Err(ErrorCode::Io)
     );
-    assert_eq!(handle.read(Fid(1), 0, 64).await, Err(ErrorCode::Io));
-    assert_eq!(handle.write(Fid(1), 0, b"mutate").await, Err(ErrorCode::Io));
-    assert_eq!(handle.stat(Fid(1)).await, Err(ErrorCode::Io));
-    assert_eq!(handle.walk(Fid(2), Fid(50), &[]).await, Err(ErrorCode::Io));
+    assert_eq!(handle.read(Fid::new(1), 0, 64).await, Err(ErrorCode::Io));
+    assert_eq!(
+        handle.write(Fid::new(1), 0, b"mutate").await,
+        Err(ErrorCode::Io)
+    );
+    assert_eq!(handle.stat(Fid::new(1)).await, Err(ErrorCode::Io));
+    assert_eq!(
+        handle.walk(Fid::new(2), Fid::new(50), &[]).await,
+        Err(ErrorCode::Io)
+    );
     assert_eq!(
         handle
-            .create(Fid(2), Fid(51), "child", FileKind::File)
+            .create(Fid::new(2), Fid::new(51), "child", FileKind::File)
             .await,
         Err(ErrorCode::Io)
     );
-    assert_eq!(handle.remove(Fid(1)).await, Err(ErrorCode::Io));
-    assert_eq!(handle.clunk(Fid(1)).await, Err(ErrorCode::Io));
-    assert_eq!(handle.clunk(Fid(2)).await, Err(ErrorCode::Io));
-    assert_eq!(handle.clunk(Fid(3)).await, Err(ErrorCode::Io));
+    assert_eq!(handle.remove(Fid::new(1)).await, Err(ErrorCode::Io));
+    assert_eq!(handle.clunk(Fid::new(1)).await, Err(ErrorCode::Io));
+    assert_eq!(handle.clunk(Fid::new(2)).await, Err(ErrorCode::Io));
+    assert_eq!(handle.clunk(Fid::new(3)).await, Err(ErrorCode::Io));
     // Stale write-buffered fid clunk must return Io and never mutate generation 2.
-    assert_eq!(handle.clunk(Fid(4)).await, Err(ErrorCode::Io));
+    assert_eq!(handle.clunk(Fid::new(4)).await, Err(ErrorCode::Io));
 
     // Generation 2 server remains untouched (no "doc" or "dir" from gen 1).
     assert_eq!(
-        handle.walk(Fid::ROOT, Fid(10), &["doc".to_string()]).await,
+        handle
+            .walk(Fid::ROOT, Fid::new(10), &["doc".to_string()])
+            .await,
         Err(ErrorCode::NotFound)
     );
 
     // Fresh walk/create from Fid::ROOT binds transparently to generation 2.
     handle
-        .create(Fid::ROOT, Fid(11), "fresh", FileKind::File)
+        .create(Fid::ROOT, Fid::new(11), "fresh", FileKind::File)
         .await
         .unwrap();
-    handle.open(Fid(11), OpenMode::ReadWrite).await.unwrap();
-    assert_eq!(handle.write(Fid(11), 0, b"gen2").await.unwrap(), 4);
-    assert_eq!(handle.read(Fid(11), 0, 16).await.unwrap(), b"gen2");
-    handle.clunk(Fid(11)).await.unwrap();
+    handle
+        .open(Fid::new(11), OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    assert_eq!(handle.write(Fid::new(11), 0, b"gen2").await.unwrap(), 4);
+    assert_eq!(handle.read(Fid::new(11), 0, 16).await.unwrap(), b"gen2");
+    handle.clunk(Fid::new(11)).await.unwrap();
 }
 
 #[tokio::test]
@@ -204,28 +218,28 @@ async fn supervised_handle_rebind_reused_server_isolates_fids_and_allows_fresh_w
     assert_eq!(handle.bind(shared_server.clone()), 1);
 
     handle
-        .walk(Fid::ROOT, Fid(1), &["banner".to_string()])
+        .walk(Fid::ROOT, Fid::new(1), &["banner".to_string()])
         .await
         .unwrap();
-    handle.open(Fid(1), OpenMode::Read).await.unwrap();
-    assert_eq!(handle.read(Fid(1), 0, 32).await.unwrap(), b"hello");
+    handle.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    assert_eq!(handle.read(Fid::new(1), 0, 32).await.unwrap(), b"hello");
 
     // Direct rebind without deactivate still increments generation monotonically.
     assert_eq!(handle.bind(shared_server.clone()), 2);
     assert_eq!(handle.generation(), 2);
 
-    // Old Fid(1) is rejected even though the backing Arc is the same FileServer.
-    assert_eq!(handle.read(Fid(1), 0, 32).await, Err(ErrorCode::Io));
-    assert_eq!(handle.stat(Fid(1)).await, Err(ErrorCode::Io));
+    // Old Fid::new(1) is rejected even though the backing Arc is the same FileServer.
+    assert_eq!(handle.read(Fid::new(1), 0, 32).await, Err(ErrorCode::Io));
+    assert_eq!(handle.stat(Fid::new(1)).await, Err(ErrorCode::Io));
 
-    // A fresh walk reusing client Fid(1) succeeds transparently on the new generation.
+    // A fresh walk reusing client Fid::new(1) succeeds transparently on the new generation.
     handle
-        .walk(Fid::ROOT, Fid(1), &["banner".to_string()])
+        .walk(Fid::ROOT, Fid::new(1), &["banner".to_string()])
         .await
         .unwrap();
-    handle.open(Fid(1), OpenMode::Read).await.unwrap();
-    assert_eq!(handle.read(Fid(1), 0, 32).await.unwrap(), b"hello");
-    handle.clunk(Fid(1)).await.unwrap();
+    handle.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    assert_eq!(handle.read(Fid::new(1), 0, 32).await.unwrap(), b"hello");
+    handle.clunk(Fid::new(1)).await.unwrap();
 
     // Third bind advances generation to 3.
     assert_eq!(handle.bind(shared_server), 3);
@@ -242,13 +256,13 @@ async fn supervised_handle_deactivate_clears_active_server_without_deadlocking_i
     });
     let handle = SupervisedHandle::bound(blocking);
     handle
-        .walk(Fid::ROOT, Fid(1), &["events".to_string()])
+        .walk(Fid::ROOT, Fid::new(1), &["events".to_string()])
         .await
         .unwrap();
-    handle.open(Fid(1), OpenMode::Read).await.unwrap();
+    handle.open(Fid::new(1), OpenMode::Read).await.unwrap();
 
     let reader_handle = handle.clone();
-    let reader = tokio::spawn(async move { reader_handle.read(Fid(1), 0, 64).await });
+    let reader = tokio::spawn(async move { reader_handle.read(Fid::new(1), 0, 64).await });
     entered_read.notified().await;
 
     // Deactivate and rebind must NOT deadlock while the gen-1 stream read is awaiting.
@@ -256,10 +270,10 @@ async fn supervised_handle_deactivate_clears_active_server_without_deadlocking_i
     assert!(!handle.is_bound());
     assert_eq!(handle.generation(), 1);
     assert_eq!(
-        handle.walk(Fid::ROOT, Fid(2), &[]).await,
+        handle.walk(Fid::ROOT, Fid::new(2), &[]).await,
         Err(ErrorCode::Io)
     );
-    assert_eq!(handle.stat(Fid(1)).await, Err(ErrorCode::Io));
+    assert_eq!(handle.stat(Fid::new(1)).await, Err(ErrorCode::Io));
 
     let replacement = Arc::new(MemFs::with_read_only_file(
         "status",
@@ -269,17 +283,20 @@ async fn supervised_handle_deactivate_clears_active_server_without_deadlocking_i
 
     // Fresh walk immediately works against generation 2 while the old reader is still parked.
     handle
-        .walk(Fid::ROOT, Fid(2), &["status".to_string()])
+        .walk(Fid::ROOT, Fid::new(2), &["status".to_string()])
         .await
         .unwrap();
-    handle.open(Fid(2), OpenMode::Read).await.unwrap();
-    assert_eq!(handle.read(Fid(2), 0, 64).await.unwrap(), b"restarted\n");
-    handle.clunk(Fid(2)).await.unwrap();
+    handle.open(Fid::new(2), OpenMode::Read).await.unwrap();
+    assert_eq!(
+        handle.read(Fid::new(2), 0, 64).await.unwrap(),
+        b"restarted\n"
+    );
+    handle.clunk(Fid::new(2)).await.unwrap();
 
     release_read.notify_one();
     assert_eq!(reader.await.unwrap(), Ok(b"event\n".to_vec()));
     // The pre-restart fid is still stale on subsequent ops.
-    assert_eq!(handle.clunk(Fid(1)).await, Err(ErrorCode::Io));
+    assert_eq!(handle.clunk(Fid::new(1)).await, Err(ErrorCode::Io));
 }
 
 #[tokio::test]
@@ -308,7 +325,7 @@ async fn supervised_handle_through_srvfs_and_mountfs_rejects_stale_fids_and_rebi
         transport
             .call(Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(10),
+                newfid: Fid::new(10),
                 names: vec!["mnt".into(), "demo".into(), "version".into()],
             })
             .await,
@@ -324,20 +341,20 @@ async fn supervised_handle_through_srvfs_and_mountfs_rejects_stale_fids_and_rebi
 
     // Pre-restart MountFs fid fails cleanly with ErrorCode::Io.
     assert_eq!(
-        transport.call(Request::Stat { fid: Fid(10) }).await,
+        transport.call(Request::Stat { fid: Fid::new(10) }).await,
         Err(ErrorCode::Io)
     );
     assert_eq!(
         transport
             .call(Request::Open {
-                fid: Fid(10),
+                fid: Fid::new(10),
                 mode: OpenMode::Read,
             })
             .await,
         Err(ErrorCode::Io)
     );
     assert_eq!(
-        transport.call(Request::Clunk { fid: Fid(10) }).await,
+        transport.call(Request::Clunk { fid: Fid::new(10) }).await,
         Err(ErrorCode::Io)
     );
 

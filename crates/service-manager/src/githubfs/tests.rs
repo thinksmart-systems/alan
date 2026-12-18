@@ -132,70 +132,78 @@ async fn ap_fid_lifecycle_and_write_failed_guard_hold() {
     );
 
     // Read-only files reject Write/ReadWrite at open.
-    fs.walk(Fid::ROOT, Fid(1), &["status".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["status".into()])
         .await
         .unwrap();
     assert_eq!(
-        fs.open(Fid(1), OpenMode::Write).await,
+        fs.open(Fid::new(1), OpenMode::Write).await,
         Err(ErrorCode::NoAccess)
     );
     assert_eq!(
-        fs.open(Fid(1), OpenMode::ReadWrite).await,
+        fs.open(Fid::new(1), OpenMode::ReadWrite).await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(1)).await.unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
 
-    fs.walk(Fid::ROOT, Fid(2), &["events".into()])
+    fs.walk(Fid::ROOT, Fid::new(2), &["events".into()])
         .await
         .unwrap();
     assert_eq!(
-        fs.open(Fid(2), OpenMode::Write).await,
+        fs.open(Fid::new(2), OpenMode::Write).await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(2)).await.unwrap();
+    fs.clunk(Fid::new(2)).await.unwrap();
 
     // Reopening an already-open fid is rejected.
-    fs.walk(Fid::ROOT, Fid(3), &["ctl".into()]).await.unwrap();
-    fs.open(Fid(3), OpenMode::Write).await.unwrap();
+    fs.walk(Fid::ROOT, Fid::new(3), &["ctl".into()])
+        .await
+        .unwrap();
+    fs.open(Fid::new(3), OpenMode::Write).await.unwrap();
     assert_eq!(
-        fs.open(Fid(3), OpenMode::Read).await,
+        fs.open(Fid::new(3), OpenMode::Read).await,
         Err(ErrorCode::BadRequest)
     );
     // Valid write followed by overflowing write marks `write_failed`; clunk must NOT commit.
-    fs.write(Fid(3), 0, b"watch other/repo").await.unwrap();
+    fs.write(Fid::new(3), 0, b"watch other/repo").await.unwrap();
     assert_eq!(
-        fs.write(Fid(3), (MAX_CTL_BYTES + 1) as u64, b"x").await,
+        fs.write(Fid::new(3), (MAX_CTL_BYTES + 1) as u64, b"x")
+            .await,
         Err(ErrorCode::BadRequest)
     );
-    fs.clunk(Fid(3)).await.unwrap();
+    fs.clunk(Fid::new(3)).await.unwrap();
 
-    fs.walk(Fid::ROOT, Fid(4), &["status".into()])
+    fs.walk(Fid::ROOT, Fid::new(4), &["status".into()])
         .await
         .unwrap();
-    fs.open(Fid(4), OpenMode::Read).await.unwrap();
-    let status_bytes = fs.read(Fid(4), 0, 4096).await.unwrap();
-    fs.clunk(Fid(4)).await.unwrap();
+    fs.open(Fid::new(4), OpenMode::Read).await.unwrap();
+    let status_bytes = fs.read(Fid::new(4), 0, 4096).await.unwrap();
+    fs.clunk(Fid::new(4)).await.unwrap();
     let status_text = String::from_utf8(status_bytes).unwrap();
     assert!(!status_text.contains("other/repo"), "{status_text}");
 
     // Zero-write open+clunk does nothing, whereas explicit zero-byte write fails closed.
-    fs.walk(Fid::ROOT, Fid(5), &["ctl".into()]).await.unwrap();
-    fs.open(Fid(5), OpenMode::Write).await.unwrap();
-    fs.clunk(Fid(5)).await.unwrap();
+    fs.walk(Fid::ROOT, Fid::new(5), &["ctl".into()])
+        .await
+        .unwrap();
+    fs.open(Fid::new(5), OpenMode::Write).await.unwrap();
+    fs.clunk(Fid::new(5)).await.unwrap();
 
-    fs.walk(Fid::ROOT, Fid(6), &["ctl".into()]).await.unwrap();
-    fs.open(Fid(6), OpenMode::Write).await.unwrap();
-    fs.write(Fid(6), 0, b"").await.unwrap();
-    assert_eq!(fs.clunk(Fid(6)).await, Err(ErrorCode::BadRequest));
+    fs.walk(Fid::ROOT, Fid::new(6), &["ctl".into()])
+        .await
+        .unwrap();
+    fs.open(Fid::new(6), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(6), 0, b"").await.unwrap();
+    assert_eq!(fs.clunk(Fid::new(6)).await, Err(ErrorCode::BadRequest));
 
     // Create/remove unsupported.
     assert_eq!(
-        fs.create(Fid::ROOT, Fid(7), "foo", FileKind::File).await,
+        fs.create(Fid::ROOT, Fid::new(7), "foo", FileKind::File)
+            .await,
         Err(ErrorCode::Unsupported)
     );
     fs.walk(
         Fid::ROOT,
-        Fid(8),
+        Fid::new(8),
         &[
             "repos".into(),
             "acme".into(),
@@ -206,8 +214,8 @@ async fn ap_fid_lifecycle_and_write_failed_guard_hold() {
     )
     .await
     .unwrap();
-    assert_eq!(fs.remove(Fid(8)).await, Err(ErrorCode::Unsupported));
-    fs.clunk(Fid(8)).await.unwrap();
+    assert_eq!(fs.remove(Fid::new(8)).await, Err(ErrorCode::Unsupported));
+    fs.clunk(Fid::new(8)).await.unwrap();
 }
 
 #[cfg(unix)]
@@ -781,7 +789,7 @@ async fn on_demand_readonly_mount_walks_and_reads_without_ctl_write() {
     );
     for bad_owner in ["", ".", "..", "bad/owner", "bad owner"] {
         assert_eq!(
-            fs.walk(Fid::ROOT, Fid(99), &["repos".into(), bad_owner.into()])
+            fs.walk(Fid::ROOT, Fid::new(99), &["repos".into(), bad_owner.into()])
                 .await,
             Err(ErrorCode::NotFound),
             "bad owner `{bad_owner}` should fail"
@@ -842,7 +850,7 @@ async fn directory_stat_skips_backend_listing_calls() {
         &["repos", "acme", "alan", "pulls"],
     ];
     for (idx, path) in dir_paths.iter().enumerate() {
-        let fid = Fid((idx + 10) as u64);
+        let fid = Fid::new((idx + 10) as u64);
         let names: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
         fs.walk(Fid::ROOT, fid, &names).await.unwrap();
         let st = fs.stat(fid).await.unwrap();
@@ -853,17 +861,17 @@ async fn directory_stat_skips_backend_listing_calls() {
     assert_eq!(backend.counts(), (0, 0, 0));
 
     // Events stream and regular files still report computed byte lengths.
-    fs.walk(Fid::ROOT, Fid(20), &["events".into()])
+    fs.walk(Fid::ROOT, Fid::new(20), &["events".into()])
         .await
         .unwrap();
-    assert!(fs.stat(Fid(20)).await.unwrap().length > 0);
-    fs.clunk(Fid(20)).await.unwrap();
+    assert!(fs.stat(Fid::new(20)).await.unwrap().length > 0);
+    fs.clunk(Fid::new(20)).await.unwrap();
 
-    fs.walk(Fid::ROOT, Fid(21), &["status".into()])
+    fs.walk(Fid::ROOT, Fid::new(21), &["status".into()])
         .await
         .unwrap();
-    assert!(fs.stat(Fid(21)).await.unwrap().length > 0);
-    fs.clunk(Fid(21)).await.unwrap();
+    assert!(fs.stat(Fid::new(21)).await.unwrap().length > 0);
+    fs.clunk(Fid::new(21)).await.unwrap();
     assert_eq!(backend.counts(), (0, 0, 0));
 }
 

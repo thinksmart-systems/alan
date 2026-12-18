@@ -186,8 +186,8 @@ async fn agent_io_output_writes_to_the_proc_output_stream() {
         .bind_process(pid.clone(), Arc::new(AgentFs::new()))
         .await;
 
-    let io_fid = Fid(9_100);
-    let output_fid = Fid(9_101);
+    let io_fid = Fid::new(9_100);
+    let output_fid = Fid::new(9_101);
     agent_root
         .walk(Fid::ROOT, io_fid, &[pid.clone(), "io".to_string()])
         .await
@@ -233,8 +233,8 @@ async fn agent_io_input_writes_to_the_proc_input_stream() {
         .bind_process(pid.clone(), Arc::new(AgentFs::new()))
         .await;
 
-    let io_fid = Fid(9_150);
-    let input_fid = Fid(9_151);
+    let io_fid = Fid::new(9_150);
+    let input_fid = Fid::new(9_151);
     agent_root
         .walk(Fid::ROOT, io_fid, &[pid.clone(), "io".to_string()])
         .await
@@ -283,7 +283,7 @@ async fn direct_proc_output_writes_publish_agent_events() {
         .bind_process(pid.clone(), Arc::new(AgentFs::new()))
         .await;
 
-    let output_fid = Fid(9_200);
+    let output_fid = Fid::new(9_200);
     proc.walk(
         Fid::ROOT,
         output_fid,
@@ -323,7 +323,7 @@ async fn direct_proc_input_writes_publish_agent_events() {
         .bind_process(pid.clone(), Arc::new(AgentFs::new()))
         .await;
 
-    let input_fid = Fid(9_250);
+    let input_fid = Fid::new(9_250);
     proc.walk(
         Fid::ROOT,
         input_fid,
@@ -410,7 +410,7 @@ async fn direct_proc_cancel_publishes_agent_lifecycle_events() {
         .bind_process(pid.clone(), Arc::new(AgentFs::new()))
         .await;
 
-    let ctl_fid = Fid(9_274);
+    let ctl_fid = Fid::new(9_274);
     proc.walk(Fid::ROOT, ctl_fid, &[pid.clone(), "ctl".to_string()])
         .await
         .unwrap();
@@ -435,7 +435,7 @@ async fn bind_process_replays_existing_proc_io_events_in_order() {
         .await
         .unwrap();
 
-    let output_fid = Fid(9_275);
+    let output_fid = Fid::new(9_275);
     proc.walk(
         Fid::ROOT,
         output_fid,
@@ -447,7 +447,7 @@ async fn bind_process_replays_existing_proc_io_events_in_order() {
     proc.write(output_fid, 0, b"early output").await.unwrap();
     proc.clunk(output_fid).await.unwrap();
 
-    let input_fid = Fid(9_276);
+    let input_fid = Fid::new(9_276);
     proc.walk(
         Fid::ROOT,
         input_fid,
@@ -486,7 +486,7 @@ async fn failed_proc_overlay_walk_does_not_clunk_unbound_proc_fid() {
 
     assert_eq!(
         agent_root
-            .walk(Fid::ROOT, Fid(9_300), &["1".into(), "status".into()])
+            .walk(Fid::ROOT, Fid::new(9_300), &["1".into(), "status".into()])
             .await,
         Err(ErrorCode::BadRequest)
     );
@@ -508,7 +508,7 @@ async fn failed_backing_walk_does_not_clunk_unbound_backing_fid() {
 
     assert_eq!(
         agent_root
-            .walk(Fid::ROOT, Fid(9_350), &[pid, "file".to_string()])
+            .walk(Fid::ROOT, Fid::new(9_350), &[pid, "file".to_string()])
             .await,
         Err(ErrorCode::BadRequest)
     );
@@ -530,7 +530,7 @@ async fn failed_stat_after_delegated_walk_releases_backing_fid() {
 
     assert_eq!(
         agent_root
-            .walk(Fid::ROOT, Fid(9_360), &[pid, "file".to_string()])
+            .walk(Fid::ROOT, Fid::new(9_360), &[pid, "file".to_string()])
             .await,
         Err(ErrorCode::Io)
     );
@@ -549,12 +549,12 @@ async fn agent_children_are_derived_from_proc_parentage() {
         .await
         .unwrap();
     let spawner = proc.for_spawner(
-        Some(Pid(parent.parse::<u64>().unwrap())),
+        Some(Pid::new(parent.parse::<u64>().unwrap())),
         Namespace::new(),
         Credentials::user("alan"),
     );
-    let child = spawn_on_proc(&spawner, Fid(10_000)).await;
-    let unbound_child = spawn_on_proc(&spawner, Fid(10_001)).await;
+    let child = spawn_on_proc(&spawner, Fid::new(10_000)).await;
+    let unbound_child = spawn_on_proc(&spawner, Fid::new(10_001)).await;
 
     agent_root
         .bind_process(parent.clone(), Arc::new(AgentFs::new()))
@@ -602,7 +602,7 @@ async fn child_registration_wakes_parent_events_stream() {
         .await
         .unwrap();
     let spawner = proc.for_spawner(
-        Some(Pid(parent.parse::<u64>().unwrap())),
+        Some(Pid::new(parent.parse::<u64>().unwrap())),
         Namespace::new(),
         Credentials::user("alan"),
     );
@@ -611,7 +611,7 @@ async fn child_registration_wakes_parent_events_stream() {
         .bind_process(parent.clone(), parent_agent.clone())
         .await;
 
-    let events_fid = Fid(10_100);
+    let events_fid = Fid::new(10_100);
     agent_root
         .walk(
             Fid::ROOT,
@@ -631,7 +631,7 @@ async fn child_registration_wakes_parent_events_stream() {
         "events reader should block before the child is registered"
     );
 
-    let child = spawn_on_proc(&spawner, Fid(10_101)).await;
+    let child = spawn_on_proc(&spawner, Fid::new(10_101)).await;
     agent_root
         .bind_process(child.clone(), Arc::new(AgentFs::new()))
         .await;
@@ -660,7 +660,7 @@ async fn agent_children_qid_versions_change_with_listing() {
         .bind_process(parent.clone(), Arc::new(AgentFs::new()))
         .await;
 
-    let empty_fid = Fid(11_000);
+    let empty_fid = Fid::new(11_000);
     agent_root
         .walk(
             Fid::ROOT,
@@ -673,16 +673,16 @@ async fn agent_children_qid_versions_change_with_listing() {
     agent_root.clunk(empty_fid).await.unwrap();
 
     let spawner = proc.for_spawner(
-        Some(Pid(parent.parse::<u64>().unwrap())),
+        Some(Pid::new(parent.parse::<u64>().unwrap())),
         Namespace::new(),
         Credentials::user("alan"),
     );
-    let child = spawn_on_proc(&spawner, Fid(11_001)).await;
+    let child = spawn_on_proc(&spawner, Fid::new(11_001)).await;
     agent_root
         .bind_process(child.clone(), Arc::new(AgentFs::new()))
         .await;
 
-    let child_fid = Fid(11_002);
+    let child_fid = Fid::new(11_002);
     agent_root
         .walk(Fid::ROOT, child_fid, &[parent, "children".to_string()])
         .await
@@ -713,7 +713,7 @@ async fn agent_root_namespaces_backing_qids_by_pid() {
         .bind_process(second.clone(), Arc::new(AgentFs::new()))
         .await;
 
-    let first_fid = Fid(12_000);
+    let first_fid = Fid::new(12_000);
     let first_qid = agent_root
         .walk(
             Fid::ROOT,
@@ -724,7 +724,7 @@ async fn agent_root_namespaces_backing_qids_by_pid() {
         .unwrap();
     let first_stat_qid = agent_root.stat(first_fid).await.unwrap().qid;
 
-    let second_fid = Fid(12_001);
+    let second_fid = Fid::new(12_001);
     let second_qid = agent_root
         .walk(
             Fid::ROOT,
@@ -754,7 +754,7 @@ async fn agent_root_rejects_creates_for_overlay_reserved_names() {
         .bind_process(pid.clone(), Arc::new(MemFs::new()))
         .await;
 
-    let dir_fid = Fid(13_000);
+    let dir_fid = Fid::new(13_000);
     agent_root
         .walk(Fid::ROOT, dir_fid, std::slice::from_ref(&pid))
         .await
@@ -762,7 +762,7 @@ async fn agent_root_rejects_creates_for_overlay_reserved_names() {
     for (idx, name) in ["children", "status", "ctl", "io"].into_iter().enumerate() {
         assert_eq!(
             agent_root
-                .create(dir_fid, Fid(13_001 + idx as u64), name, FileKind::File)
+                .create(dir_fid, Fid::new(13_001 + idx as u64), name, FileKind::File)
                 .await,
             Err(ErrorCode::BadRequest),
             "{name} should stay reserved for the overlay"
@@ -781,7 +781,7 @@ async fn concurrent_walk_rechecks_newfid_before_insert() {
     let backing = Arc::new(RacingWalkFs::new());
     agent_root.bind_process(pid.clone(), backing.clone()).await;
 
-    let shared_fid = Fid(14_000);
+    let shared_fid = Fid::new(14_000);
     let first = {
         let agent_root = agent_root.clone();
         let pid = pid.clone();

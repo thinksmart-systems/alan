@@ -396,7 +396,7 @@ async fn generate_once(root: InProcessTransport, message: &str) -> String {
 }
 
 async fn open_llm_generation(root: &InProcessTransport, path: &str) -> String {
-    let fid = Fid(NEXT_TEST_FID.fetch_add(1, Ordering::Relaxed));
+    let fid = Fid::new(NEXT_TEST_FID.fetch_add(1, Ordering::Relaxed));
     root.call(Request::Walk {
         fid: Fid::ROOT,
         newfid: fid,

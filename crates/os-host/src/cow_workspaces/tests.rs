@@ -684,14 +684,14 @@ async fn mnt_projection_hides_raw_paths_and_enforces_rw_vs_ro_mounts() {
     let service = HostMountService::new(Arc::new(NativeHostMountExportAdapter));
     let contender_ns = LiveNamespace::new(Namespace::new());
     let verifier_ns = LiveNamespace::new(Namespace::new());
-    service.register_process(Pid(10), contender_ns.clone());
-    service.register_process(Pid(11), verifier_ns.clone());
+    service.register_process(Pid::new(10), contender_ns.clone());
+    service.register_process(Pid::new(11), verifier_ns.clone());
 
     let rw_grant = mgr
         .project_into_process(
             &summary.workspace_ref,
             &service,
-            Pid(10),
+            Pid::new(10),
             "/mnt/work",
             HostMountAccess::ReadWrite,
         )
@@ -700,7 +700,7 @@ async fn mnt_projection_hides_raw_paths_and_enforces_rw_vs_ro_mounts() {
         .project_into_process(
             &summary.workspace_ref,
             &service,
-            Pid(11),
+            Pid::new(11),
             "/mnt/verify",
             HostMountAccess::ReadOnly,
         )
@@ -717,28 +717,28 @@ async fn mnt_projection_hides_raw_paths_and_enforces_rw_vs_ro_mounts() {
     contender_root
         .call(Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(1),
+            newfid: Fid::new(1),
             names: vec!["mnt".into(), "work".into(), "code.rs".into()],
         })
         .await
         .unwrap();
     contender_root
         .call(Request::Open {
-            fid: Fid(1),
+            fid: Fid::new(1),
             mode: OpenMode::Write,
         })
         .await
         .unwrap();
     contender_root
         .call(Request::Write {
-            fid: Fid(1),
+            fid: Fid::new(1),
             offset: 0,
             data: b"fn main() { /* contender */ }\n".to_vec(),
         })
         .await
         .unwrap();
     contender_root
-        .call(Request::Clunk { fid: Fid(1) })
+        .call(Request::Clunk { fid: Fid::new(1) })
         .await
         .unwrap();
 
@@ -753,7 +753,7 @@ async fn mnt_projection_hides_raw_paths_and_enforces_rw_vs_ro_mounts() {
     verifier_root
         .call(Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(2),
+            newfid: Fid::new(2),
             names: vec!["mnt".into(), "verify".into(), "code.rs".into()],
         })
         .await
@@ -761,7 +761,7 @@ async fn mnt_projection_hides_raw_paths_and_enforces_rw_vs_ro_mounts() {
     assert_eq!(
         verifier_root
             .call(Request::Open {
-                fid: Fid(2),
+                fid: Fid::new(2),
                 mode: OpenMode::Write,
             })
             .await,
@@ -802,14 +802,14 @@ async fn mnt_projection_hides_raw_paths_and_enforces_rw_vs_ro_mounts() {
     // Read back contender edit via verifier aP view.
     verifier_root
         .call(Request::Open {
-            fid: Fid(2),
+            fid: Fid::new(2),
             mode: OpenMode::Read,
         })
         .await
         .unwrap();
     let Response::Read { data } = verifier_root
         .call(Request::Read {
-            fid: Fid(2),
+            fid: Fid::new(2),
             offset: 0,
             count: 256,
         })

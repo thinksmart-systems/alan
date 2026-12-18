@@ -318,11 +318,11 @@ async fn live_typesafe_profile_through_mounted_connection() {
         .unwrap();
     let names = |tail: &str| vec!["connections".into(), "evaluation".into(), tail.into()];
     llmfs
-        .walk(Fid::ROOT, Fid(1), &names("evaluate"))
+        .walk(Fid::ROOT, Fid::new(1), &names("evaluate"))
         .await
         .unwrap();
-    llmfs.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
-    let id = String::from_utf8(llmfs.read(Fid(1), 0, 100).await.unwrap()).unwrap();
+    llmfs.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
+    let id = String::from_utf8(llmfs.read(Fid::new(1), 0, 100).await.unwrap()).unwrap();
     let path = |tail: &str| {
         vec![
             "connections".into(),
@@ -331,22 +331,25 @@ async fn live_typesafe_profile_through_mounted_connection() {
             tail.into(),
         ]
     };
-    llmfs.walk(Fid::ROOT, Fid(2), &path("data")).await.unwrap();
-    llmfs.open(Fid(2), OpenMode::Write).await.unwrap();
+    llmfs
+        .walk(Fid::ROOT, Fid::new(2), &path("data"))
+        .await
+        .unwrap();
+    llmfs.open(Fid::new(2), OpenMode::Write).await.unwrap();
     let body = serde_json::to_vec(&serde_json::json!({"version":1,"schema":"choice.v1",
         "input":"fn main() {}", "candidates":[{"id":"rust","description":"Rust source code"},
         {"id":"python","description":"Python source code"}],"deadline_ms":10000}))
     .unwrap();
-    llmfs.write(Fid(2), 0, &body).await.unwrap();
-    llmfs.clunk(Fid(2)).await.unwrap();
+    llmfs.write(Fid::new(2), 0, &body).await.unwrap();
+    llmfs.clunk(Fid::new(2)).await.unwrap();
     llmfs
-        .walk(Fid::ROOT, Fid(3), &path("events"))
+        .walk(Fid::ROOT, Fid::new(3), &path("events"))
         .await
         .unwrap();
-    llmfs.open(Fid(3), OpenMode::Read).await.unwrap();
+    llmfs.open(Fid::new(3), OpenMode::Read).await.unwrap();
     let bytes = tokio::time::timeout(
         std::time::Duration::from_secs(12),
-        llmfs.read(Fid(3), 0, 65536),
+        llmfs.read(Fid::new(3), 0, 65536),
     )
     .await
     .unwrap()
@@ -467,7 +470,9 @@ async fn live_typesafe_profile_through_root_machine() {
         }
     })
     .await;
-    let selected = manager.connection().selected_profile(manager.root_pid().0);
+    let selected = manager
+        .connection()
+        .selected_profile(manager.root_pid().as_u64());
     let default_profile = manager.connection().default_profile();
     manager.shutdown().await.unwrap();
     let observation = result.expect("Root shadow evaluation did not settle");

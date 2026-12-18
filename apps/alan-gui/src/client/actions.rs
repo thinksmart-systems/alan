@@ -91,13 +91,13 @@ mod tests {
     async fn command_results_use_the_submission_id_even_for_identical_commands() {
         let fs = Arc::new(MemFs::writable());
         let entries = [
-            (Fid::ROOT, Fid(201), "agent", FileKind::Dir),
-            (Fid(201), Fid(202), "actions", FileKind::Dir),
-            (Fid(202), Fid(203), "a1", FileKind::Dir),
-            (Fid(203), Fid(204), "name", FileKind::File),
-            (Fid(203), Fid(205), "status", FileKind::File),
-            (Fid(203), Fid(206), "result", FileKind::File),
-            (Fid(203), Fid(207), "output", FileKind::File),
+            (Fid::ROOT, Fid::new(201), "agent", FileKind::Dir),
+            (Fid::new(201), Fid::new(202), "actions", FileKind::Dir),
+            (Fid::new(202), Fid::new(203), "a1", FileKind::Dir),
+            (Fid::new(203), Fid::new(204), "name", FileKind::File),
+            (Fid::new(203), Fid::new(205), "status", FileKind::File),
+            (Fid::new(203), Fid::new(206), "result", FileKind::File),
+            (Fid::new(203), Fid::new(207), "output", FileKind::File),
         ];
         for (parent, fid, name, kind) in entries {
             fs.create(parent, fid, name, kind).await.unwrap();

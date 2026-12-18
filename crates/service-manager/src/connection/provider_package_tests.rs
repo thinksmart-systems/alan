@@ -308,7 +308,7 @@ async fn bundled_anthropic_provider_install_bind_invoke_and_uninstall_revokes_av
             .contains(&captured.connection)
     );
     // Invoke generation directly through Alan's `/mnt/llm` file server boundary:
-    let clone_fid = alan_ap::Fid(701);
+    let clone_fid = alan_ap::Fid::new(701);
     let alan_ap::Response::Walk { .. } = captured
         .root
         .call(alan_ap::Request::Walk {
@@ -375,7 +375,7 @@ async fn bundled_anthropic_provider_install_bind_invoke_and_uninstall_revokes_av
         final_status["status"], "done",
         "unexpected status: {final_status}"
     );
-    let events_fid = alan_ap::Fid(702);
+    let events_fid = alan_ap::Fid::new(702);
     captured
         .root
         .call(alan_ap::Request::Walk {
@@ -430,7 +430,7 @@ async fn bundled_anthropic_provider_install_bind_invoke_and_uninstall_revokes_av
     // Uninstall `anthropic-provider` via `/bin/q` -> availability MUST disappear immediately!
     let uninstall_res = QuartermasterProcessRunner
         .run(alan_kernel::ProcessInvocation {
-            pid: alan_kernel::Pid(9),
+            pid: alan_kernel::Pid::new(9),
             parent: None,
             credentials: Credentials::user("test"),
             namespace: authority.namespace.snapshot(),

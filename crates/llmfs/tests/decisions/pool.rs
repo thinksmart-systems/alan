@@ -45,12 +45,12 @@ async fn pool_filters_decision_only_candidate_from_clone_and_selects_it_for_deci
 
     for (fid, entry, body) in [
         (
-            Fid(1),
+            Fid::new(1),
             "clone",
             br#"{"version":2,"messages":[{"role":"user","content":"hello"}]}"#.to_vec(),
         ),
         (
-            Fid(5),
+            Fid::new(5),
             "decide",
             serde_json::to_vec(&batch_request_json(5000)).unwrap(),
         ),
@@ -59,13 +59,13 @@ async fn pool_filters_decision_only_candidate_from_clone_and_selects_it_for_deci
             .await
             .unwrap();
         let id = String::from_utf8(fs.read(fid, 0, 100).await.unwrap()).unwrap();
-        let data = Fid(fid.0 + 1);
+        let data = Fid::new(fid.as_u64() + 1);
         open(&fs, data, &["pools", "mixed", &id, "data"], OpenMode::Write)
             .await
             .unwrap();
         fs.write(data, 0, &body).await.unwrap();
         fs.clunk(data).await.unwrap();
-        let events = Fid(fid.0 + 2);
+        let events = Fid::new(fid.as_u64() + 2);
         open(
             &fs,
             events,
@@ -89,7 +89,7 @@ async fn pool_filters_decision_only_candidate_from_clone_and_selects_it_for_deci
             .unwrap();
         } else {
             let event: Value = serde_json::from_slice(&bytes).unwrap();
-            let status = read_json(&fs, Fid(9), &["pools", "mixed", &id, "status"]).await;
+            let status = read_json(&fs, Fid::new(9), &["pools", "mixed", &id, "status"]).await;
             assert_eq!(event["decision"]["model"], "typesafe/jev-1.14");
             assert_eq!(
                 event["decision"]["model"],
@@ -104,12 +104,12 @@ async fn pool_filters_decision_only_candidate_from_clone_and_selects_it_for_deci
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        read_json(&fs, Fid(10), &["pools", "mixed", "affinity"]).await["sticky"],
+        read_json(&fs, Fid::new(10), &["pools", "mixed", "affinity"]).await["sticky"],
         "decisions"
     );
     let generation_meter = read_json(
         &fs,
-        Fid(13),
+        Fid::new(13),
         &["accounts", "generation", "call", "model", "meter"],
     )
     .await;
@@ -118,14 +118,14 @@ async fn pool_filters_decision_only_candidate_from_clone_and_selects_it_for_deci
         (vec!["pools", "mixed", "meter"], generated_tokens + 24),
         (vec!["accounts", "decisions", "call", "model", "meter"], 24),
     ] {
-        let meter = read_json(&fs, Fid(11), &path).await;
+        let meter = read_json(&fs, Fid::new(11), &path).await;
         assert_eq!(meter["meter"]["decision_starts"], 1);
         assert_eq!(meter["meter"]["total_tokens"], expected_tokens);
     }
-    open(&fs, Fid(12), &["events"], OpenMode::Read)
+    open(&fs, Fid::new(12), &["events"], OpenMode::Read)
         .await
         .unwrap();
-    let log = String::from_utf8(fs.read(Fid(12), 0, 65_536).await.unwrap()).unwrap();
+    let log = String::from_utf8(fs.read(Fid::new(12), 0, 65_536).await.unwrap()).unwrap();
     let records: Vec<Value> = log
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())

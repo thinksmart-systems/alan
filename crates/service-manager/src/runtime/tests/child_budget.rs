@@ -66,13 +66,13 @@ async fn spawn_with_mounts(
 ) -> String {
     let descriptors: Value = serde_json::from_slice(
         &shell
-            .cat(&format!("/proc/{}/descriptors", root.0))
+            .cat(&format!("/proc/{}/descriptors", root.as_u64()))
             .await
             .unwrap(),
     )
     .unwrap();
     let descriptor = alan_agent_engine::AGENT_DEFINITION_FD.to_string();
-    let namespace_path = format!("/proc/{}/namespace", root.0);
+    let namespace_path = format!("/proc/{}/namespace", root.as_u64());
     let namespace = String::from_utf8(shell.cat(&namespace_path).await.unwrap()).unwrap();
     let mounts: Vec<_> = namespace
         .lines()
@@ -307,7 +307,7 @@ async fn parent_process_abort_stops_inflight_child_without_a_fresh_allowance() {
             .unwrap();
         if via_ctl {
             shell
-                .write(&format!("/proc/{}/ctl", parent.0), b"cancel")
+                .write(&format!("/proc/{}/ctl", parent.as_u64()), b"cancel")
                 .await
                 .unwrap();
         } else {
@@ -322,7 +322,7 @@ async fn parent_process_abort_stops_inflight_child_without_a_fresh_allowance() {
         let new_parent = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let pid = manager.root_pid();
-                if pid != Pid(0) && pid != parent {
+                if pid != Pid::new(0) && pid != parent {
                     break pid;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

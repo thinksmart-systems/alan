@@ -10,21 +10,21 @@ async fn live_spawner_view_exposes_current_namespace_at_proc_self() {
     let bootstrap = fs.for_spawner(None, namespace.clone(), Credentials::system());
     let parent = spawn_with_mounts(
         &bootstrap,
-        Fid(70),
+        Fid::new(70),
         serde_json::json!([{"path": "/bin", "access": "ro"}]),
     )
     .await;
     let live_namespace = LiveNamespace::new(namespace);
     let current = fs.for_live_spawner(
-        Some(Pid(parent.parse().unwrap())),
+        Some(Pid::new(parent.parse().unwrap())),
         live_namespace.clone(),
         Credentials::user("alan"),
     );
 
-    let listing = String::from_utf8(read_at(&current, &[], Fid(71)).await.unwrap()).unwrap();
+    let listing = String::from_utf8(read_at(&current, &[], Fid::new(71)).await.unwrap()).unwrap();
     assert!(listing.lines().any(|name| name == "self"));
     assert_eq!(
-        read_at(&current, &["self", "namespace"], Fid(72))
+        read_at(&current, &["self", "namespace"], Fid::new(72))
             .await
             .unwrap(),
         b"/bin ro"
@@ -35,13 +35,13 @@ async fn live_spawner_view_exposes_current_namespace_at_proc_self() {
         Access::ReadWrite,
     );
     assert_eq!(
-        read_at(&current, &["self", "namespace"], Fid(74))
+        read_at(&current, &["self", "namespace"], Fid::new(74))
             .await
             .unwrap(),
         b"/bin ro\n/mnt/project rw"
     );
     assert_eq!(
-        read_at(&fs, &["self", "namespace"], Fid(73)).await,
+        read_at(&fs, &["self", "namespace"], Fid::new(73)).await,
         Err(ErrorCode::NotFound),
         "a bootstrap /proc view without a current Process has no /proc/self"
     );
@@ -65,22 +65,22 @@ async fn clone_exec_namespace_manifest_preserves_mixed_access_union_order() {
     let spawner = fs.for_spawner(None, namespace, Credentials::user("alan"));
 
     spawner
-        .walk(Fid::ROOT, Fid(32), &["clone".to_string()])
+        .walk(Fid::ROOT, Fid::new(32), &["clone".to_string()])
         .await
         .unwrap();
-    spawner.open(Fid(32), OpenMode::ReadWrite).await.unwrap();
-    let pid_name = String::from_utf8(spawner.read(Fid(32), 0, 64).await.unwrap()).unwrap();
+    spawner.open(Fid::new(32), OpenMode::ReadWrite).await.unwrap();
+    let pid_name = String::from_utf8(spawner.read(Fid::new(32), 0, 64).await.unwrap()).unwrap();
     let exec = serde_json::json!({
         "executable": "/bin/agent",
         "args": [],
         "namespace": manifest
     })
     .to_string();
-    spawner.write(Fid(32), 0, exec.as_bytes()).await.unwrap();
-    assert_eq!(spawner.clunk(Fid(32)).await, Ok(()));
+    spawner.write(Fid::new(32), 0, exec.as_bytes()).await.unwrap();
+    assert_eq!(spawner.clunk(Fid::new(32)).await, Ok(()));
 
     let namespace = String::from_utf8(
-        read_at(&fs, &[&pid_name, "namespace"], Fid(33))
+        read_at(&fs, &[&pid_name, "namespace"], Fid::new(33))
             .await
             .unwrap(),
     )
@@ -114,11 +114,11 @@ async fn clone_rejects_a_stale_live_namespace_generation_and_accepts_a_fresh_ret
     );
 
     spawner
-        .walk(Fid::ROOT, Fid(80), &["clone".to_string()])
+        .walk(Fid::ROOT, Fid::new(80), &["clone".to_string()])
         .await
         .unwrap();
-    spawner.open(Fid(80), OpenMode::ReadWrite).await.unwrap();
-    let stale_pid = String::from_utf8(spawner.read(Fid(80), 0, 64).await.unwrap()).unwrap();
+    spawner.open(Fid::new(80), OpenMode::ReadWrite).await.unwrap();
+    let stale_pid = String::from_utf8(spawner.read(Fid::new(80), 0, 64).await.unwrap()).unwrap();
     let stale_exec = alan_kernel::ExecSpec {
         executable: "/bin/agent".to_string(),
         args: Vec::new(),
@@ -130,10 +130,10 @@ async fn clone_rejects_a_stale_live_namespace_generation_and_accepts_a_fresh_ret
         link_parent: false,
     };
     spawner
-        .write(Fid(80), 0, &serde_json::to_vec(&stale_exec).unwrap())
+        .write(Fid::new(80), 0, &serde_json::to_vec(&stale_exec).unwrap())
         .await
         .unwrap();
-    assert_eq!(spawner.clunk(Fid(80)).await, Err(ErrorCode::BadRequest));
+    assert_eq!(spawner.clunk(Fid::new(80)).await, Err(ErrorCode::BadRequest));
     assert!(
         !String::from_utf8(fs.read(Fid::ROOT, 0, 4096).await.unwrap())
             .unwrap()
@@ -144,11 +144,11 @@ async fn clone_rejects_a_stale_live_namespace_generation_and_accepts_a_fresh_ret
 
     let (fresh_snapshot, fresh_generation) = live_namespace.snapshot_with_generation();
     spawner
-        .walk(Fid::ROOT, Fid(81), &["clone".to_string()])
+        .walk(Fid::ROOT, Fid::new(81), &["clone".to_string()])
         .await
         .unwrap();
-    spawner.open(Fid(81), OpenMode::ReadWrite).await.unwrap();
-    let fresh_pid = String::from_utf8(spawner.read(Fid(81), 0, 64).await.unwrap()).unwrap();
+    spawner.open(Fid::new(81), OpenMode::ReadWrite).await.unwrap();
+    let fresh_pid = String::from_utf8(spawner.read(Fid::new(81), 0, 64).await.unwrap()).unwrap();
     let fresh_exec = alan_kernel::ExecSpec {
         executable: "/bin/agent".to_string(),
         args: Vec::new(),
@@ -160,13 +160,13 @@ async fn clone_rejects_a_stale_live_namespace_generation_and_accepts_a_fresh_ret
         link_parent: false,
     };
     spawner
-        .write(Fid(81), 0, &serde_json::to_vec(&fresh_exec).unwrap())
+        .write(Fid::new(81), 0, &serde_json::to_vec(&fresh_exec).unwrap())
         .await
         .unwrap();
-    assert_eq!(spawner.clunk(Fid(81)).await, Ok(()));
+    assert_eq!(spawner.clunk(Fid::new(81)).await, Ok(()));
 
     let child_namespace = String::from_utf8(
-        read_at(&fs, &[&fresh_pid, "namespace"], Fid(82))
+        read_at(&fs, &[&fresh_pid, "namespace"], Fid::new(82))
             .await
             .unwrap(),
     )

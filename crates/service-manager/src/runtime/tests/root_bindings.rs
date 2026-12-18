@@ -637,7 +637,7 @@ async fn child_workstream_mount_allowlist_enforces_least_privilege_end_to_end() 
         let proc_entries = root_shell.ls("/proc").await.unwrap();
         let child_pid = proc_entries
             .into_iter()
-            .filter_map(|e| e.parse::<u64>().ok().map(Pid))
+            .filter_map(|e| e.parse::<u64>().ok().map(Pid::new))
             .find(|&pid| {
                 pid != root_pid
                     && pid != manager.manager_pid
@@ -647,7 +647,7 @@ async fn child_workstream_mount_allowlist_enforces_least_privilege_end_to_end() 
 
         let child_ns_text = String::from_utf8(
             root_shell
-                .cat(&format!("/proc/{}/namespace", child_pid.0))
+                .cat(&format!("/proc/{}/namespace", child_pid.as_u64()))
                 .await
                 .unwrap(),
         )

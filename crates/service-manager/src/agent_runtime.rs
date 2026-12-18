@@ -175,7 +175,7 @@ impl AgentRuntimeService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(
-                pid.0,
+                pid.as_u64(),
                 PendingRootLaunch {
                     template: template.clone(),
                     namespace: live_namespace.clone(),
@@ -205,7 +205,7 @@ impl AgentRuntimeService {
             self.pending_roots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&pid.0);
+                .remove(&pid.as_u64());
             return Err(error);
         }
         let root = InProcessTransport::new(Arc::new(alan_kernel::MountFs::from_live_namespace(
@@ -268,7 +268,7 @@ impl AgentRuntimeService {
                 .pending_roots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&invocation.pid.0)
+                .remove(&invocation.pid.as_u64())
                 .context("Root Agent Process has no pending launch template")?;
             return Ok(AgentLaunch {
                 template: pending.template,
@@ -293,7 +293,7 @@ impl AgentRuntimeService {
             .process_templates
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&parent_pid.0)
+            .get(&parent_pid.as_u64())
             .cloned()
             .context("parent Agent Process has no runtime template")?;
         request.spawn.validate_agent_process_launch()?;
@@ -326,7 +326,7 @@ impl AgentRuntimeService {
             );
             let mounts = invocation.namespace.union_at(&path);
             let owned = matches!(mounts.as_slice(), [one] if if path == crate::metrics::PATH {
-                self.metrics.owns(parent_pid.0, one)
+                self.metrics.owns(parent_pid.as_u64(), one)
             } else if path.starts_with("/mnt/mcp/") {
                 parent.launch_context.mcp_mounts.get(&path).is_some_and(|b| b.owns(one))
             } else {
@@ -358,9 +358,13 @@ impl AgentRuntimeService {
         launch: &mut AgentLaunch,
     ) -> Result<ProcessOutcome> {
         let pid = invocation.pid;
-        let parent = launch.request.as_ref().and(invocation.parent).map(|p| p.0);
+        let parent = launch
+            .request
+            .as_ref()
+            .and(invocation.parent)
+            .map(|p| p.as_u64());
         let metrics = self.metrics.start(
-            pid.0,
+            pid.as_u64(),
             parent,
             launch
                 .request
@@ -385,7 +389,7 @@ impl AgentRuntimeService {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let parent = templates
-                    .get(&parent.0)
+                    .get(&parent.as_u64())
                     .context("parent Agent Process has no runtime template")?;
                 launch.template.llm_roles = Arc::new(std::sync::Mutex::new(
                     parent
@@ -427,31 +431,33 @@ impl AgentRuntimeService {
         }
         validate_process_cwd(&launch.namespace, &launch.template.launch_context.cwd)?;
         self.tool_runner
-            .register_process_authority(pid.0, self.host_mount.clone());
+            .register_process_authority(pid.as_u64(), self.host_mount.clone());
         launch.namespace.replace_mount(
             "/mnt/host-mount",
-            InProcessTransport::new(self.host_mount.file_server_for_process(pid.0)),
+            InProcessTransport::new(self.host_mount.file_server_for_process(pid.as_u64())),
             Access::ReadWrite,
         );
         if self.connection.has_profile(&launch.template.llm_connection) {
             self.connection
-                .select(pid.0, &launch.template.llm_connection)?;
+                .select(pid.as_u64(), &launch.template.llm_connection)?;
         }
 
         let agent = Arc::new(alan_agentfs::AgentFs::new());
         self.agent_root
-            .bind_process(pid.0.to_string(), agent.clone())
+            .bind_process(pid.as_u64().to_string(), agent.clone())
             .await;
         if launch.is_primary_root {
-            self.agent_root.set_root_process(pid.0.to_string()).await;
+            self.agent_root
+                .set_root_process(pid.as_u64().to_string())
+                .await;
         }
         let actor_view = if launch.request.is_some() || launch.parent_for_host_mounts.is_some() {
             alan_agentfs::AgentActorView::Child {
-                self_pid: pid.0.to_string(),
+                self_pid: pid.as_u64().to_string(),
             }
         } else {
             alan_agentfs::AgentActorView::Engine {
-                self_pid: pid.0.to_string(),
+                self_pid: pid.as_u64().to_string(),
             }
         };
         launch.namespace.replace_mount(
@@ -513,7 +519,7 @@ impl AgentRuntimeService {
             .await;
         let mut environment = alan_agent_engine::runtime::NamespaceRuntimeEnvironment::new(
             root.clone(),
-            format!("/agent/{}", pid.0),
+            format!("/agent/{}", pid.as_u64()),
             launch.template.llm_connection.clone(),
         )
         .with_task_budget_binding(launch.template.task_budget_binding.clone())
@@ -566,7 +572,7 @@ impl AgentRuntimeService {
             },
         ))
         .with_namespace_cwd(&launch.template.launch_context.cwd)
-        .with_tool_process_context(pid.0, self.tool_runner.clone());
+        .with_tool_process_context(pid.as_u64(), self.tool_runner.clone());
         if launch.is_primary_root
             && !launch.template.ephemeral_rollout
             && !launch.template.process.ephemeral_context
@@ -608,13 +614,13 @@ impl AgentRuntimeService {
             *self
                 .active_root_pid
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(pid.0);
+                .unwrap_or_else(|e| e.into_inner()) = Some(pid.as_u64());
         }
         if launch.request.is_none() {
             self.root_runtime_handles
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(pid.0, controller.handle.clone());
+                .insert(pid.as_u64(), controller.handle.clone());
         }
         let startup = controller
             .wait_until_ready()
@@ -645,7 +651,7 @@ impl AgentRuntimeService {
                         .as_ref()
                         .map(|c| c.store.project_key.as_str());
                     let scope = self.resolve_active_project_scope(
-                        Some(pid.0),
+                        Some(pid.as_u64()),
                         &t.process.namespace_cwd,
                         key,
                     );
@@ -669,7 +675,7 @@ impl AgentRuntimeService {
                 let handle = runtime_handle.clone();
                 async move {
                     handle
-                        .record_action_retention(&format!("/agent/{}", pid.0), &id, &cause)
+                        .record_action_retention(&format!("/agent/{}", pid.as_u64()), &id, &cause)
                         .await
                         .map_err(|_| alan_ap::ErrorCode::Io)
                 }
@@ -678,7 +684,7 @@ impl AgentRuntimeService {
         self.process_templates
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(pid.0, launch.template.clone());
+            .insert(pid.as_u64(), launch.template.clone());
         if let Some(ready) = launch.ready.take() {
             let _ = ready.send(Ok(()));
         }
@@ -746,7 +752,7 @@ impl AgentRuntimeService {
             .root_runtime_handles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&pid.0)
+            .get(&pid.as_u64())
             .cloned();
         let recorder_result = if let Some(runtime_handle) = runtime_handle {
             let result = runtime_handle
@@ -754,14 +760,14 @@ impl AgentRuntimeService {
                 .await
                 .context("finish Root rollout recorder before releasing Process")
                 .map_err(|error| {
-                    tracing::warn!(pid = pid.0, %error, "Failed to finish Root rollout recorder");
+                    tracing::warn!(pid = pid.as_u64(), %error, "Failed to finish Root rollout recorder");
                     error
                 });
             if result.is_ok() {
                 self.root_runtime_handles
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&pid.0);
+                    .remove(&pid.as_u64());
             }
             result
         } else {
@@ -770,19 +776,21 @@ impl AgentRuntimeService {
         self.process_templates
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&pid.0);
+            .remove(&pid.as_u64());
         self.pending_roots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&pid.0);
+            .remove(&pid.as_u64());
         self.session_stops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&pid.0);
-        self.agent_root.unbind_process(&pid.0.to_string()).await;
+            .remove(&pid.as_u64());
+        self.agent_root
+            .unbind_process(&pid.as_u64().to_string())
+            .await;
         self.host_mount.unregister_process(pid);
-        self.connection.release_process(pid.0);
-        self.tool_runner.unregister_process(pid.0);
+        self.connection.release_process(pid.as_u64());
+        self.tool_runner.unregister_process(pid.as_u64());
         recorder_result
     }
 
@@ -800,11 +808,12 @@ impl AgentRuntimeService {
         .with_workspace_isolation(self.workspace_isolation_port.get().cloned())
         .with_optional_secret_resolver(launch_context.tool_secret_resolver.clone());
         binding.isolation = launch_context.isolation;
-        let binding = self.host_mount.reconcile(pid.0, binding)?;
-        self.tool_runner.register_process_binding(pid.0, binding);
+        let binding = self.host_mount.reconcile(pid.as_u64(), binding)?;
+        self.tool_runner
+            .register_process_binding(pid.as_u64(), binding);
         if !launch_context.packaged_tools.is_empty() {
             self.tool_runner
-                .register_process_tools(pid.0, launch_context.packaged_tools.clone())?;
+                .register_process_tools(pid.as_u64(), launch_context.packaged_tools.clone())?;
         }
         Ok(())
     }

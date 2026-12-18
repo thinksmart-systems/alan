@@ -23,7 +23,7 @@ use alan_ap::{Fid, FileServer, OpenMode};
 
 async fn action_fixture(output: &str, result: &str) -> (alan_shell::Shell, String, String) {
     let (shell, root, _, pid) = live_root_agent().await;
-    let fid = Fid(900);
+    let fid = Fid::new(900);
     root.walk(
         Fid::ROOT,
         fid,

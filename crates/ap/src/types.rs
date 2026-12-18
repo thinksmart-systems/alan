@@ -11,13 +11,23 @@ use serde::{Deserialize, Serialize};
 /// allocate it, `clunk` releases it. Fids are scoped to one client/server
 /// connection and are not global capabilities (the namespace is — D6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Fid(pub u64);
+pub struct Fid(u64);
 
 impl Fid {
     /// The well-known fid naming a server's root, pre-bound by convention so an
     /// aP-only client can `walk` from it without a separate attach operation. It
     /// is never allocated by `walk`/`create` nor released by `clunk`.
     pub const ROOT: Fid = Fid(0);
+
+    /// Construct a [`Fid`] from its raw connection-local handle number.
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Return the underlying numeric fid value.
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
 
     /// Reserve a distinct handle for an in-process walk or create. All
     /// clients that may share a server (including forwarding mounts) must
@@ -31,6 +41,24 @@ impl Fid {
             NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .unwrap_or_else(|_| panic!("exhausted in-process aP fids")),
         )
+    }
+}
+
+impl From<u64> for Fid {
+    fn from(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+impl From<Fid> for u64 {
+    fn from(fid: Fid) -> Self {
+        fid.0
+    }
+}
+
+impl std::fmt::Display for Fid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
     }
 }
 
@@ -133,4 +161,19 @@ pub enum ErrorCode {
     /// An underlying I/O or backend failure.
     #[error("io error")]
     Io,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fid_encapsulation_conversions_and_display() {
+        let fid = Fid::new(7);
+        assert_eq!(fid.as_u64(), 7);
+        assert_eq!(Fid::from(7), fid);
+        assert_eq!(u64::from(fid), 7);
+        assert_eq!(fid.to_string(), "7");
+        assert_eq!(Fid::ROOT.as_u64(), 0);
+    }
 }

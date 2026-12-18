@@ -28,7 +28,7 @@ async fn a_posted_handle_is_discoverable_and_mountable() {
     assert_eq!(access, Access::ReadWrite);
     tree.call(alan_ap::Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(1),
+        newfid: Fid::new(1),
         names: vec!["greeting".into()],
     })
     .await
@@ -61,16 +61,16 @@ async fn a_withheld_handle_is_filtered_on_the_ap_surface_and_not_remountable() {
 
     // Crucially, the filter holds on the aP surface the process reads: reading
     // /srv lists only "mem", and walking the withheld handle fails.
-    view.walk(Fid::ROOT, Fid(1), &[]).await.unwrap();
-    view.open(Fid(1), OpenMode::Read).await.unwrap();
-    let listing = String::from_utf8(view.read(Fid(1), 0, 1024).await.unwrap()).unwrap();
+    view.walk(Fid::ROOT, Fid::new(1), &[]).await.unwrap();
+    view.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    let listing = String::from_utf8(view.read(Fid::new(1), 0, 1024).await.unwrap()).unwrap();
     assert_eq!(
         listing.lines().collect::<Vec<_>>(),
         vec!["mem"],
         "aP read is filtered too"
     );
     assert_eq!(
-        view.walk(Fid::ROOT, Fid(2), &["llm".into()]).await,
+        view.walk(Fid::ROOT, Fid::new(2), &["llm".into()]).await,
         Err(alan_ap::ErrorCode::NotFound),
         "withheld handle is not walkable over aP"
     );
@@ -84,15 +84,21 @@ async fn srv_walk_binds_fids_and_handles_get_unique_qids() {
 
     // Walking a handle binds the fid to that handle; reading it returns the
     // handle name (not the root listing), and the qids are distinct per handle.
-    let llm_qid = srv.walk(Fid::ROOT, Fid(1), &["llm".into()]).await.unwrap();
-    let mem_qid = srv.walk(Fid::ROOT, Fid(2), &["mem".into()]).await.unwrap();
+    let llm_qid = srv
+        .walk(Fid::ROOT, Fid::new(1), &["llm".into()])
+        .await
+        .unwrap();
+    let mem_qid = srv
+        .walk(Fid::ROOT, Fid::new(2), &["mem".into()])
+        .await
+        .unwrap();
     assert_ne!(
         llm_qid.path, mem_qid.path,
         "distinct handles get distinct qids"
     );
 
-    srv.open(Fid(1), OpenMode::Read).await.unwrap();
-    let bytes = srv.read(Fid(1), 0, 64).await.unwrap();
+    srv.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    let bytes = srv.read(Fid::new(1), 0, 64).await.unwrap();
     assert_eq!(
         String::from_utf8(bytes).unwrap(),
         "llm",
@@ -157,8 +163,10 @@ async fn filtered_view_stays_live() {
 async fn handle_stat_reports_real_length() {
     let srv = SrvFs::new();
     srv.post("llm", memfs(), Access::ReadWrite).await;
-    srv.walk(Fid::ROOT, Fid(1), &["llm".into()]).await.unwrap();
-    let st = srv.stat(Fid(1)).await.unwrap();
+    srv.walk(Fid::ROOT, Fid::new(1), &["llm".into()])
+        .await
+        .unwrap();
+    let st = srv.stat(Fid::new(1)).await.unwrap();
     assert_eq!(
         st.length, 3,
         "handle file length matches the bytes read returns (\"llm\")"
@@ -176,11 +184,11 @@ async fn concurrent_walks_on_one_newfid_do_not_clobber() {
 
     let a = srv.clone();
     let b = srv.clone();
-    let h1 = tokio::spawn(async move { a.walk(Fid::ROOT, Fid(1), &["llm".into()]).await });
-    let h2 = tokio::spawn(async move { b.walk(Fid::ROOT, Fid(1), &["mem".into()]).await });
+    let h1 = tokio::spawn(async move { a.walk(Fid::ROOT, Fid::new(1), &["llm".into()]).await });
+    let h2 = tokio::spawn(async move { b.walk(Fid::ROOT, Fid::new(1), &["mem".into()]).await });
     let (r1, r2) = (h1.await.unwrap(), h2.await.unwrap());
 
-    // Exactly one walk binds Fid(1); the other is rejected, not a silent rebind.
+    // Exactly one walk binds Fid::new(1); the other is rejected, not a silent rebind.
     assert!(
         r1.is_ok() ^ r2.is_ok(),
         "exactly one of the racing walks binds the shared newfid: {r1:?} {r2:?}"
@@ -192,9 +200,9 @@ async fn srv_root_lists_posted_handles_over_ap() {
     let srv = SrvFs::new();
     srv.post("agent-runtime", memfs(), Access::ReadWrite).await;
 
-    srv.walk(Fid::ROOT, Fid(1), &[]).await.unwrap();
-    srv.open(Fid(1), OpenMode::Read).await.unwrap();
-    let listing = String::from_utf8(srv.read(Fid(1), 0, 1024).await.unwrap()).unwrap();
+    srv.walk(Fid::ROOT, Fid::new(1), &[]).await.unwrap();
+    srv.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    let listing = String::from_utf8(srv.read(Fid::new(1), 0, 1024).await.unwrap()).unwrap();
     assert_eq!(listing.lines().collect::<Vec<_>>(), vec!["agent-runtime"]);
 }
 
@@ -247,7 +255,7 @@ async fn unpost_invalidates_future_handle_lookup() {
     assert!(srv.lookup("service").await.is_none());
     assert_eq!(srv.list().await, Vec::<String>::new());
     assert_eq!(
-        srv.walk(Fid::ROOT, Fid(9), &["service".into()]).await,
+        srv.walk(Fid::ROOT, Fid::new(9), &["service".into()]).await,
         Err(alan_ap::ErrorCode::NotFound)
     );
 }

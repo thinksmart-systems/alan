@@ -23,7 +23,7 @@ async fn fid_is_allocated_by_walk_and_released_by_clunk() {
     let walked = t
         .call(Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(10),
+            newfid: Fid::new(10),
             names: vec!["greeting".into()],
         })
         .await;
@@ -33,14 +33,14 @@ async fn fid_is_allocated_by_walk_and_released_by_clunk() {
     );
 
     t.call(Request::Open {
-        fid: Fid(10),
+        fid: Fid::new(10),
         mode: OpenMode::Read,
     })
     .await
     .unwrap();
     let read = t
         .call(Request::Read {
-            fid: Fid(10),
+            fid: Fid::new(10),
             offset: 0,
             count: 64,
         })
@@ -54,12 +54,12 @@ async fn fid_is_allocated_by_walk_and_released_by_clunk() {
 
     // After clunk the fid is gone; reusing it is an error, not stale data.
     assert_eq!(
-        t.call(Request::Clunk { fid: Fid(10) }).await,
+        t.call(Request::Clunk { fid: Fid::new(10) }).await,
         Ok(Response::Clunk)
     );
     let after = t
         .call(Request::Read {
-            fid: Fid(10),
+            fid: Fid::new(10),
             offset: 0,
             count: 64,
         })
@@ -105,8 +105,8 @@ async fn clone_via_open_yields_independent_resources() {
         }
     };
 
-    let first = open_clone(Fid(20)).await;
-    let second = open_clone(Fid(21)).await;
+    let first = open_clone(Fid::new(20)).await;
+    let second = open_clone(Fid::new(21)).await;
     assert_ne!(
         first, second,
         "two clone opens must allocate distinct resources"
@@ -115,20 +115,20 @@ async fn clone_via_open_yields_independent_resources() {
     // Each allocated resource is a real, walkable child carrying its own id.
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(30),
+        newfid: Fid::new(30),
         names: vec![first.clone(), "id".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(30),
+        fid: Fid::new(30),
         mode: OpenMode::Read,
     })
     .await
     .unwrap();
     let Response::Read { data } = t
         .call(Request::Read {
-            fid: Fid(30),
+            fid: Fid::new(30),
             offset: 0,
             count: 64,
         })
@@ -147,7 +147,7 @@ async fn dial_time_failure_returns_open_error() {
     let t = transport();
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(40),
+        newfid: Fid::new(40),
         names: vec!["nope".into()],
     })
     .await
@@ -174,7 +174,7 @@ async fn walk_rejects_rebinding_reserved_or_live_fids() {
     // A second walk onto an already-live fid is rejected, not a silent clobber.
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(60),
+        newfid: Fid::new(60),
         names: vec!["greeting".into()],
     })
     .await
@@ -182,7 +182,7 @@ async fn walk_rejects_rebinding_reserved_or_live_fids() {
     assert_eq!(
         t.call(Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(60),
+            newfid: Fid::new(60),
             names: vec!["clone".into()]
         })
         .await,
@@ -197,7 +197,7 @@ async fn write_without_write_intent_is_rejected() {
     let t = transport();
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(70),
+        newfid: Fid::new(70),
         names: vec!["submit".into()],
     })
     .await
@@ -208,7 +208,7 @@ async fn write_without_write_intent_is_rejected() {
     // `open_rejects_modes_a_node_cannot_service`.)
     assert_eq!(
         t.call(Request::Write {
-            fid: Fid(70),
+            fid: Fid::new(70),
             offset: 0,
             data: b"{}".to_vec()
         })
@@ -224,19 +224,19 @@ async fn reopening_a_live_fid_is_rejected() {
     let t = transport();
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(80),
+        newfid: Fid::new(80),
         names: vec!["submit".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(80),
+        fid: Fid::new(80),
         mode: OpenMode::Write,
     })
     .await
     .unwrap();
     t.call(Request::Write {
-        fid: Fid(80),
+        fid: Fid::new(80),
         offset: 0,
         data: b"{ truncated".to_vec(),
     })
@@ -246,7 +246,7 @@ async fn reopening_a_live_fid_is_rejected() {
     // A second open (e.g. read) on the same fid must not succeed and clobber mode.
     assert_eq!(
         t.call(Request::Open {
-            fid: Fid(80),
+            fid: Fid::new(80),
             mode: OpenMode::Read
         })
         .await,
@@ -254,7 +254,7 @@ async fn reopening_a_live_fid_is_rejected() {
     );
     // The malformed document is still rejected at clunk — validation not bypassed.
     assert_eq!(
-        t.call(Request::Clunk { fid: Fid(80) }).await,
+        t.call(Request::Clunk { fid: Fid::new(80) }).await,
         Err(ErrorCode::BadRequest)
     );
 }
@@ -266,13 +266,13 @@ async fn document_writes_honor_offset() {
     let t = transport();
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(90),
+        newfid: Fid::new(90),
         names: vec!["submit".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(90),
+        fid: Fid::new(90),
         mode: OpenMode::Write,
     })
     .await
@@ -280,14 +280,14 @@ async fn document_writes_honor_offset() {
     // Placeholder `{"ok":zzzz}` (11 bytes), then overwrite the 4-byte value at
     // offset 6 with `true` → `{"ok":true}`.
     t.call(Request::Write {
-        fid: Fid(90),
+        fid: Fid::new(90),
         offset: 0,
         data: br#"{"ok":zzzz}"#.to_vec(),
     })
     .await
     .unwrap();
     t.call(Request::Write {
-        fid: Fid(90),
+        fid: Fid::new(90),
         offset: 6,
         data: b"true".to_vec(),
     })
@@ -296,7 +296,7 @@ async fn document_writes_honor_offset() {
     // Offset-correct overwrite yields valid JSON → commits cleanly. (An append-
     // only buffer would instead build `{"ok":zzzz}true` and fail validation.)
     assert_eq!(
-        t.call(Request::Clunk { fid: Fid(90) }).await,
+        t.call(Request::Clunk { fid: Fid::new(90) }).await,
         Ok(Response::Clunk)
     );
 }
@@ -308,20 +308,20 @@ async fn overflowing_write_offset_is_rejected_not_panicked() {
     let t = transport();
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(100),
+        newfid: Fid::new(100),
         names: vec!["submit".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(100),
+        fid: Fid::new(100),
         mode: OpenMode::Write,
     })
     .await
     .unwrap();
     assert_eq!(
         t.call(Request::Write {
-            fid: Fid(100),
+            fid: Fid::new(100),
             offset: u64::MAX,
             data: b"x".to_vec()
         })
@@ -355,7 +355,7 @@ async fn root_fid_can_be_opened_again_after_clunk() {
     // And it still resolves walks afterward.
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(101),
+        newfid: Fid::new(101),
         names: vec!["greeting".into()],
     })
     .await
@@ -371,14 +371,14 @@ async fn open_rejects_modes_a_node_cannot_service() {
     // A read-only node opened for write fails at open.
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(110),
+        newfid: Fid::new(110),
         names: vec!["greeting".into()],
     })
     .await
     .unwrap();
     assert_eq!(
         t.call(Request::Open {
-            fid: Fid(110),
+            fid: Fid::new(110),
             mode: OpenMode::Write
         })
         .await,
@@ -388,14 +388,14 @@ async fn open_rejects_modes_a_node_cannot_service() {
     // The write-only document opened for read fails at open.
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(111),
+        newfid: Fid::new(111),
         names: vec!["submit".into()],
     })
     .await
     .unwrap();
     assert_eq!(
         t.call(Request::Open {
-            fid: Fid(111),
+            fid: Fid::new(111),
             mode: OpenMode::Read
         })
         .await,
@@ -410,7 +410,7 @@ async fn read_requires_read_intent() {
     let t = transport();
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(120),
+        newfid: Fid::new(120),
         names: vec!["greeting".into()],
     })
     .await
@@ -418,7 +418,7 @@ async fn read_requires_read_intent() {
     // Reading without any open leaks no data.
     assert_eq!(
         t.call(Request::Read {
-            fid: Fid(120),
+            fid: Fid::new(120),
             offset: 0,
             count: 64
         })
@@ -434,13 +434,13 @@ async fn huge_sparse_write_offset_is_rejected() {
     let t = transport();
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(130),
+        newfid: Fid::new(130),
         names: vec!["submit".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(130),
+        fid: Fid::new(130),
         mode: OpenMode::Write,
     })
     .await
@@ -448,7 +448,7 @@ async fn huge_sparse_write_offset_is_rejected() {
     // 1 TiB offset with a 1-byte payload: representable, but far past the cap.
     assert_eq!(
         t.call(Request::Write {
-            fid: Fid(130),
+            fid: Fid::new(130),
             offset: 1 << 40,
             data: b"x".to_vec()
         })
@@ -484,37 +484,37 @@ async fn commit_time_failure_is_reported_at_clunk() {
     };
 
     // Valid document: writes across two chunks, commits cleanly on clunk.
-    walk_submit(Fid(50)).await;
+    walk_submit(Fid::new(50)).await;
     t.call(Request::Write {
-        fid: Fid(50),
+        fid: Fid::new(50),
         offset: 0,
         data: b"{\"ok\":".to_vec(),
     })
     .await
     .unwrap();
     t.call(Request::Write {
-        fid: Fid(50),
+        fid: Fid::new(50),
         offset: 6,
         data: b"true}".to_vec(),
     })
     .await
     .unwrap();
     assert_eq!(
-        t.call(Request::Clunk { fid: Fid(50) }).await,
+        t.call(Request::Clunk { fid: Fid::new(50) }).await,
         Ok(Response::Clunk)
     );
 
     // Malformed document: writes succeed, the rejection lands at clunk.
-    walk_submit(Fid(51)).await;
+    walk_submit(Fid::new(51)).await;
     t.call(Request::Write {
-        fid: Fid(51),
+        fid: Fid::new(51),
         offset: 0,
         data: b"{ truncated".to_vec(),
     })
     .await
     .expect("partial writes are accepted; commit has not happened yet");
     assert_eq!(
-        t.call(Request::Clunk { fid: Fid(51) }).await,
+        t.call(Request::Clunk { fid: Fid::new(51) }).await,
         Err(ErrorCode::BadRequest)
     );
 }
@@ -536,13 +536,13 @@ async fn root_qid_version_bumps_when_a_clone_connection_appears() {
     // Allocate a connection via clone-via-open (adds a `conn-*` entry to root).
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(20),
+        newfid: Fid::new(20),
         names: vec!["clone".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(20),
+        fid: Fid::new(20),
         mode: OpenMode::Read,
     })
     .await
@@ -558,66 +558,66 @@ async fn writable_memfs_replaces_shorter_write_only_documents_on_clunk() {
 
     t.call(Request::Create {
         fid: Fid::ROOT,
-        newfid: Fid(1),
+        newfid: Fid::new(1),
         name: "note.txt".into(),
         kind: alan_ap::FileKind::File,
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(1),
+        fid: Fid::new(1),
         mode: OpenMode::Write,
     })
     .await
     .unwrap();
     t.call(Request::Write {
-        fid: Fid(1),
+        fid: Fid::new(1),
         offset: 0,
         data: b"abcdef".to_vec(),
     })
     .await
     .unwrap();
-    t.call(Request::Clunk { fid: Fid(1) }).await.unwrap();
+    t.call(Request::Clunk { fid: Fid::new(1) }).await.unwrap();
 
     // Rewrite with shorter payload using OpenMode::Write; old suffix must not remain.
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(2),
+        newfid: Fid::new(2),
         names: vec!["note.txt".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(2),
+        fid: Fid::new(2),
         mode: OpenMode::Write,
     })
     .await
     .unwrap();
     t.call(Request::Write {
-        fid: Fid(2),
+        fid: Fid::new(2),
         offset: 0,
         data: b"xy".to_vec(),
     })
     .await
     .unwrap();
-    t.call(Request::Clunk { fid: Fid(2) }).await.unwrap();
+    t.call(Request::Clunk { fid: Fid::new(2) }).await.unwrap();
 
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(3),
+        newfid: Fid::new(3),
         names: vec!["note.txt".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(3),
+        fid: Fid::new(3),
         mode: OpenMode::Read,
     })
     .await
     .unwrap();
     let resp = t
         .call(Request::Read {
-            fid: Fid(3),
+            fid: Fid::new(3),
             offset: 0,
             count: 64,
         })
@@ -629,73 +629,73 @@ async fn writable_memfs_replaces_shorter_write_only_documents_on_clunk() {
             data: b"xy".to_vec()
         }
     );
-    t.call(Request::Clunk { fid: Fid(3) }).await.unwrap();
+    t.call(Request::Clunk { fid: Fid::new(3) }).await.unwrap();
 
     // Rewrite with empty payload (no Write calls) clears the file on clunk.
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(4),
+        newfid: Fid::new(4),
         names: vec!["note.txt".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(4),
+        fid: Fid::new(4),
         mode: OpenMode::Write,
     })
     .await
     .unwrap();
-    t.call(Request::Clunk { fid: Fid(4) }).await.unwrap();
+    t.call(Request::Clunk { fid: Fid::new(4) }).await.unwrap();
 
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(5),
+        newfid: Fid::new(5),
         names: vec!["note.txt".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(5),
+        fid: Fid::new(5),
         mode: OpenMode::Read,
     })
     .await
     .unwrap();
     let empty_resp = t
         .call(Request::Read {
-            fid: Fid(5),
+            fid: Fid::new(5),
             offset: 0,
             count: 64,
         })
         .await
         .unwrap();
     assert_eq!(empty_resp, Response::Read { data: Vec::new() });
-    t.call(Request::Clunk { fid: Fid(5) }).await.unwrap();
+    t.call(Request::Clunk { fid: Fid::new(5) }).await.unwrap();
 
     // Failed write (whether on first or later chunk) must never commit partial or empty data.
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(6),
+        newfid: Fid::new(6),
         names: vec!["note.txt".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(6),
+        fid: Fid::new(6),
         mode: OpenMode::Write,
     })
     .await
     .unwrap();
     t.call(Request::Write {
-        fid: Fid(6),
+        fid: Fid::new(6),
         offset: 0,
         data: b"original".to_vec(),
     })
     .await
     .unwrap();
-    t.call(Request::Clunk { fid: Fid(6) }).await.unwrap();
+    t.call(Request::Clunk { fid: Fid::new(6) }).await.unwrap();
 
     for (base_fid, prefix) in [(7u64, None), (9u64, Some(b"partial".as_slice()))] {
-        let fid = Fid(base_fid);
+        let fid = Fid::new(base_fid);
         t.call(Request::Walk {
             fid: Fid::ROOT,
             newfid: fid,
@@ -729,7 +729,7 @@ async fn writable_memfs_replaces_shorter_write_only_documents_on_clunk() {
         );
         t.call(Request::Clunk { fid }).await.unwrap();
 
-        let read_fid = Fid(base_fid + 1);
+        let read_fid = Fid::new(base_fid + 1);
         t.call(Request::Walk {
             fid: Fid::ROOT,
             newfid: read_fid,
@@ -766,7 +766,7 @@ async fn writable_memfs_reclaims_removed_nodes_after_last_fid_clunks() {
     let created = t
         .call(Request::Create {
             fid: Fid::ROOT,
-            newfid: Fid(1),
+            newfid: Fid::new(1),
             name: "scratch.txt".into(),
             kind: alan_ap::FileKind::File,
         })
@@ -777,47 +777,47 @@ async fn writable_memfs_reclaims_removed_nodes_after_last_fid_clunks() {
         other => panic!("expected Create, got {other:?}"),
     };
     t.call(Request::Open {
-        fid: Fid(1),
+        fid: Fid::new(1),
         mode: OpenMode::Write,
     })
     .await
     .unwrap();
     t.call(Request::Write {
-        fid: Fid(1),
+        fid: Fid::new(1),
         offset: 0,
         data: b"retained-until-clunk".to_vec(),
     })
     .await
     .unwrap();
-    t.call(Request::Clunk { fid: Fid(1) }).await.unwrap();
+    t.call(Request::Clunk { fid: Fid::new(1) }).await.unwrap();
 
     // Open a read handle and a separate unlink handle.
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(2),
+        newfid: Fid::new(2),
         names: vec!["scratch.txt".into()],
     })
     .await
     .unwrap();
     t.call(Request::Open {
-        fid: Fid(2),
+        fid: Fid::new(2),
         mode: OpenMode::Read,
     })
     .await
     .unwrap();
     t.call(Request::Walk {
         fid: Fid::ROOT,
-        newfid: Fid(3),
+        newfid: Fid::new(3),
         names: vec!["scratch.txt".into()],
     })
     .await
     .unwrap();
-    t.call(Request::Remove { fid: Fid(3) }).await.unwrap();
+    t.call(Request::Remove { fid: Fid::new(3) }).await.unwrap();
 
     // Live open handle still reads the unlinked file until clunked.
     let resp = t
         .call(Request::Read {
-            fid: Fid(2),
+            fid: Fid::new(2),
             offset: 0,
             count: 64,
         })
@@ -829,13 +829,13 @@ async fn writable_memfs_reclaims_removed_nodes_after_last_fid_clunks() {
             data: b"retained-until-clunk".to_vec(),
         }
     );
-    t.call(Request::Clunk { fid: Fid(2) }).await.unwrap();
+    t.call(Request::Clunk { fid: Fid::new(2) }).await.unwrap();
 
     // Subsequent create reuses the reclaimed node slot.
     let recreated = t
         .call(Request::Create {
             fid: Fid::ROOT,
-            newfid: Fid(4),
+            newfid: Fid::new(4),
             name: "next.txt".into(),
             kind: alan_ap::FileKind::File,
         })
@@ -846,5 +846,5 @@ async fn writable_memfs_reclaims_removed_nodes_after_last_fid_clunks() {
         other => panic!("expected Create, got {other:?}"),
     };
     assert_eq!(reused_path, first_path);
-    t.call(Request::Clunk { fid: Fid(4) }).await.unwrap();
+    t.call(Request::Clunk { fid: Fid::new(4) }).await.unwrap();
 }

@@ -94,7 +94,7 @@ async fn cow_manager_binds_branchfs_and_executable_arena_end_to_end() {
     assert_eq!(gc_report.swept_workspaces, 0);
 
     let host_mount = HostMountService::new(Arc::new(host_mounts::NativeHostMountExportAdapter));
-    let parent_pid = Pid(42);
+    let parent_pid = Pid::new(42);
     let parent_live_ns = LiveNamespace::new(Namespace::new());
     host_mount.register_process(parent_pid, parent_live_ns.clone());
     let req_id = host_mount
@@ -206,7 +206,7 @@ async fn cow_manager_binds_branchfs_and_executable_arena_end_to_end() {
                 spec.launch.task
             );
 
-            let child_pid = Pid(next_pid.fetch_add(1, Ordering::Relaxed));
+            let child_pid = Pid::new(next_pid.fetch_add(1, Ordering::Relaxed));
             let child_ns = LiveNamespace::new(Namespace::new());
             hm.register_child_process(parent_pid, child_pid, child_ns.clone(), &spec.host_mounts)
                 .unwrap();
@@ -553,7 +553,7 @@ async fn check_promotion(guest: Option<&str>) {
     );
     assert!(!contains_raw_host_path(&alloc1.workspace_ref));
 
-    let child1_pid = Pid(101);
+    let child1_pid = Pid::new(101);
     let child1_ns = LiveNamespace::new(Namespace::new());
     host_mount
         .register_child_process(
@@ -569,11 +569,11 @@ async fn check_promotion(guest: Option<&str>) {
     )
     .with_workspace_isolation(Some(adapter.clone()));
     let ctx = ToolContext::from_binding(
-        host_mount.reconcile(child1_pid.0, binding).unwrap(),
+        host_mount.reconcile(child1_pid.as_u64(), binding).unwrap(),
         Arc::new(Config::default()),
     )
     .with_namespace(
-        child1_pid.0,
+        child1_pid.as_u64(),
         InProcessTransport::new(Arc::new(MountFs::from_live_namespace(child1_ns.clone()))),
     );
     let original = "pub fn val() -> i32 {\n    1\n}\n";
@@ -833,7 +833,7 @@ async fn check_promotion(guest: Option<&str>) {
         })
         .await
         .unwrap();
-    let child2_pid = Pid(102);
+    let child2_pid = Pid::new(102);
     let child2_ns = LiveNamespace::new(Namespace::new());
     host_mount
         .register_child_process(

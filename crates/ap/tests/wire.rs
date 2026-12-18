@@ -96,37 +96,37 @@ fn stat_survives_roundtrip() {
 fn every_request_operation_survives_roundtrip() {
     let requests = [
         Request::Walk {
-            fid: Fid(1),
-            newfid: Fid(2),
+            fid: Fid::new(1),
+            newfid: Fid::new(2),
             names: vec!["proc".into(), "7".into()],
         },
         Request::Open {
-            fid: Fid(2),
+            fid: Fid::new(2),
             mode: OpenMode::Read,
         },
         Request::Open {
-            fid: Fid(2),
+            fid: Fid::new(2),
             mode: OpenMode::WriteExclusive,
         },
         Request::Read {
-            fid: Fid(2),
+            fid: Fid::new(2),
             offset: 0,
             count: 4096,
         },
         Request::Write {
-            fid: Fid(2),
+            fid: Fid::new(2),
             offset: 0,
             data: b"hello".to_vec(),
         },
-        Request::Stat { fid: Fid(2) },
+        Request::Stat { fid: Fid::new(2) },
         Request::Create {
-            fid: Fid(2),
-            newfid: Fid(3),
+            fid: Fid::new(2),
+            newfid: Fid::new(3),
             name: "child".into(),
             kind: FileKind::File,
         },
-        Request::Remove { fid: Fid(2) },
-        Request::Clunk { fid: Fid(2) },
+        Request::Remove { fid: Fid::new(2) },
+        Request::Clunk { fid: Fid::new(2) },
     ];
     for req in requests {
         assert_eq!(roundtrip(&req), req);
@@ -193,7 +193,7 @@ async fn oversized_request_frame_with_newline_is_rejected() {
 
 #[tokio::test]
 async fn request_frame_without_newline_is_rejected() {
-    let mut frame = encode_request_frame(&Request::Stat { fid: Fid(1) }).unwrap();
+    let mut frame = encode_request_frame(&Request::Stat { fid: Fid::new(1) }).unwrap();
     assert_eq!(frame.pop(), Some(b'\n'));
     let mut reader = BufReader::new(Cursor::new(frame));
 

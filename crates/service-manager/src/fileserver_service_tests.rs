@@ -22,20 +22,24 @@ impl FileServer for MockTarget {
             Some(_) => FileKind::File,
             None => FileKind::Dir,
         };
-        Ok(qid(k, nf.0))
+        Ok(qid(k, nf.as_u64()))
     }
     async fn open(&self, fid: Fid, _: OpenMode) -> Result<Qid, ErrorCode> {
-        let k = if fid.0 == 2 {
+        let k = if fid.as_u64() == 2 {
             FileKind::Stream
         } else {
             FileKind::File
         };
-        Ok(qid(k, fid.0))
+        Ok(qid(k, fid.as_u64()))
     }
     async fn read(&self, fid: Fid, _: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        if fid.0 == 2 || fid.0 == 3 {
+        if fid.as_u64() == 2 || fid.as_u64() == 3 {
             tokio::time::sleep(Duration::from_millis(85)).await;
-            return Ok(if fid.0 == 2 { b"ev".to_vec() } else { vec![] });
+            return Ok(if fid.as_u64() == 2 {
+                b"ev".to_vec()
+            } else {
+                vec![]
+            });
         }
         Ok(vec![b'x'; count as usize])
     }
@@ -46,7 +50,7 @@ impl FileServer for MockTarget {
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
         Ok(Stat {
             name: "m".into(),
-            qid: qid(FileKind::File, fid.0),
+            qid: qid(FileKind::File, fid.as_u64()),
             length: 0,
             executable: false,
             writable: false,
@@ -91,14 +95,20 @@ async fn bounded_line_reader_and_supervised_proxy_enforce_limits() {
 
     let mock = Arc::new(MockTarget(StdMutex::new(Vec::new())));
     let p = SupervisedFileserver::new(mock.clone(), Duration::from_millis(50), 1024);
-    let ev_q = p.walk(Fid::ROOT, Fid(2), &["events".into()]).await.unwrap();
-    let sl_q = p.walk(Fid::ROOT, Fid(3), &["slow".into()]).await.unwrap();
+    let ev_q = p
+        .walk(Fid::ROOT, Fid::new(2), &["events".into()])
+        .await
+        .unwrap();
+    let sl_q = p
+        .walk(Fid::ROOT, Fid::new(3), &["slow".into()])
+        .await
+        .unwrap();
     assert_eq!((ev_q.kind, sl_q.kind), (FileKind::Stream, FileKind::File));
-    assert_eq!(p.read(Fid(2), 0, 64).await.unwrap(), b"ev");
-    assert_eq!(p.read(Fid(3), 0, 64).await, Err(ErrorCode::Io));
-    assert_eq!(p.write(Fid(1), 0, &[b'a'; 500]).await.unwrap(), 500);
+    assert_eq!(p.read(Fid::new(2), 0, 64).await.unwrap(), b"ev");
+    assert_eq!(p.read(Fid::new(3), 0, 64).await, Err(ErrorCode::Io));
+    assert_eq!(p.write(Fid::new(1), 0, &[b'a'; 500]).await.unwrap(), 500);
     assert!(*mock.0.lock().unwrap().iter().max().unwrap() <= p.max_payload_chunk);
-    let n = p.read(Fid(1), 0, 500).await.unwrap().len();
+    let n = p.read(Fid::new(1), 0, 500).await.unwrap().len();
     assert_eq!(n, p.max_payload_chunk);
 }
 

@@ -62,7 +62,7 @@ impl ServiceManager {
             .context("Service Manager dropped open_session reply")??;
         Ok(SessionHandle {
             pid,
-            agent_path: format!("/agent/{}", pid.0),
+            agent_path: format!("/agent/{}", pid.as_u64()),
             namespace,
             closer: self.supervisor_cmd.clone(),
         })
@@ -87,7 +87,7 @@ impl ServiceManager {
             .context("Service Manager dropped spawn_child_session reply")??;
         Ok(SessionHandle {
             pid,
-            agent_path: format!("/agent/{}", pid.0),
+            agent_path: format!("/agent/{}", pid.as_u64()),
             namespace,
             closer: self.supervisor_cmd.clone(),
         })

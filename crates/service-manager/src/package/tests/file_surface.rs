@@ -66,7 +66,7 @@ async fn file_surface_rejects_duplicate_request_documents_on_clunk() {
 async fn file_surface_discards_buffer_after_oversized_write_fails() {
     let service = PackageService::ephemeral().unwrap();
     let fs = service.file_server();
-    let fid = Fid(41);
+    let fid = Fid::new(41);
     fs.walk(Fid::ROOT, fid, &["ctl".to_string()]).await.unwrap();
     fs.open(fid, OpenMode::Write).await.unwrap();
     let command = serde_json::to_vec(&PackageCommand::Install {

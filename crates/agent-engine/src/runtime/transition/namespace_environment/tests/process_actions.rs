@@ -159,11 +159,11 @@ async fn engine_retries_tool_spawn_after_a_live_namespace_generation_race() {
     let credentials = Credentials::user("root-agent");
     let bootstrap = procfs.for_spawner(None, process_namespace.clone(), credentials.clone());
     bootstrap
-        .walk(Fid::ROOT, Fid(9_998), &["clone".to_string()])
+        .walk(Fid::ROOT, Fid::new(9_998), &["clone".to_string()])
         .await
         .unwrap();
     bootstrap
-        .open(Fid(9_998), OpenMode::ReadWrite)
+        .open(Fid::new(9_998), OpenMode::ReadWrite)
         .await
         .unwrap();
     let parent_exec = ExecSpec {
@@ -174,18 +174,22 @@ async fn engine_retries_tool_spawn_after_a_live_namespace_generation_race() {
         link_parent: false,
     };
     bootstrap
-        .write(Fid(9_998), 0, &serde_json::to_vec(&parent_exec).unwrap())
+        .write(
+            Fid::new(9_998),
+            0,
+            &serde_json::to_vec(&parent_exec).unwrap(),
+        )
         .await
         .unwrap();
-    bootstrap.clunk(Fid(9_998)).await.unwrap();
+    bootstrap.clunk(Fid::new(9_998)).await.unwrap();
 
     let live_namespace = LiveNamespace::new(process_namespace);
     let procfs = procfs.with_runner(Arc::new(EchoRunner));
     procfs
-        .bind_live_namespace(Pid(1), live_namespace.clone())
+        .bind_live_namespace(Pid::new(1), live_namespace.clone())
         .await;
     let racing_procfs = NamespaceRaceProcFs {
-        inner: procfs.for_live_spawner(Some(Pid(1)), live_namespace.clone(), credentials),
+        inner: procfs.for_live_spawner(Some(Pid::new(1)), live_namespace.clone(), credentials),
         namespace: live_namespace.clone(),
         mutate_before_clone: std::sync::atomic::AtomicBool::new(true),
     };

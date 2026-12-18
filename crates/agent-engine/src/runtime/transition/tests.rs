@@ -213,7 +213,7 @@ fn namespace_root_with_provider(
 }
 
 async fn spawn_test_process(procfs: &alan_kernel::ProcFs) -> String {
-    let clone_fid = Fid(80_000);
+    let clone_fid = Fid::new(80_000);
     procfs
         .walk(Fid::ROOT, clone_fid, &["clone".to_string()])
         .await
@@ -239,7 +239,7 @@ async fn spawn_test_process(procfs: &alan_kernel::ProcFs) -> String {
         .expect("write exec spec");
     procfs.clunk(clone_fid).await.expect("commit process");
 
-    let list_fid = Fid(80_001);
+    let list_fid = Fid::new(80_001);
     procfs
         .walk(Fid::ROOT, list_fid, &[])
         .await

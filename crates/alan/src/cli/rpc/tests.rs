@@ -623,7 +623,7 @@ impl alan_ap::FileServer for LiteralMemRecallFs {
         fids.insert(newfid, state);
         Ok(alan_ap::Qid {
             kind,
-            path: newfid.0,
+            path: newfid.as_u64(),
             version: 1,
         })
     }
@@ -679,7 +679,7 @@ impl alan_ap::FileServer for LiteralMemRecallFs {
             name: query.clone(),
             qid: alan_ap::Qid {
                 kind: alan_ap::FileKind::File,
-                path: fid.0,
+                path: fid.as_u64(),
                 version: 1,
             },
             length: len,

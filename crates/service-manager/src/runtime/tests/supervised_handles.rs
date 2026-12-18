@@ -44,27 +44,29 @@ async fn all_srv_handles_use_supervised_handle_and_reject_stale_fids_after_resta
         transport
             .call(Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(101),
+                newfid: Fid::new(101),
                 names: vec!["mnt".into(), "connections".into(), "status".into()],
             })
             .await,
         Ok(Response::Walk { .. })
     ));
 
-    let old_pid = Pid(manager
-        .state()
-        .lock()
-        .await
-        .unit("connection")
-        .unwrap()
-        .pid
-        .unwrap());
+    let old_pid = Pid::new(
+        manager
+            .state()
+            .lock()
+            .await
+            .unit("connection")
+            .unwrap()
+            .pid
+            .unwrap(),
+    );
     manager.terminate_unit("connection", 1).await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let unit = manager.state().lock().await.unit("connection").unwrap();
-            if unit.status == crate::UnitStatus::Ready && unit.pid != Some(old_pid.0) {
+            if unit.status == crate::UnitStatus::Ready && unit.pid != Some(old_pid.as_u64()) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -93,20 +95,20 @@ async fn all_srv_handles_use_supervised_handle_and_reject_stale_fids_after_resta
 
     // Pre-restart fid against /mnt/connections/status fails cleanly with ErrorCode::Io.
     assert_eq!(
-        transport.call(Request::Stat { fid: Fid(101) }).await,
+        transport.call(Request::Stat { fid: Fid::new(101) }).await,
         Err(ErrorCode::Io)
     );
     assert_eq!(
         transport
             .call(Request::Open {
-                fid: Fid(101),
+                fid: Fid::new(101),
                 mode: OpenMode::Read,
             })
             .await,
         Err(ErrorCode::Io)
     );
     assert_eq!(
-        transport.call(Request::Clunk { fid: Fid(101) }).await,
+        transport.call(Request::Clunk { fid: Fid::new(101) }).await,
         Err(ErrorCode::Io)
     );
 

@@ -45,7 +45,7 @@ proptest! {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
-        let res = rt.block_on(fs.walk(Fid::ROOT, Fid(1), &names));
+        let res = rt.block_on(fs.walk(Fid::ROOT, Fid::new(1), &names));
         prop_assert!(res.is_err(), "expected traversal walk {:?} to fail", names);
     }
 
@@ -86,18 +86,18 @@ proptest! {
             .expect("runtime");
         rt.block_on(async {
             let denied_walk = fs
-                .walk(Fid::ROOT, Fid(1), &[denied_dir.clone(), file_name.clone()])
+                .walk(Fid::ROOT, Fid::new(1), &[denied_dir.clone(), file_name.clone()])
                 .await;
             assert_eq!(denied_walk, Err(ErrorCode::NoAccess));
 
             let sibling_walk = fs
-                .walk(Fid::ROOT, Fid(2), &[sibling_dir.clone(), file_name.clone()])
+                .walk(Fid::ROOT, Fid::new(2), &[sibling_dir.clone(), file_name.clone()])
                 .await;
             assert!(sibling_walk.is_ok());
-            fs.open(Fid(2), OpenMode::Read).await.expect("open sibling");
-            let data = fs.read(Fid(2), 0, 64).await.expect("read sibling");
+            fs.open(Fid::new(2), OpenMode::Read).await.expect("open sibling");
+            let data = fs.read(Fid::new(2), 0, 64).await.expect("read sibling");
             assert_eq!(data, b"public");
-            fs.clunk(Fid(2)).await.expect("clunk");
+            fs.clunk(Fid::new(2)).await.expect("clunk");
         });
     }
 
@@ -127,38 +127,38 @@ proptest! {
             // Reading remains allowed.
             fs.walk(
                 Fid::ROOT,
-                Fid(1),
+                Fid::new(1),
                 &[protected_dir.clone(), file_name.clone()],
             )
             .await
             .expect("walk protected file");
-            fs.open(Fid(1), OpenMode::Read)
+            fs.open(Fid::new(1), OpenMode::Read)
                 .await
                 .expect("read open allowed");
-            let content = fs.read(Fid(1), 0, 64).await.expect("read allowed");
+            let content = fs.read(Fid::new(1), 0, 64).await.expect("read allowed");
             assert_eq!(content, b"readonly-data");
-            fs.clunk(Fid(1)).await.expect("clunk");
+            fs.clunk(Fid::new(1)).await.expect("clunk");
 
             // Opening for write is denied.
             fs.walk(
                 Fid::ROOT,
-                Fid(2),
+                Fid::new(2),
                 &[protected_dir.clone(), file_name.clone()],
             )
             .await
             .expect("walk protected file");
-            assert_eq!(fs.open(Fid(2), OpenMode::Write).await, Err(ErrorCode::NoAccess));
-            fs.clunk(Fid(2)).await.expect("clunk");
+            assert_eq!(fs.open(Fid::new(2), OpenMode::Write).await, Err(ErrorCode::NoAccess));
+            fs.clunk(Fid::new(2)).await.expect("clunk");
 
             // Creating a new file under the protected directory is denied.
-            fs.walk(Fid::ROOT, Fid(3), std::slice::from_ref(&protected_dir))
+            fs.walk(Fid::ROOT, Fid::new(3), std::slice::from_ref(&protected_dir))
                 .await
                 .expect("walk protected dir");
             assert_eq!(
-                fs.create(Fid(3), Fid(4), &new_file, FileKind::File).await,
+                fs.create(Fid::new(3), Fid::new(4), &new_file, FileKind::File).await,
                 Err(ErrorCode::NoAccess)
             );
-            fs.clunk(Fid(3)).await.expect("clunk");
+            fs.clunk(Fid::new(3)).await.expect("clunk");
         });
     }
 
@@ -179,9 +179,9 @@ proptest! {
             .build()
             .expect("runtime");
         let res = rt.block_on(async {
-            fs.walk(Fid::ROOT, Fid(1), &[link_name]).await?;
-            fs.open(Fid(1), OpenMode::Read).await?;
-            fs.read(Fid(1), 0, 64).await
+            fs.walk(Fid::ROOT, Fid::new(1), &[link_name]).await?;
+            fs.open(Fid::new(1), OpenMode::Read).await?;
+            fs.read(Fid::new(1), 0, 64).await
         });
         prop_assert!(res.is_err(), "symlink escape must not read outside root");
     }

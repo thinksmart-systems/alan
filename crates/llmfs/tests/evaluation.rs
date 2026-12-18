@@ -136,11 +136,11 @@ async fn selection_is_typed_bound_once_and_separately_budgeted() {
         Duration::ZERO,
         Some(1),
     );
-    let id = allocate(&fs, Fid(1)).await;
+    let id = allocate(&fs, Fid::new(1)).await;
     assert_eq!(
         open(
             &fs,
-            Fid(2),
+            Fid::new(2),
             &["connections", "test", "evaluate"],
             OpenMode::ReadWrite
         )
@@ -150,7 +150,7 @@ async fn selection_is_typed_bound_once_and_separately_budgeted() {
     assert_eq!(
         open(
             &fs,
-            Fid(3),
+            Fid::new(3),
             &["connections", "test", "clone"],
             OpenMode::ReadWrite
         )
@@ -159,12 +159,12 @@ async fn selection_is_typed_bound_once_and_separately_budgeted() {
     );
     // Replacement cannot reroute an allocated operation to the new callable.
     fs.register_connection("test", Box::new(alan_llm::mock::MockLlmProvider::new()));
-    submit(&fs, &id, Fid(4), &request(1000)).await.unwrap();
+    submit(&fs, &id, Fid::new(4), &request(1000)).await.unwrap();
     assert_eq!(
-        submit(&fs, &id, Fid(5), &request(1000)).await,
+        submit(&fs, &id, Fid::new(5), &request(1000)).await,
         Err(ErrorCode::BadRequest)
     );
-    let event = terminal(&fs, &id, Fid(6)).await;
+    let event = terminal(&fs, &id, Fid::new(6)).await;
     assert_eq!(event["done"], true);
     assert_eq!(event["evaluation"]["selection"]["id"], "agent");
     assert_eq!(event["evaluation"]["model"], "captured-model");
@@ -173,7 +173,7 @@ async fn selection_is_typed_bound_once_and_separately_budgeted() {
     assert_eq!(
         open(
             &fs,
-            Fid(7),
+            Fid::new(7),
             &["connections", "test", "evaluate"],
             OpenMode::ReadWrite
         )
@@ -205,9 +205,9 @@ async fn malformed_unknown_and_timeout_never_fall_back() {
         ),
     ] {
         let (fs, calls) = setup(selection, delay, None);
-        let id = allocate(&fs, Fid(1)).await;
-        let result = submit(&fs, &id, Fid(2), &body).await;
-        let event = terminal(&fs, &id, Fid(3)).await;
+        let id = allocate(&fs, Fid::new(1)).await;
+        let result = submit(&fs, &id, Fid::new(2), &body).await;
+        let event = terminal(&fs, &id, Fid::new(3)).await;
         if expected == "rejected" {
             assert_eq!(result, Err(ErrorCode::BadRequest));
             assert_eq!(event["rejected"], true);
@@ -223,8 +223,8 @@ async fn malformed_unknown_and_timeout_never_fall_back() {
 #[tokio::test]
 async fn cancellation_and_deadline_cover_provider_lock_wait_without_extra_calls() {
     let (fs, calls) = setup(EvaluationSelection::NoMatch, Duration::from_secs(5), None);
-    let first = allocate(&fs, Fid(10)).await;
-    submit(&fs, &first, Fid(11), &request(10_000))
+    let first = allocate(&fs, Fid::new(10)).await;
+    submit(&fs, &first, Fid::new(11), &request(10_000))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -234,54 +234,59 @@ async fn cancellation_and_deadline_cover_provider_lock_wait_without_extra_calls(
     })
     .await
     .unwrap();
-    let cancelled = allocate(&fs, Fid(12)).await;
-    submit(&fs, &cancelled, Fid(13), &request(10_000))
+    let cancelled = allocate(&fs, Fid::new(12)).await;
+    submit(&fs, &cancelled, Fid::new(13), &request(10_000))
         .await
         .unwrap();
-    let expired = allocate(&fs, Fid(14)).await;
-    submit(&fs, &expired, Fid(15), &request(5)).await.unwrap();
+    let expired = allocate(&fs, Fid::new(14)).await;
+    submit(&fs, &expired, Fid::new(15), &request(5))
+        .await
+        .unwrap();
     open(
         &fs,
-        Fid(16),
+        Fid::new(16),
         &["connections", "test", &cancelled, "ctl"],
         OpenMode::Write,
     )
     .await
     .unwrap();
-    fs.write(Fid(16), 0, b"abort").await.unwrap();
-    assert_eq!(terminal(&fs, &cancelled, Fid(17)).await["aborted"], true);
+    fs.write(Fid::new(16), 0, b"abort").await.unwrap();
     assert_eq!(
-        terminal(&fs, &expired, Fid(18)).await["error"],
+        terminal(&fs, &cancelled, Fid::new(17)).await["aborted"],
+        true
+    );
+    assert_eq!(
+        terminal(&fs, &expired, Fid::new(18)).await["error"],
         "evaluation_timeout"
     );
     open(
         &fs,
-        Fid(19),
+        Fid::new(19),
         &["connections", "test", &first, "ctl"],
         OpenMode::Write,
     )
     .await
     .unwrap();
-    fs.write(Fid(19), 0, b"abort").await.unwrap();
-    assert_eq!(terminal(&fs, &first, Fid(20)).await["aborted"], true);
+    fs.write(Fid::new(19), 0, b"abort").await.unwrap();
+    assert_eq!(terminal(&fs, &first, Fid::new(20)).await["aborted"], true);
     // The lock is now free. A fresh request must be the next provider invocation.
-    let last = allocate(&fs, Fid(21)).await;
-    submit(&fs, &last, Fid(22), &request(5)).await.unwrap();
+    let last = allocate(&fs, Fid::new(21)).await;
+    submit(&fs, &last, Fid::new(22), &request(5)).await.unwrap();
     assert_eq!(
-        terminal(&fs, &last, Fid(23)).await["error"],
+        terminal(&fs, &last, Fid::new(23)).await["error"],
         "evaluation_timeout"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let records = fs.read(Fid(17), 0, 65536).await.unwrap();
+    let records = fs.read(Fid::new(17), 0, 65536).await.unwrap();
     assert_eq!(String::from_utf8(records).unwrap().lines().count(), 1);
 }
 
 #[tokio::test]
 async fn no_match_is_a_typed_success_and_request_extensions_are_rejected() {
     let (fs, calls) = setup(EvaluationSelection::NoMatch, Duration::ZERO, None);
-    let id = allocate(&fs, Fid(1)).await;
-    submit(&fs, &id, Fid(2), &request(1000)).await.unwrap();
-    let event = terminal(&fs, &id, Fid(3)).await;
+    let id = allocate(&fs, Fid::new(1)).await;
+    submit(&fs, &id, Fid::new(2), &request(1000)).await.unwrap();
+    let event = terminal(&fs, &id, Fid::new(3)).await;
     assert_eq!(event["done"], true);
     assert_eq!(event["evaluation"]["selection"]["kind"], "no_match");
     for (index, (field, value)) in [
@@ -297,14 +302,23 @@ async fn no_match_is_a_typed_success_and_request_extensions_are_rejected() {
     .enumerate()
     {
         let base = 100 + index as u64 * 3;
-        let id = allocate(&fs, Fid(base)).await;
+        let id = allocate(&fs, Fid::new(base)).await;
         let mut body: serde_json::Value = serde_json::from_slice(&request(1000)).unwrap();
         body[field] = value;
         assert_eq!(
-            submit(&fs, &id, Fid(base + 1), &serde_json::to_vec(&body).unwrap()).await,
+            submit(
+                &fs,
+                &id,
+                Fid::new(base + 1),
+                &serde_json::to_vec(&body).unwrap()
+            )
+            .await,
             Err(ErrorCode::BadRequest)
         );
-        assert_eq!(terminal(&fs, &id, Fid(base + 2)).await["rejected"], true);
+        assert_eq!(
+            terminal(&fs, &id, Fid::new(base + 2)).await["rejected"],
+            true
+        );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -325,7 +339,7 @@ async fn evaluation_only_callable_cannot_allocate_generation_or_spend_its_budget
     assert_eq!(
         open(
             &fs,
-            Fid(1),
+            Fid::new(1),
             &["connections", "test", "clone"],
             OpenMode::ReadWrite
         )
@@ -334,40 +348,40 @@ async fn evaluation_only_callable_cannot_allocate_generation_or_spend_its_budget
     );
     open(
         &fs,
-        Fid(2),
+        Fid::new(2),
         &["connections", "test", "capabilities"],
         OpenMode::Read,
     )
     .await
     .unwrap();
     let capabilities: serde_json::Value =
-        serde_json::from_slice(&fs.read(Fid(2), 0, 65536).await.unwrap()).unwrap();
+        serde_json::from_slice(&fs.read(Fid::new(2), 0, 65536).await.unwrap()).unwrap();
     assert_eq!(capabilities["generation"], false);
     assert!(
         capabilities["capabilities"].is_null(),
         "evaluation must not advertise streaming or other generation features"
     );
     assert_eq!(capabilities["evaluation"]["choice_v1"], true);
-    let id = allocate(&fs, Fid(3)).await;
+    let id = allocate(&fs, Fid::new(3)).await;
     open(
         &fs,
-        Fid(4),
+        Fid::new(4),
         &["connections", "test", &id, "ctl"],
         OpenMode::Write,
     )
     .await
     .unwrap();
-    fs.write(Fid(4), 0, b"abort").await.unwrap();
+    fs.write(Fid::new(4), 0, b"abort").await.unwrap();
     open(
         &fs,
-        Fid(5),
+        Fid::new(5),
         &["connections", "test", "meter"],
         OpenMode::Read,
     )
     .await
     .unwrap();
     let meter: serde_json::Value =
-        serde_json::from_slice(&fs.read(Fid(5), 0, 65536).await.unwrap()).unwrap();
+        serde_json::from_slice(&fs.read(Fid::new(5), 0, 65536).await.unwrap()).unwrap();
     assert_eq!(meter["meter"]["generation_starts"], 0);
     assert_eq!(meter["meter"]["evaluation_starts"], 1);
 }
@@ -402,35 +416,35 @@ async fn pool_evaluation_emits_selection_and_sets_sticky_affinity() {
     );
     open(
         &fs,
-        Fid(1),
+        Fid::new(1),
         &["pools", "pool", "evaluate"],
         OpenMode::ReadWrite,
     )
     .await
     .unwrap();
-    let id = String::from_utf8(fs.read(Fid(1), 0, 100).await.unwrap()).unwrap();
+    let id = String::from_utf8(fs.read(Fid::new(1), 0, 100).await.unwrap()).unwrap();
     open(
         &fs,
-        Fid(2),
+        Fid::new(2),
         &["pools", "pool", &id, "data"],
         OpenMode::Write,
     )
     .await
     .unwrap();
-    fs.write(Fid(2), 0, &request(1000)).await.unwrap();
-    fs.clunk(Fid(2)).await.unwrap();
+    fs.write(Fid::new(2), 0, &request(1000)).await.unwrap();
+    fs.clunk(Fid::new(2)).await.unwrap();
     for (fid, path, expected) in [
         (
-            Fid(3),
+            Fid::new(3),
             vec!["pools", "pool", &id, "events"],
             "\"done\":true",
         ),
         (
-            Fid(4),
+            Fid::new(4),
             vec!["pools", "pool", "affinity"],
             "\"sticky\":\"evaluator\"",
         ),
-        (Fid(5), vec!["events"], "\"kind\":\"selection\""),
+        (Fid::new(5), vec!["events"], "\"kind\":\"selection\""),
     ] {
         open(&fs, fid, &path, OpenMode::Read).await.unwrap();
         let bytes = tokio::time::timeout(Duration::from_secs(1), fs.read(fid, 0, 65_536))

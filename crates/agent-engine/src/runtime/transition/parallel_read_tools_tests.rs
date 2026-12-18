@@ -141,7 +141,7 @@ async fn parallel_batch_state(runner: Arc<dyn ProcessRunner>) -> (RuntimeLoopSta
     // Seed /proc/1 so child spawns have a valid parent.
     let credentials = Credentials::user("root-agent");
     let bootstrap = procfs.for_spawner(None, ns.clone(), credentials.clone());
-    let fid = alan_ap::Fid(9999);
+    let fid = alan_ap::Fid::new(9999);
     alan_ap::FileServer::walk(&bootstrap, alan_ap::Fid::ROOT, fid, &["clone".to_string()])
         .await
         .unwrap();
@@ -161,7 +161,7 @@ async fn parallel_batch_state(runner: Arc<dyn ProcessRunner>) -> (RuntimeLoopSta
     alan_ap::FileServer::clunk(&bootstrap, fid).await.unwrap();
 
     let spawner_procfs = Arc::new(procfs.with_runner(runner).for_spawner(
-        Some(Pid(1)),
+        Some(Pid::new(1)),
         ns.clone(),
         credentials,
     ));

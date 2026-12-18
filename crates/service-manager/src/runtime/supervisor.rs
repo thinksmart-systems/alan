@@ -157,7 +157,7 @@ async fn watch_unit_exit(
         Err(error) => {
             tracing::warn!(
                 unit = %unit_name,
-                pid = pid.0,
+                pid = pid.as_u64(),
                 error = %error,
                 "failed to open /proc/<pid>/wait for supervised unit"
             );
@@ -179,7 +179,7 @@ async fn watch_unit_exit(
                 Err(error) => {
                     tracing::warn!(
                         unit = %unit_name,
-                        pid = pid.0,
+                        pid = pid.as_u64(),
                         error = %error,
                         "supervised unit /proc/<pid>/wait stream failed"
                     );
@@ -426,7 +426,7 @@ impl SupervisorRuntime {
                 Some((Status::Running, _))
             ),
             "parent session Process {} is not active",
-            parent_pid.0
+            parent_pid.as_u64()
         );
         let unit = self
             .manifest
@@ -463,7 +463,7 @@ impl SupervisorRuntime {
             .cloned()
             .context("unknown Boot Unit `root-agent`")?;
         self.launch_root(&unit).await?;
-        Ok(Pid(self.root_pid.load(Ordering::Acquire)))
+        Ok(Pid::new(self.root_pid.load(Ordering::Acquire)))
     }
 
     async fn handle_unit_exit_event(&mut self, exit: UnitExitEvent) -> Result<()> {
@@ -550,11 +550,11 @@ impl SupervisorRuntime {
         self.watchers.remove(name);
         let pid = self.state.lock().await.unit(name).and_then(|unit| unit.pid);
         if let Some(pid) = pid {
-            self.procfs.record_exit(Pid(pid), 1).await;
+            self.procfs.record_exit(Pid::new(pid), 1).await;
             self.active.remove(name);
             if name == "root-agent" {
                 self.root_pid.store(0, Ordering::Release);
-                self.agent_runtime.release_process(Pid(pid)).await?;
+                self.agent_runtime.release_process(Pid::new(pid)).await?;
             }
         }
         self.invalidate_handles(name).await;
@@ -719,7 +719,7 @@ impl SupervisorRuntime {
                 started_at: Instant::now(),
             },
         );
-        self.root_pid.store(pid.0, Ordering::Release);
+        self.root_pid.store(pid.as_u64(), Ordering::Release);
         self.root = Some(root);
         self.watch_unit(&unit.name, pid);
         Ok(())

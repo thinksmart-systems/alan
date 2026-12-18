@@ -60,13 +60,13 @@ async fn local_http_completion_failure_lifecycle() {
                         "test", &url, "test",
                     ))
                 };
-                let g = clone_gen(&fs, Fid(1)).await;
-                commit_request(&fs, &g, Fid(2), SIMPLE_REQUEST)
+                let g = clone_gen(&fs, Fid::new(1)).await;
+                commit_request(&fs, &g, Fid::new(2), SIMPLE_REQUEST)
                     .await
                     .unwrap_or_else(|error| panic!("{case}: commit: {error:?}"));
                 fs.walk(
                     Fid::ROOT,
-                    Fid(3),
+                    Fid::new(3),
                     &[
                         "connections".into(),
                         "default".into(),
@@ -76,14 +76,14 @@ async fn local_http_completion_failure_lifecycle() {
                 )
                 .await
                 .unwrap_or_else(|error| panic!("{case}: walk events: {error:?}"));
-                fs.open(Fid(3), OpenMode::Read)
+                fs.open(Fid::new(3), OpenMode::Read)
                     .await
                     .unwrap_or_else(|error| panic!("{case}: open events: {error:?}"));
                 let mut events = String::new();
                 loop {
                     let bytes = tokio::time::timeout(
                         Duration::from_secs(2),
-                        fs.read(Fid(3), events.len() as u64, 65536),
+                        fs.read(Fid::new(3), events.len() as u64, 65536),
                     )
                     .await
                     .unwrap_or_else(|error| {
@@ -118,7 +118,7 @@ async fn local_http_completion_failure_lifecycle() {
                 // Terminal observation ends live tailing. Drain only bytes already
                 // appended according to stat; never read again at the live edge.
                 let terminal_length = fs
-                    .stat(Fid(3))
+                    .stat(Fid::new(3))
                     .await
                     .unwrap_or_else(|error| panic!("{case}: stat events: {error:?}"))
                     .length;
@@ -130,7 +130,7 @@ async fn local_http_completion_failure_lifecycle() {
                     let remaining = (terminal_length - events.len() as u64).min(65536) as u32;
                     let bytes = tokio::time::timeout(
                         Duration::from_secs(2),
-                        fs.read(Fid(3), events.len() as u64, remaining),
+                        fs.read(Fid::new(3), events.len() as u64, remaining),
                     )
                     .await
                     .unwrap_or_else(|error| {
@@ -198,7 +198,7 @@ async fn local_http_completion_failure_lifecycle() {
                 if mode == "done" {
                     assert!(errors.is_empty(), "{case}: normal completion: {events}");
                     assert_eq!(done, 1, "{case}: single done: {events}");
-                    assert_eq!(status_of(&fs, &g, Fid(4)).await, "done", "{case}: status");
+                    assert_eq!(status_of(&fs, &g, Fid::new(4)).await, "done", "{case}: status");
                 } else {
                     let expected = match mode {
                         "parse" => "stream_error:parse",
@@ -219,7 +219,7 @@ async fn local_http_completion_failure_lifecycle() {
                         1,
                         "{case}: single finish projection: {events}"
                     );
-                    assert_eq!(status_of(&fs, &g, Fid(4)).await, "error", "{case}: status");
+                    assert_eq!(status_of(&fs, &g, Fid::new(4)).await, "error", "{case}: status");
                 }
                 server
                     .await

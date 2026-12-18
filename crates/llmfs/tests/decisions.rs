@@ -289,53 +289,58 @@ async fn decide_succeeds_for_predicate_choice_score_preserves_state_and_model_ov
     );
 
     // Listing exposes `decide` alongside `clone` and `evaluate`.
-    open(&fs, Fid(1), &["connections", "decider"], OpenMode::Read)
-        .await
-        .unwrap();
-    let listing = String::from_utf8(fs.read(Fid(1), 0, 4096).await.unwrap()).unwrap();
-    fs.clunk(Fid(1)).await.unwrap();
+    open(
+        &fs,
+        Fid::new(1),
+        &["connections", "decider"],
+        OpenMode::Read,
+    )
+    .await
+    .unwrap();
+    let listing = String::from_utf8(fs.read(Fid::new(1), 0, 4096).await.unwrap()).unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
     assert!(listing.lines().any(|line| line == "decide"));
 
     // Read-only and write-only opens of `decide` are refused.
     assert_eq!(
         open(
             &fs,
-            Fid(2),
+            Fid::new(2),
             &["connections", "decider", "decide"],
             OpenMode::Read
         )
         .await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(2)).await.unwrap();
+    fs.clunk(Fid::new(2)).await.unwrap();
     assert_eq!(
         open(
             &fs,
-            Fid(3),
+            Fid::new(3),
             &["connections", "decider", "decide"],
             OpenMode::Write
         )
         .await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(3)).await.unwrap();
+    fs.clunk(Fid::new(3)).await.unwrap();
 
-    let id = allocate_decide(&fs, "decider", Fid(4)).await;
+    let id = allocate_decide(&fs, "decider", Fid::new(4)).await;
 
     // Replacing the registry binding cannot reroute an already-allocated operation.
     fs.register_connection("decider", Box::new(MockLlmProvider::new()));
 
     let req_bytes = serde_json::to_vec(&batch_request_json(5_000)).unwrap();
-    submit_data(&fs, "decider", &id, Fid(5), &req_bytes)
+    submit_data(&fs, "decider", &id, Fid::new(5), &req_bytes)
         .await
         .unwrap();
     // Second commit on the same operation is rejected.
     assert_eq!(
-        submit_data(&fs, "decider", &id, Fid(6), &req_bytes).await,
+        submit_data(&fs, "decider", &id, Fid::new(6), &req_bytes).await,
         Err(ErrorCode::BadRequest)
     );
 
-    let event = read_terminal_event(&fs, "decider", &id, Fid(7)).await;
+    let event = read_terminal_event(&fs, "decider", &id, Fid::new(7)).await;
     assert_eq!(event["version"], 1);
     assert_eq!(event["done"], true);
     assert_eq!(event["decision"]["schema"], "decision.v1");
@@ -357,7 +362,7 @@ async fn decide_succeeds_for_predicate_choice_score_preserves_state_and_model_ov
     assert_eq!(event["decision"]["usage"]["cost_usd"], 0.00024);
     assert!(event["decision"]["cost_microusd"].is_null());
 
-    let status = read_json(&fs, Fid(8), &["connections", "decider", &id, "status"]).await;
+    let status = read_json(&fs, Fid::new(8), &["connections", "decider", &id, "status"]).await;
     assert_eq!(status["operation"], "decision.v1");
     assert_eq!(status["status"], "done");
     assert_eq!(status["progress"]["terminal"], true);
@@ -418,21 +423,26 @@ async fn uncalibrated_decision_preserves_none_usage_and_rejects_forged_calibrate
         Box::new(fallback),
     );
 
-    let id = allocate_decide(&fs, "fallback", Fid(1)).await;
+    let id = allocate_decide(&fs, "fallback", Fid::new(1)).await;
     let body = serde_json::to_vec(&batch_request_json(5_000)).unwrap();
-    submit_data(&fs, "fallback", &id, Fid(2), &body)
+    submit_data(&fs, "fallback", &id, Fid::new(2), &body)
         .await
         .unwrap();
-    let event = read_terminal_event(&fs, "fallback", &id, Fid(3)).await;
+    let event = read_terminal_event(&fs, "fallback", &id, Fid::new(3)).await;
     assert_eq!(event["done"], true);
     assert_eq!(event["decision"]["calibration"], "uncalibrated");
     assert!(
         event["decision"]["usage"].is_null(),
         "missing usage must stay null, never invented zero"
     );
-    let status = read_json(&fs, Fid(4), &["connections", "fallback", &id, "status"]).await;
+    let status = read_json(
+        &fs,
+        Fid::new(4),
+        &["connections", "fallback", &id, "status"],
+    )
+    .await;
     assert_eq!(status["tokens"]["available"], false);
-    let meter = read_json(&fs, Fid(5), &["connections", "fallback", "meter"]).await;
+    let meter = read_json(&fs, Fid::new(5), &["connections", "fallback", "meter"]).await;
     assert_eq!(meter["meter"]["total_tokens"], 0);
     assert_eq!(meter["meter"]["decision_starts"], 1);
 
@@ -442,11 +452,11 @@ async fn uncalibrated_decision_preserves_none_usage_and_rejects_forged_calibrate
         DecisionOutcome::Ok(valid_batch_response(CalibrationKind::Calibrated, None)),
     );
     fs.register_connection("forger", Box::new(forging));
-    let id = allocate_decide(&fs, "forger", Fid(10)).await;
-    submit_data(&fs, "forger", &id, Fid(11), &body)
+    let id = allocate_decide(&fs, "forger", Fid::new(10)).await;
+    submit_data(&fs, "forger", &id, Fid::new(11), &body)
         .await
         .unwrap();
-    let event = read_terminal_event(&fs, "forger", &id, Fid(12)).await;
+    let event = read_terminal_event(&fs, "forger", &id, Fid::new(12)).await;
     assert_eq!(event["error"], "invalid_decision_answer");
 }
 
@@ -460,14 +470,14 @@ async fn unsupported_connection_rejects_decide_at_dial_time_without_fallback() {
     assert_eq!(
         open(
             &fs,
-            Fid(1),
+            Fid::new(1),
             &["connections", "gen-only", "decide"],
             OpenMode::ReadWrite
         )
         .await,
         Err(ErrorCode::Unsupported)
     );
-    let meter = read_json(&fs, Fid(2), &["connections", "gen-only", "meter"]).await;
+    let meter = read_json(&fs, Fid::new(2), &["connections", "gen-only", "meter"]).await;
     assert_eq!(meter["meter"]["decision_starts"], 0);
     assert_eq!(meter["meter"]["generation_starts"], 0);
 }
@@ -519,24 +529,29 @@ async fn malformed_requests_provider_errors_timeouts_and_aborts_behave_determini
 
     for (idx, body) in bad_bodies.iter().enumerate() {
         let base = 100 + idx as u64 * 4;
-        let id = allocate_decide(&fs, "test", Fid(base)).await;
+        let id = allocate_decide(&fs, "test", Fid::new(base)).await;
         assert_eq!(
-            submit_data(&fs, "test", &id, Fid(base + 1), body).await,
+            submit_data(&fs, "test", &id, Fid::new(base + 1), body).await,
             Err(ErrorCode::BadRequest),
             "bad body index {idx} must be rejected"
         );
-        let event = read_terminal_event(&fs, "test", &id, Fid(base + 2)).await;
+        let event = read_terminal_event(&fs, "test", &id, Fid::new(base + 2)).await;
         assert_eq!(event["rejected"], true);
-        let status = read_json(&fs, Fid(base + 3), &["connections", "test", &id, "status"]).await;
+        let status = read_json(
+            &fs,
+            Fid::new(base + 3),
+            &["connections", "test", &id, "status"],
+        )
+        .await;
         assert_eq!(status["status"], "rejected");
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // 2. Oversize (> 1 MiB) request fails on write before commit.
-    let oversize_id = allocate_decide(&fs, "test", Fid(200)).await;
+    let oversize_id = allocate_decide(&fs, "test", Fid::new(200)).await;
     open(
         &fs,
-        Fid(201),
+        Fid::new(201),
         &["connections", "test", &oversize_id, "data"],
         OpenMode::Write,
     )
@@ -544,21 +559,21 @@ async fn malformed_requests_provider_errors_timeouts_and_aborts_behave_determini
     .unwrap();
     let big = vec![b'a'; (1 << 20) + 1];
     assert_eq!(
-        fs.write(Fid(201), 0, &big).await,
+        fs.write(Fid::new(201), 0, &big).await,
         Err(ErrorCode::BadRequest)
     );
-    fs.clunk(Fid(201)).await.unwrap_err();
+    fs.clunk(Fid::new(201)).await.unwrap_err();
 
     // 3. MalformedDecisionResponse maps to `malformed_decision_response` without secret leakage.
     let (malformed, _, _) =
         TestDecider::new(CalibrationKind::Calibrated, DecisionOutcome::Malformed);
     fs.register_connection("malformed", Box::new(malformed));
-    let id = allocate_decide(&fs, "malformed", Fid(300)).await;
+    let id = allocate_decide(&fs, "malformed", Fid::new(300)).await;
     let valid_body = serde_json::to_vec(&batch_request_json(1_000)).unwrap();
-    submit_data(&fs, "malformed", &id, Fid(301), &valid_body)
+    submit_data(&fs, "malformed", &id, Fid::new(301), &valid_body)
         .await
         .unwrap();
-    let event = read_terminal_event(&fs, "malformed", &id, Fid(302)).await;
+    let event = read_terminal_event(&fs, "malformed", &id, Fid::new(302)).await;
     assert_eq!(event["error"], "malformed_decision_response");
     assert!(!event.to_string().contains("sk-leak"));
 
@@ -575,11 +590,11 @@ async fn malformed_requests_provider_errors_timeouts_and_aborts_behave_determini
     let (invalid, _, _) =
         TestDecider::new(CalibrationKind::Calibrated, DecisionOutcome::Ok(bad_resp));
     fs.register_connection("invalid", Box::new(invalid));
-    let id = allocate_decide(&fs, "invalid", Fid(310)).await;
-    submit_data(&fs, "invalid", &id, Fid(311), &valid_body)
+    let id = allocate_decide(&fs, "invalid", Fid::new(310)).await;
+    submit_data(&fs, "invalid", &id, Fid::new(311), &valid_body)
         .await
         .unwrap();
-    let event = read_terminal_event(&fs, "invalid", &id, Fid(312)).await;
+    let event = read_terminal_event(&fs, "invalid", &id, Fid::new(312)).await;
     assert_eq!(event["error"], "invalid_decision_answer");
 
     // 5. Generic provider transport failure uses safe failure reason.
@@ -588,11 +603,11 @@ async fn malformed_requests_provider_errors_timeouts_and_aborts_behave_determini
         DecisionOutcome::TransportError("connection refused".to_string()),
     );
     fs.register_connection("err", Box::new(err_provider));
-    let id = allocate_decide(&fs, "err", Fid(320)).await;
-    submit_data(&fs, "err", &id, Fid(321), &valid_body)
+    let id = allocate_decide(&fs, "err", Fid::new(320)).await;
+    submit_data(&fs, "err", &id, Fid::new(321), &valid_body)
         .await
         .unwrap();
-    let event = read_terminal_event(&fs, "err", &id, Fid(322)).await;
+    let event = read_terminal_event(&fs, "err", &id, Fid::new(322)).await;
     assert!(event["error"].is_string());
     assert_ne!(event["error"], "malformed_decision_response");
 
@@ -602,12 +617,12 @@ async fn malformed_requests_provider_errors_timeouts_and_aborts_behave_determini
         DecisionOutcome::Ok(valid_batch_response(CalibrationKind::Calibrated, None)),
     );
     fs.register_connection("slow", Box::new(slow.with_delay(Duration::from_secs(5))));
-    let first = allocate_decide(&fs, "slow", Fid(400)).await;
+    let first = allocate_decide(&fs, "slow", Fid::new(400)).await;
     submit_data(
         &fs,
         "slow",
         &first,
-        Fid(401),
+        Fid::new(401),
         &serde_json::to_vec(&batch_request_json(10_000)).unwrap(),
     )
     .await
@@ -620,22 +635,22 @@ async fn malformed_requests_provider_errors_timeouts_and_aborts_behave_determini
     .await
     .unwrap();
 
-    let aborted = allocate_decide(&fs, "slow", Fid(402)).await;
+    let aborted = allocate_decide(&fs, "slow", Fid::new(402)).await;
     submit_data(
         &fs,
         "slow",
         &aborted,
-        Fid(403),
+        Fid::new(403),
         &serde_json::to_vec(&batch_request_json(10_000)).unwrap(),
     )
     .await
     .unwrap();
-    let timed_out = allocate_decide(&fs, "slow", Fid(404)).await;
+    let timed_out = allocate_decide(&fs, "slow", Fid::new(404)).await;
     submit_data(
         &fs,
         "slow",
         &timed_out,
-        Fid(405),
+        Fid::new(405),
         &serde_json::to_vec(&batch_request_json(5)).unwrap(),
     )
     .await
@@ -643,36 +658,36 @@ async fn malformed_requests_provider_errors_timeouts_and_aborts_behave_determini
 
     open(
         &fs,
-        Fid(406),
+        Fid::new(406),
         &["connections", "slow", &aborted, "ctl"],
         OpenMode::Write,
     )
     .await
     .unwrap();
-    fs.write(Fid(406), 0, b"abort\n").await.unwrap();
-    fs.clunk(Fid(406)).await.unwrap();
+    fs.write(Fid::new(406), 0, b"abort\n").await.unwrap();
+    fs.clunk(Fid::new(406)).await.unwrap();
 
     assert_eq!(
-        read_terminal_event(&fs, "slow", &aborted, Fid(407)).await["aborted"],
+        read_terminal_event(&fs, "slow", &aborted, Fid::new(407)).await["aborted"],
         true
     );
     assert_eq!(
-        read_terminal_event(&fs, "slow", &timed_out, Fid(408)).await["error"],
+        read_terminal_event(&fs, "slow", &timed_out, Fid::new(408)).await["error"],
         "decision_timeout"
     );
 
     open(
         &fs,
-        Fid(409),
+        Fid::new(409),
         &["connections", "slow", &first, "ctl"],
         OpenMode::Write,
     )
     .await
     .unwrap();
-    fs.write(Fid(409), 0, b"abort").await.unwrap();
-    fs.clunk(Fid(409)).await.unwrap();
+    fs.write(Fid::new(409), 0, b"abort").await.unwrap();
+    fs.clunk(Fid::new(409)).await.unwrap();
     assert_eq!(
-        read_terminal_event(&fs, "slow", &first, Fid(410)).await["aborted"],
+        read_terminal_event(&fs, "slow", &first, Fid::new(410)).await["aborted"],
         true
     );
     assert_eq!(slow_calls.load(Ordering::SeqCst), 1);
@@ -690,7 +705,7 @@ async fn capabilities_advertise_decisions_and_calibrated_decisions_accurately() 
         "anthropic_messages",
         "gemini_generate_content",
     ] {
-        let doc = read_json(&fs, Fid(1), &["drivers", driver, "capabilities"]).await;
+        let doc = read_json(&fs, Fid::new(1), &["drivers", driver, "capabilities"]).await;
         assert_eq!(
             doc["decisions"]["v1"], false,
             "{driver} is a generation driver, not a decisions endpoint"
@@ -700,7 +715,7 @@ async fn capabilities_advertise_decisions_and_calibrated_decisions_accurately() 
     }
     let decisions_doc = read_json(
         &fs,
-        Fid(2),
+        Fid::new(2),
         &["drivers", "decisions_native", "capabilities"],
     )
     .await;
@@ -728,7 +743,7 @@ async fn capabilities_advertise_decisions_and_calibrated_decisions_accurately() 
 
     let cal_doc = read_json(
         &fs,
-        Fid(10),
+        Fid::new(10),
         &["connections", "calibrated-eval-only", "capabilities"],
     )
     .await;
@@ -746,7 +761,7 @@ async fn capabilities_advertise_decisions_and_calibrated_decisions_accurately() 
 
     let uncal_doc = read_json(
         &fs,
-        Fid(11),
+        Fid::new(11),
         &["connections", "uncalibrated-fallback", "capabilities"],
     )
     .await;
@@ -763,7 +778,7 @@ async fn capabilities_advertise_decisions_and_calibrated_decisions_accurately() 
 
     let unsup_doc = read_json(
         &fs,
-        Fid(12),
+        Fid::new(12),
         &["connections", "unsupported", "capabilities"],
     )
     .await;
@@ -795,21 +810,21 @@ async fn decision_limits_and_meter_are_independent_of_generations_and_evaluation
     );
 
     // Exhaust the 2-decision budget.
-    let _d1 = allocate_decide(&fs, "bounded", Fid(1)).await;
-    let _d2 = allocate_decide(&fs, "bounded", Fid(2)).await;
+    let _d1 = allocate_decide(&fs, "bounded", Fid::new(1)).await;
+    let _d2 = allocate_decide(&fs, "bounded", Fid::new(2)).await;
     assert_eq!(
         open(
             &fs,
-            Fid(3),
+            Fid::new(3),
             &["connections", "bounded", "decide"],
             OpenMode::ReadWrite
         )
         .await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(3)).await.unwrap();
+    fs.clunk(Fid::new(3)).await.unwrap();
 
-    let meter = read_json(&fs, Fid(4), &["connections", "bounded", "meter"]).await;
+    let meter = read_json(&fs, Fid::new(4), &["connections", "bounded", "meter"]).await;
     assert_eq!(meter["limits"]["max_generations"], 1);
     assert_eq!(meter["limits"]["max_evaluations"], 1);
     assert_eq!(meter["limits"]["max_decisions"], 2);
@@ -820,47 +835,47 @@ async fn decision_limits_and_meter_are_independent_of_generations_and_evaluation
     // Generation and evaluation budgets remain completely unaffected.
     open(
         &fs,
-        Fid(5),
+        Fid::new(5),
         &["connections", "bounded", "clone"],
         OpenMode::ReadWrite,
     )
     .await
     .unwrap();
-    fs.clunk(Fid(5)).await.unwrap();
+    fs.clunk(Fid::new(5)).await.unwrap();
     assert_eq!(
         open(
             &fs,
-            Fid(6),
+            Fid::new(6),
             &["connections", "bounded", "clone"],
             OpenMode::ReadWrite
         )
         .await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(6)).await.unwrap();
+    fs.clunk(Fid::new(6)).await.unwrap();
 
     open(
         &fs,
-        Fid(7),
+        Fid::new(7),
         &["connections", "bounded", "evaluate"],
         OpenMode::ReadWrite,
     )
     .await
     .unwrap();
-    fs.clunk(Fid(7)).await.unwrap();
+    fs.clunk(Fid::new(7)).await.unwrap();
     assert_eq!(
         open(
             &fs,
-            Fid(8),
+            Fid::new(8),
             &["connections", "bounded", "evaluate"],
             OpenMode::ReadWrite
         )
         .await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(8)).await.unwrap();
+    fs.clunk(Fid::new(8)).await.unwrap();
 
-    let meter = read_json(&fs, Fid(9), &["connections", "bounded", "meter"]).await;
+    let meter = read_json(&fs, Fid::new(9), &["connections", "bounded", "meter"]).await;
     assert_eq!(meter["meter"]["generation_starts"], 1);
     assert_eq!(meter["meter"]["evaluation_starts"], 1);
     assert_eq!(meter["meter"]["decision_starts"], 2);
@@ -876,18 +891,18 @@ async fn decision_limits_and_meter_are_independent_of_generations_and_evaluation
         ConnectionLimits::max_decisions(1),
         Box::new(decider2),
     );
-    let _ = allocate_decide(&fs, "decide-only-limit", Fid(10)).await;
+    let _ = allocate_decide(&fs, "decide-only-limit", Fid::new(10)).await;
     assert_eq!(
         open(
             &fs,
-            Fid(11),
+            Fid::new(11),
             &["connections", "decide-only-limit", "decide"],
             OpenMode::ReadWrite
         )
         .await,
         Err(ErrorCode::NoAccess)
     );
-    fs.clunk(Fid(11)).await.unwrap();
+    fs.clunk(Fid::new(11)).await.unwrap();
 }
 
 #[path = "decisions/pool.rs"]

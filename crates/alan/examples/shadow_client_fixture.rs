@@ -106,7 +106,7 @@ async fn main() -> Result<()> {
     let baseline = if let Some(manager) = &baseline_manager {
         let profile = manager
             .connection()
-            .selected_profile(manager.root_pid().0)
+            .selected_profile(manager.root_pid().as_u64())
             .context("no baseline profile")?;
         let configured = manager.connection().metadata();
         let selected = configured

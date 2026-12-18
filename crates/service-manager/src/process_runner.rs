@@ -62,8 +62,8 @@ impl ProcessRunner for SystemProcessRunner {
                 let outcome = runner
                     .run_in_namespace(
                         alan_agent_engine::tools::ToolProcessInvocation {
-                            pid: invocation.pid.0,
-                            parent: invocation.parent.map(|pid| pid.0),
+                            pid: invocation.pid.as_u64(),
+                            parent: invocation.parent.map(|pid| pid.as_u64()),
                             executable: invocation.exec.executable,
                             args: invocation.exec.args,
                         },

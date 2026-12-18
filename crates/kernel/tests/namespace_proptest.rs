@@ -264,7 +264,7 @@ proptest! {
                 },
                 Request::Create {
                     fid: Fid::ROOT,
-                    newfid: Fid(1),
+                    newfid: Fid::new(1),
                     name: "x".to_string(),
                     kind: FileKind::File,
                 },

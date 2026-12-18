@@ -198,7 +198,7 @@ impl SupervisedHandle {
         ) {
             return Err(ErrorCode::BadRequest);
         }
-        let backing_newfid = Fid(state.next_backing_fid);
+        let backing_newfid = Fid::new(state.next_backing_fid);
         state.next_backing_fid = state.next_backing_fid.saturating_add(1);
         state.fids.insert(
             newfid,

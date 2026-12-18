@@ -392,7 +392,7 @@ proptest! {
             );
             let mountfs = Arc::new(MountFs::new(ns));
 
-            let pool = [Fid(1), Fid(2), Fid(3)];
+            let pool = [Fid::new(1), Fid::new(2), Fid::new(3)];
             let mut outer_fids: BTreeMap<Fid, OuterFidState> =
                 pool.into_iter().map(|f| (f, OuterFidState::Free)).collect();
             let mut in_flight: BTreeMap<

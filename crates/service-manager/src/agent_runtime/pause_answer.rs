@@ -256,7 +256,7 @@ mod host_behaviour_tests {
             }))
             .await
             .unwrap();
-        (alan_kernel::Pid(1), controller, root, shell)
+        (alan_kernel::Pid::new(1), controller, root, shell)
     }
 
     async fn pending_request(shell: &alan_shell::Shell) -> Option<String> {

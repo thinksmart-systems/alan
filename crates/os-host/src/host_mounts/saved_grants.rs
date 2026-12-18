@@ -445,7 +445,7 @@ mod tests {
 
         // Live ServiceManager HostMountService projection activates cleanly.
         let service = HostMountService::new(Arc::new(super::super::NativeHostMountExportAdapter));
-        let pid = Pid(42);
+        let pid = Pid::new(42);
         let ns = alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new());
         service.register_process(pid, ns);
         let active = store

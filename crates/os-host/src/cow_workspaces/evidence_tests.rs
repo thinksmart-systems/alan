@@ -124,15 +124,15 @@ async fn retained_arena_winner_cannot_block_selected_branch_recovery() {
         json!({"op":"select","id":"winner"}),
     ] {
         branches
-            .walk(Fid::ROOT, Fid(1), &["ctl".into()])
+            .walk(Fid::ROOT, Fid::new(1), &["ctl".into()])
             .await
             .unwrap();
-        branches.open(Fid(1), OpenMode::Write).await.unwrap();
+        branches.open(Fid::new(1), OpenMode::Write).await.unwrap();
         branches
-            .write(Fid(1), 0, cmd.to_string().as_bytes())
+            .write(Fid::new(1), 0, cmd.to_string().as_bytes())
             .await
             .unwrap();
-        branches.clunk(Fid(1)).await.unwrap();
+        branches.clunk(Fid::new(1)).await.unwrap();
     }
     fs::create_dir_all(evidence.parent().unwrap()).unwrap();
     fs::write(&evidence, "blocked").unwrap();

@@ -130,7 +130,7 @@ impl State {
                 if current_pid.is_some_and(|pid| self.table.get(pid).is_some()) {
                     names.push("self".to_string());
                 }
-                names.extend(self.table.list().iter().map(|p| p.0.to_string()));
+                names.extend(self.table.list().iter().map(|p| p.as_u64().to_string()));
                 names.join("\n").into_bytes()
             }
             Node::SelfProc(_) | Node::Proc(_) => {
@@ -149,7 +149,7 @@ impl State {
             Node::Parent(pid) => {
                 let p = self.table.get(*pid).ok_or(ErrorCode::NotFound)?;
                 p.parent
-                    .map(|pp| pp.0.to_string())
+                    .map(|pp| pp.as_u64().to_string())
                     .unwrap_or_default()
                     .into_bytes()
             }
@@ -299,7 +299,7 @@ impl FileServer for ProcFs {
             if let Some(f) = state.fids.get(&fid_key)
                 && let Some(pid) = f.clone_pid
             {
-                return Ok(slice(pid.0.to_string().into_bytes(), offset, count));
+                return Ok(slice(pid.as_u64().to_string().into_bytes(), offset, count));
             }
             let node = state.node_of(fid_key, &self.root_node)?;
             match node {
@@ -712,20 +712,20 @@ fn node_identity(node: &Node) -> (FileKind, u64) {
         Node::Clone => (FileKind::Clone, 1),
         Node::SelfProc(_) => (FileKind::Dir, 0),
         Node::SelfNamespace => (FileKind::File, 0),
-        Node::Proc(p) => (FileKind::Dir, tagged_identity(1, p.0)),
-        Node::IoDir(p) => (FileKind::Dir, tagged_identity(2, p.0)),
-        Node::Output(p) => (FileKind::Stream, tagged_identity(3, p.0)),
-        Node::Isolation(p) => (FileKind::File, tagged_identity(16, p.0)),
-        Node::Status(p) => (FileKind::File, tagged_identity(4, p.0)),
-        Node::Parent(p) => (FileKind::File, tagged_identity(5, p.0)),
-        Node::Credentials(p) => (FileKind::File, tagged_identity(6, p.0)),
-        Node::Exit(p) => (FileKind::File, tagged_identity(7, p.0)),
-        Node::Ctl(p) => (FileKind::File, tagged_identity(8, p.0)),
-        Node::NamespaceInfo(p) => (FileKind::File, tagged_identity(9, p.0)),
-        Node::Input(p) => (FileKind::Stream, tagged_identity(10, p.0)),
-        Node::IoEvents(p) => (FileKind::Stream, tagged_identity(11, p.0)),
-        Node::Descriptors(p) => (FileKind::File, tagged_identity(12, p.0)),
-        Node::Wait(p) => (FileKind::Stream, tagged_identity(15, p.0)),
+        Node::Proc(p) => (FileKind::Dir, tagged_identity(1, p.as_u64())),
+        Node::IoDir(p) => (FileKind::Dir, tagged_identity(2, p.as_u64())),
+        Node::Output(p) => (FileKind::Stream, tagged_identity(3, p.as_u64())),
+        Node::Isolation(p) => (FileKind::File, tagged_identity(16, p.as_u64())),
+        Node::Status(p) => (FileKind::File, tagged_identity(4, p.as_u64())),
+        Node::Parent(p) => (FileKind::File, tagged_identity(5, p.as_u64())),
+        Node::Credentials(p) => (FileKind::File, tagged_identity(6, p.as_u64())),
+        Node::Exit(p) => (FileKind::File, tagged_identity(7, p.as_u64())),
+        Node::Ctl(p) => (FileKind::File, tagged_identity(8, p.as_u64())),
+        Node::NamespaceInfo(p) => (FileKind::File, tagged_identity(9, p.as_u64())),
+        Node::Input(p) => (FileKind::Stream, tagged_identity(10, p.as_u64())),
+        Node::IoEvents(p) => (FileKind::Stream, tagged_identity(11, p.as_u64())),
+        Node::Descriptors(p) => (FileKind::File, tagged_identity(12, p.as_u64())),
+        Node::Wait(p) => (FileKind::Stream, tagged_identity(15, p.as_u64())),
     }
 }
 

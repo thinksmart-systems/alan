@@ -26,7 +26,37 @@ pub const CANCELLED_EXIT_CODE: i32 = 130;
 
 /// A process identity. Ephemeral: never reused as a durable reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Pid(pub u64);
+pub struct Pid(u64);
+
+impl Pid {
+    /// Construct a [`Pid`] from its raw numeric identifier.
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Return the underlying numeric process identifier.
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for Pid {
+    fn from(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+impl From<Pid> for u64 {
+    fn from(pid: Pid) -> Self {
+        pid.0
+    }
+}
+
+impl std::fmt::Display for Pid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 /// Who a process runs as. The kernel keeps this minimal; richer identity is a
 /// file-server concern above the substrate.
@@ -347,6 +377,10 @@ impl ProcessTable {
         build_namespace: impl FnOnce(Pid) -> (Namespace, u32),
     ) -> Option<Pid> {
         let pid = self.alloc_pid();
+        debug_assert!(
+            !self.pending.contains_key(&pid) && !self.processes.contains_key(&pid),
+            "freshly allocated pid must not exist in pending or committed tables"
+        );
         let (namespace, namespace_generation) = build_namespace(pid);
         self.pending.insert(
             pid,
@@ -428,7 +462,12 @@ impl ProcessTable {
     /// nothing leaks and no `/proc` watcher observed it.
     #[tracing::instrument(level = "debug", skip(self))]
     pub fn discard(&mut self, slot: Pid) {
-        self.pending.remove(&slot);
+        if self.pending.remove(&slot).is_some() {
+            debug_assert!(
+                !self.processes.contains_key(&slot),
+                "discarded pending slot must not exist in committed process table"
+            );
+        }
     }
 
     /// Borrow the namespace of a pending clone slot before it is committed.
@@ -483,6 +522,10 @@ impl ProcessTable {
         let Some(proc) = self.processes.get_mut(&pid) else {
             return Vec::new();
         };
+        debug_assert!(
+            !self.pending.contains_key(&pid),
+            "committed process must not also occupy a pending slot"
+        );
         if proc.status == Status::Exited {
             return Vec::new();
         }
@@ -601,5 +644,14 @@ mod tests {
         assert_eq!(exited[2].pid, c2);
         assert_eq!(table.get(c1).unwrap().status, Status::Exited);
         assert_eq!(table.get(c2).unwrap().status, Status::Exited);
+    }
+
+    #[test]
+    fn pid_encapsulation_conversions_and_display() {
+        let pid = Pid::new(42);
+        assert_eq!(pid.as_u64(), 42);
+        assert_eq!(Pid::from(42), pid);
+        assert_eq!(u64::from(pid), 42);
+        assert_eq!(pid.to_string(), "42");
     }
 }

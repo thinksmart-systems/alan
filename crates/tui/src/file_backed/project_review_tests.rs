@@ -111,7 +111,7 @@ async fn mounted_receipt_survives_actual_ctl_lost_ack_and_late_file_settlement()
     );
     assert_eq!(pending.owner, owner);
     assert_eq!(pending.id, selector_id);
-    let fid = Fid(1900);
+    let fid = Fid::new(1900);
     root.walk(
         Fid::ROOT,
         fid,

@@ -73,32 +73,32 @@ fn every_request_and_response_result_survives_byte_framing() {
     let requests = [
         Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(1),
+            newfid: Fid::new(1),
             names: vec!["agent".into(), "root".into()],
         },
         Request::Open {
-            fid: Fid(1),
+            fid: Fid::new(1),
             mode: OpenMode::Read,
         },
         Request::Read {
-            fid: Fid(1),
+            fid: Fid::new(1),
             offset: 7,
             count: 128,
         },
         Request::Write {
-            fid: Fid(1),
+            fid: Fid::new(1),
             offset: 0,
             data: b"payload".to_vec(),
         },
-        Request::Stat { fid: Fid(1) },
+        Request::Stat { fid: Fid::new(1) },
         Request::Create {
             fid: Fid::ROOT,
-            newfid: Fid(2),
+            newfid: Fid::new(2),
             name: "child".into(),
             kind: FileKind::File,
         },
-        Request::Remove { fid: Fid(2) },
-        Request::Clunk { fid: Fid(1) },
+        Request::Remove { fid: Fid::new(2) },
+        Request::Clunk { fid: Fid::new(1) },
     ];
 
     for request in requests {
@@ -154,7 +154,7 @@ struct OneFile;
 #[async_trait::async_trait]
 impl FileServer for OneFile {
     async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
-        if fid == Fid::ROOT && newfid == Fid(1) && names == ["file"] {
+        if fid == Fid::ROOT && newfid == Fid::new(1) && names == ["file"] {
             Ok(qid(FileKind::File, 1))
         } else {
             Err(ErrorCode::NotFound)
@@ -162,7 +162,7 @@ impl FileServer for OneFile {
     }
 
     async fn open(&self, fid: Fid, _mode: OpenMode) -> Result<Qid, ErrorCode> {
-        if fid == Fid(1) {
+        if fid == Fid::new(1) {
             Ok(qid(FileKind::File, 1))
         } else {
             Err(ErrorCode::NotFound)
@@ -170,7 +170,7 @@ impl FileServer for OneFile {
     }
 
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        if fid != Fid(1) {
+        if fid != Fid::new(1) {
             return Err(ErrorCode::NotFound);
         }
         let bytes = b"hello over aP";
@@ -184,14 +184,14 @@ impl FileServer for OneFile {
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        if fid == Fid(u64::MAX) {
+        if fid == Fid::new(u64::MAX) {
             panic!("test synchronous request panic");
         }
-        if fid == Fid(u64::MAX - 1) {
+        if fid == Fid::new(u64::MAX - 1) {
             tokio::task::yield_now().await;
             panic!("test suspended request panic");
         }
-        if fid == Fid(1) {
+        if fid == Fid::new(1) {
             Ok(Stat {
                 name: "file".into(),
                 qid: qid(FileKind::File, 1),
@@ -238,17 +238,17 @@ async fn imported_tree_dispatches_to_exported_server() {
     let imported = ImportedFileServer::new(BufReader::new(client_read), client_write);
 
     let walked = imported
-        .walk(Fid::ROOT, Fid(1), &["file".to_string()])
+        .walk(Fid::ROOT, Fid::new(1), &["file".to_string()])
         .await;
     assert_eq!(walked, Ok(qid(FileKind::File, 1)));
 
-    let opened = imported.open(Fid(1), OpenMode::Read).await;
+    let opened = imported.open(Fid::new(1), OpenMode::Read).await;
     assert_eq!(opened, Ok(qid(FileKind::File, 1)));
 
-    let read = imported.read(Fid(1), 6, 128).await;
+    let read = imported.read(Fid::new(1), 6, 128).await;
     assert_eq!(read, Ok(b"over aP".to_vec()));
 
-    let denied = imported.write(Fid(1), 0, b"x").await;
+    let denied = imported.write(Fid::new(1), 0, b"x").await;
     assert_eq!(denied, Err(ErrorCode::NoAccess));
 
     drop(imported);
@@ -288,7 +288,7 @@ impl FileServer for StreamFile {
     }
 
     async fn open(&self, fid: Fid, _mode: OpenMode) -> Result<Qid, ErrorCode> {
-        if fid == Fid(1) {
+        if fid == Fid::new(1) {
             Ok(qid(FileKind::Stream, 1))
         } else {
             Err(ErrorCode::NotFound)
@@ -296,7 +296,7 @@ impl FileServer for StreamFile {
     }
 
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        if fid == Fid(1) {
+        if fid == Fid::new(1) {
             if let Some(read_started) = &self.read_started {
                 read_started.notify_one();
             }
@@ -311,7 +311,7 @@ impl FileServer for StreamFile {
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        if fid == Fid(1) {
+        if fid == Fid::new(1) {
             Ok(Stat {
                 name: "stream".into(),
                 qid: qid(FileKind::Stream, 1),
@@ -364,10 +364,10 @@ async fn imported_stream_read_blocks_until_remote_stream_has_data() {
         client_write,
     ));
 
-    imported.open(Fid(1), OpenMode::Read).await.unwrap();
+    imported.open(Fid::new(1), OpenMode::Read).await.unwrap();
 
     let reader = Arc::clone(&imported);
-    let handle = tokio::spawn(async move { reader.read(Fid(1), 0, 64).await });
+    let handle = tokio::spawn(async move { reader.read(Fid::new(1), 0, 64).await });
 
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(
@@ -408,9 +408,9 @@ async fn cancelled_in_flight_call_does_not_block_or_desynchronize_next_request()
         client_write,
     ));
 
-    imported.open(Fid(1), OpenMode::Read).await.unwrap();
+    imported.open(Fid::new(1), OpenMode::Read).await.unwrap();
     let reader = Arc::clone(&imported);
-    let handle = tokio::spawn(async move { reader.read(Fid(1), 0, 64).await });
+    let handle = tokio::spawn(async move { reader.read(Fid::new(1), 0, 64).await });
     tokio::time::timeout(Duration::from_millis(500), read_started.notified())
         .await
         .expect("remote read request did not reach exported server");
@@ -426,7 +426,7 @@ async fn cancelled_in_flight_call_does_not_block_or_desynchronize_next_request()
     stream.append(b"abandoned response").await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(
-        imported.stat(Fid(1)).await.unwrap().length,
+        imported.stat(Fid::new(1)).await.unwrap().length,
         b"abandoned response".len() as u64
     );
 
@@ -456,14 +456,14 @@ async fn blocking_read_does_not_block_an_unrelated_fid_call() {
         client_write,
     ));
 
-    imported.open(Fid(1), OpenMode::Read).await.unwrap();
+    imported.open(Fid::new(1), OpenMode::Read).await.unwrap();
     let reader = Arc::clone(&imported);
-    let blocked = tokio::spawn(async move { reader.read(Fid(1), 0, 64).await });
+    let blocked = tokio::spawn(async move { reader.read(Fid::new(1), 0, 64).await });
     tokio::time::timeout(Duration::from_millis(500), read_started.notified())
         .await
         .expect("blocking read did not reach the export");
 
-    let stat = tokio::time::timeout(Duration::from_millis(500), imported.stat(Fid(1)))
+    let stat = tokio::time::timeout(Duration::from_millis(500), imported.stat(Fid::new(1)))
         .await
         .expect("unrelated stat was serialized behind the blocking read")
         .unwrap();
@@ -496,9 +496,9 @@ async fn request_eof_cancels_an_in_flight_request() {
         BufReader::new(client_read),
         client_write,
     ));
-    imported.open(Fid(1), OpenMode::Read).await.unwrap();
+    imported.open(Fid::new(1), OpenMode::Read).await.unwrap();
     let reader = Arc::clone(&imported);
-    let blocked = tokio::spawn(async move { reader.read(Fid(1), 0, 64).await });
+    let blocked = tokio::spawn(async move { reader.read(Fid::new(1), 0, 64).await });
     tokio::time::timeout(Duration::from_millis(500), read_started.notified())
         .await
         .expect("blocking read did not reach the export");
@@ -629,7 +629,7 @@ async fn imported_large_write_is_split_into_bounded_remote_frames() {
     let data = vec![255; MAX_WIRE_FRAME_BYTES];
 
     assert_eq!(
-        imported.write(Fid(1), 7, &data).await,
+        imported.write(Fid::new(1), 7, &data).await,
         Ok(data.len() as u32)
     );
 
@@ -668,7 +668,7 @@ async fn imported_large_write_reports_partial_count_after_later_chunk_failure() 
     let imported = ImportedFileServer::new(BufReader::new(client_read), client_write);
     let data = vec![255; MAX_WIRE_FRAME_BYTES];
 
-    let accepted = imported.write(Fid(1), 11, &data).await.unwrap();
+    let accepted = imported.write(Fid::new(1), 11, &data).await.unwrap();
 
     let writes = server.writes.lock().await;
     assert_eq!(writes.len(), 1);
@@ -749,7 +749,7 @@ async fn imported_large_read_caps_remote_count_to_bounded_frame() {
     let imported = ImportedFileServer::new(BufReader::new(client_read), client_write);
 
     let data = imported
-        .read(Fid(1), 0, MAX_WIRE_FRAME_BYTES as u32)
+        .read(Fid::new(1), 0, MAX_WIRE_FRAME_BYTES as u32)
         .await
         .unwrap();
     assert!(data.len() < MAX_WIRE_FRAME_BYTES);
@@ -757,7 +757,7 @@ async fn imported_large_read_caps_remote_count_to_bounded_frame() {
         server.requested_counts.lock().await.as_slice(),
         &[data.len() as u32]
     );
-    assert_eq!(imported.stat(Fid(1)).await.unwrap().name, "large");
+    assert_eq!(imported.stat(Fid::new(1)).await.unwrap().name, "large");
 
     drop(imported);
     server_task.abort();
@@ -766,7 +766,7 @@ async fn imported_large_read_caps_remote_count_to_bounded_frame() {
 #[tokio::test]
 async fn request_panic_before_or_after_first_poll_is_an_export_error() {
     use tokio::io::AsyncWriteExt;
-    for fid in [Fid(u64::MAX), Fid(u64::MAX - 1)] {
+    for fid in [Fid::new(u64::MAX), Fid::new(u64::MAX - 1)] {
         let (mut client, server) = duplex(4096);
         let (reader, writer) = tokio::io::split(server);
         let export = tokio::spawn(export_file_server(

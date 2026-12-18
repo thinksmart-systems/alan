@@ -719,7 +719,7 @@ async fn stream_driven_quiescence_handles_paused_child_and_wakes_on_proc_wait() 
         descriptors: Default::default(),
         link_parent: false,
     };
-    let fid = alan_ap::Fid(808);
+    let fid = alan_ap::Fid::new(808);
     alan_ap::FileServer::walk(&bootstrap, alan_ap::Fid::ROOT, fid, &["clone".to_string()])
         .await
         .unwrap();
@@ -833,7 +833,7 @@ async fn stream_driven_quiescence_handles_paused_child_and_wakes_on_proc_wait() 
         async move {
             let mut saw_interrupt = false;
             let mut offset = 0_u64;
-            let events_fid = alan_ap::Fid(909);
+            let events_fid = alan_ap::Fid::new(909);
             child_root
                 .call(alan_ap::Request::Walk {
                     fid: alan_ap::Fid::ROOT,
@@ -874,7 +874,7 @@ async fn stream_driven_quiescence_handles_paused_child_and_wakes_on_proc_wait() 
                         .unwrap();
                 }
                 if text.contains("ctl:queue-v1 discard\n") {
-                    procfs.record_exit(Pid(1), 0).await;
+                    procfs.record_exit(Pid::new(1), 0).await;
                     break;
                 }
             }

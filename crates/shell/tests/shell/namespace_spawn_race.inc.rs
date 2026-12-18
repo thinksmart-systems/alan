@@ -75,30 +75,30 @@ async fn shell_retries_when_namespace_changes_between_snapshot_and_clone() {
     );
     let bootstrap = procfs.for_spawner(None, namespace.clone(), Credentials::user("shell-test"));
     bootstrap
-        .walk(Fid::ROOT, Fid(499_100), &["clone".to_string()])
+        .walk(Fid::ROOT, Fid::new(499_100), &["clone".to_string()])
         .await
         .unwrap();
     bootstrap
-        .open(Fid(499_100), OpenMode::ReadWrite)
+        .open(Fid::new(499_100), OpenMode::ReadWrite)
         .await
         .unwrap();
-    let parent_pid = String::from_utf8(bootstrap.read(Fid(499_100), 0, 64).await.unwrap())
+    let parent_pid = String::from_utf8(bootstrap.read(Fid::new(499_100), 0, 64).await.unwrap())
         .unwrap()
         .parse::<u64>()
         .unwrap();
     bootstrap
         .write(
-            Fid(499_100),
+            Fid::new(499_100),
             0,
             br#"{"executable":"/bin/argv","args":[],"namespace":{"generation":0,"mounts":[{"path":"/bin/argv","access":"ro"},{"path":"/mnt","access":"rw"}]}}"#,
         )
         .await
         .unwrap();
-    bootstrap.clunk(Fid(499_100)).await.unwrap();
+    bootstrap.clunk(Fid::new(499_100)).await.unwrap();
 
     let live_namespace = LiveNamespace::new(namespace);
     let spawner = procfs.with_runner(Arc::new(ArgvRunner)).for_live_spawner(
-        Some(Pid(parent_pid)),
+        Some(Pid::new(parent_pid)),
         live_namespace.clone(),
         Credentials::user("shell-test"),
     );

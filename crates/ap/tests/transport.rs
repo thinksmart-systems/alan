@@ -21,7 +21,7 @@ impl FileServer for OneFile {
         Err(ErrorCode::NotFound)
     }
     async fn open(&self, fid: Fid, _mode: OpenMode) -> Result<Qid, ErrorCode> {
-        if fid == Fid(1) {
+        if fid == Fid::new(1) {
             Ok(Qid {
                 kind: FileKind::File,
                 version: 0,
@@ -32,7 +32,7 @@ impl FileServer for OneFile {
         }
     }
     async fn read(&self, fid: Fid, offset: Offset, _count: u32) -> Result<Vec<u8>, ErrorCode> {
-        if fid == Fid(1) {
+        if fid == Fid::new(1) {
             Ok(b"hi".to_vec().split_off(offset as usize))
         } else {
             Err(ErrorCode::NotFound)
@@ -67,7 +67,7 @@ async fn transport_dispatches_read_to_the_server() {
 
     let opened = transport
         .call(Request::Open {
-            fid: Fid(1),
+            fid: Fid::new(1),
             mode: OpenMode::Read,
         })
         .await;
@@ -84,7 +84,7 @@ async fn transport_dispatches_read_to_the_server() {
 
     let read = transport
         .call(Request::Read {
-            fid: Fid(1),
+            fid: Fid::new(1),
             offset: 0,
             count: 16,
         })
@@ -103,7 +103,7 @@ async fn transport_propagates_typed_errors() {
 
     let denied = transport
         .call(Request::Write {
-            fid: Fid(1),
+            fid: Fid::new(1),
             offset: 0,
             data: b"x".to_vec(),
         })
@@ -112,7 +112,7 @@ async fn transport_propagates_typed_errors() {
 
     let missing = transport
         .call(Request::Open {
-            fid: Fid(9),
+            fid: Fid::new(9),
             mode: OpenMode::Read,
         })
         .await;

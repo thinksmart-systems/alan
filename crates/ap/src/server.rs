@@ -733,7 +733,9 @@ mod imported_file_server_tests {
 
         let caller = Arc::clone(&imported);
         let call =
-            tokio::spawn(async move { caller.remote_call(Request::Stat { fid: Fid(1) }).await });
+            tokio::spawn(
+                async move { caller.remote_call(Request::Stat { fid: Fid::new(1) }).await },
+            );
         read_tagged_request_frame(&mut BufReader::new(server_read))
             .await
             .unwrap()
@@ -772,12 +774,16 @@ mod imported_file_server_tests {
 
         let caller = Arc::clone(&imported);
         let call =
-            tokio::spawn(async move { caller.remote_call(Request::Stat { fid: Fid(1) }).await });
+            tokio::spawn(
+                async move { caller.remote_call(Request::Stat { fid: Fid::new(1) }).await },
+            );
         wrote_prefix.notified().await;
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
         assert_eq!(
-            imported.remote_call(Request::Stat { fid: Fid(2) }).await,
+            imported
+                .remote_call(Request::Stat { fid: Fid::new(2) })
+                .await,
             Err(ErrorCode::Io)
         );
 

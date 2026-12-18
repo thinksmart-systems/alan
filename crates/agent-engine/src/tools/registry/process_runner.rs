@@ -634,8 +634,8 @@ impl alan_kernel::ProcessRunner for ToolProcessRunner {
         let outcome = self
             .run_in_namespace(
                 ToolProcessInvocation {
-                    pid: invocation.pid.0,
-                    parent: invocation.parent.map(|pid| pid.0),
+                    pid: invocation.pid.as_u64(),
+                    parent: invocation.parent.map(|pid| pid.as_u64()),
                     executable: invocation.exec.executable,
                     args: invocation.exec.args,
                 },

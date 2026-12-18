@@ -87,7 +87,7 @@ async fn scoped_input_survives_host_edits_and_rechecks_grant() {
         let temp = tempfile::tempdir().unwrap();
         let (manager, host) = project(temp.path());
         let service = HostMountService::new(Arc::new(host_mounts::NativeHostMountExportAdapter));
-        let pid = Pid(42);
+        let pid = Pid::new(42);
         service.register_process(pid, LiveNamespace::new(Namespace::new()));
         let request = service
             .request_project_mount(pid, HostMountAccess::ReadWrite)
@@ -189,7 +189,7 @@ fn arena_input_obeys_non_git_sibling_policy_and_cleans_up() {
     let strict = CowWorkspaceManager::new(config).unwrap().0;
     assert!(
         strict
-            .pin_input(host.clone(), "grant".into(), Pid(1), policy)
+            .pin_input(host.clone(), "grant".into(), Pid::new(1), policy)
             .is_err()
     );
     assert_eq!(fs::read(host.join("file")).unwrap(), b"snapshot");
@@ -203,7 +203,7 @@ fn arena_input_obeys_non_git_sibling_policy_and_cleans_up() {
         config.allow_sibling_project_volume_staging = true;
         let manager = CowWorkspaceManager::new(config).unwrap().0;
         let input = manager
-            .pin_input(host.clone(), "grant".into(), Pid(1), policy)
+            .pin_input(host.clone(), "grant".into(), Pid::new(1), policy)
             .unwrap();
         assert_eq!(manager.active_count(), 0);
         let tree = input.record.tree_path.clone();

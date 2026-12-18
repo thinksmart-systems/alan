@@ -8,12 +8,12 @@ const KNOWN: &[u8] = br#"{"version":1,"publication_version":7,"process_path":"/p
 async fn open(fs: &AgentFs, fid: u64, mode: OpenMode) {
     fs.walk(
         Fid::ROOT,
-        Fid(fid),
+        Fid::new(fid),
         &["machine".into(), "ui".into(), "skills".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(fid), mode).await.unwrap();
+    fs.open(Fid::new(fid), mode).await.unwrap();
 }
 
 #[tokio::test]
@@ -29,28 +29,28 @@ async fn public_skill_writes_replace_entire_projection_and_invalidate() {
         let fs = AgentFs::new();
         open(&fs, 1, OpenMode::Read).await;
         open(&fs, 2, OpenMode::Write).await;
-        fs.write(Fid(2), 0, KNOWN).await.unwrap();
-        fs.clunk(Fid(2)).await.unwrap();
-        let known: serde_json::Value = serde_json::from_slice(&fs.read(Fid(1), 0, 4096).await.unwrap()).unwrap();
+        fs.write(Fid::new(2), 0, KNOWN).await.unwrap();
+        fs.clunk(Fid::new(2)).await.unwrap();
+        let known: serde_json::Value = serde_json::from_slice(&fs.read(Fid::new(1), 0, 4096).await.unwrap()).unwrap();
         assert_eq!(known["known"], true);
         assert_eq!(known["mentionable_skill_ids"][0], "release-check");
-        let before = fs.stat(Fid(1)).await.unwrap().qid.version;
+        let before = fs.stat(Fid::new(1)).await.unwrap().qid.version;
         open(&fs, 3, OpenMode::Write).await;
-        if buffered { fs.write(Fid(3), 0, KNOWN).await.unwrap(); }
-        let result = fs.write(Fid(3), 0, &payload).await;
+        if buffered { fs.write(Fid::new(3), 0, KNOWN).await.unwrap(); }
+        let result = fs.write(Fid::new(3), 0, &payload).await;
         if overflow { assert_eq!(result, Err(ErrorCode::BadRequest)); } else { result.unwrap(); }
         // Buffered ordinary writes do not publish before clunk, even on overflow.
-        assert_eq!(fs.stat(Fid(1)).await.unwrap().qid.version, before);
-        fs.clunk(Fid(3)).await.unwrap();
-        assert!(fs.stat(Fid(1)).await.unwrap().qid.version > before);
-        let bytes = fs.read(Fid(1), 0, 4096).await.unwrap();
+        assert_eq!(fs.stat(Fid::new(1)).await.unwrap().qid.version, before);
+        fs.clunk(Fid::new(3)).await.unwrap();
+        assert!(fs.stat(Fid::new(1)).await.unwrap().qid.version > before);
+        let bytes = fs.read(Fid::new(1), 0, 4096).await.unwrap();
         let unknown: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(unknown["known"], false);
         assert_eq!(unknown["mentionable_skill_ids"], serde_json::json!([]));
         assert!(!String::from_utf8(bytes).unwrap().contains("private"));
-        fs.walk(Fid::ROOT, Fid(4), &["events".into()]).await.unwrap();
-        fs.open(Fid(4), OpenMode::Read).await.unwrap();
-        assert_eq!(fs.read(Fid(4), 0, 4096).await.unwrap(), b"ui:skills\nui:skills\n");
+        fs.walk(Fid::ROOT, Fid::new(4), &["events".into()]).await.unwrap();
+        fs.open(Fid::new(4), OpenMode::Read).await.unwrap();
+        assert_eq!(fs.read(Fid::new(4), 0, 4096).await.unwrap(), b"ui:skills\nui:skills\n");
     }
 }
 
@@ -58,28 +58,28 @@ async fn public_skill_writes_replace_entire_projection_and_invalidate() {
 async fn public_skill_readwrite_preserves_valid_buffer_and_known_empty() {
     let fs = AgentFs::new();
     open(&fs, 1, OpenMode::Write).await;
-    fs.write(Fid(1), 0, KNOWN).await.unwrap();
-    fs.clunk(Fid(1)).await.unwrap();
+    fs.write(Fid::new(1), 0, KNOWN).await.unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
     open(&fs, 2, OpenMode::ReadWrite).await;
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&fs.read(Fid(2), 0, 4096).await.unwrap())
+        serde_json::from_slice::<serde_json::Value>(&fs.read(Fid::new(2), 0, 4096).await.unwrap())
             .unwrap(),
         serde_json::from_slice::<serde_json::Value>(KNOWN).unwrap()
     );
-    fs.write(Fid(2), 0, KNOWN).await.unwrap();
-    fs.clunk(Fid(2)).await.unwrap();
+    fs.write(Fid::new(2), 0, KNOWN).await.unwrap();
+    fs.clunk(Fid::new(2)).await.unwrap();
     open(&fs, 3, OpenMode::Read).await;
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&fs.read(Fid(3), 0, 4096).await.unwrap())
+        serde_json::from_slice::<serde_json::Value>(&fs.read(Fid::new(3), 0, 4096).await.unwrap())
             .unwrap(),
         serde_json::from_slice::<serde_json::Value>(KNOWN).unwrap()
     );
     open(&fs, 4, OpenMode::Write).await;
     let empty = br#"{"version":1,"publication_version":8,"process_path":"/proc/3","known":true,"mentionable_skill_ids":[]}"#;
-    fs.write(Fid(4), 0, empty).await.unwrap();
-    fs.clunk(Fid(4)).await.unwrap();
+    fs.write(Fid::new(4), 0, empty).await.unwrap();
+    fs.clunk(Fid::new(4)).await.unwrap();
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&fs.read(Fid(3), 0, 4096).await.unwrap())
+        serde_json::from_slice::<serde_json::Value>(&fs.read(Fid::new(3), 0, 4096).await.unwrap())
             .unwrap(),
         serde_json::from_slice::<serde_json::Value>(empty).unwrap()
     );

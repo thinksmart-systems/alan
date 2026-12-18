@@ -290,12 +290,22 @@ impl LocalEntryService {
             },
             Node::Process(id) => format!(
                 "{}\n",
-                state.entries.get(id).ok_or(ErrorCode::NotFound)?.pid.0
+                state
+                    .entries
+                    .get(id)
+                    .ok_or(ErrorCode::NotFound)?
+                    .pid
+                    .as_u64()
             )
             .into_bytes(),
             Node::Handoff(id) => format!(
                 "process:{}\n",
-                state.entries.get(id).ok_or(ErrorCode::NotFound)?.pid.0
+                state
+                    .entries
+                    .get(id)
+                    .ok_or(ErrorCode::NotFound)?
+                    .pid
+                    .as_u64()
             )
             .into_bytes(),
             Node::Ctl(_) => b"drain\n".to_vec(),
@@ -527,21 +537,21 @@ mod tests {
         service_transport
             .call(Request::Walk {
                 fid: Fid::ROOT,
-                newfid: Fid(90),
+                newfid: Fid::new(90),
                 names: vec!["clone".to_string()],
             })
             .await
             .unwrap();
         service_transport
             .call(Request::Open {
-                fid: Fid(90),
+                fid: Fid::new(90),
                 mode: OpenMode::Read,
             })
             .await
             .unwrap();
         let Response::Read { data } = service_transport
             .call(Request::Read {
-                fid: Fid(90),
+                fid: Fid::new(90),
                 offset: 0,
                 count: 64,
             })
@@ -552,7 +562,7 @@ mod tests {
         };
         let entry_id = String::from_utf8(data).unwrap();
         service_transport
-            .call(Request::Clunk { fid: Fid(90) })
+            .call(Request::Clunk { fid: Fid::new(90) })
             .await
             .unwrap();
         let shell = Shell::new(service_transport);
@@ -561,13 +571,13 @@ mod tests {
         assert_eq!(
             String::from_utf8(
                 process_shell
-                    .cat(&format!("/proc/{}/parent", shell_pid.0))
+                    .cat(&format!("/proc/{}/parent", shell_pid.as_u64()))
                     .await
                     .unwrap()
             )
             .unwrap()
             .trim(),
-            service_pid.0.to_string()
+            service_pid.as_u64().to_string()
         );
         let agent_pid = process_shell
             .spawn_process("/bin/alan-agent", &[])
@@ -588,7 +598,7 @@ mod tests {
             Some((Status::Exited, Some(0)))
         );
         assert_eq!(
-            procfs.try_observe_process_lifecycle(Pid(agent_pid)),
+            procfs.try_observe_process_lifecycle(Pid::new(agent_pid)),
             Some((Status::Running, None))
         );
     }
@@ -647,12 +657,12 @@ mod tests {
         .unwrap();
         agent_root
             .bind_process(
-                root_agent_pid.0.to_string(),
+                root_agent_pid.as_u64().to_string(),
                 Arc::new(alan_agentfs::AgentFs::new()),
             )
             .await;
         agent_root
-            .set_root_process(root_agent_pid.0.to_string())
+            .set_root_process(root_agent_pid.as_u64().to_string())
             .await;
 
         let service = LocalEntryService::new_with_agent_root(procfs.clone(), system, agent_root);
@@ -676,7 +686,7 @@ mod tests {
             .into_iter()
             .enumerate()
             {
-                let fid = Fid(200 + idx as u64);
+                let fid = Fid::new(200 + idx as u64);
                 let names: Vec<String> = path
                     .split('/')
                     .filter(|s| !s.is_empty())

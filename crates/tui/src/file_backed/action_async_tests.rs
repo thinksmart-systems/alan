@@ -10,7 +10,7 @@ pub(super) async fn allocate(
     path: &str,
     output: &str,
 ) -> String {
-    let fid = Fid(1900);
+    let fid = Fid::new(1900);
     let pid = path.strip_prefix("/agent/").unwrap();
     root.walk(
         Fid::ROOT,

@@ -126,7 +126,7 @@ async fn spawn_process_with_descriptors(
             .await
             .with_context(|| format!("write {executable} exec spec"))?;
         match spawner.clunk(fid).await {
-            Ok(()) => return Ok(Pid(pid)),
+            Ok(()) => return Ok(Pid::new(pid)),
             Err(ErrorCode::BadRequest) if namespace.generation() != generation => continue,
             Err(error) => {
                 return Err(error).with_context(|| format!("commit {executable} Process"));

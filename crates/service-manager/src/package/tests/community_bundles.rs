@@ -385,7 +385,7 @@ async fn ambient_host_skill_directories_and_remote_urls_are_rejected() {
     ] {
         let outcome = QuartermasterProcessRunner
             .run(ProcessInvocation {
-                pid: Pid(3),
+                pid: Pid::new(3),
                 parent: None,
                 credentials: Credentials::user("test"),
                 namespace: Namespace::new(),

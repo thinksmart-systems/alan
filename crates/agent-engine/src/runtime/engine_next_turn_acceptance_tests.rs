@@ -257,13 +257,13 @@ async fn acceptance_next_turn_notice_snapshot_write_fault_is_nonterminal() {
     let notice_path = inner
         .walk(
             alan_ap::Fid::ROOT,
-            alan_ap::Fid(9),
+            alan_ap::Fid::new(9),
             &["machine".into(), "ui".into(), "notice".into()],
         )
         .await
         .unwrap()
         .path;
-    inner.clunk(alan_ap::Fid(9)).await.unwrap();
+    inner.clunk(alan_ap::Fid::new(9)).await.unwrap();
     let fault = Arc::new(NoticeWriteFaultFs {
         inner,
         notice_path,

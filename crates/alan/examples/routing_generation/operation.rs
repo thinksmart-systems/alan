@@ -38,7 +38,7 @@ pub(super) async fn generate(
     attempt: &mut Attempt,
     path: &std::path::Path,
 ) -> Result<()> {
-    let fid = Fid(1_000_000 + index);
+    let fid = Fid::new(1_000_000 + index);
     attempt.allocator = Some(fid);
     root.call(Request::Walk {
         fid: Fid::ROOT,

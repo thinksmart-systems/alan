@@ -310,7 +310,7 @@ impl ManagerState {
         Some(UnitSnapshot {
             name: name.to_string(),
             status: state.status,
-            pid: state.pid.map(|pid| pid.0),
+            pid: state.pid.map(|pid| pid.as_u64()),
             attempts: state.attempts,
             generation: state.generation,
             restarts: state.restarts,
@@ -429,7 +429,7 @@ impl ServiceManagerFs {
                 .get(name)
                 .ok_or(ErrorCode::NotFound)?
                 .pid
-                .map_or_else(|| b"\n".to_vec(), |pid| format!("{}\n", pid.0).into_bytes()),
+                .map_or_else(|| b"\n".to_vec(), |pid| format!("{}\n", pid.as_u64()).into_bytes()),
             Node::UnitAttempts(name) => format!(
                 "{}\n",
                 state.units.get(name).ok_or(ErrorCode::NotFound)?.attempts
@@ -683,7 +683,9 @@ mod tests {
         let manifest = BootManifest::system().unwrap();
         let mut state = ManagerState::new(manifest);
         for attempt in 1..=6 {
-            state.start_attempt("root-agent", Pid(attempt)).unwrap();
+            state
+                .start_attempt("root-agent", Pid::new(attempt))
+                .unwrap();
             state.mark_ready("root-agent").unwrap();
             let decision = state.record_exit("root-agent", 1, 0).unwrap();
             if attempt < 6 {
@@ -727,7 +729,7 @@ mod tests {
 
         {
             let mut s = state.lock().await;
-            s.start_attempt("package", Pid(10)).unwrap();
+            s.start_attempt("package", Pid::new(10)).unwrap();
             s.mark_ready("package").unwrap();
         }
         assert_eq!(
@@ -761,7 +763,7 @@ mod tests {
 
         {
             let mut s = state.lock().await;
-            s.start_attempt("package", Pid(11)).unwrap();
+            s.start_attempt("package", Pid::new(11)).unwrap();
             s.mark_ready("package").unwrap();
         }
         assert_eq!(

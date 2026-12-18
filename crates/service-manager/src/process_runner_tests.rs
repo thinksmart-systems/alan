@@ -16,8 +16,8 @@ fn agent_invocation(mounted: bool) -> ProcessInvocation {
         );
     }
     ProcessInvocation {
-        pid: Pid(2),
-        parent: Some(Pid(1)),
+        pid: Pid::new(2),
+        parent: Some(Pid::new(1)),
         credentials: Credentials::user("agent"),
         namespace,
         exec: ExecSpec {
@@ -89,8 +89,8 @@ async fn tool_dispatch_uses_actual_parent_and_invocation_namespace_without_host_
     for (parent, exit) in [(8, 0), (9, 1)] {
         let outcome = runner
             .run(ProcessInvocation {
-                pid: Pid(20),
-                parent: Some(Pid(parent)),
+                pid: Pid::new(20),
+                parent: Some(Pid::new(parent)),
                 credentials: Credentials::user("agent"),
                 namespace: namespace.clone(),
                 exec: ExecSpec {
@@ -178,7 +178,7 @@ impl alan_agent_engine::tools::Tool for NamespaceWriteProbe {
                 .filter(|segment| !segment.is_empty())
                 .map(str::to_string)
                 .collect();
-            let fid = alan_ap::Fid(777);
+            let fid = alan_ap::Fid::new(777);
             transport
                 .call(alan_ap::Request::Walk {
                     fid: alan_ap::Fid::ROOT,
@@ -210,10 +210,10 @@ async fn tool_dispatch_clamps_system_mounts_read_only_while_keeping_data_mounts_
 
     async fn tree_with_file(name: &str) -> InProcessTransport {
         let fs = Arc::new(alan_ap::reference::MemFs::writable());
-        fs.create(Fid::ROOT, Fid(1), name, FileKind::File)
+        fs.create(Fid::ROOT, Fid::new(1), name, FileKind::File)
             .await
             .unwrap();
-        fs.clunk(Fid(1)).await.unwrap();
+        fs.clunk(Fid::new(1)).await.unwrap();
         InProcessTransport::new(fs)
     }
 
@@ -259,8 +259,8 @@ async fn tool_dispatch_clamps_system_mounts_read_only_while_keeping_data_mounts_
     ] {
         let outcome = runner
             .run(ProcessInvocation {
-                pid: Pid(21),
-                parent: Some(Pid(8)),
+                pid: Pid::new(21),
+                parent: Some(Pid::new(8)),
                 credentials: Credentials::user("agent"),
                 namespace: namespace.clone(),
                 exec: ExecSpec {

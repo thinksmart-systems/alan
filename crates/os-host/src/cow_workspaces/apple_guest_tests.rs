@@ -87,9 +87,9 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
     let instance = store.instance_workspaces("apple-test")?;
     let (manager, _) = CowWorkspaceManager::new(CowWorkspaceConfig::new(store, "apple-test")?)?;
     let service = HostMountService::new(Arc::new(crate::host_mounts::NativeHostMountExportAdapter));
-    let pid = Pid(42);
+    let pid = Pid::new(42);
     let ns = LiveNamespace::new(Namespace::new());
-    let parent = Pid(41);
+    let parent = Pid::new(41);
     service.register_process(parent, LiveNamespace::new(Namespace::new()));
     let request = service.request_project_mount(parent, HostMountAccess::ReadOnly)?;
     let grant =
@@ -112,11 +112,11 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
     )
     .with_workspace_isolation(Some(Arc::new(port)));
     let ctx = ToolContext::from_binding(
-        service.reconcile(pid.0, binding)?,
+        service.reconcile(pid.as_u64(), binding)?,
         Arc::new(Config::default()),
     )
     .with_namespace(
-        pid.0,
+        pid.as_u64(),
         InProcessTransport::new(Arc::new(MountFs::new(ns.snapshot()))),
     );
     let check = |command: &str| {

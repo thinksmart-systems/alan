@@ -765,10 +765,10 @@ mod tests {
             .await
             .unwrap();
 
-        let fid = alan_ap::Fid(910_001);
+        let fid = alan_ap::Fid::new(910_001);
         agent_root
             .walk(
-                alan_ap::Fid(0),
+                alan_ap::Fid::new(0),
                 fid,
                 &[pid.clone(), "requests".into(), "clone".into()],
             )

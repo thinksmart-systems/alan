@@ -20,7 +20,7 @@ use alan_shell::Shell;
 static NEXT_TEST_FID: AtomicU64 = AtomicU64::new(100);
 
 fn next_fid() -> Fid {
-    Fid(NEXT_TEST_FID.fetch_add(1, Ordering::Relaxed))
+    Fid::new(NEXT_TEST_FID.fetch_add(1, Ordering::Relaxed))
 }
 
 fn split_path(path: &str) -> Vec<String> {
@@ -225,7 +225,7 @@ async fn setup_fixture() -> Fixture {
     };
 
     let root_pid = spawn_with_parent(None).await;
-    let root_pid_num = Pid(root_pid.parse().unwrap());
+    let root_pid_num = Pid::new(root_pid.parse().unwrap());
     let child_pid = spawn_with_parent(Some(root_pid_num)).await;
     let sibling_pid = spawn_with_parent(Some(root_pid_num)).await;
 
@@ -403,11 +403,11 @@ async fn client_multi_step_walks_and_fid_clones_preserve_enforcement() {
     let view = fx.agent_root.actor_view(AgentActorView::Client);
 
     // Multi-step walk: root -> io -> output (denied), root -> io -> input (allowed).
-    let root_fid = Fid(1);
-    let io_fid = Fid(2);
-    let output_fid = Fid(3);
-    let output_clone_fid = Fid(4);
-    let input_fid = Fid(5);
+    let root_fid = Fid::new(1);
+    let io_fid = Fid::new(2);
+    let output_fid = Fid::new(3);
+    let output_clone_fid = Fid::new(4);
+    let input_fid = Fid::new(5);
 
     view.walk(Fid::ROOT, root_fid, &["root".into()])
         .await
@@ -638,53 +638,62 @@ async fn agent_fs_view_enforces_actor_writability_directly_without_fid_collision
         },
     );
 
-    // Both views use Fid(1) simultaneously without colliding on the underlying AgentFs.
+    // Both views use Fid::new(1) simultaneously without colliding on the underlying AgentFs.
     engine
-        .walk(Fid::ROOT, Fid(1), &["machine".into(), "tape".into()])
+        .walk(Fid::ROOT, Fid::new(1), &["machine".into(), "tape".into()])
         .await
         .unwrap();
     client
-        .walk(Fid::ROOT, Fid(1), &["machine".into(), "tape".into()])
+        .walk(Fid::ROOT, Fid::new(1), &["machine".into(), "tape".into()])
         .await
         .unwrap();
     foreign_child
-        .walk(Fid::ROOT, Fid(1), &["io".into(), "input".into()])
+        .walk(Fid::ROOT, Fid::new(1), &["io".into(), "input".into()])
         .await
         .unwrap();
 
-    assert!(engine.stat(Fid(1)).await.unwrap().writable);
-    assert!(!client.stat(Fid(1)).await.unwrap().writable);
-    assert!(!foreign_child.stat(Fid(1)).await.unwrap().writable);
+    assert!(engine.stat(Fid::new(1)).await.unwrap().writable);
+    assert!(!client.stat(Fid::new(1)).await.unwrap().writable);
+    assert!(!foreign_child.stat(Fid::new(1)).await.unwrap().writable);
 
     assert_eq!(
-        client.open(Fid(1), OpenMode::Write).await,
+        client.open(Fid::new(1), OpenMode::Write).await,
         Err(ErrorCode::NoAccess)
     );
     assert_eq!(
-        client.open(Fid(1), OpenMode::WriteExclusive).await,
+        client.open(Fid::new(1), OpenMode::WriteExclusive).await,
         Err(ErrorCode::NoAccess)
     );
     assert_eq!(
-        foreign_child.open(Fid(1), OpenMode::Write).await,
+        foreign_child.open(Fid::new(1), OpenMode::Write).await,
         Err(ErrorCode::NoAccess)
     );
 
     assert_eq!(
-        engine.open(Fid(1), OpenMode::Write).await,
+        engine.open(Fid::new(1), OpenMode::Write).await,
         Err(ErrorCode::NoAccess)
     );
     assert_eq!(
-        engine.open(Fid(1), OpenMode::ReadWrite).await,
+        engine.open(Fid::new(1), OpenMode::ReadWrite).await,
         Err(ErrorCode::NoAccess)
     );
-    engine.open(Fid(1), OpenMode::WriteExclusive).await.unwrap();
-    engine.write(Fid(1), 0, b"engine-tape\n").await.unwrap();
-    engine.clunk(Fid(1)).await.unwrap();
+    engine
+        .open(Fid::new(1), OpenMode::WriteExclusive)
+        .await
+        .unwrap();
+    engine
+        .write(Fid::new(1), 0, b"engine-tape\n")
+        .await
+        .unwrap();
+    engine.clunk(Fid::new(1)).await.unwrap();
 
-    client.open(Fid(1), OpenMode::Read).await.unwrap();
-    assert_eq!(client.read(Fid(1), 0, 64).await.unwrap(), b"engine-tape\n");
-    client.clunk(Fid(1)).await.unwrap();
-    foreign_child.clunk(Fid(1)).await.unwrap();
+    client.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    assert_eq!(
+        client.read(Fid::new(1), 0, 64).await.unwrap(),
+        b"engine-tape\n"
+    );
+    client.clunk(Fid::new(1)).await.unwrap();
+    foreign_child.clunk(Fid::new(1)).await.unwrap();
 }
 
 #[tokio::test]

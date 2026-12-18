@@ -420,7 +420,7 @@ async fn request_service_hot_mounts_github_fileserver_for_session_and_persists_o
     let session_shell = alan_shell::Shell::new(session.namespace.clone());
     session_shell
         .write(
-            &format!("/agent/{}/io/input", session.pid.0),
+            &format!("/agent/{}/io/input", session.pid.as_u64()),
             b"Check tools in secondary session",
         )
         .await
@@ -428,7 +428,7 @@ async fn request_service_hot_mounts_github_fileserver_for_session_and_persists_o
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(bytes) = session_shell
-                .cat(&format!("/agent/{}/io/output", session.pid.0))
+                .cat(&format!("/agent/{}/io/output", session.pid.as_u64()))
                 .await
                 && String::from_utf8_lossy(&bytes).contains("child-session-ok")
             {

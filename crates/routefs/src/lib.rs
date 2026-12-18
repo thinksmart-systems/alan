@@ -236,7 +236,7 @@ impl RouteFs {
 
     fn alloc_internal_fid(&self) -> Fid {
         let raw = self.next_internal_fid.fetch_add(1, Ordering::Relaxed);
-        Fid(raw | INTERNAL_FID_BASE)
+        Fid::new(raw | INTERNAL_FID_BASE)
     }
 }
 

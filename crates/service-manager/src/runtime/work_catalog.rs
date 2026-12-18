@@ -114,7 +114,7 @@ impl WorkCatalog {
             } else {
                 let running = self
                     .procfs
-                    .try_observe_process_lifecycle(Pid(child_pid))
+                    .try_observe_process_lifecycle(Pid::new(child_pid))
                     .map(|(status, _)| status == Status::Running);
                 active.push(ActiveChild { dispatch, running });
             }
@@ -404,7 +404,7 @@ mod tests {
         }
         let id = Uuid::new_v4();
         let name = format!("agent-{}", id.simple());
-        let request = serde_json::json!({"version":1,"id":id,"boot_id":manager.boot_id(),"root_pid":manager.root_pid().0,
+        let request = serde_json::json!({"version":1,"id":id,"boot_id":manager.boot_id(),"root_pid":manager.root_pid().as_u64(),
             "project_key":binding.project_key,"role":"researcher","task":"review docs"});
         assert_eq!(catalog["root_pid"], request["root_pid"]);
         const NEW: &str = "/mnt/work/new";

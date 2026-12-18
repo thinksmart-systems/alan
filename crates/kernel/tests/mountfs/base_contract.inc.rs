@@ -326,7 +326,7 @@ impl FileServer for StaticFileFs {
 #[tokio::test]
 async fn root_lists_its_mount_points_as_a_synthetic_directory() {
     let fs = MountFs::new(ns());
-    let mut entries = read_lines(&fs, &[], Fid(1)).await;
+    let mut entries = read_lines(&fs, &[], Fid::new(1)).await;
     entries.sort();
     assert_eq!(entries, vec!["data", "proc"]);
 }
@@ -336,7 +336,7 @@ async fn walk_crosses_a_mount_into_the_backing_tree() {
     let fs = MountFs::new(ns());
     // /proc/clone resolves to ProcFs's clone file (a Clone-kind node).
     let qid = fs
-        .walk(Fid::ROOT, Fid(1), &["proc".into(), "clone".into()])
+        .walk(Fid::ROOT, Fid::new(1), &["proc".into(), "clone".into()])
         .await
         .unwrap();
     assert_eq!(qid.kind, FileKind::Clone);
@@ -345,11 +345,11 @@ async fn walk_crosses_a_mount_into_the_backing_tree() {
 #[tokio::test]
 async fn read_delegates_to_the_backing_file() {
     let fs = MountFs::new(ns());
-    fs.walk(Fid::ROOT, Fid(1), &["data".into(), "greeting".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["data".into(), "greeting".into()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Read).await.unwrap();
-    assert_eq!(fs.read(Fid(1), 0, 64).await.unwrap(), b"hi");
+    fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(Fid::new(1), 0, 64).await.unwrap(), b"hi");
 }
 
 #[tokio::test]
@@ -357,30 +357,30 @@ async fn create_delegates_to_the_backing_tree_and_binds_newfid() {
     let mut ns = Namespace::new();
     ns.mount("/create", createfs(), Access::ReadWrite);
     let fs = MountFs::new(ns);
-    fs.walk(Fid::ROOT, Fid(1), &["create".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["create".into()])
         .await
         .unwrap();
     let qid = fs
-        .create(Fid(1), Fid(2), "created", FileKind::File)
+        .create(Fid::new(1), Fid::new(2), "created", FileKind::File)
         .await
         .unwrap();
     assert_eq!(qid.kind, FileKind::File);
-    fs.open(Fid(2), OpenMode::Write).await.unwrap();
-    fs.write(Fid(2), 0, b"created through mount").await.unwrap();
-    fs.clunk(Fid(2)).await.unwrap();
-    fs.clunk(Fid(1)).await.unwrap();
+    fs.open(Fid::new(2), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(2), 0, b"created through mount").await.unwrap();
+    fs.clunk(Fid::new(2)).await.unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
 
-    let entries = read_lines(&fs, &["create"], Fid(3)).await;
+    let entries = read_lines(&fs, &["create"], Fid::new(3)).await;
     assert!(
         entries.iter().any(|entry| entry == "created"),
         "{entries:?}"
     );
-    fs.walk(Fid::ROOT, Fid(4), &["create".into(), "created".into()])
+    fs.walk(Fid::ROOT, Fid::new(4), &["create".into(), "created".into()])
         .await
         .unwrap();
-    fs.open(Fid(4), OpenMode::Read).await.unwrap();
+    fs.open(Fid::new(4), OpenMode::Read).await.unwrap();
     assert_eq!(
-        fs.read(Fid(4), 0, 64).await.unwrap(),
+        fs.read(Fid::new(4), 0, 64).await.unwrap(),
         b"created through mount"
     );
 }
@@ -397,20 +397,20 @@ async fn create_reserves_newfid_before_forwarding_to_the_backing_tree() {
         Access::ReadWrite,
     );
     let fs = Arc::new(MountFs::new(ns));
-    fs.walk(Fid::ROOT, Fid(1), &["create".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["create".into()])
         .await
         .unwrap();
 
     let first = {
         let fs = fs.clone();
-        tokio::spawn(async move { fs.create(Fid(1), Fid(2), "first", FileKind::File).await })
+        tokio::spawn(async move { fs.create(Fid::new(1), Fid::new(2), "first", FileKind::File).await })
     };
     while started.load(Ordering::SeqCst) == 0 {
         tokio::task::yield_now().await;
     }
 
     assert_eq!(
-        fs.create(Fid(1), Fid(2), "second", FileKind::File).await,
+        fs.create(Fid::new(1), Fid::new(2), "second", FileKind::File).await,
         Err(ErrorCode::BadRequest),
         "the caller-visible newfid is reserved before backing create runs"
     );
@@ -422,7 +422,7 @@ async fn create_reserves_newfid_before_forwarding_to_the_backing_tree() {
 
     gate.notify_waiters();
     first.await.unwrap().unwrap();
-    let entries = read_lines(&fs, &["create"], Fid(3)).await;
+    let entries = read_lines(&fs, &["create"], Fid::new(3)).await;
     assert!(entries.iter().any(|entry| entry == "first"), "{entries:?}");
     assert!(
         !entries.iter().any(|entry| entry == "second"),
@@ -434,22 +434,22 @@ async fn create_reserves_newfid_before_forwarding_to_the_backing_tree() {
 async fn spawn_through_proc_clone_works_across_the_mount() {
     let fs = MountFs::new(ns());
     // Open /proc/clone, read the pending pid, write the exec spec, clunk to commit.
-    fs.walk(Fid::ROOT, Fid(1), &["proc".into(), "clone".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["proc".into(), "clone".into()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::ReadWrite).await.unwrap();
-    let pid = String::from_utf8(fs.read(Fid(1), 0, 64).await.unwrap()).unwrap();
+    fs.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
+    let pid = String::from_utf8(fs.read(Fid::new(1), 0, 64).await.unwrap()).unwrap();
     fs.write(
-        Fid(1),
+        Fid::new(1),
         0,
         br#"{"executable":"/bin/agent","args":[],"namespace":{"generation": 0,"mounts":[]}}"#,
     )
         .await
         .unwrap();
-    fs.clunk(Fid(1)).await.unwrap();
+    fs.clunk(Fid::new(1)).await.unwrap();
 
     // The process is now public: /proc/<pid>/status reads "running".
-    let status = read_lines(&fs, &["proc", &pid, "status"], Fid(2)).await;
+    let status = read_lines(&fs, &["proc", &pid, "status"], Fid::new(2)).await;
     assert_eq!(status, vec!["running"]);
 }
 
@@ -457,7 +457,7 @@ async fn spawn_through_proc_clone_works_across_the_mount() {
 async fn an_unmounted_path_is_not_found() {
     let fs = MountFs::new(ns());
     assert_eq!(
-        fs.walk(Fid::ROOT, Fid(1), &["nope".into()]).await,
+        fs.walk(Fid::ROOT, Fid::new(1), &["nope".into()]).await,
         Err(ErrorCode::NotFound)
     );
 }
@@ -469,11 +469,11 @@ async fn a_read_only_mount_denies_a_write_open() {
     let fs = MountFs::new(ns);
     // The mount enforces access: a write-intent open is refused even though the
     // backing node is writable.
-    fs.walk(Fid::ROOT, Fid(1), &["ro".into(), "submit".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["ro".into(), "submit".into()])
         .await
         .unwrap();
     assert_eq!(
-        fs.open(Fid(1), OpenMode::Write).await,
+        fs.open(Fid::new(1), OpenMode::Write).await,
         Err(ErrorCode::NoAccess)
     );
 }
@@ -483,9 +483,9 @@ async fn a_read_only_mount_denies_create() {
     let mut ns = Namespace::new();
     ns.mount("/ro", createfs(), Access::ReadOnly);
     let fs = MountFs::new(ns);
-    fs.walk(Fid::ROOT, Fid(1), &["ro".into()]).await.unwrap();
+    fs.walk(Fid::ROOT, Fid::new(1), &["ro".into()]).await.unwrap();
     assert_eq!(
-        fs.create(Fid(1), Fid(2), "created", FileKind::File).await,
+        fs.create(Fid::new(1), Fid::new(2), "created", FileKind::File).await,
         Err(ErrorCode::NoAccess)
     );
 }
@@ -497,19 +497,19 @@ async fn a_nested_mount_appears_through_synthetic_parents() {
     let fs = MountFs::new(ns);
 
     // Root lists the first component of the deep mount.
-    assert_eq!(read_lines(&fs, &[], Fid(1)).await, vec!["mnt"]);
+    assert_eq!(read_lines(&fs, &[], Fid::new(1)).await, vec!["mnt"]);
     // /mnt is a synthetic directory listing its child mount point.
-    assert_eq!(read_lines(&fs, &["mnt"], Fid(2)).await, vec!["llm"]);
+    assert_eq!(read_lines(&fs, &["mnt"], Fid::new(2)).await, vec!["llm"]);
     // /mnt/llm/greeting reaches the backing tree.
     fs.walk(
         Fid::ROOT,
-        Fid(3),
+        Fid::new(3),
         &["mnt".into(), "llm".into(), "greeting".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(3), OpenMode::Read).await.unwrap();
-    assert_eq!(fs.read(Fid(3), 0, 64).await.unwrap(), b"hi");
+    fs.open(Fid::new(3), OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(Fid::new(3), 0, 64).await.unwrap(), b"hi");
 }
 
 #[tokio::test]
@@ -518,7 +518,7 @@ async fn live_namespace_mount_is_visible_to_future_walks() {
     let fs = MountFs::from_live_namespace(live.clone());
 
     assert_eq!(
-        fs.walk(Fid::ROOT, Fid(1), &["mnt".into(), "project".into()])
+        fs.walk(Fid::ROOT, Fid::new(1), &["mnt".into(), "project".into()])
             .await,
         Err(ErrorCode::NotFound)
     );
@@ -526,10 +526,10 @@ async fn live_namespace_mount_is_visible_to_future_walks() {
     live.mount("/mnt/project", static_filefs(b"mounted"), Access::ReadWrite);
 
     assert_eq!(
-        read_file(&fs, &["mnt", "project", "value"], Fid(2)).await,
+        read_file(&fs, &["mnt", "project", "value"], Fid::new(2)).await,
         b"mounted"
     );
-    assert_eq!(read_lines(&fs, &["mnt"], Fid(3)).await, vec!["project"]);
+    assert_eq!(read_lines(&fs, &["mnt"], Fid::new(3)).await, vec!["project"]);
 }
 
 #[tokio::test]
@@ -538,17 +538,17 @@ async fn live_namespace_mutation_bumps_synthetic_directory_qids() {
     let fs = MountFs::from_live_namespace(live.clone());
 
     live.mount("/mnt/old", static_filefs(b"old"), Access::ReadWrite);
-    let before_walk = fs.walk(Fid::ROOT, Fid(1), &["mnt".into()]).await.unwrap();
-    let before_stat = fs.stat(Fid(1)).await.unwrap();
+    let before_walk = fs.walk(Fid::ROOT, Fid::new(1), &["mnt".into()]).await.unwrap();
+    let before_stat = fs.stat(Fid::new(1)).await.unwrap();
     assert_eq!(before_walk.version, live.generation());
     assert_eq!(before_stat.qid.version, live.generation());
 
     live.mount("/mnt/project", static_filefs(b"new"), Access::ReadWrite);
 
-    let after_stat = fs.stat(Fid(1)).await.unwrap();
+    let after_stat = fs.stat(Fid::new(1)).await.unwrap();
     assert_ne!(after_stat.qid.version, before_stat.qid.version);
     assert_eq!(after_stat.qid.version, live.generation());
-    let mut entries = read_lines(&fs, &["mnt"], Fid(2)).await;
+    let mut entries = read_lines(&fs, &["mnt"], Fid::new(2)).await;
     entries.sort();
     assert_eq!(entries, vec!["old", "project"]);
 }
@@ -566,18 +566,18 @@ async fn live_namespace_replace_mount_does_not_accumulate_duplicate_descriptions
         vec![("/mnt/project".to_string(), Access::ReadOnly)]
     );
     assert_eq!(
-        read_file(&fs, &["mnt", "project", "value"], Fid(1)).await,
+        read_file(&fs, &["mnt", "project", "value"], Fid::new(1)).await,
         b"new"
     );
     fs.walk(
         Fid::ROOT,
-        Fid(2),
+        Fid::new(2),
         &["mnt".into(), "project".into(), "value".into()],
     )
     .await
     .unwrap();
     assert_eq!(
-        fs.open(Fid(2), OpenMode::Write).await,
+        fs.open(Fid::new(2), OpenMode::Write).await,
         Err(ErrorCode::NoAccess)
     );
 }
@@ -590,18 +590,18 @@ async fn live_namespace_replacement_preserves_already_open_fids() {
     live.replace_mount("/mnt/project", static_filefs(b"old"), Access::ReadWrite);
     fs.walk(
         Fid::ROOT,
-        Fid(1),
+        Fid::new(1),
         &["mnt".into(), "project".into(), "value".into()],
     )
     .await
     .unwrap();
-    fs.open(Fid(1), OpenMode::Read).await.unwrap();
+    fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
 
     live.replace_mount("/mnt/project", static_filefs(b"new"), Access::ReadWrite);
 
-    assert_eq!(fs.read(Fid(1), 0, 4096).await.unwrap(), b"old");
+    assert_eq!(fs.read(Fid::new(1), 0, 4096).await.unwrap(), b"old");
     assert_eq!(
-        read_file(&fs, &["mnt", "project", "value"], Fid(2)).await,
+        read_file(&fs, &["mnt", "project", "value"], Fid::new(2)).await,
         b"new"
     );
 }
@@ -612,10 +612,10 @@ async fn clunk_propagates_a_backing_commit_error() {
     // rejected at commit. MountFs must surface that error, not swallow it, so a
     // commit-on-clunk write through a mount can fail.
     let fs = MountFs::new(ns());
-    fs.walk(Fid::ROOT, Fid(1), &["data".into(), "submit".into()])
+    fs.walk(Fid::ROOT, Fid::new(1), &["data".into(), "submit".into()])
         .await
         .unwrap();
-    fs.open(Fid(1), OpenMode::Write).await.unwrap();
-    fs.write(Fid(1), 0, b"not json").await.unwrap();
-    assert_eq!(fs.clunk(Fid(1)).await, Err(ErrorCode::BadRequest));
+    fs.open(Fid::new(1), OpenMode::Write).await.unwrap();
+    fs.write(Fid::new(1), 0, b"not json").await.unwrap();
+    assert_eq!(fs.clunk(Fid::new(1)).await, Err(ErrorCode::BadRequest));
 }

@@ -237,7 +237,7 @@ fn run_session_graphics_child(
 }
 
 async fn allocate_clone_id(transport: &InProcessTransport, path: &str) -> Result<String> {
-    let fid = Fid(90_000);
+    let fid = Fid::new(90_000);
     let names = path
         .split('/')
         .filter(|s| !s.is_empty())

@@ -164,15 +164,15 @@ async fn ephemeral_embedded_instance_has_writable_memory_and_bound_descriptor() 
     ns_transport
         .call(Request::Walk {
             fid: Fid::ROOT,
-            newfid: Fid(1),
+            newfid: Fid::new(1),
             names: vec!["memory".to_string()],
         })
         .await
         .unwrap();
     ns_transport
         .call(Request::Create {
-            fid: Fid(1),
-            newfid: Fid(2),
+            fid: Fid::new(1),
+            newfid: Fid::new(2),
             name: "note.txt".to_string(),
             kind: alan_ap::FileKind::File,
         })
@@ -180,25 +180,25 @@ async fn ephemeral_embedded_instance_has_writable_memory_and_bound_descriptor() 
         .unwrap();
     ns_transport
         .call(Request::Open {
-            fid: Fid(2),
+            fid: Fid::new(2),
             mode: alan_ap::OpenMode::Write,
         })
         .await
         .unwrap();
     ns_transport
         .call(Request::Write {
-            fid: Fid(2),
+            fid: Fid::new(2),
             offset: 0,
             data: b"ephemeral-memory".to_vec(),
         })
         .await
         .unwrap();
     ns_transport
-        .call(Request::Clunk { fid: Fid(2) })
+        .call(Request::Clunk { fid: Fid::new(2) })
         .await
         .unwrap();
     ns_transport
-        .call(Request::Clunk { fid: Fid(1) })
+        .call(Request::Clunk { fid: Fid::new(1) })
         .await
         .unwrap();
 
@@ -694,7 +694,7 @@ async fn embedded_alan_root_and_sessions_enforce_client_actor_view() {
         .enumerate()
         {
             let path = format!("{prefix}/{rel}");
-            let fid = Fid(900 + idx as u64);
+            let fid = Fid::new(900 + idx as u64);
             let names: Vec<String> = path
                 .split('/')
                 .filter(|s| !s.is_empty())

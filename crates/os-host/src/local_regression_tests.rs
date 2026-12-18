@@ -100,7 +100,7 @@ async fn namespace_ap_sock_attachments_enforce_client_actor_view() {
         .into_iter()
         .enumerate()
         {
-            let fid = Fid(500 + idx as u64);
+            let fid = Fid::new(500 + idx as u64);
             let names: Vec<String> = path
                 .split('/')
                 .filter(|s| !s.is_empty())

@@ -207,7 +207,7 @@ mod tests {
             ToolRegistry::new(),
         );
         let host = AlanOsHost::boot(config, paths.clone()).await.unwrap();
-        let target = format!("/agent/{}", host.root_pid().0);
+        let target = format!("/agent/{}", host.root_pid().as_u64());
         let boot = host.status().boot_id;
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {

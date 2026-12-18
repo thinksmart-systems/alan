@@ -214,18 +214,22 @@ async fn cancellation_terminal_evidence_failure_preserves_logical_wait() {
                 .inner
                 .walk(
                     alan_ap::Fid::ROOT,
-                    alan_ap::Fid(900),
+                    alan_ap::Fid::new(900),
                     &["requests".into(), id, "status".into()],
                 )
                 .await
                 .unwrap();
             owner
                 .inner
-                .open(alan_ap::Fid(900), alan_ap::OpenMode::Read)
+                .open(alan_ap::Fid::new(900), alan_ap::OpenMode::Read)
                 .await
                 .unwrap();
             assert_eq!(
-                owner.inner.read(alan_ap::Fid(900), 0, 100).await.unwrap(),
+                owner
+                    .inner
+                    .read(alan_ap::Fid::new(900), 0, 100)
+                    .await
+                    .unwrap(),
                 b"cancelled"
             );
         }

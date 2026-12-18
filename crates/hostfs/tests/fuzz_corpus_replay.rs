@@ -64,7 +64,7 @@ async fn replay_hostfs_path_fuzz_seed_corpus() {
             .iter()
             .any(|s| s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\0'));
 
-        let fid = Fid((idx as u64) + 1);
+        let fid = Fid::new((idx as u64) + 1);
         let result = fs_server.walk(Fid::ROOT, fid, &segments).await;
         if has_forbidden_segment {
             assert!(

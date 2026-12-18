@@ -82,7 +82,7 @@ async fn backing_walk_bound_before_response_is_cleaned_on_cancel_or_failure() {
         let owned = fs.clone();
         let job = tokio::spawn(async move {
             owned
-                .walk(Fid::ROOT, Fid(100), &["data".into(), "value".into()])
+                .walk(Fid::ROOT, Fid::new(100), &["data".into(), "value".into()])
                 .await
         });
         let reached =
@@ -108,13 +108,13 @@ async fn backing_walk_bound_before_response_is_cleaned_on_cancel_or_failure() {
         .expect("unpublished backing fid released");
         // A subsequent successful walk transfers ownership rather than clunking
         // its backing fid early, and ordinary outer clunk still releases it.
-        fs.walk(Fid::ROOT, Fid(100), &["data".into(), "value".into()])
+        fs.walk(Fid::ROOT, Fid::new(100), &["data".into(), "value".into()])
             .await
             .unwrap();
-        fs.open(Fid(100), OpenMode::Read).await.unwrap();
-        assert_eq!(fs.read(Fid(100), 0, 100).await.unwrap(), b"exact");
+        fs.open(Fid::new(100), OpenMode::Read).await.unwrap();
+        assert_eq!(fs.read(Fid::new(100), 0, 100).await.unwrap(), b"exact");
         assert_eq!(backing.inner.fids.lock().await.len(), 1);
-        fs.clunk(Fid(100)).await.unwrap();
+        fs.clunk(Fid::new(100)).await.unwrap();
         assert!(backing.inner.fids.lock().await.is_empty());
     }
 }
@@ -167,7 +167,7 @@ async fn imported_client_clunk_cancels_pending_walk_without_resurrection() {
         let client = imported.clone();
         let old_names = names.clone();
         let mut caller = Some(tokio::spawn(async move {
-            client.walk(Fid::ROOT, Fid(100), &old_names).await
+            client.walk(Fid::ROOT, Fid::new(100), &old_names).await
         }));
         let result = tokio::time::timeout(Duration::from_secs(3), async {
             backing.reached.notified().await;
@@ -177,15 +177,15 @@ async fn imported_client_clunk_cancels_pending_walk_without_resurrection() {
             let cancelled = old.await.is_err_and(|error| error.is_cancelled());
             // Dropping the imported waiter alone doesn't cancel its exported
             // server task. The explicit fid clunk must cancel that acquisition.
-            imported.clunk(Fid(100)).await?;
+            imported.clunk(Fid::new(100)).await?;
             tokio::task::yield_now().await;
-            let removed = fs.stat(Fid(100)).await == Err(ErrorCode::NotFound);
-            imported.walk(Fid::ROOT, Fid(100), &names).await?;
-            imported.open(Fid(100), OpenMode::Read).await?;
-            let bytes = imported.read(Fid(100), 0, 100).await?;
+            let removed = fs.stat(Fid::new(100)).await == Err(ErrorCode::NotFound);
+            imported.walk(Fid::ROOT, Fid::new(100), &names).await?;
+            imported.open(Fid::new(100), OpenMode::Read).await?;
+            let bytes = imported.read(Fid::new(100), 0, 100).await?;
             tokio::task::yield_now().await;
-            let still_live = fs.stat(Fid(100)).await.is_ok();
-            imported.clunk(Fid(100)).await?;
+            let still_live = fs.stat(Fid::new(100)).await.is_ok();
+            imported.clunk(Fid::new(100)).await?;
             Ok::<_, ErrorCode>((bound, cancelled, removed, bytes, still_live))
         })
         .await;
@@ -235,9 +235,9 @@ async fn completed_walk_clunk_still_propagates_backing_not_found() {
         Access::ReadWrite,
     );
     let fs = MountFs::new(namespace);
-    fs.walk(Fid::ROOT, Fid(100), &["data".into(), "value".into()])
+    fs.walk(Fid::ROOT, Fid::new(100), &["data".into(), "value".into()])
         .await
         .unwrap();
     backing.inner.fids.lock().await.clear();
-    assert_eq!(fs.clunk(Fid(100)).await, Err(ErrorCode::NotFound));
+    assert_eq!(fs.clunk(Fid::new(100)).await, Err(ErrorCode::NotFound));
 }
