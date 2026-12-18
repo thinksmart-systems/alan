@@ -102,13 +102,17 @@ pub use memory_domains::{
 };
 pub use memory_dream::{
     DEFAULT_DREAM_BRIEF_TIME, DEFAULT_QUIET_HOURS_THRESHOLD, DEFAULT_QUIET_ROLLOUT_THRESHOLD,
-    DREAM_STATE_FILENAME, DreamAnalysisPatch, DreamAnalyzedConflict, DreamAnalyzedFact,
-    DreamBriefConflict, DreamBudget, DreamInboxDisposition, DreamOrganizeFile, DreamOrganizePlan,
-    DreamRunOutcome, DreamState, ExportedRollout, MEMORY_INDEX_FILENAME, PendingMorningBrief,
-    consume_morning_brief_for_local_now, discover_unconsolidated_rollouts,
-    dismiss_morning_brief_for_local_today, dream_state_path, evaluate_morning_brief_for_local_now,
-    export_finished_rollout, load_dream_state, run_memory_dream_with_client,
-    save_dream_state_atomic, validate_brief_time, validate_organize_plan,
+    DEFAULT_REFLECTION_MIN_ROLLOUTS, DREAM_STATE_FILENAME, DreamAnalysisPatch,
+    DreamAnalyzedConflict, DreamAnalyzedFact, DreamAnalyzedReflection, DreamBriefConflict,
+    DreamBudget, DreamInboxDisposition, DreamOrganizeFile, DreamOrganizePlan,
+    DreamReflectionProposal, DreamRunOutcome, DreamState, ExportedRollout, MEMORY_INDEX_FILENAME,
+    PendingMorningBrief, REFLECTION_PROPOSALS_DIR, ReflectionTargetKind,
+    aggregate_recurring_reflections, consume_morning_brief_for_local_now,
+    discover_unconsolidated_rollouts, dismiss_morning_brief_for_local_today, dream_state_path,
+    evaluate_morning_brief_for_local_now, export_finished_rollout,
+    extract_deterministic_failure_signals, load_dream_state, persist_reflection_proposals,
+    run_memory_dream_with_client, save_dream_state_atomic, validate_brief_time,
+    validate_organize_plan,
 };
 pub use memory_proposals::{
     CommittedMemoryProposal, MEMORY_PROPOSALS_JSON_FILE, MEMORY_PROPOSALS_MARKDOWN_FILE,

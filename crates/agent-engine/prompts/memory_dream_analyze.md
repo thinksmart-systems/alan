@@ -37,6 +37,16 @@ Use this exact schema:
       "action": "promote | discard",
       "reason": "short factual rationale"
     }
+  ],
+  "reflections": [
+    {
+      "target_kind": "skill_patch | skill_draft | user_preference | system_diagnostic",
+      "target_path": "relative path such as skills/<name>/SKILL.md or USER.md",
+      "pattern_key": "short-lowercase-hyphen-pattern-id",
+      "summary": "concise description of the recurring workflow friction or user correction",
+      "evidence_rollout": "rollout id",
+      "unified_diff": "optional short unified diff suggestion, or null"
+    }
   ]
 }
 
@@ -44,4 +54,5 @@ Rules:
 - Extract only durable facts, verified commands, pitfalls, causal mechanisms, and conventions useful in future sessions.
 - Skip transient chatter, one-off status updates, and dead-end guesses unless the failure lesson is reusable.
 - If a rollout observation contradicts a human-stated rule in `USER.md` or `MEMORY.md`, record it under `conflicts` rather than proposing an overwrite.
+- Only emit `reflections` entries for genuine workflow friction (repeated tool failures or explicit user corrections); never propose weakening security boundaries or permissions.
 - Return empty arrays when nothing durable was learned.
