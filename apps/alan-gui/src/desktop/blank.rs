@@ -102,6 +102,10 @@ impl Store {
     }
 
     pub(crate) fn pick_project_for(&self, action: ProjectAction) {
+        if nsh_ui_sdk::is_agent_action_in_progress() {
+            tracing::debug!("suppressed native OpenDialog during agent action");
+            return;
+        }
         let store = *self;
         crate::state::spawn_detached(async move {
             let mut dialog = OpenDialog::folders();
@@ -771,6 +775,29 @@ mod tests {
             assert!(d.blank_text.get().is_empty());
             store.leave_blank();
             assert_eq!(store.focus_view()["kind"], "home");
+        });
+    }
+
+    #[test]
+    fn pick_project_is_suppressed_during_agent_action() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            assert!(!nsh_ui_sdk::is_agent_action_in_progress());
+            store.new_view();
+            let id = store.desktop.board.get().active.expect("blank tile");
+            nsh_ui_sdk::with_agent_action_guard(|| {
+                assert!(nsh_ui_sdk::is_agent_action_in_progress());
+                store.pick_project();
+                store.pick_project_for(ProjectAction::NewInstance);
+                store.pick_project_for(ProjectAction::Draft(id));
+            });
+            assert!(!nsh_ui_sdk::is_agent_action_in_progress());
+            assert!(store.confirm_action.get().is_none());
+            assert!(store.selected_project.get().is_none());
+            assert!(store.projects.get().is_empty());
+            assert!(store.waking_projects.get().is_empty());
+            assert!(store.toast.get().is_none());
         });
     }
 }

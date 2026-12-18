@@ -755,3 +755,21 @@ fn rebinding_known_project_preserves_streams_and_counts() {
     assert_eq!(list[0].active_non_archived, 1);
     assert_eq!(list[0].grant_ref.as_deref(), Some("grant-a"));
 }
+
+#[test]
+fn open_in_editor_is_suppressed_during_agent_action() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let mut inst = instance("boot-1", Link::Live, 0);
+        inst.project_dir = Some(PathBuf::from("/tmp/alan-test-project"));
+        store.instances.set(vec![inst]);
+        store.focus.set(Some("boot-1".into()));
+
+        nsh_ui_sdk::with_agent_action_guard(|| {
+            assert!(nsh_ui_sdk::is_agent_action_in_progress());
+            store.open_in_editor();
+        });
+        assert!(!nsh_ui_sdk::is_agent_action_in_progress());
+        assert!(store.toast.get().is_none());
+    });
+}
