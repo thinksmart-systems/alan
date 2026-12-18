@@ -321,6 +321,7 @@ async fn run_memory_dream_consolidates_rollout_drains_inbox_snapshots_and_update
         }],
         conflicts: Vec::new(),
         inbox_dispositions: Vec::new(),
+        reflections: Vec::new(),
     })
     .expect("serialize rollout patch");
     let analyze_inbox_resp = serde_json::to_string(&DreamAnalysisPatch {
@@ -331,6 +332,7 @@ async fn run_memory_dream_consolidates_rollout_drains_inbox_snapshots_and_update
             action: "promote".to_string(),
             reason: "verified workflow".to_string(),
         }],
+        reflections: Vec::new(),
     })
     .expect("serialize inbox patch");
     let organize_resp = serde_json::to_string(&DreamOrganizePlan {

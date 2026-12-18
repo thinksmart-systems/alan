@@ -320,11 +320,26 @@ where
         plan.conflicts,
     )?;
 
+    // Phase 1 read-only behavioral reflection: aggregate recurring multi-rollout
+    // friction candidates and persist inert JSON proposals under `proposals/reflections/`
+    // without mutating skills, `USER.md`, or built-in prompts.
+    let all_reflections: Vec<_> = patches
+        .iter()
+        .flat_map(|patch| patch.reflections.iter().cloned())
+        .collect();
+    let reflection_proposals = super::aggregate_recurring_reflections(
+        &all_reflections,
+        super::DEFAULT_REFLECTION_MIN_ROLLOUTS,
+    );
+    let reflections_proposed =
+        super::persist_reflection_proposals(memory_dir, &reflection_proposals)?.len();
+
     Ok(DreamRunOutcome {
         rollouts_processed: rollout_ids.len(),
         inbox_processed,
         files_committed,
         revision_ids,
+        reflections_proposed,
         budget_halted: false,
         skipped_no_work: false,
     })

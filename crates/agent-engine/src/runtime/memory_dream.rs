@@ -22,9 +22,15 @@ use crate::rollout::{
 };
 
 mod engine;
+pub mod reflection;
 pub(super) use engine::run_deferred_dream_action;
 pub use engine::{MEMORY_INDEX_FILENAME, run_memory_dream_with_client, validate_organize_plan};
 pub(crate) use engine::{MemoryDreamJob, build_opportunistic_memory_dream_job};
+pub use reflection::{
+    DEFAULT_REFLECTION_MIN_ROLLOUTS, DreamAnalyzedReflection, DreamReflectionProposal,
+    REFLECTION_PROPOSALS_DIR, ReflectionTargetKind, aggregate_recurring_reflections,
+    extract_deterministic_failure_signals, persist_reflection_proposals,
+};
 
 /// Built-in safety budget for one opportunistic or on-demand dreaming pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +62,8 @@ pub struct DreamAnalysisPatch {
     pub conflicts: Vec<DreamAnalyzedConflict>,
     #[serde(default)]
     pub inbox_dispositions: Vec<DreamInboxDisposition>,
+    #[serde(default)]
+    pub reflections: Vec<DreamAnalyzedReflection>,
 }
 
 /// One candidate durable fact extracted during Analyze.
@@ -122,6 +130,7 @@ pub struct DreamRunOutcome {
     pub inbox_processed: usize,
     pub files_committed: Vec<String>,
     pub revision_ids: Vec<String>,
+    pub reflections_proposed: usize,
     pub budget_halted: bool,
     pub skipped_no_work: bool,
 }
