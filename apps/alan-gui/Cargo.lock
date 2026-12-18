@@ -1243,6 +1243,7 @@ source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.16.0#861401
 dependencies = [
  "serde",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]
