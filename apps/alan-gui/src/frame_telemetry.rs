@@ -1,57 +1,47 @@
-//! Lightweight 120FPS frame-budget telemetry tracker for `alan-gui`.
+//! Lightweight 120FPS display-frame telemetry for `alan-gui`.
 //!
-//! Records frame render durations into a bounded ring buffer, computes P50/P95/P99
-//! and max latencies against the 8.33ms (120Hz) budget, and emits structured
-//! `tracing` events when enabled (`ALAN_GUI_FRAME_TELEMETRY=1`).
+//! When `ALAN_GUI_FRAME_TELEMETRY=1` is set, installs an owner-scoped display-frame
+//! loop via `nsh_core::prelude::request_animation_frame`, measuring inter-frame
+//! display intervals (reactive updates, layout, paint, and presentation) in a
+//! bounded ring buffer and emitting structured `tracing` P50/P95/P99 summaries
+//! against the 8.33ms (120Hz) budget.
 //!
-//! Disabled by default with a single `AtomicBool` fast path so normal runs pay
-//! zero locking or sorting overhead.
+//! Disabled by default: returns immediately without spawning a task.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Target frame budget for 120FPS rendering (8.333ms).
-pub const FRAME_BUDGET_120FPS: Duration = Duration::from_micros(8_333);
+const FRAME_BUDGET_120FPS: Duration = Duration::from_micros(8_333);
 
 /// Default sliding window size (1 second at 120FPS).
-pub const DEFAULT_WINDOW_FRAMES: usize = 120;
+const DEFAULT_WINDOW_FRAMES: usize = 120;
 
-/// Environment variable that enables frame-budget telemetry (`1` or `true`).
-pub const FRAME_TELEMETRY_ENV: &str = "ALAN_GUI_FRAME_TELEMETRY";
+/// Environment variable that enables display-frame telemetry (`1` or `true`).
+const FRAME_TELEMETRY_ENV: &str = "ALAN_GUI_FRAME_TELEMETRY";
 
-/// Summary statistics for a recorded window of frame durations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrameBudgetStats {
-    /// Total number of frames recorded since the tracker started.
-    pub sample_count: u64,
-    /// Number of samples currently in the sliding window.
-    pub window_len: usize,
-    /// Cumulative number of frames exceeding `budget_us`.
-    pub over_budget_count: u64,
-    /// Configured frame budget in microseconds.
-    pub budget_us: u64,
-    /// 50th percentile frame duration in the window (microseconds).
-    pub p50_us: u64,
-    /// 95th percentile frame duration in the window (microseconds).
-    pub p95_us: u64,
-    /// 99th percentile frame duration in the window (microseconds).
-    pub p99_us: u64,
-    /// Maximum frame duration in the window (microseconds).
-    pub max_us: u64,
+struct FrameBudgetStats {
+    sample_count: u64,
+    window_len: usize,
+    over_budget_count: u64,
+    budget_us: u64,
+    p50_us: u64,
+    p95_us: u64,
+    p99_us: u64,
+    max_us: u64,
 }
 
 impl FrameBudgetStats {
-    /// Returns `true` when P95 or P99 exceeds the configured frame budget.
-    pub const fn is_over_budget(&self) -> bool {
+    const fn is_over_budget(&self) -> bool {
         self.p95_us > self.budget_us || self.p99_us > self.budget_us
     }
 }
 
-/// Bounded ring-buffer tracker for frame render latencies.
 #[derive(Debug)]
-pub struct FrameBudgetTracker {
+struct FrameBudgetTracker {
     enabled: bool,
     window_capacity: usize,
     report_interval: u64,
@@ -63,8 +53,7 @@ pub struct FrameBudgetTracker {
 }
 
 impl FrameBudgetTracker {
-    /// Create a tracker with explicit enablement, window capacity, and frame budget.
-    pub fn new(enabled: bool, window_capacity: usize, budget: Duration) -> Self {
+    fn new(enabled: bool, window_capacity: usize, budget: Duration) -> Self {
         let cap = window_capacity.max(1);
         let budget_us = duration_to_us(budget);
         Self {
@@ -79,20 +68,7 @@ impl FrameBudgetTracker {
         }
     }
 
-    /// Create a 120FPS tracker whose enablement is controlled by [`FRAME_TELEMETRY_ENV`].
-    pub fn from_env() -> Self {
-        let enabled = parse_env_flag(std::env::var(FRAME_TELEMETRY_ENV).ok().as_deref());
-        Self::new(enabled, DEFAULT_WINDOW_FRAMES, FRAME_BUDGET_120FPS)
-    }
-
-    /// Whether telemetry recording and emission are enabled.
-    pub const fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    /// Record one frame duration. When enabled, emits a structured `tracing` event
-    /// every `window_capacity` frames and returns the emitted [`FrameBudgetStats`].
-    pub fn record(&mut self, duration: Duration) -> Option<FrameBudgetStats> {
+    fn record(&mut self, duration: Duration) -> Option<FrameBudgetStats> {
         if !self.enabled {
             return None;
         }
@@ -115,8 +91,8 @@ impl FrameBudgetTracker {
         }
     }
 
-    /// Compute current percentile statistics over the active window without emitting.
-    pub fn snapshot(&mut self) -> Option<FrameBudgetStats> {
+    #[cfg(test)]
+    fn snapshot(&mut self) -> Option<FrameBudgetStats> {
         if !self.enabled {
             return None;
         }
@@ -179,7 +155,7 @@ fn emit_tracing(stats: &FrameBudgetStats) {
             p95_us = stats.p95_us,
             p99_us = stats.p99_us,
             max_us = stats.max_us,
-            "120fps frame budget exceeded"
+            "120fps display frame budget exceeded"
         );
     } else {
         tracing::info!(
@@ -192,46 +168,41 @@ fn emit_tracing(stats: &FrameBudgetStats) {
             p95_us = stats.p95_us,
             p99_us = stats.p99_us,
             max_us = stats.max_us,
-            "120fps frame budget summary"
+            "120fps display frame budget summary"
         );
     }
 }
 
-static GLOBAL_ENABLED: OnceLock<AtomicBool> = OnceLock::new();
-static GLOBAL_TRACKER: OnceLock<Mutex<FrameBudgetTracker>> = OnceLock::new();
-
-fn global_enabled() -> bool {
-    GLOBAL_ENABLED
-        .get_or_init(|| {
-            AtomicBool::new(parse_env_flag(
-                std::env::var(FRAME_TELEMETRY_ENV).ok().as_deref(),
-            ))
-        })
-        .load(Ordering::Relaxed)
+struct DisplayFrameLoop {
+    previous: Option<Instant>,
+    tracker: FrameBudgetTracker,
 }
 
-/// Start a render-frame timer when `ALAN_GUI_FRAME_TELEMETRY` is enabled, or
-/// return `None` with zero locking when disabled.
-pub fn begin_frame() -> Option<Instant> {
-    global_enabled().then(Instant::now)
+fn schedule_next_frame(state: Rc<RefCell<DisplayFrameLoop>>) {
+    drop(nsh_core::prelude::request_animation_frame(move |at| {
+        {
+            let mut loop_state = state.borrow_mut();
+            if let Some(previous) = loop_state.previous.replace(at) {
+                let _ = loop_state
+                    .tracker
+                    .record(at.saturating_duration_since(previous));
+            }
+        }
+        schedule_next_frame(state);
+    }));
 }
 
-/// Finish a render-frame timer started by [`begin_frame`].
-pub fn finish_frame(started: Option<Instant>) {
-    let Some(started) = started else {
+/// Install the display-frame telemetry loop on the current NSH window owner
+/// when `ALAN_GUI_FRAME_TELEMETRY` is enabled. No-op when disabled.
+pub(crate) fn install() {
+    if !parse_env_flag(std::env::var(FRAME_TELEMETRY_ENV).ok().as_deref()) {
         return;
-    };
-    let tracker = GLOBAL_TRACKER.get_or_init(|| {
-        Mutex::new(FrameBudgetTracker::new(
-            true,
-            DEFAULT_WINDOW_FRAMES,
-            FRAME_BUDGET_120FPS,
-        ))
-    });
-    let mut guard = tracker
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _ = guard.record(started.elapsed());
+    }
+    let state = Rc::new(RefCell::new(DisplayFrameLoop {
+        previous: None,
+        tracker: FrameBudgetTracker::new(true, DEFAULT_WINDOW_FRAMES, FRAME_BUDGET_120FPS),
+    }));
+    schedule_next_frame(state);
 }
 
 #[cfg(test)]
@@ -241,7 +212,6 @@ mod tests {
     #[test]
     fn disabled_tracker_is_a_no_op() {
         let mut tracker = FrameBudgetTracker::new(false, 4, FRAME_BUDGET_120FPS);
-        assert!(!tracker.is_enabled());
         for _ in 0..8 {
             assert!(tracker.record(Duration::from_millis(20)).is_none());
         }
