@@ -511,16 +511,20 @@ impl Store {
     }
 
     pub fn due_memory_brief(&self, domain: &str) -> Option<MemoryBriefReport> {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         self.memory_briefs.with(|map| {
             map.get(domain)
-                .filter(|r| r.due && r.brief.is_some())
-                .cloned()
+                .filter(|(date, r)| date == &today && r.due && r.brief.is_some())
+                .map(|(_, r)| r.clone())
         })
     }
 
     pub fn has_due_memory_brief(&self, domain: &str) -> bool {
-        self.memory_briefs
-            .with(|map| map.get(domain).is_some_and(|r| r.due && r.brief.is_some()))
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.memory_briefs.with(|map| {
+            map.get(domain)
+                .is_some_and(|(date, r)| date == &today && r.due && r.brief.is_some())
+        })
     }
 
     fn is_memory_brief_presented_today(&self, domain: &str) -> bool {
@@ -537,6 +541,7 @@ impl Store {
         Owner::detached().run(move || {
             drop(spawn(async move {
                 let query_domain = domain.clone();
+                let fetched_date = chrono::Local::now().format("%Y-%m-%d").to_string();
                 if let Ok(Ok(report)) =
                     blocking(move || fetch_memory_brief_sync(&query_domain)).await
                 {
@@ -545,7 +550,7 @@ impl Store {
                     }
                     store.memory_briefs.update(|map| {
                         if report.due && report.brief.is_some() {
-                            map.insert(domain, report);
+                            map.insert(domain, (fetched_date, report));
                         } else {
                             map.remove(&domain);
                         }
@@ -761,9 +766,20 @@ mod tests {
         let (mut harness, store) =
             nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
         harness.with_agent(move |_| {
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
             assert!(!store.has_due_memory_brief("project:alpha"));
             store.memory_briefs.update(|m| {
-                m.insert("project:alpha".into(), report);
+                m.insert(
+                    "project:alpha".into(),
+                    ("1999-01-01".into(), report.clone()),
+                );
+            });
+            assert!(
+                !store.has_due_memory_brief("project:alpha"),
+                "stale previous-day brief payload must not appear due today"
+            );
+            store.memory_briefs.update(|m| {
+                m.insert("project:alpha".into(), (today, report));
             });
             assert!(store.has_due_memory_brief("project:alpha"));
             assert!(store.due_memory_brief("project:alpha").is_some());

@@ -383,8 +383,9 @@ pub struct Store {
     pub memory_show: Signal<Option<MemoryShowReport>>,
     /// Revision count for the currently inspected memory file (independent of search mode).
     pub memory_show_revisions: Signal<usize>,
-    /// Lazily fetched once-per-day Morning Brief payloads keyed by Memory Domain label.
-    pub memory_briefs: Signal<HashMap<String, crate::store_cli::MemoryBriefReport>>,
+    /// Lazily fetched once-per-day Morning Brief payloads keyed by Memory Domain label,
+    /// paired with the local calendar date (`YYYY-MM-DD`) on which they were fetched.
+    pub memory_briefs: Signal<HashMap<String, (String, crate::store_cli::MemoryBriefReport)>>,
     /// Domains whose Morning Brief card was presented/acknowledged on a given local date (`YYYY-MM-DD`).
     pub(crate) memory_briefs_presented: Stored<HashMap<String, String>>,
     pub cli_busy: Signal<bool>,
