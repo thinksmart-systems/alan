@@ -281,4 +281,45 @@ mod tests {
         assert!(!parse_env_flag(Some("false")));
         assert!(!parse_env_flag(None));
     }
+
+    #[test]
+    fn workbench_root_headless_frames_record_real_telemetry() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
+
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = crate::state::Store::new();
+            crate::desktop::install(store);
+            crate::agent_bridge::install_agent_bridge(store);
+            (crate::workbench_root(store), store)
+        });
+
+        // Warm up initial reactive graph before sampling 120 frames.
+        harness.with_agent(move |_| {
+            store.draft.set("warmup".into());
+        });
+
+        let mut tracker = FrameBudgetTracker::new(true, DEFAULT_WINDOW_FRAMES, FRAME_BUDGET_120FPS);
+        let mut emitted = None;
+        for frame in 0..DEFAULT_WINDOW_FRAMES {
+            let started = Instant::now();
+            harness.with_agent(move |registry| {
+                store.draft.set(format!("frame-{frame}"));
+                let _ = registry.snapshot(&nsh_ui_sdk::AgentSnapshotOptions::default());
+            });
+            emitted = tracker.record(started.elapsed());
+        }
+
+        let Some(stats) = emitted else {
+            panic!("expected telemetry summary after {DEFAULT_WINDOW_FRAMES} headless frames");
+        };
+        assert_eq!(stats.sample_count, DEFAULT_WINDOW_FRAMES as u64);
+        assert_eq!(stats.window_len, DEFAULT_WINDOW_FRAMES);
+        assert_eq!(stats.budget_us, 8_333);
+        assert!(stats.p50_us <= stats.p95_us);
+        assert!(stats.p95_us <= stats.p99_us);
+        assert!(stats.p99_us <= stats.max_us);
+    }
 }
