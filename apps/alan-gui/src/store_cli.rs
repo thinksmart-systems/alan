@@ -523,11 +523,14 @@ impl Store {
             .with(|map| map.get(domain).is_some_and(|r| r.due && r.brief.is_some()))
     }
 
+    fn is_memory_brief_presented_today(&self, domain: &str) -> bool {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.memory_briefs_presented
+            .with(|map| map.get(domain).is_some_and(|d| d == &today))
+    }
+
     pub fn refresh_memory_brief(&self, domain: String) {
-        if self
-            .memory_briefs_presented
-            .with(|set| set.contains(&domain))
-        {
+        if self.is_memory_brief_presented_today(&domain) {
             return;
         }
         let store = *self;
@@ -537,10 +540,7 @@ impl Store {
                 if let Ok(Ok(report)) =
                     blocking(move || fetch_memory_brief_sync(&query_domain)).await
                 {
-                    if store
-                        .memory_briefs_presented
-                        .with(|set| set.contains(&domain))
-                    {
+                    if store.is_memory_brief_presented_today(&domain) {
                         return;
                     }
                     store.memory_briefs.update(|map| {
@@ -558,9 +558,10 @@ impl Store {
     /// Persist once-per-local-day presentation when a Morning Brief card actually becomes visible,
     /// while retaining the displayed payload locally until the user dismisses it or submits a task.
     pub fn mark_memory_brief_presented(&self, domain: String) {
-        let newly_presented = self
-            .memory_briefs_presented
-            .with(|set| set.insert(domain.clone()));
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let newly_presented = self.memory_briefs_presented.with(|map| {
+            map.insert(domain.clone(), today.clone()).as_deref() != Some(today.as_str())
+        });
         if !newly_presented {
             return;
         }
@@ -575,9 +576,10 @@ impl Store {
         self.memory_briefs.update(|map| {
             map.remove(&domain);
         });
-        let newly_acknowledged = self
-            .memory_briefs_presented
-            .with(|set| set.insert(domain.clone()));
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let newly_acknowledged = self.memory_briefs_presented.with(|map| {
+            map.insert(domain.clone(), today.clone()).as_deref() != Some(today.as_str())
+        });
         if !newly_acknowledged {
             return;
         }
