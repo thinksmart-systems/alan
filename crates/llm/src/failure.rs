@@ -54,16 +54,19 @@ impl std::error::Error for ChatgptSubscriptionLimitError {}
 
 /// Bounded provider diagnostic. Never formats an error or any of its sources.
 pub fn safe_failure_reason(error: &anyhow::Error) -> &'static str {
-    if let Some(failure) = error.downcast_ref::<crate::ProviderFailure>()
-        && let Some(status) = failure.http_status
-    {
+    if let Some(failure) = error.downcast_ref::<crate::ProviderFailure>() {
+        if failure.context_length_exceeded {
+            return "stream_error:context_length_exceeded";
+        }
         if failure.kind == crate::ProviderFailureKind::CreditExhausted {
             return "stream_error:credit_exhausted";
         }
         if failure.kind == crate::ProviderFailureKind::QuotaWindowExhausted {
             return "stream_error:usage_limit";
         }
-        return http_failure_reason(status);
+        if let Some(status) = failure.http_status {
+            return http_failure_reason(status);
+        }
     }
     for source in error.chain() {
         if source.is::<StreamClosed>() {
@@ -137,6 +140,7 @@ pub fn safe_finish_reason(reason: &str) -> &'static str {
         "STOP" => "STOP",
         "MAX_TOKENS" => "MAX_TOKENS",
         "stream_error:credit_exhausted" => "stream_error:credit_exhausted",
+        "stream_error:context_length_exceeded" => "stream_error:context_length_exceeded",
         "stream_error:bad_request" => "stream_error:bad_request",
         "stream_error:authentication" => "stream_error:authentication",
         "stream_error:not_found" => "stream_error:not_found",

@@ -220,7 +220,7 @@ impl AnthropicMessagesClient {
             .await
             .context("Failed to send streaming request to the Anthropic Messages API")?;
 
-        crate::ProviderFailure::check_response(&response)?;
+        let response = crate::ProviderFailure::check_response_with_body(response).await?;
         Ok(response)
     }
 

@@ -45,6 +45,8 @@ impl GenerationCause {
             self.0,
             "stream_error:authentication"
                 | "stream_error:bad_request"
+                | "stream_error:context_length_exceeded"
+                | "stream_error:credit_exhausted"
                 | "stream_error:not_found"
                 | "stream_error:payload_too_large"
                 | "stream_error:unprocessable"
@@ -62,7 +64,10 @@ impl GenerationCause {
 
 impl std::fmt::Display for GenerationCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.0 == "stream_error:payload_too_large" {
+        if matches!(
+            self.0,
+            "stream_error:payload_too_large" | "stream_error:context_length_exceeded"
+        ) {
             write!(
                 f,
                 "llmfs generation failed: {} (request exceeds maximum payload size; run /compact to shrink conversation context and retry)",
