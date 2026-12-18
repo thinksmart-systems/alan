@@ -39,7 +39,7 @@ pub use response_schema::validate_response_schema;
 
 use live_stream::{LiveTurnStream, guardrail_probe};
 use mid_turn_compaction::{
-    COMPACTION_TIMEOUT_SECS, active_provider_and_model, estimate_pending_turn_prompt_tokens,
+    COMPACTION_TIMEOUT_SECS, estimate_pending_turn_prompt_tokens,
     estimate_request_prompt_overhead_tokens, maybe_compact_context_with_turn_timeout,
     maybe_compact_mid_turn_if_needed, should_skip_auto_compaction_for_responses_continuation,
 };
@@ -217,6 +217,66 @@ where
     let initial_service_instruction =
         service_activation_instruction(state.environment.service_activation());
 
+    // Assemble the upcoming system prompt and tool definitions before pre-turn
+    // compaction so anchor reuse validates the exact upcoming prompt identity
+    // (e.g. when consecutive turns activate different skills or tools).
+    let resumed_active_skills = matches!(turn_kind, TurnRunKind::ResumeTurn)
+        .then(|| state.machine.active_skills().to_vec())
+        .filter(|active_skills| !active_skills.is_empty());
+    let live_async_workstreams = state.environment.async_workstreams().list();
+    let live_project_context = (!state.runtime_config.ephemeral_context)
+        .then_some(state.runtime_config.project_startup_context.as_ref())
+        .flatten();
+    let refreshed_ledger = super::super::project_startup::render_live_project_and_async_context(
+        live_project_context,
+        &live_async_workstreams,
+    );
+    state
+        .prompt_cache
+        .set_project_ledger_section(refreshed_ledger);
+    let prompt_build = build_domain_prompt_with_skills(
+        &mut state.prompt_cache,
+        user_input_for_skills.as_deref(),
+        resumed_active_skills.as_deref(),
+    );
+    let base_system_prompt = prompt_build.system_prompt;
+
+    let include_runtime_delegated_tool = state.prompt_cache.supports_delegated_skill_invocation();
+    let include_subagent_tool =
+        include_runtime_delegated_tool && state.runtime_config.ad_hoc_subagent_spawn_enabled;
+    let include_service_activation = state.environment.service_activation().is_some();
+    let (tool_packages, tools) = turn_tool_definitions(
+        include_runtime_delegated_tool,
+        include_subagent_tool,
+        include_service_activation,
+        &tool_execution,
+    )
+    .await?;
+    let tool_names = tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<Vec<_>>();
+    let initial_provider_capabilities = generation.capabilities();
+    let captured = state
+        .environment
+        .active_binding
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let effective_provider = captured
+        .as_ref()
+        .map(|(_, callable)| callable.identity.provider.as_str())
+        .unwrap_or_else(|| state.core_config.llm_provider.as_str());
+    let model = captured
+        .as_ref()
+        .map(|(_, callable)| callable.identity.model.clone())
+        .unwrap_or_else(|| state.core_config.effective_model().to_string());
+    let system_prompt = crate::prompts::format_system_prompt_for_model(
+        &base_system_prompt,
+        effective_provider,
+        &model,
+    );
+
     if !should_skip_auto_compaction_for_responses_continuation(state) {
         let additional_prompt_tokens = estimate_pending_turn_prompt_tokens(
             user_input_for_skills.as_deref(),
@@ -224,12 +284,11 @@ where
             initial_directory_instruction.as_deref(),
             initial_service_instruction.as_deref(),
         );
-        let (active_provider, active_model) = active_provider_and_model(state);
         let calibrated_prompt_tokens = state.machine.calibrated_prompt_tokens(
-            Some(active_provider.as_str()),
-            Some(active_model.as_str()),
-            None,
-            None,
+            Some(effective_provider),
+            Some(&model),
+            Some(&system_prompt),
+            Some(&tools),
             additional_prompt_tokens,
         );
         let compaction_request = CompactionRequest::automatic_pre_turn()
@@ -277,27 +336,6 @@ where
         state.machine.add_user_message_parts(user_input);
     }
 
-    // Resume turns keep the same active skill envelopes for the logical turn.
-    // Current user input can still add new skills via prompt assembly merge logic.
-    let resumed_active_skills = matches!(turn_kind, TurnRunKind::ResumeTurn)
-        .then(|| state.machine.active_skills().to_vec())
-        .filter(|active_skills| !active_skills.is_empty());
-    let live_async_workstreams = state.environment.async_workstreams().list();
-    let live_project_context = (!state.runtime_config.ephemeral_context)
-        .then_some(state.runtime_config.project_startup_context.as_ref())
-        .flatten();
-    let refreshed_ledger = super::super::project_startup::render_live_project_and_async_context(
-        live_project_context,
-        &live_async_workstreams,
-    );
-    state
-        .prompt_cache
-        .set_project_ledger_section(refreshed_ledger);
-    let prompt_build = build_domain_prompt_with_skills(
-        &mut state.prompt_cache,
-        user_input_for_skills.as_deref(),
-        resumed_active_skills.as_deref(),
-    );
     state.publish_ensured_skills().await?;
     debug!(
         elapsed_ms = prompt_build.elapsed_ms,
@@ -317,30 +355,6 @@ where
         .map(|skill| skill.metadata.id.clone())
         .collect::<Vec<_>>();
     let _domain_prompt = prompt_build.domain_prompt;
-    let base_system_prompt = prompt_build.system_prompt;
-
-    let include_runtime_delegated_tool = state.prompt_cache.supports_delegated_skill_invocation();
-    let include_subagent_tool =
-        include_runtime_delegated_tool && state.runtime_config.ad_hoc_subagent_spawn_enabled;
-    let include_service_activation = state.environment.service_activation().is_some();
-    let (tool_packages, tools) = turn_tool_definitions(
-        include_runtime_delegated_tool,
-        include_subagent_tool,
-        include_service_activation,
-        &tool_execution,
-    )
-    .await?;
-    let tool_names = tools
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect::<Vec<_>>();
-    let initial_provider_capabilities = generation.capabilities();
-    let captured = state
-        .environment
-        .active_binding
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
     let turn_request_controls = if let Some((binding, callable)) = &captured {
         let turn_intent = state.machine.active_turn_request_control_intent();
         if turn_intent.reasoning_effort.is_some() {
@@ -361,19 +375,6 @@ where
             state.machine.active_turn_request_control_intent(),
         )?
     };
-    let effective_provider = captured
-        .as_ref()
-        .map(|(_, callable)| callable.identity.provider.as_str())
-        .unwrap_or_else(|| state.core_config.llm_provider.as_str());
-    let model = captured
-        .as_ref()
-        .map(|(_, callable)| callable.identity.model.clone())
-        .unwrap_or_else(|| state.core_config.effective_model().to_string());
-    let system_prompt = crate::prompts::format_system_prompt_for_model(
-        &base_system_prompt,
-        effective_provider,
-        &model,
-    );
     let memory_enabled = state.core_config.memory.enabled;
     let context_items = state.machine.context_items().to_vec();
     let context_delta = state.machine.last_context_delta().clone();
