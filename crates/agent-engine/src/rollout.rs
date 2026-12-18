@@ -14,6 +14,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
+pub mod decision_point_eval;
 mod durable_payload;
 mod role;
 mod writer;

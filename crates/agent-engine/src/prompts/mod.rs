@@ -45,16 +45,21 @@ pub const RUNTIME_BASE_PROMPT: &str = include_str!("../../prompts/runtime_base.m
 pub const SYSTEM_PROMPT: &str = include_str!("../../prompts/system.md");
 
 /// Compaction prompt for summarizing older conversation history
-pub const COMPACT_PROMPT: &str = r#"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+pub const COMPACT_PROMPT: &str = r#"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a concise, structured handoff summary for another LLM that will resume the task.
 
-Include:
-- Current progress and key decisions made
-- Important context, constraints, or user preferences
-- What remains to be done (clear next steps)
-- Any critical data, examples, or references needed to continue
-- If a previous compaction summary is included, integrate its key points into your new summary
+Organize the handoff into these exact sections (omit a section only if truly empty):
+## Current Goal
+- What the user is trying to accomplish right now.
+## User Constraints & Corrections
+- Explicit prohibitions, scope boundaries, preferences, and latest user corrections (preserve these faithfully; never drop negative constraints such as "do not edit code").
+## Confirmed Decisions
+- Architectural, technical, or workflow decisions already agreed upon or verified.
+## Open Tasks
+- Remaining work and clear next steps.
+## Key Evidence Pointers
+- Exact file paths, failing commands/errors, and namespace evidence paths (e.g. `/agent/...` or `/proc/...`) so the next turn can re-read full evidence on demand instead of guessing.
 
-Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+If a previous compaction summary is included, integrate its still-relevant constraints, decisions, and evidence pointers into the new summary.
 "#;
 
 /// Memory-flush prompt for persisting durable context before automatic compaction.
