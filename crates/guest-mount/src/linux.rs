@@ -304,7 +304,7 @@ impl Filesystem for View {
             Ok(fid)
         };
         match open() {
-            Ok(fid) => reply.opened(FileHandle(fid.0), FopenFlags::FOPEN_DIRECT_IO),
+            Ok(fid) => reply.opened(FileHandle(fid.as_u64()), FopenFlags::FOPEN_DIRECT_IO),
             Err(e) => reply.error(e),
         }
     }
@@ -374,7 +374,7 @@ impl Filesystem for View {
             let mut writers = active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            writers.retain(|_, fid| fid.0 != fh.0);
+            writers.retain(|_, fid| fid.as_u64() != fh.0);
             if writers.is_empty() {
                 drained.notify_one();
             }
