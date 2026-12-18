@@ -588,6 +588,7 @@ fn test_convert_usage_extracts_reasoning_tokens() {
     let usage = OpenAiChatCompletionsUsage {
         prompt_tokens: 10,
         prompt_tokens_details: None,
+        prompt_cache_hit_tokens: None,
         completion_tokens: 20,
         total_tokens: 30,
         completion_tokens_details: Some(OpenAiChatCompletionsCompletionTokensDetails {
@@ -613,6 +614,7 @@ fn test_convert_usage_extracts_cached_prompt_tokens() {
             cached_tokens: Some(6),
             audio_tokens: None,
         }),
+        prompt_cache_hit_tokens: Some(4),
         completion_tokens: 20,
         total_tokens: 30,
         completion_tokens_details: None,
@@ -620,6 +622,23 @@ fn test_convert_usage_extracts_cached_prompt_tokens() {
 
     let token_usage = convert_usage(usage);
     assert_eq!(token_usage.cached_prompt_tokens, Some(6));
+}
+
+#[test]
+fn test_convert_usage_falls_back_to_deepseek_prompt_cache_hit_tokens() {
+    let json = r#"{
+        "prompt_tokens": 1200,
+        "prompt_cache_hit_tokens": 960,
+        "completion_tokens": 80,
+        "total_tokens": 1280
+    }"#;
+    let usage: OpenAiChatCompletionsUsage = serde_json::from_str(json).unwrap();
+
+    let token_usage = convert_usage(usage);
+    assert_eq!(token_usage.prompt_tokens, 1200);
+    assert_eq!(token_usage.cached_prompt_tokens, Some(960));
+    assert_eq!(token_usage.completion_tokens, 80);
+    assert_eq!(token_usage.total_tokens, 1280);
 }
 
 #[test]

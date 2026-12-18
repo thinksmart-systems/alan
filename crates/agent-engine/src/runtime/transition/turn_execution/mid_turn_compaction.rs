@@ -16,6 +16,61 @@ pub(super) struct TimedCompactionResult {
     pub(super) timed_out: bool,
 }
 
+pub(super) fn estimate_runtime_system_instruction_tokens(instruction: &str) -> usize {
+    crate::tape::estimate_text_tokens(instruction).saturating_add(1)
+}
+
+pub(super) fn estimate_request_prompt_overhead_tokens(
+    turn_recall_bundle: Option<&str>,
+    pending_guardrail_instruction: Option<&str>,
+    directory_instruction: Option<&str>,
+    service_activation_instruction: Option<&str>,
+) -> usize {
+    turn_recall_bundle
+        .into_iter()
+        .chain(pending_guardrail_instruction)
+        .chain(directory_instruction)
+        .chain(service_activation_instruction)
+        .map(estimate_runtime_system_instruction_tokens)
+        .sum()
+}
+
+pub(super) fn estimate_pending_turn_prompt_tokens(
+    pending_user_input: Option<&[crate::tape::ContentPart]>,
+    turn_recall_bundle: Option<&str>,
+    directory_instruction: Option<&str>,
+    service_activation_instruction: Option<&str>,
+) -> usize {
+    pending_user_input
+        .map(crate::tape::estimate_user_message_tokens)
+        .unwrap_or(0)
+        .saturating_add(estimate_request_prompt_overhead_tokens(
+            turn_recall_bundle,
+            None,
+            directory_instruction,
+            service_activation_instruction,
+        ))
+}
+
+pub(super) fn active_provider_and_model(state: &RuntimeLoopState) -> (String, String) {
+    let captured = state
+        .environment
+        .active_binding
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, callable)) = captured.as_ref() {
+        (
+            callable.identity.provider.clone(),
+            callable.identity.model.clone(),
+        )
+    } else {
+        (
+            state.core_config.llm_provider.as_str().to_string(),
+            state.core_config.effective_model().to_string(),
+        )
+    }
+}
+
 pub(super) fn should_skip_auto_compaction_for_responses_continuation(
     _state: &mut RuntimeLoopState,
 ) -> bool {
@@ -76,10 +131,19 @@ where
         return Ok(());
     }
 
-    let estimated_prompt_tokens = state
+    let (provider, model) = active_provider_and_model(state);
+    let active_response_schema = state
         .machine
-        .estimated_prompt_tokens()
-        .saturating_add(additional_prompt_tokens);
+        .active_turn_response_schema()
+        .or(state.runtime_config.response_schema.as_ref());
+    let estimated_prompt_tokens = state.machine.calibrated_prompt_tokens(
+        Some(provider.as_str()),
+        Some(model.as_str()),
+        None,
+        None,
+        Some(active_response_schema),
+        additional_prompt_tokens,
+    );
     let context_window_tokens = state.runtime_config.context_window_tokens as usize;
     if !state
         .machine
@@ -89,7 +153,8 @@ where
     }
 
     let compaction_request = CompactionRequest::automatic_mid_turn()
-        .with_additional_prompt_tokens(additional_prompt_tokens);
+        .with_additional_prompt_tokens(additional_prompt_tokens)
+        .with_calibrated_prompt_tokens(estimated_prompt_tokens);
     let compaction = maybe_compact_context_with_turn_timeout(
         state,
         emit,

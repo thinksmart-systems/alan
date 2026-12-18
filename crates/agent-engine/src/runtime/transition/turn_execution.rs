@@ -39,7 +39,8 @@ pub use response_schema::validate_response_schema;
 
 use live_stream::{LiveTurnStream, guardrail_probe};
 use mid_turn_compaction::{
-    COMPACTION_TIMEOUT_SECS, maybe_compact_context_with_turn_timeout,
+    COMPACTION_TIMEOUT_SECS, estimate_pending_turn_prompt_tokens,
+    estimate_request_prompt_overhead_tokens, maybe_compact_context_with_turn_timeout,
     maybe_compact_mid_turn_if_needed, should_skip_auto_compaction_for_responses_continuation,
 };
 use namespace_generation::NamespaceTurnGeneration;
@@ -57,42 +58,6 @@ fn service_activation_instruction(
 ) -> Option<String> {
     let packages = authority?.list_available_fileservers();
     crate::runtime::service_activation::render_service_activation_context(&packages)
-}
-
-fn estimate_runtime_system_instruction_tokens(instruction: &str) -> usize {
-    crate::tape::estimate_text_tokens(instruction).saturating_add(1)
-}
-
-fn estimate_request_prompt_overhead_tokens(
-    turn_recall_bundle: Option<&str>,
-    pending_guardrail_instruction: Option<&str>,
-    directory_instruction: Option<&str>,
-    service_activation_instruction: Option<&str>,
-) -> usize {
-    turn_recall_bundle
-        .into_iter()
-        .chain(pending_guardrail_instruction)
-        .chain(directory_instruction)
-        .chain(service_activation_instruction)
-        .map(estimate_runtime_system_instruction_tokens)
-        .sum()
-}
-
-fn estimate_pending_turn_prompt_tokens(
-    pending_user_input: Option<&[crate::tape::ContentPart]>,
-    turn_recall_bundle: Option<&str>,
-    directory_instruction: Option<&str>,
-    service_activation_instruction: Option<&str>,
-) -> usize {
-    pending_user_input
-        .map(crate::tape::estimate_user_message_tokens)
-        .unwrap_or(0)
-        .saturating_add(estimate_request_prompt_overhead_tokens(
-            turn_recall_bundle,
-            None,
-            directory_instruction,
-            service_activation_instruction,
-        ))
 }
 
 async fn turn_tool_definitions(
@@ -252,14 +217,89 @@ where
     let initial_service_instruction =
         service_activation_instruction(state.environment.service_activation());
 
+    // Assemble the upcoming system prompt and tool definitions before pre-turn
+    // compaction so anchor reuse validates the exact upcoming prompt identity
+    // (e.g. when consecutive turns activate different skills or tools).
+    let resumed_active_skills = matches!(turn_kind, TurnRunKind::ResumeTurn)
+        .then(|| state.machine.active_skills().to_vec())
+        .filter(|active_skills| !active_skills.is_empty());
+    let live_async_workstreams = state.environment.async_workstreams().list();
+    let live_project_context = (!state.runtime_config.ephemeral_context)
+        .then_some(state.runtime_config.project_startup_context.as_ref())
+        .flatten();
+    let refreshed_ledger = super::super::project_startup::render_live_project_and_async_context(
+        live_project_context,
+        &live_async_workstreams,
+    );
+    state
+        .prompt_cache
+        .set_project_ledger_section(refreshed_ledger);
+    let prompt_build = build_domain_prompt_with_skills(
+        &mut state.prompt_cache,
+        user_input_for_skills.as_deref(),
+        resumed_active_skills.as_deref(),
+    );
+    let base_system_prompt = prompt_build.system_prompt;
+
+    let include_runtime_delegated_tool = state.prompt_cache.supports_delegated_skill_invocation();
+    let include_subagent_tool =
+        include_runtime_delegated_tool && state.runtime_config.ad_hoc_subagent_spawn_enabled;
+    let include_service_activation = state.environment.service_activation().is_some();
+    let (tool_packages, tools) = turn_tool_definitions(
+        include_runtime_delegated_tool,
+        include_subagent_tool,
+        include_service_activation,
+        &tool_execution,
+    )
+    .await?;
+    let tool_names = tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<Vec<_>>();
+    let initial_provider_capabilities = generation.capabilities();
+    let captured = state
+        .environment
+        .active_binding
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let effective_provider = captured
+        .as_ref()
+        .map(|(_, callable)| callable.identity.provider.as_str())
+        .unwrap_or_else(|| state.core_config.llm_provider.as_str());
+    let model = captured
+        .as_ref()
+        .map(|(_, callable)| callable.identity.model.clone())
+        .unwrap_or_else(|| state.core_config.effective_model().to_string());
+    let system_prompt = crate::prompts::format_system_prompt_for_model(
+        &base_system_prompt,
+        effective_provider,
+        &model,
+    );
+    let active_response_schema = state
+        .machine
+        .active_turn_response_schema()
+        .cloned()
+        .or_else(|| state.runtime_config.response_schema.clone());
+
     if !should_skip_auto_compaction_for_responses_continuation(state) {
+        let additional_prompt_tokens = estimate_pending_turn_prompt_tokens(
+            user_input_for_skills.as_deref(),
+            turn_recall_bundle.as_deref(),
+            initial_directory_instruction.as_deref(),
+            initial_service_instruction.as_deref(),
+        );
+        let calibrated_prompt_tokens = state.machine.calibrated_prompt_tokens(
+            Some(effective_provider),
+            Some(&model),
+            Some(&system_prompt),
+            Some(&tools),
+            Some(active_response_schema.as_ref()),
+            additional_prompt_tokens,
+        );
         let compaction_request = CompactionRequest::automatic_pre_turn()
-            .with_additional_prompt_tokens(estimate_pending_turn_prompt_tokens(
-                user_input_for_skills.as_deref(),
-                turn_recall_bundle.as_deref(),
-                initial_directory_instruction.as_deref(),
-                initial_service_instruction.as_deref(),
-            ));
+            .with_additional_prompt_tokens(additional_prompt_tokens)
+            .with_calibrated_prompt_tokens(calibrated_prompt_tokens);
         let compaction = Box::pin(maybe_compact_context_with_turn_timeout(
             state,
             emit,
@@ -302,27 +342,6 @@ where
         state.machine.add_user_message_parts(user_input);
     }
 
-    // Resume turns keep the same active skill envelopes for the logical turn.
-    // Current user input can still add new skills via prompt assembly merge logic.
-    let resumed_active_skills = matches!(turn_kind, TurnRunKind::ResumeTurn)
-        .then(|| state.machine.active_skills().to_vec())
-        .filter(|active_skills| !active_skills.is_empty());
-    let live_async_workstreams = state.environment.async_workstreams().list();
-    let live_project_context = (!state.runtime_config.ephemeral_context)
-        .then_some(state.runtime_config.project_startup_context.as_ref())
-        .flatten();
-    let refreshed_ledger = super::super::project_startup::render_live_project_and_async_context(
-        live_project_context,
-        &live_async_workstreams,
-    );
-    state
-        .prompt_cache
-        .set_project_ledger_section(refreshed_ledger);
-    let prompt_build = build_domain_prompt_with_skills(
-        &mut state.prompt_cache,
-        user_input_for_skills.as_deref(),
-        resumed_active_skills.as_deref(),
-    );
     state.publish_ensured_skills().await?;
     debug!(
         elapsed_ms = prompt_build.elapsed_ms,
@@ -342,30 +361,6 @@ where
         .map(|skill| skill.metadata.id.clone())
         .collect::<Vec<_>>();
     let _domain_prompt = prompt_build.domain_prompt;
-    let base_system_prompt = prompt_build.system_prompt;
-
-    let include_runtime_delegated_tool = state.prompt_cache.supports_delegated_skill_invocation();
-    let include_subagent_tool =
-        include_runtime_delegated_tool && state.runtime_config.ad_hoc_subagent_spawn_enabled;
-    let include_service_activation = state.environment.service_activation().is_some();
-    let (tool_packages, tools) = turn_tool_definitions(
-        include_runtime_delegated_tool,
-        include_subagent_tool,
-        include_service_activation,
-        &tool_execution,
-    )
-    .await?;
-    let tool_names = tools
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect::<Vec<_>>();
-    let initial_provider_capabilities = generation.capabilities();
-    let captured = state
-        .environment
-        .active_binding
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
     let turn_request_controls = if let Some((binding, callable)) = &captured {
         let turn_intent = state.machine.active_turn_request_control_intent();
         if turn_intent.reasoning_effort.is_some() {
@@ -386,19 +381,6 @@ where
             state.machine.active_turn_request_control_intent(),
         )?
     };
-    let effective_provider = captured
-        .as_ref()
-        .map(|(_, callable)| callable.identity.provider.as_str())
-        .unwrap_or_else(|| state.core_config.llm_provider.as_str());
-    let model = captured
-        .as_ref()
-        .map(|(_, callable)| callable.identity.model.clone())
-        .unwrap_or_else(|| state.core_config.effective_model().to_string());
-    let system_prompt = crate::prompts::format_system_prompt_for_model(
-        &base_system_prompt,
-        effective_provider,
-        &model,
-    );
     let memory_enabled = state.core_config.memory.enabled;
     let context_items = state.machine.context_items().to_vec();
     let context_delta = state.machine.last_context_delta().clone();
@@ -451,16 +433,22 @@ where
         let directory_instruction = process_directory_instruction(&tool_execution);
         let service_instruction =
             service_activation_instruction(state.environment.service_activation());
+        let tape_len_before_request = state.machine.tape_len();
         let prompt_view = state.machine.prompt_view();
-        let estimated_prompt_tokens =
-            prompt_view
-                .estimated_tokens
-                .saturating_add(estimate_request_prompt_overhead_tokens(
-                    turn_recall_bundle.as_deref(),
-                    pending_guardrail_instruction.as_deref(),
-                    directory_instruction.as_deref(),
-                    service_instruction.as_deref(),
-                ));
+        let request_overhead_tokens = estimate_request_prompt_overhead_tokens(
+            turn_recall_bundle.as_deref(),
+            pending_guardrail_instruction.as_deref(),
+            directory_instruction.as_deref(),
+            service_instruction.as_deref(),
+        );
+        let estimated_prompt_tokens = state.machine.calibrated_prompt_tokens(
+            Some(effective_provider),
+            Some(&model),
+            Some(&system_prompt),
+            Some(&tools),
+            Some(active_response_schema.as_ref()),
+            request_overhead_tokens,
+        );
         let context_revision = prompt_view.reference_context.revision;
         let messages = prompt_view.messages;
         let mut llm_messages = crate::llm::project_messages(&messages, true);
@@ -490,11 +478,6 @@ where
             })
             .collect();
 
-        let active_response_schema = state
-            .machine
-            .active_turn_response_schema()
-            .cloned()
-            .or_else(|| state.runtime_config.response_schema.clone());
         let mut request = build_generation_request(
             Some(system_prompt.clone()),
             llm_messages,
@@ -613,6 +596,18 @@ where
             u64::from(state.runtime_config.context_window_tokens),
         ));
         if let Some(usage) = response.usage {
+            if let Ok(prompt_tokens) = usize::try_from(usage.prompt_tokens) {
+                state.machine.record_prompt_budget_anchor(
+                    effective_provider,
+                    &model,
+                    &system_prompt,
+                    &tools,
+                    active_response_schema.as_ref(),
+                    tape_len_before_request,
+                    prompt_tokens,
+                    request_overhead_tokens,
+                );
+            }
             info!(
                 prompt_tokens = usage.prompt_tokens,
                 completion_tokens = usage.completion_tokens,

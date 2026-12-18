@@ -521,6 +521,15 @@ impl Tape {
             + self.messages_token_estimate
     }
 
+    /// Estimate tokens for tape messages starting at `start_idx` (used for incremental
+    /// budget calibration after a provider-reported prompt token anchor).
+    pub fn estimate_messages_tokens_from(&self, start_idx: usize) -> usize {
+        self.messages
+            .get(start_idx..)
+            .map(|slice| slice.iter().map(estimate_message_tokens).sum())
+            .unwrap_or(0)
+    }
+
     pub fn push(&mut self, message: Message) {
         self.messages_token_estimate += estimate_message_tokens(&message);
         self.messages.push(message);
@@ -898,9 +907,16 @@ pub(crate) fn estimate_user_message_tokens(parts: &[ContentPart]) -> usize {
         + 6
 }
 
+/// Lightweight token estimate for prompt budgeting and compaction heuristics.
+/// ASCII averages ~4 chars/token; non-ASCII (e.g. CJK) averages ~1–1.25 tokens/char
+/// under modern BPE tokenizers, so we weight non-ASCII characters at 5 quarter-tokens
+/// (1.25 tokens/char) while keeping pure-ASCII estimates identical to `chars.div_ceil(4)`.
 pub(crate) fn estimate_text_tokens(text: &str) -> usize {
-    let chars = text.chars().count();
-    chars.div_ceil(4)
+    let mut quarter_tokens: usize = 0;
+    for ch in text.chars() {
+        quarter_tokens = quarter_tokens.saturating_add(if ch.is_ascii() { 1 } else { 5 });
+    }
+    quarter_tokens.div_ceil(4)
 }
 
 pub fn format_context_item(item: &ContextItem) -> String {
