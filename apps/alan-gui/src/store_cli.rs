@@ -474,10 +474,29 @@ impl Store {
         store.cli_busy.set(true);
         Owner::detached().run(move || {
             drop(spawn(async move {
-                let res = blocking(move || show_memory_sync(Some(&domain), &target)).await;
+                let res = blocking(move || {
+                    let report = show_memory_sync(Some(&domain), &target)?;
+                    let revisions = list_memory_sync(Some(&report.domain), None)
+                        .ok()
+                        .and_then(|list| {
+                            list.entries
+                                .into_iter()
+                                .find(|e| {
+                                    e.domain == report.domain
+                                        && e.relative_path == report.relative_path
+                                })
+                                .map(|e| e.revisions)
+                        })
+                        .unwrap_or(0);
+                    Ok::<_, anyhow::Error>((report, revisions))
+                })
+                .await;
                 store.cli_busy.set(false);
                 match res {
-                    Ok(Ok(report)) => store.memory_show.set(Some(report)),
+                    Ok(Ok((report, revisions))) => {
+                        store.memory_show_revisions.set(revisions);
+                        store.memory_show.set(Some(report));
+                    }
                     Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
                     Err(err) => store.toast.set(Some((format!("{err}"), false))),
                 }
@@ -505,6 +524,12 @@ impl Store {
     }
 
     pub fn refresh_memory_brief(&self, domain: String) {
+        if self
+            .memory_briefs_presented
+            .with(|set| set.contains(&domain))
+        {
+            return;
+        }
         let store = *self;
         Owner::detached().run(move || {
             drop(spawn(async move {
@@ -512,6 +537,12 @@ impl Store {
                 if let Ok(Ok(report)) =
                     blocking(move || fetch_memory_brief_sync(&query_domain)).await
                 {
+                    if store
+                        .memory_briefs_presented
+                        .with(|set| set.contains(&domain))
+                    {
+                        return;
+                    }
                     store.memory_briefs.update(|map| {
                         if report.due && report.brief.is_some() {
                             map.insert(domain, report);
@@ -524,10 +555,32 @@ impl Store {
         });
     }
 
+    /// Persist once-per-local-day presentation when a Morning Brief card actually becomes visible,
+    /// while retaining the displayed payload locally until the user dismisses it or submits a task.
+    pub fn mark_memory_brief_presented(&self, domain: String) {
+        let newly_presented = self
+            .memory_briefs_presented
+            .with(|set| set.insert(domain.clone()));
+        if !newly_presented {
+            return;
+        }
+        Owner::detached().run(move || {
+            drop(spawn(async move {
+                let _ = blocking(move || dismiss_memory_brief_sync(&domain)).await;
+            }));
+        });
+    }
+
     pub fn dismiss_memory_brief(&self, domain: String) {
         self.memory_briefs.update(|map| {
             map.remove(&domain);
         });
+        let newly_acknowledged = self
+            .memory_briefs_presented
+            .with(|set| set.insert(domain.clone()));
+        if !newly_acknowledged {
+            return;
+        }
         Owner::detached().run(move || {
             drop(spawn(async move {
                 let _ = blocking(move || dismiss_memory_brief_sync(&domain)).await;
@@ -570,6 +623,7 @@ impl Store {
         self.memory_domain.set(domain.clone());
         self.memory_query.set(String::new());
         self.memory_show.set(None);
+        self.memory_show_revisions.set(0);
         self.settings_tab.set(SettingsTab::Memory);
         self.settings_open.set(true);
         self.refresh_memory(domain, String::new());

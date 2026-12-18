@@ -147,15 +147,7 @@ pub fn render(store: Store) -> View {
                     .map(|m| extract_wiki_slugs(&m.content))
                     .unwrap_or_default()
             });
-            let can_revert = move || {
-                store.memory_show.get().is_some_and(|shown| {
-                    store.memory_list.get().entries.iter().any(|e| {
-                        e.domain == shown.domain
-                            && e.relative_path == shown.relative_path
-                            && e.revisions > 0
-                    })
-                })
-            };
+            let can_revert = move || store.memory_show_revisions.get() > 0;
             column()
                 .gap(px(10.0))
                 .child(divider_h())
@@ -270,6 +262,7 @@ where
     view().child(when(
         move || store.due_memory_brief(&domain()).is_some(),
         move || {
+            store.mark_memory_brief_presented(domain());
             let report = computed(move || store.due_memory_brief(&domain()));
             let highlights = computed(move || {
                 report

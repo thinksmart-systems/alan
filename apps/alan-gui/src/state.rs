@@ -381,8 +381,12 @@ pub struct Store {
     pub routing: Signal<Option<RoutingOverview>>,
     pub memory_list: Signal<MemoryListReport>,
     pub memory_show: Signal<Option<MemoryShowReport>>,
+    /// Revision count for the currently inspected memory file (independent of search mode).
+    pub memory_show_revisions: Signal<usize>,
     /// Lazily fetched once-per-day Morning Brief payloads keyed by Memory Domain label.
     pub memory_briefs: Signal<HashMap<String, crate::store_cli::MemoryBriefReport>>,
+    /// Domains whose Morning Brief card has already been rendered and acknowledged this launch.
+    pub(crate) memory_briefs_presented: Stored<HashSet<String>>,
     pub cli_busy: Signal<bool>,
     pub default_mode: Signal<LaunchMode>,
     pub default_posture: Signal<Posture>,
@@ -469,7 +473,9 @@ impl Store {
             routing: signal(None),
             memory_list: signal(MemoryListReport::default()),
             memory_show: signal(None),
+            memory_show_revisions: signal(0),
             memory_briefs: signal(HashMap::new()),
+            memory_briefs_presented: stored(HashSet::new()),
             cli_busy: signal(false),
             default_mode: signal(LaunchMode::default()),
             default_posture: signal(Posture::Governed),

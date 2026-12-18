@@ -365,7 +365,11 @@ pub(super) fn render(store: Store, id: Id) -> View {
     };
     let brief_domain = move || match env() {
         Environment::Project(k) => format!("project:{k}"),
-        _ => "default".to_string(),
+        Environment::Boot(k) => store
+            .matched_project_for_instance(&k)
+            .map(|p| format!("project:{}", p.project_key))
+            .unwrap_or_else(|| "default".to_string()),
+        Environment::Home => "default".to_string(),
     };
     let profile = move || store.default_profile();
     let connect = move || !draft().trim_start().starts_with('!') && profile().is_none();
