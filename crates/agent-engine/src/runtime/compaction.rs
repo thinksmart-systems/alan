@@ -4,9 +4,9 @@ mod runtime_inputs;
 
 use alan_agent_protocol::{
     AppliedCompactionOutcome, CompactionAttemptSnapshot, CompactionMode, CompactionOutcome,
-    CompactionPressureLevel, CompactionReason, CompactionRequestMetadata, CompactionResult,
-    CompactionSkipReason, CompactionTrigger, Event, FailedCompactionOutcome,
-    MemoryFlushAttemptSnapshot, MemoryFlushResult, SkippedCompactionOutcome,
+    CompactionPressureLevel, CompactionResult, CompactionSkipReason, Event,
+    FailedCompactionOutcome, MemoryFlushAttemptSnapshot, MemoryFlushResult,
+    SkippedCompactionOutcome,
 };
 use anyhow::Result;
 use tokio_util::sync::CancellationToken;
@@ -27,103 +27,22 @@ pub(crate) use self::context::{
     COMPACTION_TOOL_OUTPUT_CHAR_LIMIT, DEGRADED_COMPACTION_PRIOR_SUMMARY_CHARS,
     DEGRADED_COMPACTION_SUMMARY_MAX_CHARS, sanitize_tool_text_for_compaction,
 };
-use self::context::{CompactionErrorClass, classify_compaction_error, split_interaction_boundary};
+use self::context::{
+    CompactionErrorClass, CompactionUsageSummary, classify_compaction_error,
+    split_interaction_boundary,
+};
 pub(crate) use self::context::{
     build_degraded_compaction_summary, build_tool_free_llm_messages,
     sanitize_messages_for_compaction,
 };
 use self::pressure::{CompactionPressure, evaluate_compaction_pressure};
-pub(crate) use self::runtime_inputs::{CompactionMemory, CompactionRuntime, CompactionSettings};
+pub(crate) use self::runtime_inputs::{
+    CompactionMemory, CompactionRequest, CompactionRuntime, CompactionSettings,
+};
 
 const COMPACTION_MAX_TOKENS: i32 = 8_192;
 const COMPACTION_TRAILING_DIRECTIVE: &str =
     "Summarize the conversation above into a concise checkpoint handoff.";
-
-#[derive(Debug, Clone)]
-pub(crate) struct CompactionRequest {
-    mode: CompactionMode,
-    trigger: CompactionTrigger,
-    reason: CompactionReason,
-    focus: Option<String>,
-    additional_prompt_tokens: usize,
-}
-
-impl CompactionRequest {
-    pub(crate) fn manual(focus: Option<String>) -> Self {
-        Self {
-            mode: CompactionMode::Manual,
-            trigger: CompactionTrigger::Manual,
-            reason: CompactionReason::ExplicitRequest,
-            focus: normalize_compaction_focus(focus),
-            additional_prompt_tokens: 0,
-        }
-    }
-
-    pub(crate) fn automatic_pre_turn() -> Self {
-        Self {
-            mode: CompactionMode::AutoPreTurn,
-            trigger: CompactionTrigger::Auto,
-            reason: CompactionReason::WindowPressure,
-            focus: None,
-            additional_prompt_tokens: 0,
-        }
-    }
-
-    pub(crate) fn automatic_mid_turn() -> Self {
-        Self {
-            mode: CompactionMode::AutoMidTurn,
-            trigger: CompactionTrigger::Auto,
-            reason: CompactionReason::ContinuationPressure,
-            focus: None,
-            additional_prompt_tokens: 0,
-        }
-    }
-
-    pub(crate) fn with_additional_prompt_tokens(mut self, additional_prompt_tokens: usize) -> Self {
-        self.additional_prompt_tokens = additional_prompt_tokens;
-        self
-    }
-
-    pub(crate) fn mode(&self) -> CompactionMode {
-        self.mode
-    }
-
-    pub(crate) fn trigger(&self) -> CompactionTrigger {
-        self.trigger
-    }
-
-    pub(crate) fn reason(&self) -> CompactionReason {
-        self.reason
-    }
-
-    pub(crate) fn focus(&self) -> Option<&str> {
-        self.focus.as_deref()
-    }
-
-    pub(crate) fn additional_prompt_tokens(&self) -> usize {
-        self.additional_prompt_tokens
-    }
-
-    pub(crate) fn metadata(&self) -> CompactionRequestMetadata {
-        CompactionRequestMetadata {
-            mode: self.mode,
-            trigger: self.trigger,
-            reason: self.reason,
-            focus: self.focus.clone(),
-        }
-    }
-}
-
-fn normalize_compaction_focus(focus: Option<String>) -> Option<String> {
-    focus.and_then(|focus| {
-        let trimmed = focus.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    })
-}
 
 fn compaction_warning_message(
     result: CompactionResult,
@@ -166,6 +85,7 @@ enum CompactionGenerationOutcome {
     Summary {
         summary: String,
         retry_count: usize,
+        usage: CompactionUsageSummary,
     },
     Cancelled,
     Failed {
@@ -192,6 +112,7 @@ fn generate_compaction_summary_transactional<'a>(
         );
         let (mut empty_retries, mut transient_retries, mut total_retries) =
             (0usize, 0usize, 0usize);
+        let mut usage = CompactionUsageSummary::default();
 
         loop {
             let req = build_generation_request(
@@ -206,11 +127,13 @@ fn generate_compaction_summary_transactional<'a>(
                 .await
             {
                 Ok(resp) => {
+                    usage.observe(resp.usage.as_ref());
                     let text = resp.content.trim().to_string();
                     if !text.is_empty() {
                         return Ok(CompactionGenerationOutcome::Summary {
                             summary: text,
                             retry_count: total_retries,
+                            usage,
                         });
                     }
                     (anyhow::anyhow!("compaction summary was empty"), true)
@@ -251,7 +174,7 @@ fn generate_compaction_summary_transactional<'a>(
                 {
                     let (first_half, second_half) = sanitized.split_at(split_at);
                     warn!(error = %step_error, depth, first_len = first_half.len(), second_len = second_half.len(), "Compaction input exceeded context window; rolling chunked summarization");
-                    let (first_summary, first_retries) =
+                    let (first_summary, first_retries, first_usage) =
                         match generate_compaction_summary_transactional(
                             generation,
                             preamble.clone(),
@@ -265,9 +188,11 @@ fn generate_compaction_summary_transactional<'a>(
                             CompactionGenerationOutcome::Summary {
                                 summary,
                                 retry_count,
-                            } => (summary, retry_count),
+                                usage: chunk_usage,
+                            } => (summary, retry_count, chunk_usage),
                             other => return Ok(other),
                         };
+                    usage.merge(first_usage);
                     let mut second_preamble = vec![crate::llm::Message::context(format!(
                         "[Rolling compaction intermediate summary]\n{first_summary}"
                     ))];
@@ -290,10 +215,15 @@ fn generate_compaction_summary_transactional<'a>(
                             CompactionGenerationOutcome::Summary {
                                 summary,
                                 retry_count,
-                            } => CompactionGenerationOutcome::Summary {
-                                summary,
-                                retry_count: total_retries + 1 + first_retries + retry_count,
-                            },
+                                usage: second_usage,
+                            } => {
+                                usage.merge(second_usage);
+                                CompactionGenerationOutcome::Summary {
+                                    summary,
+                                    retry_count: total_retries + 1 + first_retries + retry_count,
+                                    usage,
+                                }
+                            }
                             CompactionGenerationOutcome::Failed {
                                 retry_count,
                                 error_message,
@@ -736,10 +666,15 @@ where
 {
     let keep_last = runtime.settings.keep_last;
     let message_count = runtime.machine.tape_len();
-    let estimated_prompt_tokens = runtime
-        .machine
-        .estimated_prompt_tokens()
-        .saturating_add(request.additional_prompt_tokens());
+    let estimated_prompt_tokens = request.calibrated_prompt_tokens().unwrap_or_else(|| {
+        runtime.machine.calibrated_prompt_tokens(
+            None,
+            None,
+            None,
+            None,
+            request.additional_prompt_tokens(),
+        )
+    });
     let pressure = evaluate_compaction_pressure(
         &runtime.settings,
         request,
@@ -835,7 +770,7 @@ where
         )));
     }
 
-    let (summary, retry_count) = match generate_compaction_summary_transactional(
+    let (summary, retry_count, compaction_usage) = match generate_compaction_summary_transactional(
         &mut runtime.generation,
         preamble,
         request.focus(),
@@ -848,7 +783,8 @@ where
         CompactionGenerationOutcome::Summary {
             summary,
             retry_count,
-        } => (summary, retry_count),
+            usage,
+        } => (summary, retry_count, usage),
         CompactionGenerationOutcome::Cancelled => {
             return Ok(skipped_outcome(
                 request,
@@ -894,6 +830,18 @@ where
     let output_messages = runtime.machine.tape_len();
     let timestamp = chrono::Utc::now().to_rfc3339();
     let duration_ms = duration_ms_since(started_at);
+    info!(
+        duration_ms,
+        input_prompt_tokens,
+        output_prompt_tokens,
+        retry_count,
+        compaction_usage_calls = compaction_usage.observed_calls,
+        compaction_prompt_tokens = compaction_usage.prompt_tokens,
+        compaction_cached_prompt_tokens = compaction_usage.cached_prompt_tokens,
+        compaction_uncached_prompt_tokens = compaction_usage.uncached_prompt_tokens(),
+        compaction_completion_tokens = compaction_usage.completion_tokens,
+        "Compaction completed"
+    );
     runtime.machine.reset_compaction_failure_streak();
     let attempt = build_compaction_attempt_snapshot(
         attempt_id.clone(),

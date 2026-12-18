@@ -7,7 +7,90 @@ use super::AgentMachine;
 use crate::rollout::{ContextItemRecord, ReferenceContextSnapshotRecord};
 use crate::tape::{ContextItem, ContextItemsDelta};
 
+/// Provider-reported prompt token anchor for incremental budget calibration.
+///
+/// Reused only while the provider, model, system prompt, tools, compaction count,
+/// reference-context revision, and tape prefix all match; any change invalidates
+/// the anchor and falls back to local CJK-aware estimation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PromptBudgetAnchor {
+    provider: String,
+    model: String,
+    system_prompt_hash: String,
+    tools_hash: String,
+    compaction_count: usize,
+    context_revision: u64,
+    tape_len: usize,
+    reported_prompt_tokens: usize,
+    request_overhead_tokens: usize,
+}
+
 impl AgentMachine {
+    /// Record a provider-reported `usage.prompt_tokens` anchor for incremental
+    /// prompt budgeting on subsequent turns and mid-turn tool loops.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "anchor captures the exact prompt prefix identity and provider usage"
+    )]
+    pub(crate) fn record_prompt_budget_anchor(
+        &mut self,
+        provider: &str,
+        model: &str,
+        system_prompt: &str,
+        tools: &[crate::llm::ToolDefinition],
+        tape_len: usize,
+        reported_prompt_tokens: usize,
+        request_overhead_tokens: usize,
+    ) {
+        if reported_prompt_tokens == 0 {
+            return;
+        }
+        self.prompt_budget_anchor = Some(PromptBudgetAnchor {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            system_prompt_hash: fingerprint_text(system_prompt),
+            tools_hash: fingerprint_tool_definitions(tools),
+            compaction_count: self.tape.compaction_count(),
+            context_revision: self.tape.context_revision(),
+            tape_len,
+            reported_prompt_tokens,
+            request_overhead_tokens,
+        });
+    }
+
+    /// Estimate current prompt tokens, calibrated against the latest provider-reported
+    /// `usage.prompt_tokens` when provider/model/prefix/context still match.
+    pub(crate) fn calibrated_prompt_tokens(
+        &self,
+        provider: Option<&str>,
+        model: Option<&str>,
+        system_prompt: Option<&str>,
+        tools: Option<&[crate::llm::ToolDefinition]>,
+        additional_prompt_tokens: usize,
+    ) -> usize {
+        if let Some(anchor) = &self.prompt_budget_anchor
+            && anchor.compaction_count == self.tape.compaction_count()
+            && anchor.context_revision == self.tape.context_revision()
+            && self.tape.len() >= anchor.tape_len
+            && provider.is_none_or(|p| anchor.provider == p)
+            && model.is_none_or(|m| anchor.model == m)
+            && system_prompt.is_none_or(|sp| anchor.system_prompt_hash == fingerprint_text(sp))
+            && tools.is_none_or(|t| anchor.tools_hash == fingerprint_tool_definitions(t))
+        {
+            let base = anchor
+                .reported_prompt_tokens
+                .saturating_sub(anchor.request_overhead_tokens);
+            let delta = self.tape.estimate_messages_tokens_from(anchor.tape_len);
+            return base
+                .saturating_add(delta)
+                .saturating_add(additional_prompt_tokens);
+        }
+
+        self.tape
+            .estimated_prompt_tokens()
+            .saturating_add(additional_prompt_tokens)
+    }
+
     /// Record turn context snapshot to persistence (enqueue only; background writer performs IO)
     #[allow(
         clippy::too_many_arguments,
@@ -170,4 +253,138 @@ fn fingerprint_turn_context_observation(
     }
 
     format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+fn fingerprint_text(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+fn fingerprint_tool_definitions(tools: &[crate::llm::ToolDefinition]) -> String {
+    let mut hasher = Sha256::new();
+    for tool in tools {
+        hasher.update(tool.name.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(tool.description.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(tool.parameters.to_string().as_bytes());
+        hasher.update(b"\n---\n");
+    }
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::ToolDefinition;
+    use crate::tape::Message;
+    use serde_json::json;
+
+    #[test]
+    fn calibrated_prompt_tokens_uses_provider_anchor_plus_incremental_delta() {
+        let mut machine = AgentMachine::new();
+        machine.push_tape_message(Message::user("Turn 1 question"));
+        machine.push_tape_message(Message::assistant("Turn 1 answer"));
+        let tools =
+            vec![ToolDefinition::new("read_file", "Read a file").with_parameters(json!({}))];
+        let prefix_len = machine.tape_len();
+
+        // Provider reports 10,500 prompt tokens (including system prompt, tools, and 500 overhead).
+        machine.record_prompt_budget_anchor(
+            "openai",
+            "gpt-5",
+            "You are Alan.",
+            &tools,
+            prefix_len,
+            10_500,
+            500,
+        );
+
+        // Append a new message and estimate with a fresh 200-token per-request overhead.
+        machine.push_tape_message(Message::user("Turn 2 中文追问"));
+        let expected_delta = machine.tape.estimate_messages_tokens_from(prefix_len);
+        assert!(expected_delta > 0);
+
+        let calibrated = machine.calibrated_prompt_tokens(
+            Some("openai"),
+            Some("gpt-5"),
+            Some("You are Alan."),
+            Some(&tools),
+            200,
+        );
+        assert_eq!(calibrated, 10_000 + expected_delta + 200);
+    }
+
+    #[test]
+    fn calibrated_prompt_tokens_invalidates_on_config_or_compaction_change() {
+        let mut machine = AgentMachine::new();
+        machine.push_tape_message(Message::user("Turn 1"));
+        let tools =
+            vec![ToolDefinition::new("read_file", "Read a file").with_parameters(json!({}))];
+        let different_tools =
+            vec![ToolDefinition::new("write_file", "Write a file").with_parameters(json!({}))];
+
+        machine.record_prompt_budget_anchor(
+            "openai",
+            "gpt-5",
+            "System A",
+            &tools,
+            machine.tape_len(),
+            20_000,
+            0,
+        );
+
+        let local_fallback = machine.estimated_prompt_tokens() + 50;
+        assert!(local_fallback < 20_000);
+
+        // Mismatched provider, model, system prompt, or tools fall back to local estimate.
+        assert_eq!(
+            machine.calibrated_prompt_tokens(Some("anthropic"), Some("gpt-5"), None, None, 50),
+            local_fallback
+        );
+        assert_eq!(
+            machine.calibrated_prompt_tokens(Some("openai"), Some("gpt-5-mini"), None, None, 50),
+            local_fallback
+        );
+        assert_eq!(
+            machine.calibrated_prompt_tokens(
+                Some("openai"),
+                Some("gpt-5"),
+                Some("System B"),
+                Some(&tools),
+                50
+            ),
+            local_fallback
+        );
+        assert_eq!(
+            machine.calibrated_prompt_tokens(
+                Some("openai"),
+                Some("gpt-5"),
+                Some("System A"),
+                Some(&different_tools),
+                50
+            ),
+            local_fallback
+        );
+
+        // Compaction clears the anchor so stale pre-compaction usage is never reused.
+        machine.compact_tape("Summary".to_string(), 1);
+        let post_compaction_fallback = machine.estimated_prompt_tokens() + 50;
+        assert_eq!(
+            machine.calibrated_prompt_tokens(Some("openai"), Some("gpt-5"), None, None, 50),
+            post_compaction_fallback
+        );
+    }
+
+    #[test]
+    fn record_prompt_budget_anchor_ignores_zero_usage() {
+        let mut machine = AgentMachine::new();
+        machine.push_tape_message(Message::user("Hello"));
+        machine.record_prompt_budget_anchor("openai", "gpt-5", "sys", &[], 1, 0, 0);
+        assert_eq!(
+            machine.calibrated_prompt_tokens(Some("openai"), Some("gpt-5"), None, None, 10),
+            machine.estimated_prompt_tokens() + 10
+        );
+    }
 }

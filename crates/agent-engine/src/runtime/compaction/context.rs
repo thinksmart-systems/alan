@@ -510,6 +510,52 @@ fn truncate_text_with_suffix(text: &str, max_chars: usize, suffix: &str) -> Stri
     truncated
 }
 
+/// Accumulated provider token usage across one compaction attempt (including any
+/// retries or rolling chunked summarization calls) for cache-hit telemetry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CompactionUsageSummary {
+    pub(super) prompt_tokens: u64,
+    pub(super) cached_prompt_tokens: u64,
+    pub(super) completion_tokens: u64,
+    pub(super) observed_calls: usize,
+}
+
+impl CompactionUsageSummary {
+    pub(super) fn observe(&mut self, usage: Option<&crate::llm::TokenUsage>) {
+        let Some(usage) = usage else {
+            return;
+        };
+        self.observed_calls += 1;
+        self.prompt_tokens = self
+            .prompt_tokens
+            .saturating_add(u64::try_from(usage.prompt_tokens).unwrap_or(0));
+        self.cached_prompt_tokens = self.cached_prompt_tokens.saturating_add(
+            usage
+                .cached_prompt_tokens
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0),
+        );
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(u64::try_from(usage.completion_tokens).unwrap_or(0));
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.cached_prompt_tokens = self
+            .cached_prompt_tokens
+            .saturating_add(other.cached_prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
+        self.observed_calls = self.observed_calls.saturating_add(other.observed_calls);
+    }
+
+    pub(super) fn uncached_prompt_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_sub(self.cached_prompt_tokens)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,5 +669,33 @@ mod tests {
             "Investigate why compaction fails on long tool chains and preserve this question."
         ));
         assert!(summary.chars().count() <= DEGRADED_COMPACTION_SUMMARY_MAX_CHARS);
+    }
+
+    #[test]
+    fn compaction_usage_summary_accumulates_and_computes_uncached_tokens() {
+        let mut summary = CompactionUsageSummary::default();
+        summary.observe(None);
+        summary.observe(Some(&crate::llm::TokenUsage {
+            prompt_tokens: 1_000,
+            cached_prompt_tokens: Some(750),
+            completion_tokens: 120,
+            total_tokens: 1_120,
+            ..Default::default()
+        }));
+        let mut second = CompactionUsageSummary::default();
+        second.observe(Some(&crate::llm::TokenUsage {
+            prompt_tokens: 600,
+            cached_prompt_tokens: None,
+            completion_tokens: 80,
+            total_tokens: 680,
+            ..Default::default()
+        }));
+        summary.merge(second);
+
+        assert_eq!(summary.observed_calls, 2);
+        assert_eq!(summary.prompt_tokens, 1_600);
+        assert_eq!(summary.cached_prompt_tokens, 750);
+        assert_eq!(summary.uncached_prompt_tokens(), 850);
+        assert_eq!(summary.completion_tokens, 200);
     }
 }

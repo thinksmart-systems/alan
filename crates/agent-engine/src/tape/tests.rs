@@ -482,3 +482,42 @@ fn test_estimated_prompt_tokens_includes_summary_and_context_items() {
         "summary content should contribute to token estimate"
     );
 }
+
+#[test]
+fn test_estimate_text_tokens_weights_cjk_without_changing_ascii() {
+    let ascii = "fn main() { println!(\"hello world\"); }";
+    assert_eq!(
+        estimate_text_tokens(ascii),
+        ascii.chars().count().div_ceil(4)
+    );
+
+    let cjk = "这是一段用于测试中文上下文压缩预算估算的示例文本";
+    let cjk_chars = cjk.chars().count();
+    assert_eq!(estimate_text_tokens(cjk), (cjk_chars * 5).div_ceil(4));
+    assert!(
+        estimate_text_tokens(cjk) >= cjk_chars,
+        "CJK text must not be severely underestimated at 4 chars/token"
+    );
+
+    let mixed = "请检查 crates/agent-engine/src/tape.rs 的预算逻辑";
+    assert!(estimate_text_tokens(mixed) > mixed.chars().count().div_ceil(4));
+}
+
+#[test]
+fn test_estimate_messages_tokens_from_returns_incremental_delta() {
+    let mut tape = Tape::new();
+    tape.push(msg(MessageRole::User, "first turn prompt"));
+    tape.push(msg(MessageRole::Assistant, "first turn reply"));
+    let prefix_len = tape.len();
+    let before = tape.estimated_prompt_tokens();
+
+    tape.push(msg(MessageRole::User, "second turn with 中文内容"));
+    let after = tape.estimated_prompt_tokens();
+
+    assert_eq!(
+        tape.estimate_messages_tokens_from(prefix_len),
+        after - before
+    );
+    assert_eq!(tape.estimate_messages_tokens_from(tape.len()), 0);
+    assert_eq!(tape.estimate_messages_tokens_from(tape.len() + 5), 0);
+}

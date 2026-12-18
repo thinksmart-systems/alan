@@ -781,7 +781,8 @@ fn convert_usage(usage: OpenAiChatCompletionsUsage) -> TokenUsage {
         prompt_tokens: usage.prompt_tokens,
         cached_prompt_tokens: usage
             .prompt_tokens_details
-            .and_then(|details| details.cached_tokens),
+            .and_then(|details| details.cached_tokens)
+            .or(usage.prompt_cache_hit_tokens),
         completion_tokens: usage.completion_tokens,
         total_tokens: usage.total_tokens,
         reasoning_tokens: usage

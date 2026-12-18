@@ -261,6 +261,10 @@ pub struct OpenAiChatCompletionsChoice {
 pub struct OpenAiChatCompletionsUsage {
     pub prompt_tokens: i32,
     pub prompt_tokens_details: Option<OpenAiChatCompletionsPromptTokensDetails>,
+    /// DeepSeek Chat Completions reports cached input tokens at the top level
+    /// rather than under `prompt_tokens_details.cached_tokens`.
+    #[serde(default)]
+    pub prompt_cache_hit_tokens: Option<i32>,
     pub completion_tokens: i32,
     pub total_tokens: i32,
     pub completion_tokens_details: Option<OpenAiChatCompletionsCompletionTokensDetails>,

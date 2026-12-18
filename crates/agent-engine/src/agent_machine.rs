@@ -77,6 +77,8 @@ pub(crate) struct AgentMachine {
     responses_continuation: Option<ResponsesContinuationState>,
     /// Active turn's per-submission `response_schema`, when supplied.
     active_turn_response_schema: Option<serde_json::Value>,
+    /// Latest provider-reported prompt token anchor for incremental budget calibration.
+    prompt_budget_anchor: Option<context_observation::PromptBudgetAnchor>,
 }
 
 pub use crate::tape::{Message, MessageRole};
@@ -105,6 +107,7 @@ impl AgentMachine {
             auto_memory_flush_attempted_in_cycle: false,
             responses_continuation: None,
             active_turn_response_schema: None,
+            prompt_budget_anchor: None,
         }
     }
 
@@ -159,6 +162,7 @@ impl AgentMachine {
 
     pub(crate) fn compact_tape(&mut self, summary: String, keep_last: usize) {
         self.tape.compact(summary, keep_last);
+        self.prompt_budget_anchor = None;
     }
 
     #[cfg(test)]
@@ -244,6 +248,7 @@ impl AgentMachine {
             auto_memory_flush_attempted_in_cycle: false,
             responses_continuation: None,
             active_turn_response_schema: None,
+            prompt_budget_anchor: None,
         })
     }
 
@@ -564,6 +569,7 @@ impl AgentMachine {
         self.tape.clear();
         self.has_active_task = false;
         self.last_turn_context_snapshot_fingerprint = None;
+        self.prompt_budget_anchor = None;
         self.clear_responses_continuation("machine_cleared");
     }
 
@@ -584,6 +590,7 @@ impl AgentMachine {
         self.tape.clear();
         self.has_active_task = false;
         self.last_turn_context_snapshot_fingerprint = None;
+        self.prompt_budget_anchor = None;
         self.clear_responses_continuation("session_reset");
         self.reset_session_transition_state();
         self.effect_index.clear();
@@ -706,6 +713,7 @@ impl AgentMachine {
         let retained = messages[..remove_from].to_vec();
         self.tape.replace(retained);
         self.tape.clear_summary();
+        self.prompt_budget_anchor = None;
         self.clear_responses_continuation("rollback");
         if self.tape.messages().is_empty() {
             self.has_active_task = false;
