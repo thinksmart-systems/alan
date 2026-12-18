@@ -231,8 +231,11 @@ impl ProviderFailure {
         feature = "provider-anthropic-adapter"
     ))]
     pub(crate) async fn check_response_with_body(
-        response: reqwest::Response,
+        mut response: reqwest::Response,
     ) -> Result<reqwest::Response, Self> {
+        const MAX_ERROR_BODY_BYTES: usize = 4096;
+        const ERROR_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
         if response.status().is_success() {
             return Ok(response);
         }
@@ -243,11 +246,24 @@ impl ProviderFailure {
             .and_then(|header| header.to_str().ok())
             .and_then(parse_retry_after_secs);
         let body = if matches!(status, 400 | 402 | 422 | 429) {
-            let text = response.text().await.unwrap_or_default();
-            text.chars().take(2048).collect::<String>()
+            let mut buf = Vec::new();
+            let _ = tokio::time::timeout(ERROR_BODY_READ_TIMEOUT, async {
+                while buf.len() < MAX_ERROR_BODY_BYTES {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let remaining = MAX_ERROR_BODY_BYTES - buf.len();
+                            buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            })
+            .await;
+            String::from_utf8_lossy(&buf).into_owned()
         } else {
             String::new()
         };
+        drop(response);
         Err(Self::from_http(status, delay, &body))
     }
 
