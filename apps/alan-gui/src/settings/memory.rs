@@ -140,16 +140,80 @@ pub fn render(store: Store) -> View {
     let preview = when(
         move || store.memory_show.get().is_some(),
         move || {
+            let links = computed(move || {
+                store
+                    .memory_show
+                    .get()
+                    .map(|m| extract_wiki_slugs(&m.content))
+                    .unwrap_or_default()
+            });
+            let can_revert = move || {
+                store.memory_show.get().is_some_and(|shown| {
+                    store.memory_list.get().entries.iter().any(|e| {
+                        e.domain == shown.domain
+                            && e.relative_path == shown.relative_path
+                            && e.revisions > 0
+                    })
+                })
+            };
             column()
                 .gap(px(10.0))
                 .child(divider_h())
-                .child(path(move || {
-                    store
-                        .memory_show
-                        .get()
-                        .map(|m| format!("[{}] {} ({} bytes)", m.domain, m.relative_path, m.bytes))
-                        .unwrap_or_default()
-                }))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(path(move || {
+                            store
+                                .memory_show
+                                .get()
+                                .map(|m| {
+                                    format!("[{}] {} ({} bytes)", m.domain, m.relative_path, m.bytes)
+                                })
+                                .unwrap_or_default()
+                        }))
+                        .child(view().flex_1())
+                        .child(when(can_revert, move || {
+                            button_sized("Revert", Tone::Quiet, BtnSize::Xs, move || {
+                                if let Some(shown) = store.memory_show.get_untracked() {
+                                    let d = shown.domain;
+                                    let p = shown.relative_path;
+                                    store.request_confirm(
+                                        "Revert memory file?",
+                                        format!(
+                                            "Restore the previous revision of {} in [{}] from .revisions/?",
+                                            p, d
+                                        ),
+                                        "Revert",
+                                        move || store.revert_memory(d.clone(), p.clone()),
+                                    );
+                                }
+                            })
+                        })),
+                )
+                .child(when(
+                    move || !links.with(Vec::is_empty),
+                    move || {
+                        row()
+                            .gap(px(6.0))
+                            .items_center()
+                            .child(caption("Linked topics:"))
+                            .child(each(
+                                move || links.get(),
+                                Clone::clone,
+                                move |slug, _| {
+                                    let s = slug.get();
+                                    let label = format!("[[{s}]]");
+                                    let target = format!("topics/{s}.md");
+                                    button_sized(label, Tone::Quiet, BtnSize::Xs, move || {
+                                        if let Some(shown) = store.memory_show.get_untracked() {
+                                            store.inspect_memory(shown.domain, target.clone());
+                                        }
+                                    })
+                                },
+                            ))
+                    },
+                ))
                 .child(
                     column()
                         .p(px(14.0))
@@ -195,4 +259,148 @@ fn domain_segment(
             store.refresh_memory(target.to_string(), query.get_untracked());
         },
     )
+}
+
+/// Non-blocking once-per-local-day Morning Brief card rendered above the Composer
+/// on both the blank landing stage and active conversation stage.
+pub(crate) fn morning_brief_card<F>(store: Store, domain: F) -> View
+where
+    F: Fn() -> String + Copy + 'static,
+{
+    view().child(when(
+        move || store.due_memory_brief(&domain()).is_some(),
+        move || {
+            let report = computed(move || store.due_memory_brief(&domain()));
+            let highlights = computed(move || {
+                report
+                    .get()
+                    .and_then(|r| r.brief)
+                    .map(|b| b.highlights.into_iter().take(5).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            });
+            let conflicts = computed(move || {
+                report
+                    .get()
+                    .and_then(|r| r.brief)
+                    .map(|b| b.conflicts)
+                    .unwrap_or_default()
+            });
+            card()
+                .p(px(14.0))
+                .mb(px(8.0))
+                .gap(px(8.0))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(body("Morning Brief").font_weight(FontWeight::SEMIBOLD))
+                        .child(caption(move || {
+                            report
+                                .get()
+                                .and_then(|r| r.brief)
+                                .map(|b| {
+                                    format!(
+                                        "Updated from {} recent session{}",
+                                        b.rollouts_consolidated,
+                                        if b.rollouts_consolidated == 1 {
+                                            ""
+                                        } else {
+                                            "s"
+                                        }
+                                    )
+                                })
+                                .unwrap_or_default()
+                        }))
+                        .child(view().flex_1())
+                        .child(button_sized(
+                            "Dismiss",
+                            Tone::Quiet,
+                            BtnSize::Xs,
+                            move || store.dismiss_memory_brief(domain()),
+                        )),
+                )
+                .child(each(
+                    move || highlights.get(),
+                    Clone::clone,
+                    |item, _| small(format!("• {}", item.get())),
+                ))
+                .child(when(
+                    move || !conflicts.with(Vec::is_empty),
+                    move || {
+                        column()
+                            .gap(px(4.0))
+                            .pt(px(2.0))
+                            .child(caption("Needs a quick check").text_color(ink::wait))
+                            .child(each(
+                                move || conflicts.get(),
+                                |c| (c.target_path.clone(), c.summary.clone()),
+                                |c, _| {
+                                    let conflict = c.get();
+                                    row()
+                                        .gap(px(6.0))
+                                        .items_center()
+                                        .child(
+                                            small(format!("! {}", conflict.summary))
+                                                .text_color(ink::wait),
+                                        )
+                                        .child(mono(conflict.target_path))
+                                },
+                            ))
+                    },
+                ))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pt(px(2.0))
+                        .child(caption("Reply below to adjust anything"))
+                        .child(view().flex_1())
+                        .child(button_sized(
+                            "Inspect in Memory ↗",
+                            Tone::Quiet,
+                            BtnSize::Xs,
+                            move || store.open_memory_settings_for(domain()),
+                        )),
+                )
+        },
+    ))
+}
+
+/// Extract unique valid `[[slug]]` wiki cross-links from a memory markdown body.
+pub(crate) fn extract_wiki_slugs(content: &str) -> Vec<String> {
+    let mut slugs = Vec::new();
+    let mut rest = content;
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]") else {
+            break;
+        };
+        let candidate = after[..end].trim();
+        let valid = !candidate.is_empty()
+            && candidate.len() <= 64
+            && !candidate.starts_with('-')
+            && !candidate.ends_with('-')
+            && candidate
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if valid && !slugs.iter().any(|s| s == candidate) {
+            slugs.push(candidate.to_string());
+        }
+        rest = &after[end + 2..];
+    }
+    slugs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_unique_valid_wiki_slugs() {
+        let body = "See [[release-pipeline]] and [[signing-keys]], again [[release-pipeline]], ignore [[../escape]] and [[Upper]].";
+        assert_eq!(
+            extract_wiki_slugs(body),
+            vec!["release-pipeline".to_string(), "signing-keys".to_string()]
+        );
+    }
 }

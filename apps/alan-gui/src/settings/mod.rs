@@ -3,7 +3,7 @@
 
 mod general;
 mod mcp;
-mod memory;
+pub(crate) mod memory;
 mod routing;
 mod skills;
 

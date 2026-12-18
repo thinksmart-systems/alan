@@ -35,6 +35,12 @@ const READING: f32 = 776.0;
 
 fn submit_composer_or_slash(store: Store) {
     let draft = store.draft.get_untracked();
+    if !draft.trim().is_empty() {
+        let domain = store.active_memory_domain();
+        if store.has_due_memory_brief(&domain) {
+            store.dismiss_memory_brief(domain);
+        }
+    }
     if run_local_slash_command(store, &draft) {
         return;
     }

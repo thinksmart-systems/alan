@@ -336,6 +336,9 @@ pub fn items(store: Store) -> Vec<Item> {
             if p.unread_inbox_count > 0 {
                 state.push_str(&format!(" · {} unread", p.unread_inbox_count));
             }
+            if store.has_due_memory_brief(&format!("project:{}", p.project_key)) {
+                state.push_str(" · 1 brief");
+            }
             out.push(Item {
                 label: format!("Go to {}", p.display_name()),
                 hint: state,
