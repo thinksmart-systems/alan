@@ -118,8 +118,8 @@ doc["version"] = version
 pathlib.Path(dst).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 PY
 
-# Keep the approved 16/32 pt “a” and larger “Alan” renditions together.
-# Use one 32 px source. A duplicate 16 pt @2x slot adds a second inset on macOS 27.
+# The 16/32 px slots use “a” and “a9”. macOS 27 adds the inset through 64 px,
+# so keep these full bleed and omit the duplicate 16 pt @2x slot.
 test -s "$GUI_DIR/assets/AppIcon.icns" || { echo "Missing or empty AppIcon.icns" >&2; exit 1; }
 cp "$GUI_DIR/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
