@@ -1,4 +1,94 @@
-//! Compaction context shaping and deterministic fallback summaries.
+//! Compaction context shaping, error classification, interaction chunking,
+//! and deterministic fallback summaries.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompactionErrorClass {
+    EmptySummary,
+    Fatal,
+    ContextWindowExceeded,
+    Transient,
+}
+
+pub(super) fn classify_compaction_error(
+    err: &anyhow::Error,
+    is_empty_summary: bool,
+) -> CompactionErrorClass {
+    if is_empty_summary {
+        return CompactionErrorClass::EmptySummary;
+    }
+    if err
+        .chain()
+        .any(|source| source.is::<alan_llm::ChatgptSubscriptionLimitError>())
+    {
+        return CompactionErrorClass::Fatal;
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    const OVERFLOW: &[&str] = &[
+        "stream_error:payload_too_large",
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "too many tokens",
+        "prompt is too long",
+        "input is too long",
+        "exceeds the context",
+        "token limit",
+        "request too large",
+        "http 413",
+        "status 413",
+        "413 payload too large",
+    ];
+    if OVERFLOW.iter().any(|needle| msg.contains(needle)) {
+        return CompactionErrorClass::ContextWindowExceeded;
+    }
+    const FATAL: &[&str] = &[
+        "stream_error:authentication",
+        "stream_error:credit_exhausted",
+        "stream_error:usage_limit",
+        "stream_error:not_found",
+        "stream_error:unprocessable",
+        "stream_error:safety",
+        "stream_error:recitation",
+        "stream_error:blocklist",
+        "stream_error:prohibited_content",
+        "stream_error:spii",
+        "stream_error:image_safety",
+        "http 401",
+        "status 401",
+        "401 unauthorized",
+        "invalid api key",
+        "invalid_api_key",
+        "authentication failed",
+        "http 402",
+        "status 402",
+        "payment required",
+        "insufficient_quota",
+        "insufficient quota",
+        "insufficient balance",
+        "http 403",
+        "status 403",
+        "403 forbidden",
+        "model_not_found",
+        "model not found",
+    ];
+    if FATAL.iter().any(|needle| msg.contains(needle)) {
+        return CompactionErrorClass::Fatal;
+    }
+    CompactionErrorClass::Transient
+}
+
+/// Split `messages` along a complete `User -> Assistant/Tool` interaction boundary closest to the
+/// midpoint so rolling compaction preserves complete interactions and earliest user constraints.
+pub(super) fn split_interaction_boundary(messages: &[crate::tape::Message]) -> Option<usize> {
+    if messages.len() < 2 {
+        return None;
+    }
+    let mid = messages.len() / 2;
+    (1..messages.len())
+        .filter(|&i| messages[i].is_user())
+        .min_by_key(|&i| i.abs_diff(mid))
+        .or(Some(mid))
+}
 
 pub(crate) const COMPACTION_TOOL_OUTPUT_CHAR_LIMIT: usize = 4_000;
 const COMPACTION_TOOL_OUTPUT_HEAD_LINES: usize = 12;

@@ -199,7 +199,7 @@ impl LlmProvider for SequencedRecordingProvider {
 }
 
 #[tokio::test]
-async fn empty_summary_retries_with_trimming_and_protects_directive() {
+async fn empty_summary_retries_preserving_all_messages_and_directive() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let responses = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![
         String::new(),
@@ -270,8 +270,15 @@ async fn empty_summary_retries_with_trimming_and_protects_directive() {
         assert_eq!(last.content, COMPACTION_TRAILING_DIRECTIVE);
     }
     assert_eq!(recorded[0].messages.len(), 6);
-    assert_eq!(recorded[1].messages.len(), 5);
-    assert_eq!(recorded[2].messages.len(), 4);
+    assert_eq!(recorded[1].messages.len(), 6);
+    assert_eq!(recorded[2].messages.len(), 6);
+    assert!(
+        recorded[2]
+            .messages
+            .iter()
+            .any(|m| m.role == crate::llm::MessageRole::User && m.content == "msg-1"),
+        "earliest user constraint must never be trimmed on empty-summary retry"
+    );
 }
 
 #[tokio::test]
@@ -310,7 +317,7 @@ async fn persistent_empty_summary_exhausts_retries_without_mutating_tape_below_h
 
     match outcome {
         CompactionOutcome::Failed(failed) => {
-            // 3 history messages before keep_last=1 -> trims down to 1 remaining -> 2 retries
+            // Retries up to MAX_EMPTY_SUMMARY_RETRIES (2) without dropping messages.
             assert_eq!(failed.retry_count, 2);
             assert_eq!(failed.result, CompactionResult::Failure);
         }
@@ -324,4 +331,223 @@ async fn persistent_empty_summary_exhausts_retries_without_mutating_tape_below_h
             if message.contains("after 2 retry attempt(s): compaction summary was empty")
                 && message.contains("Preserving existing context.")
     )));
+}
+
+struct SequencedOutcomeProvider {
+    requests: Arc<Mutex<Vec<GenerationRequest>>>,
+    outcomes: Arc<Mutex<std::collections::VecDeque<Result<String, String>>>>,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for SequencedOutcomeProvider {
+    async fn generate(
+        &mut self,
+        _request: GenerationRequest,
+    ) -> anyhow::Result<GenerationResponse> {
+        unreachable!("streaming test provider")
+    }
+
+    async fn chat(&mut self, _: Option<&str>, _: &str) -> anyhow::Result<String> {
+        unreachable!("streaming test provider")
+    }
+
+    async fn generate_stream(
+        &mut self,
+        request: GenerationRequest,
+    ) -> anyhow::Result<mpsc::Receiver<StreamChunk>> {
+        self.requests.lock().unwrap().push(request);
+        let outcome = self
+            .outcomes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err("no scripted outcome".to_string()));
+        let (tx, rx) = mpsc::channel(4);
+        let (text, finish_reason) = match outcome {
+            Ok(response) => (Some(response), Some("stop".to_string())),
+            Err(stream_err) => (None, Some(stream_err)),
+        };
+        tokio::spawn(async move {
+            let _ = tx
+                .send(StreamChunk {
+                    text,
+                    thinking: None,
+                    thinking_signature: None,
+                    redacted_thinking: None,
+                    usage: None,
+                    provider_response_id: None,
+                    provider_response_status: None,
+                    sequence_number: None,
+                    tool_call_delta: None,
+                    is_finished: true,
+                    finish_reason,
+                })
+                .await;
+        });
+        Ok(rx)
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "sequenced_outcome"
+    }
+}
+
+#[tokio::test]
+async fn transient_error_retries_without_dropping_earliest_user_constraint() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![
+        Err("stream_error:rate_limit".to_string()),
+        Ok("Summary preserving read-only investigation constraint".to_string()),
+    ])));
+    let mut state = namespace_state_with_provider(SequencedOutcomeProvider {
+        requests: Arc::clone(&requests),
+        outcomes,
+    });
+    state.core_config.memory.enabled = false;
+    state
+        .machine
+        .add_user_message("Do not modify any files; investigate only.");
+    state
+        .machine
+        .add_assistant_message("Investigating...", None);
+    state
+        .machine
+        .add_user_message("Check compaction retry path");
+    state.machine.add_assistant_message("keep-last", None);
+
+    let mut emit = |_event: Event| async {};
+    let runtime = crate::runtime::transition::compaction_runtime(&mut state);
+    let outcome = maybe_compact_context_with_cancel(
+        runtime,
+        &mut emit,
+        &CompactionRequest::manual(None),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    match outcome {
+        CompactionOutcome::Applied(applied) => {
+            assert_eq!(applied.result, CompactionResult::Retry);
+            assert_eq!(applied.retry_count, 1);
+        }
+        other => panic!("expected Applied after transient retry, got {other:?}"),
+    }
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].messages.len(), recorded[1].messages.len());
+    assert!(recorded[1].messages.iter().any(|m| {
+        m.content
+            .contains("Do not modify any files; investigate only.")
+    }));
+}
+
+#[tokio::test]
+async fn fatal_auth_error_stops_immediately_without_wasted_retries_or_tape_mutation() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![Err(
+        "stream_error:authentication".to_string(),
+    )])));
+    let mut state = namespace_state_with_provider(SequencedOutcomeProvider {
+        requests: Arc::clone(&requests),
+        outcomes,
+    });
+    state.core_config.memory.enabled = false;
+    state
+        .machine
+        .add_user_message("Do not modify any files; investigate only.");
+    state.machine.add_assistant_message("a1", None);
+    state.machine.add_user_message("u2");
+    state.machine.add_assistant_message("a2", None);
+
+    let mut emit = |_event: Event| async {};
+    let runtime = crate::runtime::transition::compaction_runtime(&mut state);
+    let outcome = maybe_compact_context_with_cancel(
+        runtime,
+        &mut emit,
+        &CompactionRequest::manual(None),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    match outcome {
+        CompactionOutcome::Failed(failed) => {
+            assert_eq!(failed.retry_count, 0);
+            assert_eq!(failed.result, CompactionResult::Failure);
+        }
+        other => panic!("expected immediate Failed on 401, got {other:?}"),
+    }
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(state.machine.tape_summary().is_none());
+    assert_eq!(state.machine.tape_len(), 4);
+}
+
+#[tokio::test]
+async fn context_window_exceeded_rolls_summary_across_interaction_chunks_preserving_first_constraint()
+ {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![
+        Err("stream_error:payload_too_large".to_string()),
+        Ok("Chunk 1 summary: user constraint is investigate-only, no edits.".to_string()),
+        Ok(
+            "Final rolling summary: investigate-only constraint + check compaction path."
+                .to_string(),
+        ),
+    ])));
+    let mut state = namespace_state_with_provider(SequencedOutcomeProvider {
+        requests: Arc::clone(&requests),
+        outcomes,
+    });
+    state.core_config.memory.enabled = false;
+    state
+        .machine
+        .add_user_message("Do not modify any files; investigate only.");
+    state.machine.add_assistant_message("a1", None);
+    state.machine.add_user_message("Now inspect compaction.rs");
+    state.machine.add_assistant_message("a2", None);
+    state.machine.add_assistant_message("keep-last", None);
+
+    let mut emit = |_event: Event| async {};
+    let runtime = crate::runtime::transition::compaction_runtime(&mut state);
+    let outcome = maybe_compact_context_with_cancel(
+        runtime,
+        &mut emit,
+        &CompactionRequest::manual(None),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    match outcome {
+        CompactionOutcome::Applied(applied) => {
+            assert_eq!(applied.result, CompactionResult::Retry);
+            assert_eq!(applied.retry_count, 1);
+        }
+        other => panic!("expected Applied via rolling chunked compaction, got {other:?}"),
+    }
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    // Chunk 1 carries the earliest user constraint intact.
+    assert!(recorded[1].messages.iter().any(|m| {
+        m.content
+            .contains("Do not modify any files; investigate only.")
+    }));
+    // Chunk 2 receives the intermediate summary from Chunk 1 plus the second interaction group.
+    assert!(recorded[2].messages.iter().any(|m| {
+        m.role == crate::llm::MessageRole::Context
+            && m.content
+                .contains("[Rolling compaction intermediate summary]")
+            && m.content.contains("investigate-only")
+    }));
+    assert!(
+        recorded[2]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Now inspect compaction.rs"))
+    );
+    assert_eq!(
+        state.machine.tape_summary(),
+        Some("Final rolling summary: investigate-only constraint + check compaction path.")
+    );
 }

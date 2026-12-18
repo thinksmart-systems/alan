@@ -14,15 +14,20 @@ use tracing::{error, info, warn};
 
 use crate::{
     agent_machine::AgentMachine, llm::build_generation_request, prompts, rollout::CompactedItem,
+    tape::Message,
 };
 
-use super::{memory_flush, transition::NamespaceAgentFiles};
+use super::{
+    memory_flush,
+    transition::{NamespaceAgentFiles, NamespaceGeneration},
+};
 
 #[cfg(test)]
 pub(crate) use self::context::{
     COMPACTION_TOOL_OUTPUT_CHAR_LIMIT, DEGRADED_COMPACTION_PRIOR_SUMMARY_CHARS,
     DEGRADED_COMPACTION_SUMMARY_MAX_CHARS, sanitize_tool_text_for_compaction,
 };
+use self::context::{CompactionErrorClass, classify_compaction_error, split_interaction_boundary};
 pub(crate) use self::context::{
     build_degraded_compaction_summary, build_tool_free_llm_messages,
     sanitize_messages_for_compaction,
@@ -145,12 +150,173 @@ fn compaction_warning_message(
     message
 }
 
-fn compaction_success_result(trimmed_count: usize) -> CompactionResult {
-    if trimmed_count > 0 {
+fn compaction_success_result(retry_count: usize) -> CompactionResult {
+    if retry_count > 0 {
         CompactionResult::Retry
     } else {
         CompactionResult::Success
     }
+}
+
+const MAX_EMPTY_SUMMARY_RETRIES: usize = 2;
+const MAX_TRANSIENT_RETRIES: usize = 2;
+const MAX_ROLLING_SPLIT_DEPTH: usize = 3;
+
+enum CompactionGenerationOutcome {
+    Summary {
+        summary: String,
+        retry_count: usize,
+    },
+    Cancelled,
+    Failed {
+        retry_count: usize,
+        error_message: String,
+    },
+}
+
+fn generate_compaction_summary_transactional<'a>(
+    generation: &'a mut NamespaceGeneration,
+    preamble: Vec<crate::llm::Message>,
+    focus: Option<&'a str>,
+    sanitized: &'a [Message],
+    cancel: &'a CancellationToken,
+    depth: usize,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<CompactionGenerationOutcome>> + Send + 'a>,
+> {
+    Box::pin(async move {
+        let llm_messages = build_tool_free_llm_messages(
+            preamble.clone(),
+            sanitized,
+            COMPACTION_TRAILING_DIRECTIVE,
+        );
+        let (mut empty_retries, mut transient_retries, mut total_retries) =
+            (0usize, 0usize, 0usize);
+
+        loop {
+            let req = build_generation_request(
+                Some(prompts::COMPACT_PROMPT.to_string()),
+                llm_messages.clone(),
+                Vec::new(),
+                Some(0.2),
+                Some(COMPACTION_MAX_TOKENS),
+            );
+            let (step_error, is_empty) = match generation
+                .generate_once_with_cancel(req, cancel, "Compaction cancelled")
+                .await
+            {
+                Ok(resp) => {
+                    let text = resp.content.trim().to_string();
+                    if !text.is_empty() {
+                        return Ok(CompactionGenerationOutcome::Summary {
+                            summary: text,
+                            retry_count: total_retries,
+                        });
+                    }
+                    (anyhow::anyhow!("compaction summary was empty"), true)
+                }
+                Err(err) => {
+                    if err.is::<super::NamespaceOperationUncertainty>()
+                        || err.is::<crate::agent_machine::task_budget::Exhausted>()
+                    {
+                        return Err(err);
+                    }
+                    (err, false)
+                }
+            };
+            if cancel.is_cancelled() {
+                return Ok(CompactionGenerationOutcome::Cancelled);
+            }
+
+            match classify_compaction_error(&step_error, is_empty) {
+                CompactionErrorClass::EmptySummary if empty_retries < MAX_EMPTY_SUMMARY_RETRIES => {
+                    empty_retries += 1;
+                    total_retries += 1;
+                    warn!(error = %step_error, empty_retries, "Compaction returned empty summary; retrying with full input intact");
+                }
+                CompactionErrorClass::Transient if transient_retries < MAX_TRANSIENT_RETRIES => {
+                    transient_retries += 1;
+                    total_retries += 1;
+                    let backoff =
+                        std::time::Duration::from_millis(50u64 << (transient_retries - 1));
+                    warn!(error = %step_error, transient_retries, "Compaction hit transient error; backing off with full input intact");
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Ok(CompactionGenerationOutcome::Cancelled),
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                }
+                CompactionErrorClass::ContextWindowExceeded
+                    if depth < MAX_ROLLING_SPLIT_DEPTH
+                        && let Some(split_at) = split_interaction_boundary(sanitized) =>
+                {
+                    let (first_half, second_half) = sanitized.split_at(split_at);
+                    warn!(error = %step_error, depth, first_len = first_half.len(), second_len = second_half.len(), "Compaction input exceeded context window; rolling chunked summarization");
+                    let (first_summary, first_retries) =
+                        match generate_compaction_summary_transactional(
+                            generation,
+                            preamble.clone(),
+                            focus,
+                            first_half,
+                            cancel,
+                            depth + 1,
+                        )
+                        .await?
+                        {
+                            CompactionGenerationOutcome::Summary {
+                                summary,
+                                retry_count,
+                            } => (summary, retry_count),
+                            other => return Ok(other),
+                        };
+                    let mut second_preamble = vec![crate::llm::Message::context(format!(
+                        "[Rolling compaction intermediate summary]\n{first_summary}"
+                    ))];
+                    if let Some(focus_text) = focus {
+                        second_preamble.push(crate::llm::Message::context(format!(
+                            "[Compaction focus]\nPreserve and emphasize: {focus_text}"
+                        )));
+                    }
+                    return Ok(
+                        match generate_compaction_summary_transactional(
+                            generation,
+                            second_preamble,
+                            focus,
+                            second_half,
+                            cancel,
+                            depth + 1,
+                        )
+                        .await?
+                        {
+                            CompactionGenerationOutcome::Summary {
+                                summary,
+                                retry_count,
+                            } => CompactionGenerationOutcome::Summary {
+                                summary,
+                                retry_count: total_retries + 1 + first_retries + retry_count,
+                            },
+                            CompactionGenerationOutcome::Failed {
+                                retry_count,
+                                error_message,
+                            } => CompactionGenerationOutcome::Failed {
+                                retry_count: total_retries + 1 + first_retries + retry_count,
+                                error_message,
+                            },
+                            CompactionGenerationOutcome::Cancelled => {
+                                CompactionGenerationOutcome::Cancelled
+                            }
+                        },
+                    );
+                }
+                _ => {
+                    warn!(error = %step_error, "Compaction generation failed without mutating input");
+                    return Ok(CompactionGenerationOutcome::Failed {
+                        retry_count: total_retries,
+                        error_message: step_error.to_string(),
+                    });
+                }
+            }
+        }
+    })
 }
 
 struct CompactionFailureContext<'a> {
@@ -669,106 +835,54 @@ where
         )));
     }
 
-    let mut llm_messages = build_tool_free_llm_messages(
+    let (summary, retry_count) = match generate_compaction_summary_transactional(
+        &mut runtime.generation,
         preamble,
+        request.focus(),
         &sanitized_to_summarize,
-        COMPACTION_TRAILING_DIRECTIVE,
-    );
-
-    let max_trim_retries = 5;
-    let mut trimmed_count = 0usize;
-    let summary = loop {
-        let generation_request = build_generation_request(
-            Some(prompts::COMPACT_PROMPT.to_string()),
-            llm_messages.clone(),
-            Vec::new(),
-            Some(0.2),
-            Some(COMPACTION_MAX_TOKENS),
-        );
-
-        let step_error = match runtime
-            .generation
-            .generate_once_with_cancel(generation_request, cancel, "Compaction cancelled")
-            .await
-        {
-            Ok(resp) => {
-                let text = resp.content.trim().to_string();
-                if !text.is_empty() {
-                    if trimmed_count > 0 {
-                        info!(
-                            trimmed_count,
-                            "Trimmed oldest messages from compaction input to fit context window"
-                        );
-                    }
-                    break text;
-                }
-                anyhow::anyhow!("compaction summary was empty")
-            }
-            Err(err) => {
-                if err.is::<super::NamespaceOperationUncertainty>()
-                    || err.is::<crate::agent_machine::task_budget::Exhausted>()
-                {
-                    return Err(err);
-                }
-                err
-            }
-        };
-
-        if cancel.is_cancelled() {
+        cancel,
+        0,
+    )
+    .await?
+    {
+        CompactionGenerationOutcome::Summary {
+            summary,
+            retry_count,
+        } => (summary, retry_count),
+        CompactionGenerationOutcome::Cancelled => {
             return Ok(skipped_outcome(
                 request,
                 estimated_prompt_tokens,
                 CompactionSkipReason::Cancelled,
             ));
         }
-
-        // Protect Context messages AND the trailing User directive at the end of llm_messages.
-        let history_end = llm_messages.len().saturating_sub(1);
-        let removable_count = llm_messages[..history_end]
-            .iter()
-            .filter(|m| !matches!(m.role, crate::llm::MessageRole::Context))
-            .count();
-
-        if trimmed_count < max_trim_retries
-            && removable_count > 1
-            && let Some(idx) = llm_messages[..history_end]
-                .iter()
-                .position(|m| !matches!(m.role, crate::llm::MessageRole::Context))
-        {
-            llm_messages.remove(idx);
-            trimmed_count += 1;
-            warn!(
-                error = %step_error,
-                trimmed_count,
-                remaining = llm_messages.len(),
-                "Compaction failed, trimming oldest message and retrying"
-            );
-            continue;
+        CompactionGenerationOutcome::Failed {
+            retry_count,
+            error_message,
+        } => {
+            return handle_compaction_generation_failure(
+                &mut *runtime.machine,
+                &runtime.agent_files,
+                emit,
+                CompactionFailureContext {
+                    request,
+                    sanitized_to_summarize: &sanitized_to_summarize,
+                    keep_last,
+                    input_prompt_tokens: estimated_prompt_tokens,
+                    pressure_level: compaction_pressure_level,
+                    memory_flush_attempt_id: memory_flush_attempt_id.clone(),
+                    allow_degraded_fallback,
+                    retry_count: retry_count as u32,
+                    error_message,
+                    started_at,
+                },
+            )
+            .await;
         }
-
-        warn!(error = %step_error, "Failed to generate compaction summary after retries");
-        return handle_compaction_generation_failure(
-            &mut *runtime.machine,
-            &runtime.agent_files,
-            emit,
-            CompactionFailureContext {
-                request,
-                sanitized_to_summarize: &sanitized_to_summarize,
-                keep_last,
-                input_prompt_tokens: estimated_prompt_tokens,
-                pressure_level: compaction_pressure_level,
-                memory_flush_attempt_id: memory_flush_attempt_id.clone(),
-                allow_degraded_fallback,
-                retry_count: trimmed_count as u32,
-                error_message: step_error.to_string(),
-                started_at,
-            },
-        )
-        .await;
     };
 
     let input_prompt_tokens = estimated_prompt_tokens;
-    let success_result = compaction_success_result(trimmed_count);
+    let success_result = compaction_success_result(retry_count);
     let reference_context_revision = runtime.machine.context_revision();
     let attempt_id = uuid::Uuid::new_v4().to_string();
     apply_tape_compaction(&mut *runtime.machine, &summary, keep_last, retention_start);
@@ -793,7 +907,7 @@ where
             output_messages: Some(output_messages),
             input_prompt_tokens: Some(input_prompt_tokens),
             output_prompt_tokens: Some(output_prompt_tokens),
-            retry_count: trimmed_count as u32,
+            retry_count: retry_count as u32,
             tape_mutated: true,
             warning_message: None,
             error_message: None,
@@ -815,7 +929,7 @@ where
         input_tokens: Some(input_prompt_tokens),
         output_tokens: Some(output_prompt_tokens),
         duration_ms: Some(duration_ms),
-        retry_count: Some(trimmed_count as u32),
+        retry_count: Some(retry_count as u32),
         result: Some(success_result),
         reference_context_revision: Some(reference_context_revision),
         timestamp,
@@ -833,7 +947,7 @@ where
         request,
         input_prompt_tokens,
         output_prompt_tokens,
-        trimmed_count as u32,
+        retry_count as u32,
         success_result,
     ))
 }
